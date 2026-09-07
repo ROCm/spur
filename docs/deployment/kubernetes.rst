@@ -40,11 +40,11 @@ Deploy
 
    **Set the final replica count of** ``spurctld`` **before the first apply.** It cannot
    be raised later. Each new StatefulSet ordinal starts with an empty volume from
-   ``volumeClaimTemplates``, and an empty replica that finds a running cluster which does
-   not list it refuses to start rather than form a second Raft cluster. If the count was
-   raised by mistake, scale the StatefulSet back right away. To change the count, rebuild
-   every controller from empty volumes and set ``controller.first_job_id`` above the
-   highest job id in accounting.
+   ``volumeClaimTemplates``. An empty replica that finds a running cluster which does not
+   list it does not form a second Raft cluster: it waits, logs a warning and stays not
+   ready. If the count was raised by mistake, scale the StatefulSet back right away. To
+   change the count, rebuild every controller from empty volumes and set
+   ``controller.first_job_id`` above the highest job id in accounting.
 
    Only the first ``controller.peers`` entry creates the cluster, so that entry must be
    ``spurctld-0`` and it must be up for the first start. The other replicas wait until it
@@ -131,9 +131,13 @@ each entry's host part, so ``controller.node_id`` never needs to be set. Each
 pod's hostname must correspond to its own ``peers`` entry.
 
 Resolution precedence is: explicit ``controller.node_id`` -> position in
-``peers`` -> hostname ordinal. The resolved id must fall within
-``1..=len(peers)``; if a pod's hostname matches no entry (or matches more than
-one), the controller fails fast at startup rather than joining with a wrong ID.
+``peers`` -> hostname ordinal. An explicit id is any positive number. A derived
+id must match a peer entry, or be the next ordinal of the same StatefulSet as a
+peer (``spurctld-3`` with three peers is node 4, a replica that waits to be
+added to the cluster), or, when every peer is an IP address, fall within
+``1..=len(peers)``. Any other derived id, including a hostname that matches more
+than one entry, makes the controller fail fast at startup rather than join with
+a wrong ID.
 
 Adjust partition definitions to match your cluster hardware. Once the controller
 is running, ``scontrol reconfigure`` applies many sections live, while others

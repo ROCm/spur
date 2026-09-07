@@ -93,6 +93,10 @@ fn probe_router(raft: Arc<RaftHandle>) -> Router {
 /// A TCP probe on the gRPC port cannot answer that: the listener accepts
 /// connections whatever Raft is doing.
 async fn livez(State(raft): State<Arc<RaftHandle>>) -> Response {
+    liveness(&raft)
+}
+
+pub(crate) fn liveness(raft: &RaftHandle) -> Response {
     if raft.is_core_running() {
         (StatusCode::OK, "ok\n").into_response()
     } else {
@@ -106,6 +110,10 @@ async fn livez(State(raft): State<Arc<RaftHandle>>) -> Response {
 /// one cannot serve a read that means anything, and it must stay out of the
 /// Service until it has.
 async fn readyz(State(raft): State<Arc<RaftHandle>>) -> Response {
+    readiness(&raft).await
+}
+
+pub(crate) async fn readiness(raft: &RaftHandle) -> Response {
     if !raft.is_core_running() {
         return (StatusCode::SERVICE_UNAVAILABLE, "raft core stopped\n").into_response();
     }

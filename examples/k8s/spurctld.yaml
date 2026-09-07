@@ -53,7 +53,7 @@ metadata:
 spec:
   serviceName: spurctld
   # Fixed at first apply. A new, empty replica that the running cluster does not
-  # list refuses to start rather than form a second Raft cluster.
+  # list waits and logs a warning rather than form a second Raft cluster.
   replicas: 3
   podManagementPolicy: Parallel
   selector:
