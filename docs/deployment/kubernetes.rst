@@ -36,15 +36,14 @@ Deploy
 
    Before applying, review the manifests and update namespaces, image names/tags, resource limits, and storage classes to match your environment. Ensure the ``--controller`` argument in ``spurd.yaml`` includes the ``http://`` scheme (e.g. ``http://spurctld-client.spur.svc.cluster.local:6817``).
 
-.. warning::
+.. note::
 
-   **Set the final replica count of** ``spurctld`` **before the first apply.** It cannot
-   be raised later. Each new StatefulSet ordinal starts with an empty volume from
-   ``volumeClaimTemplates``. An empty replica that finds a running cluster which does not
-   list it does not form a second Raft cluster: it waits, logs a warning and stays not
-   ready. If the count was raised by mistake, scale the StatefulSet back right away. To
-   change the count, rebuild every controller from empty volumes and set
-   ``controller.first_job_id`` above the highest job id in accounting.
+   The ``spurctld`` replica count may be raised after the first apply, but not by
+   ``kubectl scale`` alone. A new StatefulSet ordinal starts with an empty volume,
+   finds that the running cluster does not list it, and waits without serving the
+   client API, so its readiness probe fails and the Service keeps traffic away from
+   it. An administrator then adds it to the Raft membership. See
+   :doc:`controller-ha`.
 
    Only the first ``controller.peers`` entry creates the cluster, so that entry must be
    ``spurctld-0`` and it must be up for the first start. The other replicas wait until it
@@ -137,7 +136,8 @@ peer (``spurctld-3`` with three peers is node 4, a replica that waits to be
 added to the cluster), or, when every peer is an IP address, fall within
 ``1..=len(peers)``. Any other derived id, including a hostname that matches more
 than one entry, makes the controller fail fast at startup rather than join with
-a wrong ID.
+a wrong ID. :doc:`controller-ha` tells how a replica past the seed list is added
+to the cluster.
 
 Adjust partition definitions to match your cluster hardware. Once the controller
 is running, ``scontrol reconfigure`` applies many sections live, while others

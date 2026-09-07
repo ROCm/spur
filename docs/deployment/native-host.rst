@@ -410,13 +410,13 @@ to the current leader.
 
 Only the first ``peers`` entry creates the cluster. Start it first, or together with the
 others: every other controller with an empty state dir waits until the first one leads.
-The controller count of a running cluster is fixed. A controller whose address is not in
-the cluster's membership waits and logs a warning, so do not add an address to ``peers``
-on a running cluster. To change the count, rebuild every controller from an empty
-``state_dir`` and set ``controller.first_job_id`` above the highest job id in accounting.
+A controller whose address is not in the cluster's membership waits and logs a warning
+until an administrator adds it.
 
 Each controller writes its Raft snapshot atomically, so ``state_dir`` needs free space for
 about two copies of ``raft/snapshot.json`` (the current file plus the new temporary one).
+
+To add or remove a controller after the first start, see :doc:`controller-ha`.
 
 .. _node-liveness:
 
