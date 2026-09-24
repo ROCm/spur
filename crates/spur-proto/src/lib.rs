@@ -439,7 +439,10 @@ mod tests {
     #[test]
     fn new_fields_use_their_assigned_tags() {
         use prost::Message;
-        let reregister = crate::proto::HeartbeatResponse { reregister: true };
+        let reregister = crate::proto::HeartbeatResponse {
+            reregister: true,
+            ..Default::default()
+        };
         assert_eq!(reregister.encode_to_vec(), [0x08, 0x01]);
 
         let topology = crate::proto::RegisterAgentRequest {
