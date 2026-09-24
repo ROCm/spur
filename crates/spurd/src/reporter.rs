@@ -791,6 +791,7 @@ impl NodeReporter {
         let running_jobs_incomplete = held.is_none();
         let running_jobs = build_running_jobs(held.unwrap_or_default(), &self.held_job_gpu_ids());
         spur_proto::proto::HeartbeatRequest {
+            gpu_holds: Default::default(),
             hostname: self.hostname.clone(),
             cpu_load: load,
             free_memory_mb: free_mem,
