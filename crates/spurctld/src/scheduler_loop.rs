@@ -180,6 +180,7 @@ pub(crate) fn relinquish_leadership(
     cluster.set_planned_reservations(HashMap::new());
     cluster.set_planned_job_starts(HashMap::new());
     scheduler.clear_outcomes();
+    cluster.clear_gpu_holds();
 }
 
 /// Spawn the time-limit enforcement watchdog and power manager alongside the scheduler loop.
@@ -912,6 +913,7 @@ pub(crate) struct PassView {
     pub(crate) handoffs: HashMap<String, Vec<spur_core::job::JobId>>,
     busy_until: HashMap<String, DateTime<Utc>>,
     partition_node_usage: PartitionNodeUsage,
+    held_gpus: HashMap<String, Vec<u64>>,
     pub(crate) fabric: spur_sched::traits::FabricSchedulingContext,
     topology: Option<spur_core::topology::TopologyTree>,
     script_placement_default: spur_core::script_placement::ScriptPlacement,
@@ -930,6 +932,7 @@ impl PassView {
             .topology
             .as_ref()
             .and_then(|config| config.build(&cluster.get_nodes(), &view));
+        let held_gpus = cluster.held_gpus(&nodes);
         Self {
             nodes,
             partitions: cluster.get_partitions(),
@@ -937,6 +940,7 @@ impl PassView {
             handoffs,
             busy_until: running_jobs_busy_until(cluster),
             partition_node_usage: running_partition_usage(cluster),
+            held_gpus,
             fabric: spur_sched::traits::FabricSchedulingContext { view },
             topology,
             script_placement_default: config.controller.script_placement,
@@ -954,6 +958,7 @@ impl PassView {
             preemption_handoffs: &self.handoffs,
             partition_node_usage: &self.partition_node_usage,
             script_placement_default: self.script_placement_default,
+            held_gpus: &self.held_gpus,
         }
     }
 }
@@ -1615,6 +1620,7 @@ pub(crate) async fn try_preempt_beside(
         preemption_handoffs: &handoffs,
         partition_node_usage: &usage,
         script_placement_default: Default::default(),
+        held_gpus: &Default::default(),
     };
     try_preempt_with_handoffs(
         cluster,
@@ -1648,6 +1654,7 @@ pub(crate) async fn reclaim_for(
         preemption_handoffs: &HashMap::new(),
         partition_node_usage: &usage,
         script_placement_default: Default::default(),
+        held_gpus: &Default::default(),
     };
     let mut sched = cluster.config().scheduler.clone();
     sched.idle_fill_exempt_secs = 0;
@@ -6604,6 +6611,7 @@ pub(crate) mod tests {
                 preemption_handoffs: handoffs,
                 partition_node_usage: &Default::default(),
                 script_placement_default: Default::default(),
+                held_gpus: &Default::default(),
             };
             satisfiable_victim_set(
                 reclaimer,
@@ -6640,6 +6648,7 @@ pub(crate) mod tests {
                 preemption_handoffs: &HashMap::new(),
                 partition_node_usage: &Default::default(),
                 script_placement_default: Default::default(),
+                held_gpus: &Default::default(),
             };
             satisfiable_victim_set(
                 reclaimer,
@@ -12365,6 +12374,7 @@ pub(crate) mod tests {
                     preemption_handoffs: &HashMap::new(),
                     partition_node_usage: &partition_node_usage,
                     script_placement_default: Default::default(),
+                    held_gpus: &Default::default(),
                 };
 
                 let mut sched = cm.config().scheduler.clone();

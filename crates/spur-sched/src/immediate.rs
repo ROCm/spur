@@ -403,6 +403,7 @@ pub fn placement_node(node: &Node) -> Node {
     copy.capabilities = node.capabilities.clone();
     copy.weight = node.weight;
     copy.k0s_role = node.k0s_role;
+    copy.gpu_sharing = node.gpu_sharing;
     copy.layout_error = node.layout_error.clone();
     copy.layout_enforce_error = node.layout_enforce_error.clone();
     copy.core_layout = node.core_layout.clone();
@@ -705,5 +706,19 @@ pub fn consumable_inventory(inventory: &ResourceSet) -> ResourceSet {
         generic: inventory.generic.clone(),
         generation: inventory.generation,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_node_keeps_a_shared_k0s_worker_placeable() {
+        let mut node = Node::new("n1".into(), ResourceSet::default());
+        node.k0s_role = Some(spur_core::k0s::K0sRole::Worker);
+        node.gpu_sharing = true;
+
+        assert!(!placement_node(&node).is_k0s_reserved());
     }
 }

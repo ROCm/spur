@@ -210,6 +210,7 @@ impl Snapshot {
             busy_until: state.busy_until,
             preemption_handoffs: state.preemption_handoffs,
             script_placement_default: state.script_placement_default,
+            held_gpus: state.held_gpus,
         }
     }
 }
