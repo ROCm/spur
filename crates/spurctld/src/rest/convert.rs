@@ -95,6 +95,7 @@ pub fn node_to_json(
         "capabilities": node.capabilities,
         "planned_job_id": planned.map(|(id, _)| id),
         "planned_start": planned.map(|(_, start)| start.timestamp()),
+        "gpu_sharing": node.gpu_sharing,
     })
 }
 
@@ -263,6 +264,14 @@ mod tests {
             )
         );
         assert_eq!(json["capabilities"], serde_json::json!(["signal-job"]));
+    }
+
+    #[test]
+    fn node_to_json_reports_gpu_sharing() {
+        let mut node = Node::new("n1".into(), spur_core::resource::ResourceSet::default());
+        assert_eq!(node_to_json(&node, None)["gpu_sharing"], false);
+        node.gpu_sharing = true;
+        assert_eq!(node_to_json(&node, None)["gpu_sharing"], true);
     }
 
     #[test]
