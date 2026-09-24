@@ -3246,7 +3246,10 @@ impl SlurmController for ControllerService {
             ) || self
                 .cluster
                 .agent_instance_unrecorded(&req.hostname, &req.agent_instance);
-            Ok(Response::new(HeartbeatResponse { reregister }))
+            Ok(Response::new(HeartbeatResponse {
+                reregister,
+                gpu_sharing: Default::default(),
+            }))
         } else if let Some(deleted) = self
             .cluster
             .deleted_agent(&req.hostname, &req.agent_instance)
@@ -6673,6 +6676,8 @@ fn node_to_proto(node: &spur_core::node::Node) -> NodeInfo {
         ),
     };
     NodeInfo {
+        gpu_holds: Default::default(),
+        gpu_sharing: Default::default(),
         name: node.name.clone(),
         state,
         state_reason,
@@ -20708,6 +20713,7 @@ mod tests {
                         reason: None,
                         labels: Default::default(),
                         remove_labels: Vec::new(),
+                        gpu_sharing: None,
                     });
                     r.extensions_mut().insert(viewer("mallory", false));
                     r.extensions_mut().insert(slot.clone());
