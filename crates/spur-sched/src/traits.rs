@@ -48,9 +48,20 @@ pub struct ClusterState<'a> {
     pub partition_node_usage: &'a PartitionNodeUsage,
     /// `[controller] script_placement`, for a batch job that chooses no placement.
     pub script_placement_default: ScriptPlacement,
+    /// Node name -> GPU stable_ids that Kubernetes holds on a node shared with it.
+    /// A pod has no end time, so a held GPU is busy for the whole planning horizon.
+    pub held_gpus: &'a HashMap<String, Vec<u64>>,
 }
 
 impl ClusterState<'_> {
+    /// The GPUs Kubernetes holds on `node`, as an allocation.
+    pub fn held_gpu_allocation(&self, node: &str) -> ResourceAllocations {
+        self.held_gpus
+            .get(node)
+            .map(|ids| ResourceAllocations::from_device_ids("gpu", ids))
+            .unwrap_or_default()
+    }
+
     /// Whether `job` may use `node`; reservation rules already shaped who owns its handoff.
     pub fn handoff_allows(&self, job: &Job, node: &str) -> bool {
         self.preemption_handoffs
