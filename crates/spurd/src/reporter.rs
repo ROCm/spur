@@ -711,6 +711,27 @@ impl NodeReporter {
         .context("runtime recovery report failed")
     }
 
+    /// Kubeconfig for GPU sharing on a k0s worker, minted by a control-plane
+    /// node through the controller.
+    pub async fn gpu_sharing_kubeconfig(&self) -> anyhow::Result<String> {
+        let req = spur_proto::proto::GetGpuSharingKubeconfigRequest {
+            hostname: self.hostname.clone(),
+            node_token: read_recover(&self.node_token).clone(),
+        };
+        let response = self
+            .with_controller(move |mut client| async move {
+                client.get_gpu_sharing_kubeconfig(req).await
+            })
+            .await
+            .context("GPU sharing kubeconfig request failed")?;
+        Ok(response.kubeconfig)
+    }
+
+    /// Whether this node reports GPUs to the controller.
+    pub fn has_gpus(&self) -> bool {
+        self.snapshot_resources().total_gpus() > 0
+    }
+
     /// Periodic heartbeat loop.
     pub async fn heartbeat_loop(self: Arc<Self>) {
         let mut interval = heartbeat_interval();
