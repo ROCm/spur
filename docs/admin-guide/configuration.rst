@@ -263,6 +263,8 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
        controller ended or requeued, after which it is drained for an operator:
        the hold lasts this long, or the node's kill, cleanup, and epilog budget
        plus one heartbeat interval if that is longer. See :ref:`node-liveness`.
+       It is also the maximum age of the GPU hold report of a node that shares
+       its GPUs with Kubernetes (:doc:`/deployment/gpu-sharing`).
    * - ``health_tick_secs``
      - integer
      - ``30``
@@ -1584,7 +1586,8 @@ These control-plane mutations define cluster tenancy and require
 
 * partitions;
 * node state and labels — ``scontrol update NodeName=``, ``spur node drain``,
-  ``spur node remove``, ``scontrol delete NodeName=``;
+  ``spur node remove``, ``scontrol delete NodeName=``,
+  ``spur node gpu-sharing``;
 * ``scontrol reconfigure``;
 * admission tokens;
 * the k0s cluster manager.
@@ -3522,6 +3525,10 @@ systemd or k0s.
 This section is split across both daemons: the controller reads the network and
 control-plane fields at startup, while ``spurd`` reads the on-node fields at its
 own startup. Only ``allow_admin_kubeconfig`` is reloadable.
+
+GPU sharing with Kubernetes has no field in this section. You set it per node
+with ``spur k8s up --gpu-sharing-nodes`` or ``spur node gpu-sharing``. See
+:doc:`/deployment/gpu-sharing`.
 
 .. list-table::
    :header-rows: 1
