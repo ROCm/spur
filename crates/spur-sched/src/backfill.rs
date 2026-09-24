@@ -52,6 +52,10 @@ pub struct BackfillScheduler {
     cap_blocks: HashMap<JobId, PartitionCapBlock>,
 }
 
+/// How long a Kubernetes-held GPU counts as busy: a pod has no end time, so past
+/// every planning horizon the scheduler searches.
+const HELD_GPU_HORIZON: Duration = Duration::days(3650);
+
 /// Scheduler's future-slot plan: job -> (nodes held, projected start).
 pub type PlannedJobStarts = HashMap<JobId, (Vec<String>, chrono::DateTime<Utc>)>;
 
@@ -280,8 +284,14 @@ impl BackfillScheduler {
         self.init_timelines(cluster.nodes);
         let until = now + UNLIMITED_JOB_DURATION;
         for (index, node) in cluster.nodes.iter().enumerate() {
-            if !node.alloc_resources.is_empty() {
-                self.timelines[index].reserve(now, until, node.alloc_resources.clone());
+            let held = cluster.held_gpu_allocation(&node.name);
+            let mut running = node.alloc_resources.clone();
+            running.subtract(&held);
+            if !running.is_empty() {
+                self.timelines[index].reserve(now, until, running);
+            }
+            if held.has_devices() {
+                self.timelines[index].reserve(now, until, held);
             }
             if let Some(blocked) = node.layout_blocked_alloc() {
                 self.timelines[index].reserve(now, until, blocked);
@@ -847,6 +857,7 @@ impl BackfillScheduler {
                     preemption_handoffs: cluster.preemption_handoffs,
                     partition_node_usage: cluster.partition_node_usage,
                     script_placement_default: cluster.script_placement_default,
+                    held_gpus: cluster.held_gpus,
                 };
                 let mut floor = now;
                 loop {
@@ -1136,8 +1147,16 @@ impl BackfillScheduler {
                     .get(&node.name)
                     .copied()
                     .unwrap_or(now + Duration::hours(24));
-                if !node.alloc_resources.is_empty() {
-                    self.timelines[i].reserve(now, free_at, node.alloc_resources.clone());
+                let held = cluster.held_gpu_allocation(&node.name);
+                // A GPU both held and allocated (a conflict) must count once and
+                // stay busy after the Spur job ends.
+                let mut running = node.alloc_resources.clone();
+                running.subtract(&held);
+                if !running.is_empty() {
+                    self.timelines[i].reserve(now, free_at, running);
+                }
+                if held.has_devices() {
+                    self.timelines[i].reserve(now, now + HELD_GPU_HORIZON, held);
                 }
                 // Older-layout jobs on these GPUs' reserved CPUs end by
                 // busy_until at the latest, so a GPU job is planned, not refused.
@@ -2181,6 +2200,7 @@ mod tests {
             preemption_handoffs: &handoffs,
             partition_node_usage: &Default::default(),
             script_placement_default: Default::default(),
+            held_gpus: &Default::default(),
         };
         let mut scheduler = BackfillScheduler::new(100);
         assert!(!state.handoff_allows(&competitor, "node001"));
@@ -2205,6 +2225,7 @@ mod tests {
             preemption_handoffs: &owned(&[("node001", 1)]),
             partition_node_usage: &Default::default(),
             script_placement_default: Default::default(),
+            held_gpus: &Default::default(),
         };
         let mut scheduler = BackfillScheduler::new(100);
         assert!(state.listed_node_handed_off(&competitor, &NodePlacement::new(&competitor)));
@@ -2226,6 +2247,8 @@ mod tests {
     ) -> ClusterState<'a> {
         static NO_USAGE: std::sync::LazyLock<crate::partition_cap::PartitionNodeUsage> =
             std::sync::LazyLock::new(Default::default);
+        static NO_HOLDS: std::sync::LazyLock<HashMap<String, Vec<u64>>> =
+            std::sync::LazyLock::new(Default::default);
         ClusterState {
             fabric: None,
             nodes,
@@ -2236,6 +2259,7 @@ mod tests {
             preemption_handoffs: handoffs,
             partition_node_usage: &NO_USAGE,
             script_placement_default: Default::default(),
+            held_gpus: &NO_HOLDS,
         }
     }
 
@@ -2483,6 +2507,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2510,6 +2535,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2537,6 +2563,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2678,6 +2705,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2715,6 +2743,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2743,6 +2772,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2784,6 +2814,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2836,6 +2867,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2898,6 +2930,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -2944,6 +2977,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3005,6 +3039,7 @@ mod tests {
                 );
                 for available in [1, 2] {
                     let cluster = ClusterState {
+                        held_gpus: &Default::default(),
                         nodes: &nodes[..available],
                         partitions: &[],
                         reservations: &[],
@@ -3071,6 +3106,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3088,6 +3124,81 @@ mod tests {
         assert!(
             ids_a.is_disjoint(&ids_b),
             "GPU IDs overlap: {ids_a:?} vs {ids_b:?}"
+        );
+    }
+
+    fn schedule_with_holds(
+        pending: &[Job],
+        nodes: &[Node],
+        held_gpus: &HashMap<String, Vec<u64>>,
+    ) -> Vec<Assignment> {
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let cluster = ClusterState {
+            script_placement_default: Default::default(),
+            busy_until: &HashMap::new(),
+            fabric: None,
+            preemption_handoffs: &Default::default(),
+            partition_node_usage: &Default::default(),
+            held_gpus,
+            nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topology: None,
+        };
+        BackfillScheduler::new(100).schedule(pending, &cluster)
+    }
+
+    #[test]
+    fn held_gpus_are_never_picked() {
+        let nodes = vec![make_gpu_node(8)];
+        let held = HashMap::from([("gpu-node".to_string(), vec![0, 1, 2, 3, 4])]);
+
+        let assignments = schedule_with_holds(&[make_gpu_job(1, 3)], &nodes, &held);
+
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(
+            gpu_ids_from_assignment(&assignments[0]),
+            HashSet::from([5, 6, 7])
+        );
+    }
+
+    #[test]
+    fn a_gpu_job_waits_while_held_and_runs_after_release() {
+        let nodes = vec![make_gpu_node(8)];
+        let held = HashMap::from([("gpu-node".to_string(), (0..6).collect::<Vec<u64>>())]);
+        let pending = [make_gpu_job(1, 4)];
+
+        assert!(schedule_with_holds(&pending, &nodes, &held).is_empty());
+
+        let released = HashMap::from([("gpu-node".to_string(), vec![0, 1])]);
+        assert_eq!(schedule_with_holds(&pending, &nodes, &released).len(), 1);
+    }
+
+    #[test]
+    fn a_cpu_only_job_lands_on_a_node_with_every_gpu_held() {
+        let nodes = vec![make_gpu_node(8)];
+        let held = HashMap::from([("gpu-node".to_string(), (0..8).collect::<Vec<u64>>())]);
+
+        let assignments = schedule_with_holds(&[make_job(1, 1, 4)], &nodes, &held);
+
+        assert_eq!(assignments.len(), 1);
+    }
+
+    #[test]
+    fn a_gpu_both_held_and_allocated_stays_busy_once() {
+        let mut nodes = vec![make_gpu_node(8)];
+        nodes[0].alloc_resources = ResourceAllocations::from_device_ids("gpu", &[0, 1]);
+        let held = HashMap::from([("gpu-node".to_string(), vec![1, 2])]);
+
+        let assignments = schedule_with_holds(&[make_gpu_job(1, 5)], &nodes, &held);
+
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(
+            gpu_ids_from_assignment(&assignments[0]),
+            HashSet::from([3, 4, 5, 6, 7])
         );
     }
 
@@ -3145,6 +3256,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3173,6 +3285,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3205,6 +3318,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3232,6 +3346,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3273,6 +3388,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3320,6 +3436,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3350,6 +3467,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3384,6 +3502,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3422,6 +3541,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3470,6 +3590,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3510,6 +3631,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3561,6 +3683,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3613,6 +3736,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3675,6 +3799,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[reservation],
@@ -3715,6 +3840,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3758,6 +3884,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3793,6 +3920,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3829,6 +3957,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3892,6 +4021,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3919,6 +4049,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3948,6 +4079,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -3981,6 +4113,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4013,6 +4146,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4059,6 +4193,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4096,6 +4231,7 @@ mod tests {
                         ..Default::default()
                     }];
                     let cluster = ClusterState {
+                        held_gpus: &Default::default(),
                         nodes: &nodes,
                         partitions: &partitions,
                         reservations: &[],
@@ -4158,6 +4294,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4185,6 +4322,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4217,6 +4355,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4252,6 +4391,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4287,6 +4427,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
@@ -4329,6 +4470,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
@@ -4356,6 +4498,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4383,6 +4526,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4420,6 +4564,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4452,6 +4597,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4474,6 +4620,7 @@ mod tests {
         BackfillScheduler::new(100).schedule(
             std::slice::from_ref(job),
             &ClusterState {
+                held_gpus: &Default::default(),
                 fabric: None,
                 nodes,
                 partitions: &partitions,
@@ -4605,6 +4752,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4632,6 +4780,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4658,6 +4807,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4687,6 +4837,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4734,6 +4885,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4773,6 +4925,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4824,6 +4977,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4862,6 +5016,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -4965,6 +5120,7 @@ mod tests {
             ..Default::default()
         }];
         let cluster = ClusterState {
+            held_gpus: &Default::default(),
             fabric: None,
             busy_until,
             nodes,
@@ -5525,6 +5681,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -5554,6 +5711,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -5594,6 +5752,7 @@ mod tests {
                 preemption_handoffs: &std::collections::HashMap::new(),
                 busy_until: &std::collections::HashMap::new(),
                 partition_node_usage: &Default::default(),
+                held_gpus: &std::collections::HashMap::new(),
                 nodes: &nodes,
                 partitions: &partitions,
                 reservations: &[],
@@ -5639,6 +5798,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
@@ -5692,6 +5852,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
@@ -5731,6 +5892,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
@@ -5770,6 +5932,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
@@ -5812,6 +5975,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[future_reservation],
@@ -5856,6 +6020,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[future_reservation],
@@ -5908,6 +6073,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[reservation],
@@ -5969,6 +6135,7 @@ mod tests {
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &busy_until,
             partition_node_usage: &Default::default(),
+            held_gpus: &std::collections::HashMap::new(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[reservation],
@@ -6187,6 +6354,7 @@ mod tests {
             .map(|n| (n.name.clone(), Utc::now() + Duration::hours(2)))
             .collect();
         let state = ClusterState {
+            held_gpus: &Default::default(),
             fabric: None,
             nodes,
             partitions,
@@ -6267,6 +6435,7 @@ mod tests {
     fn cpu_only_job_too_big_for_the_general_pool_is_never_suitable() {
         let node = reserved_gpu_node(4, 2, 4);
         let state = ClusterState {
+            held_gpus: &Default::default(),
             fabric: None,
             nodes: std::slice::from_ref(&node),
             partitions: &[],
