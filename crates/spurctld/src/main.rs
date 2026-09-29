@@ -239,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
             cni: config.cluster.cni.clone(),
             control_plane_node: config.cluster.control_plane_node.clone(),
             provisioning_timeout,
+            kubelet_pulls: config.cluster.kubelet_pulls(),
         };
         let lifecycle_timeout = provisioning_timeout;
         let lifecycle_cluster = k8s_cluster.clone();

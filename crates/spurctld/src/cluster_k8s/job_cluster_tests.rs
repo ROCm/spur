@@ -28,6 +28,7 @@ fn net() -> ClusterNetworking {
         cni: "kuberouter".into(),
         control_plane_node: None,
         provisioning_timeout: Duration::from_secs(600),
+        kubelet_pulls: Default::default(),
     }
 }
 
