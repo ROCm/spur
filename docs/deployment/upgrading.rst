@@ -705,6 +705,18 @@ root and not writable by group or others; ``spurd`` logs a warning at startup wh
 not. If ``spurctld`` runs as an unprivileged user on the same node and shares that
 directory, move its state out first; see :ref:`spool root ownership <spool-root-ownership>`.
 
+GPU ranks in ``ROCR_VISIBLE_DEVICES``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A root ``spurd`` runs each job with a ``/dev/dri`` that holds only the job's own
+GPUs, and ROCr numbers the GPUs it can open from zero. ``ROCR_VISIBLE_DEVICES`` in
+such a job, its ``srun`` steps and its interactive sessions now holds the ranks of
+the job's GPUs (``0`` to *n*-1), not the node-wide ordinals. Before this, a job
+whose GPUs did not start at ordinal 0 saw only some of its GPUs, or none. A script
+that reads the variable to learn which GPUs it holds should read ``SPUR_JOB_GPUS``,
+which keeps the node-wide ordinals. An unprivileged ``spurd`` and container jobs
+are not affected.
+
 Reserved step IDs aligned to Slurm
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
