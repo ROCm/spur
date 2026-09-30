@@ -319,8 +319,12 @@ fn preferred_victims(
     let mut suitable = Vec::new();
     for (index, node) in state.nodes.iter().enumerate() {
         budget.spend(1)?;
+        // Eviction frees no GPU that a Kubernetes pod holds on a shared node.
+        let held = state.held_gpu_allocation(&node.name);
         if placement.matches_for_reservation(node, state.reservations, now)
-            && node.total_resources.can_satisfy(&required)
+            && node
+                .total_resources
+                .can_satisfy_with_allocated(&held, &required)
             && state.handoff_allows(request, &node.name)
         {
             suitable.push(index);
