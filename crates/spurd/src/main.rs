@@ -762,14 +762,19 @@ async fn main() -> anyhow::Result<()> {
         agent_service.set_block_file(block_file.clone());
     }
     // Before the stepd recovery below, whose teardown releases GPU placeholders.
-    if cluster_config.enabled {
+    let gpu_sharing = cluster_config.enabled.then(|| {
         // Stays inactive, with no Kubernetes client, until the controller marks the node shared.
         let gpu_sharing =
             spurd::gpu_sharing::GpuSharing::new(&hostname, agent_service.k0s(), &reporter);
         reporter.set_gpu_sharing(gpu_sharing.clone());
         tokio::spawn(gpu_sharing.clone().converge_loop());
-        tokio::spawn(gpu_sharing.placeholder_loop(agent_service.allocation_handle()));
-    }
+        tokio::spawn(
+            gpu_sharing
+                .clone()
+                .placeholder_loop(agent_service.allocation_handle()),
+        );
+        gpu_sharing
+    });
     // Give the reporter the live allocation so heartbeats carry each held job's
     // translated GPU stable_ids. Wired before the replay below records adopted
     // jobs; the OnceLock only shares the handle, so the ordering is immaterial.
@@ -784,6 +789,9 @@ async fn main() -> anyhow::Result<()> {
         .replay_adopted_allocations(&recovered_stepds, &startup.renamed)
         .await;
     agent_service.recover_launch_holds().await;
+    if let Some(gpu_sharing) = &gpu_sharing {
+        gpu_sharing.adopt_recovered(&*agent_service.allocation_handle().lock().await);
+    }
     // Replay has refilled the ledger, so blocked reserved CPUs can be counted;
     // report them now rather than a period late.
     reporter.request_heartbeat();
