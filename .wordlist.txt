@@ -144,6 +144,8 @@ injectable
 InternalIPs
 IPIP
 IPs
+ipsets
+iptables
 IPv
 jobid
 JobID
@@ -196,6 +198,7 @@ namespaces
 NaN
 NCCL
 NFS
+nftables
 NIC
 NICs
 NNodes
