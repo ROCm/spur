@@ -283,49 +283,91 @@ impl LeaderProxy {
         } else {
             format!("http://{}", addr)
         };
-        // Every dial to the leader (forwarding writes and reads, the uncached resend,
-        // and the capability probe) shares this, so it must not exceed the probe's own
-        // bound: a hung dial fails at that bound instead of hanging past it.
-        let connect_timeout =
-            std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
-        let endpoint = tonic::transport::Endpoint::from_shared(url)
-            .map_err(|e| Status::unavailable(format!("invalid leader endpoint: {e}")))?
-            .connect_timeout(connect_timeout);
-        Ok((leader_id, endpoint))
+        Ok((leader_id, leader_endpoint_at(url)?))
     }
 
     /// An open channel to the current leader, cached and shared across forwards.
     /// Forwarding drives the RPC over this with a codec (see [`PassthroughCodec`]);
     /// a typed client is not needed.
-    async fn get_leader_channel(&self) -> Result<tonic::transport::Channel, Status> {
+    async fn get_leader_channel(&self) -> Result<(u64, tonic::transport::Channel), Status> {
         let (leader_id, endpoint) = self.leader_endpoint()?;
 
-        let mut cached = self.cached_channel.lock().await;
-        if let Some((id, ref channel)) = *cached {
+        if let Some((id, ref channel)) = *self.cached_channel.lock().await {
             if id == leader_id {
-                return Ok(channel.clone());
+                return Ok((leader_id, channel.clone()));
             }
         }
 
-        let channel = endpoint
-            .connect()
-            .await
-            .map_err(|e| Status::unavailable(format!("cannot reach leader: {e}")))?;
-
-        *cached = Some((leader_id, channel.clone()));
-        Ok(channel)
+        // Not under the lock: a connect that runs to its timeout must not hold up
+        // the forwards that are waiting to drop a broken channel.
+        let channel = self.connect(leader_id, endpoint).await?;
+        *self.cached_channel.lock().await = Some((leader_id, channel.clone()));
+        Ok((leader_id, channel))
     }
 
     /// A fresh, uncached connection to the current leader, to resend a request the
     /// leader rejected as corrupted on the hop: a new connection sidesteps the stream
     /// path that mangled the body, and the shared channel stays up for other forwards.
-    async fn dial_leader(&self) -> Result<tonic::transport::Channel, Status> {
-        let (_, endpoint) = self.leader_endpoint()?;
-        endpoint
-            .connect()
-            .await
-            .map_err(|e| Status::unavailable(format!("cannot reach leader: {e}")))
+    async fn dial_leader(&self) -> Result<(u64, tonic::transport::Channel), Status> {
+        let (leader_id, endpoint) = self.leader_endpoint()?;
+        Ok((leader_id, self.connect(leader_id, endpoint).await?))
     }
+
+    fn addr(&self, leader_id: u64) -> &str {
+        self.client_addrs.get(&leader_id).map_or("", String::as_str)
+    }
+
+    async fn connect(
+        &self,
+        leader_id: u64,
+        endpoint: tonic::transport::Endpoint,
+    ) -> Result<tonic::transport::Channel, Status> {
+        // The alternate form prints the source chain; tonic's own message is only
+        // "transport error".
+        endpoint.connect().await.map_err(|e| {
+            Status::unavailable(format!(
+                "cannot reach leader {leader_id} at {}: {:#}",
+                self.addr(leader_id),
+                anyhow::Error::new(e)
+            ))
+        })
+    }
+
+    /// A transport error may mean the leader is gone, so the next forward must
+    /// reconnect and resolve its address again. An answer from the leader keeps the
+    /// channel.
+    async fn release_after(&self, leader_id: u64, status: &Status) {
+        if !spur_proto::controller_rpc_retryable(status) {
+            return;
+        }
+        warn!(
+            "forward to leader {leader_id} at {} failed: {status}",
+            self.addr(leader_id)
+        );
+        let mut cached = self.cached_channel.lock().await;
+        if matches!(*cached, Some((id, _)) if id == leader_id) {
+            *cached = None;
+        }
+    }
+}
+
+// A restarted leader Pod keeps its id but not its IP, so a dead connection would hold
+// a forward for minutes. No request bound: a forwarded RunStep lasts as long as the step.
+const LEADER_KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const LEADER_KEEP_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn leader_endpoint_at(url: String) -> Result<tonic::transport::Endpoint, Status> {
+    // Every dial to the leader (forwarding writes and reads, the uncached resend,
+    // and the capability probe) shares this, so it must not exceed the probe's own
+    // bound: a hung dial fails at that bound instead of hanging past it.
+    let connect_timeout =
+        std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
+    Ok(tonic::transport::Endpoint::from_shared(url)
+        .map_err(|e| Status::unavailable(format!("invalid leader endpoint: {e}")))?
+        .connect_timeout(connect_timeout)
+        .http2_keep_alive_interval(LEADER_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(LEADER_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true))
 }
 
 const STEP_REAWAIT_ATTEMPTS: u32 = 30;
@@ -798,8 +840,8 @@ impl ControllerService {
         if Self::is_already_forwarded(&request) {
             return Err(self.not_leader_status());
         }
-        let channel = match self.leader_proxy.get_leader_channel().await {
-            Ok(channel) => channel,
+        let leader = match self.leader_proxy.get_leader_channel().await {
+            Ok(leader) => leader,
             Err(e) => {
                 warn!("failed to forward to leader: {e}");
                 return Err(self.not_leader_status());
@@ -813,7 +855,7 @@ impl ControllerService {
             .get::<spur_core::auth::Identity>()
             .cloned();
         self.send_to_leader(
-            channel,
+            leader,
             request.metadata(),
             request.get_ref(),
             identity,
@@ -826,7 +868,7 @@ impl ControllerService {
     /// through [`PassthroughCodec`].
     async fn send_to_leader<Resp>(
         &self,
-        channel: tonic::transport::Channel,
+        leader: (u64, tonic::transport::Channel),
         orig_meta: &tonic::metadata::MetadataMap,
         message: &impl prost::Message,
         identity: Option<spur_core::auth::Identity>,
@@ -850,7 +892,7 @@ impl ControllerService {
         // may be post-propose, so it is returned as-is. The metadata — and its
         // envelope nonce — is rebuilt each attempt, or the leader's replay cache
         // would reject the retry as a duplicate.
-        let mut channel = channel;
+        let (mut leader_id, mut channel) = leader;
         let mut attempt = 0u8;
         loop {
             let meta = Self::forwarded_metadata_for(orig_meta, identity.as_ref(), digest, path)?;
@@ -858,13 +900,19 @@ impl ControllerService {
             let mut grpc = tonic::client::Grpc::new(channel.clone())
                 .max_decoding_message_size(spur_proto::MAX_GRPC_MESSAGE_SIZE)
                 .max_encoding_message_size(spur_proto::MAX_GRPC_REQUEST_SIZE);
-            grpc.ready()
-                .await
-                .map_err(|e| Status::unavailable(format!("leader connection not ready: {e}")))?;
-            match grpc
-                .unary(fwd, rpc_path.clone(), PassthroughCodec::<Resp>::new())
-                .await
-            {
+            let result = match grpc.ready().await {
+                Ok(()) => {
+                    grpc.unary(fwd, rpc_path.clone(), PassthroughCodec::<Resp>::new())
+                        .await
+                }
+                Err(e) => Err(Status::unavailable(format!(
+                    "leader connection not ready: {e}"
+                ))),
+            };
+            if let Err(status) = &result {
+                self.leader_proxy.release_after(leader_id, status).await;
+            }
+            match result {
                 Err(status)
                     if status.code() == Code::DataLoss
                         && attempt == 0
@@ -873,7 +921,7 @@ impl ControllerService {
                             .contains(spur_core::native_peer::FORWARDED_INTEGRITY_FAILURE) =>
                 {
                     warn!("leader reported a corrupted forwarded body; retrying on a fresh connection");
-                    channel = self.leader_proxy.dial_leader().await?;
+                    (leader_id, channel) = self.leader_proxy.dial_leader().await?;
                     attempt += 1;
                 }
                 result => return result,
@@ -913,14 +961,12 @@ impl ControllerService {
     /// uses, marked already-forwarded so the far side (the leader, or a stale cached
     /// "leader" that has since lost the role) answers its own capabilities rather than
     /// forwarding again. The timeout wraps channel acquisition too, not just the ping
-    /// call: `get_leader_channel` has no bound of its own, so a dial that hangs (leader
-    /// gone unreachable mid-term) would otherwise block every other caller behind its
-    /// `cached_channel` mutex until the OS connect timeout, not this one.
+    /// call, so a dial to an unreachable leader cannot hold the probe past its bound.
     async fn leader_capabilities(&self) -> Result<Vec<String>, Status> {
         let timeout =
             std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
         let probe = async {
-            let channel = self.leader_proxy.get_leader_channel().await?;
+            let (_, channel) = self.leader_proxy.get_leader_channel().await?;
             let mut client = spur_proto::controller_client(channel);
             let mut request = Request::new(());
             *request.metadata_mut() = Self::forwarded_metadata();
@@ -1255,9 +1301,9 @@ impl ControllerService {
     {
         let payload = payload?;
         let path = path?;
-        let channel = self.leader_proxy.get_leader_channel().await.ok()?;
+        let leader = self.leader_proxy.get_leader_channel().await.ok()?;
         match self
-            .send_to_leader::<Resp>(channel, &meta, &payload, identity, &path)
+            .send_to_leader::<Resp>(leader, &meta, &payload, identity, &path)
             .await
         {
             Ok(resp) => Some(resp),
@@ -8124,6 +8170,79 @@ mod tests {
         let jobs = service.get_jobs(by_user).await.unwrap().into_inner().jobs;
         assert_eq!(jobs.len(), 1, "bob may filter to alice's jobs");
         assert_eq!(jobs[0].user, "alice");
+    }
+
+    /// A leader that accepts the connection but never answers, like a peer whose
+    /// Pod is gone, must fail the forward instead of holding it.
+    #[tokio::test]
+    async fn a_forward_to_a_silent_leader_fails_in_bounded_time() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (_conn, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let channel = leader_endpoint_at(url).unwrap().connect().await.unwrap();
+        // Paused only now: the clock jumps whenever the runtime idles, which would
+        // also expire the connect timeout before loopback I/O completes.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let err = spur_proto::proto::slurm_controller_client::SlurmControllerClient::new(channel)
+            .ping(())
+            .await
+            .unwrap_err();
+
+        assert!(spur_proto::controller_rpc_retryable(&err), "{err:?}");
+        assert!(
+            started.elapsed() <= LEADER_KEEP_ALIVE_INTERVAL * 2 + LEADER_KEEP_ALIVE_TIMEOUT,
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_forward_drops_the_leader_channel_and_an_answer_keeps_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut svc = test_service(&dir).await;
+        let gone = "127.0.0.1:1";
+        svc.leader_proxy =
+            LeaderProxy::new(svc.raft.clone(), BTreeMap::from([(1, gone.to_string())]));
+        let cache = svc.leader_proxy.cached_channel.clone();
+        let lazy = leader_endpoint_at(format!("http://{gone}"))
+            .unwrap()
+            .connect_lazy();
+
+        *cache.lock().await = Some((1, lazy.clone()));
+        svc.leader_proxy
+            .release_after(1, &Status::not_found("no such job"))
+            .await;
+        assert!(cache.lock().await.is_some(), "an answer keeps the channel");
+
+        let err = svc
+            .send_to_leader::<()>(
+                (1, lazy),
+                &tonic::metadata::MetadataMap::new(),
+                &(),
+                None,
+                "/slurm.SlurmController/Ping",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+        assert!(cache.lock().await.is_none(), "a transport error drops it");
+
+        let again = svc.leader_proxy.get_leader_channel().await.unwrap_err();
+        assert!(
+            again
+                .message()
+                .contains("cannot reach leader 1 at 127.0.0.1:1"),
+            "the next forward dials the leader again: {again:?}"
+        );
+        assert!(
+            again.message().contains("tcp connect error"),
+            "the log line names the cause, not only \"transport error\": {again:?}"
+        );
     }
 
     /// The write side of the contract: with no leader, writes must fail rather
