@@ -39,6 +39,7 @@ pub fn load_spur_config() -> SlurmConfig {
             health: Default::default(),
             spurd: Default::default(),
             salloc: Default::default(),
+            recovery: Default::default(),
         },
     }
 }

@@ -525,5 +525,6 @@ fn default_config() -> spur_core::config::SlurmConfig {
         health: Default::default(),
         spurd: Default::default(),
         salloc: Default::default(),
+        recovery: Default::default(),
     }
 }

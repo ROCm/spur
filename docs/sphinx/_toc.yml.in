@@ -26,6 +26,7 @@ subtrees:
               - file: admin-guide/partition-resource-limits
               - file: admin-guide/reservations
               - file: admin-guide/idle-fill-scheduling
+              - file: admin-guide/node-health-checks
               - file: admin-guide/dme-integration
               - file: admin-guide/karma-scoring
               - file: admin-guide/tres-billing-weights
