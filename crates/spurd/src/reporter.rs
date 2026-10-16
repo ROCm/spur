@@ -719,9 +719,9 @@ impl NodeReporter {
             node_token: read_recover(&self.node_token).clone(),
         };
         let response = self
-            .with_controller(
-                move |mut client| async move { client.get_gpu_sharing_kubeconfig(req).await },
-            )
+            .with_controller(move |mut client| async move {
+                client.get_gpu_sharing_kubeconfig(req).await
+            })
             .await
             .context("GPU sharing kubeconfig request failed")?;
         Ok(response.kubeconfig)
