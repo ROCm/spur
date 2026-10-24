@@ -263,6 +263,9 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
        controller ended or requeued, after which it is drained for an operator:
        the hold lasts this long, or the node's kill, cleanup, and epilog budget
        plus one heartbeat interval if that is longer. See :ref:`node-liveness`.
+       Set to ``0`` to never mark a node Down for missed heartbeats (like
+       Slurm's ``SlurmdTimeout=0``); silent nodes are still flagged
+       not-responding, and the 90-second fallback applies everywhere else.
    * - ``health_tick_secs``
      - integer
      - ``30``

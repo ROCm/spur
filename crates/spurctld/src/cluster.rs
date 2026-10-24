@@ -5334,7 +5334,7 @@ impl ClusterManager {
     pub fn fabric_view(&self, now: DateTime<Utc>) -> spur_core::fabric::FabricView {
         let config = self.config();
         let nodes = self.get_nodes();
-        let timeout = config.controller.heartbeat_timeout_secs.unwrap_or(90);
+        let timeout = config.controller.effective_heartbeat_timeout_secs();
         let definition = config
             .topology
             .as_ref()
@@ -7692,7 +7692,7 @@ impl ClusterManager {
                     &new_config.cluster_name,
                     &self.get_nodes(),
                     Utc::now(),
-                    new_config.controller.heartbeat_timeout_secs.unwrap_or(90),
+                    new_config.controller.effective_heartbeat_timeout_secs(),
                     false,
                 );
                 for notice in &view.notices {
@@ -45398,6 +45398,76 @@ state = "UP"
                 name: "back".into(),
                 old_state: NodeState::Down,
             }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_down_detection_keeps_a_stale_node_up_but_not_responding() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "stale", 4, 8000);
+        if let Some(node) = cm.nodes.write().get_mut("stale") {
+            node.last_heartbeat = Some(Utc::now() - chrono::Duration::seconds(9999));
+        }
+
+        cm.check_node_health(90, super::MarkDownPolicy::Only(HashSet::new()));
+        let node = cm.get_node("stale").unwrap();
+        assert_eq!(node.state, NodeState::Idle);
+        assert!(node.not_responding);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_down_detection_still_recovers_a_down_node() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        if let Some(node) = cm.nodes.write().get_mut("n1") {
+            node.last_heartbeat = Some(Utc::now() - chrono::Duration::seconds(9999));
+        }
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        assert_eq!(cm.get_node("n1").unwrap().state, NodeState::Down);
+
+        if let Some(node) = cm.nodes.write().get_mut("n1") {
+            node.last_heartbeat = Some(Utc::now());
+        }
+        cm.check_node_health(90, super::MarkDownPolicy::Only(HashSet::new()));
+        let node = cm.get_node("n1").unwrap();
+        assert_eq!(node.state, NodeState::Idle);
+        assert!(!node.not_responding);
+    }
+
+    #[test]
+    fn health_300s_default_does_not_mark_200s_stale() {
+        let node = make_health_node(
+            "n1",
+            NodeState::Idle,
+            false,
+            Some(Utc::now() - chrono::Duration::seconds(200)),
+        );
+        let actions = super::evaluate_node_health(&[&node], Utc::now(), 300);
+        assert!(
+            actions.is_empty(),
+            "200s stale with 300s timeout must not be marked Down"
+        );
+    }
+
+    #[test]
+    fn health_300s_default_marks_400s_stale() {
+        let node = make_health_node(
+            "n1",
+            NodeState::Idle,
+            false,
+            Some(Utc::now() - chrono::Duration::seconds(400)),
+        );
+        let actions = super::evaluate_node_health(&[&node], Utc::now(), 300);
+        assert_eq!(
+            actions,
+            vec![super::HealthAction::MarkDown {
+                name: "n1".into(),
+                old_state: NodeState::Idle,
+                admin_locked: false,
+            }],
+            "400s stale with 300s timeout must be marked Down"
         );
     }
 

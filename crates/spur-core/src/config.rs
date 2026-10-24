@@ -376,6 +376,7 @@ pub struct ControllerConfig {
     /// whose agent still answers is kept; one that fails two checks a health
     /// pass apart is marked Down. Defaults to 90 when absent. Also the
     /// shortest recovery hold before a node still reporting ended jobs is drained.
+    /// 0 disables marking Down; everything else then uses the 90s default.
     #[serde(default)]
     pub heartbeat_timeout_secs: Option<u64>,
 
@@ -587,9 +588,18 @@ impl Default for ControllerConfig {
 }
 
 impl ControllerConfig {
+    /// Staleness window for not-responding, recovery holds, and fabric freshness.
+    /// 0 only disables marking Down, so it falls back to the default here.
     pub fn effective_heartbeat_timeout_secs(&self) -> u64 {
-        self.heartbeat_timeout_secs
-            .unwrap_or(DEFAULT_HEARTBEAT_TIMEOUT_SECS)
+        match self.heartbeat_timeout_secs {
+            None | Some(0) => DEFAULT_HEARTBEAT_TIMEOUT_SECS,
+            Some(secs) => secs,
+        }
+    }
+
+    /// False when `heartbeat_timeout_secs = 0` (like Slurm's `SlurmdTimeout=0`).
+    pub fn down_detection_enabled(&self) -> bool {
+        self.heartbeat_timeout_secs != Some(0)
     }
 
     /// A warning when a shutdown drain can outlast agent heartbeats: the draining controller
@@ -2759,14 +2769,6 @@ impl SlurmConfig {
         if self.controller.health_tick_secs == 0 {
             return Err(ConfigError::InvalidValue {
                 field: "controller.health_tick_secs".into(),
-                value: "0 (must be at least 1)".into(),
-            });
-        }
-        // Zero makes every heartbeat instantly stale, so every node would be
-        // flagged not responding and take no new work.
-        if self.controller.heartbeat_timeout_secs == Some(0) {
-            return Err(ConfigError::InvalidValue {
-                field: "controller.heartbeat_timeout_secs".into(),
                 value: "0 (must be at least 1)".into(),
             });
         }
@@ -6347,18 +6349,18 @@ heartbeat_timeout_secs = 120
     }
 
     #[test]
-    fn controller_config_rejects_a_zero_heartbeat_timeout() {
-        let err = SlurmConfig::load_from_str(
+    fn controller_config_zero_heartbeat_timeout_disables_detection() {
+        let config = SlurmConfig::load_from_str(
             "cluster_name = \"test\"\n[controller]\nheartbeat_timeout_secs = 0\n",
         )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("controller.heartbeat_timeout_secs"),
-            "unexpected error: {err}"
+        .unwrap();
+        assert_eq!(config.controller.heartbeat_timeout_secs, Some(0));
+        assert!(!config.controller.down_detection_enabled());
+        assert_eq!(
+            config.controller.effective_heartbeat_timeout_secs(),
+            DEFAULT_HEARTBEAT_TIMEOUT_SECS
         );
 
-        // Absent stays absent: only an explicit 0 is rejected.
         let config = SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap();
         assert_eq!(config.controller.heartbeat_timeout_secs, None);
     }
