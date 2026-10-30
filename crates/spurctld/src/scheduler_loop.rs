@@ -1775,6 +1775,8 @@ async fn try_preempt_with_handoffs<'j>(
         .iter()
         .filter(|j| preemptor_awaiting_release(j).is_some())
         .collect();
+    // A victim's pod keeps its GPUs after the victim ends, until the pod stops.
+    let preempted_pods = cluster.nodes_of_preempted_pods();
 
     for pending in unscheduled {
         let preemptor = *pending;
@@ -1799,6 +1801,9 @@ async fn try_preempt_with_handoffs<'j>(
                 waiting_on_release = true;
                 break;
             }
+        }
+        if let Some(pods) = preempted_pods.get(&pending.job_id) {
+            waiting_on_release |= prepared.scope().contains_any(pods, budget)?;
         }
         if waiting_on_release {
             continue;
