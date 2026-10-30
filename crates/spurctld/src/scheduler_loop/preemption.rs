@@ -319,7 +319,8 @@ fn preferred_victims(
     let mut suitable = Vec::new();
     for (index, node) in state.nodes.iter().enumerate() {
         budget.spend(1)?;
-        // Eviction frees no GPU that a Kubernetes pod holds on a shared node.
+        // Eviction frees a pod GPU on a shared node only while the owner job of
+        // the pod holds it.
         let held = state.held_gpu_allocation(&node.name);
         if placement.matches_for_reservation(node, state.reservations, now)
             && node
