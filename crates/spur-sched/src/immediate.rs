@@ -308,6 +308,18 @@ impl PlacementScope {
                 .any(|node| self.nodes.contains(node)),
         )
     }
+
+    /// Whether any of `names` is in scope, charged like `overlaps`.
+    pub fn contains_any(&self, names: &[String], budget: &mut SearchBudget) -> Option<bool> {
+        if names.len() > MAX_NODES {
+            return Some(false);
+        }
+        let work = names.iter().try_fold(0usize, |work, node| {
+            work.checked_add(node.len().checked_add(1)?)
+        })?;
+        budget.spend(work)?;
+        Some(names.iter().any(|node| self.nodes.contains(node)))
+    }
 }
 
 pub struct PlacementRequest {
