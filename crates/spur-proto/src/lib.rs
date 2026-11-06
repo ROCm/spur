@@ -513,6 +513,33 @@ mod tests {
     }
 
     #[test]
+    fn gpu_sharing_fields_use_their_assigned_tags() {
+        use prost::Message;
+        let sharing = crate::proto::HeartbeatResponse {
+            gpu_sharing: true,
+            ..Default::default()
+        };
+        assert_eq!(sharing.encode_to_vec(), [0x10, 0x01]);
+
+        let report = crate::proto::HeartbeatRequest {
+            gpu_holds: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(report.encode_to_vec(), [0x6A, 0x00]);
+
+        let shared = crate::proto::NodeInfo {
+            gpu_sharing: true,
+            ..Default::default()
+        };
+        assert_eq!(shared.encode_to_vec(), [0xB0, 0x04, 0x01]);
+        let holds = crate::proto::NodeInfo {
+            gpu_holds: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(holds.encode_to_vec(), [0xBA, 0x04, 0x00]);
+    }
+
+    #[test]
     fn numa_node_presence_is_on_the_wire() {
         use prost::Message;
         let known = crate::proto::CoreInfo {
