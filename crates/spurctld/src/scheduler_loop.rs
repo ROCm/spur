@@ -2996,6 +2996,7 @@ fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
         memory_per_gpu_mb: s.memory_per_gpu_mb.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(s.script_placement),
         k8s: s.k8s.as_ref().map(crate::server::k8s_spec_to_proto),
+        share_with: s.share.entries(),
     }
 }
 
@@ -3291,6 +3292,7 @@ async fn dispatch_to_agent(
         script_placement: ScriptPlacement::to_wire(spec.script_placement),
         // The agent runs the job's script; the controller alone drives the cluster.
         k8s: None,
+        share_with: spec.share.entries(),
     };
 
     let response = client
@@ -9604,6 +9606,7 @@ pub(crate) mod tests {
                 exit_code: None,
                 pty: false,
                 job_shell: false,
+                joined_by: None,
             })
             .unwrap();
             cm.node_complete(job_id, "n1", 0, 0, attempt).unwrap();
