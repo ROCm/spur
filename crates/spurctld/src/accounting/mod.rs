@@ -368,17 +368,7 @@ fn merge_admin_level(map: &mut HashMap<String, String>, user: &str, level: &str)
 
 /// Load association defaults, the full user→account membership set, and
 /// per-association resource limits backing the controller's `AssociationCache`.
-pub async fn association_maps(
-    pool: &PgPool,
-) -> anyhow::Result<(
-    HashMap<(String, String), String>,
-    HashMap<String, String>,
-    HashSet<(String, String)>,
-    HashMap<(String, String), AccountLimits>,
-    HashMap<(String, String), HashSet<String>>,
-    HashMap<String, String>,
-    HashSet<(String, String)>,
-)> {
+pub async fn association_maps(pool: &PgPool) -> anyhow::Result<crate::association_cache::Snapshot> {
     let users = db::list_users(pool, None, None).await?;
 
     let mut default_qos = HashMap::new();
@@ -418,8 +408,13 @@ pub async fn association_maps(
         })
         .collect();
 
-    let parent_of: HashMap<String, String> = db::list_accounts(pool)
-        .await?
+    let accounts = db::list_accounts(pool).await?;
+    // No account allow-list map: list_users already folds it into allowed_qos.
+    let account_default_qos: HashMap<String, String> = accounts
+        .iter()
+        .filter_map(|a| a.default_qos.clone().map(|dq| (a.name.clone(), dq)))
+        .collect();
+    let parent_of: HashMap<String, String> = accounts
         .into_iter()
         .filter_map(|account| {
             account
@@ -432,7 +427,7 @@ pub async fn association_maps(
     let coordinators =
         crate::association_cache::with_sub_accounts(db::list_coordinators(pool).await?, &parent_of);
 
-    Ok((
+    Ok(crate::association_cache::Snapshot {
         default_qos,
         default_account,
         memberships,
@@ -440,7 +435,9 @@ pub async fn association_maps(
         allowed_qos,
         admin_level,
         coordinators,
-    ))
+        account_default_qos,
+        loaded: true,
+    })
 }
 
 fn account_limits_from_record(r: db::AssociationRecord) -> AccountLimits {
