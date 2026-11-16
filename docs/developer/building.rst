@@ -266,13 +266,15 @@ Startup spool cleanup
 
 ``test_startup_spool_cleanup.py`` runs a rootful ``spurd`` with real cgroups on the first
 configured native-host node, so that node needs cgroup v2 and ``sudo`` access.
-Each case plants orphaned job spools, restarts the agent, and checks that confirmed
-orphans are removed while pending jobs, held spools, mounts, symlinks, and populated
-cgroups are kept.
+Each case plants orphaned job spools or container root filesystems, restarts the
+agent, and checks that confirmed orphans are removed while pending jobs, held
+spools, mounts, symlinks, and populated cgroups are kept. Container tests also
+check that orphan root filesystems are unmounted and deleted after the agent serves.
 
 The test writes to the node's real ``/var/spool/spur`` and ``/sys/fs/cgroup/spur`` and
-starts the controller at job id 1000. Pre-existing ``job<N>`` directories below
-that id can be treated as absent and deleted if no local owner protects them.
+starts the controller at job id 1000. Pre-existing ``job<N>`` or
+``containers/job_<N>`` directories below that id can be treated as absent and
+deleted if no local owner protects them.
 Run it only on disposable nodes.
 
 .. code-block:: bash

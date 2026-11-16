@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Startup cleanup of orphaned job spools (rootful agent, real cgroups).
+"""Startup cleanup of orphaned job spools and container rootfs (rootful agent, real cgroups).
 Plants dirs under the real /var/spool/spur as root, so the nodes must be disposable."""
 
 import json
@@ -49,7 +49,8 @@ def repair_leftovers(cluster):
         f"if [ -d {MOVED_SPOOL} ] && [ ! -e {SPOOL} ]; then mv {MOVED_SPOOL} {SPOOL}; fi; "
         f"if [ -d {SPOOL} ] && [ -d {MOVED_SPOOL} ]; then rm -rf --one-file-system {MOVED_SPOOL}; fi; "
         f"rm -rf --one-file-system {OUTSIDE} /var/spool/nhe2e-alias; "
-        + "; ".join(scrub(f"{SPOOL}/job{job_id}") for job_id in (ABSENT, 502, 503)),
+        + "; ".join(scrub(f"{SPOOL}/job{job_id}") for job_id in (ABSENT, 502, 503))
+        + f"; {scrub(f'{CONTAINERS}/job_502')}",
     )
 
 
@@ -461,3 +462,43 @@ def test_deep_spool_is_kept_without_aborting_daemon_startup(host):
     assert host.exists(orphan), log
     assert not host.exists(shallow), log
     assert "kept job spool: deeper than the traversal limit" in log, log
+
+
+def make_rootfs(host, base):
+    host.root(f"mkdir -p {base}/usr/lib && echo image > {base}/usr/lib/site.py")
+    host.root(f"ln -s usr/lib {base}/lib && ln -s {OUTSIDE} {base}/host")
+    host.cleanup_later(f"rm -rf --one-file-system {base}")
+    return base
+
+
+def test_orphan_container_rootfs_is_unmounted_and_removed_after_serving(host):
+    cluster = host.cluster
+    host.root(f"mkdir -p {CONTAINERS} {OUTSIDE} && chmod 755 {CONTAINERS} && echo host > {OUTSIDE}/sentinel")
+    host.cleanup_later(f"rm -rf --one-file-system {OUTSIDE}")
+    extracted = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+    overlay = f"{CONTAINERS}/job_502"
+    host.root(f"mkdir -p {overlay}/lower {overlay}/upper {overlay}/work {overlay}/merged")
+    upper = f"{overlay}/upper"
+    host.cleanup_later(f"rm -rf --one-file-system {overlay}")
+    host.cleanup_later(f"umount {upper} 2>/dev/null || umount -l {upper} 2>/dev/null; true")
+    host.root(f"mount -t tmpfs tmpfs {upper}")
+    first_step = make_rootfs(host, f"{CONTAINERS}/step_{ABSENT}_0")
+    decoy = make_rootfs(host, f"{CONTAINERS}/job_0{ABSENT}")
+    named = make_rootfs(host, f"{CONTAINERS}/my-image")
+    never_issued = make_rootfs(host, f"{CONTAINERS}/job_{NEVER_ISSUED}")
+    log = host.restart()
+    assert "queued orphan container rootfs for background deletion" in log, log
+    finished = "background container rootfs cleanup finished"
+    wait_until(lambda: finished in cluster.spurd_log(0), 120, 1, "rootfs deletion")
+    log = cluster.spurd_log(0)
+    assert deleted(log, "container rootfs", 502), log
+    assert deleted(log, "container rootfs", ABSENT), log
+    assert log.index("agent gRPC server listening") < log.index("deleting orphan container rootfs"), log
+    assert not host.exists(extracted)
+    assert not host.exists(first_step)
+    assert not host.exists(overlay)
+    assert host.exists(decoy)
+    assert host.root(f"grep -c ' {overlay}/upper ' /proc/self/mountinfo || true").strip() == "0"
+    assert host.read(f"{named}/usr/lib/site.py") == "image\n"
+    assert host.read(f"{never_issued}/usr/lib/site.py") == "image\n"
+    assert host.read(f"{OUTSIDE}/sentinel") == "host\n"
