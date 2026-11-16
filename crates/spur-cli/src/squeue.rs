@@ -272,6 +272,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             qos: args.qos.unwrap_or_default(),
             reservation: args.reservation.unwrap_or_default(),
             k8s_only: plan.k8s_only,
+            ..Default::default()
         })
         .await
         .context("failed to get jobs")?;
