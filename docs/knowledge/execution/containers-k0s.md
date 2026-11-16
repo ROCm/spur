@@ -17,7 +17,9 @@ a controller-driven k0s layer whose k0s process is owned by systemd, not by
   a named container, or an overlay failure falls back to `unsquashfs`
   extraction.
 - Named containers reuse an existing rootfs directory across jobs. Unnamed
-  ones are torn down after the job (`cleanup_rootfs`).
+  ones are torn down after the job (`cleanup_rootfs`); crash leftovers are
+  reclaimed by spurd's startup orphan pass. See the job execution notes for
+  ownership checks and background deletion.
 - `mksquashfs` (import) and `unsquashfs` (extraction) both come from
   `squashfs-tools`; a missing tool fails with an install hint.
 
