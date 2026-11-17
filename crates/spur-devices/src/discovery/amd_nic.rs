@@ -14,7 +14,7 @@ use crate::sysfs::{char_device_node, read_numa_node, read_sysfs_string, under_ro
 const PENSANDO_VENDOR: &str = "0x1dd8";
 const IONIC_DRIVER: &str = "ionic";
 const POLLARA_TYPE: &str = "pollara400";
-const RDMA_CM: &str = "/dev/infiniband/rdma_cm";
+pub(crate) const RDMA_CM: &str = "/dev/infiniband/rdma_cm";
 
 /// PCI device id to CDI kind, matching the AMD network device plugin.
 fn kind_of(device: &str) -> Option<&'static str> {

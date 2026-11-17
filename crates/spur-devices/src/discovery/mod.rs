@@ -12,6 +12,7 @@ use crate::cdi::spec::CdiSpec;
 
 pub use amd_gpu::discover_gpu_cdi;
 pub(crate) use amd_gpu::kfd_nodes_by_render_minor;
+pub(crate) use amd_nic::RDMA_CM;
 
 /// Every device kind discovered on this host, one CDI spec per kind present.
 pub fn discover_all_cdi() -> Vec<CdiSpec> {
