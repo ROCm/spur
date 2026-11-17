@@ -103,4 +103,12 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 
 ## Testing
 
+- Startup spool cleanup requires an authoritative controller response; absence
+  is confirmed only below `next_job_id`. See the orphan cleanup section in
+  `docs/knowledge/execution/job-execution.md` for startup ordering and safeguards.
+- Spool and cgroup roots are fixed paths: independent clusters on one host can
+  remove each other's leftovers. Native-host E2E runs need disposable nodes.
+- Reading other processes during startup cleanup needs `CAP_SYS_PTRACE`;
+  uncertain process inventories retain the batch.
+
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
