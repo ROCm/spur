@@ -20,6 +20,11 @@ Accounting migrations, bring-up, and outage semantics are in `docs/knowledge/acc
 
 ## Leader forwarding
 
+- Strict `GetJobs` reads (`require_authoritative`) fail closed: forwarding, quorum
+  confirmation, and applied-state catch-up must succeed before `authoritative` is set.
+  Ordinary reads keep their local fallback; missing-job visibility is independent
+  of freshness and requires `unrestricted_visibility` plus `next_job_id`.
+
 - Read RPCs are forwarded too, unless the request is already forwarded (prevents bounce loops).
 - `Ping` is answered locally, but its `capabilities` are the leader's list intersected with this controller's, failing closed to none if no leader answers. This stops a client passing a capability check on a follower during a leader-last upgrade while the leader drops fields it does not know.
 - The capability probe is bounded by `LEADER_CAPABILITY_PROBE_TIMEOUT_SECS` including channel acquisition: `get_leader_channel()` holds the `cached_channel` mutex across `Endpoint::connect()`, so an unbounded dial would jam every forwarded RPC. The leader `Endpoint` `connect_timeout` reuses that constant and must not exceed it.
