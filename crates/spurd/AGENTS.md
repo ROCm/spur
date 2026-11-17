@@ -223,4 +223,12 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   descriptor's `cgroup_path` under `<tmp>`, calls `with_runtime_state_dir`, and keeps a numbered
   step of the job tracked: with the job's last session gone it reaps the job's cgroup under the
   real cgroup root, which no descriptor field redirects.
+- Startup spool cleanup requires an authoritative controller response; absence
+  is confirmed only below `next_job_id`. See the orphan cleanup section in
+  `docs/knowledge/execution/job-execution.md` for startup ordering and safeguards.
+- Spool and cgroup roots are fixed paths: independent clusters on one host can
+  remove each other's leftovers. Native-host E2E runs need disposable nodes.
+- Reading other processes during startup cleanup needs `CAP_SYS_PTRACE`;
+  uncertain process inventories retain the batch.
+
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
