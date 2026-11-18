@@ -1446,8 +1446,13 @@ as before:
    [cgroup]
    constrain_rdma_devices = false
 
+A job that uses NCCL or RCCL may not fail at all: when it cannot open the
+verbs device, NCCL and RCCL can silently fall back to TCP sockets, which is
+much slower. Check job logs on NIC nodes after the upgrade.
+
 Other nodes are not affected. Jobs already running when ``spurd`` is upgraded
-keep the access they started with.
+keep the access they started with, so until they end they can still reach
+NICs the scheduler now allocates to new jobs.
 
 Generic device inventory
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1527,7 +1532,12 @@ Node inventory now lists every allocatable device, of every kind, in
   rewrites a running job's state, which it does when GPU ids change, the job's
   NICs and its RDMA restriction are dropped from it: after rolling forward,
   other jobs can still be allocated those NICs and the job's later steps can
-  open every RDMA device. Upgrade in the opposite order: controllers first.
+  open every RDMA device. After the controllers are rolled back, restart each
+  older agent once: an agent that registered with an upgraded controller lost
+  its count-only pools of any kind that controller hands out by device (such
+  as ``vnic``), and the older controller only sees them again once the agent
+  registers with it. Until then, jobs that request those pools pend.
+  Upgrade in the opposite order: controllers first.
 * **No longer used.** The ``spur.amd.com/gpu-link`` Kubernetes node label and
   the ``links`` field of ``[[devices.gres]]`` are accepted but have no effect;
   both only fed ``peer_gpus`` and ``link_type``. The
