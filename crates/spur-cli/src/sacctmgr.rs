@@ -74,8 +74,7 @@ const SACCTMGR_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// entity's fields in that one page.
 const ADD_FIELDS_HELP: &str = "\
 Fields (key=value), by entity:
-  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres,
-            defaultqos, qos
+  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres, qos, defaultqos
   user      name, account, defaultaccount, adminlevel, defaultqos, qos,
             maxrunningjobs, maxsubmitjobs, grpsubmit, maxtresperjob, grptres, maxwall
   qos       name, description, priority, preemptmode, preempt, preemptexempttime,
@@ -90,8 +89,7 @@ Fields (key=value), by entity:
 /// immediately-preemptable).
 const MODIFY_FIELDS_HELP: &str = "\
 Fields (key=value), by entity:
-  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres,
-            defaultqos, qos
+  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres, qos, defaultqos
   user      name, account, defaultaccount, adminlevel, defaultqos, qos,
             maxrunningjobs, maxsubmitjobs, grpsubmit, maxtresperjob, grptres, maxwall
   qos       name, description, priority, preemptmode, preempt, preemptexempttime,
@@ -104,7 +102,9 @@ Note: clearpreemptexempttime=1 clears a QOS preempt-exempt override back to NULL
 This differs from preemptexempttime=0, which sets an explicit zero exemption.
 cleargracetime=1 likewise resets a QOS GraceTime to unset (inherit the
 partition's), unlike gracetime=0, which means no grace. It takes a boolean
-value (1/yes/true or 0/no/false) and cannot be combined with gracetime=.";
+value (1/yes/true or 0/no/false) and cannot be combined with gracetime=.
+qos=a,b replaces the allow-list. qos+=a adds a name and qos-=a removes one,
+keeping whatever was inherited. qos= with nothing after it inherits again.";
 
 /// `key=value` selectors `delete` accepts, per entity. Distinct from the write
 /// fields: delete only *selects* what to remove, and advertising a write field
@@ -253,6 +253,8 @@ const USER_KEYS: &[&str] = &[
     "adminlevel",
     "defaultqos",
     "qos",
+    "qos+",
+    "qos-",
     "maxrunningjobs",
     "maxjobs",
     "maxsubmitjobs",
@@ -281,6 +283,9 @@ const ACCOUNT_KEYS: &[&str] = &[
     "rawusage",
     "defaultqos",
     "qos",
+    "qos+",
+    "qos-",
+    "defaultqos",
 ];
 
 /// Selectors `delete account` / `delete qos` accept: the entity name only.
@@ -452,8 +457,17 @@ fn build_add_user_request(
         .cloned()
         .unwrap_or_else(|| "none".into());
     let default_qos = p.get("defaultqos").cloned().unwrap_or_default();
-    let allowed_qos = p.get("qos").cloned().unwrap_or_default();
-    check_default_in_allow_list(Some(&default_qos), Some(&allowed_qos))?;
+    let allowed_qos = qos_assignment(p)?.unwrap_or_default();
+    if assignment_is_exact(&allowed_qos)
+        && !default_qos.is_empty()
+        && !allowed_qos.is_empty()
+        && !allowed_qos
+            .split(',')
+            .map(str::trim)
+            .any(|q| q == default_qos)
+    {
+        bail!("defaultqos={default_qos} must be included in qos={allowed_qos}");
+    }
     // An unset numeric limit sends INFINITE (clear/no-limit) on `add`; a literal
     // 0 would mean "block all" under the sentinel semantics.
     let no_limit = spur_core::accounting::INFINITE;
@@ -527,9 +541,8 @@ async fn add(entity: &str, params: &[String], addr: &str) -> Result<()> {
                 .transpose()?
                 .unwrap_or(spur_core::accounting::INFINITE);
             let grp_tres = p.get("grptres").cloned().unwrap_or_default();
-            let qos = p.get("qos").cloned();
+            let qos = qos_assignment(&p)?;
             let default_qos = p.get("defaultqos").cloned();
-            check_default_in_allow_list(default_qos.as_deref(), qos.as_deref())?;
 
             let mut client = connect(addr).await?;
             client
@@ -543,6 +556,7 @@ async fn add(entity: &str, params: &[String], addr: &str) -> Result<()> {
                     grp_tres: Some(grp_tres),
                     default_qos: default_qos.clone(),
                     allowed_qos: qos.clone(),
+                    default_qos,
                 })
                 .await
                 .context("CreateAccount RPC failed")?;
@@ -805,16 +819,54 @@ async fn delete(entity: &str, params: &[String], addr: &str) -> Result<()> {
     }
 }
 
-/// Client-side twin of the server check, for an earlier error; both sides
-/// must be restated and nonempty for it to apply.
-fn check_default_in_allow_list(default_qos: Option<&str>, allowed_qos: Option<&str>) -> Result<()> {
-    let (Some(dq), Some(list)) = (default_qos.map(str::trim), allowed_qos) else {
-        return Ok(());
-    };
-    if dq.is_empty() || list.trim().is_empty() || list.split(',').any(|q| q.trim() == dq) {
-        return Ok(());
+/// `qos=a,b` replaces the list. `qos+=a` and `qos-=b` become `+a,-b`, which
+/// the controller applies on top of whatever is already inherited. An empty
+/// `qos=` clears the local edit so the parent list is used again.
+fn qos_assignment(p: &std::collections::HashMap<String, String>) -> Result<Option<String>> {
+    let assign = p.get("qos");
+    let add = p.get("qos+");
+    let remove = p.get("qos-");
+    if assign.is_some() && (add.is_some() || remove.is_some()) {
+        bail!("qos= replaces the list; qos+= and qos-= change it. Use one or the other");
     }
-    bail!("defaultqos={dq} must be included in qos={list}")
+    if let Some(list) = assign {
+        return Ok(Some(list.clone()));
+    }
+    if add.is_none() && remove.is_none() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    if let Some(list) = add {
+        push_qos_ops(&mut parts, list, '+')?;
+    }
+    if let Some(list) = remove {
+        push_qos_ops(&mut parts, list, '-')?;
+    }
+    Ok(Some(parts.join(",")))
+}
+
+fn push_qos_ops(parts: &mut Vec<String>, list: &str, op: char) -> Result<()> {
+    let names: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        bail!("qos{op}= needs a QOS name");
+    }
+    for name in names {
+        parts.push(format!("{op}{name}"));
+    }
+    Ok(())
+}
+
+/// A `qos+=` / `qos-=` value is not the whole list, so it cannot be checked
+/// against defaultqos here. An exact `qos=` list can.
+fn assignment_is_exact(list: &str) -> bool {
+    !list
+        .split(',')
+        .map(str::trim)
+        .any(|token| token.starts_with('+') || token.starts_with('-'))
 }
 
 /// Build a partial-patch `CreateAccountRequest` for `modify account`: a field
@@ -845,8 +897,8 @@ fn build_modify_account_request(
             .map(|(k, v)| parse_limit(k, v))
             .transpose()?,
         grp_tres: p.get("grptres").cloned(),
-        default_qos,
-        allowed_qos,
+        allowed_qos: qos_assignment(p)?,
+        default_qos: p.get("defaultqos").cloned(),
     })
 }
 
@@ -1036,8 +1088,16 @@ fn build_modify_user_request(
         .clone();
     let account = resolve_user_account(p)?;
     let default_qos = p.get("defaultqos").cloned();
-    let allowed_qos = p.get("qos").cloned();
-    check_default_in_allow_list(default_qos.as_deref(), allowed_qos.as_deref())?;
+    let allowed_qos = qos_assignment(p)?;
+    if let (Some(dq), Some(list)) = (default_qos.as_deref(), allowed_qos.as_deref()) {
+        if assignment_is_exact(list)
+            && !dq.is_empty()
+            && !list.is_empty()
+            && !list.split(',').map(str::trim).any(|q| q == dq)
+        {
+            bail!("defaultqos={dq} must be included in qos={list}");
+        }
+    }
     Ok(AddUserRequest {
         user,
         is_default: p.get("defaultaccount").map(|da| da == &account),
@@ -2669,6 +2729,9 @@ mod tests {
             "maxjobs",
             "grptres",
             "qos",
+            "qos+",
+            "qos-",
+            "defaultqos",
         ];
         for field in parsed_fields {
             let p = parse_params(&["name=acct".into(), format!("{field}=1")]);
@@ -2883,49 +2946,26 @@ mod tests {
     }
 
     #[test]
-    fn build_modify_account_request_accepts_defaultqos() {
+    fn build_modify_account_request_adds_and_removes_qos_names() {
         let p = parse_params(&[
             "name=physics".into(),
-            "defaultqos=normal".into(),
-            "qos=normal,burst".into(),
+            "set".into(),
+            "qos+=expedite".into(),
+            "qos-=standby".into(),
         ]);
         let req = build_modify_account_request(&p).unwrap();
-        assert_eq!(req.default_qos, Some("normal".into()));
-        assert_eq!(req.allowed_qos, Some("normal,burst".into()));
+        assert_eq!(req.allowed_qos.as_deref(), Some("+expedite,-standby"));
     }
 
     #[test]
-    fn build_modify_account_request_rejects_defaultqos_not_in_allowlist() {
+    fn build_modify_account_request_rejects_mixing_qos_forms() {
         let p = parse_params(&[
             "name=physics".into(),
-            "defaultqos=highprio".into(),
-            "qos=normal,burst".into(),
+            "qos=burst".into(),
+            "qos+=expedite".into(),
         ]);
-        let err = build_modify_account_request(&p).unwrap_err().to_string();
-        assert!(
-            err.contains("must be included in qos"),
-            "expected validation error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn build_modify_account_request_allows_clearing_allowlist_with_default() {
-        let p = parse_params(&[
-            "name=physics".into(),
-            "defaultqos=normal".into(),
-            "qos=".into(),
-        ]);
-        let req = build_modify_account_request(&p).unwrap();
-        assert_eq!(req.default_qos, Some("normal".into()));
-        assert_eq!(req.allowed_qos, Some(String::new()));
-    }
-
-    #[test]
-    fn build_modify_account_request_defaultqos_alone_is_valid() {
-        let p = parse_params(&["name=physics".into(), "defaultqos=normal".into()]);
-        let req = build_modify_account_request(&p).unwrap();
-        assert_eq!(req.default_qos, Some("normal".into()));
-        assert_eq!(req.allowed_qos, None);
+        let err = build_modify_account_request(&p).unwrap_err();
+        assert!(err.to_string().contains("one or the other"), "{err}");
     }
 
     #[test]
@@ -3554,6 +3594,7 @@ mod tests {
             grp_tres: "node=4,cpu=256".into(),
             default_qos: String::new(),
             allowed_qos: String::new(),
+            default_qos: String::new(),
         }
     }
 

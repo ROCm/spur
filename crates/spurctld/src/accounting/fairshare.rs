@@ -215,6 +215,7 @@ mod tests {
             grp_tres: None,
             default_qos: None,
             allowed_qos: None,
+            default_qos: None,
         }
     }
 
@@ -637,6 +638,7 @@ mod tests {
             grp_tres: None,
             default_qos: None,
             allowed_qos: None,
+            default_qos: None,
         }];
         let mut user_weights = HashMap::new();
         user_weights.insert(("alice".into(), "research".into()), 1);
@@ -691,6 +693,7 @@ mod tests {
             grp_tres: None,
             default_qos: None,
             allowed_qos: None,
+            default_qos: None,
         }];
         let mut user_weights = HashMap::new();
         user_weights.insert(("alice".into(), "research".into()), 1);
