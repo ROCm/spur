@@ -556,7 +556,7 @@ async fn add(entity: &str, params: &[String], addr: &str) -> Result<()> {
                     grp_tres: Some(grp_tres),
                     default_qos: default_qos.clone(),
                     allowed_qos: qos.clone(),
-                    default_qos,
+                    default_qos: default_qos.clone(),
                 })
                 .await
                 .context("CreateAccount RPC failed")?;
@@ -574,6 +574,9 @@ async fn add(entity: &str, params: &[String], addr: &str) -> Result<()> {
             }
             if let Some(q) = qos.as_deref().filter(|q| !q.is_empty()) {
                 println!("  QOS        = {q}");
+            }
+            if let Some(q) = default_qos.as_deref().filter(|q| !q.is_empty()) {
+                println!("  DefQOS     = {q}");
             }
             println!(" Account added.");
             Ok(())
