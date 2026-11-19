@@ -20,6 +20,10 @@ not here.
 - `sacct -a`/`--allusers` is accepted. The default already shows every job the
   caller may read, so `-a` only matters against `-u`; the last of `-a`/`-u`
   wins, as in Slurm.
+- `sacct --format` fails on a name Slurm does not know either
+  (`parse_named_format_strict`), but a Slurm field Spur lacks
+  (`SLURM_ONLY_FORMAT_FIELDS`) prints `N/A`, so Slurm scripts keep their column
+  positions. `sacctmgr` still uses the lenient parser, which drops unknown names.
 - `--gres` is last-wins, not cumulative (`overrides_with`), matching Slurm:
   commas within one value expand, a second `--gres` replaces the first.
 - Only one GPU request form may be set: `--gpus`, `--gpus-per-node`,
