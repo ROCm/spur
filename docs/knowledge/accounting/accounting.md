@@ -65,6 +65,31 @@ in `docs/admin-guide/accounting.rst`; this page covers what that page does not.
 - `TresRecord::parse` rejects unknown types and unit-suffixed values
   (`mem=1G`) instead of silently dropping them.
 
+## QOS lists and defaults
+
+Implemented in `spurctld/src/accounting/qos_level.rs`. An `allowed_qos` cell
+stores an edit, not the evaluated list: NULL inherits, `a,b` replaces
+(`QosLevel::Exact`), and `+a,-b` adds and removes on top of the parent
+(`QosLevel::Adjust`). `evaluate_accounts` folds the edits from the root down
+the `parent_account` chain, and `effective_user` applies the user's edit last.
+The top of the tree is "every QOS" (`EffectiveQos::unrestricted`), so a removal
+with no list above starts from every existing QOS name (`list_qos_names`) and
+an add there leaves access open. An exact list left empty by `-` or by QOS
+deletion inherits again. `default_qos` is the user's own, else the nearest
+account's.
+
+Writes validate after the change, inside the write's transaction:
+`check_default_qos_access` (in `grpc.rs`) refuses an `add`/`modify` of an
+account or user that leaves the account or one of its users with a default off
+their evaluated list (`defaults_without_access`). Deleting a QOS calls
+`strip_qos_references`, which drops the name from every edit and clears
+defaults naming it.
+
+At submit, `apply_default_qos` (`cluster.rs`) resolves a job with no `--qos` to
+the first of: the default when permitted, the only existing QOS on the list,
+then `accounting.default_qos` when permitted. With a list and none of these, the
+job is rejected; with no list, only `require_qos` rejects it.
+
 ## QOS enforcement points
 
 1. **Submit gate** (`check_qos_submit_limits`): submit-count limits always deny,
