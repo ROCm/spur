@@ -106,8 +106,10 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 ## Testing
 
 - Startup rootfs cleanup shares spool eligibility and ownership checks, but
-  unmounts confirmed orphan root filesystems before serving and deletes them
-  in the background. Dropping `RootfsCleanup` stops deletion at agent exit.
+  unmounts and renames confirmed orphan root filesystems into owner-only
+  `spur:trash` under the job lock before serving, freeing the original path for
+  relaunch. Background deletion runs without that lock; dropping `RootfsCleanup`
+  stops it at agent exit and the next startup resumes leftover trash.
 - A process root or a bind mount in any readable process mount namespace
   protects a rootfs; unreadable namespace inventories retain the batch.
 
