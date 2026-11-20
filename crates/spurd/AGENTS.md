@@ -27,6 +27,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
+- Cancel teardown and its controller report run together in a detached task, so
+  dropping the CancelJob RPC cannot interrupt cleanup or lose the report.
 - Jobs run as process-group leaders; signals go to the whole group (`killpg`), not just the
   tracked PID.
 - `AllocationOnly` (a companion node's slice with no user code) must NOT be PID-namespaced:
