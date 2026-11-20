@@ -27,6 +27,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
+- Cancel teardown and its controller report run together in a detached task, so
+  dropping the CancelJob RPC cannot interrupt cleanup or lose the report.
 - Signal routing. The tracked process is sometimes a *launcher*, not the workload:
   `unshare` (rootful batch script, standalone `srun`), `nsenter` (a step joining its
   job), or a container's waiting parent (any agent); `TrackedProcess::of_launch`
