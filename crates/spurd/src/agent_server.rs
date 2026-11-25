@@ -1047,6 +1047,21 @@ fn older_run_cgroups(
     Ok(paths)
 }
 
+/// The order a graceful stop tells supervisors to stop in: the job's lifetime
+/// owner last, since it waits for the other steps and its clock must not start
+/// before they have been told.
+fn owners_last(
+    mut runtimes: Vec<crate::stepd::StepdDescriptor>,
+) -> Vec<crate::stepd::StepdDescriptor> {
+    runtimes.sort_by_key(|descriptor| {
+        (
+            spur_core::step::owns_job_lifetime(descriptor.step_id),
+            descriptor.step_id,
+        )
+    });
+    runtimes
+}
+
 /// Fencing can stop a supervisor before its completion push reaches the agent,
 /// so pending callers still need an outcome when the workload is gone.
 async fn settle_fenced_session(
@@ -2526,7 +2541,9 @@ pub(crate) fn monitor_recovered_stepds(
                             false
                         }
                     };
-                let exit = if inactive {
+                // A supervisor that has seen its workload exit may still be holding
+                // for sibling steps or running the epilog; it reports when it is done.
+                let exit = if inactive && !store.is_tearing_down(descriptor) {
                     match durable_runtime_exit(&store, descriptor) {
                         Ok(exit) => exit,
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -11982,7 +11999,11 @@ impl AgentService {
             .await;
             return;
         };
-        let runtimes = stepds_for_attempt(&*self.stepds.lock().await, job_id, run_attempt);
+        let runtimes = owners_last(stepds_for_attempt(
+            &*self.stepds.lock().await,
+            job_id,
+            run_attempt,
+        ));
         // Any stepd — including a terminal placeholder or a container step,
         // neither of which own the job's lifetime — can still wedge or die,
         // so all of them need the active-fencing/force-reclaim safety net.
@@ -24835,6 +24856,174 @@ mod tests {
             finish_recording_stepd(&batch, batch_server).await,
             vec![sigterm_request()]
         );
+    }
+
+    #[test]
+    fn a_graceful_stop_tells_the_lifetime_owner_last() {
+        let descriptor = |step_id| {
+            crate::stepd::StepdDescriptor::new(
+                9,
+                1,
+                step_id,
+                0,
+                0,
+                std::path::PathBuf::new(),
+                std::path::PathBuf::new(),
+            )
+        };
+        let shuffled = vec![
+            descriptor(spur_core::step::STEP_BATCH),
+            descriptor(2),
+            descriptor(spur_core::step::STEP_EXTERN),
+            descriptor(0),
+        ];
+        let order: Vec<_> = owners_last(shuffled)
+            .iter()
+            .map(|descriptor| descriptor.step_id)
+            .collect();
+        let first_owner = order
+            .iter()
+            .position(|step| spur_core::step::owns_job_lifetime(*step))
+            .expect("an owner");
+        assert_eq!(&order[..first_owner], &[0, 2]);
+        assert!(order[first_owner..]
+            .iter()
+            .all(|step| spur_core::step::owns_job_lifetime(*step)));
+    }
+
+    /// A supervisor whose workload has exited but which has not reported: it
+    /// answers every query as inactive and counts them.
+    fn serve_exited_stepd(
+        listener: tokio::net::UnixListener,
+        descriptor: crate::stepd::StepdDescriptor,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = queries.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) =
+                    crate::stepd::accept_hello(&listener, &descriptor, &descriptor.capability)
+                        .await
+                else {
+                    continue;
+                };
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                if BufReader::new(reader).read_line(&mut line).await.is_err() {
+                    continue;
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let state = crate::stepd::StepdResponse::State {
+                    job_id: descriptor.job_id,
+                    run_attempt: descriptor.run_attempt,
+                    step_id: descriptor.step_id,
+                    active: false,
+                    exit_code: Some(0),
+                    signal: Some(0),
+                    job_pid: 0,
+                    cgroup_path: String::new(),
+                };
+                let reply = serde_json::to_string(&state).expect("encode state");
+                let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        queries
+    }
+
+    async fn wait_for_queries(queries: &std::sync::atomic::AtomicUsize, at_least: usize) {
+        for _ in 0..1_000 {
+            if queries.load(std::sync::atomic::Ordering::SeqCst) >= at_least {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the monitor never queried the supervisor {at_least} times");
+    }
+
+    #[tokio::test]
+    async fn the_recovered_monitor_leaves_an_owner_that_is_still_holding_for_its_steps() {
+        let _unbounded = crate::stepd::UnboundedRequests::new();
+        let root = tempfile::tempdir().expect("state dir");
+        let mut svc = test_agent();
+        svc.stepd_state_dir = root.path().to_path_buf();
+        let store = crate::stepd::StepdStore::new(root.path());
+        let job_id = 920;
+        let cgroup = root.path().join("cgroups").join("job_920_1");
+        std::fs::create_dir_all(&cgroup).expect("job cgroup");
+        std::fs::write(cgroup.join("cgroup.kill"), "").expect("kill file");
+        std::fs::write(cgroup.join("cgroup.events"), "populated 1\n").expect("events");
+
+        let pid = std::process::id();
+        let session_dir = store.session_dir(job_id, 1, spur_core::step::STEP_BATCH);
+        let mut descriptor = crate::stepd::StepdDescriptor::new(
+            job_id,
+            1,
+            spur_core::step::STEP_BATCH,
+            pid,
+            crate::stepd::process_start_ticks(pid).unwrap_or(0),
+            session_dir.join("runtime.sock"),
+            cgroup.clone(),
+        );
+        descriptor.capability = "hold-test".into();
+        store.publish(&descriptor).expect("publish descriptor");
+        let listener =
+            tokio::net::UnixListener::bind(&descriptor.socket_path).expect("bind supervisor");
+        let queries = serve_exited_stepd(listener, descriptor.clone());
+        store
+            .obligations(job_id, 1, spur_core::step::STEP_BATCH)
+            .append(&crate::stepd::StepdObligation::ExitObserved {
+                exit_code: 0,
+                signal: 0,
+                synthesized: false,
+            })
+            .expect("record exit");
+        svc.stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor.clone());
+        let mut tracked = TrackedJob::allocation_only(None);
+        tracked.run_attempt = 1;
+        svc.insert_test_job(job_id, tracked).await;
+
+        svc.monitor_recovered_stepds(std::slice::from_ref(&descriptor));
+        // Two answered queries mean a whole pass has run over the holding owner.
+        wait_for_queries(&queries, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert!(
+            svc.stepds
+                .lock()
+                .await
+                .contains_key(&stepd_key(&descriptor)),
+            "an owner holding for its steps is not settled"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cgroup.join("cgroup.kill")).expect("kill file"),
+            "",
+            "the job cgroup is not reaped under the owner's steps"
+        );
+
+        store
+            .obligations(job_id, 1, spur_core::step::STEP_BATCH)
+            .append(&crate::stepd::StepdObligation::EpilogCompleted {
+                failed: false,
+                supervisor_lost: false,
+            })
+            .expect("record epilog");
+        for _ in 0..1_000 {
+            if !svc
+                .stepds
+                .lock()
+                .await
+                .contains_key(&stepd_key(&descriptor))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("an owner that finished its teardown is settled normally");
     }
 
     #[tokio::test(start_paused = true)]

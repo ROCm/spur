@@ -356,10 +356,12 @@ pub(crate) fn populated_sibling_steps(own_leaf: &Path) -> io::Result<Vec<PathBuf
     };
     let mut populated = Vec::new();
     for entry in entries {
-        let entry = entry?;
+        // One bad entry says nothing about the others, so it is skipped alone.
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
         let is_step = entry.file_name().to_string_lossy().starts_with("step_");
-        if !is_step || path == own_leaf || !entry.file_type()?.is_dir() {
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_step || path == own_leaf || !is_dir {
             continue;
         }
         if cgroup_populated(&path).unwrap_or(false) {
@@ -550,6 +552,26 @@ mod tests {
         assert!(populated_sibling_steps(&job.join("step_batch"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn a_bad_entry_beside_a_populated_sibling_does_not_hide_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job_with_leaves(
+            dir.path(),
+            &[
+                ("step_batch", "populated 1\n"),
+                ("step_0", "populated 1\n"),
+                ("step_1", "populated 1\n"),
+                ("step_2", "garbage\n"),
+            ],
+        );
+        fs::remove_file(job.join("step_1").join("cgroup.events")).unwrap();
+        fs::write(job.join("step_file"), "").unwrap();
+        assert_eq!(
+            populated_sibling_steps(&job.join("step_batch")).unwrap(),
+            vec![job.join("step_0")]
+        );
     }
 
     #[test]

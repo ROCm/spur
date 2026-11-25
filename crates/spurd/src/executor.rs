@@ -1302,7 +1302,7 @@ pub(crate) fn cgroup_path_for(cgroup_root: &Path, job_id: JobId, run_attempt: u3
 /// A step's leaf under its job. cgroup v2 forbids processes in a node that has
 /// children with controllers enabled, so limits live on the job and every
 /// step's processes live one level down — the shape Slurm uses.
-fn step_cgroup_path_for(
+pub(crate) fn step_cgroup_path_for(
     cgroup_root: &Path,
     job_id: JobId,
     run_attempt: u32,

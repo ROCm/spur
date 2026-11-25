@@ -326,22 +326,26 @@ obligation log (`obligations.jsonl`):
 1. `ExitObserved { exit_code, signal }` -- recorded before cleanup so a crash
    in the epilog does not erase the exit status. If the cgroup shows
    `oom_kill > 0`, the signal gets the `OOM_SIGNAL_FLAG` bit.
-2. A job-lifetime owner being stopped waits for the job's other steps to end
-   (`hold_for_siblings`, under a `Cleanup` lease), up to the kill wait from
-   `Shutdown { kill_wait_secs }` plus `SIBLING_KILL_MARGIN` (5 s), so each
-   step keeps its own kill wait; nothing job-level runs, and the agent is not
-   notified, before that.
-2a. TaskEpilog runs as the job user inside the (still-live) step cgroup.
-3. Cgroup cleanup (`cleanup_cgroup` -- recursive SIGKILL + rmdir).
-4. Container rootfs cleanup.
-5. Job spool cleanup.
-6. Node epilog (`[hooks] epilog`) runs as root.
-7. SPANK `TaskExit` + `JobEpilog` hooks.
-8. `EpilogCompleted { failed }`.
-9. `StepdCompleted` notification sent to the agent over the Unix socket at
+2. A job-lifetime owner being stopped holds here until the job's other steps
+   on the node have ended, so each keeps its own kill wait (details in
+   [`crates/spur-stepd/AGENTS.md`](../../../crates/spur-stepd/AGENTS.md),
+   "Teardown sequence"). Nothing job-level runs, and the agent is not notified,
+   before the hold ends. A node's worst case from SIGTERM to its report is
+   `kill_wait + SIBLING_KILL_MARGIN_SECS + cleanup_timeout_secs + epilog ceiling`
+   (`SlurmConfig::complete_wait_floor_secs`, which `scheduler.complete_wait_secs`
+   should exceed); with an unknown kill wait the hold shares the cleanup timeout,
+   so it is `kill_wait + cleanup_timeout_secs + epilog ceiling`.
+3. TaskEpilog runs as the job user inside the (still-live) step cgroup.
+4. Cgroup cleanup (`cleanup_cgroup` -- recursive SIGKILL + rmdir).
+5. Container rootfs cleanup.
+6. Job spool cleanup.
+7. Node epilog (`[hooks] epilog`) runs as root.
+8. SPANK `TaskExit` + `JobEpilog` hooks.
+9. `EpilogCompleted { failed }`.
+10. `StepdCompleted` notification sent to the agent over the Unix socket at
    `<state_dir>/runtime/agent.sock`.
-10. `CompletionAcknowledged` -- the agent forwarded the exit to the controller.
-11. `ResourcesReleased` -- the agent released the allocation.
+11. `CompletionAcknowledged` -- the agent forwarded the exit to the controller.
+12. `ResourcesReleased` -- the agent released the allocation.
 
 Obligations are appended to the JSONL log after their actions complete. On
 recovery, `replay_unacknowledged_stepd_completions` scans the log and retries

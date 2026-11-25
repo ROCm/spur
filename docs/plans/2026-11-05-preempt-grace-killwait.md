@@ -193,7 +193,7 @@ The heartbeat re-cancel interval (`is_reclaimable`, `cancel_reclaim_grace`) scal
 job got. Backfill estimates for running jobs add `timeout_kill_wait_secs`. The requeue hold is
 `max(2 x interval + 3, kill_wait_secs)` (`requeue_hold_secs`). The reclaim cool-down follows
 `kill_wait_secs`. `complete_wait_secs` should exceed the larger wait plus
-`[cgroup] cleanup_timeout_secs` (`SlurmConfig::complete_wait_floor_secs`); the controller logs a
+`SIBLING_KILL_MARGIN_SECS` (5 s), `[cgroup] cleanup_timeout_secs` (`SlurmConfig::complete_wait_floor_secs`); the controller logs a
 warning at load and reconfigure when it does not (`complete_wait_too_short`) but never rejects the config, so deployed
 configurations keep loading.
 

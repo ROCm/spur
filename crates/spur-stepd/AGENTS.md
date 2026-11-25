@@ -156,26 +156,33 @@ After the workload exits:
 
 1. Read `memory.events` for OOM detection (sets `OOM_SIGNAL_FLAG`)
 2. Record `ExitObserved` obligation (before any cleanup)
-2a. A job-lifetime owner (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress
-   (a `Shutdown` arrived) holds here until no other step of the job attempt is
-   running (`hold_for_siblings`), still serving control. It grants a
-   `TeardownPhase::Cleanup` lease first, covering the bound (the stop's
-   `kill_wait_secs` + `SIBLING_KILL_MARGIN` (5 s), else `cleanup_timeout_secs`,
-   counted from the first `Shutdown`), and on expiry logs the leaves and tears
-   down over them. A numbered step, or an owner whose workload ended on its own,
-   never waits. Siblings are the populated `step_*` leaves of the job cgroup
-   (`cgroup_cleanup::populated_sibling_steps`), or, when the job has no cgroup on
-   the node, live sessions of the attempt with no recorded exit
-3. Run `TaskEpilog` hook as the job user inside the step cgroup
-4. Stop PMIx server if running
-5. Clean up cgroup (step cgroup, then job cgroup if this step owns the lifetime)
-6. Clean up container rootfs (unmount overlay before removal)
-7. Clean up job spool directory
-8. Run `EpilogSlurmd` hook
-9. Run SPANK `TaskExit` and `JobEpilog` hooks
-10. Record `EpilogCompleted` obligation
-11. Notify spurd via `agent.sock`
-12. Record `CompletionAcknowledged` obligation if spurd acks
+3. Hold for sibling steps (`hold_for_siblings`): only a job-lifetime owner
+   (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress (a `Shutdown` arrived)
+   waits, until no other step of the job attempt runs; a numbered step, or an
+   owner whose workload ended on its own, never does. It grants a
+   `TeardownPhase::Cleanup` lease first, keeps serving control, and reports
+   `QueryState` as it does after any exit. The bound runs from the first
+   `Shutdown`: its `kill_wait_secs` + `SIBLING_KILL_MARGIN`
+   (`spur_core::config::SIBLING_KILL_MARGIN_SECS`), else `cleanup_timeout_secs`;
+   on expiry it logs the leaves and tears down over them. With an unknown kill
+   wait the hold and the cleanup in step 6 share one `cleanup_timeout_secs`
+   (`Stepd::reap_budget_secs`, least `MIN_REAP_BUDGET_SECS`). Siblings are the
+   populated `step_*` leaves of the job cgroup other than its own
+   (`cgroup_cleanup::populated_sibling_steps`), or, with no job cgroup on the
+   node, live sessions of the attempt with no recorded exit
+   (`StepdStore::running_sibling_sessions`). The agent does not settle a live
+   supervisor between `ExitObserved` and `EpilogCompleted`
+   (`StepdStore::is_tearing_down`); it acts on its notification or its death.
+4. Run `TaskEpilog` hook as the job user inside the step cgroup
+5. Stop PMIx server if running
+6. Clean up cgroup (step cgroup, then job cgroup if this step owns the lifetime)
+7. Clean up container rootfs (unmount overlay before removal)
+8. Clean up job spool directory
+9. Run `EpilogSlurmd` hook
+10. Run SPANK `TaskExit` and `JobEpilog` hooks
+11. Record `EpilogCompleted` obligation
+12. Notify spurd via `agent.sock`
+13. Record `CompletionAcknowledged` obligation if spurd acks
 
 ### Obligation state machine
 

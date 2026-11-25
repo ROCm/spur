@@ -786,9 +786,11 @@ struct StopRequest {
     kill_wait: Option<std::time::Duration>,
 }
 
-/// Slack past the agent's kill wait for its SIGKILL to land and the killed
-/// leaves to empty before the owner gives up waiting and reaps them itself.
-const SIBLING_KILL_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
+const SIBLING_KILL_MARGIN: std::time::Duration =
+    std::time::Duration::from_secs(spur_core::config::SIBLING_KILL_MARGIN_SECS as u64);
+
+/// The least a reap gets after a hold that used up an unknown kill wait's budget.
+const MIN_REAP_BUDGET_SECS: u32 = 5;
 
 // A Stepd supervises exactly one step's process tree; each PTY or srun step
 // runs under its own Stepd, not a slot in this one.
@@ -966,6 +968,20 @@ impl Stepd {
             None => std::time::Duration::from_secs(cleanup_timeout_secs.into()),
         };
         Some(bound.saturating_sub(stop.at.elapsed()))
+    }
+
+    /// The reap's time budget after a hold of `held`. With a known kill wait the
+    /// hold is paid for by the controller's floor; with an unknown one the hold
+    /// and the reap share one cleanup timeout.
+    fn reap_budget_secs(&self, cleanup_timeout_secs: u32, held: std::time::Duration) -> u32 {
+        let unknown_kill_wait = self.stop.get().is_some_and(|stop| stop.kill_wait.is_none());
+        if !unknown_kill_wait {
+            return cleanup_timeout_secs;
+        }
+        let held_secs = u32::try_from(held.as_secs()).unwrap_or(u32::MAX);
+        cleanup_timeout_secs
+            .saturating_sub(held_secs)
+            .max(MIN_REAP_BUDGET_SECS.min(cleanup_timeout_secs))
     }
 
     pub async fn poll_completion(&self) -> io::Result<()> {
@@ -2232,6 +2248,7 @@ impl SiblingProbe {
     /// one (cgroups off, or no delegation) is tracked by its sessions instead.
     fn for_owner(
         store: &StepdStore,
+        cgroup_root: &Path,
         job_id: u32,
         run_attempt: u32,
         step_id: spur_core::step::StepId,
@@ -2242,7 +2259,9 @@ impl SiblingProbe {
                 path.to_path_buf()
             }
             Some(path) => path.join(spur_core::step::step_dir_name(step_id)),
-            None => crate::executor::expected_step_cgroup_path(job_id, run_attempt, step_id),
+            None => {
+                crate::executor::step_cgroup_path_for(cgroup_root, job_id, run_attempt, step_id)
+            }
         };
         if own_leaf.parent().is_some_and(Path::is_dir) {
             return Self::Cgroup { own_leaf };
@@ -2278,9 +2297,10 @@ impl SiblingProbe {
                         .collect()
                 }),
         };
+        // An unreadable job is not a drained one: keep waiting, bounded by the stop.
         found.unwrap_or_else(|error| {
             tracing::warn!(%error, "cannot tell whether sibling steps are still running");
-            Vec::new()
+            vec!["(sibling steps unreadable)".to_string()]
         })
     }
 }
@@ -2578,6 +2598,12 @@ const STEPD_USAGE: &str = "usage: spurstepd <state-dir> <job-id> <attempt> <laun
      Per-step supervisor. spurd spawns this; it is not meant to be run by hand.";
 
 pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
+    supervise_process(args, Path::new(crate::executor::CGROUP_ROOT)).await
+}
+
+/// `cgroup_root` is where the job's cgroup tree is looked up when this supervisor
+/// holds none of its own.
+async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Result<i32> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{STEPD_USAGE}");
         return Ok(0);
@@ -2811,7 +2837,7 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
     let cgroup = session.cgroup().await.or(recorded_cgroup);
     let cleanup_store = store.cleanup_store();
     let cleanup_lease_dir = session_dir.clone();
-    let teardown = |cgroup: Option<PathBuf>| async move {
+    let teardown = |cgroup: Option<PathBuf>, reap_budget_secs: u32| async move {
         // TaskEpilog runs as the job user inside the step cgroup before it is
         // reaped; the extern/allocation step runs no task hooks.
         if step_id != spur_core::step::STEP_EXTERN {
@@ -2839,7 +2865,7 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
                 run_attempt,
                 step_id,
                 owned.to_path_buf(),
-                cleanup_timeout_secs,
+                reap_budget_secs,
             )?;
             // An already-empty cgroup is finished inside `prepare`.
             if !cleanup_store.prepare(&pending)? {
@@ -2875,7 +2901,7 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
     };
     if let Err(error) = result {
         let _ = std::fs::remove_file(&socket_path);
-        teardown(cgroup).await?;
+        teardown(cgroup, cleanup_timeout_secs).await?;
         record_launch_failure(&session_dir, &stderr_path, fail_uid, fail_gid, &error);
         return Err(error.into());
     }
@@ -2899,10 +2925,19 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
         signal,
         synthesized: false,
     })?;
-    let probe = SiblingProbe::for_owner(&store, job_id, run_attempt, step_id, cgroup.as_deref());
+    let probe = SiblingProbe::for_owner(
+        &store,
+        cgroup_root,
+        job_id,
+        run_attempt,
+        step_id,
+        cgroup.as_deref(),
+    );
+    let held_since = tokio::time::Instant::now();
     hold_for_siblings(&listener, &descriptor, &session, &session_dir, &probe).await;
+    let reap_budget_secs = session.reap_budget_secs(cleanup_timeout_secs, held_since.elapsed());
     let _ = std::fs::remove_file(&socket_path);
-    teardown(cgroup).await?;
+    teardown(cgroup, reap_budget_secs).await?;
     // Per-job-per-node hooks: only the step owning the job's lifetime runs them.
     let owns_job_lifetime = spur_core::step::owns_job_lifetime(step_id);
     let epilog = hooks.epilog.as_deref().filter(|_| owns_job_lifetime);
@@ -3415,8 +3450,8 @@ impl StepdStore {
                 continue;
             }
             let finished = self
-                .observed_exit(job_id, run_attempt, descriptor.step_id)?
-                .is_some();
+                .observed_exit(job_id, run_attempt, descriptor.step_id)
+                .is_ok_and(|exit| exit.is_some());
             if !finished {
                 running.push(descriptor);
             }
@@ -3740,6 +3775,22 @@ impl StepdStore {
     ) -> io::Result<bool> {
         let outcome = self.epilog_outcome(job_id, run_attempt, step_id)?;
         Ok(outcome.is_some_and(|outcome| outcome != EpilogOutcome::Succeeded))
+    }
+
+    /// Whether a live supervisor has recorded its workload's exit but not yet
+    /// the end of its teardown, so it still owns the job node and its report.
+    pub(crate) fn is_tearing_down(&self, descriptor: &StepdDescriptor) -> bool {
+        if !matches!(stepd_liveness(descriptor), Ok(StepdLiveness::Live)) {
+            return false;
+        }
+        let ended = self
+            .epilog_outcome(
+                descriptor.job_id,
+                descriptor.run_attempt,
+                descriptor.step_id,
+            )
+            .map(|outcome| outcome.is_some());
+        matches!(ended, Ok(false))
     }
 
     /// The supervisor's lease until the ledger records an epilog outcome. It
@@ -7794,7 +7845,9 @@ mod tests {
             run_attempt.to_string(),
             spec_path.display().to_string(),
         ];
-        let supervisor = tokio::spawn(async move { run_process(&args).await });
+        // A root that only tests populate, so no job has a cgroup here unless one is made.
+        let cgroup_root = state_dir.path().join("cgroups");
+        let supervisor = tokio::spawn(async move { supervise_process(&args, &cgroup_root).await });
 
         // The supervisor binds its socket before it publishes, so this covers both.
         let session_dir = store.session_dir(job_id, run_attempt, step_id);
@@ -8802,12 +8855,16 @@ mod tests {
         finishes(hold).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_second_shutdown_during_the_wait_is_acknowledged() {
+        let _unbounded = UnboundedRequests::new();
         let mut owner = held_owner(spur_core::step::STEP_BATCH);
-        owner.session.begin_teardown(None).await;
+        owner
+            .session
+            .begin_teardown(Some(std::time::Duration::from_secs(30)))
+            .await;
+        let started = tokio::time::Instant::now();
         let hold = owner.hold();
-        assert!(still_pending(&hold).await);
         shutdown_allocation(
             &owner.descriptor,
             "agent".into(),
@@ -8815,9 +8872,37 @@ mod tests {
         )
         .await
         .expect("a repeated shutdown is still served during the wait");
+        // Past the 6 s a shortened bound would give.
+        tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        tokio::task::yield_now().await;
         assert!(
-            still_pending(&hold).await,
+            !hold.is_finished(),
             "a later shutdown must not shorten the first one's bound"
+        );
+        assert!(matches!(hold.await.expect("hold"), SiblingWait::Expired(_)));
+        let waited = started.elapsed();
+        assert!(waited >= std::time::Duration::from_secs(34), "{waited:?}");
+        assert!(waited <= std::time::Duration::from_secs(36), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_kill_during_the_wait_is_acknowledged() {
+        let mut owner = held_owner(spur_core::step::STEP_BATCH);
+        owner.session.begin_teardown(None).await;
+        let hold = owner.hold();
+        assert!(still_pending(&hold).await);
+        signal_allocation(
+            &owner.descriptor,
+            "agent".into(),
+            nix::sys::signal::Signal::SIGKILL as i32,
+        )
+        .await
+        .expect("a kill request is still answered during the wait");
+        assert!(still_pending(&hold).await);
+        assert_eq!(
+            fs::read_to_string(&owner.sibling_events).expect("sibling events"),
+            "populated 1\n",
+            "the owner's own kill must not touch a sibling's leaf"
         );
         owner.end_sibling();
         finishes(hold).await;
@@ -8930,5 +9015,268 @@ mod tests {
         publish_sibling_session(&allocation.store, 4, u32::MAX - 1);
         allocation.shut_down().await;
         allocation.finish().await;
+    }
+
+    #[test]
+    fn an_unknown_kill_wait_shares_one_cleanup_budget_between_the_hold_and_the_reap() {
+        let secs = std::time::Duration::from_secs;
+        let unknown = Stepd::new(RunningJob::AllocationOnly, JOB, ATTEMPT, 0);
+        unknown.record_stop(None);
+        assert_eq!(unknown.reap_budget_secs(60, secs(0)), 60);
+        assert_eq!(unknown.reap_budget_secs(60, secs(45)), 15);
+        assert_eq!(
+            unknown.reap_budget_secs(60, secs(60)),
+            MIN_REAP_BUDGET_SECS,
+            "a spent budget still leaves the reap a small minimum"
+        );
+        assert_eq!(unknown.reap_budget_secs(3, secs(60)), 3);
+
+        let known = Stepd::new(RunningJob::AllocationOnly, JOB, ATTEMPT, 0);
+        known.record_stop(Some(secs(30)));
+        assert_eq!(known.reap_budget_secs(60, secs(35)), 60);
+
+        let no_stop = Stepd::new(RunningJob::AllocationOnly, JOB, ATTEMPT, 0);
+        assert_eq!(no_stop.reap_budget_secs(60, secs(0)), 60);
+    }
+
+    fn fixture_leaf(job_node: &Path, name: &str, events: &str) -> PathBuf {
+        let leaf = job_node.join(name);
+        fs::create_dir_all(&leaf).expect("create leaf");
+        fs::write(leaf.join("cgroup.events"), events).expect("write events");
+        leaf
+    }
+
+    #[test]
+    fn the_cgroup_probe_reads_this_jobs_other_step_leaves_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let job = root.join("job_7_0");
+        fixture_leaf(&job, "step_batch", "populated 1\n");
+        let numbered = fixture_leaf(&job, "step_0", "populated 1\n");
+        let typed = fixture_leaf(&job, "step_interactive", "populated 1\n");
+        fixture_leaf(&job, "step_1", "populated 0\n");
+        fixture_leaf(&root.join("job_7_1"), "step_0", "populated 1\n");
+        let store = StepdStore::new(dir.path().join("state"));
+        let expected = vec![numbered.display().to_string(), typed.display().to_string()];
+        let owner = spur_core::step::STEP_BATCH;
+
+        // A recorded step leaf, a recorded job path, and no recorded path at all
+        // name the same own leaf.
+        for recorded in [Some(job.join("step_batch")), Some(job.clone()), None] {
+            let probe = SiblingProbe::for_owner(&store, root, 7, 0, owner, recorded.as_deref());
+            assert!(matches!(probe, SiblingProbe::Cgroup { .. }));
+            let mut running = probe.running();
+            running.sort();
+            assert_eq!(running, expected, "recorded cgroup {recorded:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_cgroup_on_this_node_is_probed_through_its_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StepdStore::new(dir.path());
+        let probe = SiblingProbe::for_owner(
+            &store,
+            &dir.path().join("no-cgroups"),
+            7,
+            0,
+            spur_core::step::STEP_BATCH,
+            None,
+        );
+        assert!(matches!(probe, SiblingProbe::Sessions { .. }));
+        assert!(probe.running().is_empty());
+
+        let live = |job: u32, attempt: u32, step: spur_core::step::StepId| {
+            let session_dir = store.session_dir(job, attempt, step);
+            let pid = std::process::id();
+            let mut descriptor = StepdDescriptor::new(
+                job,
+                attempt,
+                step,
+                pid,
+                process_start_ticks(pid).unwrap_or(0),
+                session_dir.join("runtime.sock"),
+                PathBuf::new(),
+            );
+            descriptor.capability = "sibling".into();
+            store.publish(&descriptor).expect("publish session");
+        };
+        live(7, 0, spur_core::step::STEP_BATCH);
+        live(7, 0, 3);
+        live(7, 1, 4);
+        live(8, 0, 5);
+        assert_eq!(probe.running(), vec!["step 3".to_string()]);
+    }
+
+    #[test]
+    fn a_damaged_session_entry_does_not_end_the_sessions_probe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StepdStore::new(dir.path());
+        let pid = std::process::id();
+        let session_dir = store.session_dir(7, 0, 3);
+        let descriptor = StepdDescriptor::new(
+            7,
+            0,
+            3,
+            pid,
+            process_start_ticks(pid).unwrap_or(0),
+            session_dir.join("runtime.sock"),
+            PathBuf::new(),
+        );
+        store.publish(&descriptor).expect("publish live sibling");
+        let broken = store.session_dir(7, 0, 4);
+        fs::create_dir_all(&broken).expect("broken session");
+        fs::write(broken.join(DESCRIPTOR_FILE), "{not json").expect("corrupt descriptor");
+        let probe = SiblingProbe::Sessions {
+            store,
+            job_id: 7,
+            run_attempt: 0,
+            own_step: spur_core::step::STEP_BATCH,
+        };
+        assert_eq!(probe.running(), vec!["step 3".to_string()]);
+    }
+
+    #[test]
+    fn a_sibling_probe_that_cannot_list_the_job_is_not_a_drained_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let job = dir.path().join("job_7_0");
+        fs::create_dir_all(&job).expect("job node");
+        // A file where the job node should be makes the listing fail without NotFound.
+        let blocked = dir.path().join("job_9_0");
+        fs::write(&blocked, "").expect("blocker");
+        let probe = SiblingProbe::Cgroup {
+            own_leaf: blocked.join("step_batch"),
+        };
+        assert!(!probe.running().is_empty());
+        let missing = SiblingProbe::Cgroup {
+            own_leaf: dir.path().join("job_8_0").join("step_batch"),
+        };
+        assert!(missing.running().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cgroup_owner_runs_no_job_level_teardown_until_its_sibling_drains() {
+        let allocation =
+            start_supervised_allocation(spur_core::step::STEP_BATCH, None, |spec, dir| {
+                let marker = dir.join("epilog-ran");
+                spec.hooks.epilog = Some(executable_script(
+                    dir,
+                    "marking-epilog",
+                    &format!("touch {}", marker.display()),
+                ));
+            })
+            .await;
+        let job_node = allocation
+            .state_dir
+            .path()
+            .join("cgroups")
+            .join(format!("job_{SUPERVISED_JOB_ID}_{SUPERVISED_RUN_ATTEMPT}"));
+        let sibling = fixture_leaf(&job_node, "step_0", "populated 1\n");
+        let marker = allocation.state_dir.path().join("epilog-ran");
+        allocation.shut_down().await;
+
+        assert!(
+            still_pending(&allocation.supervisor).await,
+            "the owner must hold while a sibling leaf is populated"
+        );
+        assert!(!marker.exists(), "no node epilog before the sibling drains");
+        assert!(!allocation.agent.is_finished(), "no completion before then");
+        assert_eq!(
+            teardown_lease::read(&allocation.session_dir)
+                .expect("read lease")
+                .map(|lease| lease.phase),
+            Some(TeardownPhase::Cleanup)
+        );
+
+        fs::write(sibling.join("cgroup.events"), "populated 0\n").expect("drain sibling");
+        for _ in 0..2_000 {
+            if allocation.supervisor.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let outcome = allocation.finish().await;
+        assert!(
+            marker.exists(),
+            "the node epilog runs once the sibling is gone"
+        );
+        let AgentNotification::StepdCompleted { epilog_failed, .. } = outcome.notice;
+        assert!(!epilog_failed);
+    }
+
+    #[test]
+    fn a_supervisor_lost_during_the_hold_is_settled_as_lost() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StepdStore::new(dir.path());
+        let owner = spur_core::step::STEP_BATCH;
+        let session_dir = store.session_dir(7, 0, owner);
+        let mut lost = StepdDescriptor::new(
+            7,
+            0,
+            owner,
+            u32::MAX - 1,
+            0,
+            session_dir.join("runtime.sock"),
+            PathBuf::new(),
+        );
+        lost.capability = "lost".into();
+        store.publish(&lost).expect("publish");
+        store
+            .obligations(7, 0, owner)
+            .append(&StepdObligation::ExitObserved {
+                exit_code: 0,
+                signal: 0,
+                synthesized: false,
+            })
+            .expect("record exit");
+        grant_teardown_lease(
+            &session_dir,
+            TeardownPhase::Cleanup,
+            teardown_lease::cleanup_window(Some(std::time::Duration::from_secs(35))),
+            None,
+        );
+
+        assert!(
+            !store.is_tearing_down(&lost),
+            "a dead supervisor is not holding"
+        );
+        assert!(store.settle_interrupted_teardown(&lost).expect("settle"));
+        assert_eq!(
+            store.epilog_outcome(7, 0, owner).expect("outcome"),
+            Some(EpilogOutcome::SupervisorLost)
+        );
+    }
+
+    #[test]
+    fn a_live_supervisor_is_tearing_down_from_its_exit_until_its_epilog_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StepdStore::new(dir.path());
+        let owner = spur_core::step::STEP_BATCH;
+        let pid = std::process::id();
+        let session_dir = store.session_dir(7, 0, owner);
+        let live = StepdDescriptor::new(
+            7,
+            0,
+            owner,
+            pid,
+            process_start_ticks(pid).unwrap_or(0),
+            session_dir.join("runtime.sock"),
+            PathBuf::new(),
+        );
+        store.publish(&live).expect("publish");
+        let log = store.obligations(7, 0, owner);
+        log.append(&StepdObligation::ExitObserved {
+            exit_code: 0,
+            signal: 0,
+            synthesized: false,
+        })
+        .expect("record exit");
+        assert!(store.is_tearing_down(&live));
+        log.append(&StepdObligation::EpilogCompleted {
+            failed: false,
+            supervisor_lost: false,
+        })
+        .expect("record epilog");
+        assert!(!store.is_tearing_down(&live));
     }
 }

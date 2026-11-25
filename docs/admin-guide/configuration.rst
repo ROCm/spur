@@ -646,7 +646,8 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        of a job whose batch script has exited, and other graceful stops.
        Ends early once the job's processes exit. Valid ``0``-``65533``; values
        below 5 act as 5. ``complete_wait_secs`` should exceed the larger kill
-       wait (this or ``timeout_kill_wait_secs``) plus
+       wait (this or ``timeout_kill_wait_secs``) plus 5 seconds (the time a job's
+       supervisor waits for its other steps past the kill wait),
        ``[cgroup] cleanup_timeout_secs`` and the epilog bound, or a healthy
        node still being killed, cleaned up, or in its epilog is drained when the
        job is force-finished; the controller logs a warning when it does not.
@@ -672,8 +673,8 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        time-limited batch job moves to COMPLETING straight away and spends this
        wait there before ending ``TIMEOUT``. Valid ``0``-``65533``; values below
        5 act as 5. ``complete_wait_secs`` should exceed the larger kill wait
-       (this or ``kill_wait_secs``) plus ``[cgroup] cleanup_timeout_secs`` and
-       the epilog bound. In
+       (this or ``kill_wait_secs``) plus 5 seconds, ``[cgroup] cleanup_timeout_secs``
+       and the epilog bound. In
        Slurm, ``KillWait`` also covers time limits; here that part is this
        setting. Does not reach ``srun`` steps once the batch script exits
        (:ref:`kill wait note <kill-wait-steps-caveat>`). ``scontrol show config``
