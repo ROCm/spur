@@ -15,6 +15,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
 use crate::executor::RunningJob;
+use crate::task_target::{
+    resolve_task_target, routes_to_task, TaskResolution, TASK_RESOLVE_BUDGET,
+};
 use crate::teardown_lease::{self, TeardownLease, TeardownPhase};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -787,6 +790,12 @@ pub struct Stepd {
     teardown_started: AtomicBool,
     launch_gate: Mutex<()>,
     pty_handoff: std::sync::OnceLock<Arc<PtyHandoff>>,
+    /// Only ever `Found`: a task not found in time is looked for again by the
+    /// next signal. Held across the wait for a launcher's fork, so nothing that
+    /// `poll_completion` needs may be taken under it.
+    task: Mutex<Option<TaskResolution>>,
+    launched_at: std::time::Instant,
+    task_budget: std::time::Duration,
 }
 
 impl Stepd {
@@ -814,12 +823,76 @@ impl Stepd {
             teardown_started: AtomicBool::new(false),
             launch_gate: Mutex::new(()),
             pty_handoff: std::sync::OnceLock::new(),
+            task: Mutex::new(None),
+            launched_at: std::time::Instant::now(),
+            task_budget: TASK_RESOLVE_BUDGET,
         }
     }
 
     pub fn tracking(mut self, tracked: crate::executor::TrackedProcess) -> Self {
         self.tracked = tracked;
         self
+    }
+
+    #[cfg(test)]
+    fn with_task_budget(mut self, budget: std::time::Duration) -> Self {
+        self.task_budget = budget;
+        self
+    }
+
+    /// Looks for the step's task now, so that it is normally known before the
+    /// first signal arrives.
+    pub fn resolve_task_in_background(self: &Arc<Self>) {
+        let session = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut cached = session.task.lock().await;
+            session.resolve_into(&mut cached).await;
+        });
+    }
+
+    fn remaining_task_budget(&self) -> std::time::Duration {
+        self.task_budget.saturating_sub(self.launched_at.elapsed())
+    }
+
+    /// Caches a found task in `cached`; any other outcome is returned for this
+    /// delivery alone. `None` when `cached` is set or there is no process.
+    async fn resolve_into(&self, cached: &mut Option<TaskResolution>) -> Option<TaskResolution> {
+        if cached.is_some() {
+            return None;
+        }
+        let pid = self.job.lock().await.live_pid()?;
+        match resolve_task_target(pid, self.tracked, self.remaining_task_budget()).await {
+            found @ TaskResolution::Found(_) => {
+                *cached = Some(found);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    async fn deliver(&self, sig: nix::sys::signal::Signal) -> anyhow::Result<()> {
+        if !routes_to_task(sig) {
+            return self.deliver_to(None, sig).await;
+        }
+        let mut cached = self.task.lock().await;
+        let unresolved = self.resolve_into(&mut cached).await;
+        self.deliver_to(unresolved.as_ref().or(cached.as_ref()), sig)
+            .await
+    }
+
+    async fn deliver_to(
+        &self,
+        task: Option<&TaskResolution>,
+        sig: nix::sys::signal::Signal,
+    ) -> anyhow::Result<()> {
+        let job = self.job.lock().await;
+        crate::executor::deliver_signal(
+            self.cgroup_path.lock().await.as_deref(),
+            &job,
+            self.tracked,
+            task,
+            sig,
+        )
     }
 
     pub async fn snapshot(&self) -> StepdSnapshot {
@@ -883,14 +956,7 @@ impl Stepd {
                 format!("invalid signal: {error}"),
             )
         })?;
-        let job = self.job.lock().await;
-        crate::executor::deliver_signal(
-            self.cgroup_path.lock().await.as_deref(),
-            &job,
-            self.tracked,
-            signal,
-        )
-        .map_err(io::Error::other)?;
+        self.deliver(signal).await.map_err(io::Error::other)?;
         if signal == nix::sys::signal::Signal::SIGKILL {
             if let Some(cgroup_path) = self.cgroup_path.lock().await.as_deref() {
                 // Atomic kernel-level SIGKILL, reaching anything a
@@ -907,14 +973,7 @@ impl Stepd {
         let launch_gate = self.launch_gate.lock().await;
         self.teardown_started.store(true, Ordering::Release);
         drop(launch_gate);
-        let job = self.job.lock().await;
-        let sigterm = nix::sys::signal::Signal::SIGTERM;
-        if let Err(error) = crate::executor::deliver_signal(
-            self.cgroup_path.lock().await.as_deref(),
-            &job,
-            self.tracked,
-            sigterm,
-        ) {
+        if let Err(error) = self.deliver(nix::sys::signal::Signal::SIGTERM).await {
             tracing::warn!(%error, "failed to terminate stepd process during teardown");
         }
     }
@@ -2500,6 +2559,7 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
         }
     }
     let session = Arc::new(Stepd::new(job, job_id, run_attempt, step_id).tracking(tracked));
+    session.resolve_task_in_background();
     session.adopt_cgroup(launched_cgroup).await;
     if awaits_pty_handoff(step_id, deposited) {
         session.await_pty_handoff(pty_handoff);
@@ -5122,16 +5182,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signal_reaches_a_pid_only_visible_via_cgroup_procs() {
-        // A process outside the job's own process group — reachable only if
-        // cgroup.procs is genuinely used as the primary kill-target set,
-        // not just as a SIGKILL backstop.
+    async fn a_non_task_signal_reaches_a_pid_only_visible_via_cgroup_procs() {
+        // A process outside the job's own process group is reachable only if
+        // cgroup.procs is the primary target set for the signals that go to the
+        // whole workload.
         let cgroup = tempfile::tempdir().expect("tempdir");
         let mut side_child = tokio::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn side child");
-        let side_pid = side_child.id().expect("side child pid");
+        let side_pid = side_child.id().expect("side child pid") as i32;
         std::fs::write(cgroup.path().join("cgroup.procs"), side_pid.to_string())
             .expect("seed cgroup.procs");
 
@@ -5146,17 +5206,67 @@ mod tests {
             .await;
 
         session
+            .signal(nix::sys::signal::Signal::SIGSTOP as i32)
+            .await
+            .expect("send SIGSTOP");
+
+        let stat = || {
+            std::fs::read_to_string(format!("/proc/{side_pid}/stat"))
+                .ok()
+                .and_then(|stat| stat.rsplit_once(')')?.1.trim_start().chars().next())
+        };
+        for _ in 0..400 {
+            if stat() == Some('T') {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            stat(),
+            Some('T'),
+            "a pid only reachable via cgroup.procs must be signaled directly"
+        );
+        side_child.kill().await.expect("kill side child");
+    }
+
+    #[tokio::test]
+    async fn a_task_signal_stays_with_the_tracked_process_when_a_cgroup_lists_others() {
+        let cgroup = tempfile::tempdir().expect("tempdir");
+        let mut side_child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn side child");
+        let side_pid = side_child.id().expect("side child pid");
+        std::fs::write(cgroup.path().join("cgroup.procs"), side_pid.to_string())
+            .expect("seed cgroup.procs");
+
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30");
+        command.process_group(0);
+        let job = RunningJob::managed(command.spawn().expect("spawn managed job"));
+        let session = Stepd::new(job, 86, 1, spur_core::step::STEP_BATCH);
+        session
+            .adopt_cgroup(Some(cgroup.path().to_path_buf()))
+            .await;
+
+        session
             .signal(nix::sys::signal::Signal::SIGTERM as i32)
             .await
             .expect("send SIGTERM");
 
-        use std::os::unix::process::ExitStatusExt;
-        let status = side_child.wait().await.expect("wait for side child");
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGTERM),
-            "a pid only reachable via cgroup.procs must be signaled directly"
+        let mut job = session.job.lock().await;
+        let status = loop {
+            if let Ok(Some(status)) = job.try_wait() {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert_eq!(status.1, libc::SIGTERM, "the tracked process got the TERM");
+        assert!(
+            side_child.try_wait().expect("poll side child").is_none(),
+            "a TERM goes to the task alone"
         );
+        side_child.kill().await.expect("kill side child");
     }
 
     #[tokio::test]
@@ -5360,6 +5470,88 @@ mod tests {
 
         assert_worker_signaled_but_step_still_running(&mut stand_in).await;
         assert_step_completes_with_the_workers_status(&stand_in).await;
+    }
+
+    fn session_over(tree: &crate::task_target::tree::Tree) -> Stepd {
+        Stepd::new(
+            RunningJob::Forked {
+                pid: tree.launcher,
+                _pidfd: None,
+                reaped: false,
+            },
+            92,
+            1,
+            spur_core::step::STEP_BATCH,
+        )
+        .tracking(crate::executor::TrackedProcess::Launcher)
+    }
+
+    #[tokio::test]
+    async fn teardown_terms_only_the_task() {
+        use crate::task_target::tree::{Shape, Tree};
+        let tree = Tree::spawn(Shape::full());
+        let (task, grandchild) = (tree.task(), tree.grandchild());
+        let cgroup = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            cgroup.path().join("cgroup.procs"),
+            format!("{}\n{task}\n{grandchild}\n", tree.launcher),
+        )
+        .expect("seed cgroup.procs");
+        let session = session_over(&tree);
+        session
+            .adopt_cgroup(Some(cgroup.path().to_path_buf()))
+            .await;
+
+        session.begin_teardown().await;
+
+        tree.wait_for(task, libc::SIGTERM, 1);
+        tree.settle(grandchild);
+        tree.settle(tree.launcher);
+        assert_eq!(tree.count(grandchild, libc::SIGTERM), 0);
+        assert_eq!(tree.count(tree.launcher, libc::SIGTERM), 0);
+        assert_eq!(tree.count(task, libc::SIGTERM), 1);
+    }
+
+    #[tokio::test]
+    async fn a_signal_sent_before_the_launcher_forks_reaches_the_task() {
+        use crate::task_target::tree::{Shape, Tree};
+        let tree = Tree::spawn(Shape::full().without_grandchild().gated());
+        let session = session_over(&tree);
+
+        // The first poll of the signal finds no task and yields, so the launcher
+        // forks only after the signal is waiting for it.
+        let (sent, ()) = tokio::join!(session.signal(libc::SIGUSR1), async {
+            tree.release();
+        });
+
+        sent.expect("signal");
+        let task = tree.task();
+        tree.wait_for(task, libc::SIGUSR1, 1);
+        tree.settle(task);
+        tree.settle(tree.launcher);
+        assert_eq!(tree.count(task, libc::SIGUSR1), 1);
+        assert_eq!(tree.count(tree.launcher, libc::SIGUSR1), 0);
+    }
+
+    #[tokio::test]
+    async fn a_task_not_found_yet_is_resolved_by_the_next_signal() {
+        use crate::task_target::tree::{Shape, Tree};
+        let tree = Tree::spawn(Shape::full().gated());
+        let session = session_over(&tree).with_task_budget(std::time::Duration::ZERO);
+
+        session.signal(libc::SIGUSR1).await.expect("early signal");
+        tree.settle(tree.launcher);
+        assert_eq!(tree.count(tree.launcher, libc::SIGUSR1), 0);
+
+        tree.release();
+        let task = tree.task();
+        session.signal(libc::SIGUSR1).await.expect("later signal");
+
+        tree.wait_for(task, libc::SIGUSR1, 1);
+        tree.settle(tree.grandchild());
+        tree.settle(tree.launcher);
+        assert_eq!(tree.count(tree.grandchild(), libc::SIGUSR1), 0);
+        assert_eq!(tree.count(tree.launcher, libc::SIGUSR1), 0);
     }
 
     #[tokio::test]

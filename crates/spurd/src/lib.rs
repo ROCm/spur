@@ -31,4 +31,5 @@ pub mod step_completion;
 pub mod step_resources;
 pub mod stepd;
 pub(crate) mod task_hook;
+pub(crate) mod task_target;
 pub(crate) mod teardown_lease;

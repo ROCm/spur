@@ -671,6 +671,15 @@ metrics).
   only the main one) plus, when it leads a process group (a container's waiting
   parent does not), the rest of that group, instead of signalling the group,
   which takes the launcher with it.
+  Only KILL, STOP and CONT take that whole-workload path. Every other signal
+  goes to the step's task alone (`task_target::routes_to_task`): the tracked
+  process, or the launcher's single child, resolved by `resolve_task_target`
+  and held by `Stepd` once found (`TaskTarget`, a pidfd or a start-ticks-checked
+  `kill`). The task is the user's program or a generated wrapper that forwards to
+  its ranks. If a launcher has not forked within `TASK_RESOLVE_BUDGET` (2 s) the
+  signal takes the whole-workload path, and the next one looks again; a launcher
+  that exited makes it a no-op. Callers without a supervisor (the agent's direct
+  fallbacks, test-only legacy launch) pass no task and deliver to the whole tree.
   Whether the launcher gets the signal too is per signal
   (`TrackedProcess::spares_launcher`):
   - SIGKILL reaches it first, so it cannot relay the dying workload's status as
@@ -689,7 +698,7 @@ metrics).
     nothing new. The wait is bounded by `STOP_SETTLE_BUDGET` (1 s); on expiry it
     stops what a last scan finds and warns. The cgroup path of `deliver_signal`
     delivers per pid without this wait.
-  - Every other signal skips it.
+  - Every other signal skips it (and, through a supervisor, reaches only the task).
 
   The launcher exits on its own once the workload does, relaying its status. On
   a rootful node the batch shell is PID 1 of its namespace, so it reacts only to

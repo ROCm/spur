@@ -24,6 +24,7 @@ use spur_spank::{SpankContext, SpankHandle, SpankHost};
 use crate::device_cgroup;
 use crate::scratch::{ScratchDir, ScratchOwner};
 use crate::step_resources::StepLimits;
+use crate::task_target::{routes_to_task, TaskResolution};
 
 /// Typed launch errors so callers can distinguish a broken node from a job that
 /// simply cannot run here.
@@ -521,7 +522,7 @@ pub(crate) fn apply_memlock(limit: MemlockLimit) {
     }
 }
 
-fn pidfd_open(pid: i32) -> std::io::Result<OwnedFd> {
+pub(crate) fn pidfd_open(pid: i32) -> std::io::Result<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -612,7 +613,7 @@ impl RunningJob {
     }
 
     /// The tracked pid while it can still be signalled.
-    fn live_pid(&self) -> Option<i32> {
+    pub(crate) fn live_pid(&self) -> Option<i32> {
         match self {
             RunningJob::Managed { child } => child.id().map(|pid| pid as i32),
             RunningJob::Forked { pid, reaped, .. } => (!*reaped).then_some(*pid),
@@ -1775,12 +1776,28 @@ fn signal_pids_except(pids: &[i32], sig: Signal, except: Option<i32>) -> usize {
 /// A launcher gets only what [`TrackedProcess::spares_launcher`] allows: KILL
 /// first, so it cannot relay the worker's death as its own exit; CONT last, so
 /// an `nsenter` that has not read the child's stop report never reads it.
-pub fn deliver_signal(
+///
+/// A `task` resolved for the step narrows every signal [`routes_to_task`] to that
+/// one process; without one, or when it was not found in time, all of the above
+/// applies.
+pub(crate) fn deliver_signal(
     cgroup_path: Option<&Path>,
     job: &RunningJob,
     tracked: TrackedProcess,
+    task: Option<&TaskResolution>,
     sig: Signal,
 ) -> anyhow::Result<()> {
+    match task.filter(|_| routes_to_task(sig)) {
+        Some(TaskResolution::Found(target)) => return Ok(target.signal(sig)?),
+        Some(TaskResolution::LauncherGone) => return Ok(()),
+        Some(TaskResolution::NotYet) => {
+            warn!(
+                launcher_pid = ?job.live_pid(),
+                "task not found within budget; signalling the workload tree"
+            );
+        }
+        None => {}
+    }
     let launcher = job
         .live_pid()
         .filter(|_| tracked == TrackedProcess::Launcher);
@@ -2116,7 +2133,7 @@ fn kill_descendants(pid: i32, sig: Signal) {
 
 /// Immediate children of `pid`. Linux lists a child under the thread that forked
 /// it, so every thread's file is read, not just the main thread's.
-fn get_child_pids(pid: i32) -> Vec<i32> {
+pub(crate) fn get_child_pids(pid: i32) -> Vec<i32> {
     let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
     };
@@ -5818,8 +5835,14 @@ mod tests {
             reaped: false,
         };
         let deliver = |sig| {
-            deliver_signal(Some(cgroup.path()), &job, TrackedProcess::Launcher, sig)
-                .expect("deliver the signal")
+            deliver_signal(
+                Some(cgroup.path()),
+                &job,
+                TrackedProcess::Launcher,
+                None,
+                sig,
+            )
+            .expect("deliver the signal")
         };
 
         deliver(Signal::SIGSTOP);

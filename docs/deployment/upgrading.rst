@@ -1249,6 +1249,17 @@ while the workload ran on. Signals now go to the workload and skip the launcher.
   inside such a job gets its grace, but a stop still ends it at once: the job's
   older supervisor ends the batch script.
 
+Signals reach a step's task, not every process
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+As in Slurm, a signal other than SIGKILL, SIGSTOP and SIGCONT is now delivered
+only to the step's task: the program the step runs, or the generated wrapper
+that forwards the signal to its ranks. Processes the task started on its own
+(a shell's background jobs, a daemon) no longer receive it unless the task
+forwards it. SIGKILL, SIGSTOP and SIGCONT still reach every process of the
+step. A step launched before its node's agent was upgraded keeps the old
+behavior until it ends.
+
 Preemption handoff
 ~~~~~~~~~~~~~~~~~~
 

@@ -208,11 +208,19 @@ each supervisor as `Live` or `Stale`.
 Signals from spurd arrive as `SignalAllocation { signal }` requests on the
 control socket. The supervisor translates them to the workload:
 
-1. Try cgroup-wide signal via `cgroup.procs` enumeration (reaches descendants
-   outside the process group)
-2. If cgroup signal reached nobody: fall back to `RunningJob::signal_workload`
+1. Every signal except KILL/STOP/CONT (`routes_to_task`) goes to the step's
+   task alone: the tracked process (`Workload`) or the launcher's single child
+   (`Launcher`), resolved by `task_target::resolve_task_target`. `Stepd` caches
+   only a `Found` task, starts resolving right after launch, and a signal waits
+   for what is left of `TASK_RESOLVE_BUDGET` (2 s) without holding the `job`
+   lock. A task not found in time (`NotYet`) falls through to 2-3 for that signal
+   and is looked for again by the next; a launcher that exited (`LauncherGone`)
+   makes the signal a no-op.
+2. KILL/STOP/CONT: try cgroup-wide signal via `cgroup.procs` enumeration
+   (reaches descendants outside the process group)
+3. If cgroup signal reached nobody: fall back to `RunningJob::signal_workload`
    (process-group `kill`; behind a launcher, its descendants)
-3. On SIGKILL: additionally write `1` to `cgroup.kill` for atomic kernel-level
+4. On SIGKILL: additionally write `1` to `cgroup.kill` for atomic kernel-level
    kill (catches pid-reuse races)
 
 `Shutdown` triggers `begin_teardown()` internally, sending SIGTERM via the
