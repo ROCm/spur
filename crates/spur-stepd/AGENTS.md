@@ -143,10 +143,9 @@ itself is the completion signal.
 
 ### Signal delivery
 
-Signals target the cgroup first (`cgroup.procs` enumeration), falling back to
-process-group kill when the cgroup is empty, unreadable, or absent. SIGKILL
-additionally writes `1` to `cgroup.kill` for atomic kernel-level termination
-that catches races cgroup.procs enumeration cannot.
+Which processes a signal reaches is described under "Signal handling" below.
+SIGKILL additionally writes `1` to `cgroup.kill` for atomic kernel-level
+termination that catches races cgroup.procs enumeration cannot.
 
 ## Step lifecycle
 
@@ -171,7 +170,7 @@ After the workload exits:
    (`cgroup_cleanup::populated_sibling_steps`), or, with no job cgroup on the
    node, live sessions of the attempt with no recorded exit
    (`StepdStore::running_sibling_sessions`). The agent does not settle a live
-   supervisor between `ExitObserved` and `EpilogCompleted`
+   supervisor whose exit is recorded but whose epilog has no outcome yet
    (`StepdStore::is_tearing_down`); it acts on its notification or its death.
 4. Run `TaskEpilog` hook as the job user inside the step cgroup
 5. Stop PMIx server if running
@@ -226,15 +225,16 @@ Signals from spurd arrive as `SignalAllocation { signal }` requests on the
 control socket. The supervisor translates them to the workload:
 
 1. Every signal except KILL/STOP/CONT (`routes_to_task`) goes to the step's
-   task alone: the tracked process (`Workload`) or the launcher's single child
-   (`Launcher`), resolved by `task_target::resolve_task_target`. `Stepd` caches
-   only a `Found` task, starts resolving right after launch, and a signal waits
-   for what is left of `TASK_RESOLVE_BUDGET` (2 s) without holding the `job`
+   task alone, resolved by `task_target::resolve_task_target` (the rule and
+   `TASK_RESOLVE_BUDGET` are in `crates/spurd/AGENTS.md`, Job execution).
+   `Stepd` caches only a `Found` task, starts resolving right after launch, and
+   a signal waits for what is left of the budget without holding the `job`
    lock. A task not found in time (`NotYet`) takes steps 2-3 for that signal
    and is looked for again by the next; a launcher that exited (`LauncherGone`)
    makes the signal a no-op.
-2. Otherwise (KILL/STOP/CONT, or a task not found in time): try cgroup-wide signal via `cgroup.procs` enumeration
-   (reaches descendants outside the process group)
+2. Otherwise (KILL/STOP/CONT, or a task not found in time): signal the cgroup's
+   members via `cgroup.procs` enumeration (reaches descendants outside the
+   process group)
 3. If cgroup signal reached nobody: fall back to `RunningJob::signal_workload`
    (process-group `kill`; behind a launcher, its descendants)
 4. On SIGKILL: additionally write `1` to `cgroup.kill` for atomic kernel-level

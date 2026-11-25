@@ -193,8 +193,8 @@ The heartbeat re-cancel interval (`is_reclaimable`, `cancel_reclaim_grace`) scal
 job got. Backfill estimates for running jobs add `timeout_kill_wait_secs`. The requeue hold is
 `max(2 x interval + 3, kill_wait_secs)` (`requeue_hold_secs`). The reclaim cool-down follows
 `kill_wait_secs`. `complete_wait_secs` should exceed the larger wait plus
-`SIBLING_KILL_MARGIN_SECS` (5 s), `[cgroup] cleanup_timeout_secs` (`SlurmConfig::complete_wait_floor_secs`); the controller logs a
-warning at load and reconfigure when it does not (`complete_wait_too_short`) but never rejects the config, so deployed
+`SIBLING_KILL_MARGIN_SECS` (5 s), `[cgroup] cleanup_timeout_secs` and the epilog bound
+(`SlurmConfig::complete_wait_floor_secs`); the controller logs a warning at load and reconfigure when it does not (`complete_wait_too_short`) but never rejects the config, so deployed
 configurations keep loading.
 
 ### Watchdog backstop
@@ -239,13 +239,11 @@ that still needs its nodes starts a fresh grace.
 
 ## Known limitation
 
-The kill waits do not reach `srun` steps once the batch script exits: when a job is stopped (time limit, `scancel`, inactivity
-limit or preempt-cancel), `spurd` reports the job finished on the node within milliseconds while its
-`srun` steps are still running or already killed, so the controller ends the job and frees the node
-before the steps get their wait. A step that handles SIGTERM does get its wait while the job is still
-running, for example when the batch script traps SIGTERM and does not depend on the `srun` client,
-which handles only Ctrl-C. Two e2e tests assert the intended behaviour and are marked `xfail` until
-it is fixed (see the test inventory).
+When a job is stopped (time limit, `scancel`, inactivity limit or preempt-cancel), the job's own
+supervisor on a node holds its report until the node's other steps have ended or the kill wait plus
+`SIBLING_KILL_MARGIN_SECS` has passed (`hold_for_siblings`, in `crates/spur-stepd/AGENTS.md`), so
+each step keeps its kill wait. On a rootful agent, steps on the node that runs the batch script
+share its PID namespace and end when the script exits, so they lose what is left of their wait.
 
 ## Follow-ups
 
@@ -409,9 +407,6 @@ root (`root-spurd`), by overriding the `agent_as_root` fixture. Only the root ru
   `scancel` or at the time limit, and the job ends `CANCELLED` or `TIMEOUT` once it is over.
 
 `test_inactive_limit.py`: `test_a_live_salloc_survives_a_controller_restart_under_native_auth`
-predates this work. The class `TestInactiveLimitKillWait` adds two tests marked
-`xfail(strict=True)` because of the known limitation above: `test_inactive_limit_warns_then_times_out`
-and `test_inactive_limit_reconnect_does_not_save_the_job` expect the job to reach `CG` and spend the
-timeout wait there, but `spurd` reports the job finished while the step is still running, so the job
-goes `R` to `TO` without `CG`. Being strict, they start failing the suite as soon as the limitation is
-fixed, which is the cue to drop the marker.
+predates this work. The class `TestInactiveLimitKillWait` adds two tests,
+`test_inactive_limit_warns_then_times_out` and `test_inactive_limit_reconnect_does_not_save_the_job`,
+which expect the job to reach `CG` and spend the timeout wait there while its step ignores SIGTERM.

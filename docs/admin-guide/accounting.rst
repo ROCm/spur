@@ -1114,11 +1114,10 @@ When a pending job selects a victim that has a grace:
    the whole grace, until the deadline or until every node has reported the
    job finished. ``scontrol show job`` shows ``PreemptTime=`` (when the
    warning was sent) and sets ``EndTime=`` to the grace deadline.
-#. At the deadline the normal preemption runs: SIGTERM to every process of the
-   job, a wait of up to ``kill_wait_secs`` (default 5 seconds; see
+#. At the deadline the normal preemption runs: SIGTERM to each step's task, a wait of up to ``kill_wait_secs`` (default 5 seconds; see
    :doc:`configuration`; it ends early once the processes exit), then SIGKILL.
-   The wait does not reach ``srun`` steps once the batch script exits
-   (:ref:`kill wait note <kill-wait-steps-caveat>`). The job therefore receives a
+   Which processes get the signal, and the limits on the wait, are described in
+   the :ref:`kill wait note <kill-wait-steps-caveat>`. The job therefore receives a
    second SIGTERM and should tolerate it. In ``cancel`` mode the job ends
    ``CANCELLED`` (``PREEMPTED`` in ``sacct``, with ``PreemptedBy``); in
    ``requeue`` mode it returns to ``PENDING``.
@@ -1149,9 +1148,8 @@ Rules that follow from this:
   user's cancel, not as preempted.
 * **Suspending is refused.** ``scontrol suspend`` on a job in its grace fails.
 * **The preemptor waits.** It stays at the front of the queue until the grace
-  and kill wait finish (the preemptor can start once the victim's batch script
-  exits, even while its ``srun`` steps are still running: see the
-  :ref:`kill wait note <kill-wait-steps-caveat>`). No other job is placed on the
+  and kill wait finish (see the :ref:`kill wait note <kill-wait-steps-caveat>`
+  for the steps' share of that wait). No other job is placed on the
   victim's nodes, no second preemptor selects the same victim, and idle-fill
   reclaim (:doc:`idle-fill-scheduling`) waits for the grace too.
 * **A grace shortened by the time limit** still ends as a preemption, not a

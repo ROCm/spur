@@ -660,9 +660,11 @@ metrics).
   registration so the controller does not fence running jobs.
 
 ### Job execution
-- Jobs are forked as their own process-group leaders. Signals go to the
-  negative PID (the whole group), not just the tracked process, except under
-  the **launcher rule**. The tracked process is sometimes a *launcher*, not the
+- Jobs are forked as their own process-group leaders. A signal goes to the
+  negative PID (the whole group) only when the tracked process is the workload
+  itself and the signal is KILL, STOP or CONT, or the caller has no supervisor.
+  Everything else follows the **launcher rule** and the task-only rule below.
+  The tracked process is sometimes a *launcher*, not the
   workload: `unshare` (rootful batch script or standalone `srun`), `nsenter` (an
   `srun` step joining its job), or a container's waiting parent, which is a
   launcher whether or not `spurd` is root (`TrackedProcess::of_launch`, derived
@@ -677,9 +679,10 @@ metrics).
   tracked process, or the launcher's single child, resolved by
   `resolve_task_target` and held by `Stepd` once found (`TaskTarget`, a pidfd or a
   start-ticks-checked `kill`). The task is the user's program or a generated
-  wrapper that forwards to its ranks. If a launcher has not forked within
-  `TASK_RESOLVE_BUDGET` (2 s) the signal takes the whole-workload path, and the
-  next one looks again; a launcher that exited makes it a no-op. Callers without
+  wrapper that forwards to its ranks (`crates/spur-core/AGENTS.md`, Task
+  wrappers). If a launcher has not forked within `TASK_RESOLVE_BUDGET` (2 s,
+  counted from the supervisor's launch) the signal takes the whole-workload path,
+  and the next one looks again; a launcher that exited makes it a no-op. Callers without
   a supervisor (the agent's direct fallbacks, test-only legacy launch) pass no
   task and deliver to the whole tree.
   Whether the launcher gets the signal too is per signal
@@ -709,12 +712,15 @@ metrics).
   rootless agents too: the signal used to kill the waiting parent and end the
   step, but now an unhandled SIGTERM leaves the command running until the
   SIGKILL, so it ends with signal 9 rather than 15. A step joins its job's
-  container (`StepContainerPlan::JoinParent`) only where the job's own process
-  runs (`JobEntry::is_enterable`, the batch node; a step naming another image is
-  refused): it enters the PID namespace through `nsenter`, is not PID 1, and
-  ends on an unhandled SIGTERM. On the job's other nodes, which hold only an
-  `AllocationOnly` placeholder, a step with an image gets `Fresh` and its
-  command is PID 1.
+  container (`StepContainerPlan::JoinParent`) wherever the job runs a process in
+  it (`JobEntry::is_enterable`): every node of a batch job, since each runs the
+  script (`all-nodes`) or the `allocation_holder` script
+  (`batch_companion_hold_script`, `batch-host`) in the job's container; a step
+  naming another image is refused. It enters the PID namespace through `nsenter`,
+  is not PID 1, and ends on an unhandled SIGTERM. A step gets `Fresh`, and its
+  command is PID 1, only where the job has no container process: the
+  `AllocationOnly` nodes of a standalone `srun` or `salloc`, or a job without an
+  image.
 - The agent signals processes itself in two places and applies the same rule
   there. `CancelStep`, and the replay of a cancel that arrived while the step
   was launching, run as one detached task (`run_step_cancel`), so the

@@ -221,8 +221,10 @@ kernels >= 5.3.
 
 The pid a launch tracks is sometimes a launcher, not the workload: `unshare`
 for a namespaced job, the waiting parent for a container, `nsenter` for a step
-joining its job. Signals treat a launcher differently; the rule is in
-`crates/spurd/AGENTS.md` (Job execution).
+joining its job. Which processes a signal reaches (the launcher rule and the
+task-only rule) is in `crates/spurd/AGENTS.md` (Job execution). The wrapper a
+multi-rank step runs as its task is in `crates/spur-core/AGENTS.md` (Task
+wrappers).
 
 ### IO modes
 
@@ -333,8 +335,9 @@ obligation log (`obligations.jsonl`):
    before the hold ends. A node's worst case from SIGTERM to its report is
    `kill_wait + SIBLING_KILL_MARGIN_SECS + cleanup_timeout_secs + epilog ceiling`
    (`SlurmConfig::complete_wait_floor_secs`, which `scheduler.complete_wait_secs`
-   should exceed); with an unknown kill wait the hold shares the cleanup timeout,
-   so it is `kill_wait + cleanup_timeout_secs + epilog ceiling`.
+   should exceed); with an unknown kill wait the hold and the cleanup share one
+   `cleanup_timeout_secs`, so it is `cleanup_timeout_secs + MIN_REAP_BUDGET_SECS +
+   epilog ceiling`.
 3. TaskEpilog runs as the job user inside the (still-live) step cgroup.
 4. Cgroup cleanup (`cleanup_cgroup` -- recursive SIGKILL + rmdir).
 5. Container rootfs cleanup.

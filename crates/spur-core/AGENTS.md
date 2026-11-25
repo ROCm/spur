@@ -477,6 +477,22 @@ are numbered 0, 1, 2, ... below `STEP_RESERVED_MIN`.
 `distribute_tasks()`: task-to-node mapping. `truncate_step_name()`: bounds name
 to 256 bytes (must be applied before proposing, never in apply/restore).
 
+### Task wrappers (`task_launch.rs`)
+
+A step's task is the generated bash wrapper when it has several ranks on a node,
+labelled output, or PMIx (`build_multi_task_wrapper`,
+`build_multi_task_pmix_wrapper`, `build_single_task_wrapper`). The supervisor
+signals only the wrapper (`crates/spurd/AGENTS.md`, Job execution), so the
+wrapper forwards TERM, INT, HUP, QUIT, USR1 and USR2 to every rank itself: each
+received signal is logged and each rank keeps a cursor into the log, so a rank
+gets each receipt once, including a rank started after it. It waits for all
+ranks, drains the label filters, and exits with the highest rank status (`128+N`
+for a rank killed by signal N). An unlabelled single rank and the `mpirun` driver
+`exec` their program instead, unless the wrapper is PID 1 of its PID namespace,
+where it stays and forwards because an exec'd PID 1 drops unhandled signals.
+`bash` starts background ranks with QUIT ignored, so a rank without a QUIT
+handler ignores the forwarded one.
+
 ---
 
 ## 13. Common pitfalls

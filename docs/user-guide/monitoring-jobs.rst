@@ -935,22 +935,24 @@ is unreachable at that moment) the job is still preempted at the deadline, only
 without having been warned. Without a ``GraceTime`` there is no warning period and
 the job is preempted immediately.
 
-* **Launch your work with** ``srun``. The warning goes to the job's ``srun``
-  steps, not to the batch script, so a training process started directly from
-  the batch script gets no warning and sees only the final kill. Run it as
-  ``srun python train.py`` and handle SIGTERM there to checkpoint.
-* **Expect a second SIGTERM.** At the deadline Spur sends SIGTERM to every
-  process in the job, waits up to the kill wait (5 seconds by default), then
-  sends SIGKILL. A handler that is already shutting down should ignore a repeat.
-  The wait does not reach ``srun`` steps once the batch script exits
-  (:ref:`kill wait note <kill-wait-steps-caveat>`).
+* **Launch your work with** ``srun``. The warning goes to each step's task (see
+  :ref:`which processes a stop signals <stop-signal-scope>`), not to the batch
+  script, so a training process started directly from the batch script gets no
+  warning and sees only the final kill. Run it as ``srun python train.py`` and
+  handle SIGTERM there to checkpoint.
+* **Expect a second SIGTERM.** At the deadline Spur sends SIGTERM to each step's
+  task, waits up to the kill wait (5 seconds by default), then sends SIGKILL. A
+  handler that is already shutting down should ignore a repeat. The wait is kept
+  for steps even when the batch script exits first, with the exceptions in the
+  :ref:`kill wait note <kill-wait-steps-caveat>`.
 * **In a container, install a SIGTERM handler.** When a job or step creates its
   container, your command runs as PID 1 of it, which sees SIGTERM only if it
   installs a handler. Without one it runs until the SIGKILL. A step joins its
-  job's container only on the node that runs the job's own process (the batch
-  node), and there it is not PID 1: a SIGTERM it does not trap ends it. On the
-  job's other nodes a step with ``--container-image`` creates its own container,
-  and its command is PID 1.
+  job's container on every node where the job runs a process in it, which for a
+  batch job is every node, and there it is not PID 1: a SIGTERM it does not trap
+  ends it. A step creates its own container, and its command is PID 1, only when
+  the job has no container of its own, as in a standalone ``srun`` or an
+  ``salloc`` allocation.
 * **Exiting early is fine.** A job that exits during its grace is recorded as
   ``PREEMPTED`` (``cancel`` mode) or goes back to ``PENDING`` (``requeue``
   mode), and the preempting job starts as soon as the nodes are free.
@@ -1556,39 +1558,69 @@ on timeout. While it waits, the job still counts as running for
 ``--dependency=singleton`` and for an array's ``%N`` throttle, so a successor
 or the next array task does not start until the job has ended. The SIGTERM is final, so a batch script can use the wait to
 checkpoint and exit. An idle interactive allocation reaped for inactivity
-(:ref:`inactive-limit`) normally ends ``TIMEOUT`` within a moment of the
-SIGTERM, without spending the wait in ``COMPLETING``: its work runs in ``srun``
-steps and its own process exits on SIGTERM (see the note below). ``scancel``,
+(:ref:`inactive-limit`) ends ``TIMEOUT`` once its ``srun`` steps have exited,
+which takes up to the wait if they do not stop on SIGTERM. ``scancel``,
 ``scontrol requeue`` and the final kill of a preempted job use the general kill
 wait (``kill_wait_secs``, default 5 seconds), as does stopping the other nodes
 of a job whose batch script has exited. An ``srun`` step with no supervisor process gets the full wait that applies to it
-when a stop reaches it (see the note below): 5 seconds on ``scancel``, 30 at a
-time limit, where earlier releases gave it 2 seconds.
+when a stop reaches it: 5 seconds on ``scancel``, 30 at a time limit, where
+earlier releases gave it 2 seconds.
+
+.. _stop-signal-scope:
+
+**Which processes a stop signals.** A stop (``scancel``, a time limit, a
+preemption warning or deadline) sends its SIGTERM, and any other signal except
+SIGKILL, SIGSTOP and SIGCONT, only to a step's task processes: each program
+``srun`` launched, and the batch script for the batch step. Processes a task
+starts itself are not signalled, as with Slurm's default. SIGKILL, SIGSTOP and
+SIGCONT still reach every process of the step.
+
+- A program the batch script runs directly, without ``srun``, gets no SIGTERM on
+  a time limit or ``scancel``, only the final SIGKILL. Start it with ``srun`` or
+  ``exec``, or give the script a ``trap`` that forwards the signal.
+- A rank's own children are not signalled either: forward the signal from the
+  rank, or let it ``exec`` its program.
+- The ``srun`` client inside a batch script is not signalled by a job stop, so a
+  foreground ``srun`` keeps waiting and its step keeps its kill wait.
+- A step with several tasks per node, labelled output (``srun -l``) or ``--mpi``
+  has its own wrapper process as the task. It forwards SIGTERM, SIGINT, SIGHUP,
+  SIGQUIT, SIGUSR1 and SIGUSR2 to every rank, waits for all of them, and exits
+  with the highest rank status (``128+N`` for a rank killed by signal N), so a
+  failed rank fails the step. These steps keep their grace and kill wait, and
+  labelled output survives a stop. A signal that reaches a rank at the instant
+  it starts can end that rank or be lost; otherwise each rank is signalled once
+  per signal.
+- On agents running as root, the batch script is PID 1 of the job's PID
+  namespace, so a script with no ``trap`` ignores SIGTERM. A job with no
+  ``srun`` steps and no trap therefore runs until the SIGKILL at the end of the
+  kill wait, and its ``scancel`` or time limit takes the full wait.
 
 .. _kill-wait-steps-caveat:
 
 .. note::
 
-   A job does not yet wait for its ``srun`` steps: it ends and frees its nodes
-   once its batch script (or, for an allocation, its placeholder process) exits.
-   On nodes where Spur runs as root, the steps are then stopped with the job
-   without getting the kill wait. On nodes without cgroup enforcement, they can
-   outlive the job and keep running beside a newly placed job. This affects every
-   stop that uses a kill wait: a time limit, the inactivity limit, ``scancel``,
-   and the final kill of a preempted job. The preemption grace is not affected.
+   While a stop is in progress, a node keeps each step's full kill wait even if
+   the job's own process on that node ends first: the batch script, the placeholder
+   of a ``batch-host`` job's other nodes, or the allocation process of a
+   standalone ``srun`` or ``salloc``. The job's supervisor on the node waits for
+   its steps for up to the kill wait plus 5 seconds, so a job can stay
+   ``COMPLETING`` for up to the kill wait. These limits remain:
 
-   So a step gets the kill wait only while the job is still running. The
-   ``srun`` client handles only Ctrl-C, so the SIGTERM of a stop ends a
-   foreground ``srun``, and a batch script that is just ``srun my_app`` then
-   exits and ends the job. A step that handles SIGTERM gets the wait when the
-   batch script keeps running, for example because it traps SIGTERM and keeps
-   running after the ``srun`` client exits.
-
-   In a container that a job or step creates, your command runs as PID 1 and
-   sees SIGTERM only if it installs a handler. Otherwise it runs until the
-   SIGKILL. A step joins its job's container only on the batch node, and there it
-   is not PID 1; on the job's other nodes a step with ``--container-image``
-   creates its own.
+   - On agents running as root, steps on the node that runs the batch script end
+     when the script exits, because they share its PID namespace, so they lose the
+     rest of their kill wait if the script exits first.
+   - On agents running as root, a single-task step with no SIGTERM handler that
+     runs outside the job's namespace (the other nodes of a ``batch-host`` job, a
+     standalone ``srun``) is PID 1 and ignores SIGTERM until the SIGKILL.
+   - In a container that a job or step creates, your command runs as PID 1 and
+     sees SIGTERM only if it installs a handler. Otherwise it runs until the
+     SIGKILL.
+   - With cgroups, ``scontrol suspend`` stops a snapshot of the step's processes,
+     so a process in the middle of ``fork`` can escape a suspend.
+   - A signal sent in the first moments of a step, before its program has
+     started, can be dropped on agents running as root.
+   - The ``scancel -b`` and ``--full`` signal scopes are not supported: ``-b`` is
+     accepted but has no effect, and ``--full`` is not recognised.
 
 **Change job state** with ``spur control`` (Slurm ``scontrol``):
 
