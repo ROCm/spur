@@ -532,9 +532,9 @@ pub fn build_mpi_mpirun_wrapper(user_command: &str, total_tasks: u32, is_driver:
             "_TOTAL_TASKS={total_tasks}\n",
             "{preamble}",
             "if [ \"$SPUR_LABEL\" = \"1\" ]; then\n",
-            "  \"$SPUR_MPIRUN\" -np \"$_TOTAL_TASKS\" --bind-to none --tag-output {quoted}\n",
+            "  exec \"$SPUR_MPIRUN\" -np \"$_TOTAL_TASKS\" --bind-to none --tag-output {quoted}\n",
             "else\n",
-            "  \"$SPUR_MPIRUN\" -np \"$_TOTAL_TASKS\" --bind-to none {quoted}\n",
+            "  exec \"$SPUR_MPIRUN\" -np \"$_TOTAL_TASKS\" --bind-to none {quoted}\n",
             "fi\n",
         ),
         total_tasks = total_tasks,
@@ -685,6 +685,39 @@ fn forwarding_wait() -> &'static str {
     )
 }
 
+/// Start `command` as a background rank whose output is prefixed with `[label] `.
+///
+/// The label `sed` is a process substitution so `$!` is the rank, not the
+/// filter; it ignores the forwarded signals so a stop that reaches it cannot
+/// cut the rank's final lines short, and the wrapper waits for it to drain.
+fn labelled_rank_launch(indent: &str, command: &str, label: &str) -> String {
+    [
+        format!(
+            "exec {{_SPUR_FD}}> >(trap '' {}; exec sed \"s/^/[{label}] /\")",
+            forwarded_signals!()
+        ),
+        "_SPUR_SEDS+=($!)".to_string(),
+        format!("{command} >&$_SPUR_FD 2>&1 {{_SPUR_FD}}>&- &"),
+        "_SPUR_PIDS+=($!)".to_string(),
+        "exec {_SPUR_FD}>&-".to_string(),
+        "_spur_flush".to_string(),
+    ]
+    .iter()
+    .map(|line| format!("{indent}{line}\n"))
+    .collect()
+}
+
+/// `exec` form of a command whose `prefix` may lead with setup statements.
+///
+/// The prefix ends in the program prefix (`taskset ... `) after its last
+/// newline; only that final command can take the `exec`.
+fn exec_with_prefix(prefix: &str, program: &str) -> String {
+    match prefix.rsplit_once('\n') {
+        Some((setup, launcher)) => format!("{setup}\n  exec {}{program}", launcher.trim_start()),
+        None => format!("exec {prefix}{program}"),
+    }
+}
+
 /// Start `command` as a background rank and register it with the forwarder.
 fn plain_rank_launch(indent: &str, command: &str) -> String {
     format!("{indent}{command} &\n{indent}_SPUR_PIDS+=($!)\n{indent}_spur_flush\n")
@@ -740,8 +773,10 @@ pub fn build_multi_task_pmix_wrapper(
     wrapper.push_str(PER_TASK_GPU_VISIBILITY_BASH);
 
     wrapper.push_str("  if [ \"$SPUR_LABEL\" = \"1\" ]; then\n");
-    wrapper.push_str(&format!(
-        "    {taskset_prefix}bash {quoted} 2>&1 | sed \"s/^/[$SPUR_PROCID] /\" &\n"
+    wrapper.push_str(&labelled_rank_launch(
+        "    ",
+        &format!("{taskset_prefix}bash {quoted}"),
+        "$SPUR_PROCID",
     ));
     wrapper.push_str("  else\n");
     wrapper.push_str(&plain_rank_launch(
@@ -792,8 +827,10 @@ pub fn build_multi_task_wrapper(
     wrapper.push_str(PER_TASK_GPU_VISIBILITY_BASH);
 
     wrapper.push_str("  if [ \"$SPUR_LABEL\" = \"1\" ]; then\n");
-    wrapper.push_str(&format!(
-        "    {taskset_prefix}bash \"{escaped}\" 2>&1 | sed \"s/^/[$SPUR_PROCID] /\" &\n"
+    wrapper.push_str(&labelled_rank_launch(
+        "    ",
+        &format!("{taskset_prefix}bash \"{escaped}\""),
+        "$SPUR_PROCID",
     ));
     wrapper.push_str("  else\n");
     wrapper.push_str(&plain_rank_launch(
@@ -838,13 +875,19 @@ pub fn build_single_task_wrapper(
     if mpi {
         wrapper.push_str(&mpi_direct_task_preamble(""));
     }
-    if label {
-        wrapper.push_str(&format!(
-            "{taskset_prefix}bash \"{escaped}\" 2>&1 | sed \"s/^/[{procid}] /\"\n"
-        ));
-    } else {
-        wrapper.push_str(&format!("{taskset_prefix}bash \"{escaped}\"\n"));
+    let command = format!("bash \"{escaped}\"");
+    if !label {
+        wrapper.push_str(&exec_with_prefix(&taskset_prefix, &command));
+        wrapper.push('\n');
+        return wrapper;
     }
+    wrapper.push_str(forwarding_preamble());
+    wrapper.push_str(&labelled_rank_launch(
+        "",
+        &format!("{taskset_prefix}{command}"),
+        &procid.to_string(),
+    ));
+    wrapper.push_str(forwarding_wait());
     wrapper
 }
 
@@ -1494,7 +1537,10 @@ mod tests {
         let script = build_single_task_wrapper("/tmp/step.sh", 0, None, false, false);
         assert!(!script.contains("spur/mpi/env.sh"), "{script}");
         assert!(!script.contains("PMIX_SERVER_URI4"), "{script}");
-        assert!(script.ends_with("\nbash \"/tmp/step.sh\"\n"), "{script}");
+        assert!(
+            script.ends_with("\nexec bash \"/tmp/step.sh\"\n"),
+            "{script}"
+        );
     }
 
     #[test]
@@ -1505,7 +1551,7 @@ mod tests {
         assert!(script.contains("_CPU_MAP=(0 4)"), "{script}");
         assert!(!script.contains("exec _CPU_MAP"), "{script}");
         assert!(
-            script.ends_with("taskset -c ${_CPU_MAP[$_CPU_IDX]} bash \"/tmp/step.sh\"\n"),
+            script.ends_with("exec taskset -c ${_CPU_MAP[$_CPU_IDX]} bash \"/tmp/step.sh\"\n"),
             "{script}"
         );
     }
@@ -1557,7 +1603,10 @@ mod wrapper_signal_tests {
     use std::thread::sleep;
     use std::time::Duration;
 
-    use super::{build_multi_task_pmix_wrapper, build_multi_task_wrapper};
+    use super::{
+        build_mpi_mpirun_wrapper, build_multi_task_pmix_wrapper, build_multi_task_wrapper,
+        build_single_task_wrapper,
+    };
 
     const POLLS: u32 = 1000;
     const TICK: Duration = Duration::from_millis(10);
@@ -1609,7 +1658,10 @@ exit $(cat $D/code.$N 2>/dev/null || echo 0)"#;
             let dir = self.dir.path().to_str().expect("utf8 dir");
             let script = RANK_SCRIPT
                 .replace("@DIR@", dir)
-                .replace("@ON_SIGNAL@", on_signal)
+                .replace(
+                    "@ON_SIGNAL@",
+                    if on_signal.is_empty() { ":" } else { on_signal },
+                )
                 .replace("@TAIL@", tail);
             self.put("rank.sh", &script);
         }
@@ -1811,13 +1863,7 @@ exit $(cat $D/code.$N 2>/dev/null || echo 0)"#;
              if [ \"${{SPUR_LOCALID:-0}}\" -ge 1 ]; then\n  touch {dir}/reached\n  read -r _ < {dir}/gate\nfi\n\
              PATH=/usr/bin:/bin exec tr \"$@\"\n"
         );
-        rig.put("bin/tr", &shim);
-        let chmod = Command::new("chmod")
-            .arg("+x")
-            .arg(rig.path("bin/tr"))
-            .status()
-            .expect("chmod");
-        assert!(chmod.success());
+        put_executable(&rig, "bin/tr", &shim);
 
         let wrapper = two_rank_wrapper(&rig);
         let path = format!("{dir}/bin:/usr/bin:/bin");
@@ -1826,12 +1872,13 @@ exit $(cat $D/code.$N 2>/dev/null || echo 0)"#;
         rig.wait_for("reached");
 
         rig.signal(rig.pid(), "USR1");
-        rig.release();
         let gate = fs::OpenOptions::new()
             .write(true)
             .open(&fifo)
             .expect("open gate");
         drop(gate);
+        rig.wait_for_lines("got.0", 1);
+        rig.release();
 
         let code = rig.wait_exit();
         assert_eq!(rig.read("got.0"), "USR1\n", "{}", rig.diagnostics());
@@ -1904,5 +1951,142 @@ exit $(cat $D/code.$N 2>/dev/null || echo 0)"#;
 
         rig.release();
         assert_eq!(rig.wait_exit(), 0);
+    }
+
+    /// Written by a child process: a file this process held open for writing
+    /// while another test thread forked would fail to exec with ETXTBSY.
+    fn put_executable(rig: &Rig, name: &str, contents: &str) {
+        let path = rig.path(name);
+        let status = Command::new("/bin/bash")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"")
+            .arg("put")
+            .arg(contents)
+            .arg(&path)
+            .status()
+            .expect("write executable");
+        assert!(status.success());
+    }
+
+    fn wait_for_seds(rig: &Rig, count: usize) -> Vec<u32> {
+        for _ in 0..POLLS {
+            let seds: Vec<u32> = rig
+                .group_members()
+                .into_iter()
+                .filter(|(_, comm)| comm == "sed")
+                .map(|(pid, _)| pid)
+                .collect();
+            if seds.len() == count {
+                return seds;
+            }
+            sleep(TICK);
+        }
+        panic!("never saw {count} label processes\n{}", rig.diagnostics());
+    }
+
+    #[test]
+    fn labelled_ranks_survive_a_stop_signal() {
+        let mut rig = Rig::new();
+        rig.write_rank(
+            "for i in 1 2 3 4 5; do echo line$i; sleep 0.02; done; exit 0",
+            WAIT_FOR_GO,
+        );
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+
+        let seds = wait_for_seds(&rig, 2);
+        // Filters first: once the wrapper is told, the ranks may finish and
+        // the filters go with them.
+        for sed in seds {
+            rig.signal(sed, "TERM");
+        }
+        rig.signal(rig.pid(), "TERM");
+
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        let out = rig.read("out");
+        for rank in 0..2 {
+            for line in 1..=5 {
+                let want = format!("[{rank}] line{line}\n");
+                assert!(out.contains(&want), "missing {want:?} in\n{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn labelled_output_is_complete_when_ranks_exit() {
+        let mut rig = Rig::new();
+        // Only rank 0 is chatty: two filters flushing 4 KiB blocks into one
+        // file can split each other's lines.
+        rig.write_rank("", "[ $N = 0 ] && seq 1 3000; exit 0");
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+
+        let out = rig.read("out");
+        let numbers: Vec<u32> = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("[0] "))
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        assert_eq!(numbers, (1..=3000).collect::<Vec<u32>>());
+    }
+
+    fn assert_wrapper_execs_the_rank(wrapper: impl Fn(&str) -> String) {
+        let mut rig = Rig::new();
+        rig.write_rank("", "echo $$ > $D/pid");
+        let script = wrapper(&rig.rank_path());
+        rig.spawn(&script, &[]);
+        let pid = rig.pid();
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        assert_eq!(rig.read("pid").trim(), pid.to_string());
+    }
+
+    #[test]
+    fn single_rank_without_label_execs() {
+        assert_wrapper_execs_the_rank(|path| {
+            build_single_task_wrapper(path, 0, None, false, false)
+        });
+    }
+
+    #[test]
+    fn single_rank_with_mpi_execs_after_the_preamble() {
+        assert_wrapper_execs_the_rank(|path| build_single_task_wrapper(path, 0, None, false, true));
+    }
+
+    #[test]
+    fn mpirun_driver_execs_mpirun() {
+        for label in ["0", "1"] {
+            let mut rig = Rig::new();
+            let dir = rig.dir.path().to_str().expect("utf8 dir").to_string();
+            put_executable(
+                &rig,
+                "mpirun.sh",
+                &format!("#!/bin/bash\necho $$ > {dir}/pid\n"),
+            );
+            let wrapper = build_mpi_mpirun_wrapper("true", 2, true);
+            let mpirun = format!("{dir}/mpirun.sh");
+            rig.spawn(&wrapper, &[("SPUR_MPIRUN", &mpirun), ("SPUR_LABEL", label)]);
+            let pid = rig.pid();
+            assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+            assert_eq!(rig.read("pid").trim(), pid.to_string(), "label={label}");
+        }
+    }
+
+    #[test]
+    fn single_rank_with_label_forwards() {
+        let mut rig = Rig::new();
+        rig.put("code.0", "5");
+        let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
+        rig.spawn(&wrapper, &[]);
+        rig.wait_for("ready.0");
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.release();
+
+        assert_eq!(rig.wait_exit(), 5, "{}", rig.diagnostics());
+        assert_eq!(rig.read("got.0"), "TERM\n");
     }
 }
