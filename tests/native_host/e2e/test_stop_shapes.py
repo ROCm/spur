@@ -22,11 +22,12 @@ from cluster import parse_job_id, wait_job, wait_until
 _AUTH_ROOT = {"auth": {"allow_root_jobs": True}}
 
 # Above the 30 s default so a fallback to it shows.
-_TIMEOUT_KILL_WAIT_SECS = 30
-# The ticker outlives the kill wait, so only the SIGKILL ends it.
-_TICKER_LIFETIME_SECS = 40
-# How long after the TERM the ticker must still have been writing ticks. It sits below the
-# kill wait to leave room for the tick cadence and the agent's SIGKILL timing.
+_TIMEOUT_KILL_WAIT_SECS = 40
+# After its TERM the ticker outlives the kill wait, so only the SIGKILL ends it.
+_TICKER_LIFETIME_AFTER_TERM_SECS = _TIMEOUT_KILL_WAIT_SECS + 10
+# How long after the TERM the ticker must still have been writing ticks. A SIGKILL at the
+# start of the stop would leave none; this sits well below the kill wait to leave room for
+# the tick cadence and the agent's SIGKILL timing.
 _MIN_TICKS_AFTER_TERM_SECS = 25
 _TIME_LIMIT_MINUTES = 1
 # The time limit, the 10 s enforcement tick, the kill wait and headroom for polling.
@@ -47,8 +48,10 @@ def cluster_config_overrides():
 
 
 def _write_ticker(cluster, prefix: str) -> tuple[str, str]:
-    """A step that traps TERM, logs it with a timestamp, then keeps ticking once a second.
+    """A step that ticks once a second until stopped, traps TERM, logs it with a timestamp and
+    keeps ticking for longer than the kill wait, then exits 0.
 
+    The end is only set by the TERM, so the step cannot finish before the stop arrives.
     Returns the script and the per-node log it appends to.
     """
     log = f"{cluster.remote_dir}/{prefix}-ticker.log"
@@ -56,9 +59,10 @@ def _write_ticker(cluster, prefix: str) -> tuple[str, str]:
         f"{prefix}-ticker.sh",
         "#!/bin/bash\n"
         f"log={log}\n"
-        'echo "START $(date +%s)" >> "$log"\n'
-        "trap 'echo \"TERM $(date +%s)\" >> \"$log\"' TERM\n"
-        f"end=$((SECONDS + {_TICKER_LIFETIME_SECS}))\n"
+        'echo "START $(date +%s) ${SPUR_JOB_ID:-}" >> "$log"\n'
+        "end=999999\n"
+        "trap 'echo \"TERM $(date +%s)\" >> \"$log\"; "
+        f"end=$((SECONDS + {_TICKER_LIFETIME_AFTER_TERM_SECS}))' TERM\n"
         'while [ "$SECONDS" -lt "$end" ]; do echo "TICK $(date +%s)" >> "$log"; sleep 1; done\n'
         "exit 0\n",
         all_nodes=True,
@@ -67,7 +71,7 @@ def _write_ticker(cluster, prefix: str) -> tuple[str, str]:
 
 
 def _timestamps(content: str, kind: str) -> list[int]:
-    return [int(m.group(1)) for m in re.finditer(rf"^{kind} (\d+)$", content, re.MULTILINE)]
+    return [int(m.group(1)) for m in re.finditer(rf"^{kind} (\d+)(?: \d*)?$", content, re.MULTILINE)]
 
 
 def _wait_tickers_started(cluster, log: str) -> None:
@@ -89,6 +93,15 @@ def _assert_kept_ticking_after_term(cluster, log: str, context: str) -> None:
             f"{name}: the step kept ticking only {kept}s after SIGTERM, but its kill wait is "
             f"{_TIMEOUT_KILL_WAIT_SECS}s ({context}):\n{content}"
         )
+
+
+def _started_job_id(cluster, log: str) -> int | None:
+    """The job id the ticker saw in its environment, from its START line."""
+    for node in cluster.nodes:
+        match = re.search(r"^START \d+ (\d+)$", node.read_file(log), re.MULTILINE)
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def _batch_host(cluster, marker: str) -> str:
@@ -115,6 +128,8 @@ def test_time_limit_kill_wait_holds_on_every_node(cluster):
 
     try:
         _wait_tickers_started(cluster, log)
+        # The batch host's ticker is a step of the job, so its log is complete only
+        # once the job has ended.
         assert wait_job(cluster, job_id, timeout=_JOB_END_WAIT_SECS) == "TO", (
             f"the job must end TIMEOUT once the kill wait is over:\n{cluster.debug_job(job_id)}"
         )
@@ -136,4 +151,9 @@ def test_standalone_srun_keeps_its_kill_wait(cluster):
     )
 
     assert time.time() - started >= 60, "the srun must have run into its time limit"
+    job_id = _started_job_id(cluster, log)
+    assert job_id is not None, "the ticker never recorded its job id"
+    # srun can return before the other node's step has ended.
+    state = wait_job(cluster, job_id, timeout=_JOB_END_WAIT_SECS)
+    assert state == "TO", f"the job must end TIMEOUT, got {state}:\n{cluster.debug_job(job_id)}"
     _assert_kept_ticking_after_term(cluster, log, "time limit, standalone srun")
