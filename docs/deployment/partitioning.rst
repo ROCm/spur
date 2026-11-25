@@ -108,7 +108,20 @@ the long-form subcommands, which take ``--selector`` as comma-separated
 
 All three require the **Administrator** role (see
 :ref:`privileged-operations`). ``delete`` refuses a partition that still has
-running, completing, or suspended jobs.
+running, completing, or suspended jobs, or that a reservation is bound to with
+``PartitionName=`` (see :doc:`/admin-guide/reservations`). Delete the
+reservation first.
+
+A GPU partition can give GPU jobs a default number of CPUs per GPU with
+``def_cpu_per_gpu`` (Slurm's ``DefCpuPerGPU``; see
+:doc:`/admin-guide/configuration`). It applies, at submit, to GPU jobs that set
+neither ``-c`` nor ``--cpus-per-gpu``. Set or change it at runtime with
+``scontrol update partition``; ``DefCpuPerGPU=0`` clears it:
+
+.. code-block:: bash
+
+   scontrol update PartitionName=gpu DefCpuPerGPU=4
+   scontrol update PartitionName=gpu DefCpuPerGPU=0   # clears it
 
 Runtime changes are written to the controller's Raft log, so they replicate to
 follower controllers and survive a restart. A partition deleted at runtime stays
@@ -124,8 +137,11 @@ authoritative again: it overwrites runtime edits to partitions the file defines
 (except a runtime ``PreemptExemptTime`` or ``GraceTime`` the file leaves
 unset), recreates file
 partitions deleted at runtime, and deletes runtime-created partitions the file
-does not define unless they still have active jobs. Copy any runtime change you
-want to keep into ``spur.conf`` before running ``scontrol reconfigure``.
+does not define unless they still have active jobs. Reservations bound to a
+partition it deletes are deleted with it, unless one is used by a running job,
+in which case the partition and its reservations are kept. Copy any runtime
+change you want to keep into ``spur.conf`` before running
+``scontrol reconfigure``.
 
 Applying Config Changes
 -----------------------

@@ -1,12 +1,14 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};
 use tracing::{debug, info};
 
-use spur_core::gpu_request::{distribute_total, resolve_gpu_demand, GpuDemand};
+use spur_core::gpu_request::{
+    distribute_total, resolve_gpu_demand, tasks_per_node_counts, GpuDemand,
+};
 use spur_core::job::{Job, JobId, PartitionTresOvershoot};
 use spur_core::node::Node;
 use spur_core::partition::Partition;
@@ -22,6 +24,7 @@ use crate::partition_cap::{
     partition_cap_ok, planned_memory_adjustment, resolution_rank, TresCharge,
 };
 use crate::timeline::{CapCheck, NodeTimeline, PartitionCharge, UNLIMITED_JOB_DURATION};
+use crate::topology::order_by_locality;
 use crate::traits::{AdmitAll, Assignment, ClusterState, JobStart, Scheduler, StartAdmission};
 
 /// Backfill scheduler.
@@ -42,6 +45,7 @@ pub struct BackfillScheduler {
     last_outcome: HashMap<JobId, Unplaced>,
     /// Off for dry runs, whose outcomes must not reach the log or the dedup above.
     report_unplaced: bool,
+    immediate: bool,
     /// Handed-off nodes the last pass freed because their owner was planned elsewhere.
     released_handoffs: Vec<(String, JobId)>,
     /// Jobs the last pass did not start now while a partition cap was exceeded.
@@ -80,7 +84,7 @@ enum UnplacedKind {
     /// Every candidate partition's cap is below what the job needs on a node,
     /// even with the partition idle there.
     PartitionCapNeverFits,
-    /// Placeable now, but the caller's admission refused the start.
+    /// Placeable, but the caller's admission refused the start or the future slot.
     RefusedAtStart,
 }
 
@@ -115,6 +119,9 @@ impl Unplaced {
         self.kind == other.kind && self.needed_nodes == other.needed_nodes
     }
 }
+
+/// A heterogeneous job's components placed to start now, each with its end.
+type HetStarts = Vec<(Job, chrono::DateTime<Utc>)>;
 
 /// Bundles the reservation-authorization inputs shared by every candidate
 /// node check for one job, to keep `earliest_valid_start` under clippy's arg limit.
@@ -217,12 +224,124 @@ impl<'a> HandoffGate<'a> {
 }
 
 impl BackfillScheduler {
+    pub fn place_releasing(
+        &mut self,
+        projection: &crate::immediate::PlacementProjection<'_>,
+        now: chrono::DateTime<Utc>,
+        budget: &mut crate::immediate::SearchBudget,
+    ) -> Option<Option<Assignment>> {
+        let flags = (self.immediate, self.report_unplaced);
+        self.immediate = true;
+        self.report_unplaced = false;
+        let result = self.place_now_prepared(&projection.request, &projection.state(), now, budget);
+        (self.immediate, self.report_unplaced) = flags;
+        result
+    }
+
+    pub fn immediate_candidates(
+        &self,
+        request: &crate::immediate::PlacementProjection<'_>,
+        now: chrono::DateTime<Utc>,
+    ) -> Vec<usize> {
+        let state = request.state();
+        self.find_suitable_nodes(
+            request.job(),
+            &state,
+            &HandoffGate::new(state.preemption_handoffs),
+            now,
+        )
+    }
+
+    /// Checks only the current window, sharing allocation and partition resolution.
+    pub fn place_now(
+        &mut self,
+        request: &crate::immediate::PlacementRequest,
+        cluster: &ClusterState<'_>,
+        now: chrono::DateTime<Utc>,
+        budget: &mut crate::immediate::SearchBudget,
+    ) -> Option<Option<Assignment>> {
+        let request = crate::immediate::PlacementRequest::new(request.job(), cluster, budget)?;
+        let flags = (self.immediate, self.report_unplaced);
+        self.immediate = true;
+        self.report_unplaced = false;
+        let result = self.place_now_prepared(&request, cluster, now, budget);
+        (self.immediate, self.report_unplaced) = flags;
+        result
+    }
+
+    fn place_now_prepared(
+        &mut self,
+        request: &crate::immediate::PlacementRequest,
+        cluster: &ClusterState<'_>,
+        now: chrono::DateTime<Utc>,
+        budget: &mut crate::immediate::SearchBudget,
+    ) -> Option<Option<Assignment>> {
+        budget.trial(request.trial_work)?;
+        self.init_timelines(cluster.nodes);
+        let until = now + UNLIMITED_JOB_DURATION;
+        for (index, node) in cluster.nodes.iter().enumerate() {
+            if !node.alloc_resources.is_empty() {
+                self.timelines[index].reserve(now, until, node.alloc_resources.clone());
+            }
+            if let Some(blocked) = node.layout_blocked_alloc() {
+                self.timelines[index].reserve(now, until, blocked);
+            }
+        }
+        self.seed_partition_usage(cluster, now);
+        let Some(job) = job_in_eligible_partitions(&request.job, cluster.partitions) else {
+            return Some(None);
+        };
+        let typed_gpu = job_typed_gpu(&job);
+        let candidates = candidate_partitions(&job, cluster.partitions);
+        let handoffs = HandoffGate::new(cluster.preemption_handoffs);
+        let per_partition = candidates
+            .iter()
+            .any(|p| is_capped(p) || p.has_memory_policy() || p.max_mem_per_node.is_some());
+        let resolved = if per_partition {
+            self.resolve_partition(
+                &job,
+                cluster,
+                &handoffs,
+                now,
+                &candidates,
+                typed_gpu.as_deref(),
+            )
+        } else {
+            self.plan_placement(&job, cluster, &handoffs, now, None)
+                .map(|plan| {
+                    let partition = attributed_partition(&candidates, cluster.nodes, &plan.nodes);
+                    (plan, partition)
+                })
+        };
+        Some(
+            resolved
+                .ok()
+                .filter(|(plan, _)| plan.start <= now)
+                .map(|(plan, partition)| Assignment {
+                    job_id: job.job_id,
+                    nodes: plan
+                        .nodes
+                        .into_iter()
+                        .map(|i| cluster.nodes[i].name.clone())
+                        .collect(),
+                    per_node_alloc: plan.per_node_alloc,
+                    memory_adjustment: planned_adjustment(
+                        &job,
+                        partition.as_deref(),
+                        cluster.partitions,
+                    ),
+                    partition,
+                }),
+        )
+    }
+
     pub fn new(max_jobs: usize) -> Self {
         Self {
             timelines: Vec::new(),
             max_jobs,
             last_outcome: HashMap::new(),
             report_unplaced: true,
+            immediate: false,
             released_handoffs: Vec::new(),
             cap_blocks: HashMap::new(),
         }
@@ -372,9 +491,21 @@ impl BackfillScheduler {
 
     /// Initialize or reset timelines from current cluster state.
     fn init_timelines(&mut self, nodes: &[Node]) {
+        if self.timelines.len() == nodes.len() {
+            for (timeline, node) in self.timelines.iter_mut().zip(nodes) {
+                timeline.node_name.clone_from(&node.name);
+                timeline.total.clone_from(&node.total_resources);
+                timeline.pools = node.cpu_pools();
+                timeline.intervals.clear();
+            }
+            return;
+        }
         self.timelines = nodes
             .iter()
-            .map(|n| NodeTimeline::new(n.name.clone(), n.total_resources.clone()))
+            .map(|n| {
+                NodeTimeline::new(n.name.clone(), n.total_resources.clone())
+                    .with_cpu_pools(n.cpu_pools())
+            })
             .collect();
     }
 
@@ -413,6 +544,13 @@ impl BackfillScheduler {
         floor: chrono::DateTime<Utc>,
     ) -> chrono::DateTime<Utc> {
         let max_check = floor + chrono::Duration::days(365);
+        if self.immediate {
+            let allocated = self.timelines[ni].accumulated_at(floor);
+            let fits = self.timelines[ni].admits(&allocated, request)
+                && cap.is_none_or(|cap| self.timelines[ni].cap_admits(cap, floor, duration))
+                && Self::reservation_blocker(res_check, floor, duration).is_none();
+            return if fits { floor } else { max_check };
+        }
         let mut candidate = floor;
         loop {
             if candidate > max_check {
@@ -443,7 +581,7 @@ impl BackfillScheduler {
             if !placement.matches_for_reservation(node, reservations, now) {
                 return false;
             }
-            node.total_resources.can_satisfy(&required) && !handoffs.hides(job, &node.name)
+            node.can_ever_satisfy(&required) && !handoffs.hides(job, &node.name)
         };
         // An additive `--nodelist` needs every listed node, so one hidden node blocks the job.
         let listed_node_hidden = || {
@@ -460,12 +598,15 @@ impl BackfillScheduler {
             return Vec::new();
         }
 
-        nodes
+        let candidates = nodes
             .iter()
             .enumerate()
             .filter(|(_, node)| suitable(node))
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        placement
+            .without_misplacing_agents(nodes, candidates, cluster.script_placement_default)
+            .unwrap_or_default()
     }
 
     /// Free GPUs of `gpu_type` (None = any) on node `ni` at `time`, accounting
@@ -496,20 +637,21 @@ impl BackfillScheduler {
     ) -> Option<HashMap<String, ResourceAllocations>> {
         let (at_time, duration) = window;
         let base = base_node_request(job);
-        let cpu_counts = node_cpu_counts(&job.spec);
+        let tasks = tasks_per_node_counts(&job.spec, job.spec.num_nodes.max(1));
         let gpu_type = demand.gpu_type();
+        // Size from the GPUs this node is given: a `--gpus` total lands
+        // greedily, not evenly, so `--cpus-per-gpu` CPUs follow it.
         let request = |idx: usize, gpus: u32| {
             let mut req = base.clone();
-            req.cpus = cpu_counts.get(idx).copied().unwrap_or(base.cpus).max(1);
+            let tasks_here = tasks.get(idx).copied().unwrap_or(1);
+            req.cpus = job.spec.cpus_on_node(tasks_here, gpus).max(1);
             req.memory_mb = node_memory_mb(&job.spec, u64::from(req.cpus), u64::from(gpus));
             req.gpus = placeholder_gpus(gpus, gpu_type);
             req
         };
         let fits = |ni: usize, req: &ResourceSet| {
             let current = self.timelines[ni].accumulated_at(at_time);
-            nodes[ni]
-                .total_resources
-                .can_satisfy_with_allocated(&current, req)
+            self.timelines[ni].admits(&current, req)
                 && self.scope_admits(ni, req, scope, at_time, duration)
         };
 
@@ -555,10 +697,9 @@ impl BackfillScheduler {
             }
             let node = &nodes[*ni];
             let current = self.timelines[*ni].accumulated_at(at_time);
-            per_node_alloc.insert(
-                node.name.clone(),
-                build_node_allocation(&node.total_resources, &current, &req),
-            );
+            let mut alloc = build_node_allocation(&node.total_resources, &current, &req);
+            stamp_allocation(node, &mut alloc);
+            per_node_alloc.insert(node.name.clone(), alloc);
         }
         Some(per_node_alloc)
     }
@@ -701,10 +842,12 @@ impl BackfillScheduler {
                     busy_until: cluster.busy_until,
                     preemption_handoffs: cluster.preemption_handoffs,
                     partition_node_usage: cluster.partition_node_usage,
+                    script_placement_default: cluster.script_placement_default,
                 };
                 let mut floor = now;
                 loop {
                     let mut trial = Self {
+                        immediate: false,
                         timelines: self.timelines.clone(),
                         max_jobs: 1,
                         last_outcome: HashMap::new(),
@@ -919,6 +1062,8 @@ impl BackfillScheduler {
                 Some(JobStart {
                     job,
                     nodes: &assignment.nodes,
+                    partition: assignment.partition.as_deref(),
+                    memory_adjustment: assignment.memory_adjustment,
                     start: now,
                     end: *end,
                 })
@@ -984,20 +1129,27 @@ impl BackfillScheduler {
             // Add current allocations to timelines. Real per-node end times (from
             // busy_until) replace the flat placeholder wherever known.
             for (i, node) in cluster.nodes.iter().enumerate() {
-                if node.alloc_resources.cpus > 0 || node.alloc_resources.has_devices() {
-                    let free_at = cluster
-                        .busy_until
-                        .get(&node.name)
-                        .copied()
-                        .unwrap_or(now + Duration::hours(24));
+                let free_at = cluster
+                    .busy_until
+                    .get(&node.name)
+                    .copied()
+                    .unwrap_or(now + Duration::hours(24));
+                if !node.alloc_resources.is_empty() {
                     self.timelines[i].reserve(now, free_at, node.alloc_resources.clone());
                 }
-                debug!(
-                    node = %node.name,
-                    alloc_cpus = node.alloc_resources.cpus,
-                    alloc_gpus = node.alloc_resources.total_device_count("gpu"),
-                    "node allocation state"
-                );
+                // Older-layout jobs on these GPUs' reserved CPUs end by
+                // busy_until at the latest, so a GPU job is planned, not refused.
+                if let Some(blocked) = node.layout_blocked_alloc() {
+                    self.timelines[i].reserve(now, free_at, blocked);
+                }
+                if self.report_unplaced {
+                    debug!(
+                        node = %node.name,
+                        alloc_cpus = node.alloc_resources.cpus,
+                        alloc_gpus = node.alloc_resources.total_device_count("gpu"),
+                        "node allocation state"
+                    );
+                }
             }
             self.seed_partition_usage(cluster, now);
         }
@@ -1006,11 +1158,8 @@ impl BackfillScheduler {
         // For each group, ALL components must be schedulable or NONE are scheduled.
         let mut het_groups: HashMap<JobId, Vec<usize>> = HashMap::new();
         for (idx, job) in pending.iter().enumerate() {
-            if let Some(het_id) = job.het_job_id {
+            if let Some(het_id) = job.het_key() {
                 het_groups.entry(het_id).or_default().push(idx);
-            } else if job.het_group == Some(0) {
-                // The anchor component (group 0) uses its own job_id as the key
-                het_groups.entry(job.job_id).or_default().push(idx);
             }
         }
 
@@ -1036,26 +1185,22 @@ impl BackfillScheduler {
         let mut assignments = Vec::new();
         let mut unplaced: HashMap<JobId, Unplaced> = HashMap::new();
         let mut cap_blocks: HashMap<JobId, PartitionCapBlock> = HashMap::new();
-        let limit = pending.len().min(self.max_jobs);
+        let order = grouped_order(pending.len(), &group_of, &het_groups);
+        let limit = order.len().min(self.max_jobs);
 
         // A heterogeneous job's components that can start now are reserved as they are
         // placed, then admitted together once its last component is placed (or the
-        // pass ends first), keyed by that last component's index.
-        let het_last: HashMap<usize, usize> = het_groups
-            .values()
-            .filter(|components| components.len() > 1)
-            .filter_map(|components| components.iter().max().map(|&last| (components, last)))
-            .flat_map(|(components, last)| components.iter().map(move |&i| (i, last)))
-            .collect();
-        let mut het_starts: BTreeMap<usize, Vec<(Job, chrono::DateTime<Utc>)>> = BTreeMap::new();
+        // pass ends first). They are adjacent in `order`, so at most one heterogeneous
+        // job awaits admission.
+        let mut het_open: Option<(JobId, HetStarts)> = None;
 
-        for (job_idx, job) in pending.iter().enumerate().take(limit) {
-            while let Some(entry) = het_starts
-                .first_entry()
-                .filter(|entry| *entry.key() < job_idx)
+        for &job_idx in order.iter().take(limit) {
+            let job = &pending[job_idx];
+            if let Some((_, components)) =
+                het_open.take_if(|(group, _)| group_of.get(&job_idx) != Some(group))
             {
                 self.admit_het_components(
-                    &entry.remove(),
+                    &components,
                     now,
                     admission,
                     &mut handoffs,
@@ -1117,14 +1262,24 @@ impl BackfillScheduler {
                 match self.plan_gpu_job(job, cluster, context, &handoffs, now) {
                     Some((assignment, start)) => {
                         let duration = job.spec.time_limit.unwrap_or(UNLIMITED_JOB_DURATION);
-                        if start <= now
-                            && !admission.admit(&[JobStart {
-                                job,
-                                nodes: &assignment.nodes,
+                        let slot = JobStart {
+                            job,
+                            nodes: &assignment.nodes,
+                            partition: assignment.partition.as_deref(),
+                            memory_adjustment: assignment.memory_adjustment,
+                            start,
+                            end: start + duration,
+                        };
+                        let admitted = if start <= now {
+                            admission.admit(&[JobStart {
                                 start: now,
                                 end: now + duration,
+                                ..slot
                             }])
-                        {
+                        } else {
+                            admission.may_reserve(&slot)
+                        };
+                        if !admitted {
                             handoffs.owner_refused(job.job_id, now);
                             note(UnplacedKind::RefusedAtStart, assignment.nodes.len(), None);
                             continue;
@@ -1206,27 +1361,36 @@ impl BackfillScheduler {
                 partition: partition.as_deref(),
                 typed_gpu: typed_gpu.as_deref(),
             };
+            let node_names: Vec<String> = plan
+                .nodes
+                .iter()
+                .map(|ni| cluster.nodes[*ni].name.clone())
+                .collect();
+            let memory_adjustment =
+                planned_adjustment(job, partition.as_deref(), cluster.partitions);
             if plan.start <= now {
-                let node_names: Vec<String> = plan
-                    .nodes
-                    .iter()
-                    .map(|ni| cluster.nodes[*ni].name.clone())
-                    .collect();
                 let end = now + duration;
-                if let Some(&last) = het_last.get(&job_idx) {
-                    het_starts.entry(last).or_default().push((job.clone(), end));
+                if let Some(&group) = group_of.get(&job_idx) {
+                    het_open
+                        .get_or_insert_with(|| (group, Vec::new()))
+                        .1
+                        .push((job.clone(), end));
                 } else if admission.admit(&[JobStart {
                     job,
                     nodes: &node_names,
+                    partition: partition.as_deref(),
+                    memory_adjustment,
                     start: now,
                     end,
                 }]) {
-                    debug!(
-                        job_id = job.job_id,
-                        nodes = ?node_names,
-                        partition = ?partition,
-                        "scheduling job"
-                    );
+                    if self.report_unplaced {
+                        debug!(
+                            job_id = job.job_id,
+                            nodes = ?node_names,
+                            partition = ?partition,
+                            "scheduling job"
+                        );
+                    }
                 } else {
                     handoffs.owner_refused(job.job_id, now);
                     note(UnplacedKind::RefusedAtStart, plan.nodes.len(), None);
@@ -1238,11 +1402,7 @@ impl BackfillScheduler {
                     job_id: job.job_id,
                     nodes: node_names,
                     per_node_alloc: plan.per_node_alloc,
-                    memory_adjustment: planned_adjustment(
-                        job,
-                        partition.as_deref(),
-                        cluster.partitions,
-                    ),
+                    memory_adjustment,
                     partition,
                 });
             } else if job.idle_fill {
@@ -1253,6 +1413,16 @@ impl BackfillScheduler {
                 // jobs behind a borrow candidate are other borrow candidates (D15).
                 // Without a slot it must not release or hold handoff nodes either.
                 note(UnplacedKind::NoCapacityAtStart, plan.nodes.len(), None);
+            } else if !admission.may_reserve(&JobStart {
+                job,
+                nodes: &node_names,
+                partition: partition.as_deref(),
+                memory_adjustment,
+                start: plan.start,
+                end: plan.start + duration,
+            }) {
+                handoffs.owner_refused(job.job_id, now);
+                note(UnplacedKind::RefusedAtStart, plan.nodes.len(), None);
             } else {
                 handoffs.owner_planned(job.job_id, picked, plan.start, now);
                 self.reserve_plan(job, cluster, &plan, plan.start, duration, charge);
@@ -1263,7 +1433,7 @@ impl BackfillScheduler {
                 );
             }
         }
-        for components in het_starts.into_values() {
+        if let Some((_, components)) = het_open {
             self.admit_het_components(
                 &components,
                 now,
@@ -1430,6 +1600,7 @@ impl BackfillScheduler {
                 partition_cap_ok(partition, &node.name, &used, &charge).err()
             })
             .collect();
+
         (!overshoots.is_empty()).then(|| PartitionCapBlock {
             partition: partition.name.clone(),
             overshoots,
@@ -1560,16 +1731,22 @@ impl BackfillScheduler {
                     duration,
                     floor,
                 );
-                debug!(
-                    job_id = job.job_id,
-                    node = %cluster.nodes[ni].name,
-                    earliest_start = %start,
-                    is_now = (start <= now),
-                    "earliest start for node"
-                );
+                if self.report_unplaced {
+                    debug!(
+                        job_id = job.job_id,
+                        node = %cluster.nodes[ni].name,
+                        earliest_start = %start,
+                        is_now = (start <= now),
+                        "earliest start for node"
+                    );
+                }
                 (ni, start)
             })
             .collect();
+
+        if self.immediate {
+            node_starts.retain(|(_, start)| *start <= now);
+        }
 
         // Free GPUs per candidate, evaluated at each node's own
         // earliest_start (not `now`, which can be stale by then).
@@ -1635,33 +1812,13 @@ impl BackfillScheduler {
             return Err((UnplacedKind::TooFewCandidates, node_starts.len()));
         }
 
-        // Topology-aware reordering for multi-node jobs
-        if needed_nodes > 1 {
-            if let Some(topo) = &cluster.topology {
-                let wants_topo = job.spec.topology.as_deref();
-                if matches!(wants_topo, Some("tree") | Some("block")) {
-                    let candidate_names: Vec<&str> = node_starts
-                        .iter()
-                        .map(|(ni, _)| cluster.nodes[*ni].name.as_str())
-                        .collect();
-                    let local_order = topo.select_local_nodes(&candidate_names, needed_nodes);
-
-                    // Rebuild node_starts ordered by topology locality
-                    let mut reordered = Vec::with_capacity(needed_nodes);
-                    for name in &local_order {
-                        if let Some(pos) = node_starts
-                            .iter()
-                            .position(|(ni, _)| cluster.nodes[*ni].name == *name)
-                        {
-                            reordered.push(node_starts.remove(pos));
-                        }
-                    }
-                    // Append any remaining (shouldn't happen, but safety)
-                    reordered.extend(node_starts);
-                    node_starts = reordered;
-                }
-            }
-        }
+        node_starts = order_by_locality(
+            node_starts,
+            needed_nodes,
+            job.spec.topology.as_deref(),
+            cluster.topology,
+            |ni| cluster.nodes[*ni].name.as_str(),
+        );
 
         if placement.nodelist_is_additive() {
             node_starts.sort_by_key(|(ni, _)| !placement.is_listed(&cluster.nodes[*ni].name));
@@ -1718,6 +1875,9 @@ impl BackfillScheduler {
                 per_node_alloc = allocations;
                 break;
             }
+            if self.immediate {
+                return Err((UnplacedKind::NoCapacityAtStart, assigned_nodes.len()));
+            }
 
             // Per-node timing floors can fit before the full GPU total or
             // uneven CPU share does. Recheck after the next resource release.
@@ -1736,12 +1896,13 @@ impl BackfillScheduler {
         if !heterogeneous {
             for (ni, _) in &assigned_nodes {
                 let node = &cluster.nodes[*ni];
-                let node_alloc = if job.spec.exclusive {
+                let mut node_alloc = if job.spec.exclusive {
                     build_exclusive_allocation(&node.total_resources, required.memory_mb)
                 } else {
                     let current = self.timelines[*ni].accumulated_at(earliest);
                     build_node_allocation(&node.total_resources, &current, &required)
                 };
+                stamp_allocation(node, &mut node_alloc);
                 per_node_alloc.insert(node.name.clone(), node_alloc);
             }
         }
@@ -1751,6 +1912,14 @@ impl BackfillScheduler {
             start: earliest,
             per_node_alloc,
         })
+    }
+}
+
+/// Record which of the allocation's CPUs its GPUs' reserved cores cover. Only
+/// nodes whose GPUs reserve cores are tagged, so others serialize as before.
+fn stamp_allocation(node: &Node, alloc: &mut ResourceAllocations) {
+    if let Some(layout) = node.core_layout.as_ref().filter(|l| l.pools().is_some()) {
+        layout.stamp(alloc);
     }
 }
 
@@ -1837,11 +2006,7 @@ impl Scheduler for BackfillScheduler {
 pub fn base_node_request(job: &Job) -> ResourceSet {
     // Minimum per-node CPU share for feasibility filtering; exact per-node
     // counts are resolved at allocation. Floors at one CPU.
-    let cpus = match job.spec.tasks_per_node {
-        Some(tasks_per_node) => tasks_per_node * job.spec.cpus_per_task,
-        None => (job.spec.num_tasks / job.spec.num_nodes.max(1)) * job.spec.cpus_per_task,
-    }
-    .max(1);
+    let cpus = (min_node_tasks(&job.spec) * job.spec.cpus_per_task).max(1);
 
     let memory = node_memory_mb(&job.spec, u64::from(cpus), 0);
 
@@ -1878,6 +2043,12 @@ pub fn base_node_request(job: &Job) -> ResourceSet {
     }
 }
 
+/// Tasks on the node holding the fewest, for the per-node CPU floor.
+fn min_node_tasks(spec: &spur_core::job::JobSpec) -> u32 {
+    spec.tasks_per_node
+        .unwrap_or(spec.num_tasks / spec.num_nodes.max(1))
+}
+
 /// Placeholder GPU list of `count` devices of an optional type, used to probe
 /// node capacity via [`ResourceSet::can_satisfy`] and build allocations.
 fn placeholder_gpus(count: u32, gpu_type: Option<&str>) -> Vec<spur_core::resource::GpuResource> {
@@ -1891,6 +2062,8 @@ fn placeholder_gpus(count: u32, gpu_type: Option<&str>) -> Vec<spur_core::resour
             link_type: spur_core::resource::GpuLinkType::PCIe,
             topology: None,
             stable_id: 0,
+            numa_node: None,
+            affinity_cpus: Vec::new(),
         })
         .collect()
 }
@@ -1909,26 +2082,55 @@ fn homogeneous_per_node(demand: &GpuDemand) -> Option<u32> {
     }
 }
 
+/// The pending indices in queue order, each heterogeneous job's components moved up
+/// behind its first, so no job is planned while they hold nodes a refusal would free.
+fn grouped_order(
+    len: usize,
+    group_of: &HashMap<usize, JobId>,
+    het_groups: &HashMap<JobId, Vec<usize>>,
+) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    let mut order = Vec::with_capacity(len);
+    for idx in 0..len {
+        match group_of.get(&idx) {
+            Some(group) => {
+                if seen.insert(*group) {
+                    order.extend_from_slice(&het_groups[group]);
+                }
+            }
+            None => order.push(idx),
+        }
+    }
+    order
+}
+
 /// Whether a job's per-node CPU demand is non-uniform, so it must take the
 /// heterogeneous allocation path rather than the uniform fast path.
 fn cpu_is_heterogeneous(job: &Job) -> bool {
     if job.spec.exclusive {
         return false;
     }
+    // An estimate suffices: a `--gpus` total takes this path anyway, and
+    // per-node GPU counts are exact.
     let counts = node_cpu_counts(&job.spec);
     counts.iter().min() != counts.iter().max()
 }
 
 /// The single-node resource request used for feasibility filtering and
 /// earliest-start computation. For homogeneous demand this carries the exact
-/// per-node GPU count; for heterogeneous demand it carries the minimum (one
-/// GPU per node), with the concrete per-node counts resolved at allocation.
+/// per-node GPU count, including the whole GPU total for a one-node job.
+/// Multi-node heterogeneous demand carries the minimum (one GPU per node),
+/// with concrete per-node counts resolved at allocation.
 pub fn job_resource_request(job: &Job) -> ResourceSet {
     let mut rs = base_node_request(job);
     let demand = resolve_gpu_demand(&job.spec).unwrap_or(GpuDemand::None);
-    // Heterogeneous demand needs at least one GPU per node for feasibility;
-    // homogeneous demand carries its exact per-node count.
-    let per_node = homogeneous_per_node(&demand).unwrap_or(1);
+    let per_node = match &demand {
+        GpuDemand::Total { count, .. } if job.spec.num_nodes <= 1 => *count,
+        _ => homogeneous_per_node(&demand).unwrap_or(1),
+    };
+    rs.cpus = rs
+        .cpus
+        .max(job.spec.cpus_on_node(min_node_tasks(&job.spec), per_node));
     rs.gpus = placeholder_gpus(per_node, demand.gpu_type());
     rs.memory_mb = node_memory_mb(&job.spec, u64::from(rs.cpus), u64::from(per_node));
     rs
@@ -1938,9 +2140,10 @@ pub fn job_resource_request(job: &Job) -> ResourceSet {
 mod tests {
     use super::*;
     use spur_core::job::JobSpec;
-    use spur_core::node::NodeState;
+    use spur_core::node::{NodeSource, NodeState, CAP_SCRIPT_PLACEMENT};
     use spur_core::partition::Partition;
     use spur_core::resource::{GpuLinkType, GpuResource, ResourceAllocations};
+    use spur_core::script_placement::ScriptPlacement;
     use spur_core::topology::{SwitchConfig, TopologyTree};
     use std::collections::HashSet;
 
@@ -2001,6 +2204,7 @@ mod tests {
             busy_until: &HashMap::new(),
             preemption_handoffs: &handoffs,
             partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
         };
         let mut scheduler = BackfillScheduler::new(100);
         assert!(!state.handoff_allows(&competitor, "node001"));
@@ -2024,6 +2228,7 @@ mod tests {
             busy_until: &HashMap::new(),
             preemption_handoffs: &owned(&[("node001", 1)]),
             partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
         };
         let mut scheduler = BackfillScheduler::new(100);
         assert!(state.listed_node_handed_off(&competitor, &NodePlacement::new(&competitor)));
@@ -2054,6 +2259,7 @@ mod tests {
             busy_until,
             preemption_handoffs: handoffs,
             partition_node_usage: &NO_USAGE,
+            script_placement_default: Default::default(),
         }
     }
 
@@ -2305,6 +2511,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         assert!(sched.schedule(&[job], &cluster).is_empty());
@@ -2331,6 +2538,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         assert!(sched.schedule(&[make_job(1, 4, 1)], &cluster).is_empty());
@@ -2357,6 +2565,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         assert!(sched.schedule(&[make_job(1, 4, 1)], &cluster).is_empty());
@@ -2497,6 +2706,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let job = make_job_with_nodelist(1, 1, Some("node001"), None);
@@ -2533,6 +2743,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -2560,6 +2771,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -2600,6 +2812,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[job], &cluster);
@@ -2651,6 +2864,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[job], &cluster);
@@ -2712,6 +2926,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[job], &cluster);
@@ -2757,6 +2972,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -2776,6 +2992,8 @@ mod tests {
                 link_type: GpuLinkType::XGMI,
                 topology: None,
                 stable_id: i as u64,
+                numa_node: None,
+                affinity_cpus: Vec::new(),
             })
             .collect();
         let mut node = Node::new(
@@ -2790,6 +3008,53 @@ mod tests {
         node.state = NodeState::Idle;
         node.partitions = vec!["default".into()];
         node
+    }
+
+    #[test]
+    fn one_node_gpu_total_rejects_insufficient_inventory_before_exclusive_placement() {
+        for exclusive in [false, true] {
+            for gpu_type in [None, Some("mi300x"), Some("other")] {
+                let mut nodes = [make_gpu_node(1), make_gpu_node(2)];
+                nodes[0].name = "small".into();
+                nodes[1].name = "big".into();
+                let job = Job::new(
+                    1,
+                    JobSpec {
+                        exclusive,
+                        gpus: Some(spur_core::gpu_request::GpuRequest::new(
+                            2,
+                            gpu_type.map(str::to_owned),
+                        )),
+                        memory_per_gpu_mb: Some(1000),
+                        ..Default::default()
+                    },
+                );
+                for available in [1, 2] {
+                    let cluster = ClusterState {
+                        nodes: &nodes[..available],
+                        partitions: &[],
+                        reservations: &[],
+                        topology: None,
+                        fabric: None,
+                        busy_until: &HashMap::new(),
+                        preemption_handoffs: &HashMap::new(),
+                        partition_node_usage: &HashMap::new(),
+                        script_placement_default: Default::default(),
+                    };
+                    let assignments =
+                        BackfillScheduler::new(1).schedule(std::slice::from_ref(&job), &cluster);
+                    if available == 1 || gpu_type == Some("other") {
+                        assert!(assignments.is_empty(), "{exclusive} {gpu_type:?}");
+                    } else {
+                        assert_eq!(assignments.len(), 1);
+                        assert_eq!(assignments[0].nodes, vec!["big"]);
+                        let allocation = &assignments[0].per_node_alloc["big"];
+                        assert_eq!(allocation.total_device_count("gpu"), 2);
+                        assert_eq!(allocation.memory_mb, 2000);
+                    }
+                }
+            }
+        }
     }
 
     fn make_gpu_job(id: u32, gpu_count: u32) -> Job {
@@ -2836,6 +3101,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -2909,6 +3175,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -2936,6 +3203,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -2967,6 +3235,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -2993,6 +3262,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3033,6 +3303,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3079,6 +3350,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3108,6 +3380,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3141,6 +3414,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[big, small], &cluster);
@@ -3178,6 +3452,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[big, small], &cluster);
@@ -3225,6 +3500,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[big, small], &cluster);
@@ -3264,6 +3540,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[big, small], &cluster);
@@ -3314,6 +3591,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[big, small], &cluster);
@@ -3365,6 +3643,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[big, small], &cluster);
@@ -3398,6 +3677,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         let big = Job::new(
@@ -3425,6 +3705,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[reservation],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         sched.schedule(&[big], &cluster);
@@ -3464,6 +3745,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         assert!(sched.schedule(&[make_job(1, 1, 32)], &cluster).is_empty());
@@ -3506,6 +3788,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&[big], &cluster);
@@ -3540,6 +3823,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         // Every node is idle and unclaimed with nothing pending.
@@ -3575,6 +3859,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         // Both need node001+node002; job 8 is queued behind job 7's reservation
@@ -3637,6 +3922,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3663,6 +3949,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3691,6 +3978,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3723,6 +4011,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3754,6 +4043,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3799,11 +4089,80 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topology),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
         assert_eq!(assignments.len(), 1);
         assert!(assignments[0].nodes.contains(&"node001".to_string()));
+    }
+
+    #[test]
+    fn topology_prefers_locality_within_the_earliest_start_window() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        for mode in ["tree", "block"] {
+            for delay in [0, 10] {
+                for require_busy in [false, true] {
+                    let mut sched = BackfillScheduler::new(1);
+                    let mut nodes = make_nodes(3);
+                    nodes[1].alloc_resources = ResourceAllocations::with_scalar(64, 0);
+                    if delay > 0 {
+                        nodes[2].alloc_resources = ResourceAllocations::with_scalar(64, 0);
+                    }
+                    let busy_until = HashMap::from([
+                        ("node002".into(), now + Duration::minutes(60)),
+                        ("node003".into(), now + Duration::minutes(delay)),
+                    ]);
+                    let topology = TopologyTree::from_blocks(
+                        &["node001".into(), "node002".into(), "node003".into()],
+                        2,
+                    );
+                    let partitions = vec![Partition {
+                        name: "default".into(),
+                        ..Default::default()
+                    }];
+                    let cluster = ClusterState {
+                        nodes: &nodes,
+                        partitions: &partitions,
+                        reservations: &[],
+                        topology: Some(&topology),
+                        fabric: None,
+                        busy_until: &busy_until,
+                        preemption_handoffs: &HashMap::new(),
+                        partition_node_usage: &Default::default(),
+                        script_placement_default: Default::default(),
+                    };
+                    let mut job = make_job(1, 2, 1);
+                    job.spec.topology = Some(mode.into());
+                    if require_busy {
+                        job.spec.nodelist = Some("node002".into());
+                    }
+                    let assignments =
+                        sched.schedule_jobs(&[job], &cluster, now, true, &mut AdmitAll);
+                    if delay == 0 && !require_busy {
+                        assert_eq!(assignments.len(), 1, "{mode}");
+                        assert_eq!(
+                            HashSet::from_iter(assignments[0].nodes.iter().map(String::as_str)),
+                            HashSet::from(["node001", "node003"])
+                        );
+                        continue;
+                    }
+                    assert!(assignments.is_empty());
+                    let plan = sched.planned_job_starts();
+                    let (chosen, start) = &plan[&1];
+                    if require_busy {
+                        assert!(chosen.iter().any(|name| name == "node002"));
+                        assert_eq!(*start, now + Duration::minutes(60));
+                    } else {
+                        assert_eq!(
+                            HashSet::from_iter(chosen.iter().map(String::as_str)),
+                            HashSet::from(["node001", "node003"])
+                        );
+                        assert_eq!(*start, now + Duration::minutes(delay));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3829,6 +4188,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3855,6 +4215,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3886,6 +4247,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3920,6 +4282,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3954,6 +4317,7 @@ mod tests {
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -3982,6 +4346,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         }];
 
         let pending = vec![make_job_with_nodelist(1, 3, Some("node001"), None)];
@@ -3994,6 +4359,7 @@ mod tests {
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4020,6 +4386,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4046,6 +4413,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4082,6 +4450,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
         assert_eq!(assignments.len(), 1);
@@ -4113,9 +4482,132 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
         assert_eq!(assignments.len(), 0); // No nodes with mi300x
+    }
+
+    fn schedule_with_placement_default(
+        job: &Job,
+        nodes: &[Node],
+        script_placement_default: ScriptPlacement,
+    ) -> Vec<Assignment> {
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        BackfillScheduler::new(100).schedule(
+            std::slice::from_ref(job),
+            &ClusterState {
+                fabric: None,
+                nodes,
+                partitions: &partitions,
+                reservations: &[],
+                topology: None,
+                busy_until: &HashMap::new(),
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default,
+            },
+        )
+    }
+
+    fn runner_job(id: u32, nodes: u32, requested: Option<ScriptPlacement>) -> Job {
+        let mut job = make_job(id, nodes, 4);
+        job.spec.script = Some("#!/bin/bash\n./runner.sh\n".into());
+        job.spec.script_placement = requested;
+        job
+    }
+
+    #[test]
+    fn a_placement_an_older_agent_would_get_wrong_waits_for_upgraded_nodes() {
+        let mut nodes = make_nodes(2);
+        nodes[0].capabilities = vec![CAP_SCRIPT_PLACEMENT.into()];
+        let explicit = runner_job(1, 2, Some(ScriptPlacement::BatchHost));
+        let defaulted = runner_job(2, 2, None);
+
+        assert!(
+            schedule_with_placement_default(&explicit, &nodes, ScriptPlacement::Auto).is_empty()
+        );
+        assert!(
+            schedule_with_placement_default(&defaulted, &nodes, ScriptPlacement::BatchHost)
+                .is_empty(),
+            "the cluster default applies to a job that chose nothing"
+        );
+
+        nodes[1].capabilities = vec![CAP_SCRIPT_PLACEMENT.into()];
+        assert_eq!(
+            schedule_with_placement_default(&explicit, &nodes, ScriptPlacement::Auto).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_job_an_older_agent_launches_alike_may_use_it() {
+        let nodes = make_nodes(2);
+
+        let auto = runner_job(1, 2, None);
+        assert_eq!(
+            schedule_with_placement_default(&auto, &nodes, ScriptPlacement::Auto).len(),
+            1
+        );
+        let single = runner_job(2, 1, Some(ScriptPlacement::BatchHost));
+        assert_eq!(
+            schedule_with_placement_default(&single, &nodes, ScriptPlacement::Auto).len(),
+            1,
+            "one node runs the script once either way"
+        );
+    }
+
+    #[test]
+    fn a_job_pinned_to_an_older_agent_waits_instead_of_dropping_the_pin() {
+        let mut nodes = make_nodes(3);
+        nodes[1].capabilities = vec![CAP_SCRIPT_PLACEMENT.into()];
+        nodes[2].capabilities = vec![CAP_SCRIPT_PLACEMENT.into()];
+        let mut pinned = runner_job(1, 2, Some(ScriptPlacement::BatchHost));
+        pinned.spec.nodelist = Some("node001".into());
+
+        assert!(schedule_with_placement_default(&pinned, &nodes, ScriptPlacement::Auto).is_empty());
+
+        nodes[0].capabilities = vec![CAP_SCRIPT_PLACEMENT.into()];
+        let assignments = schedule_with_placement_default(&pinned, &nodes, ScriptPlacement::Auto);
+        assert_eq!(assignments.len(), 1);
+        assert!(assignments[0].nodes.iter().any(|n| n == "node001"));
+    }
+
+    #[test]
+    fn a_driver_script_runs_on_older_native_agents_beside_a_k8s_node() {
+        let mut nodes = make_nodes(3);
+        nodes[0].source = NodeSource::Kubernetes {
+            namespace: "spur".into(),
+        };
+        let mut driver = runner_job(1, 2, None);
+        driver.spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
+
+        let assignments = schedule_with_placement_default(&driver, &nodes, ScriptPlacement::Auto);
+        assert_eq!(assignments.len(), 1, "the two native nodes launch it alike");
+        let mut placed = assignments[0].nodes.clone();
+        placed.sort();
+        assert_eq!(placed, ["node002", "node003"]);
+    }
+
+    #[test]
+    fn a_batch_job_never_lands_on_a_k8s_node() {
+        let mut nodes = make_nodes(2);
+        nodes[0].source = NodeSource::Kubernetes {
+            namespace: "spur".into(),
+        };
+
+        assert!(
+            schedule_with_placement_default(&runner_job(1, 2, None), &nodes, ScriptPlacement::Auto)
+                .is_empty(),
+            "one native node is too few"
+        );
+        let single =
+            schedule_with_placement_default(&runner_job(2, 1, None), &nodes, ScriptPlacement::Auto);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].nodes, ["node002"]);
     }
 
     #[test]
@@ -4143,6 +4635,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
         assert_eq!(assignments.len(), 1);
@@ -4169,6 +4662,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4194,6 +4688,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4222,6 +4717,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4268,6 +4764,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4306,6 +4803,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4356,6 +4854,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4393,6 +4892,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4412,12 +4912,25 @@ mod tests {
         pub(super) end: chrono::DateTime<Utc>,
     }
 
+    impl From<&JobStart<'_>> for Asked {
+        fn from(start: &JobStart<'_>) -> Self {
+            Self {
+                job_id: start.job.job_id,
+                nodes: start.nodes.to_vec(),
+                start: start.start,
+                end: start.end,
+            }
+        }
+    }
+
     /// Records every batch of starts it is asked about and refuses any batch that
-    /// holds one of `refused`.
+    /// holds one of `refused`; likewise each future slot, refusing `refused_slots`.
     #[derive(Default)]
     pub(super) struct Recorder {
         pub(super) refused: HashSet<JobId>,
         pub(super) asked: Vec<Vec<Asked>>,
+        pub(super) refused_slots: HashSet<JobId>,
+        pub(super) slots_asked: Vec<Asked>,
     }
 
     impl Recorder {
@@ -4438,18 +4951,13 @@ mod tests {
 
     impl StartAdmission for Recorder {
         fn admit(&mut self, starts: &[JobStart<'_>]) -> bool {
-            self.asked.push(
-                starts
-                    .iter()
-                    .map(|s| Asked {
-                        job_id: s.job.job_id,
-                        nodes: s.nodes.to_vec(),
-                        start: s.start,
-                        end: s.end,
-                    })
-                    .collect(),
-            );
+            self.asked.push(starts.iter().map(Asked::from).collect());
             starts.iter().all(|s| !self.refused.contains(&s.job.job_id))
+        }
+
+        fn may_reserve(&mut self, slot: &JobStart<'_>) -> bool {
+            self.slots_asked.push(Asked::from(slot));
+            !self.refused_slots.contains(&slot.job.job_id)
         }
     }
 
@@ -4491,6 +4999,7 @@ mod tests {
             topology: None,
             preemption_handoffs: &Default::default(),
             partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
         };
         sched.schedule_with(pending, &cluster, now, admission)
     }
@@ -4665,10 +5174,10 @@ mod tests {
             &mut admission,
         );
 
-        assert_eq!(admission.batches(), [vec![2], vec![1, 3], vec![4]]);
+        assert_eq!(admission.batches(), [vec![1, 3], vec![2], vec![4]]);
         assert_eq!(
             started(&assignments),
-            [(2, vec!["node002"]), (4, vec!["node001", "node003"])]
+            [(2, vec!["node001"]), (4, vec!["node002", "node003"])]
         );
         for component in [1, 3] {
             assert_eq!(
@@ -4710,6 +5219,106 @@ mod tests {
     }
 
     #[test]
+    fn a_het_jobs_components_are_placed_before_a_job_queued_between_them() {
+        let mut sched = BackfillScheduler::new(100);
+
+        let pending = [
+            het_component(make_job(1, 1, 64), 0, 1),
+            make_job(2, 1, 64),
+            het_component(make_job(3, 1, 64), 1, 1),
+        ];
+        let assignments = schedule_admitting(
+            &mut sched,
+            &make_nodes(2),
+            &HashMap::new(),
+            &pending,
+            Utc::now(),
+            &mut AdmitAll,
+        );
+
+        assert_eq!(
+            started(&assignments),
+            [(1, vec!["node001"]), (3, vec!["node002"])]
+        );
+        assert_eq!(
+            sched.last_outcome[&2].kind,
+            UnplacedKind::FutureSlotReserved
+        );
+    }
+
+    #[test]
+    fn the_depth_limit_counts_a_het_jobs_components_where_they_are_placed() {
+        let mut sched = BackfillScheduler::new(2);
+
+        let pending = [
+            het_component(make_job(1, 1, 64), 0, 1),
+            make_job(2, 1, 64),
+            het_component(make_job(3, 1, 64), 1, 1),
+        ];
+        let assignments = schedule_admitting(
+            &mut sched,
+            &make_nodes(2),
+            &HashMap::new(),
+            &pending,
+            Utc::now(),
+            &mut AdmitAll,
+        );
+
+        assert_eq!(
+            started(&assignments),
+            [(1, vec!["node001"]), (3, vec!["node002"])]
+        );
+        assert!(!sched.last_outcome.contains_key(&2));
+    }
+
+    #[test]
+    fn grouped_order_moves_each_het_jobs_components_up_behind_its_first() {
+        let het_groups: HashMap<JobId, Vec<usize>> =
+            HashMap::from([(10, vec![0, 4]), (20, vec![2, 3, 6]), (30, vec![5])]);
+        let group_of: HashMap<usize, JobId> = het_groups
+            .iter()
+            .filter(|(_, components)| components.len() > 1)
+            .flat_map(|(group, components)| components.iter().map(move |&idx| (idx, *group)))
+            .collect();
+
+        assert_eq!(
+            grouped_order(7, &group_of, &het_groups),
+            [0, 4, 1, 2, 3, 6, 5]
+        );
+    }
+
+    #[test]
+    fn a_job_queued_between_a_refused_het_jobs_components_starts_on_their_nodes() {
+        let mut sched = BackfillScheduler::new(100);
+        let mut admission = Recorder::refusing(3);
+
+        // Job 2 needs both nodes, so it can start only once the het job's are free.
+        let pending = [
+            het_component(make_job(1, 1, 64), 0, 1),
+            make_job(2, 2, 64),
+            het_component(make_job(3, 1, 64), 1, 1),
+        ];
+        let assignments = schedule_admitting(
+            &mut sched,
+            &make_nodes(2),
+            &HashMap::new(),
+            &pending,
+            Utc::now(),
+            &mut admission,
+        );
+
+        assert_eq!(admission.batches(), [vec![1, 3], vec![2]]);
+        assert_eq!(started(&assignments), [(2, vec!["node001", "node002"])]);
+        for component in [1, 3] {
+            assert_eq!(
+                sched.last_outcome[&component].kind,
+                UnplacedKind::RefusedAtStart
+            );
+            assert!(!holds_a_slot(&sched, component));
+        }
+    }
+
+    #[test]
     fn a_refused_handoff_owner_leaves_its_node_to_the_next_job() {
         let nodes = make_nodes(1);
         let handoffs = owned(&[("node001", 1)]);
@@ -4730,6 +5339,67 @@ mod tests {
         assert_eq!(started(&assignments), [(2, vec!["node001"])]);
         assert_eq!(sched.last_outcome[&1].kind, UnplacedKind::RefusedAtStart);
         assert_eq!(sched.released_handoffs(), [("node001".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_job_refused_its_future_slot_holds_none_and_releases_its_handoff() {
+        let mut nodes = make_nodes(2);
+        nodes[0].alloc_resources = ResourceAllocations::with_scalar(64, 256_000);
+        let handoffs = owned(&[("node001", 1)]);
+        let busy_until =
+            HashMap::from([("node001".to_string(), Utc::now() + Duration::minutes(5))]);
+        let mut owner = job_for(1, 1, Duration::hours(1));
+        owner.spec.nodelist = Some("node001".into());
+        let mut sched = BackfillScheduler::new(100);
+        let mut admission = Recorder {
+            refused_slots: HashSet::from([1]),
+            ..Default::default()
+        };
+
+        let assignments = sched.schedule_with(
+            &[owner, job_for(2, 1, Duration::hours(1))],
+            &handoff_state(&nodes, &busy_until, &handoffs),
+            Utc::now(),
+            &mut admission,
+        );
+
+        assert_eq!(started(&assignments), [(2, vec!["node002"])]);
+        assert_eq!(admission.slots_asked.len(), 1);
+        assert_eq!(admission.slots_asked[0].job_id, 1);
+        assert_eq!(admission.slots_asked[0].nodes, ["node001"]);
+        assert_eq!(sched.last_outcome[&1].kind, UnplacedKind::RefusedAtStart);
+        assert!(plan_of(&sched, 1).is_none());
+        assert!(!holds_a_slot(&sched, 1));
+        assert_eq!(sched.released_handoffs(), [("node001".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_job_admitted_its_future_slot_keeps_it_and_its_handoff() {
+        let mut nodes = make_nodes(1);
+        nodes[0].alloc_resources = ResourceAllocations::with_scalar(64, 256_000);
+        let handoffs = owned(&[("node001", 1)]);
+        let busy_until =
+            HashMap::from([("node001".to_string(), Utc::now() + Duration::minutes(5))]);
+        let mut sched = BackfillScheduler::new(100);
+        let mut admission = Recorder::default();
+
+        let assignments = sched.schedule_with(
+            &[job_for(1, 1, Duration::hours(1))],
+            &handoff_state(&nodes, &busy_until, &handoffs),
+            Utc::now(),
+            &mut admission,
+        );
+
+        assert!(assignments.is_empty());
+        assert_eq!(admission.slots_asked.len(), 1);
+        assert_eq!(admission.slots_asked[0].job_id, 1);
+        assert_eq!(admission.slots_asked[0].nodes, ["node001"]);
+        assert_eq!(
+            sched.last_outcome[&1].kind,
+            UnplacedKind::FutureSlotReserved
+        );
+        assert!(plan_of(&sched, 1).is_some());
+        assert!(sched.released_handoffs().is_empty());
     }
 
     #[test]
@@ -4779,7 +5449,7 @@ mod tests {
         assert_eq!(admission.batches(), [vec![1, 3], vec![2, 4]]);
         assert_eq!(
             started(&assignments),
-            [(1, vec!["node001"]), (3, vec!["node003"])]
+            [(1, vec!["node001"]), (3, vec!["node002"])]
         );
         for component in [2, 4] {
             assert_eq!(
@@ -4791,8 +5461,8 @@ mod tests {
     }
 
     #[test]
-    fn het_jobs_cut_by_the_depth_limit_are_admitted_separately() {
-        let mut sched = BackfillScheduler::new(2);
+    fn a_het_job_cut_by_the_depth_limit_is_admitted_on_its_own() {
+        let mut sched = BackfillScheduler::new(3);
         let mut admission = Recorder::refusing(2);
 
         let pending = [
@@ -4810,8 +5480,11 @@ mod tests {
             &mut admission,
         );
 
-        assert_eq!(admission.batches(), [vec![1], vec![2]]);
-        assert_eq!(started(&assignments), [(1, vec!["node001"])]);
+        assert_eq!(admission.batches(), [vec![1, 3], vec![2]]);
+        assert_eq!(
+            started(&assignments),
+            [(1, vec!["node001"]), (3, vec!["node002"])]
+        );
         assert_eq!(sched.last_outcome[&2].kind, UnplacedKind::RefusedAtStart);
         assert!(!holds_a_slot(&sched, 2));
     }
@@ -4882,6 +5555,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
         assert_eq!(assignments.len(), 1);
@@ -4910,6 +5584,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -4949,6 +5624,7 @@ mod tests {
                 partitions: &partitions,
                 reservations: &[],
                 topology: None,
+                script_placement_default: Default::default(),
             };
 
             let assignments = sched.schedule(&pending, &cluster);
@@ -4993,6 +5669,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
         assert_eq!(assignments.len(), 1);
@@ -5013,6 +5690,7 @@ mod tests {
             users,
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         }
     }
 
@@ -5044,6 +5722,7 @@ mod tests {
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -5082,6 +5761,7 @@ mod tests {
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -5120,6 +5800,7 @@ mod tests {
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -5146,6 +5827,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         // Non-reservation job should be able to use node001 since reservation is inactive
@@ -5160,6 +5842,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[future_reservation],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -5187,6 +5870,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         let mut job = make_job(1, 1, 1);
@@ -5202,6 +5886,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[future_reservation],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -5235,6 +5920,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         let mut big = make_job(1, 2, 1);
@@ -5252,6 +5938,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[reservation],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         sched.schedule(&[big], &cluster);
@@ -5294,6 +5981,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         let mut big = total_gpu_job(1, 2, 8);
@@ -5311,6 +5999,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[reservation],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         sched.schedule(&[big], &cluster);
@@ -5477,6 +6166,248 @@ mod tests {
         // 4 tasks / 2 nodes = 2 tasks/node * 2 cpus = 4 cpus; 4 * 512 MB.
         assert_eq!(request.cpus, 4);
         assert_eq!(request.memory_mb, 2048);
+    }
+
+    /// `general` general CPUs plus `gpus` GPUs (stable ids 1..) reserving `r` CPUs each.
+    fn reserved_gpu_node(general: u32, gpus: u32, r: u32) -> Node {
+        use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
+        let mut node = make_gpu_node(gpus);
+        for gpu in &mut node.total_resources.gpus {
+            gpu.stable_id += 1;
+        }
+        node.total_resources.cpus = general + gpus * r;
+        node.core_layout = Some(CoreLayout {
+            spec_cpus: vec![],
+            mem_spec_mb: 0,
+            gpu_reserved: (0..gpus)
+                .map(|g| GpuReservedCpus {
+                    stable_id: u64::from(g) + 1,
+                    cpus: (g * r..(g + 1) * r).collect(),
+                })
+                .collect(),
+            general_cpus: (gpus * r..gpus * r + general).collect(),
+            daemons_off_spec: false,
+            trimmed_cpus: vec![],
+        });
+        node
+    }
+
+    fn schedule_on(nodes: &[Node], jobs: &[Job]) -> Vec<Assignment> {
+        schedule_with(nodes, &[], jobs)
+    }
+
+    fn schedule_with(nodes: &[Node], partitions: &[Partition], jobs: &[Job]) -> Vec<Assignment> {
+        let busy_until: HashMap<String, chrono::DateTime<Utc>> = nodes
+            .iter()
+            .map(|n| (n.name.clone(), Utc::now() + Duration::hours(2)))
+            .collect();
+        let state = ClusterState {
+            fabric: None,
+            nodes,
+            partitions,
+            reservations: &[],
+            topology: None,
+            busy_until: &busy_until,
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
+        };
+        BackfillScheduler::new(100).schedule(jobs, &state)
+    }
+
+    fn gpu_job_with_cpus(id: u32, gpus: u32, cpus: u32) -> Job {
+        let mut job = make_gpu_job(id, gpus);
+        job.spec.cpus_per_task = cpus;
+        job
+    }
+
+    #[test]
+    fn cpu_only_job_waits_when_only_reserved_cpus_are_free() {
+        let mut node = reserved_gpu_node(4, 2, 4);
+        node.alloc_resources = ResourceAllocations::with_scalar(4, 0);
+        assert!(schedule_on(&[node], &[make_job(1, 1, 1)]).is_empty());
+    }
+
+    #[test]
+    fn gpu_job_runs_on_its_reserved_cpus_when_general_is_full() {
+        let mut node = reserved_gpu_node(4, 2, 4);
+        node.alloc_resources = ResourceAllocations::with_scalar(4, 0);
+        let started = schedule_on(&[node.clone()], &[gpu_job_with_cpus(1, 1, 4)]);
+        assert_eq!(started.len(), 1);
+        assert!(schedule_on(&[node], &[gpu_job_with_cpus(2, 1, 5)]).is_empty());
+    }
+
+    #[test]
+    fn allocations_carry_the_reserved_cpus_of_their_chosen_gpus() {
+        let node = reserved_gpu_node(4, 2, 4);
+        let fingerprint = node.core_layout.as_ref().map(|l| l.fingerprint());
+        let started = schedule_on(&[node], &[gpu_job_with_cpus(1, 1, 6)]);
+        let alloc = &started[0].per_node_alloc["gpu-node"];
+        assert_eq!(alloc.cpus, 6);
+        assert_eq!(alloc.reserved_cpus, 4);
+        assert_eq!(Some(alloc.layout_fingerprint), fingerprint);
+    }
+
+    #[test]
+    fn exclusive_job_takes_the_whole_layout_node() {
+        let node = reserved_gpu_node(4, 2, 4);
+        let mut job = make_job(1, 1, 1);
+        job.spec.exclusive = true;
+        let started = schedule_on(&[node], &[job]);
+        let alloc = &started[0].per_node_alloc["gpu-node"];
+        assert_eq!(alloc.cpus, 12);
+        assert_eq!(alloc.reserved_cpus, 8);
+    }
+
+    #[test]
+    fn same_cycle_jobs_share_the_general_pool() {
+        let node = reserved_gpu_node(4, 2, 4);
+        let jobs = [
+            make_job(1, 1, 3),
+            make_job(2, 1, 2),
+            gpu_job_with_cpus(3, 1, 5),
+        ];
+        let started: Vec<u32> = schedule_on(&[node], &jobs)
+            .iter()
+            .map(|a| a.job_id)
+            .collect();
+        assert_eq!(
+            started,
+            vec![1, 3],
+            "1 general CPU left: job 2 needs 2, job 3 needs 1 beyond its GPU's 4"
+        );
+    }
+
+    #[test]
+    fn cpu_only_job_too_big_for_the_general_pool_is_never_suitable() {
+        let node = reserved_gpu_node(4, 2, 4);
+        let state = ClusterState {
+            fabric: None,
+            nodes: std::slice::from_ref(&node),
+            partitions: &[],
+            reservations: &[],
+            topology: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
+        };
+        let mut scheduler = BackfillScheduler::new(100);
+        scheduler.init_timelines(state.nodes);
+        let handoffs = HandoffGate::new(state.preemption_handoffs);
+        let suitable =
+            scheduler.find_suitable_nodes(&make_job(1, 1, 5), &state, &handoffs, Utc::now());
+        assert!(suitable.is_empty());
+    }
+
+    #[test]
+    fn a_gpu_job_skips_a_gpu_with_blocked_reserved_cpus() {
+        for (blocked, expected) in [(1, 2), (2, 1)] {
+            let mut node = reserved_gpu_node(4, 2, 4);
+            node.alloc_resources = ResourceAllocations::with_scalar(2, 0);
+            node.layout_blocked_cpus.insert(blocked, 2);
+            let started = schedule_on(&[node], &[gpu_job_with_cpus(1, 1, 4)]);
+            assert_eq!(started.len(), 1, "GPU {expected} is still free");
+            assert_eq!(
+                gpu_ids_from_assignment(&started[0]),
+                HashSet::from([expected])
+            );
+        }
+    }
+
+    #[test]
+    fn with_every_gpu_blocked_a_gpu_job_is_planned_at_busy_until() {
+        let mut node = reserved_gpu_node(4, 2, 4);
+        node.alloc_resources = ResourceAllocations::with_scalar(2, 0);
+        node.layout_blocked_cpus.extend([(1, 2), (2, 1)]);
+        let nodes = [node];
+        let free_at = Utc::now() + Duration::minutes(90);
+        let busy_until = HashMap::from([("gpu-node".to_string(), free_at)]);
+        let handoffs = HashMap::new();
+        let mut sched = BackfillScheduler::new(100);
+
+        let state = handoff_state(&nodes, &busy_until, &handoffs);
+        assert!(sched
+            .schedule(&[gpu_job_with_cpus(1, 1, 4)], &state)
+            .is_empty());
+        let outcome = sched.last_outcome.get(&1).expect("outcome recorded");
+        assert_eq!(outcome.kind, UnplacedKind::FutureSlotReserved);
+        assert_eq!(outcome.planned_start, Some(free_at));
+    }
+
+    #[test]
+    fn cpu_only_jobs_ignore_blocked_gpus() {
+        let mut node = reserved_gpu_node(4, 2, 4);
+        node.layout_blocked_cpus.extend([(1, 4), (2, 4)]);
+        let started = schedule_on(&[node.clone()], &[make_job(1, 1, 4)]);
+        assert_eq!(started.len(), 1, "all 4 general CPUs are free");
+        assert!(
+            schedule_on(&[node], &[gpu_job_with_cpus(2, 1, 1)]).is_empty(),
+            "no running job holds the node, yet both GPUs read busy"
+        );
+    }
+
+    fn per_gpu_job(id: u32, nodes: u32, cpus_per_gpu: u32) -> Job {
+        let mut job = make_gpu_job(id, 0);
+        job.spec.gres.clear();
+        job.spec.num_nodes = nodes;
+        job.spec.num_tasks = nodes;
+        job.spec.cpus_per_task = 1;
+        job.spec.cpus_per_gpu = Some(cpus_per_gpu);
+        job
+    }
+
+    #[test]
+    fn cpus_per_gpu_job_sizes_each_node_from_its_own_gpus() {
+        let mut small = make_gpu_node(1);
+        small.name = "node001".into();
+        let mut big = make_gpu_node(4);
+        big.name = "node002".into();
+        let mut job = per_gpu_job(1, 2, 8);
+        job.spec.gpus = Some(spur_core::gpu_request::GpuRequest::new(5, None));
+        let started = schedule_on(&[small, big], &[job]);
+        assert_eq!(started.len(), 1);
+        for (node, alloc) in &started[0].per_node_alloc {
+            let gpus = alloc.total_device_count("gpu") as u32;
+            assert_eq!(alloc.cpus, 8 * gpus, "{node} holds {gpus} GPUs");
+        }
+    }
+
+    #[test]
+    fn cpus_per_gpu_sets_the_per_node_cpu_floor() {
+        let mut job = per_gpu_job(1, 1, 8);
+        job.spec.gres = vec!["gpu:2".into()];
+        let mut small = make_gpu_node(2);
+        small.total_resources.cpus = 12;
+        assert!(schedule_on(&[small], std::slice::from_ref(&job)).is_empty());
+        let mut fits = make_gpu_node(2);
+        fits.total_resources.cpus = 16;
+        let started = schedule_on(&[fits], &[job]);
+        assert_eq!(started[0].per_node_alloc["gpu-node"].cpus, 16);
+    }
+
+    #[test]
+    fn partition_cpu_cap_sees_only_the_surviving_cpu_option() {
+        let capped = Partition {
+            name: "default".into(),
+            max_tres_per_node: [("cpu".to_string(), 4)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut explicit_c = make_gpu_job(1, 2);
+        explicit_c.spec.cpus_per_task = 2;
+        let started = schedule_with(
+            &[make_gpu_node(2)],
+            std::slice::from_ref(&capped),
+            &[explicit_c],
+        );
+        assert_eq!(started.len(), 1, "-c 2 survives: 2 CPUs under the cap");
+        let mut per_gpu = per_gpu_job(2, 1, 8);
+        per_gpu.spec.gres = vec!["gpu:2".into()];
+        let held = schedule_with(&[make_gpu_node(2)], &[capped], &[per_gpu]);
+        assert!(
+            held.is_empty(),
+            "--cpus-per-gpu=8 x 2 GPUs = 16 CPUs over the cap"
+        );
     }
 }
 

@@ -100,11 +100,13 @@ A GPU training job with a read-only data mount:
           --container-mounts /data:/data:ro \
           --gres=gpu:8 train.sh
 
-An interactive shell in a container with your home directory mounted:
+An interactive shell in a container with your home directory mounted. ``--pty``
+connects the shell to your terminal; without it, ``bash`` gets no input and exits
+at once:
 
 .. code-block:: bash
 
-   srun --container-image ubuntu:22.04 --container-mount-home bash
+   srun --pty --container-image ubuntu:22.04 --container-mount-home bash
 
 How the Image Is Treated
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -255,9 +257,8 @@ allocation (:ref:`see the step resource flags <step-own-share>`):
    srun --container-image=batch.sqsh -c 8 --mem=32G --gpus=1 ./process.sh &
    wait
 
-Each such step has its own root filesystem, mount and PID namespaces, ``/tmp``
-and ``/dev/shm``, its own cgroup with the CPU, memory and GPU limits it asked
-for, and only its own GPUs. It still runs as your user and shares the node's
+Each such step runs from its own image in its own cgroup, with the CPU, memory
+and GPU share it asked for held for it, and only its own GPUs. It still runs as your user and shares the node's
 network namespace with the rest of the allocation.
 
 Exec Into a Running Container Job

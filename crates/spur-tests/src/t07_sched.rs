@@ -35,6 +35,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -63,6 +64,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -90,6 +92,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -113,6 +116,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -139,6 +143,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -168,6 +173,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -201,6 +207,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
 
@@ -348,6 +355,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -378,6 +386,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         // No idle nodes available, so exclusive job cannot be scheduled
@@ -406,6 +415,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -435,6 +445,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -468,6 +479,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 0, "no node has 'gpu' feature");
@@ -502,6 +514,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         // Should schedule to the non-suspended node only.
@@ -526,6 +539,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 0, "all nodes suspended");
@@ -551,6 +565,7 @@ mod tests {
             accounts: Vec::new(),
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         // A job with no reservation spec should NOT land on node001.
@@ -564,6 +579,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[res],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -590,6 +606,7 @@ mod tests {
             accounts: Vec::new(),
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         let mut job = make_job_with_resources("reserved-job", 1, 1, 1, Some(60));
@@ -605,6 +622,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[res],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -630,6 +648,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -656,6 +675,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         // Must not panic — should schedule with 1 node (the minimum)
         let assignments = sched.schedule(&[job], &cluster);
@@ -681,6 +701,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(
@@ -710,6 +731,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(
@@ -740,6 +762,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -771,6 +794,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         // Should NOT be scheduled — insufficient available resources
@@ -804,6 +828,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(
@@ -857,6 +882,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -924,6 +950,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -970,6 +997,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -1016,6 +1044,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -1071,6 +1100,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -1100,6 +1130,7 @@ mod tests {
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);

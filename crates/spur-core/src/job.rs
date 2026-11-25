@@ -682,10 +682,17 @@ pub struct JobSpec {
     pub cpus_per_task: u32,
     pub memory_per_node_mb: Option<u64>,
     pub memory_per_cpu_mb: Option<u64>,
-    /// Memory per allocated GPU (MiB). Never submitted: only a partition's
-    /// `def_mem_per_gpu` sets it, so each node's memory follows its GPU share.
+    /// Memory per allocated GPU (MiB): `--mem-per-gpu`, or a partition's
+    /// `def_mem_per_gpu` when the job names no memory.
     #[serde(default)]
     pub memory_per_gpu_mb: Option<u64>,
+    /// CPUs per allocated GPU (`--cpus-per-gpu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus_per_gpu: Option<u32>,
+    /// `-c` was not given, so `cpus_per_task` holds the default 1 and a
+    /// `def_cpu_per_gpu` may apply. Resolved at submit, never persisted.
+    #[serde(skip)]
+    pub cpus_per_task_unset: bool,
     pub gres: Vec<String>,
     /// GPU requests. At most one is set (see `gpu_request::resolve_gpu_demand`).
     /// `gpus` = total across the job, the others are per-node / per-task. A
@@ -816,6 +823,10 @@ pub struct JobSpec {
     /// leave it false and stay exempt.
     #[serde(default)]
     pub client_keepalive: bool,
+
+    /// Where the batch script runs; `None` leaves it to the cluster default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_placement: Option<crate::script_placement::ScriptPlacement>,
 }
 
 impl Default for JobSpec {
@@ -835,6 +846,8 @@ impl Default for JobSpec {
             memory_per_node_mb: None,
             memory_per_cpu_mb: None,
             memory_per_gpu_mb: None,
+            cpus_per_gpu: None,
+            cpus_per_task_unset: false,
             gres: Vec::new(),
             gpus: None,
             gpus_per_node: None,
@@ -896,11 +909,18 @@ impl Default for JobSpec {
             pty: false,
             submit_line: None,
             client_keepalive: false,
+            script_placement: None,
         }
     }
 }
 
 impl JobSpec {
+    /// A batch submission (sbatch, FFI, REST). srun and salloc synthesize a
+    /// script too, so its presence alone does not make one.
+    pub fn is_batch(&self) -> bool {
+        self.script.is_some() && !self.srun_job && !self.interactive
+    }
+
     /// Node count to actually allocate: `min(num_nodes, num_tasks)`, since a
     /// task never spans nodes. An explicit `--ntasks-per-node` pins the layout
     /// and skips the cap.
@@ -912,6 +932,71 @@ impl JobSpec {
             nodes.min(self.num_tasks.max(1))
         }
     }
+
+    /// CPUs the job needs on a node holding `tasks_on_node` of its tasks and
+    /// `gpus_on_node` of its GPUs.
+    pub fn cpus_on_node(&self, tasks_on_node: u32, gpus_on_node: u32) -> u32 {
+        let by_task = tasks_on_node.saturating_mul(self.cpus_per_task.max(1));
+        let by_gpu = self.cpus_per_gpu.unwrap_or(0).saturating_mul(gpus_on_node);
+        by_task.max(by_gpu)
+    }
+
+    /// CPUs the job needs in total, for job-wide limits: each node's floor at
+    /// the even task and GPU spread, so a node short of GPUs still counts its tasks.
+    pub fn total_cpus(&self) -> u64 {
+        let by_task = u64::from(self.num_tasks).saturating_mul(u64::from(self.cpus_per_task));
+        let Some(per_gpu) = self.cpus_per_gpu else {
+            return by_task;
+        };
+        let by_gpu = u64::from(per_gpu).saturating_mul(effective_gpus(self, self.num_nodes));
+        let tasks = crate::gpu_request::tasks_per_node_counts(self, self.num_nodes.max(1));
+        let by_node: u64 = tasks
+            .into_iter()
+            .zip(gpus_per_node_counts(self))
+            .map(|(tasks, gpus)| u64::from(self.cpus_on_node(tasks, gpus)))
+            .sum();
+        by_task.max(by_gpu).max(by_node)
+    }
+
+    /// A batch job. The K8s operator's virtual agents launch only SpurJobs, which
+    /// carry no script, so only native nodes can run one.
+    pub fn needs_native_nodes(&self) -> bool {
+        self.is_batch()
+    }
+
+    /// Whether this job's nodes must honor its placement rather than read it off
+    /// the script, as an agent without the `script-placement` capability does.
+    pub fn needs_placement_aware_agents(
+        &self,
+        cluster_default: crate::script_placement::ScriptPlacement,
+    ) -> bool {
+        use crate::script_placement::{ResolvedPlacement, ScriptPlacement};
+
+        let requested = self.script_placement.unwrap_or(cluster_default);
+        // `auto` is the scan itself, so it never differs and needs no scan here.
+        if !self.is_batch() || requested == ScriptPlacement::Auto {
+            return false;
+        }
+        let script = self.script.as_deref();
+        requested.resolve(script).launches_differently_from(
+            ResolvedPlacement::scanned(script),
+            self.num_nodes.max(1) as usize,
+            self.mpi.as_deref(),
+        )
+    }
+}
+
+/// GPUs on each node: a job total spread evenly with the remainder on the first
+/// nodes, zeros when the job asks for none or the request is invalid.
+pub fn gpus_per_node_counts(spec: &JobSpec) -> Vec<u32> {
+    let nodes = spec.num_nodes.max(1);
+    match crate::gpu_request::resolve_gpu_demand(spec) {
+        Ok(crate::gpu_request::GpuDemand::PerNode { counts, .. }) => counts,
+        Ok(crate::gpu_request::GpuDemand::Total { count, .. }) => (0..nodes)
+            .map(|i| count / nodes + u32::from(i < count % nodes))
+            .collect(),
+        Ok(crate::gpu_request::GpuDemand::None) | Err(_) => vec![0; nodes as usize],
+    }
 }
 
 /// Total memory (MB) a job of `num_nodes` nodes requests: per-node, or per-CPU/per-GPU
@@ -921,7 +1006,7 @@ pub fn effective_memory_mb(spec: &JobSpec, num_nodes: u32) -> u64 {
         .map(|mem| mem * num_nodes as u64)
         .or_else(|| {
             spec.memory_per_cpu_mb
-                .map(|mem| mem * spec.num_tasks as u64 * spec.cpus_per_task as u64)
+                .map(|mem| mem.saturating_mul(spec.total_cpus()))
         })
         .or_else(|| {
             spec.memory_per_gpu_mb
@@ -1069,6 +1154,11 @@ pub struct Job {
     /// Standalone srun: native step dispatch after allocation registration.
     #[serde(default)]
     pub srun_step_dispatch: bool,
+
+    /// Where this run's batch script runs, recorded at dispatch. `None` before
+    /// dispatch and for a run dispatched before placements were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_placement: Option<crate::script_placement::ResolvedPlacement>,
 
     /// Wall-clock instant the controller signalled this run for exceeding its
     /// time limit, cleared on requeue. Replicated rather than kept in the
@@ -1232,6 +1322,7 @@ impl Job {
             suspended_secs: 0,
             bb_stage_state: BbStageState::None,
             srun_step_dispatch: false,
+            resolved_placement: None,
             actual_stdout_path: None,
             actual_stderr_path: None,
             launch_failure_detail: None,
@@ -1385,13 +1476,33 @@ impl Job {
             .or_else(|| self.preempt_grace().map(|pending| pending.deadline))
     }
 
+    /// Where this run's batch script runs: as recorded at dispatch, else by the
+    /// `auto` rule, which is what agents that predate the record applied.
+    pub fn script_placement(&self) -> crate::script_placement::ResolvedPlacement {
+        self.resolved_placement.unwrap_or_else(|| {
+            crate::script_placement::ResolvedPlacement::scanned(self.spec.script.as_deref())
+        })
+    }
+
     /// The allocated nodes still charged for this job, in allocation order.
     pub fn held_nodes(&self) -> Vec<String> {
         self.allocated_nodes
             .iter()
-            .filter(|node| self.is_held_on(node))
+            .filter(|node| !self.node_completions.contains_key(*node))
             .cloned()
             .collect()
+    }
+
+    pub fn held_allocations(&self) -> impl Iterator<Item = (&String, &ResourceAllocations)> {
+        let nodes = (self.allocated_nodes.len() > 2)
+            .then(|| self.allocated_nodes.iter().collect::<HashSet<_>>());
+        self.per_node_alloc.iter().filter(move |(node, _)| {
+            let allocated = match &nodes {
+                Some(nodes) => nodes.contains(node),
+                None => self.allocated_nodes.contains(node),
+            };
+            allocated && !self.node_completions.contains_key(*node)
+        })
     }
 
     /// A standalone `srun --pty` allocation, whose shell is its workload. A salloc
@@ -1410,7 +1521,17 @@ impl Job {
     pub fn holds_a_placement(&self) -> bool {
         self.allocated_nodes
             .iter()
-            .any(|node| self.is_held_on(node))
+            .any(|node| !self.node_completions.contains_key(node))
+    }
+
+    /// Drop what a reservation recorded on the job: nodes, resources, partition, and
+    /// resolved placement. Freeing the nodes' side is the caller's job.
+    pub fn clear_placement(&mut self) {
+        self.allocated_nodes.clear();
+        self.allocated_resources = None;
+        self.per_node_alloc.clear();
+        self.resolved_placement = None;
+        self.leave_partition();
     }
 
     /// Whether this job currently occupies node/TRES capacity: either Running,
@@ -1661,6 +1782,12 @@ pub enum TransitionOutcome {
 }
 
 impl Job {
+    /// The id shared by a heterogeneous job's components: the first component's.
+    pub fn het_key(&self) -> Option<JobId> {
+        self.het_job_id
+            .or((self.het_group == Some(0)).then_some(self.job_id))
+    }
+
     /// True while a future `begin_time` defers this job's start, whether it came
     /// from `--begin`, a preemption requeue, or a launch-failure backoff.
     pub fn is_begin_held(&self, now: DateTime<Utc>) -> bool {
@@ -1917,6 +2044,175 @@ mod tests {
     }
 
     #[test]
+    fn held_allocations_exclude_completed_and_unassigned_nodes_without_duplicates() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n3".into(), "n2".into(), "n1".into(), "n3".into()];
+        job.node_completions
+            .insert("n2".into(), NodeCompletion::default());
+        for (name, cpus) in [("n1", 1), ("n2", 2), ("n3", 3), ("other", 4)] {
+            job.per_node_alloc
+                .insert(name.into(), ResourceAllocations::with_scalar(cpus, 0));
+        }
+        let allocations: HashMap<_, _> = job
+            .held_allocations()
+            .map(|(node, slice)| (node.as_str(), slice.cpus))
+            .collect();
+        assert_eq!(allocations, [("n1", 1), ("n3", 3)].into());
+        assert_eq!(job.held_allocations().count(), 2);
+        assert_eq!(job.held_nodes(), ["n3", "n1", "n3"]);
+        assert!(job.holds_a_placement());
+        for name in ["n1", "n3"] {
+            job.node_completions
+                .insert(name.into(), NodeCompletion::default());
+        }
+        assert!(!job.holds_a_placement());
+        assert!(job.held_nodes().is_empty());
+        assert_eq!(job.held_allocations().count(), 0);
+    }
+
+    #[test]
+    fn small_held_allocations_exclude_completed_and_unassigned_nodes() {
+        for names in [vec!["n1"], vec!["n1", "n2"]] {
+            let mut job = make_job();
+            job.allocated_nodes = names.into_iter().map(String::from).collect();
+            for name in ["n1", "n2", "other"] {
+                job.per_node_alloc
+                    .insert(name.into(), ResourceAllocations::with_scalar(1, 0));
+            }
+            job.node_completions
+                .insert("n2".into(), NodeCompletion::default());
+            let held: Vec<_> = job
+                .held_allocations()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(held, ["n1"]);
+        }
+    }
+
+    #[test]
+    fn a_run_without_a_recorded_placement_follows_its_script() {
+        use crate::script_placement::ResolvedPlacement;
+
+        let mut job = make_job();
+        job.spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
+        assert_eq!(job.script_placement(), ResolvedPlacement::BatchHost);
+
+        job.spec.script = Some("#!/bin/bash\n./train\n".into());
+        assert_eq!(job.script_placement(), ResolvedPlacement::AllNodes);
+    }
+
+    #[test]
+    fn a_run_with_a_recorded_placement_keeps_it_whatever_its_script() {
+        use crate::script_placement::ResolvedPlacement;
+
+        let mut job = make_job();
+        job.spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
+        job.resolved_placement = Some(ResolvedPlacement::AllNodes);
+
+        assert_eq!(job.script_placement(), ResolvedPlacement::AllNodes);
+    }
+
+    fn runner_spec(
+        num_nodes: u32,
+        requested: Option<crate::script_placement::ScriptPlacement>,
+    ) -> JobSpec {
+        JobSpec {
+            script: Some("#!/bin/bash\n./runner.sh\n".into()),
+            script_placement: requested,
+            num_nodes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_placement_the_scan_would_miss_on_several_nodes_needs_aware_agents() {
+        use crate::script_placement::ScriptPlacement::{Auto, BatchHost};
+
+        assert!(runner_spec(2, Some(BatchHost)).needs_placement_aware_agents(Auto));
+        assert!(
+            runner_spec(2, None).needs_placement_aware_agents(BatchHost),
+            "the cluster default applies to a job that chose nothing"
+        );
+        let pmix = JobSpec {
+            mpi: Some("pmix".into()),
+            ..runner_spec(1, Some(BatchHost))
+        };
+        assert!(
+            pmix.needs_placement_aware_agents(Auto),
+            "a PMIx batch host runs the script as a rank or a driver"
+        );
+    }
+
+    #[test]
+    fn a_launch_the_placement_does_not_change_needs_no_aware_agents() {
+        use crate::script_placement::ScriptPlacement::{AllNodes, Auto, BatchHost};
+
+        assert!(!runner_spec(2, None).needs_placement_aware_agents(Auto));
+        assert!(
+            !runner_spec(2, Some(AllNodes)).needs_placement_aware_agents(BatchHost),
+            "the scan already runs this script on every node"
+        );
+        assert!(
+            !runner_spec(1, Some(BatchHost)).needs_placement_aware_agents(Auto),
+            "one node runs the script once either way"
+        );
+        let srun = JobSpec {
+            srun_job: true,
+            ..runner_spec(2, Some(BatchHost))
+        };
+        assert!(!srun.needs_placement_aware_agents(Auto));
+    }
+
+    #[test]
+    fn every_batch_job_needs_native_nodes() {
+        use crate::script_placement::ScriptPlacement::AllNodes;
+
+        assert!(runner_spec(1, None).needs_native_nodes());
+        assert!(runner_spec(2, Some(AllNodes)).needs_native_nodes());
+        let spurjob = JobSpec {
+            script: None,
+            argv: vec!["./train".into()],
+            ..runner_spec(2, None)
+        };
+        assert!(
+            !spurjob.needs_native_nodes(),
+            "a SpurJob carries no script, so the operator can launch it"
+        );
+    }
+
+    #[test]
+    fn a_requested_placement_round_trips_through_the_spec() {
+        use crate::script_placement::ScriptPlacement;
+
+        let spec = JobSpec {
+            script_placement: Some(ScriptPlacement::BatchHost),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json["script_placement"], "batch-host");
+        let back: JobSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back.script_placement, Some(ScriptPlacement::BatchHost));
+    }
+
+    // Pre-placement JobSpec and Job must still deserialize, or spurctld crashes on replay.
+    #[test]
+    fn a_spec_and_job_without_placements_still_deserialize() {
+        let mut job = make_job();
+        job.spec.script_placement = Some(crate::script_placement::ScriptPlacement::AllNodes);
+        job.resolved_placement = Some(crate::script_placement::ResolvedPlacement::AllNodes);
+        let mut value = serde_json::to_value(&job).unwrap();
+        value.as_object_mut().unwrap().remove("resolved_placement");
+        value["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("script_placement");
+
+        let back: Job = serde_json::from_value(value).unwrap();
+        assert_eq!(back.spec.script_placement, None);
+        assert_eq!(back.resolved_placement, None);
+    }
+
+    #[test]
     fn occupies_resources_is_true_for_running_regardless_of_placement() {
         let mut job = make_job();
         job.state = JobState::Running;
@@ -2145,6 +2441,111 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(effective_memory_mb(&spec, 2), 3072);
+    }
+
+    #[test]
+    fn cpus_on_node_takes_the_larger_of_task_and_gpu_sizing() {
+        let mut spec = JobSpec {
+            cpus_per_task: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            spec.cpus_on_node(4, 2),
+            8,
+            "no cpus_per_gpu: task sizing only"
+        );
+        spec.cpus_per_task = 1;
+        spec.cpus_per_gpu = Some(16);
+        assert_eq!(spec.cpus_on_node(1, 2), 32);
+        spec.cpus_per_task = 64;
+        spec.cpus_per_gpu = Some(4);
+        assert_eq!(
+            spec.cpus_on_node(1, 1),
+            64,
+            "-c dominates a small per-GPU count"
+        );
+    }
+
+    #[test]
+    fn total_cpus_sizes_a_per_gpu_job_by_its_gpus() {
+        let spec = JobSpec {
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 1,
+            cpus_per_gpu: Some(8),
+            gres: vec!["gpu:4".into()],
+            ..Default::default()
+        };
+        assert_eq!(spec.total_cpus(), 32);
+    }
+
+    #[test]
+    fn total_cpus_sums_each_nodes_task_and_gpu_floor() {
+        // -N2 -n10 --gpus=3 --cpus-per-gpu=4: GPUs [2,1], tasks [5,5] -> [8,5].
+        let spec = JobSpec {
+            num_nodes: 2,
+            num_tasks: 10,
+            cpus_per_task: 1,
+            cpus_per_gpu: Some(4),
+            gpus: Some(crate::gpu_request::GpuRequest {
+                count: 3,
+                gpu_type: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(spec.total_cpus(), 13);
+    }
+
+    #[test]
+    fn total_cpus_without_cpus_per_gpu_is_tasks_times_cpus_per_task() {
+        let spec = JobSpec {
+            num_nodes: 2,
+            num_tasks: 3,
+            cpus_per_task: 4,
+            ..Default::default()
+        };
+        assert_eq!(spec.total_cpus(), 12);
+    }
+
+    #[test]
+    fn gpus_per_node_counts_spreads_a_total_evenly() {
+        let spec = JobSpec {
+            num_nodes: 2,
+            gpus: Some(crate::gpu_request::GpuRequest::new(3, None)),
+            ..Default::default()
+        };
+        assert_eq!(gpus_per_node_counts(&spec), vec![2, 1]);
+        let none = JobSpec {
+            num_nodes: 2,
+            ..Default::default()
+        };
+        assert_eq!(gpus_per_node_counts(&none), vec![0, 0]);
+    }
+
+    #[test]
+    fn effective_memory_mb_per_cpu_uses_the_per_gpu_cpu_count() {
+        let spec = JobSpec {
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 1,
+            cpus_per_gpu: Some(8),
+            memory_per_cpu_mb: Some(100),
+            gres: vec!["gpu:2".into()],
+            ..Default::default()
+        };
+        assert_eq!(effective_memory_mb(&spec, 1), 1600);
+    }
+
+    #[test]
+    fn cpus_per_task_unset_is_never_persisted_and_cpus_per_gpu_is() {
+        let spec = JobSpec {
+            cpus_per_task_unset: true,
+            cpus_per_gpu: Some(8),
+            ..Default::default()
+        };
+        let back: JobSpec = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert!(!back.cpus_per_task_unset);
+        assert_eq!(back.cpus_per_gpu, Some(8));
     }
 
     #[test]
@@ -3565,6 +3966,7 @@ mod tests {
             memory_per_node_mb: None,
             memory_per_cpu_mb: Some(1707),
             memory_per_gpu_mb: None,
+            cpus_per_gpu: None,
         };
 
         job.start_in_partition(Some("a".into()), Some(adjusted));

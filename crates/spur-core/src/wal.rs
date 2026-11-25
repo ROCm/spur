@@ -92,6 +92,9 @@ pub enum WalOperation {
         /// changed anything.
         #[serde(default)]
         memory_adjustment: Option<MemoryAdjustment>,
+        /// Where the run's batch script runs. `None` in pre-upgrade entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_placement: Option<crate::script_placement::ResolvedPlacement>,
         /// Stamped on the leader so a replay dates the run from the dispatch
         /// rather than from its own clock. `None` in pre-upgrade entries.
         #[serde(default)]
@@ -150,6 +153,12 @@ pub enum WalOperation {
         job_id: JobId,
         step_id: u32,
         exit_code: i32,
+        /// Killed for running out of memory, by its own limit or by the job's.
+        #[serde(default)]
+        oom_killed: bool,
+        /// The client gave up on the step before it ran.
+        #[serde(default)]
+        cancelled: bool,
     },
     /// Record a job step at creation so `run_step` survives controller restart.
     JobStepCreate {
@@ -679,6 +688,7 @@ impl WalOperation {
             idle_fill: false,
             effective_partition: None,
             memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         }
     }
@@ -812,6 +822,28 @@ mod job_state_change_wal_tests {
     fn grp_wall_reason_has_a_frozen_wire_name() {
         let json = serde_json::to_string(&PendingReason::QosGrpWallLimit).unwrap();
         assert_eq!(json, "\"QosGrpWallLimit\"");
+    }
+
+    #[test]
+    fn job_step_complete_without_oom_killed_still_replays() {
+        let old = r#"{"JobStepComplete":{"job_id":7,"step_id":2,"exit_code":137}}"#;
+        let op: WalOperation = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            op,
+            WalOperation::JobStepComplete {
+                job_id: 7,
+                step_id: 2,
+                exit_code: 137,
+                oom_killed: false,
+                cancelled: false
+            }
+        ));
+    }
+
+    #[test]
+    fn out_of_memory_step_state_has_a_frozen_wire_name() {
+        let json = serde_json::to_string(&crate::step::StepState::OutOfMemory).unwrap();
+        assert_eq!(json, "\"OutOfMemory\"");
     }
 
     #[test]
@@ -1190,6 +1222,7 @@ mod reservation_wal_tests {
                     ..Default::default()
                 },
                 owner: String::new(),
+                partition: None,
             },
         };
         let json = serde_json::to_string(&op).unwrap();
@@ -1198,6 +1231,32 @@ mod reservation_wal_tests {
             WalOperation::ReservationCreate { reservation } => {
                 assert_eq!(reservation.name, "r1");
                 assert!(reservation.flags.maint);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn reservation_create_round_trips_partition() {
+        let now = Utc::now();
+        let op = WalOperation::ReservationCreate {
+            reservation: Reservation {
+                name: "r1".into(),
+                start_time: now,
+                end_time: now + chrono::Duration::hours(1),
+                nodes: vec!["n1".into()],
+                accounts: Vec::new(),
+                users: vec!["alice".into()],
+                flags: ReservationFlags::default(),
+                owner: String::new(),
+                partition: Some("gpu".into()),
+            },
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        let back: WalOperation = serde_json::from_str(&json).unwrap();
+        match back {
+            WalOperation::ReservationCreate { reservation } => {
+                assert_eq!(reservation.partition.as_deref(), Some("gpu"));
             }
             _ => panic!("wrong variant"),
         }
@@ -1282,6 +1341,7 @@ mod tests {
             idle_fill: true,
             effective_partition: None,
             memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         };
         let json = serde_json::to_string(&op).unwrap();
@@ -1307,6 +1367,7 @@ mod tests {
             memory_per_node_mb: None,
             memory_per_cpu_mb: Some(1536),
             memory_per_gpu_mb: None,
+            cpus_per_gpu: None,
         };
         let op = WalOperation::JobStart {
             job_id: 9,
@@ -1319,6 +1380,7 @@ mod tests {
             effective_partition: Some("cpu".into()),
             memory_adjustment: Some(adjustment),
             preemption_observation: Some(7),
+            resolved_placement: None,
             at: None,
         };
         let back: WalOperation =
@@ -1354,6 +1416,52 @@ mod tests {
                 assert_eq!(name, "cpu");
                 assert_eq!(resource_limits, None);
             }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    // Frozen JobStart entry from before script placement was recorded. Never regenerate.
+    #[test]
+    fn job_start_pre_script_placement_payload_still_deserializes() {
+        const JOB_START_PRE_PLACEMENT: &str = r#"{"JobStart":{"job_id":5,"nodes":["n1"],"resources":{"cpus":4,"memory_mb":1024,"devices":{}},"per_node_alloc":{"n1":{"cpus":4,"memory_mb":1024,"devices":{}}},"srun_step_dispatch":false,"run_attempt":1,"idle_fill":false,"effective_partition":null,"memory_adjustment":null,"at":null}}"#;
+        let op: WalOperation = serde_json::from_str(JOB_START_PRE_PLACEMENT)
+            .expect("pre-placement JobStart must deserialize");
+        match op {
+            WalOperation::JobStart {
+                job_id,
+                resolved_placement,
+                ..
+            } => {
+                assert_eq!(job_id, 5);
+                assert_eq!(resolved_placement, None);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn job_start_resolved_placement_round_trips() {
+        let mut op = WalOperation::job_start(
+            9,
+            vec!["n1".into()],
+            ResourceAllocations::default(),
+            HashMap::new(),
+        );
+        if let WalOperation::JobStart {
+            resolved_placement, ..
+        } = &mut op
+        {
+            *resolved_placement = Some(crate::script_placement::ResolvedPlacement::BatchHost);
+        }
+        let back: WalOperation =
+            serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+        match back {
+            WalOperation::JobStart {
+                resolved_placement, ..
+            } => assert_eq!(
+                resolved_placement,
+                Some(crate::script_placement::ResolvedPlacement::BatchHost)
+            ),
             _ => panic!("wrong variant"),
         }
     }
@@ -2430,5 +2538,117 @@ mod evict_wal_tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+}
+
+#[cfg(test)]
+mod node_update_wal_compat {
+    use super::*;
+
+    /// A `NodeUpdate` as the last build before the generic device inventory wrote
+    /// it. A new controller replays the log from the start, so this must decode
+    /// into the same GPUs or the node's allocations orphan on upgrade.
+    /// Never regenerate this: its value is that it stays at the old shape.
+    const FROZEN_NODE_UPDATE_JSON: &str = r#"{
+        "NodeUpdate": {
+            "name": "gpu-1",
+            "hostname": "gpu-1",
+            "resources": {
+                "cpus": 64,
+                "memory_mb": 524288,
+                "gpus": [
+                    {
+                        "device_id": 0,
+                        "gpu_type": "mi300x",
+                        "memory_mb": 196608,
+                        "peer_gpus": [1],
+                        "link_type": "XGMI",
+                        "stable_id": 1114112,
+                        "topology": {
+                            "pci_bdf": "0000:11:00.0",
+                            "numa_node": 0,
+                            "pci_root": "pci0000:00",
+                            "vram_bytes": 206158430208,
+                            "fabric": null
+                        },
+                        "numa_node": 0,
+                        "affinity_cpus": [0, 1, 64, 65]
+                    },
+                    {
+                        "device_id": 1,
+                        "gpu_type": "mi300x",
+                        "memory_mb": 196608,
+                        "peer_gpus": [0],
+                        "link_type": "XGMI",
+                        "stable_id": 1179648,
+                        "topology": null,
+                        "numa_node": 1,
+                        "affinity_cpus": [32, 33, 96, 97]
+                    }
+                ],
+                "generic": {
+                    "bandwidth:lustre": 4096
+                },
+                "generation": 5,
+                "fabric_binding_version": 3,
+                "block_file_revision": null,
+                "topology": {
+                    "cores": [
+                        {
+                            "socket": 0,
+                            "numa_node": 0,
+                            "cpus": [0, 64]
+                        },
+                        {
+                            "socket": 0,
+                            "numa_node": 0,
+                            "cpus": [1, 65]
+                        },
+                        {
+                            "socket": 1,
+                            "numa_node": 1,
+                            "cpus": [32, 96]
+                        },
+                        {
+                            "socket": 1,
+                            "numa_node": 1,
+                            "cpus": [33, 97]
+                        }
+                    ]
+                }
+            },
+            "address": "10.0.0.1",
+            "port": 6818,
+            "wg_pubkey": "",
+            "version": "0.16.0",
+            "source": {
+                "type": "NativeHost"
+            },
+            "capabilities": [],
+            "agent_instance": ""
+        }
+    }"#;
+
+    #[test]
+    fn a_node_update_holding_gpus_from_an_older_build_replays() {
+        let op: WalOperation =
+            serde_json::from_str(FROZEN_NODE_UPDATE_JSON).expect("older NodeUpdate entry");
+        let WalOperation::NodeUpdate { resources, .. } = op else {
+            panic!("wrong variant");
+        };
+        let ids: Vec<u64> = resources.gpus.iter().map(|g| g.stable_id).collect();
+        assert_eq!(ids, vec![0x110000, 0x120000]);
+        assert_eq!(resources.gpus[0].gpu_type, "mi300x");
+        assert_eq!(
+            resources.gpus[0]
+                .topology
+                .as_ref()
+                .and_then(|t| t.vram_bytes),
+            Some(206158430208)
+        );
+        assert_eq!(resources.generation, 5);
+        assert_eq!(resources.gpus[0].numa_node, Some(0));
+        assert_eq!(resources.gpus[1].affinity_cpus, vec![32, 33, 96, 97]);
+        assert!(resources.topology.is_some());
     }
 }

@@ -617,16 +617,11 @@ QOS keys
      - TRES cap across all of one user's jobs under this QOS.
    * - ``grptres``
      - ``""``
-     - Aggregate TRES cap across all jobs under this QOS. Counted against running
-       jobs and the jobs starting in the same scheduling pass. A pending job that
-       fits the cap but cannot be placed yet, for example because it waits for a
-       busy node, keeps its place in the queue but does not hold the rest of the
-       cap from lower-priority jobs that can start now. A pass re-checks up to
-       eight times, so a longer chain of such waiting jobs can still hold the
-       cap. A job that preempted others keeps its share of the cap while the node
-       its preemption frees is held for it (see the preemption note in
-       :doc:`configuration`), so another job under the same cap can't take that
-       room. The same applies to an account's ``grptres``.
+     - Aggregate TRES cap across all jobs under this QOS. Charged when a job
+       starts, on the nodes it got, so a waiting job holds none of the cap,
+       except a job whose preemption is still in flight (see
+       :ref:`limits-charged-at-start`). The same applies to an account's
+       ``grptres``.
    * - ``grpwall``
      - unset (no limit)
      - Aggregate wall-clock budget across all jobs under this QOS. A bare integer
@@ -685,9 +680,11 @@ How it behaves:
   onto a node the partition QOS already holds needs no new node (see
   :ref:`grptres-node-packing`).
 - A job submitted to several partitions (``-p gpu,cpu``) is narrowed to the
-  partitions whose QOS still admits it, and waits only when none does. Until it is
-  placed, it counts against every candidate partition's QOS for the rest of that
-  scheduling pass, so a later job in the same pass may wait one pass longer.
+  partitions whose QOS still admits it, and waits only when none does. It is
+  charged to the QOS of the partition it starts in, when it starts (see
+  `When limits are charged`_). If an earlier start in the same scheduling pass
+  fills that QOS, the job is refused there and runs in another of its partitions
+  from the next pass.
 - Idle-fill borrowed jobs count toward the partition QOS, and a job is never lent
   idle capacity past it: the cap bounds what a user holds, borrowed or not. A
   suspended job, and one still in its kill wait, count until each of their nodes
@@ -749,6 +746,43 @@ Set ``DenyOnLimit`` through the QOS ``flags`` key:
 .. code-block:: bash
 
    sacctmgr modify qos name=highprio set flags=DenyOnLimit
+
+.. _limits-charged-at-start:
+
+When limits are charged
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The limits that count running work (``grptres``, ``maxtresperuser``,
+``maxjobsperuser`` and an association's ``maxrunningjobs``) are charged when a
+job starts, on the nodes it got, as in Slurm. This holds for the job QOS, the
+association and the partition QOS, which is charged in the partition the job
+starts in (see `Partition QOS: capping a user across accounts`_). A scheduling
+pass checks each start, in the order it places jobs, against the running jobs
+and the starts before it in the same pass, so no start goes over a cap.
+
+A waiting job holds no room. A job that cannot be placed yet, for example
+because it is pinned to a busy node, waits for a reservation or needs a node
+that is draining, keeps its place in the queue but does not stop lower-priority
+jobs under the same limit from starting.
+
+A job that fits its limits on its own, but not after the jobs started earlier in
+the same pass, is not started. It holds no future slot and starts no burst-buffer
+stage-in, and pends with its limit reason, for example ``QOSGrpNodeLimit``. A
+heterogeneous job's components that can start in the same pass are checked
+together, and start together or not at all. A pass places all its components one
+after another, at the first component's place in the queue, so the jobs queued
+behind them can use a refused job's nodes in the same pass.
+
+The exception is a job that preempted others: it keeps its share of its limits
+while its eviction is in flight (see the preemption note in
+:doc:`configuration`), so another job under the same limit can't take that room.
+Preemption, idle-fill reclaim and federation forwarding act only for a job that
+still fits its limits after the starts in the same pass and the evictions in
+flight.
+
+Licenses and burst-buffer capacity are not charged this way: a pass reserves
+them when it first considers a job, before placing it, so a job that is then not
+started or not staged in holds them for that pass.
 
 .. _maxwall-default:
 
@@ -998,6 +1032,20 @@ The table assumes the allow-list, rank, node-overlap, reservation, and exempt-ti
 guards have all passed; any of those failing skips the victim regardless of the
 action configured.
 
+Victim selection also checks that releasing the selected allocations would place
+the complete pending request now. Protected co-residents retain their allocations;
+their presence does not shield eligible jobs sharing the node. CPU, memory, GPU
+identity, exclusivity, node-list requirements, reservations, and partition resource
+limits all participate in that check. Nodes flagged ``NOT_RESPONDING`` cannot
+satisfy placement, even while their state remains up. Only a sufficient set of
+eligible jobs is evicted, and unnecessary victims are removed from that set.
+
+The search is bounded and deterministic, rather than an exhaustive search for a
+globally smallest victim set. Reaching an internal resource or work limit defers
+the pending request without evicting any jobs. Heterogeneous job groups and
+requests requiring GPU property or fabric binding currently defer this victim
+search as well.
+
 A QOS's ``preemptmode`` always outranks its partitions': unset defers to the
 partition action, but any explicit value — including ``off`` — wins outright.
 ``preemptmode=off`` on a QOS is therefore a real protection: it keeps that
@@ -1188,33 +1236,33 @@ failure moves the scheduler on to the next candidate.
 
 **Choosing among eligible victims**
 
-The guards decide who *may* be preempted; they do not decide who *is*. Preemption
-only frees whole nodes, so the scheduler adds nodes it can empty entirely until enough
-are free. A node counts only when it could host the pending job once empty, emptying
-it brings its partition back under ``max_tres_per_node``, and every job on it is an
-eligible victim; emptying it evicts every job on it, so a node shared with an
-ineligible job, or with a suspended or completing one, is never chosen. The set is
-worked out in memory first, and nothing is evicted unless the pending job would then
-start on the freed and already idle nodes under the normal placement rules. When no
-set passes, nothing is evicted. If a later eviction fails partway, the victims
-already evicted stay evicted.
+The guards decide who *may* be preempted; they do not decide who *is*. The
+scheduler subtracts selected jobs' exact held CPU, memory, and device allocations
+from a private projection. Protected, suspended, completing, and other retained
+allocations stay charged. A small request can therefore reclaim a share of a
+node without evicting its other tenants. Nothing is evicted unless immediate
+placement succeeds under the normal resource, partition, reservation, topology,
+and handoff rules. If an eviction later fails partway, victims already evicted
+stay evicted.
 
-Nodes are added to the set one at a time, cheapest first, in this order:
+The scheduler first ranks candidate nodes to choose a preferred group of
+victims. The rank is:
 
-1. The highest QOS ``priority`` among the jobs on the node, lowest first, so the
-   least important work is spent first.
+1. The highest QOS ``priority`` among eligible jobs on the node, lowest first.
 2. The keys of ``scheduler.preempt_victim_order`` (below).
 3. Node name.
 
-After each node is added, the free nodes are counted again: a multi-node job that is
-already in the set empties every node it spans, so those nodes count as free
-without being added one by one. Without that, a 2-node job waiting behind two
-4-node burst jobs could evict both, when either alone frees enough.
+A multi-node victim contributes to every candidate node it covers. The ranker
+counts nodes whose eligible holders would all be selected, up to the remaining
+node shortfall. This is a ranking estimate; protected allocations remain charged
+in the placement trials that decide whether eviction can help.
 
-Job ID and submit time are not consulted. ``preempt_victim_order`` ranks nodes that
-tie on QOS priority. It never makes a job preemptable or exempt: eligibility, QOS
-priority and ``preempt_exempt_time`` are settled first. Idle-fill reclaim (see
-:doc:`idle-fill-scheduling`) ranks its own victims the same way.
+The exact allocation search grows a prefix of jobs, ordered by QOS priority,
+then preference for the ranked group, then the configured keys, node name, and
+job ID. It checks placement after each addition and repeatedly removes victims
+whose eviction is unnecessary. Idle-fill reclaim uses the same search.
+Ordering never makes a job preemptable or exempt: eligibility and
+``preempt_exempt_time`` are settled first.
 
 .. code-block:: toml
 
@@ -1225,11 +1273,12 @@ The keys above are the default, so the line is only needed to change the order.
 Keys apply in the order listed: the first that tells two nodes apart decides, and
 later keys only break ties, with node name last. An empty list ``[]`` ranks by node
 name alone, which takes victims of equal QOS priority from the lowest-named node
-first. The recount above applies under ``[]`` too.
+first. The ranking estimate and exact allocation checks apply under ``[]`` too.
 
-``fewest_jobs`` and ``least_work`` are compared per node freed, so a wide job is
-not charged once for every node it empties: the nodes counted are those the pick
-empties, up to the nodes still needed.
+``fewest_jobs`` and ``least_work`` are compared per credited node, so a wide
+job's benefit is capped at the nodes still needed. When ordering individual
+jobs within the preferred group, the credit is its width capped by the request's
+node count.
 
 .. list-table::
    :header-rows: 1
@@ -1255,12 +1304,19 @@ empties, up to the nodes still needed.
 None of the keys reads the accounting database or fair-share; they use only what
 the controller holds in memory.
 
-The search is greedy: it never revisits an earlier pick, so the set is not always
-the cheapest one. Under ``[]``, for example, with two nodes needed, a 1-node job on
-``n1`` and a 2-node job on ``n2`` and ``n3``, both jobs are evicted although the
-2-node job alone is enough. A request whose per-node needs differ, such as a GPU
-total spread over several nodes, may find no set that passes the placement check
-even where another set of nodes would have; nothing is evicted then.
+For uniform requests, the selector calculates the resource shortfall on each
+eligible node, chooses sufficient victim groups, and verifies the combined set
+with the normal placement rules. Other placement shapes use a bounded fallback
+that prunes unnecessary victims. Neither path guarantees a globally cheapest set.
+
+Reclaim and QOS preemption have separate budgets, each allowing 2064 placement
+trials and two million work units per cycle. Input limits bound copied metadata,
+4096 nodes, and 1024 selected victims. A larger eligible pool can still yield a
+small sufficient set within the work and metadata limits; unusually large
+metadata can reach its own limit before the node count. Exhaustion evicts nothing and logs a deferred-selection
+warning, distinct from finding that no eligible victims can help. Complex requests
+can remain pending at these limits. Reclaim skips the allocation snapshot when
+there are no eligible borrowed jobs.
 
 ``least_work`` comes first in the default because the cost of ``fewest_jobs`` grows
 with the victim's width: with one node needed, it prefers one 64-node job, 64
@@ -1590,7 +1646,12 @@ use only part of each node's resources. Placement honors this: when a job is
 admitted on the basis that it can pack onto specific already-occupied nodes,
 scheduling actually places it there (as if those nodes had been given as an
 additive ``--nodelist``), rather than spreading it to an idle node elsewhere
-in the cluster and silently exceeding the cap. Packing applies only when a
+in the cluster and silently exceeding the cap. The cap is checked again when
+the job starts, on the nodes it got (see :ref:`limits-charged-at-start`): a
+node the group already occupies adds no node, and a job whose nodes would take
+the group over the cap is not started. Several jobs that fit only by packing
+may be steered to the same nodes; one that no longer fits there once the
+earlier ones start waits for a later pass. Packing applies only when a
 node cap is configured for that QOS or account; without one, jobs are placed
 as if the group held no nodes. An occupied node counts toward packing only if
 the job would also fit under the

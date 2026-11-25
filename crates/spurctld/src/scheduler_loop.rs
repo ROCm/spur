@@ -10,7 +10,7 @@ use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
 use spur_core::node::{Node, NodeSource};
-use spur_core::partition::requested_partition_names;
+use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
 use spur_core::task_launch::batch_dispatched_multi_node_pmix;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
@@ -19,20 +19,23 @@ use spur_proto::proto::{
 };
 use spur_sched::backfill::{self, BackfillScheduler};
 use spur_sched::partition_cap::{
-    candidate_partitions, cap_admits_on, is_capped, job_typed_gpu, PartitionNodeUsage,
-    RunningCharge, TresCharge,
+    candidate_partitions, is_capped, job_typed_gpu, PartitionNodeUsage, RunningCharge, TresCharge,
 };
 use spur_sched::traits::{Assignment, ClusterState, Scheduler};
 
-use crate::cluster::{ClusterManager, JobEndFacts, JobFilter};
+use crate::cluster::{ClassifiedPass, ClusterManager, JobEndFacts, JobFilter, LimitAdmission};
 use crate::pmix_dispatch::{self, PmixPrepareNode};
 use crate::raft::RaftHandle;
 use crate::victim_order::{victim_facts, RankKey, VictimOrder};
 
+mod preemption;
+use preemption::{satisfiable_victim_set, Snapshot as PreemptionSnapshot, VictimPool};
+use spur_sched::immediate::SearchBudget;
+
 /// Upper bound on a single CancelJob RPC (connect + call) when the caller
 /// awaits delivery. Best-effort cleanup must not stall eviction on an
 /// unreachable agent.
-const CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn node_comm_socket(node: &Node) -> Option<String> {
     let host = node.comm_addr()?;
@@ -297,6 +300,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             sweep_orphaned_placements(&cluster).await;
         }
         cluster.purge_expired_reservations();
+        cluster.purge_invalid_reservations();
         cluster.enforce_reservation_end_times();
         cluster.evict_expired_terminal_jobs();
         // Age preempt-freed-node earmarks by one pass before they are read for
@@ -310,15 +314,16 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
         // per-tick maintenance.
         cluster.run_node_health_pass();
 
-        // Classify once, apply reasons, and stage only candidates admitted by
-        // that classification. Run before the empty-check so reasons stay fresh
-        // even with nothing schedulable.
-        let mut trial_scheduler = scheduler.for_trial();
-        let (classification, unclaimed) = classify_without_phantom_claims(&cluster, |c| {
-            trial_placement(&cluster, &mut trial_scheduler, c)
-        });
-        let (mut pending, idle_fill_candidates) = cluster.apply_classification(classification);
+        // Classify once and apply reasons. Run before the empty-check so reasons
+        // stay fresh even with nothing schedulable.
+        let ClassifiedPass {
+            jobs: mut pending,
+            idle_fill_candidates,
+            mut limits,
+            stage_in,
+        } = cluster.apply_classification(cluster.classify_pending_jobs());
         if pending.is_empty() && idle_fill_candidates.is_empty() {
+            cluster.stage_in_and_report_refusals(&stage_in, &mut limits);
             // Nothing pending means nothing can be planned either.
             cluster.set_planned_reservations(HashMap::new());
             cluster.set_planned_job_starts(HashMap::new());
@@ -327,11 +332,8 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
         }
         let hit_depth_limit = pending.len() > max_jobs;
 
-        let nodes = cluster.nodes_off_dispatch_cooldown(&pending);
-        let partitions = cluster.get_partitions();
-        let reservations = cluster.get_reservations();
-        // Only this pass's in-quota admissions own handoffs, so derive them before borrowers join.
-        let handoffs = cluster.preemption_handoffs(&pending, &nodes, &reservations);
+        let cycle_start = Instant::now();
+        let view = PassView::read(&cluster, &pending);
 
         // Append the borrow candidates below every in-quota job, strictly after the
         // node set and the depth metric are derived from the in-quota list alone. A
@@ -361,68 +363,32 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             continue;
         }
 
-        if nodes.is_empty() {
+        if view.nodes.is_empty() {
             debug!("no schedulable nodes, skipping scheduling cycle");
+            cluster.stage_in_and_report_refusals(&stage_in, &mut limits);
             cluster.set_planned_reservations(HashMap::new());
             cluster.set_planned_job_starts(HashMap::new());
             scheduler.clear_outcomes();
             continue;
         }
 
-        let cycle_start = Instant::now();
-
-        let busy_until = running_jobs_busy_until(&cluster);
-        let partition_node_usage = running_partition_usage(&cluster);
-        let config = cluster.config();
-        let view = cluster.fabric_view(chrono::Utc::now());
-        let topology = config
-            .topology
-            .as_ref()
-            .and_then(|config| config.build(&cluster.get_nodes(), &view));
-        let fabric = Some(spur_sched::traits::FabricSchedulingContext { view });
-        let cluster_state = ClusterState {
-            fabric: fabric.as_ref(),
-            nodes: &nodes,
-            partitions: &partitions,
-            reservations: &reservations,
-            topology: topology.as_ref(),
-            busy_until: &busy_until,
-            preemption_handoffs: &handoffs,
-            partition_node_usage: &partition_node_usage,
-        };
-
-        // Catch panics in the scheduler so that a single bad job doesn't kill
-        // the entire scheduling loop.
-        let sched_ref = &mut scheduler;
+        let cluster_state = view.state();
         let schedule_start = Instant::now();
-        let assignments = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            claimed_assignments(sched_ref, &pending, &cluster_state, &unclaimed)
-        })) {
-            Ok(a) => a,
-            Err(e) => {
-                error!(
-                    "scheduler panicked: {:?} — skipping cycle",
-                    e.downcast_ref::<String>()
-                        .map(|s| s.as_str())
-                        .or_else(|| e.downcast_ref::<&str>().copied())
-                        .unwrap_or("unknown")
-                );
-                let cycle_time_us = cycle_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                let schedule_time_us =
-                    schedule_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                cluster.record_sched_cycle(cycle_time_us, schedule_time_us, 0, hit_depth_limit);
-                // Fail safe: a scheduler that just panicked can't be trusted
-                // to have produced a valid plan, planned or otherwise.
-                cluster.set_planned_reservations(HashMap::new());
-                cluster.set_planned_job_starts(HashMap::new());
-                sched_ref.clear_outcomes();
-                continue;
-            }
-        };
+        let planned = plan_pass(
+            &cluster,
+            &mut scheduler,
+            &pending,
+            &cluster_state,
+            &mut limits,
+            &stage_in,
+        );
         let schedule_time_us = schedule_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        cluster.set_planned_reservations(sched_ref.planned_starts());
-        cluster.set_planned_job_starts(sched_ref.planned_job_starts());
-        let preempt_handoffs = without_released(&handoffs, sched_ref.released_handoffs());
+        let Some(assignments) = planned else {
+            let cycle_time_us = cycle_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            cluster.record_sched_cycle(cycle_time_us, schedule_time_us, 0, hit_depth_limit);
+            continue;
+        };
+        let preempt_handoffs = without_released(&view.handoffs, scheduler.released_handoffs());
         let preempt_state = ClusterState {
             preemption_handoffs: &preempt_handoffs,
             ..cluster_state
@@ -447,19 +413,12 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
                 // Update pending_reason for unscheduled jobs to reflect actual cause.
                 // This helps users distinguish "waiting for higher-priority jobs" vs
                 // "no suitable nodes at all".
-                cluster.update_pending_reasons(&unscheduled, &cluster_state);
-                cluster
-                    .annotate_partition_cap_pending(&unscheduled, scheduler.partition_cap_blocks());
-                cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
+                report_unscheduled(&cluster, &unscheduled, &limits, &cluster_state, &scheduler);
             }
 
             let unscheduled: Vec<_> = unscheduled
                 .into_iter()
-                .filter(|job| {
-                    !fabric
-                        .as_ref()
-                        .is_some_and(|context| context.requires_binding(job))
-                })
+                .filter(|job| !view.fabric.requires_binding(job))
                 .collect();
             {
                 // Deliberately outside the `unscheduled` guard: that list excludes
@@ -477,16 +436,13 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
                     // and federation: rule (B) lets a higher-priority idle-fill job
                     // displace strictly-lower-priority opportunistic work. The
                     // ceiling inside keeps it from touching anything with a claim.
-                    let reclaimers: Vec<_> = pending
-                        .iter()
-                        .filter(|p| !assignments.iter().any(|a| a.job_id == p.job_id))
-                        .filter(|j| !reclaim_in_flight.contains_key(&j.job_id))
-                        .filter(|job| {
-                            !fabric
-                                .as_ref()
-                                .is_some_and(|context| context.requires_binding(job))
-                        })
-                        .collect();
+                    let reclaimers = reclaimers(
+                        &pending,
+                        &assignments,
+                        &reclaim_in_flight,
+                        &limits,
+                        &view.fabric,
+                    );
                     let (freed, freed_for) = reclaim_for_unplaced(
                         &cluster,
                         &reclaimers,
@@ -494,6 +450,8 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
                         &preempt_state,
                         &sched_cfg,
                         &assignments,
+                        &mut SearchBudget::default(),
+                        |job| limits.fits(job),
                     )
                     .await;
                     if !freed.is_empty() {
@@ -522,19 +480,23 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             }
 
             if !unscheduled.is_empty() {
-                try_preempt_with_handoffs(
+                let preemptor = try_preempt_with_handoffs(
                     &cluster,
                     &preempt_state,
                     &unscheduled,
                     &assignments,
                     &cluster.config().scheduler,
+                    &mut SearchBudget::default(),
+                    |job| limits.fits(job),
                 )
                 .await;
+                if let Some(preemptor) = preemptor {
+                    limits.record_eviction(preemptor);
+                }
 
                 // Federation: forward still-unschedulable jobs to peer clusters.
                 if !cluster.config().federation.clusters.is_empty() {
-                    let jobs_to_fwd: Vec<spur_core::job::Job> =
-                        unscheduled.iter().map(|j| (*j).clone()).collect();
+                    let jobs_to_fwd = federation_candidates(&limits, &unscheduled);
                     let fed_cluster = cluster.clone();
                     tokio::spawn(async move {
                         forward_to_federation(&fed_cluster, &jobs_to_fwd).await;
@@ -627,7 +589,7 @@ async fn process_assignment_inner(
     let resources = compute_job_allocation(&job, &assignment.nodes, &assignment.per_node_alloc);
 
     let job_id = assignment.job_id;
-    let attribution = crate::cluster::RunAttribution::for_assignment(&assignment, borrowed);
+    let mut attribution = crate::cluster::RunAttribution::for_assignment(&assignment, borrowed);
     // Dispatch and the prolog must see the request the placement was sized
     // for, not one recomputed from a memory policy changed since.
     let mut spec = job.spec.clone();
@@ -657,6 +619,22 @@ async fn process_assignment_inner(
         return false;
     }
 
+    let placement_nodes: Vec<Node> = all_nodes
+        .iter()
+        .filter_map(|name| cluster.get_node(name))
+        .collect();
+    match crate::script_placement::resolve_run_placement(
+        &spec,
+        &placement_nodes,
+        cluster.config().controller.script_placement,
+    ) {
+        Ok(placement) => attribution.resolved_placement = Some(placement),
+        Err(refusal) => {
+            refuse_run_placement(&cluster, &job, refusal);
+            return false;
+        }
+    }
+
     // Run PrologSlurmctld before any node is touched. In Slurm it gates node
     // access: a failure must abort admission before allocations are registered,
     // the node prolog (prolog_slurmd) runs, or anything launches. The job is
@@ -672,7 +650,7 @@ async fn process_assignment_inner(
             nodelist: assignment.nodes.join(","),
             script_context: "prolog_slurmctld".into(),
             gpu_devices: Vec::new(),
-            cpus: spec.cpus_per_task,
+            cpus: crate::cluster::hook_cpus(&spec, &per_node_allocs),
             memory_mb: crate::cluster::hook_memory_mb(&spec, &per_node_allocs),
         };
         if let Err(e) = spur_core::hooks::run_hook(&prolog_ctld, &ctx).await {
@@ -772,9 +750,11 @@ async fn process_assignment_inner(
                     &detail,
                     run_attempt,
                 ) {
-                    if let Err(e) =
-                        cluster.backoff_pending_job_after_dispatch_failure(job_id, run_attempt)
-                    {
+                    if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(
+                        job_id,
+                        run_attempt,
+                        false,
+                    ) {
                         error!(job_id, error = %e, "failed to back off after registration failure");
                     }
                 }
@@ -995,97 +975,6 @@ pub(crate) fn compute_job_allocation(
     }
 }
 
-/// Bounds the classifications per pass, which cost a trial placement each; a longer
-/// chain of waiting claimants keeps its last claims for the pass.
-const MAX_CLAIM_ROUNDS: usize = 8;
-
-/// Admission claims quota before placement, so a job that then cannot start would
-/// hold headroom from the jobs behind it; reclassify with such jobs unclaimed, except
-/// preemptors whose eviction is still in flight.
-pub(crate) fn classify_without_phantom_claims(
-    cluster: &ClusterManager,
-    mut trial: impl FnMut(&crate::cluster::PendingJobClassification) -> HashSet<spur_core::job::JobId>,
-) -> (
-    crate::cluster::PendingJobClassification,
-    HashSet<spur_core::job::JobId>,
-) {
-    let mut unclaimed = HashSet::new();
-    let mut classification = cluster.classify_pending_jobs_with(&unclaimed);
-    for _ in 1..MAX_CLAIM_ROUNDS {
-        if !classification.claims_blocked || classification.jobs.is_empty() {
-            break;
-        }
-        let Ok(placed) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trial(&classification)))
-        else {
-            // Keeping the claims fails closed: nothing extra is admitted under a cap.
-            error!("trial placement panicked; keeping this pass's quota claims");
-            break;
-        };
-        let newly_unclaimed: Vec<_> = classification
-            .jobs
-            .iter()
-            .map(|job| job.job_id)
-            .filter(|id| !placed.contains(id) && !unclaimed.contains(id))
-            .filter(|id| !classification.evicting.contains(id))
-            .collect();
-        if newly_unclaimed.is_empty() {
-            break;
-        }
-        unclaimed.extend(newly_unclaimed);
-        classification = cluster.classify_pending_jobs_with(&unclaimed);
-    }
-    (classification, unclaimed)
-}
-
-/// Which in-quota jobs this classification's placement would start now. Same inputs as
-/// the real pass, including borrow candidates at the tail; nothing is dispatched.
-pub(crate) fn trial_placement(
-    cluster: &ClusterManager,
-    scheduler: &mut BackfillScheduler,
-    classification: &crate::cluster::PendingJobClassification,
-) -> HashSet<spur_core::job::JobId> {
-    let nodes = cluster.nodes_off_dispatch_cooldown(&classification.jobs);
-    let partitions = cluster.get_partitions();
-    let reservations = cluster.get_reservations();
-    let busy_until = running_jobs_busy_until(cluster);
-    let partition_node_usage = running_partition_usage(cluster);
-    let config = cluster.config();
-    let view = cluster.fabric_view(Utc::now());
-    let topology = config
-        .topology
-        .as_ref()
-        .and_then(|config| config.build(&cluster.get_nodes(), &view));
-    let fabric = spur_sched::traits::FabricSchedulingContext { view };
-    let handoffs = cluster.preemption_handoffs(&classification.jobs, &nodes, &reservations);
-    let state = ClusterState {
-        fabric: Some(&fabric),
-        nodes: &nodes,
-        partitions: &partitions,
-        reservations: &reservations,
-        topology: topology.as_ref(),
-        busy_until: &busy_until,
-        preemption_handoffs: &handoffs,
-        partition_node_usage: &partition_node_usage,
-    };
-    let mut list = classification.jobs.clone();
-    list.extend(
-        classification
-            .idle_fill_candidates
-            .iter()
-            .cloned()
-            .map(|mut job| {
-                job.idle_fill = true;
-                job
-            }),
-    );
-    scheduler
-        .schedule(&list, &state)
-        .into_iter()
-        .map(|a| a.job_id)
-        .collect()
-}
-
 /// Pass-start handoffs minus the holds placement freed; the victim search would otherwise
 /// evict for nodes that are already free.
 pub(crate) fn without_released(
@@ -1105,35 +994,273 @@ pub(crate) fn without_released(
         .collect()
 }
 
-/// The pass's placement, minus jobs that took no quota claim and so must not start.
-pub(crate) fn claimed_assignments(
-    scheduler: &mut impl Scheduler,
-    pending: &[spur_core::job::Job],
-    state: &ClusterState,
-    unclaimed: &HashSet<spur_core::job::JobId>,
-) -> Vec<Assignment> {
-    without_unclaimed(scheduler.schedule(pending, state), unclaimed)
+/// The cluster as one scheduling pass places against it, read once.
+pub(crate) struct PassView {
+    pub(crate) nodes: Vec<Node>,
+    partitions: Vec<spur_core::partition::Partition>,
+    reservations: Vec<spur_core::reservation::Reservation>,
+    pub(crate) handoffs: HashMap<String, Vec<spur_core::job::JobId>>,
+    busy_until: HashMap<String, DateTime<Utc>>,
+    partition_node_usage: PartitionNodeUsage,
+    pub(crate) fabric: spur_sched::traits::FabricSchedulingContext,
+    topology: Option<spur_core::topology::TopologyTree>,
+    script_placement_default: spur_core::script_placement::ScriptPlacement,
 }
 
-/// Dispatching a job that took no quota this pass could breach a cap. Placement should
-/// not return one, but node state can change between the trial and the real pass.
-fn without_unclaimed(
-    assignments: Vec<Assignment>,
-    unclaimed: &HashSet<spur_core::job::JobId>,
+impl PassView {
+    /// Read for `in_quota`, the jobs classification admitted, before any borrower
+    /// joins: only they own handoffs or lift a node's dispatch cooldown.
+    pub(crate) fn read(cluster: &ClusterManager, in_quota: &[spur_core::job::Job]) -> Self {
+        let config = cluster.config();
+        let nodes = cluster.nodes_off_dispatch_cooldown(in_quota);
+        let reservations = cluster.get_reservations();
+        let handoffs = cluster.preemption_handoffs(in_quota, &nodes, &reservations);
+        let view = cluster.fabric_view(Utc::now());
+        let topology = config
+            .topology
+            .as_ref()
+            .and_then(|config| config.build(&cluster.get_nodes(), &view));
+        Self {
+            nodes,
+            partitions: cluster.get_partitions(),
+            reservations,
+            handoffs,
+            busy_until: running_jobs_busy_until(cluster),
+            partition_node_usage: running_partition_usage(cluster),
+            fabric: spur_sched::traits::FabricSchedulingContext { view },
+            topology,
+            script_placement_default: config.controller.script_placement,
+        }
+    }
+
+    pub(crate) fn state(&self) -> ClusterState<'_> {
+        ClusterState {
+            fabric: Some(&self.fabric),
+            nodes: &self.nodes,
+            partitions: &self.partitions,
+            reservations: &self.reservations,
+            topology: self.topology.as_ref(),
+            busy_until: &self.busy_until,
+            preemption_handoffs: &self.handoffs,
+            partition_node_usage: &self.partition_node_usage,
+            script_placement_default: self.script_placement_default,
+        }
+    }
+}
+
+/// Places `pending` on `state`, charging each start to `limits`, then stages in the
+/// `stage_in` jobs still within their limits and publishes the plan and refusals. If the
+/// scheduler panics, none of it can be trusted: the plan is cleared and it returns `None`.
+pub(crate) fn plan_pass(
+    cluster: &ClusterManager,
+    scheduler: &mut BackfillScheduler,
+    pending: &[spur_core::job::Job],
+    state: &ClusterState<'_>,
+    limits: &mut LimitAdmission<'_>,
+    stage_in: &[spur_core::job::Job],
+) -> Option<Vec<Assignment>> {
+    let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scheduler.schedule_with(pending, state, Utc::now(), limits)
+    }));
+    match placed {
+        Ok(assignments) => {
+            cluster.set_planned_reservations(scheduler.planned_starts());
+            cluster.set_planned_job_starts(scheduler.planned_job_starts());
+            cluster.stage_in_and_report_refusals(stage_in, limits);
+            Some(assignments)
+        }
+        Err(e) => {
+            error!(
+                "scheduler panicked: {:?} — skipping cycle",
+                e.downcast_ref::<String>()
+                    .map(|s| s.as_str())
+                    .or_else(|| e.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown")
+            );
+            cluster.set_planned_reservations(HashMap::new());
+            cluster.set_planned_job_starts(HashMap::new());
+            scheduler.clear_outcomes();
+            None
+        }
+    }
+}
+
+/// Names why each of `unscheduled` didn't start this pass. A job refused at start
+/// keeps the limit that refused it.
+pub(crate) fn report_unscheduled(
+    cluster: &ClusterManager,
+    unscheduled: &[&spur_core::job::Job],
+    limits: &LimitAdmission<'_>,
+    state: &ClusterState<'_>,
+    scheduler: &BackfillScheduler,
+) {
+    let unplaced: Vec<_> = unscheduled
+        .iter()
+        .copied()
+        .filter(|job| !limits.refused(job.job_id))
+        .collect();
+    cluster.update_pending_reasons(&unplaced, state);
+    cluster.annotate_partition_cap_pending(&unplaced, scheduler.partition_cap_blocks());
+    cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
+}
+
+/// The loop's placement of `pending` over the cluster's current state, asking
+/// `admission` before each start; nothing is dispatched.
+#[cfg(test)]
+pub(crate) fn place(
+    cluster: &ClusterManager,
+    scheduler: &mut BackfillScheduler,
+    pending: &[spur_core::job::Job],
+    admission: &mut dyn spur_sched::traits::StartAdmission,
 ) -> Vec<Assignment> {
-    assignments
-        .into_iter()
-        .filter(|assignment| {
-            let held_claim = !unclaimed.contains(&assignment.job_id);
-            if !held_claim {
-                debug!(
-                    job_id = assignment.job_id,
-                    "not starting a job that held no quota claim this pass"
-                );
-            }
-            held_claim
-        })
-        .collect()
+    let in_quota: Vec<_> = pending.iter().filter(|j| !j.idle_fill).cloned().collect();
+    let view = PassView::read(cluster, &in_quota);
+    scheduler.schedule_with(pending, &view.state(), Utc::now(), admission)
+}
+
+/// One pass as the loop runs it, up to dispatch.
+#[cfg(test)]
+pub(crate) struct TestPass<'a> {
+    /// The in-quota jobs classification admitted, as classified, in placement order.
+    pub(crate) pending: Vec<spur_core::job::Job>,
+    /// The borrow candidates placed after them, stamped `idle_fill`.
+    pub(crate) borrowers: Vec<spur_core::job::Job>,
+    pub(crate) assignments: Vec<Assignment>,
+    /// The limits after this pass's starts, refusals applied as pending reasons.
+    pub(crate) limits: LimitAdmission<'a>,
+    pub(crate) scheduler: BackfillScheduler,
+    view: PassView,
+}
+
+#[cfg(test)]
+impl TestPass<'_> {
+    pub(crate) fn state(&self) -> ClusterState<'_> {
+        self.view.state()
+    }
+
+    pub(crate) fn admitted(&self) -> Vec<spur_core::job::JobId> {
+        self.pending.iter().map(|job| job.job_id).collect()
+    }
+
+    pub(crate) fn borrowed(&self) -> Vec<spur_core::job::JobId> {
+        self.borrowers.iter().map(|job| job.job_id).collect()
+    }
+
+    pub(crate) fn started(&self) -> Vec<spur_core::job::JobId> {
+        self.assignments.iter().map(|a| a.job_id).collect()
+    }
+
+    pub(crate) fn unstarted(&self) -> Vec<&spur_core::job::Job> {
+        self.pending
+            .iter()
+            .filter(|job| !self.assignments.iter().any(|a| a.job_id == job.job_id))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pass(cluster: &ClusterManager) -> TestPass<'_> {
+    let ClassifiedPass {
+        jobs: mut pending,
+        idle_fill_candidates,
+        mut limits,
+        stage_in,
+    } = cluster.apply_classification(cluster.classify_pending_jobs());
+    let in_quota = pending.len();
+    let view = PassView::read(cluster, &pending);
+    pending.extend(idle_fill_candidates.into_iter().map(|mut job| {
+        job.idle_fill = true;
+        job
+    }));
+    let mut scheduler =
+        BackfillScheduler::new(cluster.config().scheduler.max_jobs_per_cycle as usize);
+    let assignments = plan_pass(
+        cluster,
+        &mut scheduler,
+        &pending,
+        &view.state(),
+        &mut limits,
+        &stage_in,
+    )
+    .expect("the scheduler panicked");
+    let borrowers = pending.split_off(in_quota);
+    TestPass {
+        pending,
+        borrowers,
+        assignments,
+        limits,
+        scheduler,
+        view,
+    }
+}
+
+/// The loop's evictions after `pass`, for its unstarted jobs that fit their limits,
+/// holding the room an eviction frees for its preemptor.
+#[cfg(test)]
+pub(crate) async fn preempt_unstarted(cluster: &Arc<ClusterManager>, pass: &mut TestPass<'_>) {
+    let handoffs = without_released(&pass.view.handoffs, pass.scheduler.released_handoffs());
+    let state = ClusterState {
+        preemption_handoffs: &handoffs,
+        ..pass.view.state()
+    };
+    let unstarted = pass.unstarted();
+    let limits = &pass.limits;
+    let preemptor = try_preempt_with_handoffs(
+        cluster,
+        &state,
+        &unstarted,
+        &pass.assignments,
+        &cluster.config().scheduler,
+        &mut SearchBudget::default(),
+        |job| limits.fits(job),
+    )
+    .await
+    .cloned();
+    if let Some(preemptor) = preemptor {
+        pass.limits.record_eviction(&preemptor);
+    }
+}
+
+/// The loop's idle-fill reclaim after `pass`, for its jobs that didn't start. Returns
+/// the nodes freed.
+#[cfg(test)]
+pub(crate) async fn reclaim_unstarted(
+    cluster: &Arc<ClusterManager>,
+    pass: &TestPass<'_>,
+) -> Vec<String> {
+    let handoffs = without_released(&pass.view.handoffs, pass.scheduler.released_handoffs());
+    let state = ClusterState {
+        preemption_handoffs: &handoffs,
+        ..pass.view.state()
+    };
+    let pending: Vec<_> = pass
+        .pending
+        .iter()
+        .chain(&pass.borrowers)
+        .cloned()
+        .collect();
+    let reclaimers = reclaimers(
+        &pending,
+        &pass.assignments,
+        &HashMap::new(),
+        &pass.limits,
+        &pass.view.fabric,
+    );
+    let borrowed = pass.borrowed().into_iter().collect();
+    let mut sched = cluster.config().scheduler.clone();
+    sched.idle_fill_exempt_secs = 0;
+    reclaim_for_unplaced(
+        cluster,
+        &reclaimers,
+        &borrowed,
+        &state,
+        &sched,
+        &pass.assignments,
+        &mut SearchBudget::default(),
+        |job| pass.limits.fits(job),
+    )
+    .await
+    .0
 }
 
 /// Real per-node "free again at" times derived from running jobs, so backfill
@@ -1314,11 +1441,7 @@ fn partition_usage_from_jobs<'a>(
             .max(now + chrono::Duration::seconds(BUSY_UNTIL_MARGIN_SECS));
         let typed_gpu = job_typed_gpu(job);
         let by_node = usage.entry(partition.name.clone()).or_default();
-        let held = job
-            .per_node_alloc
-            .iter()
-            .filter(|(node, _)| job.is_held_on(node));
-        for (node, alloc) in held {
+        for (node, alloc) in job.held_allocations() {
             by_node
                 .entry(node.clone())
                 .or_default()
@@ -1489,31 +1612,18 @@ pub(crate) async fn try_preempt_beside(
         busy_until: &HashMap::new(),
         preemption_handoffs: &handoffs,
         partition_node_usage: &usage,
+        script_placement_default: Default::default(),
     };
-    try_preempt_with_handoffs(cluster, &state, unscheduled, assigned, sched).await;
-}
-
-/// Node -> jobs holding it: running, suspended and draining jobs on the nodes they still
-/// hold, plus this pass's assignments, which hold their nodes before they are dispatched.
-fn node_occupants<'a>(
-    holders: &'a [spur_core::job::Job],
-    assigned: &'a [Assignment],
-) -> HashMap<&'a str, Vec<spur_core::job::JobId>> {
-    let mut occupants: HashMap<&str, Vec<spur_core::job::JobId>> = HashMap::new();
-    for job in holders {
-        for node in job.allocated_nodes.iter().filter(|n| job.is_held_on(n)) {
-            occupants.entry(node.as_str()).or_default().push(job.job_id);
-        }
-    }
-    for assignment in assigned {
-        for node in &assignment.nodes {
-            occupants
-                .entry(node.as_str())
-                .or_default()
-                .push(assignment.job_id);
-        }
-    }
-    occupants
+    try_preempt_with_handoffs(
+        cluster,
+        &state,
+        unscheduled,
+        assigned,
+        sched,
+        &mut SearchBudget::default(),
+        |_| true,
+    )
+    .await;
 }
 
 /// Idle-fill reclaim for `unplaced` over the cluster's current state, as the loop runs it.
@@ -1535,12 +1645,22 @@ pub(crate) async fn reclaim_for(
         busy_until: &HashMap::new(),
         preemption_handoffs: &HashMap::new(),
         partition_node_usage: &usage,
+        script_placement_default: Default::default(),
     };
     let mut sched = cluster.config().scheduler.clone();
     sched.idle_fill_exempt_secs = 0;
-    reclaim_for_unplaced(cluster, unplaced, &HashSet::new(), &state, &sched, &[])
-        .await
-        .0
+    reclaim_for_unplaced(
+        cluster,
+        unplaced,
+        &HashSet::new(),
+        &state,
+        &sched,
+        &[],
+        &mut SearchBudget::default(),
+        |_| true,
+    )
+    .await
+    .0
 }
 
 /// The victim search over a given pass state, as the scheduler loop runs it.
@@ -1552,24 +1672,36 @@ pub(crate) async fn try_preempt_in(
     assigned: &[Assignment],
 ) {
     let sched = cluster.config().scheduler.clone();
-    try_preempt_with_handoffs(cluster, state, unscheduled, assigned, &sched).await;
+    try_preempt_with_handoffs(
+        cluster,
+        state,
+        unscheduled,
+        assigned,
+        &sched,
+        &mut SearchBudget::default(),
+        |_| true,
+    )
+    .await;
 }
 
 /// Preempt running jobs so a pending one can be placed (`preempt_type = qos_priority` only).
 /// A non-`gone` failure mid-set leaves the already-evicted victims evicted, job still unplaced.
-async fn try_preempt_with_handoffs(
+/// Only a job that `fits` its limits evicts anyone. Returns the job that evicted.
+async fn try_preempt_with_handoffs<'j>(
     cluster: &Arc<ClusterManager>,
     state: &ClusterState<'_>,
-    unscheduled: &[&spur_core::job::Job],
+    unscheduled: &[&'j spur_core::job::Job],
     assigned: &[Assignment],
     sched: &spur_core::config::SchedulerConfig,
-) {
+    budget: &mut SearchBudget,
+    fits: impl Fn(&spur_core::job::Job) -> bool,
+) -> Option<&'j spur_core::job::Job> {
     use spur_core::job::JobState;
     use spur_core::partition::{Partition, PreemptMode, PreemptType};
     use spur_core::reservation::job_runs_in_active_reservation;
 
     if !qos_priority_preemption_enabled(sched) {
-        return;
+        return None;
     }
 
     let now = chrono::Utc::now();
@@ -1585,33 +1717,24 @@ async fn try_preempt_with_handoffs(
             .max_by_key(|partition| partition.priority_tier)
     };
 
-    // Suspended and completing jobs still hold their allocation, so a node one of
-    // them sits on cannot be handed over by evicting the running jobs beside it.
-    // One read covers both: a job finishing between two separate reads would
-    // otherwise appear as a running candidate but vanish from the occupant map,
-    // making its node look falsely empty to `satisfiable_victim_set`.
-    let holders = cluster.get_jobs(&JobFilter {
-        states: &[JobState::Running, JobState::Suspended, JobState::Completing],
-        ..Default::default()
-    });
-    // A job already in its grace is not a candidate (a second preemptor must not
-    // evict someone else for the same nodes), yet stays in `holders` so its
-    // nodes still count as occupied.
-    let mut running: Vec<spur_core::job::Job> = holders
+    let Some(snapshot) = PreemptionSnapshot::capture(cluster, state, assigned, now, budget) else {
+        warn!("preemption snapshot deferred: input limit, work limit, or inconsistent allocation records");
+        return None;
+    };
+    let snapshot_state = snapshot.state(state);
+    let state = &snapshot_state;
+    let holders = &snapshot.holders;
+    let mut running: Vec<_> = holders
         .iter()
         .filter(|j| j.state == JobState::Running && j.preempt_grace().is_none())
-        .cloned()
         .collect();
-    let occupants = node_occupants(&holders, assigned);
-    // Resolve once, reused for the occupant map, the policy checks, and the
-    // action decision below.
+    // Ranking and eviction must use the same resolved QOS policy.
     let running_qos: std::collections::HashMap<spur_core::job::JobId, spur_core::accounting::Qos> =
         running
             .iter()
             .map(|j| (j.job_id, cluster.resolve_qos(j)))
             .collect();
-    // `get_jobs` iterates a HashMap, so without this the victim picked among
-    // equally eligible candidates varies run to run. Least important first.
+    // Snapshot holders come from a HashMap; stable ordering breaks eligibility ties.
     running.sort_by_key(|j| (running_qos[&j.job_id].priority, j.job_id));
     // Lets the satisfiability search spend the lowest-QOS-priority victims
     // first; eligibility already proved each candidate a legal victim, so
@@ -1621,7 +1744,7 @@ async fn try_preempt_with_handoffs(
         .map(|(id, qos)| (*id, qos.priority))
         .collect();
     let victim_keys = &sched.preempt_victim_order;
-    let facts = (!victim_keys.is_empty()).then(|| victim_facts(&running, now));
+    let facts = (!victim_keys.is_empty()).then(|| victim_facts(holders, now));
 
     // Pending job's QOS is resolved once per pending job; used for the
     // QosPriority hierarchy check.
@@ -1636,19 +1759,35 @@ async fn try_preempt_with_handoffs(
     // Victims of an earlier tick that are still tearing down or running out their
     // grace. Their nodes stay allocated until each agent reports, so their
     // preemptor must not kill again.
-    let draining_victims: Vec<spur_core::job::Job> = holders
+    let draining_victims: Vec<_> = holders
         .iter()
         .filter(|j| preemptor_awaiting_release(j).is_some())
-        .cloned()
         .collect();
 
     for pending in unscheduled {
+        let preemptor = *pending;
+        let Some(prepared) = spur_sched::immediate::PlacementRequest::new(pending, state, budget)
+        else {
+            warn!(
+                job_id = pending.job_id,
+                "preemption request deferred: unsupported input or search limit"
+            );
+            continue;
+        };
+        let pending = prepared.job();
         // Scoped to the nodes this job could actually use: a victim wedged
         // elsewhere must not block preemption across the whole cluster.
-        let waiting_on_release = draining_victims.iter().any(|victim| {
-            preemptor_awaiting_release(victim) == Some(pending.job_id)
-                && preempt_overlaps_pending_nodes(pending, victim, cluster_nodes)
-        });
+        let mut waiting_on_release = false;
+        for victim in &draining_victims {
+            if preemptor_awaiting_release(victim) != Some(pending.job_id) {
+                continue;
+            }
+            let overlaps = prepared.scope().overlaps(victim, budget)?;
+            if overlaps {
+                waiting_on_release = true;
+                break;
+            }
+        }
         if waiting_on_release {
             continue;
         }
@@ -1662,7 +1801,8 @@ async fn try_preempt_with_handoffs(
         // below, by whether their removal would place the job.
         let mut eligible: Vec<(&spur_core::job::Job, PreemptMode)> = Vec::new();
         for candidate in &running {
-            if !preempt_overlaps_pending_nodes(pending, candidate, cluster_nodes) {
+            let overlaps = prepared.scope().overlaps(candidate, budget)?;
+            if !overlaps {
                 continue;
             }
 
@@ -1696,53 +1836,41 @@ async fn try_preempt_with_handoffs(
             }
 
             let mode = job_preempt_mode(candidate, partitions, candidate_qos);
-            if mode == PreemptMode::Off {
+            if matches!(mode, PreemptMode::Off | PreemptMode::Suspend) {
                 continue;
             }
             eligible.push((candidate, mode));
         }
-        if eligible.is_empty() {
+        // Evicting for a job its limits would refuse at start preempts its victims for nothing.
+        if eligible.is_empty() || !fits(preemptor) {
             continue;
         }
 
-        // Suspend keeps the allocation, so it is a configured outcome rather than a
-        // way to free a node: searched alone, never mixed into a releasing set.
-        let by_mode = |suspend: bool| -> HashSet<spur_core::job::JobId> {
-            eligible
-                .iter()
-                .filter(|(_, m)| (*m == PreemptMode::Suspend) == suspend)
-                .map(|(j, _)| j.job_id)
-                .collect()
-        };
-        // A job no node can host finds no set in either pool, so it stops spending a
-        // victim per cycle on a placement that will never happen. A set found in
-        // the suspend pool is discarded rather than acted on: suspend never frees
-        // the node, so it could not place the pending job either.
-        let mut found = None;
-        for (is_suspend_pool, pool_ids) in [(false, by_mode(false)), (true, by_mode(true))] {
-            if pool_ids.is_empty() {
-                continue;
-            }
-            let set = satisfiable_victim_set(
-                pending,
-                &VictimPool {
-                    evictable: &pool_ids,
-                    occupants: &occupants,
-                    priority: &victim_cost,
-                    max_priority: None,
-                    order: facts
-                        .as_ref()
-                        .map(|facts| VictimOrder::new(victim_keys, facts, pending.job_id)),
-                },
-                state,
-                now,
+        let pool_ids = eligible.iter().map(|(job, _)| job.job_id).collect();
+        let Some(victims) = satisfiable_victim_set(
+            pending,
+            &VictimPool {
+                evictable: &pool_ids,
+                holders,
+                priority: &victim_cost,
+                max_priority: None,
+                order: facts
+                    .as_ref()
+                    .map(|facts| VictimOrder::new(victim_keys, facts, pending.job_id)),
+            },
+            state,
+            now,
+            budget,
+        )
+        .unwrap_or_else(|_| {
+            warn!(
+                job_id = pending.job_id,
+                work_left = budget.work_left,
+                calls_left = budget.calls_left,
+                "preemption selection deferred: input or search limit"
             );
-            if set.is_some() {
-                found = if is_suspend_pool { None } else { set };
-                break;
-            }
-        }
-        let Some(victims) = found else {
+            None
+        }) else {
             continue;
         };
 
@@ -1812,11 +1940,11 @@ async fn try_preempt_with_handoffs(
             }
         }
         if preempted {
-            // `occupants` is now stale, so a second pending job could otherwise
-            // prove placement on nodes already promised away.
-            break;
+            // Rebuild after a real mutation before promising capacity to another job.
+            return Some(preemptor);
         }
     }
+    None
 }
 
 /// How the victim loop proceeds after one victim's preemption attempt.
@@ -2138,13 +2266,86 @@ fn idle_fill_exempt_window(base_secs: u32, preempt_requeue_count: u32) -> i64 {
         .min(CAP_SECS)
 }
 
+/// The jobs in `pending` the pass didn't start that idle-fill reclaim may free nodes
+/// for. Nodes can't help a job its limits refused: freeing them would evict a
+/// borrowed run for nothing.
+fn reclaimers<'j>(
+    pending: &'j [spur_core::job::Job],
+    assignments: &[Assignment],
+    in_flight: &HashMap<spur_core::job::JobId, DateTime<Utc>>,
+    limits: &LimitAdmission<'_>,
+    fabric: &spur_sched::traits::FabricSchedulingContext,
+) -> Vec<&'j spur_core::job::Job> {
+    pending
+        .iter()
+        .filter(|p| !assignments.iter().any(|a| a.job_id == p.job_id))
+        .filter(|j| !in_flight.contains_key(&j.job_id))
+        .filter(|j| !limits.refused(j.job_id))
+        .filter(|job| !fabric.requires_binding(job))
+        .collect()
+}
+
+/// The unscheduled jobs to forward to federated peers: those still within their
+/// limits after this pass's starts and the evictions in flight.
+pub(crate) fn federation_candidates(
+    limits: &LimitAdmission<'_>,
+    unscheduled: &[&spur_core::job::Job],
+) -> Vec<spur_core::job::Job> {
+    limits
+        .fitting(unscheduled.iter().copied())
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+fn reclaim_may_help(
+    cluster: &ClusterManager,
+    exempt_secs: u32,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let (preemptable, stamped_qos) = cluster.with_allocation_records(|jobs, _| {
+        let mut stamped_qos = HashSet::new();
+        for job in jobs
+            .values()
+            .filter(|job| job.state == spur_core::job::JobState::Running)
+        {
+            if job.allocated_nodes.is_empty()
+                || job.preempt_grace().is_some()
+                || job
+                    .start_time
+                    .map_or(0, |start| (now - start).num_seconds())
+                    < idle_fill_exempt_window(exempt_secs, job.preempt_requeue_count)
+            {
+                continue;
+            }
+            if job.idle_fill {
+                if let Some(qos) = &job.spec.qos {
+                    stamped_qos.insert(qos.clone());
+                }
+            } else if cluster.resolve_qos(job).idle_fill_preemptable {
+                return (true, stamped_qos);
+            }
+        }
+        (false, stamped_qos)
+    });
+    preemptable
+        || stamped_qos
+            .iter()
+            .any(|qos| cluster.qos_over_node_quota(qos))
+}
+
 /// Reclaim capacity lent to borrowed jobs, on behalf of in-quota jobs the pass could
 /// not place. Returns the nodes freed, which the caller holds out of the next cycle
 /// until the agents have confirmed the kill.
 ///
 /// Separate from `try_preempt`: the pool is borrowed runs, an opportunistic
 /// reclaimer sits under a QOS priority ceiling, and the eviction is always
-/// `Requeue`. Both prove the shortfall closes first (D2, §8.1).
+/// `Requeue`. Both prove the shortfall closes first (D2, §8.1), and reclaim only for a
+/// job that `fits` its limits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "search budget and start admission are independent constraints on the pass"
+)]
 pub(crate) async fn reclaim_for_unplaced(
     cluster: &Arc<ClusterManager>,
     unplaced: &[&spur_core::job::Job],
@@ -2155,13 +2356,25 @@ pub(crate) async fn reclaim_for_unplaced(
     cluster_state: &ClusterState<'_>,
     sched: &spur_core::config::SchedulerConfig,
     assigned: &[Assignment],
+    budget: &mut SearchBudget,
+    fits: impl Fn(&spur_core::job::Job) -> bool,
 ) -> (Vec<String>, Option<spur_core::job::JobId>) {
     let exempt_secs = sched.idle_fill_exempt_secs;
     let now = Utc::now();
-    let running = cluster.get_jobs(&JobFilter {
-        states: &[spur_core::job::JobState::Running],
-        ..Default::default()
-    });
+    if unplaced.is_empty() || !reclaim_may_help(cluster, exempt_secs, now) {
+        return (Vec::new(), None);
+    }
+    let Some(snapshot) = PreemptionSnapshot::capture(cluster, cluster_state, assigned, now, budget)
+    else {
+        warn!("reclaim snapshot deferred: input limit, work limit, or inconsistent allocation records");
+        return (Vec::new(), None);
+    };
+    let snapshot_state = snapshot.state(cluster_state);
+    let cluster_state = &snapshot_state;
+    let holders = &snapshot.holders;
+    let running = holders
+        .iter()
+        .filter(|job| job.state == spur_core::job::JobState::Running);
 
     // Both sources of "borrowed" (§4.1): jobs stamped `idle_fill` because they
     // exceeded their own quota, and jobs whose QOS is marked
@@ -2174,7 +2387,7 @@ pub(crate) async fn reclaim_for_unplaced(
     // runs usually share a QOS and the answer walks every job.
     let mut over_quota: HashMap<String, bool> = HashMap::new();
     let mut reclaimable: Vec<ReclaimableRun> = Vec::new();
-    for job in &running {
+    for job in running {
         // Requeuing a run in its grace would end the grace early; its preemptor
         // waits for the deadline like any other.
         if job.allocated_nodes.is_empty() || job.preempt_grace().is_some() {
@@ -2212,25 +2425,17 @@ pub(crate) async fn reclaim_for_unplaced(
         return (Vec::new(), None);
     }
 
-    // Suspended and completing jobs hold their nodes too, so a node they sit on is
-    // not free for the reclaimer even once every running job on it is evicted.
-    let holders = cluster.get_jobs(&JobFilter {
-        states: &[
-            spur_core::job::JobState::Running,
-            spur_core::job::JobState::Suspended,
-            spur_core::job::JobState::Completing,
-        ],
-        ..Default::default()
-    });
-    let occupants = node_occupants(&holders, assigned);
     let reclaimable_ids: HashSet<spur_core::job::JobId> =
         reclaimable.iter().map(|r| r.job_id).collect();
     let victim_priority: HashMap<spur_core::job::JobId, i32> =
         reclaimable.iter().map(|r| (r.job_id, r.priority)).collect();
     let victim_keys = &sched.preempt_victim_order;
-    let facts = (!victim_keys.is_empty()).then(|| victim_facts(&running, now));
+    let facts = (!victim_keys.is_empty()).then(|| victim_facts(holders, now));
 
     for reclaimer in unplaced {
+        if !fits(reclaimer) {
+            continue;
+        }
         // An opportunistic reclaimer displaces only opportunistic work strictly
         // below it. A job with a genuine quota claim has no such ceiling: borrowed
         // capacity is a loan and anyone with a claim can call it in.
@@ -2242,7 +2447,7 @@ pub(crate) async fn reclaim_for_unplaced(
             reclaimer,
             &VictimPool {
                 evictable: &reclaimable_ids,
-                occupants: &occupants,
+                holders,
                 priority: &victim_priority,
                 max_priority: ceiling,
                 order: facts
@@ -2251,7 +2456,17 @@ pub(crate) async fn reclaim_for_unplaced(
             },
             cluster_state,
             now,
-        ) else {
+            budget,
+        )
+        .unwrap_or_else(|_| {
+            warn!(
+                job_id = reclaimer.job_id,
+                work_left = budget.work_left,
+                calls_left = budget.calls_left,
+                "reclaim selection deferred: input or search limit"
+            );
+            None
+        }) else {
             continue;
         };
 
@@ -2315,186 +2530,11 @@ pub(crate) async fn reclaim_for_unplaced(
     (Vec::new(), None)
 }
 
-/// The candidate victims a satisfiability search is allowed to spend.
-struct VictimPool<'a> {
-    /// Jobs the caller's own eligibility rules already cleared for eviction.
-    evictable: &'a HashSet<spur_core::job::JobId>,
-    /// Every job holding each node, evictable or not, so a node only counts as
-    /// recovered when the whole set on it is being evicted.
-    occupants: &'a HashMap<&'a str, Vec<spur_core::job::JobId>>,
-    /// What each victim costs, so lower-priority victims are spent first.
-    priority: &'a HashMap<spur_core::job::JobId, i32>,
-    /// Set for an opportunistic reclaimer, which may only displace opportunistic
-    /// work of strictly lower priority. `None` when `evictable` is already final.
-    max_priority: Option<i32>,
-    /// Ranks nodes of equal cost before node name does. `None` is node-name order.
-    order: Option<VictimOrder<'a>>,
-}
-
-/// The set of evictable jobs whose removal would let `reclaimer` actually run, or
-/// `None` when no such set exists. Shared by reclaim and preemption.
-///
-/// Atomic by construction: a node counts as recovered only when every job on it is
-/// evictable, so the reclaimer either gets a full allocation or nothing is
-/// touched. A partial eviction destroys work without helping anyone, and an
-/// unplaceable job has no satisfiable set at all — which is what stops a job that
-/// can never be placed from evicting one victim per cycle forever (§8.2).
-fn satisfiable_victim_set(
-    reclaimer: &spur_core::job::Job,
-    pool: &VictimPool<'_>,
-    state: &ClusterState<'_>,
-    now: DateTime<Utc>,
-) -> Option<HashSet<spur_core::job::JobId>> {
-    let (nodes, reservations) = (state.nodes, state.reservations);
-    let placement = spur_sched::node_match::NodePlacement::new(reclaimer);
-    if state.listed_node_handed_off(reclaimer, &placement) {
-        return None;
-    }
-    let required = node_request(reclaimer);
-    // Total rather than currently-free resources: an evacuated node is empty, so
-    // what matters is whether the whole node can host the job. Same suitability
-    // rules the scheduler applies, so reclaim cannot free a node placement would
-    // then refuse — including reservations and the k0s gate.
-    let suitable = |node: &spur_core::node::Node| {
-        placement.matches_for_reservation(node, reservations, now)
-            && node.total_resources.can_satisfy(&required)
-            && state.handoff_allows(reclaimer, &node.name)
-    };
-    // Evicting a node frees its partition caps only of what the victims held there.
-    let cap_frees = |node: &spur_core::node::Node, evicted: &[spur_core::job::JobId]| {
-        cap_admits_on(reclaimer, state.partitions, node, |partition| {
-            usage_without(state.partition_node_usage, partition, node, evicted, now)
-        })
-    };
-
-    let needed = (reclaimer.spec.num_nodes as usize).max(1);
-    let mut empty: Vec<&Node> = Vec::new();
-    let mut evacuable: Vec<(&Node, &[spur_core::job::JobId])> = Vec::new();
-    for node in nodes {
-        if !suitable(node) {
-            continue;
-        }
-        match pool.occupants.get(node.name.as_str()) {
-            None if cap_frees(node, &[]) => empty.push(node),
-            None => {}
-            Some(on_node)
-                if on_node.iter().all(|id| {
-                    pool.evictable.contains(id)
-                        && pool
-                            .max_priority
-                            .is_none_or(|bound| pool.priority.get(id).copied().unwrap_or(0) < bound)
-                }) && cap_frees(node, on_node) =>
-            {
-                evacuable.push((node, on_node.as_slice()));
-            }
-            Some(_) => {}
-        }
-    }
-
-    // Empty nodes alone never place the job (the pass already tried), and every pick
-    // frees at least one node, so a shortfall above the evacuable count cannot close.
-    let short = needed.checked_sub(empty.len()).filter(|&short| short > 0)?;
-    if evacuable.len() < short {
-        return None;
-    }
-    let (victims, emptied) = VictimSearch::new(&evacuable, pool).run(short)?;
-    if places_once_emptied(reclaimer, state, &empty, &emptied, &victims) {
-        return Some(victims);
-    }
-    // Debug, not info: the same refusal repeats every pass until the layout changes.
-    let mut refused: Vec<_> = victims.into_iter().collect();
-    refused.sort_unstable();
-    debug!(
-        job_id = reclaimer.job_id,
-        victims = ?refused,
-        "victim set frees enough nodes but the job would not start on them; evicting nobody"
-    );
-    None
-}
-
-/// What one node must hold for `job`: the per-node minimum, except that a one-node
-/// job needs its whole GPU total on that node.
-fn node_request(job: &spur_core::job::Job) -> spur_core::resource::ResourceSet {
-    use spur_core::gpu_request::{resolve_gpu_demand, GpuDemand};
-
-    let mut request = backfill::job_resource_request(job);
-    let total = match resolve_gpu_demand(&job.spec) {
-        Ok(GpuDemand::Total { count, .. }) if job.spec.num_nodes <= 1 => count,
-        _ => return request,
-    };
-    if let Some(gpu) = request.gpus.first().cloned() {
-        request.gpus = vec![gpu; total as usize];
-    }
-    request.memory_mb = spur_core::partition_limits::node_memory_mb(
-        &job.spec,
-        u64::from(request.cpus),
-        u64::from(total),
-    );
-    request
-}
-
-/// Whether `job` starts under the real placement rules on `empty` plus `emptied`
-/// once `victims` are gone. Node counts alone miss uneven needs such as a GPU total.
-fn places_once_emptied(
-    job: &spur_core::job::Job,
-    state: &ClusterState<'_>,
-    empty: &[&Node],
-    emptied: &[&Node],
-    victims: &HashSet<spur_core::job::JobId>,
-) -> bool {
-    let cleared = emptied.iter().map(|node| {
-        let mut node = (*node).clone();
-        node.alloc_resources = Default::default();
-        node.state = spur_core::node::NodeState::Idle;
-        node
-    });
-    let nodes: Vec<Node> = empty.iter().map(|n| (*n).clone()).chain(cleared).collect();
-    let usage = usage_on(state.partition_node_usage, &nodes, victims);
-    let trial = ClusterState {
-        nodes: &nodes,
-        partitions: state.partitions,
-        reservations: state.reservations,
-        topology: state.topology,
-        fabric: state.fabric,
-        busy_until: &HashMap::new(),
-        preemption_handoffs: state.preemption_handoffs,
-        partition_node_usage: &usage,
-    };
-    BackfillScheduler::new(1)
-        .for_trial()
-        .schedule(std::slice::from_ref(job), &trial)
-        .iter()
-        .any(|a| a.job_id == job.job_id)
-}
-
-/// `usage` restricted to `nodes`, without the charges of `victims`.
-fn usage_on(
-    usage: &PartitionNodeUsage,
-    nodes: &[Node],
-    victims: &HashSet<spur_core::job::JobId>,
-) -> PartitionNodeUsage {
-    usage
-        .iter()
-        .map(|(partition, by_node)| {
-            let kept = nodes.iter().filter_map(|node| {
-                let charges = by_node.get(&node.name)?;
-                let left: Vec<RunningCharge> = charges
-                    .iter()
-                    .filter(|c| !victims.contains(&c.job_id))
-                    .cloned()
-                    .collect();
-                Some((node.name.clone(), left))
-            });
-            (partition.clone(), kept.collect())
-        })
-        .collect()
-}
-
 /// A heap entry: QOS cost, then the configured order, then node name. The index and
 /// version identify the entry, so a re-ranked node's older entries are skipped.
 type SearchEntry<'a> = std::cmp::Reverse<(i32, Option<RankKey>, &'a str, usize, u32)>;
 
-/// Greedy pick over evacuable nodes, re-ranking only the nodes a pick changes.
+/// Greedy pick over per-node victim groups, re-ranking only groups a pick changes.
 struct VictimSearch<'s, 'a> {
     evacuable: &'s [(&'a Node, &'a [spur_core::job::JobId])],
     order: Option<&'s VictimOrder<'s>>,
@@ -2511,14 +2551,15 @@ struct VictimSearch<'s, 'a> {
 impl<'s, 'a> VictimSearch<'s, 'a> {
     fn new(
         evacuable: &'s [(&'a Node, &'a [spur_core::job::JobId])],
-        pool: &'s VictimPool<'s>,
+        priority: &HashMap<spur_core::job::JobId, i32>,
+        order: Option<&'s VictimOrder<'s>>,
     ) -> Self {
-        // A node costs the highest QOS priority it carries: evacuating it forfeits every run on it.
+        // Rank by the most expensive victim so cheaper tenants cannot hide a costly one.
         let costs = evacuable
             .iter()
             .map(|(_, jobs)| {
                 jobs.iter()
-                    .map(|id| pool.priority.get(id).copied().unwrap_or(0))
+                    .map(|id| priority.get(id).copied().unwrap_or(0))
                     .max()
                     .unwrap_or(0)
             })
@@ -2531,7 +2572,7 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
         }
         Self {
             evacuable,
-            order: pool.order.as_ref(),
+            order,
             costs,
             nodes_of_job,
             taken: vec![false; evacuable.len()],
@@ -2544,8 +2585,12 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
     }
 
     /// Picks nodes until `short` more are free: the victims and the nodes they empty.
-    fn run(mut self, short: usize) -> Option<(HashSet<spur_core::job::JobId>, Vec<&'a Node>)> {
-        self.pick(short)?;
+    fn run(
+        mut self,
+        short: usize,
+        budget: &mut SearchBudget,
+    ) -> Option<(HashSet<spur_core::job::JobId>, Vec<&'a Node>)> {
+        self.pick(short, budget)?;
         let emptied = (0..self.evacuable.len())
             .filter(|&i| self.taken[i])
             .map(|i| self.evacuable[i].0)
@@ -2553,27 +2598,29 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
         Some((self.victims, emptied))
     }
 
-    fn pick(&mut self, mut short: usize) -> Option<()> {
+    fn pick(&mut self, mut short: usize, budget: &mut SearchBudget) -> Option<()> {
         let n = self.evacuable.len();
         let mut version = vec![0u32; n];
         let mut freed_of = vec![1u32; n];
         let mut heap = std::collections::BinaryHeap::with_capacity(n);
         let mut memo = HashMap::new();
         for i in 0..n {
-            heap.push(self.entry(i, short, 0, &mut memo, &mut freed_of));
+            heap.push(self.entry(i, short, 0, &mut memo, &mut freed_of, budget)?);
         }
         let mut wide: HashSet<usize> = (0..n).filter(|&i| freed_of[i] > 1).collect();
         while short > 0 {
+            budget.spend(1)?;
             let std::cmp::Reverse((.., i, ver)) = heap.pop()?;
             if self.taken[i] || ver != version[i] {
                 continue;
             }
-            let (freed, touched) = self.take(i);
+            let (freed, touched) = self.take(i, budget)?;
             short = short.saturating_sub(freed);
             if short == 0 || self.order.is_none() {
                 continue;
             }
             // A pick changes what nearby nodes add and free; a smaller shortfall caps wide picks.
+            budget.spend(wide.len())?;
             wide.retain(|&j| !self.taken[j] && freed_of[j] > 1);
             let mut stale: HashSet<usize> = touched.into_iter().collect();
             stale.extend(
@@ -2584,7 +2631,14 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
             memo.clear();
             for j in stale.into_iter().filter(|&j| !self.taken[j]) {
                 version[j] += 1;
-                heap.push(self.entry(j, short, version[j], &mut memo, &mut freed_of));
+                // Retired ranks must not accumulate across overlapping picks.
+                if heap.len() >= n * 2 {
+                    budget.spend(heap.len())?;
+                    heap.retain(|std::cmp::Reverse((.., index, generation))| {
+                        !self.taken[*index] && *generation == version[*index]
+                    });
+                }
+                heap.push(self.entry(j, short, version[j], &mut memo, &mut freed_of, budget)?);
                 if freed_of[j] > 1 {
                     wide.insert(j);
                 }
@@ -2600,18 +2654,33 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
         version: u32,
         memo: &mut HashMap<&'a [spur_core::job::JobId], usize>,
         freed_of: &mut [u32],
-    ) -> SearchEntry<'a> {
+        budget: &mut SearchBudget,
+    ) -> Option<SearchEntry<'a>> {
         let (node, jobs) = self.evacuable[i];
+        budget.spend(jobs.len().checked_add(node.name.len())?.checked_add(1)?)?;
         #[cfg(test)]
         self.ranked.set(self.ranked.get() + 1);
-        let key = self.order.map(|order| {
-            // Nodes holding the same jobs free the same count, so one wide job is walked once.
-            let freed = *memo.entry(jobs).or_insert_with(|| self.freed_by(i, short));
+        let key = if let Some(order) = self.order {
+            let freed = if let Some(&freed) = memo.get(jobs) {
+                freed
+            } else {
+                let freed = self.freed_by(i, short, budget)?;
+                memo.insert(jobs, freed);
+                freed
+            };
             freed_of[i] = freed as u32;
             let new_jobs: Vec<_> = self.new_jobs(i).collect();
-            order.key(&order.rank(order.hash(&node.name), &new_jobs, freed as u32))
-        });
-        std::cmp::Reverse((self.costs[i], key, node.name.as_str(), i, version))
+            Some(order.key(&order.rank(order.hash(&node.name), &new_jobs, freed as u32)))
+        } else {
+            None
+        };
+        Some(std::cmp::Reverse((
+            self.costs[i],
+            key,
+            node.name.as_str(),
+            i,
+            version,
+        )))
     }
 
     fn new_jobs(&self, i: usize) -> impl Iterator<Item = spur_core::job::JobId> + '_ {
@@ -2631,7 +2700,7 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
 
     /// Nodes that taking `i` empties, itself included, counted up to `cap`: nodes past
     /// what the preemptor still needs free nothing it uses.
-    fn freed_by(&self, i: usize, cap: usize) -> usize {
+    fn freed_by(&self, i: usize, cap: usize, budget: &mut SearchBudget) -> Option<usize> {
         let adding: Vec<_> = self.new_jobs(i).collect();
         let mut counted = HashSet::from([i]);
         for j in adding
@@ -2641,19 +2710,29 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
             if counted.len() >= cap {
                 break;
             }
+            budget.spend(
+                self.evacuable[*j]
+                    .1
+                    .len()
+                    .checked_mul(adding.len().checked_add(1)?)?
+                    .checked_add(1)?,
+            )?;
             #[cfg(test)]
             self.walked.set(self.walked.get() + 1);
             if !self.taken[*j] && self.covered(*j, &adding) {
                 counted.insert(*j);
             }
         }
-        counted.len().min(cap)
+        Some(counted.len().min(cap))
     }
 
-    /// Evicts `i`'s jobs: returns how many nodes it emptied and the untaken nodes whose
-    /// rank that may change, those sharing a job with a node it left partly empty included.
-    fn take(&mut self, i: usize) -> (usize, Vec<usize>) {
+    /// Credit only complete victim groups; partially covered neighbours also need re-ranking.
+    fn take(&mut self, i: usize, budget: &mut SearchBudget) -> Option<(usize, Vec<usize>)> {
         let adding: Vec<_> = self.new_jobs(i).collect();
+        budget.spend(adding.len())?;
+        for id in &adding {
+            budget.spend(self.nodes_of_job.get(id).map_or(0, Vec::len))?;
+        }
         self.victims.extend(adding.iter().copied());
         let neighbours: HashSet<usize> = adding
             .iter()
@@ -2662,6 +2741,7 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
         let mut freed = 0;
         let mut touched = HashSet::new();
         for j in neighbours {
+            budget.spend(self.evacuable[j].1.len().checked_add(1)?)?;
             if self.taken[j] {
                 continue;
             }
@@ -2676,32 +2756,13 @@ impl<'s, 'a> VictimSearch<'s, 'a> {
                 .iter()
                 .filter(|id| !self.victims.contains(id))
             {
+                budget.spend(self.nodes_of_job.get(id).map_or(0, Vec::len))?;
                 touched.extend(self.nodes_of_job.get(id).into_iter().flatten().copied());
             }
         }
         touched.retain(|&j| !self.taken[j]);
-        (freed, touched.into_iter().collect())
+        Some((freed, touched.into_iter().collect()))
     }
-}
-
-/// What `partition`'s jobs other than `evicted` hold on `node` at `now`.
-fn usage_without(
-    usage: &PartitionNodeUsage,
-    partition: &spur_core::partition::Partition,
-    node: &spur_core::node::Node,
-    evicted: &[spur_core::job::JobId],
-    now: DateTime<Utc>,
-) -> TresCharge {
-    let mut held = TresCharge::default();
-    let charges = usage
-        .get(&partition.name)
-        .and_then(|by_node| by_node.get(&node.name))
-        .into_iter()
-        .flatten();
-    for charge in charges.filter(|c| c.until > now && !evicted.contains(&c.job_id)) {
-        held.add(&charge.tres);
-    }
-    held
 }
 
 /// The pending job a victim is being cleared out for while it still holds its
@@ -2724,36 +2785,10 @@ pub(crate) fn preempt_overlaps_pending_nodes(
     candidate: &spur_core::job::Job,
     nodes: &[spur_core::node::Node],
 ) -> bool {
-    if candidate.allocated_nodes.is_empty() {
-        return false;
-    }
-    let occupied: HashSet<&str> = candidate
-        .allocated_nodes
-        .iter()
-        .map(String::as_str)
-        .collect();
-
-    if let Some(ref nodelist) = pending.spec.nodelist {
-        return nodelist
-            .split(',')
-            .map(str::trim)
-            .any(|n| occupied.contains(n));
-    }
-
-    let partitions: Vec<&str> =
-        requested_partition_names(pending.spec.partition.as_deref()).collect();
-
-    nodes.iter().any(|node| {
-        if !occupied.contains(node.name.as_str()) {
-            return false;
-        }
-        if partitions.is_empty() {
-            return true;
-        }
-        partitions
-            .iter()
-            .any(|p| node.partitions.iter().any(|np| np == p))
-    })
+    let mut budget = SearchBudget::default();
+    spur_sched::immediate::PlacementScope::new(pending, nodes, &mut budget)
+        .and_then(|scope| scope.overlaps(candidate, &mut budget))
+        .unwrap_or(false)
 }
 
 /// Forward unschedulable jobs to federation peer clusters.
@@ -2909,6 +2944,9 @@ fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
         initial_winsize: None,
         submit_line: s.submit_line.clone().unwrap_or_default(),
         client_keepalive: s.client_keepalive,
+        cpus_per_gpu: s.cpus_per_gpu,
+        memory_per_gpu_mb: s.memory_per_gpu_mb.unwrap_or(0),
+        script_placement: ScriptPlacement::to_wire(s.script_placement),
     }
 }
 
@@ -2939,6 +2977,11 @@ struct AgentDispatchParams<'a> {
     /// launched between re-registrations still lands under enforced spec cores.
     core_layout: Option<spur_proto::proto::CoreLayout>,
     layout_revision: spur_proto::proto::LayoutRevision,
+    /// The target node's schedulable memory, so a job with no memory budget of
+    /// its own gets a ceiling instead of running unbounded. 0 if the node is
+    /// unknown at dispatch time.
+    node_memory_ceiling_mb: u64,
+    script_placement: ResolvedPlacement,
 }
 
 /// Resolved output paths reported by an agent after a successful launch.
@@ -2957,6 +3000,10 @@ enum DispatchError {
     /// The agent cannot provide the allocated resources right now: they are in use
     /// locally, or a prior job's cleanup still holds the node. Carries the agent's reason.
     ResourcesUnavailable(String),
+    /// The agent refused because a GPU's reserved CPUs are still held by a job
+    /// from before a core-layout change: not the job's doing, so it does not
+    /// spend the requeue budget. Carries the agent's reason.
+    ReservedCpusHeld(String),
     /// Connect failed, or the RPC timed out without a response, as opposed to
     /// the agent responding with an explicit rejection.
     Unreachable(anyhow::Error),
@@ -2976,6 +3023,7 @@ impl DispatchError {
         match self {
             Self::PrologFailed(_) => "prolog failure",
             Self::ResourcesUnavailable(_) => "resources unavailable on agent",
+            Self::ReservedCpusHeld(_) => "reserved CPUs held under an older layout",
             Self::Unreachable(_) => "agent unreachable",
             Self::TimedOut(_) => "agent timed out",
             Self::AgentRejected(_) => "agent rejected launch",
@@ -2986,7 +3034,9 @@ impl DispatchError {
     /// The agent's own explanation, which the category alone cannot convey.
     fn agent_reason(&self) -> Option<&str> {
         match self {
-            Self::ResourcesUnavailable(reason) | Self::AgentRejected(reason) => Some(reason),
+            Self::ResourcesUnavailable(reason)
+            | Self::ReservedCpusHeld(reason)
+            | Self::AgentRejected(reason) => Some(reason),
             _ => None,
         }
     }
@@ -2998,6 +3048,9 @@ impl std::fmt::Display for DispatchError {
             Self::PrologFailed(reason) => write!(f, "agent rejected job: {reason}"),
             Self::ResourcesUnavailable(reason) => {
                 write!(f, "agent rejected job: resources unavailable: {reason}")
+            }
+            Self::ReservedCpusHeld(reason) => {
+                write!(f, "agent rejected job: reserved CPUs held: {reason}")
             }
             Self::Unreachable(e) => write!(f, "agent unreachable: {e:#}"),
             Self::TimedOut(limit) => {
@@ -3023,6 +3076,28 @@ pub(crate) fn dispatch_deadline(cluster: &ClusterManager) -> Option<Duration> {
     match cluster.config().controller.dispatch_timeout_secs {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
+    }
+}
+
+/// Classify a failed LaunchJob call. A held-reserved-CPUs refusal rides as a
+/// trailer on `ResourceExhausted`, so an older controller keeps the plain path.
+fn dispatch_error_from_status(s: tonic::Status) -> DispatchError {
+    match s.code() {
+        tonic::Code::ResourceExhausted if spur_proto::is_reserved_cpus_held_refusal(&s) => {
+            DispatchError::ReservedCpusHeld(s.message().to_string())
+        }
+        tonic::Code::ResourceExhausted => {
+            DispatchError::ResourcesUnavailable(s.message().to_string())
+        }
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+            DispatchError::Unreachable(s.into())
+        }
+        // The agent answered and refused. Reporting this as unreachable sent
+        // the operator looking for a network fault that does not exist.
+        tonic::Code::NotFound | tonic::Code::FailedPrecondition => {
+            DispatchError::AgentRejected(s.message().to_string())
+        }
+        _ => DispatchError::Other(s.into()),
     }
 }
 
@@ -3160,6 +3235,9 @@ async fn dispatch_to_agent(
         initial_winsize: None,
         submit_line: spec.submit_line.clone().unwrap_or_default(),
         client_keepalive: spec.client_keepalive,
+        cpus_per_gpu: spec.cpus_per_gpu,
+        memory_per_gpu_mb: spec.memory_per_gpu_mb.unwrap_or(0),
+        script_placement: ScriptPlacement::to_wire(spec.script_placement),
     };
 
     let response = client
@@ -3180,22 +3258,11 @@ async fn dispatch_to_agent(
             execution_credential: params.execution_credential.to_string(),
             core_layout: params.core_layout.clone(),
             layout_revision: Some(params.layout_revision),
+            node_memory_ceiling_mb: params.node_memory_ceiling_mb,
+            script_placement: params.script_placement.to_string(),
         })
         .await
-        .map_err(|s| match s.code() {
-            tonic::Code::ResourceExhausted => {
-                DispatchError::ResourcesUnavailable(s.message().to_string())
-            }
-            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
-                DispatchError::Unreachable(s.into())
-            }
-            // The agent answered and refused. Reporting this as unreachable sent
-            // the operator looking for a network fault that does not exist.
-            tonic::Code::NotFound | tonic::Code::FailedPrecondition => {
-                DispatchError::AgentRejected(s.message().to_string())
-            }
-            _ => DispatchError::Other(s.into()),
-        })?;
+        .map_err(dispatch_error_from_status)?;
 
     let inner = response.into_inner();
     if !inner.success {
@@ -3296,6 +3363,8 @@ struct AllocationRegisterParams {
     allocated: spur_core::resource::ResourceAllocations,
     work_dir: String,
     run_attempt: u32,
+    /// The node's schedulable memory; see `AgentDispatchParams::node_memory_ceiling_mb`.
+    node_memory_ceiling_mb: u64,
 }
 
 /// Register a srun-only allocation on a node agent without launching a batch process.
@@ -3327,6 +3396,7 @@ async fn register_allocation_to_agent(
             work_dir: params.work_dir.clone(),
             user: params.user.clone(),
             run_attempt: params.run_attempt,
+            node_memory_ceiling_mb: params.node_memory_ceiling_mb,
         })
         .await
         .map_err(|s| RegisterError::Failed(s.into()))?
@@ -3434,6 +3504,10 @@ async fn register_allocation_on_nodes(
 
         let result_node = node_name.clone();
         let allocated = per_node_allocs.get(node_name).cloned().unwrap_or_default();
+        let node_memory_ceiling_mb = node_info
+            .as_ref()
+            .map(|n| n.total_resources.memory_mb)
+            .unwrap_or(0);
         let params = AllocationRegisterParams {
             job_id,
             partition: spec.partition.clone().unwrap_or_default(),
@@ -3445,6 +3519,7 @@ async fn register_allocation_on_nodes(
             allocated,
             work_dir: spec.work_dir.clone(),
             run_attempt,
+            node_memory_ceiling_mb,
         };
         // Held for the whole call: a cut taken before this lands must not read
         // this job's absence as meaningful — the node's own answer is what the
@@ -3525,6 +3600,42 @@ enum DispatchConfirmOutcome {
     Aborted,
 }
 
+/// Leave a job whose run cannot be placed as resolved Pending: held when the
+/// user has to change it, backed off when an agent upgrade will fix it.
+fn refuse_run_placement(
+    cluster: &ClusterManager,
+    job: &spur_core::job::Job,
+    refusal: crate::script_placement::PlacementRefusal,
+) {
+    use crate::script_placement::PlacementRefusal;
+
+    let job_id = job.job_id;
+    // The attempt this dispatch would have reserved.
+    let run_attempt = job.run_attempt.saturating_add(1);
+    match refusal {
+        PlacementRefusal::Hold(detail) => {
+            warn!(job_id, "{detail}");
+            if let Err(e) = cluster.hold_job_for_launch_failure(job_id, Some(&detail), run_attempt)
+            {
+                error!(job_id, error = %e, "failed to hold job for unsupported script placement");
+            }
+        }
+        PlacementRefusal::Backoff(detail) => {
+            warn!(job_id, "{detail}");
+            let _ = cluster.set_job_launch_failure_detail(job_id, detail);
+            // An agent too old for the placement is not the job's fault.
+            let spare_requeue_budget = cluster.take_spared_dispatch(job_id);
+            if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(
+                job_id,
+                run_attempt,
+                spare_requeue_budget,
+            ) {
+                error!(job_id, error = %e, "failed to back off for an agent without script placement");
+            }
+        }
+    }
+}
+
 fn abort_pending_pmix_dispatch(
     cluster: &ClusterManager,
     job_id: spur_core::job::JobId,
@@ -3532,7 +3643,7 @@ fn abort_pending_pmix_dispatch(
     run_attempt: u32,
 ) -> DispatchConfirmOutcome {
     let _ = cluster.set_job_launch_failure_detail(job_id, detail);
-    if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(job_id, run_attempt) {
+    if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(job_id, run_attempt, false) {
         error!(job_id, error = %e, "failed to back off after PMIx dispatch failure");
     }
     DispatchConfirmOutcome::Aborted
@@ -3576,7 +3687,8 @@ fn abort_pending_pmix_dispatch(
 ///     `ClusterManager::backoff_pending_job_after_dispatch_failure`, as on the
 ///     srun-allocation path: `requeue_count` is bumped and `begin_time` pushed
 ///     out exponentially, and a job already at `max_batch_requeue` is held
-///     (`JobHoldMaxRequeue`) instead.
+///     (`JobHoldMaxRequeue`) instead. A dispatch whose every failed node
+///     refused over reserved CPUs held under an older layout spares that budget.
 #[allow(clippy::too_many_arguments)]
 async fn confirm_dispatch_on_nodes(
     cluster: Arc<ClusterManager>,
@@ -3592,6 +3704,7 @@ async fn confirm_dispatch_on_nodes(
 ) -> DispatchConfirmOutcome {
     let mut successes = 0u32;
     let mut failures = 0u32;
+    let mut reserved_held = 0u32;
     let mut prolog_failed: Vec<(String, String)> = Vec::new();
     let mut failure_categories: std::collections::BTreeMap<&'static str, u32> = Default::default();
     let mut agent_reasons = std::collections::BTreeSet::new();
@@ -3608,11 +3721,13 @@ async fn confirm_dispatch_on_nodes(
     let modex_verify_timeout_secs = cluster.config().mpi.modex_verify_timeout_secs;
     let dispatch_timeout = dispatch_deadline(&cluster);
 
-    let needs_pmix_prepare = batch_dispatched_multi_node_pmix(
-        spec.mpi.as_deref(),
-        spec.num_nodes,
-        spec.script.as_deref(),
+    // As this run's reservation recorded it.
+    let script_placement = cluster.get_job(job_id).map_or_else(
+        || ResolvedPlacement::scanned(spec.script.as_deref()),
+        |job| job.script_placement(),
     );
+    let needs_pmix_prepare =
+        batch_dispatched_multi_node_pmix(spec.mpi.as_deref(), spec.num_nodes, script_placement);
 
     let mut peer_hosts: Vec<String> = Vec::new();
     let mut node_agents: Vec<(String, String)> = Vec::new();
@@ -3715,6 +3830,10 @@ async fn confirm_dispatch_on_nodes(
             let task_offset = node_idx as u32 * tasks_per_node;
             let allocated = per_node_allocs.get(node_name).cloned().unwrap_or_default();
             let delivery = cluster.node_layout_delivery(node_name);
+            let node_memory_ceiling_mb = cluster
+                .get_node(node_name)
+                .map(|n| n.total_resources.memory_mb)
+                .unwrap_or(0);
             let params = AgentDispatchParams {
                 job_id,
                 spec: &spec,
@@ -3735,6 +3854,8 @@ async fn confirm_dispatch_on_nodes(
                 execution_credential: "",
                 core_layout: delivery.layout.clone(),
                 layout_revision: delivery.revision,
+                node_memory_ceiling_mb,
+                script_placement,
             };
             let pmix_plan = match build_pmix_plan_proto(&params, &spec, tasks_per_node) {
                 Ok(Some(plan)) => plan,
@@ -3795,6 +3916,10 @@ async fn confirm_dispatch_on_nodes(
         let agent_addr = agent_addr.clone();
         let execution_credential = execution_credential.clone();
         let delivery = cluster.node_layout_delivery(node_name);
+        let node_memory_ceiling_mb = cluster
+            .get_node(node_name)
+            .map(|n| n.total_resources.memory_mb)
+            .unwrap_or(0);
         // Held for the whole call: a cut taken before this lands is silent about
         // the job for reasons that have nothing to do with the node dropping it.
         let in_flight = cluster.dispatch_tracker().begin(node_name, job_id);
@@ -3820,6 +3945,8 @@ async fn confirm_dispatch_on_nodes(
                 execution_credential: &execution_credential,
                 core_layout: delivery.layout.clone(),
                 layout_revision: delivery.revision,
+                node_memory_ceiling_mb,
+                script_placement,
             };
             let dispatch = dispatch_to_agent(&agent_addr, &params);
             // The join below drains every node, so one agent that accepts the call and never answers
@@ -3853,6 +3980,12 @@ async fn confirm_dispatch_on_nodes(
                 match e {
                     DispatchError::PrologFailed(reason) => {
                         prolog_failed.push((node_name, reason));
+                    }
+                    // Until the next heartbeat reports the blocked count, the
+                    // cooldown keeps re-dispatch to this node bounded.
+                    DispatchError::ReservedCpusHeld(_) => {
+                        reserved_held += 1;
+                        cluster.cool_down_node(&node_name)
                     }
                     DispatchError::ResourcesUnavailable(_) | DispatchError::Unreachable(_) => {
                         cluster.cool_down_node(&node_name)
@@ -3935,7 +4068,16 @@ async fn confirm_dispatch_on_nodes(
         &confirmation_detail,
         run_attempt,
     ) {
-        if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(job_id, run_attempt) {
+        // Spare the budget only when every node that failed refused over
+        // older-layout leftovers. The job did not cause a node's held-reserved
+        // refusal, so nodes that confirmed don't matter.
+        let spare_requeue_budget =
+            reserved_held == failures && cluster.take_spared_dispatch(job_id);
+        if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(
+            job_id,
+            run_attempt,
+            spare_requeue_budget,
+        ) {
             error!(job_id, error = %e, "failed to back off after dispatch confirmation failure");
         }
     }
@@ -5612,6 +5754,8 @@ pub(crate) mod tests {
             link_type: GpuLinkType::PCIe,
             topology: None,
             stable_id: device_id as u64,
+            numa_node: None,
+            affinity_cpus: Vec::new(),
         }
     }
 
@@ -6304,47 +6448,161 @@ pub(crate) mod tests {
         use crate::victim_order::VictimFacts;
         use spur_core::partition::{VictimOrderKey, DEFAULT_VICTIM_ORDER};
 
+        struct TestVictimPool<'a> {
+            evictable: &'a HashSet<spur_core::job::JobId>,
+            occupants: &'a HashMap<&'a str, Vec<spur_core::job::JobId>>,
+            priority: &'a HashMap<spur_core::job::JobId, i32>,
+            max_priority: Option<i32>,
+            order: Option<VictimOrder<'a>>,
+        }
+
+        fn allocation_fixture(pool: &TestVictimPool<'_>, nodes: &[Node]) -> (Vec<Node>, Vec<Job>) {
+            let mut nodes = nodes.to_vec();
+            let mut holders = HashMap::new();
+            for node in &mut nodes {
+                let Some(ids) = pool.occupants.get(node.name.as_str()) else {
+                    continue;
+                };
+                node.alloc_resources = Default::default();
+                for (index, id) in ids.iter().enumerate() {
+                    let cpus = node.total_resources.cpus / ids.len() as u32
+                        + u32::from((index as u32) < node.total_resources.cpus % ids.len() as u32);
+                    let mut allocation =
+                        spur_core::resource::ResourceAllocations::with_scalar(cpus, 0);
+                    let gpus: Vec<_> = node
+                        .total_resources
+                        .gpus
+                        .iter()
+                        .enumerate()
+                        .filter(|(gpu, _)| gpu % ids.len() == index)
+                        .map(|(_, gpu)| gpu.stable_id)
+                        .collect();
+                    allocation.add(&spur_core::resource::ResourceAllocations::from_device_ids(
+                        "gpu", &gpus,
+                    ));
+                    node.alloc_resources.add(&allocation);
+                    let job = holders
+                        .entry(*id)
+                        .or_insert_with(|| Job::new(*id, JobSpec::default()));
+                    job.state = spur_core::job::JobState::Running;
+                    job.allocated_nodes.push(node.name.clone());
+                    job.per_node_alloc.insert(node.name.clone(), allocation);
+                }
+            }
+            (nodes, holders.into_values().collect())
+        }
+
+        #[test]
+        fn protected_cotenant_does_not_shield_reclaimable_cpu() {
+            let mut nodes = vec![node("n1", 4)];
+            nodes[0].alloc_resources.cpus = 4;
+            let occupants = HashMap::from([("n1", vec![7, 9])]);
+            let reclaimable = HashSet::from([7]);
+            let pool = TestVictimPool {
+                evictable: &reclaimable,
+                occupants: &occupants,
+                priority: &no_priorities(),
+                max_priority: None,
+                order: None,
+            };
+            assert_eq!(
+                victim_set_without_handoffs(&reclaimer(1, 1), &pool, &nodes, &[], Utc::now()),
+                Some(HashSet::from([7]))
+            );
+        }
+
+        #[test]
+        fn small_cpu_request_spares_unnecessary_cotenants() {
+            let mut nodes = vec![node("n1", 4)];
+            nodes[0].alloc_resources.cpus = 4;
+            let occupants = HashMap::from([("n1", vec![7, 8, 9, 10])]);
+            let reclaimable = HashSet::from([7, 8, 9, 10]);
+            let pool = TestVictimPool {
+                evictable: &reclaimable,
+                occupants: &occupants,
+                priority: &no_priorities(),
+                max_priority: None,
+                order: None,
+            };
+            assert_eq!(
+                victim_set_without_handoffs(&reclaimer(1, 1), &pool, &nodes, &[], Utc::now()),
+                Some(HashSet::from([7]))
+            );
+        }
+
         fn no_priorities() -> HashMap<spur_core::job::JobId, i32> {
             HashMap::new()
         }
 
         fn victim_set_with_handoffs(
             reclaimer: &Job,
-            pool: &VictimPool<'_>,
+            pool: &TestVictimPool<'_>,
             nodes: &[Node],
             handoffs: &HashMap<String, Vec<spur_core::job::JobId>>,
         ) -> Option<HashSet<spur_core::job::JobId>> {
+            let (nodes, holders) = allocation_fixture(pool, nodes);
             let state = ClusterState {
                 fabric: None,
-                nodes,
+                nodes: &nodes,
                 partitions: &[],
                 reservations: &[],
                 topology: None,
                 busy_until: &HashMap::new(),
                 preemption_handoffs: handoffs,
                 partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
             };
-            satisfiable_victim_set(reclaimer, pool, &state, Utc::now())
+            satisfiable_victim_set(
+                reclaimer,
+                &VictimPool {
+                    evictable: pool.evictable,
+                    holders: &holders,
+                    priority: pool.priority,
+                    max_priority: pool.max_priority,
+                    order: pool.order,
+                },
+                &state,
+                Utc::now(),
+                &mut SearchBudget::default(),
+            )
+            .ok()
+            .flatten()
         }
 
         fn victim_set_without_handoffs(
             reclaimer: &Job,
-            pool: &VictimPool<'_>,
+            pool: &TestVictimPool<'_>,
             nodes: &[Node],
             reservations: &[spur_core::reservation::Reservation],
             now: DateTime<Utc>,
         ) -> Option<HashSet<spur_core::job::JobId>> {
+            let (nodes, holders) = allocation_fixture(pool, nodes);
             let state = ClusterState {
                 fabric: None,
-                nodes,
+                nodes: &nodes,
                 partitions: &[],
                 reservations,
                 topology: None,
                 busy_until: &HashMap::new(),
                 preemption_handoffs: &HashMap::new(),
                 partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
             };
-            satisfiable_victim_set(reclaimer, pool, &state, now)
+            satisfiable_victim_set(
+                reclaimer,
+                &VictimPool {
+                    evictable: pool.evictable,
+                    holders: &holders,
+                    priority: pool.priority,
+                    max_priority: pool.max_priority,
+                    order: pool.order,
+                },
+                &state,
+                now,
+                &mut SearchBudget::default(),
+            )
+            .ok()
+            .flatten()
         }
 
         #[test]
@@ -6353,7 +6611,7 @@ pub(crate) mod tests {
             let occupants: HashMap<&str, Vec<spur_core::job::JobId>> =
                 [("n2", vec![7])].into_iter().collect();
             let reclaimable: HashSet<spur_core::job::JobId> = [7].into_iter().collect();
-            let pool = VictimPool {
+            let pool = TestVictimPool {
                 evictable: &reclaimable,
                 occupants: &occupants,
                 priority: &no_priorities(),
@@ -6370,6 +6628,38 @@ pub(crate) mod tests {
             assert!(victim_set_with_handoffs(&two_nodes, &pool, &nodes, &own).is_some());
             let co_owned = held_by(vec![other, two_nodes.job_id]);
             assert!(victim_set_with_handoffs(&two_nodes, &pool, &nodes, &co_owned).is_some());
+        }
+
+        #[test]
+        fn reclaim_frees_no_node_whose_agent_would_misplace_the_script() {
+            use spur_core::node::CAP_SCRIPT_PLACEMENT;
+            use spur_core::script_placement::ScriptPlacement;
+
+            let mut nodes = vec![node("n1", 4), node("n2", 4)];
+            nodes[0].capabilities = vec![CAP_SCRIPT_PLACEMENT.into()];
+            let occupants: HashMap<&str, Vec<spur_core::job::JobId>> =
+                [("n2", vec![7])].into_iter().collect();
+            let reclaimable: HashSet<spur_core::job::JobId> = [7].into_iter().collect();
+            let pool = TestVictimPool {
+                evictable: &reclaimable,
+                occupants: &occupants,
+                priority: &no_priorities(),
+                max_priority: None,
+                order: None,
+            };
+            let mut runner = reclaimer(2, 4);
+            runner.spec.script = Some("#!/bin/bash\n./runner.sh\n".into());
+            runner.spec.script_placement = Some(ScriptPlacement::BatchHost);
+
+            assert!(
+                victim_set_with_handoffs(&runner, &pool, &nodes, &HashMap::new()).is_none(),
+                "n2's agent would run the script itself, so evicting job 7 helps nobody"
+            );
+            nodes[1].capabilities = vec![CAP_SCRIPT_PLACEMENT.into()];
+            assert_eq!(
+                victim_set_with_handoffs(&runner, &pool, &nodes, &HashMap::new()),
+                Some([7].into_iter().collect())
+            );
         }
 
         fn node(name: &str, cpus: u32) -> Node {
@@ -6396,6 +6686,40 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn reclaim_skips_a_node_whose_general_pool_never_fits_the_job() {
+            use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
+            // 8 CPUs, but 4 of them are a GPU's reserved cores: a 6-CPU CPU-only
+            // job can never run here, so evicting the occupant would help no one.
+            let mut layout_node = node("n1", 8);
+            layout_node.core_layout = Some(CoreLayout {
+                spec_cpus: vec![],
+                mem_spec_mb: 0,
+                gpu_reserved: vec![GpuReservedCpus {
+                    stable_id: 1,
+                    cpus: vec![0, 1, 2, 3],
+                }],
+                general_cpus: vec![4, 5, 6, 7],
+                daemons_off_spec: false,
+                trimmed_cpus: vec![],
+            });
+            let occupants: HashMap<&str, Vec<spur_core::job::JobId>> =
+                [("n1", vec![7])].into_iter().collect();
+            let reclaimable: HashSet<spur_core::job::JobId> = [7].into_iter().collect();
+            let pool = TestVictimPool {
+                evictable: &reclaimable,
+                occupants: &occupants,
+                priority: &no_priorities(),
+                max_priority: None,
+                order: None,
+            };
+            let nodes = [layout_node];
+            let big = reclaimer(1, 6);
+            assert!(victim_set_with_handoffs(&big, &pool, &nodes, &HashMap::new()).is_none());
+            let fits = reclaimer(1, 4);
+            assert!(victim_set_with_handoffs(&fits, &pool, &nodes, &HashMap::new()).is_some());
+        }
+
+        #[test]
         fn an_unplaceable_job_evicts_nothing_however_long_it_waits() {
             // The denial-of-service `try_preempt` would have allowed (D2): a job that
             // can never be placed anywhere must have no satisfiable victim set, so it
@@ -6410,7 +6734,7 @@ pub(crate) mod tests {
             assert!(
                 victim_set_without_handoffs(
                     &greedy,
-                    &VictimPool {
+                    &TestVictimPool {
                         evictable: &reclaimable,
                         occupants: &occupants,
                         priority: &no_priorities(),
@@ -6431,7 +6755,7 @@ pub(crate) mod tests {
             assert_eq!(
                 victim_set_without_handoffs(
                     &fits,
-                    &VictimPool {
+                    &TestVictimPool {
                         evictable: &reclaimable,
                         occupants: &occupants,
                         priority: &no_priorities(),
@@ -6459,7 +6783,7 @@ pub(crate) mod tests {
             assert!(
                 victim_set_without_handoffs(
                     &reclaimer(2, 1),
-                    &VictimPool {
+                    &TestVictimPool {
                         evictable: &reclaimable,
                         occupants: &occupants,
                         priority: &no_priorities(),
@@ -6481,7 +6805,7 @@ pub(crate) mod tests {
             let reclaimable: HashSet<spur_core::job::JobId> = [7, 8].into_iter().collect();
             let victims = victim_set_without_handoffs(
                 &reclaimer(2, 1),
-                &VictimPool {
+                &TestVictimPool {
                     evictable: &reclaimable,
                     occupants: &occupants,
                     priority: &no_priorities(),
@@ -6514,7 +6838,7 @@ pub(crate) mod tests {
             // One node needed, so exactly one victim: the cheaper one.
             let victims = victim_set_without_handoffs(
                 &reclaimer(1, 1),
-                &VictimPool {
+                &TestVictimPool {
                     evictable: &reclaimable,
                     occupants: &occupants,
                     priority: &priorities,
@@ -6554,7 +6878,7 @@ pub(crate) mod tests {
 
             let victims = victim_set_without_handoffs(
                 &reclaimer(2, 1),
-                &VictimPool {
+                &TestVictimPool {
                     evictable: &reclaimable,
                     occupants: &occupants,
                     priority: &priorities,
@@ -6585,7 +6909,7 @@ pub(crate) mod tests {
             assert!(
                 victim_set_without_handoffs(
                     &cheap,
-                    &VictimPool {
+                    &TestVictimPool {
                         evictable: &reclaimable,
                         occupants: &occupants,
                         priority: &priorities,
@@ -6607,7 +6931,7 @@ pub(crate) mod tests {
             assert_eq!(
                 victim_set_without_handoffs(
                     &cheap,
-                    &VictimPool {
+                    &TestVictimPool {
                         evictable: &reclaimable,
                         occupants: &occupants,
                         priority: &priorities,
@@ -6638,7 +6962,7 @@ pub(crate) mod tests {
             assert_eq!(
                 victim_set_without_handoffs(
                     &dear,
-                    &VictimPool {
+                    &TestVictimPool {
                         evictable: &reclaimable,
                         occupants: &occupants,
                         priority: &priorities,
@@ -6657,7 +6981,7 @@ pub(crate) mod tests {
             assert!(
                 victim_set_without_handoffs(
                     &dear,
-                    &VictimPool {
+                    &TestVictimPool {
                         evictable: &reclaimable,
                         occupants: &occupants,
                         priority: &priorities,
@@ -6686,7 +7010,7 @@ pub(crate) mod tests {
 
             let victims = victim_set_without_handoffs(
                 &reclaimer(1, 1),
-                &VictimPool {
+                &TestVictimPool {
                     evictable: &reclaimable,
                     occupants: &occupants,
                     priority: &priorities,
@@ -6737,11 +7061,11 @@ pub(crate) mod tests {
                 .chain(priorities.iter().copied())
                 .collect();
             let facts: HashMap<_, _> = facts.iter().copied().collect();
-            let mut pending = reclaimer(needed, 1);
+            let mut pending = reclaimer(needed, 4);
             pending.job_id = preemptor;
             victim_set_without_handoffs(
                 &pending,
-                &VictimPool {
+                &TestVictimPool {
                     evictable: &evictable,
                     occupants: &occupants,
                     priority: &priority,
@@ -6944,15 +7268,17 @@ pub(crate) mod tests {
                 .map(|(node, (_, jobs))| (node, jobs.as_slice()))
                 .collect();
             let facts = HashMap::new();
-            let pool = VictimPool {
+            let pool = TestVictimPool {
                 evictable: &HashSet::new(),
                 occupants: &HashMap::new(),
                 priority: &HashMap::new(),
                 max_priority: None,
                 order: Some(VictimOrder::new(keys, &facts, 1)),
             };
-            let mut search = VictimSearch::new(&evacuable, &pool);
-            search.pick(short).expect("the layout has enough nodes");
+            let mut search = VictimSearch::new(&evacuable, pool.priority, pool.order.as_ref());
+            search
+                .pick(short, &mut SearchBudget::default())
+                .expect("the layout has enough nodes");
             (search.ranked.get(), search.walked.get())
         }
 
@@ -6988,33 +7314,6 @@ pub(crate) mod tests {
                 .collect();
             let (ranked, _) = search_work(&DEFAULT_VICTIM_ORDER, &layout, 1000);
             assert_eq!(ranked, 3000);
-        }
-
-        /// Runs `f` with debug logs captured, returning its result and the log text.
-        fn with_captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
-            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let writer = buf.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::DEBUG)
-                .with_ansi(false)
-                .with_writer(move || CapturedLog(writer.clone()))
-                .finish();
-            let out = tracing::subscriber::with_default(subscriber, f);
-            let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
-            (out, text)
-        }
-
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
         }
 
         /// The same greedy choice without the search's shortcuts: every node re-ranked
@@ -7112,15 +7411,17 @@ pub(crate) mod tests {
                     .collect();
                 let keys = orders[case % orders.len()];
                 let short = 1 + next(n as u64) as usize;
-                let pool = VictimPool {
+                let pool = TestVictimPool {
                     evictable: &HashSet::new(),
                     occupants: &HashMap::new(),
                     priority: &HashMap::new(),
                     max_priority: None,
                     order: Some(VictimOrder::new(keys, &facts_of, 1)),
                 };
-                let mut search = VictimSearch::new(&evacuable, &pool);
-                search.pick(short).expect("every node is evacuable");
+                let mut search = VictimSearch::new(&evacuable, pool.priority, pool.order.as_ref());
+                search
+                    .pick(short, &mut SearchBudget::default())
+                    .expect("every node is evacuable");
                 let expected = full_re_rank(&evacuable, pool.order.as_ref().unwrap(), short);
                 assert_eq!(
                     search.victims, expected,
@@ -7134,12 +7435,12 @@ pub(crate) mod tests {
             let mut one = reclaimer(1, 1);
             one.spec.gpus = Some(spur_core::gpu_request::GpuRequest::new(8, None));
             one.spec.memory_per_gpu_mb = Some(1000);
-            let request = node_request(&one);
+            let request = backfill::job_resource_request(&one);
             assert_eq!((request.gpus.len(), request.memory_mb), (8, 8000));
 
             let mut two = one.clone();
             two.spec.num_nodes = 2;
-            let request = node_request(&two);
+            let request = backfill::job_resource_request(&two);
             assert_eq!(
                 (request.gpus.len(), request.memory_mb),
                 (1, 1000),
@@ -7148,9 +7449,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_set_that_frees_enough_nodes_but_cannot_place_the_job_evicts_nobody() {
-            // a1 and a2 sort first and free two nodes but two GPUs; a1 + z9 would fit, but the
-            // search never revisits a pick, so nothing is evicted (a documented limit).
+        fn victim_search_continues_when_its_ranked_seed_cannot_place_the_job() {
             let gpu_node = |name: &str, count: u32| {
                 let mut n = node(name, 4);
                 n.total_resources.gpus = (0..count)
@@ -7162,6 +7461,8 @@ pub(crate) mod tests {
                         link_type: spur_core::resource::GpuLinkType::XGMI,
                         topology: None,
                         stable_id: u64::from(i) + 1,
+                        numa_node: None,
+                        affinity_cpus: Vec::new(),
                     })
                     .collect();
                 n
@@ -7172,7 +7473,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect();
             let evictable: HashSet<spur_core::job::JobId> = [1, 2, 3].into_iter().collect();
-            let pool = VictimPool {
+            let pool = TestVictimPool {
                 evictable: &evictable,
                 occupants: &occupants,
                 priority: &no_priorities(),
@@ -7181,16 +7482,8 @@ pub(crate) mod tests {
             };
             let mut wants = reclaimer(2, 1);
             wants.spec.gpus = Some(spur_core::gpu_request::GpuRequest::new(9, None));
-            let (set, logs) = with_captured_logs(|| {
-                victim_set_without_handoffs(&wants, &pool, &nodes, &[], Utc::now())
-            });
-            assert_eq!(set, None);
-            assert!(
-                logs.contains("the job would not start on them")
-                    && logs.contains(&format!("job_id={}", wants.job_id))
-                    && logs.contains("victims=[1, 2]"),
-                "a refused set must say which job and victims: {logs}"
-            );
+            let set = victim_set_without_handoffs(&wants, &pool, &nodes, &[], Utc::now());
+            assert_eq!(set, Some(ids(&[1, 3])));
 
             wants.spec.gpus = Some(spur_core::gpu_request::GpuRequest::new(2, None));
             let set = victim_set_without_handoffs(&wants, &pool, &nodes, &[], Utc::now());
@@ -7216,17 +7509,15 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_node_sharing_with_an_in_quota_job_is_never_counted_as_recovered() {
-            // Evicting the borrowed job would not empty the node, so it must not count
-            // toward closing the shortfall.
+        fn protected_cpu_allocation_cannot_be_recovered() {
             let nodes = vec![node("n1", 4)];
             let mut occupants = HashMap::new();
             occupants.insert("n1", vec![7, 9]); // 7 borrowed, 9 has a claim
             let reclaimable: HashSet<spur_core::job::JobId> = [7].into_iter().collect();
 
             assert!(victim_set_without_handoffs(
-                &reclaimer(1, 1),
-                &VictimPool {
+                &reclaimer(1, 3),
+                &TestVictimPool {
                     evictable: &reclaimable,
                     occupants: &occupants,
                     priority: &no_priorities(),
@@ -7286,6 +7577,8 @@ pub(crate) mod tests {
             /// Records each `LaunchJobRequest.task_fanout` this agent receives,
             /// so tests can assert on it without a real spurd behind the RPC.
             fanout_calls: Option<Arc<std::sync::Mutex<Vec<bool>>>>,
+            launch_requests:
+                Option<Arc<std::sync::Mutex<Vec<spur_proto::proto::LaunchJobRequest>>>>,
             /// start_job fails, standing in for a node that confirmed its
             /// launch but could not then release the workload.
             reject_start: bool,
@@ -7295,6 +7588,10 @@ pub(crate) mod tests {
             suspend_calls: Arc<AtomicU32>,
             /// Hostname `ping` answers with, as a real agent reports its node name.
             ping_hostname: String,
+            /// Records each `node_memory_ceiling_mb` this agent receives on
+            /// `LaunchJob`/`RegisterJobAllocation`, so tests can assert the
+            /// controller filled it without a real spurd behind the RPC.
+            captured_node_memory_ceiling_mb: Option<Arc<std::sync::Mutex<Vec<u64>>>>,
         }
 
         #[tonic::async_trait]
@@ -7358,6 +7655,12 @@ pub(crate) mod tests {
                 let req = request.into_inner();
                 if let Some(sink) = &self.fanout_calls {
                     sink.lock().unwrap().push(req.task_fanout);
+                }
+                if let Some(sink) = &self.captured_node_memory_ceiling_mb {
+                    sink.lock().unwrap().push(req.node_memory_ceiling_mb);
+                }
+                if let Some(sink) = &self.launch_requests {
+                    sink.lock().unwrap().push(req.clone());
                 }
                 let path = format!("/spool/off{}/spur.out", req.task_offset);
                 Ok(tonic::Response::new(spur_proto::proto::LaunchJobResponse {
@@ -7470,15 +7773,27 @@ pub(crate) mod tests {
                 Ok(tonic::Response::new(()))
             }
 
+            async fn claim_step(
+                &self,
+                _request: tonic::Request<spur_proto::proto::ClaimStepRequest>,
+            ) -> Result<tonic::Response<()>, tonic::Status> {
+                Ok(tonic::Response::new(()))
+            }
+
             async fn register_job_allocation(
                 &self,
-                _request: tonic::Request<spur_proto::proto::RegisterJobAllocationRequest>,
+                request: tonic::Request<spur_proto::proto::RegisterJobAllocationRequest>,
             ) -> Result<
                 tonic::Response<spur_proto::proto::RegisterJobAllocationResponse>,
                 tonic::Status,
             > {
                 if !self.register_delay.is_zero() {
                     tokio::time::sleep(self.register_delay).await;
+                }
+                if let Some(sink) = &self.captured_node_memory_ceiling_mb {
+                    sink.lock()
+                        .unwrap()
+                        .push(request.get_ref().node_memory_ceiling_mb);
                 }
                 // A prolog-rejecting node fails both dispatch paths the same way:
                 // register_job_allocation carries the typed failure_kind, just as
@@ -7655,6 +7970,42 @@ pub(crate) mod tests {
         /// true, so a test can assert on it — `spawn_mock_agent`/`_rejecting`/
         /// `_with_delay` don't need this, so they pass `capture: false` and
         /// discard the (empty) sink.
+        /// Mock agent that records `node_memory_ceiling_mb` from every
+        /// `LaunchJob`/`RegisterJobAllocation` request it receives.
+        async fn spawn_mock_agent_capturing_memory_ceiling(
+        ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<u64>>>) {
+            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = incoming.local_addr().unwrap();
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let agent = MockAgent {
+                cancel_calls: Arc::new(AtomicU32::new(0)),
+                release_pmix_calls: Arc::new(AtomicU32::new(0)),
+                reject_launch_as: None,
+                launch_delay: Duration::ZERO,
+                register_delay: Duration::ZERO,
+                reject_with_status: None,
+                fanout_calls: None,
+                launch_requests: None,
+                reject_start: false,
+                cancel_delay: Duration::ZERO,
+                cancelled_attempts: Default::default(),
+                cancel_requests: Default::default(),
+                signal_requests: Default::default(),
+                suspend_calls: Default::default(),
+                ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: Some(captured.clone()),
+            };
+            tokio::spawn(async move {
+                let _ = Server::builder()
+                    .add_service(
+                        spur_proto::proto::slurm_agent_server::SlurmAgentServer::new(agent),
+                    )
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            (addr, captured)
+        }
+
         async fn spawn_mock_agent_capturing_fanout(
             reject_launch_as: Option<spur_proto::proto::LaunchFailureKind>,
             launch_delay: Duration,
@@ -7680,6 +8031,7 @@ pub(crate) mod tests {
                 register_delay,
                 reject_with_status: None,
                 fanout_calls: capture.then(|| fanout_calls.clone()),
+                launch_requests: None,
                 reject_start: false,
                 cancel_delay,
                 cancelled_attempts: Default::default(),
@@ -7687,6 +8039,7 @@ pub(crate) mod tests {
                 signal_requests: Default::default(),
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -7697,6 +8050,42 @@ pub(crate) mod tests {
                     .await;
             });
             (addr, cancel_calls, release_pmix_calls, fanout_calls)
+        }
+
+        async fn spawn_mock_agent_capturing_launches() -> (
+            std::net::SocketAddr,
+            Arc<std::sync::Mutex<Vec<spur_proto::proto::LaunchJobRequest>>>,
+        ) {
+            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = incoming.local_addr().unwrap();
+            let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let agent = MockAgent {
+                cancel_calls: Arc::new(AtomicU32::new(0)),
+                release_pmix_calls: Arc::new(AtomicU32::new(0)),
+                reject_launch_as: None,
+                launch_delay: Duration::ZERO,
+                register_delay: Duration::ZERO,
+                reject_with_status: None,
+                fanout_calls: None,
+                launch_requests: Some(launches.clone()),
+                reject_start: false,
+                cancel_delay: Duration::ZERO,
+                cancelled_attempts: Default::default(),
+                cancel_requests: Default::default(),
+                signal_requests: Default::default(),
+                suspend_calls: Default::default(),
+                ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
+            };
+            tokio::spawn(async move {
+                let _ = Server::builder()
+                    .add_service(
+                        spur_proto::proto::slurm_agent_server::SlurmAgentServer::new(agent),
+                    )
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            (addr, launches)
         }
 
         /// Mock agent whose launch_job always fails with `status`.
@@ -7713,6 +8102,7 @@ pub(crate) mod tests {
                 reject_with_status: Some(status),
                 release_pmix_calls: Arc::new(AtomicU32::new(0)),
                 fanout_calls: None,
+                launch_requests: None,
                 reject_start: false,
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
@@ -7720,6 +8110,7 @@ pub(crate) mod tests {
                 signal_requests: Default::default(),
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -7746,6 +8137,7 @@ pub(crate) mod tests {
                 reject_with_status: None,
                 release_pmix_calls: Arc::new(AtomicU32::new(0)),
                 fanout_calls: None,
+                launch_requests: None,
                 reject_start: false,
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
@@ -7753,6 +8145,7 @@ pub(crate) mod tests {
                 signal_requests: Default::default(),
                 suspend_calls: Default::default(),
                 ping_hostname: hostname.to_string(),
+                captured_node_memory_ceiling_mb: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -7779,6 +8172,7 @@ pub(crate) mod tests {
                 reject_with_status: None,
                 release_pmix_calls: Arc::new(AtomicU32::new(0)),
                 fanout_calls: None,
+                launch_requests: None,
                 reject_start: true,
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
@@ -7786,6 +8180,7 @@ pub(crate) mod tests {
                 signal_requests: Default::default(),
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -7816,6 +8211,7 @@ pub(crate) mod tests {
                 reject_with_status: None,
                 release_pmix_calls: Arc::new(AtomicU32::new(0)),
                 fanout_calls: None,
+                launch_requests: None,
                 reject_start: false,
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: cancelled_attempts.clone(),
@@ -7823,6 +8219,7 @@ pub(crate) mod tests {
                 signal_requests: Default::default(),
                 suspend_calls: suspend_calls.clone(),
                 ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -7853,6 +8250,7 @@ pub(crate) mod tests {
                 reject_with_status: None,
                 release_pmix_calls: Arc::new(AtomicU32::new(0)),
                 fanout_calls: None,
+                launch_requests: None,
                 reject_start: false,
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
@@ -7860,6 +8258,7 @@ pub(crate) mod tests {
                 signal_requests: signal_requests.clone(),
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -7928,6 +8327,7 @@ pub(crate) mod tests {
                     def_mem_per_node: None,
                     def_mem_per_cpu: None,
                     def_mem_per_gpu: None,
+                    def_cpu_per_gpu: None,
                 }],
                 nodes: Vec::new(),
                 network: Default::default(),
@@ -10275,6 +10675,183 @@ pub(crate) mod tests {
             );
         }
 
+        fn placement_capable() -> Vec<String> {
+            vec![spur_core::node::CAP_SCRIPT_PLACEMENT.to_string()]
+        }
+
+        fn runner_spec(name: &str, num_nodes: u32) -> JobSpec {
+            let mut spec = batch_spec(name, num_nodes);
+            spec.script = Some("#!/bin/bash\n./runner.sh\n".into());
+            spec
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn process_assignment_tells_every_agent_the_resolved_placement() {
+            use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (a1, launches1) = spawn_mock_agent_capturing_launches().await;
+            let (a2, launches2) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", a1, placement_capable());
+            register_node_with_capabilities(&cm, "n2", a2, placement_capable());
+
+            let mut spec = runner_spec("runner", 2);
+            spec.script_placement = Some(ScriptPlacement::BatchHost);
+            let job_id = submit_and_wait(&cm, spec);
+
+            assert!(process_assignment(cm.clone(), assignment(job_id, &["n1", "n2"]), false).await);
+            for launches in [launches1, launches2] {
+                let launches = launches.lock().unwrap();
+                assert_eq!(launches.len(), 1);
+                assert_eq!(launches[0].script_placement, "batch-host");
+                assert_eq!(
+                    launches[0].spec.as_ref().unwrap().script_placement,
+                    "batch-host"
+                );
+            }
+            assert_eq!(
+                cm.get_job(job_id).unwrap().resolved_placement,
+                Some(ResolvedPlacement::BatchHost)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn process_assignment_applies_the_cluster_default_to_an_unset_placement() {
+            use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.controller.script_placement = ScriptPlacement::BatchHost;
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, launches) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", addr, placement_capable());
+
+            let job_id = submit_and_wait(&cm, runner_spec("defaulted", 1));
+
+            assert!(process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+            assert_eq!(launches.lock().unwrap()[0].script_placement, "batch-host");
+            let job = cm.get_job(job_id).unwrap();
+            assert_eq!(job.spec.script_placement, None, "kept as submitted");
+            assert_eq!(job.resolved_placement, Some(ResolvedPlacement::BatchHost));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn process_assignment_holds_a_batch_job_placed_on_k8s_agents() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (k1, launches1) = spawn_mock_agent_capturing_launches().await;
+            let (k2, launches2) = spawn_mock_agent_capturing_launches().await;
+            register_k8s_node_at(&cm, "k1", k1);
+            register_k8s_node_at(&cm, "k2", k2);
+
+            let job_id = submit_and_wait(&cm, runner_spec("k8s-runner", 2));
+
+            assert!(
+                !process_assignment(cm.clone(), assignment(job_id, &["k1", "k2"]), false).await
+            );
+            wait_for("hold applied", || {
+                cm.get_job(job_id).is_some_and(|j| j.priority == 0)
+            });
+            let job = cm.get_job(job_id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.pending_reason, PendingReason::Held);
+            assert!(
+                job.state_reason().contains("K8s virtual agents"),
+                "{}",
+                job.state_reason()
+            );
+            assert!(!job.holds_a_placement());
+            assert!(launches1.lock().unwrap().is_empty());
+            assert!(launches2.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn process_assignment_backs_off_a_placement_an_old_agent_would_get_wrong() {
+            use spur_core::job::PendingReason;
+            use spur_core::script_placement::ScriptPlacement;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (a1, launches1) = spawn_mock_agent_capturing_launches().await;
+            let (a2, launches2) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", a1, placement_capable());
+            register_node_at(&cm, "n2", a2);
+
+            let mut spec = runner_spec("old-agent", 2);
+            spec.script_placement = Some(ScriptPlacement::BatchHost);
+            let job_id = submit_and_wait(&cm, spec);
+
+            let spared = crate::cluster::MAX_SPARED_DISPATCHES;
+            for refusal in 1..=spared + 1 {
+                assert!(
+                    !process_assignment(cm.clone(), assignment(job_id, &["n1", "n2"]), false).await
+                );
+                wait_for("backoff applied", || {
+                    cm.get_job(job_id).is_some_and(|j| j.run_attempt == refusal)
+                });
+                assert_eq!(
+                    cm.get_job(job_id).unwrap().requeue_count,
+                    u32::from(refusal > spared),
+                    "only a refusal past the spared ones charges the budget (refusal {refusal})"
+                );
+            }
+            let job = cm.get_job(job_id).unwrap();
+            assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
+            let reason = job.state_reason();
+            assert!(reason.contains("n2") && !reason.contains("n1"), "{reason}");
+            assert!(launches1.lock().unwrap().is_empty());
+            assert!(launches2.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn launch_job_carries_the_nodes_schedulable_memory_as_the_ceiling() {
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, captured) = spawn_mock_agent_capturing_memory_ceiling().await;
+            register_node_at(&cm, "n1", addr);
+            assert_eq!(
+                cm.get_node("n1").unwrap().total_resources.memory_mb,
+                8000,
+                "precondition: the node's schedulable memory this test asserts against"
+            );
+
+            let job_id = submit_and_wait(&cm, batch_spec("batch-memory-ceiling", 1));
+            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+
+            assert!(started, "a clean single-node batch dispatch must start");
+            assert_eq!(
+                *captured.lock().unwrap(),
+                vec![8000],
+                "LaunchJobRequest.node_memory_ceiling_mb must carry the node's schedulable memory"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn register_job_allocation_carries_the_nodes_schedulable_memory_as_the_ceiling() {
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, captured) = spawn_mock_agent_capturing_memory_ceiling().await;
+            register_node_at(&cm, "n1", addr);
+
+            // No script: a standalone srun allocation, dispatched via
+            // RegisterJobAllocation rather than LaunchJob.
+            let mut spec = batch_spec("srun-memory-ceiling", 1);
+            spec.srun_job = true;
+            let job_id = submit_and_wait(&cm, spec);
+            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+
+            assert!(started, "a clean single-node srun allocation must start");
+            assert_eq!(
+                *captured.lock().unwrap(),
+                vec![8000],
+                "RegisterJobAllocationRequest.node_memory_ceiling_mb must carry the node's \
+                 schedulable memory"
+            );
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn process_assignment_completes_pure_interactive_srun_without_a_launch_job_dispatch()
         {
@@ -10730,6 +11307,7 @@ pub(crate) mod tests {
                 memory_per_node_mb: None,
                 memory_per_cpu_mb: None,
                 memory_per_gpu_mb: Some(2048),
+                cpus_per_gpu: None,
             });
 
             assert!(process_assignment(cm.clone(), planned, false).await);
@@ -10944,6 +11522,101 @@ pub(crate) mod tests {
             );
         }
 
+        /// The refusal an upgraded agent sends when a GPU's reserved CPUs are
+        /// held by a job from before a layout change.
+        fn held_reserved_cpus_status() -> tonic::Status {
+            let mut status =
+                tonic::Status::resource_exhausted("reserved CPUs of GPU 1 are held by another job");
+            status.metadata_mut().insert(
+                spur_proto::LAUNCH_REFUSAL_HEADER,
+                tonic::metadata::MetadataValue::from_static(spur_proto::REFUSAL_RESERVED_CPUS_HELD),
+            );
+            status
+        }
+
+        #[test]
+        fn a_refusal_trailer_maps_to_reserved_cpus_held() {
+            assert!(matches!(
+                dispatch_error_from_status(held_reserved_cpus_status()),
+                DispatchError::ReservedCpusHeld(_)
+            ));
+            assert!(matches!(
+                dispatch_error_from_status(tonic::Status::resource_exhausted("busy")),
+                DispatchError::ResourcesUnavailable(_)
+            ));
+            let mut unknown = tonic::Status::resource_exhausted("busy");
+            unknown.metadata_mut().insert(
+                spur_proto::LAUNCH_REFUSAL_HEADER,
+                tonic::metadata::MetadataValue::from_static("something-else"),
+            );
+            assert!(
+                matches!(
+                    dispatch_error_from_status(unknown),
+                    DispatchError::ResourcesUnavailable(_)
+                ),
+                "an unknown refusal keeps today's path"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_dispatch_failing_only_on_held_reserved_cpus_spares_the_budget() {
+            use spur_core::job::{JobState, PendingReason};
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.controller.max_batch_requeue = 1;
+            let cm = test_cluster_with_config(&dir, config).await;
+            let first = spawn_mock_agent_rejecting_with_status(held_reserved_cpus_status()).await;
+            let second = spawn_mock_agent_rejecting_with_status(held_reserved_cpus_status()).await;
+            register_node_at(&cm, "n1", first);
+            register_node_at(&cm, "n2", second);
+            let job_id = submit_and_wait(&cm, batch_spec("held-reserved", 2));
+            // At the cap already: an ordinary failure now would hold the job.
+            cm.backoff_pending_job_after_dispatch_failure(job_id, 1, false)
+                .unwrap();
+
+            let outcome = confirm_dispatch_pending_job(&cm, job_id, &["n1", "n2"]).await;
+
+            assert!(matches!(outcome, DispatchConfirmOutcome::Aborted));
+            let job = cm.get_job(job_id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
+            assert_eq!(job.requeue_count, 1);
+            assert!(job.priority > 0, "never held at max requeue for this");
+            assert!(job.spec.begin_time.is_some_and(|t| t > chrono::Utc::now()));
+            assert!(cm.nodes_on_dispatch_cooldown().contains("n1"));
+            assert!(cm.nodes_on_dispatch_cooldown().contains("n2"));
+            assert!(
+                job.state_reason()
+                    .contains("2 reserved CPUs held under an older layout"),
+                "{}",
+                job.state_reason()
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_mixed_failure_still_spends_the_budget() {
+            use spur_core::job::{JobState, PendingReason};
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.controller.max_batch_requeue = 1;
+            let cm = test_cluster_with_config(&dir, config).await;
+            let held = spawn_mock_agent_rejecting_with_status(held_reserved_cpus_status()).await;
+            let busy = spawn_mock_agent_rejecting_resources().await;
+            register_node_at(&cm, "n1", held);
+            register_node_at(&cm, "n2", busy);
+            let job_id = submit_and_wait(&cm, batch_spec("mixed-refusal", 2));
+            cm.backoff_pending_job_after_dispatch_failure(job_id, 1, false)
+                .unwrap();
+
+            let outcome = confirm_dispatch_pending_job(&cm, job_id, &["n1", "n2"]).await;
+
+            assert!(matches!(outcome, DispatchConfirmOutcome::Aborted));
+            let job = cm.get_job(job_id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.pending_reason, PendingReason::JobHoldMaxRequeue);
+            assert_eq!(job.priority, 0);
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn resources_unavailable_reject_cools_down_the_node() {
             let dir = TempDir::new().unwrap();
@@ -11089,11 +11762,16 @@ pub(crate) mod tests {
             }
 
             fn submit_preemptor(cm: &ClusterManager) -> Job {
+                submit_preemptor_with_exclusive(cm, true)
+            }
+
+            fn submit_preemptor_with_exclusive(cm: &ClusterManager, exclusive: bool) -> Job {
                 let spec = JobSpec {
                     name: "hunter".into(),
                     user: "testuser".into(),
                     work_dir: "/tmp".into(),
                     qos: Some("high".into()),
+                    exclusive,
                     ..Default::default()
                 };
                 let job_id = submit_and_wait(cm, spec);
@@ -11271,7 +11949,7 @@ pub(crate) mod tests {
                 );
                 insert_qos_pair(&cm, 600);
                 let victim = run_victim(&cm, "victim", "n1", None);
-                let hunter = submit_preemptor(&cm);
+                let hunter = submit_preemptor_with_exclusive(&cm, false);
 
                 preempt_for(&cm, &hunter).await;
 
@@ -11487,13 +12165,22 @@ pub(crate) mod tests {
                     busy_until: &busy_until,
                     preemption_handoffs: &HashMap::new(),
                     partition_node_usage: &partition_node_usage,
+                    script_placement_default: Default::default(),
                 };
 
                 let mut sched = cm.config().scheduler.clone();
                 sched.idle_fill_exempt_secs = 0;
-                let (freed, freed_for) =
-                    reclaim_for_unplaced(&cm, &[&hunter], &HashSet::new(), &state, &sched, &[])
-                        .await;
+                let (freed, freed_for) = reclaim_for_unplaced(
+                    &cm,
+                    &[&hunter],
+                    &HashSet::new(),
+                    &state,
+                    &sched,
+                    &[],
+                    &mut SearchBudget::default(),
+                    |_| true,
+                )
+                .await;
 
                 assert!(freed.is_empty());
                 assert_eq!(freed_for, None);

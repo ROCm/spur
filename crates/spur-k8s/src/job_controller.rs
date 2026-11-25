@@ -1046,6 +1046,11 @@ fn core_job_spec_to_proto(spec: &spur_core::job::JobSpec) -> spur_proto::proto::
         // The operator submits non-interactive jobs; it is intentionally exempt
         // from inactivity reaping.
         client_keepalive: false,
+        cpus_per_gpu: None,
+        memory_per_gpu_mb: 0,
+        script_placement: spur_core::script_placement::ScriptPlacement::to_wire(
+            spec.script_placement,
+        ),
     }
 }
 

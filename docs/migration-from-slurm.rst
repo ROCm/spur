@@ -53,8 +53,12 @@ noted as "accepted for compatibility" parse without error but have no effect yet
 
    * - Area
      - Difference
+   * - Batch script placement
+     - Slurm runs a batch script once, on the first allocated node. Spur's default, ``auto``, does that only when the script itself calls ``srun``, ``mpirun``, or ``mpiexec``; otherwise the script runs on every allocated node. To get Slurm's behavior for every job, set ``[controller] script_placement = "batch-host"`` in ``spur.conf``. For selected jobs, use ``sbatch --script-placement=batch-host`` or ``SBATCH_SCRIPT_PLACEMENT=batch-host``. The environment variable keeps a script portable, since real Slurm rejects the unknown ``#SBATCH --script-placement`` line. See :ref:`submit-script-placement`.
    * - Partitions
      - ``scontrol create/update/delete PartitionName=`` work at runtime and persist across restarts, but ``spur.conf`` is never rewritten: the next ``scontrol reconfigure`` resets partitions to the file, deleting runtime-only ones that have no active jobs. See :ref:`runtime-partitions`.
+   * - Reservations
+     - ``scontrol create ReservationName=`` accepts ``PartitionName=``, and a job naming the reservation without ``-p`` runs in that partition. As in Slurm, ``scontrol delete PartitionName=`` refuses a partition a reservation is bound to, and a partition dropped from ``spur.conf`` deletes its bound reservations (Spur keeps those used by a running job). Unlike Slurm, ``Nodes=`` is required (no ``ALL``, no ``NodeCnt=``), nodes are not selected from the partition, the partition cannot be updated after creation, and ``scontrol show reservation`` omits ``PartitionName=`` when unset instead of printing ``(null)``. See :doc:`/admin-guide/reservations`.
    * - Node deletion
      - ``scontrol delete NodeName=<hostlist|ALL>`` uses the same removal RPC as ``spur node remove``, retaining its existing checks. Entity keys accept Slurm's case-insensitive prefixes of at least three characters and either ``key=value`` or ``key value`` syntax, including ``delete node n1``. Named Slurm ``NodeSet`` groups are not expanded. Slurm limits deletion to dynamic nodes without running jobs or reservation membership; Spur uses its native registered-node removal rules and does not guard reservation membership. As with a deleted Slurm dynamic node, a removed node's running agent (from this release) cannot register it again; restarting ``spurd`` adds it back. See :ref:`keeping a removed node out <removed-node-keep-out>`. Removal does not edit ``spur.conf``; to keep a node out for good, use :ref:`configured-node-list`. See :doc:`/admin-guide/accounting`.
    * - ``--noconvert``
@@ -63,6 +67,8 @@ noted as "accepted for compatibility" parse without error but have no effect yet
      - The ``ReqMem`` format field has no value yet and renders empty.
    * - ``sacct`` row limits
      - Slurm limits a plain ``sacct`` to jobs since midnight and has no row cap. Spur has no time default. It prints the newest 100 jobs, a number you change with ``--limit``. ``-j`` returns every requested job that has a record, as in Slurm, up to 10000 rows. An id with no record is left out. A page that hides further matches prints ``sacct: warning: results truncated at N; more jobs matched`` to stderr and still exits 0.
+   * - ``sacct`` ``-a``/``-X``
+     - Slurm shows only your own jobs unless ``-a`` is given (root sees all). Spur already shows every job you may read (see :ref:`private-data`), so ``-a`` changes output only when it comes after ``-u``; the last of ``-a`` and ``-u`` wins, as in Slurm. ``-X``/``--allocations`` is accepted and has no effect because history has no step rows.
    * - ``sstat``
      - Per-process ``Ave*`` and ``Max*`` metrics (for example ``AveRSS``, ``MaxVMSize``) show ``N/A``.
    * - ``sprio``
@@ -79,6 +85,16 @@ noted as "accepted for compatibility" parse without error but have no effect yet
      - Supported as ``[salloc] use_interactive_step`` in the submit host's ``spur.conf``, with ``salloc --interactive-step`` / ``--no-interactive-step`` to override it per invocation (Slurm has no such flag). The setting applies only when ``salloc``'s stdin is a terminal; a scripted ``salloc <<EOF`` keeps a local shell. ``InteractiveStepOptions`` has no equivalent: the shell is always ``$SHELL`` from the submit host. A node runs one interactive terminal per job at a time, so while the ``salloc`` shell is open on the first node, another ``srun --pty`` on that node is refused after about ten seconds of retries; target another allocated node with ``-w``. See :ref:`salloc-interactive-step`.
    * - ``SlurmdOffSpec``
      - Inverted default. Slurm runs its daemons on the specialized cores unless ``SlurmdOffSpec`` is set; Spur keeps ``spurd`` off them by default (``daemons_off_spec = true``).
+   * - ``DefCpuPerGPU``
+     - Resolved once, when the job is submitted: the job's ``--cpus-per-gpu``, else the partition's ``def_cpu_per_gpu`` (only if every partition the job lists agrees), else ``[scheduler] def_cpu_per_gpu``. Slurm resolves it per partition at scheduling time; a later partition change does not re-resolve a submitted job here.
+   * - ``--cpus-per-gpu`` with ``-c``
+     - Resolved client-side by *source*, as in Slurm (``sbatch``, ``salloc``, ``srun``): a command-line flag or ``#SBATCH`` directive is explicit, an input environment variable is env; two explicit values or two env values are rejected ("--cpus-per-gpu cannot be combined with --cpus-per-task (-c)"), one explicit and one env silently drops the env one. The controller still rejects both reaching it, as a backstop for non-CLI clients (for example the REST API) that send both. ``--cpus-per-gpu`` or ``--mem-per-gpu`` without a GPU request is rejected too. ``--mem``, ``--mem-per-cpu`` and ``--mem-per-gpu`` are mutually exclusive by the same source rule ("--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive").
+   * - Memory enforcement with no ``--mem``
+     - A job that sets none of ``--mem``, ``--mem-per-cpu``, or ``--mem-per-gpu`` (and whose partition sets no ``def_mem_per_*``) is still charged 0 MB for scheduling, as in Slurm, but its cgroup is capped at the node's schedulable memory rather than left unbounded — matching Slurm's ``task/cgroup`` substitution of the node's ``RealMemory``. Set ``[cgroup] constrain_ram_space = false`` to opt out of memory enforcement entirely, as for a job that does set ``--mem``.
+   * - CPU usage and limits
+     - Fair-share and ``sreport`` CPU-seconds bill the CPUs a job was allocated, as in Slurm, so an ``--exclusive`` job bills its whole nodes. QOS and association CPU caps (``GrpTRES``, ``MaxTRESPU``) count each running job's requested CPUs (``--cpus-per-gpu`` included), not its allocation, so an ``--exclusive`` job counts what it asked for.
+   * - Per-GPU reserved cores
+     - ``restricted_cores_per_gpu`` reserves cores per GPU as Slurm's ``RestrictedCoresPerGPU`` does. A CPU-only job, or a GPU job's CPUs beyond its GPUs' reserved cores, needs room in the node's general pool; a job that can never fit it pends with a reason naming the shortfall.
    * - ``scontrol show hostnames`` / ``hostlist`` / ``hostlistsorted``
      - Supported as local transforms (no controller call). ``hostnames`` falls back to ``SLURM_JOB_NODELIST`` (or ``SPUR_JOB_NODELIST``) when given no argument. ``hostlist`` and ``hostlistsorted`` both remove duplicates and sort, so they emit the same output; Slurm keeps input order for ``hostlist``. Reading a hostlist from a file path argument is not supported.
    * - ``scontrol show assoc_mgr``

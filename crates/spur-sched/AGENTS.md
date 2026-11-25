@@ -31,6 +31,7 @@ src/
   backfill.rs     -- BackfillScheduler: the main scheduling algorithm (~850 lines + ~2600 lines of tests)
   timeline.rs     -- NodeTimeline: per-node resource interval tracking with sweep-line queries
   cons_tres.rs    -- NodeAllocation: per-node consumable TRES (core/GPU/memory) allocation ledger
+  immediate.rs    -- bounded compact requests and cycle budgets for immediate placement trials
 ```
 
 ## Scheduling algorithm
@@ -49,7 +50,8 @@ effective_priority = base_priority * fair_share_factor * age_factor * partition_
 spurctld sorts pending jobs before handing them to the scheduler: reservation
 holders first, then hoisted preemptors, then by effective priority (descending),
 then by job_id (ascending), with idle-fill jobs appended at the end. The
-scheduler itself does not re-sort; it trusts the input order.
+scheduler itself does not re-sort; it trusts the input order, except that it
+moves a het job's components up behind its first one.
 
 ### Backfill pass (`backfill.rs`)
 
@@ -57,7 +59,11 @@ For each pending job in priority order:
 
 1. **Find suitable nodes** -- `find_suitable_nodes()` filters by partition,
    features, nodelist/exclude, reservation authorization, node state, k0s
-   reservation, and total resource capacity (`can_satisfy`).
+   reservation, and whether an empty node could ever hold it
+   (`Node::can_ever_satisfy`, which includes the general CPU pool below), then
+   drops agents that would misplace the job's batch script
+   (`without_misplacing_agents()`, see
+   `docs/knowledge/execution/job-execution.md#script-placement`).
 
 2. **Compute earliest start per node** -- `earliest_valid_start()` combines
    the timeline's resource availability with reservation conflict checks,
@@ -70,8 +76,9 @@ For each pending job in priority order:
    (descending), then least allocated CPUs (ascending) — dropping node weight.
 
 4. **Topology reordering** -- for multi-node jobs with `--topology=tree` or
-   `block`, candidates are reordered by `TopologyTree::select_local_nodes()`
-   to prefer nodes under the same switch.
+   `block`, `TopologyTree::select_local_nodes()` prefers nodes under the same
+   switch among candidates available by the earliest sufficient start time.
+   Locality cannot promote later nodes over a set that can start sooner.
 
 5. **Additive nodelist pinning** -- if `--nodelist` names fewer nodes than
    `--nodes` requests (additive mode), listed nodes are forced to the front
@@ -102,9 +109,14 @@ Het job components (linked by `het_job_id`) are gang-scheduled: if any
 component cannot find enough suitable nodes, the entire group is skipped.
 The pre-check runs `find_suitable_nodes()` for each component independently;
 actual timeline contention may still prevent placement even if the pre-check
-passes.
+passes. The components are placed one after another, at the first one's place
+in the pending order, so no other job is planned between them.
 
 ### GPU placement modes
+
+`job_resource_request()` requires a one-node job's entire GPU total during
+candidate filtering, including exclusive jobs. Multi-node totals use a one-GPU
+minimum per candidate before allocation resolves their distribution.
 
 GPU demand is resolved via `spur_core::gpu_request::resolve_gpu_demand()`:
 
@@ -127,12 +139,16 @@ against candidate nodes:
 | Name allow/deny | `allows_name()` | `--nodelist` and `--exclude`, hostlist-expanded |
 | Partition membership | `in_partition()` | OR across `--partition` values |
 | Feature constraints | `has_features()` | AND across `--constraint` features |
+| Native-only batch jobs | `eligible()` | A batch job (`needs_native_nodes()`) skips K8s virtual nodes, which launch only SpurJobs |
 | Reservation authorization | `reservation_ok()` | Active reservations block unreserved jobs |
 | k0s cluster exclusion | `matches()` | Nodes with a k0s role are never scheduled |
 | Schedulable state | `is_schedulable()` | Node must be Idle/Mixed and no layout block |
 | Exclusive idle check | `matches()` | `--exclusive` jobs require zero allocated resources |
+| Script placement agents | `without_misplacing_agents()` | Drops agents without `CAP_SCRIPT_PLACEMENT` that would launch the job differently; `None` when an additive `--nodelist` needs one |
 
-`eligible()` = name + partition + features + reservation (load-independent).
+`eligible()` = name + partition + features + native-only placement + reservation
+(load-independent). `eligible_on_any_agent()` omits native-only placement so the
+pending-reason classifier can tell when K8s nodes alone would have fit.
 `matches()` = eligible + schedulable + exclusive-idle + k0s gate (feeds the
 pending-reason classifier).
 `matches_for_reservation()` = eligible + up-state + k0s gate + layout block
@@ -163,15 +179,34 @@ Key operations:
 - **`accumulated_at(time)`** -- sum of resources held by all intervals active
   at `time` (half-open: `start <= time < end`).
 - **`earliest_start(request, duration, after)`** -- sweep-line search for the
-  first contiguous `[t, t+duration)` window where `total - accumulated >= request`.
+  first contiguous `[t, t+duration)` window where `total - accumulated >= request`
+  and, on a node whose GPUs reserve cores, the general pool also fits (`admits`).
   Uses `AllocationSweep` (a min-heap of interval end times) for O(n log n)
   incremental evaluation instead of O(n^2) brute force.
 - **`reserve_for_job()`** -- insert an interval (shadow reservation for a
   pending job, or a real allocation for a running job).
 - **`gc(horizon)`** -- drop intervals ending at or before `horizon`.
 
+### General CPU pool (reserved cores per GPU)
+
+On a node with `restricted_cores_per_gpu`, `CoreLayout::pools()` gives a
+`CpuPools` (general count, reserved CPUs per GPU). `CpuPools::admits` is the
+one fit rule, shared with spurctld through `Node::can_satisfy_request` /
+`Node::can_ever_satisfy`: a job's `reserved_share = min(cpus, gpus × R)` is
+always free (one job holds a GPU at a time), so only `cpus − reserved_share`
+must fit in the free general pool. Backfill stamps each allocation with
+`reserved_cpus` and the layout fingerprint (`CoreLayout::stamp`); nodes with no
+per-GPU reservations are neither checked nor stamped. Per-node CPUs are
+`JobSpec::cpus_on_node(tasks, gpus)` from the GPUs each node actually gets.
+
 `UNLIMITED_JOB_DURATION` (365 days) is the assumed occupancy for jobs with no
 `--time` limit, shared between backfill and spurctld's busy_until estimates.
+
+A GPU whose reserved CPUs a job not holding it still occupies after a layout
+change (`Node.layout_blocked_cpus`, reported by the agent) is busy: backfill
+reserves `Node::layout_blocked_alloc()` on the timeline over `[now, busy_until)`
+beside `alloc_resources`, so a GPU job is planned for when the blockers end.
+CPU-only jobs and `can_ever_satisfy` ignore it.
 
 ## Consumable TRES (`cons_tres.rs`)
 
@@ -181,9 +216,18 @@ ownership for release and reconciliation.
 
 ### Allocation lifecycle
 
-1. **`allocate_for_job()`** -- reserve CPU cores (first-fit bitmap), memory,
-   and GPU stable IDs. Marks the job as `launching` (exempt from reconcile
-   until committed or TTL-expired). Rejects duplicates (`DuplicateJob`),
+1. **`allocate_for_job()`** -- reserve CPU cores, memory, and GPU stable IDs.
+   Cores are first-fit unless `set_gpu_reserved()` gave per-GPU reserved CPUs;
+   then the job takes its own GPUs' reserved CPUs up to its reserved share,
+   all or nothing, and the rest from general CPUs on its GPUs' sockets, core
+   by core. A short reserved share is `ReservedCpusHeld` (a job from before a
+   layout change sits on the GPU's reserved CPUs; spurd refuses with the
+   `reserved-cpus-held` trailer), a short general pool `CpusUnavailable`;
+   either leaves the ledger untouched. `blocked_reserved_cpus(reserved)` counts,
+   per GPU in `reserved`, its CPUs taken by anyone not holding that GPU
+   (nonzero only); spurd reports it each heartbeat against its held layout.
+   Marks the job as `launching` (exempt from reconcile until committed or
+   TTL-expired). Rejects duplicates (`DuplicateJob`),
    in-use or fenced GPUs (`GpusUnavailable`), unknown GPU stable IDs
    (`GpusUnknown`), and stale attempts (`Superseded`).
 
@@ -218,7 +262,8 @@ stealing a live job's resources.
 If any held GPU stable ID is missing in the new inventory, or if a held core id
 is not in the fresh online set (id membership, not a count), the update is
 rejected (`AllocatedDevicesLost`) and capacity is left untouched -- the caller
-must drain or fail the affected jobs first.
+must drain or fail the affected jobs first. A successful update clears spec
+exclusions and per-GPU reserved CPUs; the caller re-applies both.
 
 ## Key types
 
@@ -239,6 +284,19 @@ must drain or fail the affected jobs first.
 
 ## Testing
 
+`BackfillScheduler::place_now` shares partition resolution and allocation helpers
+with backfill, while rejecting future starts and skipping convergence. Inputs are
+prepared through `immediate::PlacementRequest`; its bounded `PlacementScope`
+reuses name/partition/feature matching, including preferred-node fallback.
+Nonlinear charges use that scope; full-domain scan/copy/seeding work stays charged.
+Only request and global policy matching costs multiply by candidate count;
+aggregate node metadata and partition charges are not multiplied again.
+`PlacementProjection` keeps prepared static inputs fixed while allocations and
+charges decrease; `place_releasing` reuses that preparation across trials.
+Reclaim and preemption each have an independent `SearchBudget`. The domain,
+metadata and work limits are defined in the [shared scheduling knowledge](../../docs/knowledge/scheduler/scheduling.md#victim-selection).
+Trial timelines are reused and memory-only allocations must be seeded.
+
 The crate is heavily unit-tested (each module has `#[cfg(test)] mod tests`).
 `backfill.rs` alone has ~2600 lines of tests covering:
 
@@ -253,7 +311,7 @@ The crate is heavily unit-tested (each module has `#[cfg(test)] mod tests`).
 - Shadow reservation correctness (large job blocks overlapping smaller jobs,
   does not block non-overlapping ones, busy_until realistic durations)
 - Uneven CPU splits (block distribution), memory-per-cpu scaling
-- Topology-aware placement with additive nodelists
+- Topology locality within the earliest start window, including additive nodelists
 - Common-window convergence (multi-node future reservations respect reservation
   windows across both uniform and heterogeneous allocation paths)
 
@@ -268,9 +326,10 @@ Run unit tests: `cargo test -p spur-sched`
 
 ## Common pitfalls
 
-1. **Input order matters.** The scheduler does not re-sort pending jobs. If
-   spurctld passes them in wrong priority order, higher-priority jobs may get
-   shadow-reserved after lower-priority ones consume their slots.
+1. **Input order matters.** The scheduler does not re-sort pending jobs (beyond
+   keeping a het job's components together). If spurctld passes them in wrong
+   priority order, higher-priority jobs may get shadow-reserved after
+   lower-priority ones consume their slots.
 
 2. **busy_until vs flat placeholder.** Nodes without a `busy_until` entry get
    a 24-hour placeholder. This is conservative but can cause small jobs to be
@@ -322,3 +381,12 @@ Run unit tests: `cargo test -p spur-sched`
 10. **Idle-fill (borrow) jobs never hold future slots.** A borrowed job that
     cannot start now is silently dropped (no shadow reservation, no
     StartTime/SchedNodeList published), since it has no claim on capacity.
+
+11. **The reserved share must never spill into general.** The controller does
+    not charge a GPU job's reserved share against general; if the ledger let a
+    short reserved pool borrow general CPUs (e.g. a job from before a layout
+    change sits on them), general would be over-committed. The pick fails with
+    `ReservedCpusHeld` and the job requeues without spending its
+    `max_batch_requeue` budget. `tests/pool_invariant.rs` enumerates small node
+    shapes and job sequences, including layout changes and heartbeat-reported
+    blocking, to keep fit and picking in agreement.

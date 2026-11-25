@@ -30,6 +30,8 @@ fn register_gpu_node(cm: &ClusterManager) {
                     link_type: GpuLinkType::PCIe,
                     stable_id,
                     topology: None,
+                    numa_node: None,
+                    affinity_cpus: Vec::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -71,6 +73,7 @@ fn requester_reservation(observation: u64, allocation: ResourceAllocations) -> W
         srun_step_dispatch: false,
         run_attempt: 1,
         idle_fill: false,
+        resolved_placement: None,
         at: Some(chrono::DateTime::UNIX_EPOCH),
     }
 }

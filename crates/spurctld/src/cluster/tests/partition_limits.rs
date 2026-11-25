@@ -392,13 +392,17 @@ fn a_claim_covers_the_most_of_each_resource_among_admitted_requests() {
             },
         )
     };
-    let admitted = |qos_charge| QuotaVerdict::Admitted {
-        account: AccountAdmitted {
-            charge: 1,
-            admits_without_credit: true,
+    let charge = |nodes| GateAdmitted {
+        charge: NodeCharge {
+            nodes,
+            credited: Default::default(),
         },
+        admits_without_credit: true,
+    };
+    let admitted = |qos_charge| QuotaVerdict::Admitted {
+        account: charge(1),
         partition_qos: PartitionQosAdmitted::default(),
-        qos_charge,
+        qos: charge(qos_charge),
     };
     let outcomes = [
         (probe("cpus", 4, GIB), admitted(1)),
@@ -479,6 +483,7 @@ fn a_placement_is_planned_with_the_chosen_partitions_adjusted_request() {
             memory_per_node_mb: None,
             memory_per_cpu_mb: Some(1536),
             memory_per_gpu_mb: None,
+            cpus_per_gpu: None,
         })
     );
     assert_eq!(cpus(&job(Some(5 * GIB), None)), 6);
@@ -559,7 +564,9 @@ async fn effective_partition_and_adjusted_request_survive_a_controller_restart()
                     memory_per_node_mb: None,
                     memory_per_cpu_mb: Some(1536),
                     memory_per_gpu_mb: None,
+                    cpus_per_gpu: None,
                 }),
+                resolved_placement: None,
             },
         )
         .unwrap();
@@ -653,6 +660,8 @@ fn typed_gpu_capacity_counts_only_that_type() {
         link_type: spur_core::resource::GpuLinkType::PCIe,
         topology: None,
         stable_id: 0,
+        numa_node: None,
+        affinity_cpus: Vec::new(),
     };
     let resources = ResourceSet {
         gpus: vec![gpu("a100"), gpu("a100"), gpu("mi300x")],
@@ -1042,40 +1051,15 @@ fn limit_block_reports_a_max_mem_per_node_violation() {
 /// One scheduling pass composed from the loop's own steps, minus agent RPCs:
 /// every placement is reserved and activated as a confirmed dispatch would be.
 fn run_pass(cm: &ClusterManager) -> Vec<JobId> {
-    use spur_sched::backfill::BackfillScheduler;
-
-    let mut trial = BackfillScheduler::new(100);
-    let (classification, unclaimed) =
-        crate::scheduler_loop::classify_without_phantom_claims(cm, |c| {
-            crate::scheduler_loop::trial_placement(cm, &mut trial, c)
-        });
-    let (pending, _) = cm.apply_classification(classification);
-    let nodes = cm.nodes_off_dispatch_cooldown(&pending);
-    let partitions = cm.get_partitions();
-    let reservations = cm.get_reservations();
-    let busy_until = crate::scheduler_loop::running_jobs_busy_until(cm);
-    let usage = crate::scheduler_loop::running_partition_usage(cm);
-    let handoffs = cm.preemption_handoffs(&pending, &nodes, &reservations);
-    let state = spur_sched::traits::ClusterState {
-        nodes: &nodes,
-        partitions: &partitions,
-        reservations: &reservations,
-        topology: None,
-        fabric: None,
-        busy_until: &busy_until,
-        preemption_handoffs: &handoffs,
-        partition_node_usage: &usage,
-    };
-    let mut scheduler = BackfillScheduler::new(100);
-    let assignments =
-        crate::scheduler_loop::claimed_assignments(&mut scheduler, &pending, &state, &unclaimed);
-    let unscheduled: Vec<&Job> = pending
-        .iter()
-        .filter(|j| !assignments.iter().any(|a| a.job_id == j.job_id))
-        .collect();
-    cm.update_pending_reasons(&unscheduled, &state);
-    cm.annotate_partition_cap_pending(&unscheduled, scheduler.partition_cap_blocks());
-    for a in &assignments {
+    let pass = crate::scheduler_loop::test_pass(cm);
+    crate::scheduler_loop::report_unscheduled(
+        cm,
+        &pass.unstarted(),
+        &pass.limits,
+        &pass.state(),
+        &pass.scheduler,
+    );
+    for a in &pass.assignments {
         let job = cm.get_job(a.job_id).unwrap();
         let attribution = RunAttribution::for_assignment(a, false);
         let resources =
@@ -1089,7 +1073,7 @@ fn run_pass(cm: &ClusterManager) -> Vec<JobId> {
             attribution,
         );
     }
-    assignments.iter().map(|a| a.job_id).collect()
+    pass.started()
 }
 
 fn activate(
@@ -1237,6 +1221,40 @@ async fn a_qos_limit_still_blocks_a_job_the_cap_admits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_refused_its_slot_by_a_limit_keeps_that_reason_when_the_cap_also_delays_it() {
+    let dir = TempDir::new().unwrap();
+    let cm = cluster_with(
+        &dir,
+        EnforcePartLimits::No,
+        vec![partition("cpu", &[("cpu", 8)])],
+    )
+    .await;
+    register_node(&cm, "n1", 16, 64 * GIB);
+    run_on(&cm, spec_in("cpu", 4), "n1", 4);
+    let mut grp = TresRecord::new();
+    grp.set(TresType::Cpu, 8);
+    cm.qos_cache().insert(Qos {
+        name: "pool".into(),
+        limits: spur_core::accounting::QosLimits {
+            grp_tres: Some(grp),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let pool = |cpus: u32| JobSpec {
+        qos: Some("pool".into()),
+        ..spec_in("cpu", cpus)
+    };
+    let first = submit_and_wait(&cm, pool(4));
+    // The cap delays it behind `first`, and `first`'s start leaves the QOS too
+    // few CPUs for the slot.
+    let second = submit_and_wait(&cm, pool(5));
+
+    assert_eq!(run_pass(&cm), [first]);
+    assert_eq!(reason(&cm, second).0, PendingReason::QosGrpCpuLimit);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_failing_gate_names_the_pending_reason() {
     let dir = TempDir::new().unwrap();
     let cm = cluster_with(
@@ -1290,8 +1308,8 @@ async fn a_job_blocked_only_by_a_full_cap_holds_no_grp_node_quota() {
     for n in ["n1", "n2", "n3"] {
         register_node(&cm, n, 16, 64 * GIB);
     }
-    // n1's full cap earns `capped` no reuse credit there, so it claims both
-    // nodes of quota left beside n1 and none remains for `fits`.
+    // n1's full cap earns `capped` no reuse credit there, so it would need both
+    // nodes of quota left beside n1, and must not hold them from `fits`.
     let mut grp = TresRecord::new();
     grp.set(TresType::Node, 3);
     cm.qos_cache().insert(Qos {
@@ -1320,13 +1338,6 @@ async fn a_job_blocked_only_by_a_full_cap_holds_no_grp_node_quota() {
         },
     );
     let fits = submit_and_wait(&cm, pool(4));
-
-    let single: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
-    assert_eq!(
-        single,
-        [capped],
-        "one classification charges capped's claim"
-    );
 
     assert_eq!(run_pass(&cm), [fits]);
     assert_eq!(
@@ -2106,4 +2117,176 @@ async fn a_node_limit_does_not_credit_a_node_whose_cap_is_full() {
     limit_account_nodes(&cm, 2);
     assert_eq!(run_pass(&cm), [id]);
     assert_eq!(placed(&cm, id).0, ["n2"]);
+}
+
+fn with_def_cpu_per_gpu(name: &str, def: Option<u32>) -> Partition {
+    Partition {
+        def_cpu_per_gpu: def,
+        ..partition(name, &[])
+    }
+}
+
+fn gpu_job_in(partition: &str) -> JobSpec {
+    JobSpec {
+        partition: Some(partition.into()),
+        gres: vec!["gpu:2".into()],
+        cpus_per_task_unset: true,
+        ..basic_spec("per-gpu")
+    }
+}
+
+fn resolved_cpus_per_gpu(cm: &ClusterManager, spec: JobSpec) -> Option<u32> {
+    let id = submit_and_wait(cm, spec);
+    cm.get_job(id).unwrap().spec.cpus_per_gpu
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn def_cpu_per_gpu_follows_job_then_partition_then_scheduler() {
+    let dir = TempDir::new().unwrap();
+    let mut config = test_config();
+    config.scheduler.def_cpu_per_gpu = Some(4);
+    let cm = test_cluster_with_config(&dir, config).await;
+    for p in [
+        with_def_cpu_per_gpu("a", Some(8)),
+        with_def_cpu_per_gpu("b", Some(8)),
+        with_def_cpu_per_gpu("c", Some(16)),
+        with_def_cpu_per_gpu("plain", None),
+    ] {
+        cm.create_partition(p).unwrap();
+    }
+
+    let mut own = gpu_job_in("a");
+    own.cpus_per_gpu = Some(2);
+    assert_eq!(
+        resolved_cpus_per_gpu(&cm, own),
+        Some(2),
+        "the job's own value"
+    );
+    assert_eq!(resolved_cpus_per_gpu(&cm, gpu_job_in("a")), Some(8));
+    assert_eq!(
+        resolved_cpus_per_gpu(&cm, gpu_job_in("a,b")),
+        Some(8),
+        "partitions that agree"
+    );
+    assert_eq!(
+        resolved_cpus_per_gpu(&cm, gpu_job_in("a,c")),
+        Some(4),
+        "partitions that disagree fall back to [scheduler]"
+    );
+    assert_eq!(resolved_cpus_per_gpu(&cm, gpu_job_in("plain")), Some(4));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn def_cpu_per_gpu_skips_explicit_c_and_cpu_only_jobs() {
+    let dir = TempDir::new().unwrap();
+    let cm = cluster_with(
+        &dir,
+        EnforcePartLimits::No,
+        vec![with_def_cpu_per_gpu("a", Some(8))],
+    )
+    .await;
+    let mut explicit = gpu_job_in("a");
+    explicit.cpus_per_task_unset = false;
+    explicit.cpus_per_task = 2;
+    assert_eq!(resolved_cpus_per_gpu(&cm, explicit), None);
+
+    let mut cpu_only = gpu_job_in("a");
+    cpu_only.gres.clear();
+    assert_eq!(resolved_cpus_per_gpu(&cm, cpu_only), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qos_limits_see_the_resolved_def_cpu_per_gpu() {
+    let dir = TempDir::new().unwrap();
+    let cm = cluster_with(
+        &dir,
+        EnforcePartLimits::No,
+        vec![with_def_cpu_per_gpu("a", Some(8))],
+    )
+    .await;
+    register_node(&cm, "n1", 64, 64 * GIB);
+    let mut cap = TresRecord::new();
+    cap.set(TresType::Cpu, 8);
+    cm.qos_cache().insert(Qos {
+        name: "small".into(),
+        limits: spur_core::accounting::QosLimits {
+            max_tres_per_job: Some(cap),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut spec = gpu_job_in("a");
+    spec.qos = Some("small".into());
+    let id = submit_and_wait(&cm, spec);
+    cm.refresh_pending_reasons();
+    assert_eq!(
+        cm.get_job(id).unwrap().pending_reason,
+        PendingReason::QosMaxCpuPerJobLimit,
+        "2 GPUs x def 8 = 16 CPUs, over the cap of 8"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partition_cpu_cap_applies_on_top_of_the_general_pool_fit() {
+    let dir = TempDir::new().unwrap();
+    let cm = cluster_with(
+        &dir,
+        EnforcePartLimits::No,
+        vec![partition("gpu", &[("cpu", 10)])],
+    )
+    .await;
+    // 12 non-spec CPUs: 2 GPUs reserving 4 each, 4 general. The cap (10) sits
+    // below the node's non-spec total (12) but above its general pool (4).
+    let mut node = reserved_layout_node();
+    node.partitions = vec!["gpu".into()];
+    cm.nodes.write().insert("n1".into(), node);
+
+    // Needs exactly its own reserved cores plus the whole general pool (12
+    // CPUs: general_need = 12 - 8 = 4, which fills the general pool exactly),
+    // so the general/reserved split alone would admit it -- only the
+    // partition cap blocks it.
+    let mut gpu_spec = basic_spec("gpu-over-cap");
+    gpu_spec.partition = Some("gpu".into());
+    gpu_spec.gres = vec!["gpu:2".into()];
+    gpu_spec.cpus_per_gpu = Some(6);
+    gpu_spec.cpus_per_task_unset = true;
+    let gpu_id = submit_and_wait(&cm, gpu_spec);
+    cm.refresh_pending_reasons();
+    let gpu_job = cm.get_job(gpu_id).unwrap();
+    assert_eq!(gpu_job.pending_reason, PendingReason::PartitionTresLimit);
+    assert!(
+        gpu_job.state_reason_display().contains("12 CPUs")
+            && gpu_job
+                .state_reason_display()
+                .contains("max_tres_per_node.cpu is 10"),
+        "{}",
+        gpu_job.state_reason_display()
+    );
+
+    // Within the cap (5 < 10) but over the general pool (4 general CPUs, no
+    // GPUs to share reserved cores with): the cap does not block it, yet the
+    // general/reserved split still does, under its own distinct reason -- the
+    // two checks never mask one another.
+    let mut cpu_over_general = basic_spec("cpu-over-general");
+    cpu_over_general.partition = Some("gpu".into());
+    cpu_over_general.num_tasks = 5;
+    let cpu_id = submit_and_wait(&cm, cpu_over_general);
+    cm.refresh_pending_reasons();
+    let cpu_job = cm.get_job(cpu_id).unwrap();
+    assert_eq!(cpu_job.pending_reason, PendingReason::NodeConfigUnavailable);
+    assert!(
+        cpu_job
+            .state_reason_display()
+            .contains("outside GPU-reserved and spec cores"),
+        "{}",
+        cpu_job.state_reason_display()
+    );
+
+    // Within both the cap and the general pool: fully schedulable.
+    let mut fits = basic_spec("fits-both");
+    fits.partition = Some("gpu".into());
+    fits.num_tasks = 4;
+    let fits_id = submit_and_wait(&cm, fits);
+    cm.refresh_pending_reasons();
+    assert!(schedulable(&cm, fits_id));
 }

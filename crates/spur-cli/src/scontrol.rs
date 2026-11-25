@@ -297,6 +297,9 @@ pub enum ScontrolCommand {
         /// Comma-separated flags (maint, ignore_jobs, no_hold_jobs, overlap)
         #[arg(long, default_value = "")]
         flags: String,
+        /// Partition to bind the reservation to (optional)
+        #[arg(long, default_value = "")]
+        partition: String,
     },
     /// Update a reservation
     #[command(name = "update-reservation")]
@@ -546,20 +549,20 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             accounts,
             users,
             flags,
+            partition,
         } => {
             crate::privilege::require_privileged("manage reservations")?;
-            let duration = parse_reservation_duration(&duration)?;
-            create_reservation(
-                &args.controller,
-                &name,
-                &start_time,
-                duration,
-                &nodes,
-                &accounts,
-                &users,
-                &flags,
-            )
-            .await
+            let params = ReservationCreateParams {
+                name,
+                start_time,
+                duration_minutes: parse_reservation_duration(&duration)?,
+                nodes,
+                accounts,
+                users,
+                flags,
+                partition,
+            };
+            create_reservation(&args.controller, &params).await
         }
         ScontrolCommand::UpdateReservation {
             name,
@@ -748,7 +751,6 @@ async fn show(controller: &str, entity: &str, name: Option<&str>) -> Result<()> 
 
             for node in resp.into_inner().nodes {
                 let total = node.total_resources.as_ref();
-                let alloc = node.alloc_resources.as_ref();
                 println!("NodeName={}", node.name);
                 // Append `[user@time]` to the reason when a set-time is recorded,
                 // matching Slurm's `scontrol show node` format.
@@ -767,13 +769,7 @@ async fn show(controller: &str, entity: &str, name: Option<&str>) -> Result<()> 
                 if !node.partitions.is_empty() {
                     println!("   Partitions={}", node.partitions.join(","));
                 }
-                println!(
-                    "   CPUTot={} CPUAlloc={} RealMemory={} FreeMem={}",
-                    cpu_tot(&node),
-                    alloc.map(|r| r.cpus).unwrap_or(0),
-                    total.map(|r| r.memory_mb).unwrap_or(0),
-                    node.free_memory_mb,
-                );
+                println!("   {}", node_cpu_line(&node));
                 let gpus = total.map(|r| r.gpus.len()).unwrap_or(0);
                 if gpus > 0 {
                     let gpu_types: Vec<String> = total
@@ -793,26 +789,17 @@ async fn show(controller: &str, entity: &str, name: Option<&str>) -> Result<()> 
                         println!("   BlockFileRevision={revision}");
                     }
                     for gpu in &resources.gpus {
-                        print!("{}", format_gpu_topology(gpu));
+                        let cpus = node.gpu_cpus.iter().find(|c| c.stable_id == gpu.stable_id);
+                        print!("{}", format_gpu_topology(gpu, cpus));
                     }
                 }
-                if !node.spec_cpus.is_empty() || node.core_spec_count > 0 || node.mem_spec_mb > 0 {
-                    // CPUEfctv is the schedulable CPU count (spec cores already
-                    // excluded upstream). Show whichever spec knobs are set.
-                    let mut parts =
-                        vec![format!("CPUEfctv={}", total.map(|r| r.cpus).unwrap_or(0))];
-                    if node.core_spec_count > 0 {
-                        parts.push(format!("CoreSpecCount={}", node.core_spec_count));
-                    }
-                    if !node.spec_cpus.is_empty() {
-                        parts.push(format!("CPUSpecList={}", node.spec_cpus));
-                    }
-                    if node.mem_spec_mb > 0 {
-                        parts.push(format!("MemSpecLimit={}", node.mem_spec_mb));
-                    }
-                    println!("   {}", parts.join(" "));
+                if let Some(line) = node_spec_line(&node) {
+                    println!("   {line}");
                 }
                 println!("   Arch={} OS={}", node.arch, node.os);
+                if let Some(line) = capabilities_line(&node) {
+                    println!("   {line}");
+                }
                 if !node.labels.is_empty() {
                     let mut label_str: Vec<String> = node
                         .labels
@@ -862,26 +849,7 @@ async fn show(controller: &str, entity: &str, name: Option<&str>) -> Result<()> 
             }
 
             for res in reservations {
-                println!("ReservationName={}", res.name);
-                println!("   StartTime={}", res.start_time);
-                println!("   EndTime={}", res.end_time);
-                println!("   Nodes={}", res.nodes);
-                if !res.state.is_empty() {
-                    println!("   State={}", res.state);
-                }
-                if !res.flags.is_empty() {
-                    println!("   Flags={}", res.flags);
-                }
-                if !res.accounts.is_empty() {
-                    println!("   Accounts={}", res.accounts);
-                }
-                if !res.users.is_empty() {
-                    println!("   Users={}", res.users);
-                }
-                if !res.owner.is_empty() {
-                    println!("   Owner={}", res.owner);
-                }
-                println!();
+                print!("{}", format_reservation_detail(&res));
             }
         }
         "step" | "steps" => {
@@ -1199,14 +1167,17 @@ fn state_name(state: i32) -> &'static str {
         .unwrap_or("UNKNOWN")
 }
 
-fn format_gpu_topology(gpu: &spur_proto::proto::GpuResource) -> String {
+fn format_gpu_topology(
+    gpu: &spur_proto::proto::GpuResource,
+    cpus: Option<&spur_proto::proto::GpuCpus>,
+) -> String {
     use spur_proto::proto::{ObservationIssueKind, ObservationStatus};
     let Some(topology) = &gpu.topology else {
         return String::new();
     };
     let text = |value: Option<&str>| value.unwrap_or("unknown").escape_debug().to_string();
     let mut output = format!(
-        "   GPUDevice={} StableId={} PCI={} PCIRoot={} NUMA={} VRAMBytes={} GPUType={}\n",
+        "   GPUDevice={} StableId={} PCI={} PCIRoot={} NUMA={} VRAMBytes={} GPUType={}",
         gpu.device_id,
         gpu.stable_id,
         text(topology.pci_bdf.as_deref()),
@@ -1219,6 +1190,15 @@ fn format_gpu_topology(gpu: &spur_proto::proto::GpuResource) -> String {
             .map_or_else(|| "unknown".into(), |v| v.to_string()),
         gpu.gpu_type.escape_debug(),
     );
+    if let Some(cpus) = cpus {
+        if !cpus.reserved_cpus.is_empty() {
+            output.push_str(&format!(" ReservedCPUs={}", cpus.reserved_cpus));
+        }
+        if !cpus.affinity_cpus.is_empty() {
+            output.push_str(&format!(" AffinityCPUs={}", cpus.affinity_cpus));
+        }
+    }
+    output.push('\n');
     let Some(fabric) = &topology.fabric else {
         return output;
     };
@@ -1292,6 +1272,65 @@ fn cpu_tot(node: &spur_proto::proto::NodeInfo) -> u32 {
         return node.cpu_tot;
     }
     node.total_resources.as_ref().map_or(0, |r| r.cpus)
+}
+
+/// `CPUTot=... FreeMem=...`, then Slurm's `Sockets`/`CoresPerSocket`/
+/// `ThreadsPerCore` when the controller knows the node's CPU topology.
+fn node_cpu_line(node: &spur_proto::proto::NodeInfo) -> String {
+    let mut line = format!(
+        "CPUTot={} CPUAlloc={} RealMemory={} FreeMem={}",
+        cpu_tot(node),
+        node.alloc_resources.as_ref().map_or(0, |r| r.cpus),
+        node.total_resources.as_ref().map_or(0, |r| r.memory_mb),
+        node.free_memory_mb,
+    );
+    if let Some(sct) = &node.socket_core_thread {
+        line.push_str(&format!(
+            " Sockets={} CoresPerSocket={} ThreadsPerCore={}",
+            sct.sockets, sct.cores_per_socket, sct.threads_per_core
+        ));
+    }
+    line
+}
+
+fn capabilities_line(node: &spur_proto::proto::NodeInfo) -> Option<String> {
+    (!node.capabilities.is_empty()).then(|| format!("Capabilities={}", node.capabilities.join(",")))
+}
+
+/// `CPUEfctv=.../CoreSpecCount=.../CPUSpecList=.../MemSpecLimit=.../RestrictedCoresPerGPU=...`
+/// line for `scontrol show node`; `None` when no spec or GPU-reserved-core knob is set.
+fn node_spec_line(node: &spur_proto::proto::NodeInfo) -> Option<String> {
+    let has_spec = !node.spec_cpus.is_empty() || node.core_spec_count > 0 || node.mem_spec_mb > 0;
+    if !has_spec && node.restricted_cores_per_gpu == 0 {
+        return None;
+    }
+    let mut parts = vec![format!(
+        "CPUEfctv={}",
+        node.total_resources.as_ref().map_or(0, |r| r.cpus)
+    )];
+    if node.core_spec_count > 0 {
+        parts.push(format!("CoreSpecCount={}", node.core_spec_count));
+    }
+    if !node.spec_cpus.is_empty() {
+        parts.push(format!("CPUSpecList={}", node.spec_cpus));
+    }
+    if node.mem_spec_mb > 0 {
+        parts.push(format!("MemSpecLimit={}", node.mem_spec_mb));
+    }
+    if node.restricted_cores_per_gpu > 0 {
+        if node.reserved_cpus.is_empty() {
+            parts.push(format!(
+                "RestrictedCoresPerGPU={}",
+                node.restricted_cores_per_gpu
+            ));
+        } else {
+            parts.push(format!(
+                "RestrictedCoresPerGPU={}(CPUs:{})",
+                node.restricted_cores_per_gpu, node.reserved_cpus
+            ));
+        }
+    }
+    Some(parts.join(" "))
 }
 
 /// `State=` value for `scontrol show node`, composited the way real Slurm
@@ -1385,29 +1424,29 @@ enum ScontrolEntity {
 
 /// Detect the target entity by scanning all params for `PartitionName=` /
 /// `ReservationName=`. Slurm key=value syntax is order-independent, so the
-/// marker may appear anywhere. Errors if both markers are present; returns
-/// `None` when neither is (the caller picks the default, e.g. job/node update).
-fn detect_entity(params: &[String]) -> Result<Option<ScontrolEntity>> {
+/// marker may appear anywhere. A reservation may carry a `PartitionName=`
+/// attribute, so `ReservationName=` wins when both are present. Returns `None`
+/// when neither is (the caller picks the default, e.g. job/node update).
+fn detect_entity(params: &[String]) -> Option<ScontrolEntity> {
     let present = |marker: &str| {
         params.iter().any(|p| {
             p.split_once('=')
                 .is_some_and(|(k, _)| k.eq_ignore_ascii_case(marker))
         })
     };
-    match (present("PartitionName"), present("ReservationName")) {
-        (true, true) => {
-            anyhow::bail!("scontrol: specify only one of PartitionName= or ReservationName=")
-        }
-        (true, false) => Ok(Some(ScontrolEntity::Partition)),
-        (false, true) => Ok(Some(ScontrolEntity::Reservation)),
-        (false, false) => Ok(None),
+    if present("ReservationName") {
+        Some(ScontrolEntity::Reservation)
+    } else if present("PartitionName") {
+        Some(ScontrolEntity::Partition)
+    } else {
+        None
     }
 }
 
 /// Parse key=value pairs from a Slurm-style `scontrol create` command and
 /// dispatch to the appropriate create handler (partition or reservation).
 async fn parse_and_create(controller: &str, params: &[String]) -> Result<()> {
-    match detect_entity(params)? {
+    match detect_entity(params) {
         Some(ScontrolEntity::Partition) => parse_and_create_partition(controller, params).await,
         Some(ScontrolEntity::Reservation) => parse_and_create_reservation(controller, params).await,
         None => anyhow::bail!(
@@ -1571,6 +1610,7 @@ struct ReservationCreateParams {
     accounts: String,
     users: String,
     flags: String,
+    partition: String,
 }
 
 /// Pure parse+validate of Slurm key=value pairs, split from the privileged
@@ -1583,6 +1623,7 @@ fn parse_reservation_create_params(params: &[String]) -> Result<ReservationCreat
     let mut accounts = String::new();
     let mut users = String::new();
     let mut flags = String::new();
+    let mut partition = String::new();
 
     for param in params {
         if let Some((key, value)) = param.split_once('=') {
@@ -1594,6 +1635,7 @@ fn parse_reservation_create_params(params: &[String]) -> Result<ReservationCreat
                 "accounts" => accounts = value.into(),
                 "users" => users = value.into(),
                 "flags" => flags = value.into(),
+                "partitionname" => partition = value.into(),
                 other => eprintln!("scontrol create reservation: unknown key '{}'", other),
             }
         }
@@ -1616,6 +1658,7 @@ fn parse_reservation_create_params(params: &[String]) -> Result<ReservationCreat
         accounts,
         users,
         flags,
+        partition,
     })
 }
 
@@ -1624,17 +1667,7 @@ async fn parse_and_create_reservation(controller: &str, params: &[String]) -> Re
     crate::privilege::require_privileged("manage reservations")?;
 
     let p = parse_reservation_create_params(params)?;
-    create_reservation(
-        controller,
-        &p.name,
-        &p.start_time,
-        p.duration_minutes,
-        &p.nodes,
-        &p.accounts,
-        &p.users,
-        &p.flags,
-    )
-    .await
+    create_reservation(controller, &p).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1684,7 +1717,7 @@ async fn parse_and_delete(controller: &str, params: &[String]) -> Result<()> {
 
 /// Parse "key=value" params from `scontrol update` command.
 async fn parse_and_update(controller: &str, params: &[String]) -> Result<()> {
-    if let Some(ScontrolEntity::Partition) = detect_entity(params)? {
+    if let Some(ScontrolEntity::Partition) = detect_entity(params) {
         return parse_and_update_partition(controller, params).await;
     }
 
@@ -2018,6 +2051,7 @@ fn partition_update_request(
         def_mem_per_cpu: limits.def_mem_per_cpu,
         def_mem_per_gpu: limits.def_mem_per_gpu,
         qos,
+        def_cpu_per_gpu: limits.def_cpu_per_gpu,
     })
 }
 
@@ -2049,6 +2083,10 @@ fn partition_limit_lines(part: &spur_proto::proto::PartitionInfo) -> [String; 2]
     .into_iter()
     .find_map(|(name, v)| v.map(|v| format!("{name}={v}")))
     .unwrap_or_else(|| "DefMemPerNode=UNLIMITED".into());
+    let def_mem = match part.def_cpu_per_gpu {
+        Some(cpg) => format!("{def_mem} DefCpuPerGPU={cpg}"),
+        None => def_mem,
+    };
     let max_mem = match (part.max_mem_per_cpu, part.max_mem_per_node) {
         (Some(v), _) => format!("MaxMemPerCPU={v}"),
         (None, v) => format!("MaxMemPerNode={}", unlimited(v.map(|v| v.to_string()))),
@@ -2067,6 +2105,7 @@ struct PartitionLimitArgs {
     def_mem_per_node: Option<u64>,
     def_mem_per_cpu: Option<u64>,
     def_mem_per_gpu: Option<u64>,
+    def_cpu_per_gpu: Option<u32>,
 }
 
 impl PartitionLimitArgs {
@@ -2084,6 +2123,11 @@ impl PartitionLimitArgs {
             "maxcpuspernode" => {
                 let cpus = u32::try_from(count(value)?).map_err(|_| invalid())?;
                 self.max_cpus_per_node = Some(cpus);
+                return Ok(true);
+            }
+            "defcpupergpu" => {
+                let cpus = u32::try_from(count(value)?).map_err(|_| invalid())?;
+                self.def_cpu_per_gpu = Some(cpus);
                 return Ok(true);
             }
             "maxtrespernode" => {
@@ -2277,6 +2321,7 @@ async fn create_partition(
             def_mem_per_cpu: limits.def_mem_per_cpu.filter(|v| *v != 0),
             def_mem_per_gpu: limits.def_mem_per_gpu.filter(|v| *v != 0),
             qos: qos.to_string(),
+            def_cpu_per_gpu: limits.def_cpu_per_gpu.filter(|v| *v != 0),
         })
         .await
         .context("failed to create partition")?;
@@ -2353,20 +2398,27 @@ fn parse_reservation_duration(s: &str) -> Result<u32> {
     })
 }
 
+fn reservation_create_request(
+    p: &ReservationCreateParams,
+    user: String,
+) -> spur_proto::proto::CreateReservationRequest {
+    spur_proto::proto::CreateReservationRequest {
+        name: p.name.clone(),
+        start_time: p.start_time.clone(),
+        duration_minutes: p.duration_minutes,
+        nodes: split_csv(&p.nodes),
+        accounts: split_csv(&p.accounts),
+        users: split_csv(&p.users),
+        flags: split_csv(&p.flags),
+        user,
+        partition: p.partition.trim().to_string(),
+    }
+}
+
 /// Create a reservation via the controller.
-#[allow(clippy::too_many_arguments)]
-async fn create_reservation(
-    controller: &str,
-    name: &str,
-    start_time: &str,
-    duration: u32,
-    nodes: &str,
-    accounts: &str,
-    users: &str,
-    flags: &str,
-) -> Result<()> {
+async fn create_reservation(controller: &str, p: &ReservationCreateParams) -> Result<()> {
     // Privilege is gated by callers; this is the last input guard.
-    if duration == 0 {
+    if p.duration_minutes == 0 {
         bail!("reservation duration must be positive; e.g. --duration=01:00:00 or Duration=30-00:00:00");
     }
 
@@ -2375,42 +2427,25 @@ async fn create_reservation(
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
 
-    let node_list: Vec<String> = nodes
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let account_list: Vec<String> = accounts
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let user_list: Vec<String> = users
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let flag_list: Vec<String> = flags
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    if !p.partition.trim().is_empty() {
+        crate::resource_opts::require_controller_capability(
+            &mut client,
+            spur_core::node::CAP_RESERVATION_PARTITION,
+            "the controller does not support PartitionName= on reservations; \
+             upgrade spurctld or create the reservation without it",
+        )
+        .await?;
+    }
 
     client
-        .create_reservation(spur_proto::proto::CreateReservationRequest {
-            name: name.to_string(),
-            start_time: start_time.to_string(),
-            duration_minutes: duration,
-            nodes: node_list,
-            accounts: account_list,
-            users: user_list,
-            flags: flag_list,
-            user: crate::interactive::current_user()?,
-        })
+        .create_reservation(reservation_create_request(
+            p,
+            crate::interactive::current_user()?,
+        ))
         .await
         .context("failed to create reservation")?;
 
-    println!("Reservation {} created", name);
+    println!("Reservation {} created", p.name);
     Ok(())
 }
 
@@ -2467,6 +2502,31 @@ fn actor_line(job: &spur_proto::proto::JobInfo) -> Option<String> {
         parts.push(format!("LastRequeue={}{by}", job.last_requeue));
     }
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Render one reservation for `scontrol show reservation`.
+fn format_reservation_detail(res: &spur_proto::proto::ReservationInfo) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "ReservationName={}", res.name);
+    let _ = writeln!(out, "   StartTime={}", res.start_time);
+    let _ = writeln!(out, "   EndTime={}", res.end_time);
+    let _ = writeln!(out, "   Nodes={}", res.nodes);
+    let optional = [
+        ("PartitionName", &res.partition),
+        ("State", &res.state),
+        ("Flags", &res.flags),
+        ("Accounts", &res.accounts),
+        ("Users", &res.users),
+        ("Owner", &res.owner),
+    ];
+    for (key, value) in optional {
+        if !value.is_empty() {
+            let _ = writeln!(out, "   {key}={value}");
+        }
+    }
+    out.push('\n');
+    out
 }
 
 /// Render one partition for `scontrol show partition`.
@@ -2673,6 +2733,18 @@ fn format_job_detail(job: &spur_proto::proto::JobInfo) -> String {
         let _ = write!(out, " SchedNodeList={}", job.sched_nodelist);
     }
     let _ = writeln!(out);
+    if job.batch_flag {
+        let placement = if job.resolved_script_placement.is_empty() {
+            or_null(&job.script_placement)
+        } else {
+            &job.resolved_script_placement
+        };
+        let _ = write!(out, "   ");
+        if !job.batch_host.is_empty() {
+            let _ = write!(out, "BatchHost={} ", job.batch_host);
+        }
+        let _ = writeln!(out, "ScriptPlacement={placement}");
+    }
     let _ = writeln!(
         out,
         "   NumNodes={} NumTasks={} CPUs/Task={}",
@@ -2709,6 +2781,9 @@ fn format_job_detail(job: &spur_proto::proto::JobInfo) -> String {
         "   MinCPUsNode={} {mem_label}={}",
         job.min_cpus_node, min_mem
     );
+    if let Some(cpg) = job.cpus_per_gpu {
+        let _ = writeln!(out, "   CpusPerTres=gpu:{cpg}");
+    }
     if !job.mem_per_tres.is_empty() {
         let _ = writeln!(out, "   MemPerTres={}", job.mem_per_tres);
     }
@@ -2868,14 +2943,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let detail = super::format_gpu_topology(&gpu);
+        let detail = super::format_gpu_topology(&gpu, None);
         assert!(detail.contains("PCI=0001:04:00.0"));
         assert!(detail.contains("NUMA=unknown VRAMBytes=309237645312"));
         assert!(detail
             .contains("Observation=incomplete PhysicalDomain=synthetic-pod FabricDomain=unknown"));
         assert!(detail.contains("ActiveEndpoints=[60,61]"));
         assert!(detail.contains("ObservationIssues=vpod_id:missing"));
-        assert!(super::format_gpu_topology(&GpuResource::default()).is_empty());
+        assert!(super::format_gpu_topology(&GpuResource::default(), None).is_empty());
     }
 
     use super::*;
@@ -2988,6 +3063,41 @@ mod tests {
             dependency: vec!["afterok:5".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn job_detail_shows_where_a_batch_script_runs() {
+        use spur_proto::proto::JobInfo;
+
+        let requested = JobInfo {
+            batch_flag: true,
+            script_placement: "batch-host".into(),
+            ..Default::default()
+        };
+        let out = format_job_detail(&requested);
+        assert!(out.contains("\n   ScriptPlacement=batch-host\n"), "{out}");
+        assert!(!out.contains("BatchHost="), "not placed yet: {out}");
+
+        let unset = JobInfo {
+            batch_flag: true,
+            ..Default::default()
+        };
+        assert!(format_job_detail(&unset).contains("ScriptPlacement=(null)"));
+
+        let placed = JobInfo {
+            batch_flag: true,
+            batch_host: "node001".into(),
+            script_placement: "auto".into(),
+            resolved_script_placement: "all-nodes".into(),
+            ..Default::default()
+        };
+        let out = format_job_detail(&placed);
+        assert!(
+            out.contains("\n   BatchHost=node001 ScriptPlacement=all-nodes\n"),
+            "the resolved placement replaces the request once placed: {out}"
+        );
+
+        assert!(!format_job_detail(&JobInfo::default()).contains("ScriptPlacement"));
     }
 
     #[test]
@@ -3195,6 +3305,17 @@ mod tests {
         let per_gpu = "MinMemoryNode=0\n   MemPerTres=gpu:8192\n";
         assert!(out.contains(per_gpu), "missing {per_gpu:?}");
         assert!(!format_job_detail(&pending_pinned_job()).contains("MemPerTres"));
+    }
+
+    #[test]
+    fn job_detail_shows_cpus_per_gpu_as_cpus_per_tres_before_mem_per_tres() {
+        let mut job = pending_pinned_job();
+        job.cpus_per_gpu = Some(8);
+        job.mem_per_tres = "gpu:8192".into();
+        let out = format_job_detail(&job);
+        let lines = "CpusPerTres=gpu:8\n   MemPerTres=gpu:8192\n";
+        assert!(out.contains(lines), "missing {lines:?}: {out}");
+        assert!(!format_job_detail(&pending_pinned_job()).contains("CpusPerTres"));
     }
 
     #[test]
@@ -3518,6 +3639,102 @@ mod tests {
         );
     }
 
+    #[test]
+    fn node_spec_line_shows_restricted_cores_per_gpu_with_its_cpu_list() {
+        let node = spur_proto::proto::NodeInfo {
+            restricted_cores_per_gpu: 8,
+            reserved_cpus: "0-7,64-71".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            node_spec_line(&node).unwrap(),
+            "CPUEfctv=0 RestrictedCoresPerGPU=8(CPUs:0-7,64-71)"
+        );
+    }
+
+    #[test]
+    fn node_spec_line_omits_the_cpu_list_when_reserved_cpus_is_empty() {
+        let node = spur_proto::proto::NodeInfo {
+            restricted_cores_per_gpu: 8,
+            reserved_cpus: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            node_spec_line(&node).unwrap(),
+            "CPUEfctv=0 RestrictedCoresPerGPU=8"
+        );
+    }
+
+    #[test]
+    fn node_spec_line_none_when_nothing_is_set() {
+        assert_eq!(
+            node_spec_line(&spur_proto::proto::NodeInfo::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn node_cpu_line_adds_slurms_socket_fields_only_when_known() {
+        let mut node = spur_proto::proto::NodeInfo {
+            cpu_tot: 256,
+            free_memory_mb: 100,
+            ..Default::default()
+        };
+        assert_eq!(
+            node_cpu_line(&node),
+            "CPUTot=256 CPUAlloc=0 RealMemory=0 FreeMem=100",
+            "an older controller sends no S:C:T, so nothing is printed"
+        );
+        node.socket_core_thread = Some(spur_proto::proto::SocketCoreThread {
+            sockets: 2,
+            cores_per_socket: 64,
+            threads_per_core: 2,
+        });
+        assert_eq!(
+            node_cpu_line(&node),
+            "CPUTot=256 CPUAlloc=0 RealMemory=0 FreeMem=100 Sockets=2 CoresPerSocket=64 ThreadsPerCore=2"
+        );
+    }
+
+    #[test]
+    fn gpu_device_line_appends_reserved_and_affinity_cpus_when_known() {
+        use spur_proto::proto::{DeviceTopology, GpuCpus, GpuResource};
+        let gpu = GpuResource {
+            stable_id: 7,
+            topology: Some(DeviceTopology::default()),
+            ..Default::default()
+        };
+        let first = |s: String| s.lines().next().unwrap_or_default().to_string();
+        let both = GpuCpus {
+            stable_id: 7,
+            reserved_cpus: "0-3,128-131".into(),
+            affinity_cpus: "0-63,128-191".into(),
+        };
+        assert!(first(format_gpu_topology(&gpu, Some(&both)))
+            .ends_with("GPUType= ReservedCPUs=0-3,128-131 AffinityCPUs=0-63,128-191"));
+        let near_only = GpuCpus {
+            reserved_cpus: String::new(),
+            ..both.clone()
+        };
+        let line = first(format_gpu_topology(&gpu, Some(&near_only)));
+        assert!(!line.contains("ReservedCPUs"), "{line}");
+        assert!(line.ends_with(" AffinityCPUs=0-63,128-191"), "{line}");
+        let line = first(format_gpu_topology(&gpu, None));
+        assert!(line.ends_with("GPUType="), "{line}");
+        assert!(format_gpu_topology(&GpuResource::default(), Some(&both)).is_empty());
+    }
+
+    #[test]
+    fn capabilities_line_lists_the_agents_capabilities() {
+        let mut node = spur_proto::proto::NodeInfo::default();
+        assert_eq!(capabilities_line(&node), None);
+        node.capabilities = vec!["signal-job".into(), "step-resources".into()];
+        assert_eq!(
+            capabilities_line(&node).as_deref(),
+            Some("Capabilities=signal-job,step-resources")
+        );
+    }
+
     fn idle_node() -> spur_proto::proto::NodeInfo {
         spur_proto::proto::NodeInfo {
             state: spur_proto::proto::NodeState::NodeIdle as i32,
@@ -3705,6 +3922,19 @@ mod tests {
     }
 
     #[test]
+    fn update_partition_threads_def_cpu_per_gpu_through_including_a_clear() {
+        let req = partition_update_request(&p(&["PartitionName=gpu", "DefCpuPerGPU=4"])).unwrap();
+        assert_eq!(req.def_cpu_per_gpu, Some(4));
+
+        let cleared =
+            partition_update_request(&p(&["PartitionName=gpu", "DefCpuPerGPU=0"])).unwrap();
+        assert_eq!(cleared.def_cpu_per_gpu, Some(0));
+
+        let unset = partition_update_request(&p(&["PartitionName=gpu"])).unwrap();
+        assert_eq!(unset.def_cpu_per_gpu, None);
+    }
+
+    #[test]
     fn create_partition_rejects_a_malformed_grace_time() {
         let err = parse_partition_create_params(&p(&["PartitionName=gpu", "GraceTime=soon"]))
             .unwrap_err()
@@ -3718,6 +3948,16 @@ mod tests {
             .expect("valid parameters");
         assert_eq!(parsed.name, "gpu");
         assert_eq!(parsed.grace_time, Some(45));
+    }
+
+    #[test]
+    fn create_partition_reads_a_def_cpu_per_gpu() {
+        // The create request filters a 0 to "unset" (vs. update's "clear"), but
+        // that filtering happens where the request is built, so this checks what
+        // the pure parser produced.
+        let parsed = parse_partition_create_params(&p(&["PartitionName=gpu", "DefCpuPerGPU=4"]))
+            .expect("valid parameters");
+        assert_eq!(parsed.limits.def_cpu_per_gpu, Some(4));
     }
 
     #[test]
@@ -3760,6 +4000,33 @@ mod tests {
         assert!(format_partition_detail(&part("")).contains("   QoS=N/A\n"));
     }
 
+    fn reservation_info(partition: &str, state: &str) -> spur_proto::proto::ReservationInfo {
+        spur_proto::proto::ReservationInfo {
+            name: "r1".into(),
+            start_time: "S".into(),
+            end_time: "E".into(),
+            nodes: "n1".into(),
+            state: state.into(),
+            partition: partition.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn format_reservation_detail_prints_partition_when_set() {
+        assert_eq!(
+            format_reservation_detail(&reservation_info("gpu", "ACTIVE")),
+            "ReservationName=r1\n   StartTime=S\n   EndTime=E\n   Nodes=n1\n   PartitionName=gpu\n   State=ACTIVE\n\n"
+        );
+    }
+
+    #[test]
+    fn format_reservation_detail_omits_empty_fields() {
+        let out = format_reservation_detail(&reservation_info("", ""));
+        assert!(!out.contains("PartitionName="), "{out}");
+        assert!(!out.contains("State="), "{out}");
+    }
+
     #[test]
     fn normalize_show_name_trims_and_blanks_to_none() {
         assert_eq!(normalize_show_name(None), None);
@@ -3776,15 +4043,15 @@ mod tests {
         // The entity marker may appear after other keys — Slurm syntax is
         // order-independent, so detection must scan all params, not just the first.
         assert_eq!(
-            detect_entity(&p(&["Nodes=n1", "PartitionName=gpu"])).unwrap(),
+            detect_entity(&p(&["Nodes=n1", "PartitionName=gpu"])),
             Some(ScontrolEntity::Partition)
         );
         assert_eq!(
-            detect_entity(&p(&["Flags=MAINT", "ReservationName=maint"])).unwrap(),
+            detect_entity(&p(&["Flags=MAINT", "ReservationName=maint"])),
             Some(ScontrolEntity::Reservation)
         );
         assert_eq!(
-            detect_entity(&p(&["State=DOWN", "PartitionName=gpu"])).unwrap(),
+            detect_entity(&p(&["State=DOWN", "PartitionName=gpu"])),
             Some(ScontrolEntity::Partition)
         );
     }
@@ -3808,10 +4075,7 @@ mod tests {
 
     #[test]
     fn detect_entity_none_when_no_marker() {
-        assert_eq!(
-            detect_entity(&p(&["JobId=5", "Priority=10"])).unwrap(),
-            None
-        );
+        assert_eq!(detect_entity(&p(&["JobId=5", "Priority=10"])), None);
     }
 
     #[test]
@@ -3820,8 +4084,15 @@ mod tests {
     }
 
     #[test]
-    fn detect_entity_rejects_both_markers() {
-        assert!(detect_entity(&p(&["PartitionName=gpu", "ReservationName=maint"])).is_err());
+    fn detect_entity_prefers_reservation_when_both_markers_present() {
+        assert_eq!(
+            detect_entity(&p(&["PartitionName=gpu", "ReservationName=maint"])),
+            Some(ScontrolEntity::Reservation)
+        );
+        assert_eq!(
+            detect_entity(&p(&["ReservationName=maint", "partitionname=gpu"])),
+            Some(ScontrolEntity::Reservation)
+        );
     }
 
     #[tokio::test]
@@ -4431,6 +4702,107 @@ mod tests {
     }
 
     #[test]
+    fn parse_reservation_create_params_reads_partition() {
+        let with = p(&[
+            "ReservationName=r1",
+            "Duration=60",
+            "Nodes=n1",
+            "partitionName=gpu",
+        ]);
+        assert_eq!(
+            parse_reservation_create_params(&with).unwrap().partition,
+            "gpu"
+        );
+
+        let without = p(&["ReservationName=r1", "Duration=60", "Nodes=n1"]);
+        assert_eq!(
+            parse_reservation_create_params(&without).unwrap().partition,
+            ""
+        );
+    }
+
+    fn reservation_params(partition: &str) -> ReservationCreateParams {
+        ReservationCreateParams {
+            name: "r1".into(),
+            start_time: "now".into(),
+            duration_minutes: 60,
+            nodes: "n1, n2,".into(),
+            accounts: "acct".into(),
+            users: "u1,u2".into(),
+            flags: "maint".into(),
+            partition: partition.into(),
+        }
+    }
+
+    #[test]
+    fn reservation_create_request_forwards_every_field() {
+        let req = reservation_create_request(&reservation_params(" gpu "), "alice".into());
+        assert_eq!(req.name, "r1");
+        assert_eq!(req.start_time, "now");
+        assert_eq!(req.duration_minutes, 60);
+        assert_eq!(req.nodes, vec!["n1", "n2"]);
+        assert_eq!(req.accounts, vec!["acct"]);
+        assert_eq!(req.users, vec!["u1", "u2"]);
+        assert_eq!(req.flags, vec!["maint"]);
+        assert_eq!(req.user, "alice");
+        assert_eq!(req.partition, "gpu");
+
+        let unbound = reservation_create_request(&reservation_params(""), "alice".into());
+        assert_eq!(unbound.partition, "");
+    }
+
+    #[test]
+    fn create_reservation_flag_accepts_partition() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "scontrol",
+                "create-reservation",
+                "--name=r1",
+                "--duration=60",
+                "--nodes=n1",
+            ];
+            args.extend_from_slice(extra);
+            match ScontrolArgs::try_parse_from(args).unwrap().command {
+                ScontrolCommand::CreateReservation { partition, .. } => partition,
+                other => panic!("unexpected command: {other:?}"),
+            }
+        };
+        assert_eq!(parse(&["--partition=gpu"]), "gpu");
+        assert_eq!(parse(&[]), "");
+    }
+
+    #[tokio::test]
+    async fn a_reservation_partition_is_refused_by_a_controller_without_the_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        let url = format!("http://{addr}");
+
+        let err = create_reservation(&url, &reservation_params("gpu"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not support PartitionName="),
+            "{err:#}"
+        );
+
+        let err = create_reservation(&url, &reservation_params("  "))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("failed to create reservation"),
+            "a blank partition must skip the capability check: {err:#}"
+        );
+
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_RESERVATION_PARTITION.to_string()]);
+        let err = create_reservation(&url, &reservation_params("gpu"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("failed to create reservation"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn show_hostnames_expands_in_order_one_per_line() {
         let out = show_hostlist("hostnames", Some("n[1-3],gpu01"), None)
             .expect("hostnames is a hostlist entity")
@@ -4663,6 +5035,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_inline_reservation_update_fails_before_connecting() {
+        let addr = crate::mock_controller::unreachable_addr().await;
+        let err = parse_and_update(
+            &format!("http://{addr}"),
+            &p(&["ReservationName=r1", "PartitionName=gpu"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not supported: 'ReservationName=r1'"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_update_naming_a_reservation_fails_before_connecting() {
+        let addr = crate::mock_controller::unreachable_addr().await;
+        let err = parse_and_update(
+            &format!("http://{addr}"),
+            &p(&["JobId=5", "ReservationName=r1"]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not supported: 'ReservationName=r1'"), "{err}");
+        assert!(!err.contains("update-reservation"), "{err}");
+    }
+
+    #[tokio::test]
     async fn a_partition_update_with_an_unknown_key_fails_before_connecting() {
         let addr = crate::mock_controller::unreachable_addr().await;
         let err = parse_and_update(
@@ -4736,6 +5138,13 @@ mod tests {
     }
 
     #[test]
+    fn partition_limit_keys_parse_def_cpu_per_gpu() {
+        let mut limits = PartitionLimitArgs::default();
+        assert!(limits.parse_key("defcpupergpu", "4").unwrap());
+        assert_eq!(limits.def_cpu_per_gpu, Some(4));
+    }
+
+    #[test]
     fn show_partition_prints_limits_in_slurm_spelling() {
         let plain = spur_proto::proto::PartitionInfo::default();
         assert_eq!(
@@ -4763,6 +5172,18 @@ mod tests {
                 "DefMemPerCPU=1024 MaxMemPerCPU=2048".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn show_partition_prints_def_cpu_per_gpu_when_set() {
+        let part = |def_cpu_per_gpu| spur_proto::proto::PartitionInfo {
+            def_cpu_per_gpu,
+            ..Default::default()
+        };
+        let set = partition_limit_lines(&part(Some(4)));
+        assert!(set[1].contains("DefCpuPerGPU=4"), "{set:?}");
+        let unset = partition_limit_lines(&part(None));
+        assert!(!unset[1].contains("DefCpuPerGPU"), "{unset:?}");
     }
 
     #[test]
@@ -4847,6 +5268,7 @@ mod tests {
             ]),
             def_mem_per_cpu: Some(1024),
             max_mem_per_cpu: Some(2048),
+            def_cpu_per_gpu: Some(4),
             ..Default::default()
         };
         let mut params = vec!["PartitionName=gpu".to_string()];
@@ -4862,6 +5284,7 @@ mod tests {
         assert_eq!(req.max_cpus_per_node, None);
         assert_eq!(req.def_mem_per_cpu, Some(1024));
         assert_eq!(req.max_mem_per_cpu, Some(2048));
+        assert_eq!(req.def_cpu_per_gpu, Some(4));
 
         let created = parse_partition_create_params(&params).unwrap();
         assert_eq!(
@@ -4869,6 +5292,7 @@ mod tests {
             Some(part.max_tres_per_node.clone())
         );
         assert_eq!(created.limits.max_cpus_per_node, None);
+        assert_eq!(created.limits.def_cpu_per_gpu, Some(4));
 
         let mut plain = vec!["PartitionName=gpu".to_string()];
         plain.extend(

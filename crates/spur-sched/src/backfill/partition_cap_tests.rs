@@ -42,6 +42,8 @@ fn gpu_node(name: &str, partitions: &[&str]) -> Node {
             link_type: GpuLinkType::PCIe,
             topology: None,
             stable_id: u64::from(i),
+            numa_node: None,
+            affinity_cpus: Vec::new(),
         })
         .collect();
     n
@@ -156,6 +158,7 @@ impl Fixture {
             busy_until: &self.busy_until,
             preemption_handoffs: &Default::default(),
             partition_node_usage: &self.usage,
+            script_placement_default: Default::default(),
         };
         sched.schedule_with(jobs, &cluster, now(), admission)
     }
@@ -994,6 +997,54 @@ fn each_candidate_partition_plans_its_own_memory_adjusted_request() {
     assert_eq!(
         (planned.cpus_per_task, planned.memory_per_cpu_mb),
         (4, Some(1536))
+    );
+}
+
+/// Records the partition and memory adjustment of every start it is asked to admit.
+#[derive(Default)]
+struct StartShapes(
+    Vec<(
+        Option<String>,
+        Option<spur_core::partition_limits::MemoryAdjustment>,
+    )>,
+);
+
+impl StartAdmission for StartShapes {
+    fn admit(&mut self, starts: &[JobStart<'_>]) -> bool {
+        self.0.extend(
+            starts
+                .iter()
+                .map(|s| (s.partition.map(str::to_owned), s.memory_adjustment)),
+        );
+        true
+    }
+}
+
+#[test]
+fn a_start_is_asked_about_in_the_partition_and_request_it_runs_with() {
+    let fx = Fixture::new(
+        vec![
+            node("n1", 8, 64_000, &["big"]),
+            node("n2", 4, 64_000, &["small"]),
+        ],
+        vec![
+            per_cpu_limited("big", 2048, &[]),
+            per_cpu_limited("small", 1024, &[]),
+        ],
+    );
+    let mut sched = BackfillScheduler::new(100);
+    let mut shapes = StartShapes::default();
+    let a = fx.schedule_admitting(
+        &mut sched,
+        &[mem_per_cpu_job(1, "small,big", 2, 3072)],
+        &mut shapes,
+    );
+    assert_eq!(started(&a), [1]);
+    assert!(a[0].memory_adjustment.is_some());
+    assert_eq!(
+        shapes.0,
+        [(a[0].partition.clone(), a[0].memory_adjustment)],
+        "admission sees what dispatch will run"
     );
 }
 
