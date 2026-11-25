@@ -421,7 +421,9 @@ Communication uses line-delimited JSON over a Unix socket at
 `<state_dir>/runtime/<job>.<attempt>.<step>/runtime.sock`.
 
 - **`StepdRequest`**: `Hello` (handshake with instance ID), `QueryState`,
-  `Start`, `SignalAllocation`, `Shutdown` (cancels before Start; after Start,
+  `Start`, `SignalAllocation`, `Shutdown { kill_wait_secs }` (the agent's kill wait;
+  `graceful_cancel` sends it, other senders omit it; it is optional on the wire and
+  an older supervisor ignores it; cancels before Start; after Start,
   triggers begin_teardown internally — SIGTERM to the step's task, falling back
   to the whole workload only while the task is not found).
 - **`StepdResponse`**: `Hello`, `State` (runtime snapshot), `Acknowledged`,

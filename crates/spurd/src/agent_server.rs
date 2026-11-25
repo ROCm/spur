@@ -11673,6 +11673,7 @@ impl AgentService {
                     if let Err(error) = crate::stepd::shutdown_allocation(
                         descriptor,
                         uuid::Uuid::new_v4().to_string(),
+                        None,
                     )
                     .await
                     {
@@ -11991,8 +11992,12 @@ impl AgentService {
         let release_wait =
             supervised.then(|| self.spawn_stepd_release_wait(job_id, run_attempt, kill_wait));
         for descriptor in &runtimes {
-            match crate::stepd::shutdown_allocation(descriptor, uuid::Uuid::new_v4().to_string())
-                .await
+            match crate::stepd::shutdown_allocation(
+                descriptor,
+                uuid::Uuid::new_v4().to_string(),
+                Some(kill_wait),
+            )
+            .await
             {
                 Ok(()) => {
                     // Timed from the signal, not after the job-level wait below, so a
@@ -24563,7 +24568,7 @@ mod tests {
         let requests = server.await.expect("runtime control server");
         assert!(matches!(
             requests.as_slice(),
-            [crate::stepd::StepdRequest::Shutdown,
+            [crate::stepd::StepdRequest::Shutdown { .. },
              crate::stepd::StepdRequest::SignalAllocation { signal }]
                 if *signal == nix::sys::signal::Signal::SIGKILL as i32
         ));
@@ -24688,7 +24693,7 @@ mod tests {
                     .write_all(format!("{acknowledgement}\n").as_bytes())
                     .await
                     .expect("acknowledge runtime request");
-                let stop = request == crate::stepd::StepdRequest::Shutdown;
+                let stop = matches!(request, crate::stepd::StepdRequest::Shutdown { .. });
                 received.push(request);
                 if stop {
                     return received;
@@ -24734,13 +24739,15 @@ mod tests {
         descriptor: &crate::stepd::StepdDescriptor,
         server: tokio::task::JoinHandle<Vec<crate::stepd::StepdRequest>>,
     ) -> Vec<crate::stepd::StepdRequest> {
-        crate::stepd::shutdown_allocation(descriptor, uuid::Uuid::new_v4().to_string())
+        crate::stepd::shutdown_allocation(descriptor, uuid::Uuid::new_v4().to_string(), None)
             .await
             .expect("stop the recording stepd");
         let mut received = server.await.expect("recording stepd");
         assert_eq!(
             received.pop(),
-            Some(crate::stepd::StepdRequest::Shutdown),
+            Some(crate::stepd::StepdRequest::Shutdown {
+                kill_wait_secs: None
+            }),
             "the recording ends on the test's own shutdown"
         );
         received
@@ -24828,6 +24835,26 @@ mod tests {
             finish_recording_stepd(&batch, batch_server).await,
             vec![sigterm_request()]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_cancel_sends_the_kill_wait() {
+        let _unbounded = crate::stepd::UnboundedRequests::new();
+        let svc = test_agent();
+        let dir = tempfile::tempdir().expect("socket directory");
+        let (batch, batch_server) =
+            register_recording_stepd(&svc, dir.path(), 913, 1, spur_core::step::STEP_BATCH).await;
+
+        svc.graceful_cancel(913, 1, std::time::Duration::from_secs(40))
+            .await;
+
+        assert_eq!(
+            batch_server.await.expect("recording stepd"),
+            vec![crate::stepd::StepdRequest::Shutdown {
+                kill_wait_secs: Some(40)
+            }]
+        );
+        drop(batch);
     }
 
     #[tokio::test(start_paused = true)]

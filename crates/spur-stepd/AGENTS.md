@@ -72,7 +72,7 @@ Request (spurd -> stepd):
   QueryState
   Start
   SignalAllocation { signal }
-  Shutdown
+  Shutdown { kill_wait_secs? }
 
 Response (stepd -> spurd):
   Hello { protocol_version, job_id, run_attempt, step_id }
@@ -156,6 +156,16 @@ After the workload exits:
 
 1. Read `memory.events` for OOM detection (sets `OOM_SIGNAL_FLAG`)
 2. Record `ExitObserved` obligation (before any cleanup)
+2a. A job-lifetime owner (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress
+   (a `Shutdown` arrived) holds here until no other step of the job attempt is
+   running (`hold_for_siblings`), still serving control. It grants a
+   `TeardownPhase::Cleanup` lease first, covering the bound (the stop's
+   `kill_wait_secs` + `SIBLING_KILL_MARGIN` (5 s), else `cleanup_timeout_secs`,
+   counted from the first `Shutdown`), and on expiry logs the leaves and tears
+   down over them. A numbered step, or an owner whose workload ended on its own,
+   never waits. Siblings are the populated `step_*` leaves of the job cgroup
+   (`cgroup_cleanup::populated_sibling_steps`), or, when the job has no cgroup on
+   the node, live sessions of the attempt with no recorded exit
 3. Run `TaskEpilog` hook as the job user inside the step cgroup
 4. Stop PMIx server if running
 5. Clean up cgroup (step cgroup, then job cgroup if this step owns the lifetime)
@@ -223,7 +233,7 @@ control socket. The supervisor translates them to the workload:
 4. On SIGKILL: additionally write `1` to `cgroup.kill` for atomic kernel-level
    kill (catches pid-reuse races)
 
-`Shutdown` triggers `begin_teardown()` internally, sending SIGTERM to the step's
+`Shutdown` triggers `begin_teardown(kill_wait)` internally, sending SIGTERM to the step's
 task (`routes_to_task`), with the whole-workload path only while the task is not
 found (`NotYet`).
 

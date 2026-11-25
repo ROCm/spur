@@ -326,7 +326,12 @@ obligation log (`obligations.jsonl`):
 1. `ExitObserved { exit_code, signal }` -- recorded before cleanup so a crash
    in the epilog does not erase the exit status. If the cgroup shows
    `oom_kill > 0`, the signal gets the `OOM_SIGNAL_FLAG` bit.
-2. TaskEpilog runs as the job user inside the (still-live) step cgroup.
+2. A job-lifetime owner being stopped waits for the job's other steps to end
+   (`hold_for_siblings`, under a `Cleanup` lease), up to the kill wait from
+   `Shutdown { kill_wait_secs }` plus `SIBLING_KILL_MARGIN` (5 s), so each
+   step keeps its own kill wait; nothing job-level runs, and the agent is not
+   notified, before that.
+2a. TaskEpilog runs as the job user inside the (still-live) step cgroup.
 3. Cgroup cleanup (`cleanup_cgroup` -- recursive SIGKILL + rmdir).
 4. Container rootfs cleanup.
 5. Job spool cleanup.
