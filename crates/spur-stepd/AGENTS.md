@@ -213,18 +213,19 @@ control socket. The supervisor translates them to the workload:
    (`Launcher`), resolved by `task_target::resolve_task_target`. `Stepd` caches
    only a `Found` task, starts resolving right after launch, and a signal waits
    for what is left of `TASK_RESOLVE_BUDGET` (2 s) without holding the `job`
-   lock. A task not found in time (`NotYet`) falls through to 2-3 for that signal
+   lock. A task not found in time (`NotYet`) takes steps 2-3 for that signal
    and is looked for again by the next; a launcher that exited (`LauncherGone`)
    makes the signal a no-op.
-2. KILL/STOP/CONT: try cgroup-wide signal via `cgroup.procs` enumeration
+2. Otherwise (KILL/STOP/CONT, or a task not found in time): try cgroup-wide signal via `cgroup.procs` enumeration
    (reaches descendants outside the process group)
 3. If cgroup signal reached nobody: fall back to `RunningJob::signal_workload`
    (process-group `kill`; behind a launcher, its descendants)
 4. On SIGKILL: additionally write `1` to `cgroup.kill` for atomic kernel-level
    kill (catches pid-reuse races)
 
-`Shutdown` triggers `begin_teardown()` internally, sending SIGTERM via the
-same cgroup-first path.
+`Shutdown` triggers `begin_teardown()` internally, sending SIGTERM to the step's
+task (`routes_to_task`), with the whole-workload path only while the task is not
+found (`NotYet`).
 
 Both go through `executor::deliver_signal`, which applies the launcher rule in
 `crates/spurd/AGENTS.md` (Job execution). The supervisor decides it from its own

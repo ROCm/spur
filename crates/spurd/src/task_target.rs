@@ -111,7 +111,7 @@ pub(crate) async fn resolve_task_target(
 
 /// The supervisor's own child cannot be reused while it is unreaped, so only a
 /// process that is gone can fail to be captured.
-fn workload_target(pid: i32) -> TaskResolution {
+pub(crate) fn workload_target(pid: i32) -> TaskResolution {
     match TaskTarget::capture(pid, || true) {
         Some(target) => TaskResolution::Found(target),
         None => TaskResolution::LauncherGone,
@@ -119,9 +119,22 @@ fn workload_target(pid: i32) -> TaskResolution {
 }
 
 async fn launcher_child(launcher: i32, budget: Duration) -> TaskResolution {
+    match start_ticks(launcher) {
+        Some(ticks) => resolve_launcher_child(launcher, ticks, budget).await,
+        None => TaskResolution::LauncherGone,
+    }
+}
+
+/// `launcher_ticks` pins the launcher: once its pid is reused, the children
+/// listed under it are someone else's.
+async fn resolve_launcher_child(
+    launcher: i32,
+    launcher_ticks: u64,
+    budget: Duration,
+) -> TaskResolution {
     let deadline = Instant::now() + budget;
     loop {
-        if let Some(resolution) = try_launcher_child(launcher) {
+        if let Some(resolution) = try_launcher_child(launcher, launcher_ticks) {
             return resolution;
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -132,9 +145,15 @@ async fn launcher_child(launcher: i32, budget: Duration) -> TaskResolution {
     }
 }
 
-fn try_launcher_child(launcher: i32) -> Option<TaskResolution> {
+fn try_launcher_child(launcher: i32, launcher_ticks: u64) -> Option<TaskResolution> {
+    let is_launcher = || start_ticks(launcher) == Some(launcher_ticks);
+    if !is_launcher() {
+        return Some(TaskResolution::LauncherGone);
+    }
     if let [child] = get_child_pids(launcher)[..] {
-        let target = TaskTarget::capture(child, || get_child_pids(launcher).contains(&child));
+        let target = TaskTarget::capture(child, || {
+            is_launcher() && get_child_pids(launcher).contains(&child)
+        });
         return target.map(TaskResolution::Found);
     }
     is_gone_or_zombie(launcher).then_some(TaskResolution::LauncherGone)
@@ -171,7 +190,7 @@ pub(crate) mod tree {
     /// Delivered after every signal under test: a lower-numbered signal pending
     /// on the same process is handled first, so seeing this one recorded means
     /// the earlier ones have been.
-    pub(crate) const BARRIER: c_int = libc::SIGWINCH;
+    const BARRIER: c_int = libc::SIGWINCH;
 
     fn append_record(first: i32, second: i32) {
         let entry = [first, second];
@@ -437,7 +456,7 @@ mod tests {
 
     use nix::sys::signal::Signal;
 
-    use super::tree::{Shape, Tree, BARRIER};
+    use super::tree::{Shape, Tree};
     use super::*;
     use crate::executor::{deliver_signal, RunningJob};
 
@@ -736,18 +755,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_launcher_whose_pid_was_reused_captures_nothing() {
+        let tree = Tree::spawn(Shape::full());
+        let _task = tree.task();
+        let real_ticks = crate::stepd::process_start_ticks(tree.launcher as u32).expect("ticks");
+
+        let resolution = resolve_launcher_child(
+            tree.launcher,
+            real_ticks + 1,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+
+        assert!(matches!(resolution, TaskResolution::LauncherGone));
+    }
+
+    #[tokio::test]
     async fn a_target_with_a_pidfd_reaches_its_process() {
         let tree = Tree::spawn(Shape::full().without_grandchild());
         let task = tree.task();
         let target = found(resolve(&tree).await);
-        assert!(target.pidfd.is_some() || cfg!(not(target_os = "linux")));
+        assert!(target.pidfd.is_some());
 
         target
             .signal(Signal::SIGUSR1)
             .expect("signal through the pidfd");
 
         tree.wait_for(task, USR1, 1);
-        let _ = BARRIER;
     }
 
     #[tokio::test]

@@ -29308,6 +29308,13 @@ mod tests {
         assert!(STEP_CANCEL_TIMINGS.supervisor_wait < STEP_CANCEL_TIMINGS.escalation);
     }
 
+    // A supervisor that waits longer than the agent for a launcher's task would
+    // be given up on and signalled around while it still delivers afterwards.
+    #[test]
+    fn the_supervisor_resolves_a_task_within_the_agents_wait() {
+        assert!(crate::task_target::TASK_RESOLVE_BUDGET < STEP_CANCEL_TIMINGS.supervisor_wait);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_cancel_that_arrived_during_launch_escalates_without_waiting_on_the_supervisor() {
         let _unbounded = crate::stepd::UnboundedRequests::new();

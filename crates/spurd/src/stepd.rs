@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::executor::RunningJob;
 use crate::task_target::{
-    resolve_task_target, routes_to_task, TaskResolution, TASK_RESOLVE_BUDGET,
+    resolve_task_target, routes_to_task, workload_target, TaskResolution, TASK_RESOLVE_BUDGET,
 };
 use crate::teardown_lease::{self, TeardownLease, TeardownPhase};
 
@@ -791,8 +791,8 @@ pub struct Stepd {
     launch_gate: Mutex<()>,
     pty_handoff: std::sync::OnceLock<Arc<PtyHandoff>>,
     /// Only ever `Found`: a task not found in time is looked for again by the
-    /// next signal. Held across the wait for a launcher's fork, so nothing that
-    /// `poll_completion` needs may be taken under it.
+    /// next signal. Held across the wait for a launcher's fork; `job` is never
+    /// held across that wait. Lock order: `task`, `job`, `cgroup_path`.
     task: Mutex<Option<TaskResolution>>,
     launched_at: std::time::Instant,
     task_budget: std::time::Duration,
@@ -860,8 +860,17 @@ impl Stepd {
         if cached.is_some() {
             return None;
         }
-        let pid = self.job.lock().await.live_pid()?;
-        match resolve_task_target(pid, self.tracked, self.remaining_task_budget()).await {
+        let job = self.job.lock().await;
+        let pid = job.live_pid()?;
+        let resolution = match self.tracked {
+            // Resolved under the guard: the unreaped child cannot be reused.
+            crate::executor::TrackedProcess::Workload => workload_target(pid),
+            crate::executor::TrackedProcess::Launcher => {
+                drop(job);
+                resolve_task_target(pid, self.tracked, self.remaining_task_budget()).await
+            }
+        };
+        match resolution {
             found @ TaskResolution::Found(_) => {
                 *cached = Some(found);
                 None
@@ -5189,6 +5198,7 @@ mod tests {
         let cgroup = tempfile::tempdir().expect("tempdir");
         let mut side_child = tokio::process::Command::new("sleep")
             .arg("30")
+            .kill_on_drop(true)
             .spawn()
             .expect("spawn side child");
         let side_pid = side_child.id().expect("side child pid") as i32;
@@ -5234,6 +5244,7 @@ mod tests {
         let cgroup = tempfile::tempdir().expect("tempdir");
         let mut side_child = tokio::process::Command::new("sleep")
             .arg("30")
+            .kill_on_drop(true)
             .spawn()
             .expect("spawn side child");
         let side_pid = side_child.id().expect("side child pid");
@@ -5255,12 +5266,15 @@ mod tests {
             .expect("send SIGTERM");
 
         let mut job = session.job.lock().await;
-        let status = loop {
-            if let Ok(Some(status)) = job.try_wait() {
-                break status;
+        let mut status = None;
+        for _ in 0..400 {
+            status = job.try_wait().ok().flatten();
+            if status.is_some() {
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        };
+        }
+        let status = status.expect("the tracked process ends");
         assert_eq!(status.1, libc::SIGTERM, "the tracked process got the TERM");
         assert!(
             side_child.try_wait().expect("poll side child").is_none(),
@@ -5545,12 +5559,13 @@ mod tests {
 
         tree.release();
         let task = tree.task();
+        let grandchild = tree.grandchild();
         session.signal(libc::SIGUSR1).await.expect("later signal");
 
         tree.wait_for(task, libc::SIGUSR1, 1);
-        tree.settle(tree.grandchild());
+        tree.settle(grandchild);
         tree.settle(tree.launcher);
-        assert_eq!(tree.count(tree.grandchild(), libc::SIGUSR1), 0);
+        assert_eq!(tree.count(grandchild, libc::SIGUSR1), 0);
         assert_eq!(tree.count(tree.launcher, libc::SIGUSR1), 0);
     }
 
@@ -5742,7 +5757,11 @@ mod tests {
     #[tokio::test]
     async fn suspend_and_resume_through_a_launcher_that_mirrors_stops_leave_the_step_running() {
         use nix::sys::signal::Signal;
-        for with_cgroup in [false, true] {
+        // With the task already resolved, STOP and CONT must still take the
+        // whole-workload path.
+        for (with_cgroup, task_cached) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let cgroup = tempfile::tempdir().expect("tempdir");
             let mut stand_in = NsenterStandIn::spawn(
                 "trap \"exit 7\" USR1; echo ready $$; while :; do sleep 0.05; done",
@@ -5758,6 +5777,11 @@ mod tests {
                 spur_core::step::STEP_BATCH,
             )
             .tracking(crate::executor::TrackedProcess::Launcher);
+            if task_cached {
+                let mut cached = session.task.lock().await;
+                assert!(session.resolve_into(&mut cached).await.is_none());
+                assert!(cached.is_some(), "the task is resolved");
+            }
             if with_cgroup {
                 std::fs::write(
                     cgroup.path().join("cgroup.procs"),
@@ -5784,7 +5808,7 @@ mod tests {
             assert_ne!(
                 stand_in.launcher_state(),
                 'T',
-                "the launcher must be resumed or it never resumes its child (cgroup: {with_cgroup})"
+                "the launcher must be resumed or it never resumes its child (cgroup: {with_cgroup}, task cached: {task_cached})"
             );
             session
                 .signal(Signal::SIGUSR1 as i32)

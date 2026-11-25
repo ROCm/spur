@@ -422,7 +422,8 @@ Communication uses line-delimited JSON over a Unix socket at
 
 - **`StepdRequest`**: `Hello` (handshake with instance ID), `QueryState`,
   `Start`, `SignalAllocation`, `Shutdown` (cancels before Start; after Start,
-  triggers begin_teardown internally — cgroup-first SIGTERM).
+  triggers begin_teardown internally — SIGTERM to the step's task, falling back
+  to the whole workload only while the task is not found).
 - **`StepdResponse`**: `Hello`, `State` (runtime snapshot), `Acknowledged`,
   `Rejected`.
 - **`AgentNotification`**: sent over the *agent* socket
@@ -665,21 +666,20 @@ metrics).
   launcher whether or not `spurd` is root (`TrackedProcess::of_launch`, derived
   from the launch config). A launcher dies on signals it has no handler for, so
   the supervisor would report the step finished while the workload still runs.
-  `executor::deliver_signal` and `RunningJob::signal_workload` therefore deliver
-  every signal except KILL to the cgroup's members minus the launcher's pid, or
-  without a cgroup to the launcher's descendants (children of every thread, not
-  only the main one) plus, when it leads a process group (a container's waiting
-  parent does not), the rest of that group, instead of signalling the group,
-  which takes the launcher with it.
-  Only KILL, STOP and CONT take that whole-workload path. Every other signal
-  goes to the step's task alone (`task_target::routes_to_task`): the tracked
-  process, or the launcher's single child, resolved by `resolve_task_target`
-  and held by `Stepd` once found (`TaskTarget`, a pidfd or a start-ticks-checked
-  `kill`). The task is the user's program or a generated wrapper that forwards to
-  its ranks. If a launcher has not forked within `TASK_RESOLVE_BUDGET` (2 s) the
-  signal takes the whole-workload path, and the next one looks again; a launcher
-  that exited makes it a no-op. Callers without a supervisor (the agent's direct
-  fallbacks, test-only legacy launch) pass no task and deliver to the whole tree.
+  `executor::deliver_signal` and `RunningJob::signal_workload` therefore never
+  signal the group. KILL, STOP and CONT go to the cgroup's members minus the
+  launcher's pid, or without a cgroup to the launcher's descendants (children of
+  every thread, not only the main one) plus, when it leads a process group (a
+  container's waiting parent does not), the rest of that group. Every other
+  signal goes to the step's task alone (`task_target::routes_to_task`): the
+  tracked process, or the launcher's single child, resolved by
+  `resolve_task_target` and held by `Stepd` once found (`TaskTarget`, a pidfd or a
+  start-ticks-checked `kill`). The task is the user's program or a generated
+  wrapper that forwards to its ranks. If a launcher has not forked within
+  `TASK_RESOLVE_BUDGET` (2 s) the signal takes the whole-workload path, and the
+  next one looks again; a launcher that exited makes it a no-op. Callers without
+  a supervisor (the agent's direct fallbacks, test-only legacy launch) pass no
+  task and deliver to the whole tree.
   Whether the launcher gets the signal too is per signal
   (`TrackedProcess::spares_launcher`):
   - SIGKILL reaches it first, so it cannot relay the dying workload's status as
