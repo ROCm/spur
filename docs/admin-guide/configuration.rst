@@ -648,8 +648,8 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        preemption, idle-fill reclaim, reservation end, stopping the other nodes
        of a job whose batch script has exited, and other graceful stops.
        Ends early once the job's processes exit. Valid ``0``-``65533``; values
-       below 5 act as 5. Keep ``complete_wait_secs`` above the floor described
-       there, or a healthy node still being killed, cleaned up, or in its
+       below 5 act as 5. Keep ``complete_wait_secs`` above its floor, described
+       in that row, or a healthy node still being killed, cleaned up, or in its
        epilog is drained when the job is force-finished.
        Known issue: a requeued job (requeue-mode preemption,
        ``scontrol requeue``) frees its nodes at once, while the old run is

@@ -407,6 +407,6 @@ root (`root-spurd`), by overriding the `agent_as_root` fixture. Only the root ru
   `scancel` or at the time limit, and the job ends `CANCELLED` or `TIMEOUT` once it is over.
 
 `test_inactive_limit.py`: `test_a_live_salloc_survives_a_controller_restart_under_native_auth`
-predates this work. The class `TestInactiveLimitKillWait` adds two tests,
-`test_inactive_limit_warns_then_times_out` and `test_inactive_limit_reconnect_does_not_save_the_job`,
-which expect the job to reach `CG` and spend the timeout wait there while its step ignores SIGTERM.
+predates this work. The class `TestInactiveLimitKillWait` adds `test_inactive_limit_warns_then_times_out` and
+`test_inactive_limit_reconnect_does_not_save_the_job`: a job whose step ignores SIGTERM is expected
+to reach `CG`, spend the timeout wait there, and end `TO`.

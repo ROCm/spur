@@ -1220,40 +1220,48 @@ ignores it.
 Signals reach a step's task, not every process (behavior change)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-As in Slurm, a signal other than SIGKILL, SIGSTOP and SIGCONT is now delivered
-only to a step's task processes: each program ``srun`` launched, and the batch
+A signal other than SIGKILL, SIGSTOP and SIGCONT is now delivered
+only to a step's task processes, as Slurm does with ``proctrack/cgroup``: each program ``srun`` launched, and the batch
 script for the batch step. Processes a task starts itself no longer receive it
 unless the task forwards it. SIGKILL, SIGSTOP and SIGCONT still reach every
 process of the step. The signal also no longer goes to the *namespace launcher*,
 the ``unshare``, ``nsenter`` or container parent that a batch script or ``srun``
 step has on agents running as root, and every container job or step has on any
 agent, so a launcher that died on SIGTERM no longer ends a step whose workload
-runs on. See
-:ref:`which processes a stop signals <stop-signal-scope>` for the full rule.
+runs on. See :ref:`which processes a stop signals <stop-signal-scope>` for the
+full rule.
 
 - **A program the batch script runs directly gets only the SIGKILL.** On a time
   limit or ``scancel`` it receives no SIGTERM, and neither do a rank's own
-  children. Launch it with ``srun`` or ``exec``, or add a ``trap`` that forwards
-  the signal. The ``srun`` client inside a batch script is no longer signalled by
+  children. Launch it with ``srun``, or run it in the background and forward the
+  signal from a ``trap`` that is followed by ``wait`` (bash runs a trap only after
+  a foreground command returns, so a ``trap`` before a foreground program
+  forwards nothing); the working pattern is in
+  :ref:`which processes a stop signals <stop-signal-scope>`. With ``exec``, the
+  program must handle SIGTERM itself on root agents and in containers. The ``srun`` client inside a batch script is no longer signalled by
   a job stop, so a foreground ``srun`` keeps waiting and its step keeps its kill
   wait.
-- **On agents running as root, a batch script with no ``trap`` ignores
-  SIGTERM.** The script is PID 1 of the job's PID namespace, so a job with no
-  ``srun`` steps and no ``trap`` runs until the SIGKILL at the end of the kill
-  wait: ``scancel`` or a time limit of such a job now takes the full wait.
+- **On agents running as root, and in container jobs on any agent, a batch
+  script with no ``trap`` ignores SIGTERM** and carries on with its next command
+  until it ends or the SIGKILL arrives. The script is PID 1 of its PID namespace, so a
+  job with no ``srun`` steps and no ``trap`` runs until the SIGKILL at the end of
+  the kill wait: ``scancel`` or a time limit of such a job now takes the full
+  wait.
 - **A step that traps SIGTERM keeps its grace and kill wait.** This now holds
   for steps with several tasks per node, labelled output (``srun -l``) and
   ``--mpi``: the generated wrapper forwards SIGTERM, SIGINT, SIGHUP, SIGQUIT,
   SIGUSR1 and SIGUSR2 to every rank and waits for all of them, and labelled
   output survives a stop. A failed rank now fails its step: the step exits with
-  the highest rank status (``128+N`` for a rank killed by signal N). A signal that
-  reaches a rank at the instant it starts can end that rank or be lost.
+  the highest rank status (``128+N`` for a rank killed by signal N). Each rank is
+  signalled once per signal the wrapper receives, except that a signal arriving as
+  a rank starts can end that rank or be lost.
 - **A stop waits for the node's steps.** During a stop with a kill wait, a node
   keeps each step's full wait even when the job's own process there ends first
   (the placeholder on a ``batch-host`` job's other nodes, a batch script that
-  exits on SIGTERM, a standalone ``srun`` or ``salloc`` allocation). The job's
-  supervisor waits for the node's steps for up to the kill wait plus 5 seconds,
-  so a job can stay ``COMPLETING`` for up to the kill wait, and a preemptor
+  exits on SIGTERM, a standalone ``srun`` or ``salloc`` allocation) in a job
+  without ``--container-image``. The job's supervisor waits for the node's steps
+  for up to the kill wait plus 5 seconds, so a job can stay ``COMPLETING`` for up
+  to the kill wait plus 5 seconds, plus cleanup and the epilog, and a preemptor
   starts later. An idle allocation reaped for inactivity now ends ``TIMEOUT``
   after its steps exit, not within a moment of the SIGTERM.
 - **The default ``complete_wait_secs`` floor is 226.** The floor now includes
@@ -1269,8 +1277,8 @@ runs on. See
   in it (every node of a batch job: the script under ``all-nodes``, the
   placeholder under ``batch-host``); there it is not PID 1, so a SIGTERM it does
   not trap ends it as usual. A step creates a container of its own, with its
-  command as PID 1, only in an allocation with no job container, such as a
-  standalone ``srun`` or ``salloc`` with ``--container-image``.
+  command as PID 1, only where the job has no container process: the nodes of a
+  standalone ``srun`` or ``salloc`` allocation, or a job without an image.
 - **The fix needs upgraded agents.** A job or ``srun`` step launched before its
   node's agent was upgraded keeps the old behavior until it ends, because its
   supervisor keeps running through the upgrade. A step launched after the upgrade
@@ -1279,19 +1287,29 @@ runs on. See
 
 Known limits that remain, all on the kill-wait and grace paths:
 
+- In a job with ``--container-image``, steps share the job's PID namespace on every
+  node, on any agent, and end when the job's process there exits. On a
+  ``batch-host`` job's other nodes that process is the placeholder, which exits at
+  the stop's first SIGTERM, so those steps get no kill wait.
 - On agents running as root, steps on the node that runs the batch script end when
   the script exits, because they share its PID namespace, so they lose the rest of
   their kill wait if the script exits first.
-- On agents running as root, a single-task step with no SIGTERM handler that runs
-  outside the job's namespace (the other nodes of a ``batch-host`` job, a
-  standalone ``srun``) is PID 1 and ignores SIGTERM until the SIGKILL.
+- On agents running as root, and in containers on any agent, a single-task step
+  with no SIGTERM handler that runs as PID 1 ignores SIGTERM until the SIGKILL.
+  This covers the other nodes of a ``batch-host`` job, a standalone ``srun`` and
+  the steps of an ``salloc`` allocation.
 - A freshly created container's command is PID 1 and, without a SIGTERM handler,
   runs until the SIGKILL.
 - With cgroups, ``scontrol suspend`` stops a snapshot of the step's processes, so a
   process in the middle of ``fork`` can escape a suspend.
 - The ``scancel -b`` and ``--full`` signal scopes are not supported.
-- On agents running as root, a signal sent in the first moments of a step, before
-  its program has started, can be dropped.
+- On agents running as root and in containers, a signal sent in the first moments
+  of a step, before its program has started, can be dropped.
+- ``scancel -s`` with a signal is a signal, not a stop: it goes to every step's
+  supervisor on the job's nodes, the batch step included, with no kill wait and no
+  waiting for steps.
+- Whether a rank without a SIGQUIT handler ends on a SIGQUIT forwarded by a
+  generated wrapper is not defined.
 
 Preemption handoff
 ~~~~~~~~~~~~~~~~~~

@@ -490,8 +490,9 @@ ranks, drains the label filters, and exits with the highest rank status (`128+N`
 for a rank killed by signal N). An unlabelled single rank and the `mpirun` driver
 `exec` their program instead, unless the wrapper is PID 1 of its PID namespace,
 where it stays and forwards because an exec'd PID 1 drops unhandled signals.
-`bash` starts background ranks with QUIT ignored, so a rank without a QUIT
-handler ignores the forwarded one.
+A signal forwarded to a rank in the instant it starts can end the rank or be
+lost; whether a rank without a QUIT handler ends on a forwarded QUIT is not
+defined (`bash` starts background children with QUIT ignored).
 
 ---
 

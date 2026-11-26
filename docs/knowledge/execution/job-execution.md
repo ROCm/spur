@@ -336,8 +336,9 @@ obligation log (`obligations.jsonl`):
    `kill_wait + SIBLING_KILL_MARGIN_SECS + cleanup_timeout_secs + epilog ceiling`
    (`SlurmConfig::complete_wait_floor_secs`, which `scheduler.complete_wait_secs`
    should exceed); with an unknown kill wait the hold and the cleanup share one
-   `cleanup_timeout_secs`, so it is `cleanup_timeout_secs + MIN_REAP_BUDGET_SECS +
-   epilog ceiling`.
+   `cleanup_timeout_secs`, so it is `kill_wait + cleanup_timeout_secs + epilog ceiling`
+   (`Stepd::reap_budget_secs` gives the cleanup what the hold left of the
+   timeout, at least `MIN_REAP_BUDGET_SECS`).
 3. TaskEpilog runs as the job user inside the (still-live) step cgroup.
 4. Cgroup cleanup (`cleanup_cgroup` -- recursive SIGKILL + rmdir).
 5. Container rootfs cleanup.
