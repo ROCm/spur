@@ -546,6 +546,10 @@ async fn process_assignment_inner(
             return false;
         }
     }
+    if let Err(refusal) = crate::container_mounts::require_tmpfs_support(&spec, &placement_nodes) {
+        refuse_run_placement(&cluster, &job, refusal);
+        return false;
+    }
 
     if let Some(refusal) = cluster_job_start_refusal(&cluster, &spec, &placement_nodes, |user| {
         crate::k8s_submit::lookup_owner_groups(&user)
