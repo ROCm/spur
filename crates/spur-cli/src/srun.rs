@@ -3659,6 +3659,21 @@ mod tests {
     }
 
     #[test]
+    fn build_srun_job_spec_sends_consistent_launch_flags() {
+        for argv in [&["srun", "hostname"][..], &["srun", "--pty", "bash"][..]] {
+            let args = SrunArgs::parse_from(argv);
+            let io = resolve_io_paths(&args);
+            let spec =
+                build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+            assert_eq!(
+                spur_core::launch_kind::LaunchFlags::from(&spec).contradiction(),
+                None,
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
     fn build_srun_job_spec_sets_srun_job_and_command_script() {
         let args =
             SrunArgs::try_parse_from(["srun", "-N", "2", "-n", "4", "hostname"]).expect("parse");

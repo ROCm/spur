@@ -25606,16 +25606,19 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
 
-        // Each of the three non-batch markers must be rejected (the check runs
-        // before the state match, so a Pending allocation is enough to exercise
-        // it). srun/salloc/--pty have no batch script to re-run.
+        // Each allocation kind must be rejected (the check runs before the state
+        // match, so a Pending allocation is enough to exercise it). srun/salloc/--pty
+        // have no batch script to re-run.
         for (name, apply) in [
             (
                 "srun",
                 (|s: &mut JobSpec| s.srun_job = true) as fn(&mut JobSpec),
             ),
             ("interactive", |s: &mut JobSpec| s.interactive = true),
-            ("pty", |s: &mut JobSpec| s.pty = true),
+            ("srun-pty", |s: &mut JobSpec| {
+                s.srun_job = true;
+                s.pty = true;
+            }),
         ] {
             let mut spec = basic_spec(name);
             apply(&mut spec);
@@ -50079,7 +50082,7 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 4, 8000);
-        let mut spec = srun_pty_spec("salloc-like");
+        let mut spec = basic_spec("salloc");
         spec.interactive = true;
         let id = submit_and_wait(&cm, spec);
         start_pty_job(&cm, id, &["n1"], 1);

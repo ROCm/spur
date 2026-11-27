@@ -350,7 +350,7 @@ message JobSpec {
   bool hold = 62;
   string comment = 63;
   string wckey = 64;
-  bool interactive = 65;  // salloc interactive allocation
+  bool interactive = 65;  // salloc interactive allocation; SubmitJob rejects it with srun_job
 
   // Kubernetes pod options
   bool host_network = 66;          // Enable host networking (RDMA/NCCL)
@@ -375,7 +375,7 @@ message JobSpec {
   // the user command runs as a job step after nodes are registered.
   bool srun_job = 82;
 
-  // Interactive PTY session (srun --pty)
+  // Interactive PTY session (srun --pty); SubmitJob rejects it without srun_job
   bool pty = 83;
   WindowSize initial_winsize = 84;
 

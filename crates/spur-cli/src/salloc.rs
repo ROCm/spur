@@ -667,6 +667,15 @@ mod tests {
     }
 
     #[test]
+    fn build_salloc_job_spec_sends_consistent_launch_flags() {
+        let spec = spec_from(&SallocArgs::parse_from(["salloc"]), "salloc").expect("spec");
+        assert_eq!(
+            spur_core::launch_kind::LaunchFlags::from(&spec).contradiction(),
+            None
+        );
+    }
+
+    #[test]
     fn build_salloc_job_spec_carries_the_submission_dir_and_environment() {
         let args = SallocArgs::parse_from(["salloc"]);
         let submission = Submission {

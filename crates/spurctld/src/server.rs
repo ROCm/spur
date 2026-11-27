@@ -2176,6 +2176,9 @@ impl SlurmController for ControllerService {
             .spec
             .ok_or_else(|| Status::invalid_argument("missing job spec"))?;
 
+        if let Some(reason) = spur_core::launch_kind::LaunchFlags::from(&spec).contradiction() {
+            return Err(Status::invalid_argument(reason.to_string()));
+        }
         if !spec.srun_job && !spec.interactive && spec.script.is_empty() && spec.argv.is_empty() {
             return Err(Status::invalid_argument("job script or argv is required"));
         }
@@ -8650,6 +8653,24 @@ mod tests {
         }
     }
 
+    fn launch_flags_spec(
+        interactive: bool,
+        srun_job: bool,
+        pty: bool,
+    ) -> spur_proto::proto::JobSpec {
+        spur_proto::proto::JobSpec {
+            name: "launch-flags".into(),
+            user: "testuser".into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            script: "#!/bin/bash\nsleep infinity\n".into(),
+            interactive,
+            srun_job,
+            pty,
+            ..Default::default()
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_denied_for_plain_user() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -8879,6 +8900,60 @@ mod tests {
         svc.submit_job(identity_request("alice", spec))
             .await
             .expect("a plain user may submit an ordinary job");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_job_rejects_salloc_and_srun_together() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(launch_flags_spec(true, true, false)),
+            }))
+            .await
+            .expect_err("a job cannot be both a salloc and an srun allocation");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "interactive and srun_job cannot both be set"
+        );
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_job_rejects_a_pty_without_srun() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(launch_flags_spec(false, false, true)),
+            }))
+            .await
+            .expect_err("a pty belongs only to a standalone srun");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(status.message(), "pty requires srun_job");
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_job_accepts_srun_with_a_pty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+
+        let response = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(launch_flags_spec(false, true, true)),
+            }))
+            .await
+            .expect("srun --pty must be admitted")
+            .into_inner();
+        let job = service
+            .cluster
+            .get_job(response.job_id)
+            .expect("submitted job must be stored");
+        assert!(job.spec.srun_job && job.spec.pty);
     }
 
     #[test]

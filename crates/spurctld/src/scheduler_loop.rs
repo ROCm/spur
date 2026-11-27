@@ -12256,7 +12256,6 @@ pub(crate) mod tests {
 
             let mut spec = batch_spec("pure-interactive", 1);
             spec.srun_job = true;
-            spec.interactive = true;
             let job_id = submit_and_wait(&cm, spec);
 
             let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;

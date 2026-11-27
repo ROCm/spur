@@ -1376,6 +1376,20 @@ mod tests {
     }
 
     #[test]
+    fn build_sbatch_job_spec_sends_consistent_launch_flags() {
+        let argv = ["sbatch", "--wrap", "hostname"].map(String::from);
+        let args = resolve_sbatch_args(&[], &argv).expect("args");
+        let spec = build_sbatch_job_spec_from(args, None, "sbatch --wrap hostname", true, || {
+            Err(std::io::Error::other("a test must not read stdin"))
+        })
+        .expect("spec");
+        assert_eq!(
+            spur_core::launch_kind::LaunchFlags::from(&spec).contradiction(),
+            None
+        );
+    }
+
+    #[test]
     fn build_sbatch_job_spec_carries_the_script_placement() {
         let placed = [
             "sbatch",
