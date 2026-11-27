@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
 
 use crate::burst_buffer::BbStageState;
+use crate::launch_kind::LaunchKind;
 use crate::resource::ResourceAllocations;
 
 /// Unique job identifier assigned by the controller.
@@ -929,7 +930,7 @@ impl JobSpec {
     /// A batch submission (sbatch, FFI, REST). srun and salloc synthesize a
     /// script too, so its presence alone does not make one.
     pub fn is_batch(&self) -> bool {
-        self.script.is_some() && !self.srun_job && !self.interactive
+        self.launch_kind() == LaunchKind::Batch
     }
 
     /// Node count to actually allocate: `min(num_nodes, num_tasks)`, since a
@@ -969,10 +970,8 @@ impl JobSpec {
         by_task.max(by_gpu).max(by_node)
     }
 
-    /// A batch job. The K8s operator's virtual agents launch only SpurJobs, which
-    /// carry no script, so only native nodes can run one.
     pub fn needs_native_nodes(&self) -> bool {
-        self.is_batch()
+        self.launch_kind().needs_native_nodes()
     }
 
     /// Whether this job's nodes must honor its placement rather than read it off
