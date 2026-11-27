@@ -29,6 +29,10 @@ Shared types for every other crate. General WAL schema rules are in root
 - `Job::script_placement()` falls back to the `auto` text scan when `resolved_placement` is unset (a run dispatched before placements were recorded), matching what agents without the `script-placement` capability do. `Job::clear_placement` clears it with the rest of the placement.
 - `JobSpec.k8s` (`K8sJobSpec`) marks a job as a Kubernetes cluster. `K8sJobSpec::validate(num_nodes)` is the one rule set (DNS-label name, control planes 1/3/5, not above the node count); callers must invoke it at submit, the type does not enforce it on deserialize.
 
+## Launch kind
+
+- `LaunchFlags` reads a `LaunchKind` from both the core and the proto `JobSpec`, because the controller holds the stored spec while an agent sees only the spec it was dispatched. Both `From` impls must read every flag that changes how a job launches, so equivalent specs get the same kind; `a_proto_spec_classifies_like_the_spec_it_is_stored_as` checks this for every combination of the flags they read. A dispatched spec is not always equivalent to the stored one: srun's fallback dispatch clears `srun_job`, so the spec it sends classifies as `Batch`.
+
 ## Node state pitfalls
 
 - `Draining -> Drain` is driven by `update_state_from_alloc()` when the last allocation is released, not by `NodeState::transition()`. `update_state_from_alloc()` leaves admin hold states untouched except `Draining -> Drain`.
