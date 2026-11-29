@@ -198,6 +198,13 @@ pub enum WalOperation {
         job_id: JobId,
         exclude: Option<String>,
     },
+    /// Lower a pending or running job's time limit to the `MaxWall` now governing
+    /// it. Applied only to a job whose limit came from a `MaxWall` (or is unset) and
+    /// only when it shortens the limit, so replay reaches the same answer.
+    JobTimeLimitChange {
+        job_id: JobId,
+        time_limit_secs: i64,
+    },
     /// Back off a job that failed dispatch before ever leaving Pending, where
     /// `JobStateChange`'s transition-gated backoff can't apply. NoOp on replay
     /// if the job has since left Pending.
@@ -740,6 +747,7 @@ impl WalOperation {
             | Self::JobStepCreate { .. }
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
+            | Self::JobTimeLimitChange { .. }
             | Self::JobDispatchBackoff { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
@@ -792,6 +800,7 @@ impl WalOperation {
             | Self::JobStepCreate { .. }
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
+            | Self::JobTimeLimitChange { .. }
             | Self::JobDispatchBackoff { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
@@ -881,6 +890,27 @@ mod job_state_change_wal_tests {
         assert!(matches!(
             back,
             WalOperation::JobExcludeUpdate { job_id: 7, exclude: Some(ref e) } if e == "n[1-2]"
+        ));
+    }
+
+    #[test]
+    fn job_time_limit_change_has_a_frozen_wire_form() {
+        let op = WalOperation::JobTimeLimitChange {
+            job_id: 7,
+            time_limit_secs: 3600,
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            json,
+            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600}}"#
+        );
+        let back: WalOperation = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            WalOperation::JobTimeLimitChange {
+                job_id: 7,
+                time_limit_secs: 3600
+            }
         ));
     }
 

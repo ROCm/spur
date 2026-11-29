@@ -4116,6 +4116,12 @@ async fn enforce_time_limits(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>
 
         let now = Utc::now();
 
+        if cluster.config().scheduler.reapply_max_wall {
+            if let Err(e) = cluster.reapply_max_wall() {
+                warn!(error = %e, "failed to re-apply MaxWall to existing jobs");
+            }
+        }
+
         // Deadline enforcement: mark pending jobs whose deadline has passed
         {
             let pending = cluster.get_jobs(&JobFilter {

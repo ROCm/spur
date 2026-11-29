@@ -614,6 +614,17 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        expecting an effect will now see that effect. A job the partitions leave
        unbounded still takes its QOS or association ``MaxWall`` when one is set —
        see :ref:`maxwall-default`.
+   * - ``reapply_max_wall``
+     - boolean
+     - ``false``
+     - Live
+     - Lower the time limit of a pending or running job to the smallest
+       ``MaxWall`` (QOS, association or partition QOS) now governing it, when that
+       is shorter than the limit it has, so a changed cap reaches jobs already
+       submitted. Applies only to a limit a ``MaxWall`` supplied at submit or a
+       job with no limit; a ``-t`` or ``scontrol update`` limit is left alone, and
+       a limit is never lengthened. Off by default because it can end a running
+       job at once. See :ref:`reapply-max-wall`.
    * - ``enforce_part_limits``
      - string
      - ``NO``
