@@ -824,8 +824,8 @@ the smallest is what it inherits. A job that may run in several partitions takes
 the smallest partition QOS ``maxwall`` among them.
 
 The limit is filled in at submit, so ``squeue`` and ``scontrol show job`` report
-it, and it is the job's own limit from then on: a later change to the QOS does
-not move it.
+it, and it is the job's own limit from then on: by default a later change to the
+QOS does not move it (see :ref:`reapply-max-wall`).
 
 Precedence for a job that requests nothing, first match winning:
 
@@ -850,12 +850,51 @@ applied over it.
 
    Jobs already running when this behaviour arrives keep the unbounded limit they
    were submitted with; the QOS cap applies to submissions from then on. To bound
-   an existing job, set its limit directly with
+   all of them at once, enable :ref:`reapply-max-wall`. To bound one, set its
+   limit directly with
    ``scontrol update JobId=<id> TimeLimit=<time>``. With ``[auth] mode =
    "required"``, only an operator or administrator can lengthen a limit this way,
    so an owner cannot run past the cap the QOS gave their job at submit. Under the
    default ``permissive`` mode, a request with no credential is trusted as before
    and can lengthen it.
+
+.. _reapply-max-wall:
+
+Re-applying ``maxwall`` to jobs already submitted
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default a job keeps the limit it was submitted with, so lowering a ``maxwall``,
+or adding one to a QOS that already has jobs queued or running, does not reach
+those jobs. Set ``reapply_max_wall = true`` under ``[scheduler]`` to change that.
+Every 10 seconds the controller checks each pending and running job and, when the
+smallest ``maxwall`` now governing it is shorter than the limit it has, lowers the
+job's time limit to that value. ``squeue`` and ``scontrol show job`` report the
+new limit.
+
+A job past its new limit ends ``TIMEOUT`` through the usual time-limit path:
+SIGTERM, then SIGKILL after ``timeout_kill_wait_secs``. A running job that has
+already outlived the cap is stopped on the next pass.
+
+Only a limit that nobody chose is changed:
+
+* a job submitted without ``-t``, whose limit a ``maxwall`` supplied at submit;
+* a job with no limit at all, such as one submitted before the cap existed.
+  ``-t UNLIMITED`` is stored the same way as no ``-t``, so it counts here.
+
+A limit the submitter requested with ``-t``, or that an operator set with
+``scontrol update JobId=<id> TimeLimit=<time>``, is left alone. The check never
+lengthens a limit: raising a ``maxwall`` leaves a shorter limit in place.
+
+The first bullet covers jobs submitted after upgrading to a release with this
+switch. A job submitted earlier without ``-t`` has no record of where its limit
+came from, so a ``maxwall`` limit it inherited is left alone; bound such a job with
+``scontrol update``.
+
+The switch takes effect on ``scontrol reconfigure``, with no restart. It is off by
+default because turning it on can end live work at once. The
+lowered limit goes through the replicated log, so it survives a change of leader.
+The controller that writes it needs the new operation, so a controller older than
+this feature cannot replay a log that contains it.
 
 .. _limits-unreadable:
 

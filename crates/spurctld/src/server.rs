@@ -5962,6 +5962,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         time_limit: spec
             .time_limit
             .map(|d| chrono::Duration::seconds(d.seconds)),
+        time_limit_from_wall_cap: false,
         time_min: spec.time_min.map(|d| chrono::Duration::seconds(d.seconds)),
         qos: if spec.qos.is_empty() {
             None

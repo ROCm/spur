@@ -717,6 +717,11 @@ pub struct JobSpec {
 
     // Time
     pub time_limit: Option<chrono::Duration>,
+    /// `time_limit` was filled from a `MaxWall` at submit rather than requested.
+    /// `scheduler.reapply_max_wall` lowers only such a limit, so a limit a user or
+    /// an operator chose is never touched.
+    #[serde(default)]
+    pub time_limit_from_wall_cap: bool,
     pub time_min: Option<chrono::Duration>,
 
     // Scheduling
@@ -861,6 +866,7 @@ impl Default for JobSpec {
             stdin_path: None,
             environment: HashMap::new(),
             time_limit: None,
+            time_limit_from_wall_cap: false,
             time_min: None,
             qos: None,
             priority: None,

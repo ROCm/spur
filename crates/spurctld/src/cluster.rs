@@ -5552,6 +5552,37 @@ impl ClusterManager {
         Ok(())
     }
 
+    /// Lower the limit of every pending or running job whose limit came from a
+    /// `MaxWall` (or is unset) to the `MaxWall` that now governs it. Returns how
+    /// many were lowered. A job past its new deadline is ended by the time-limit
+    /// watchdog on its next pass.
+    pub fn reapply_max_wall(&self) -> anyhow::Result<usize> {
+        let partitions = self.get_partitions();
+        let lowered: Vec<(JobId, chrono::Duration)> = {
+            let jobs = self.jobs.read();
+            jobs.values()
+                .filter(|j| matches!(j.state, JobState::Pending | JobState::Running))
+                .filter(|j| wall_limit_is_replaceable(&j.spec))
+                .filter_map(|j| {
+                    let caps = self.wall_caps(&j.spec, &partitions);
+                    Some((j.job_id, lowered_wall_limit(&j.spec, &partitions, caps)?))
+                })
+                .collect()
+        };
+        for (job_id, limit) in &lowered {
+            self.propose(WalOperation::JobTimeLimitChange {
+                job_id: *job_id,
+                time_limit_secs: limit.num_seconds(),
+            })?;
+            info!(
+                job_id,
+                limit_secs = limit.num_seconds(),
+                "time limit lowered to the MaxWall now governing the job"
+            );
+        }
+        Ok(lowered.len())
+    }
+
     /// Writes the fields that are not replicated. The raise rule is checked again under the
     /// write lock: the check at the top of `update_job` ran before the proposals above, and
     /// an admin may have shortened the limit since.
@@ -5575,6 +5606,7 @@ impl ClusterManager {
         }
         if let Some(tl) = time_limit {
             job.spec.time_limit = Some(tl);
+            job.spec.time_limit_from_wall_cap = false;
         }
         if let Some(part) = partition {
             job.spec.partition = Some(part);
@@ -10477,6 +10509,22 @@ impl ClusterManager {
                     }
                 }
             }
+            WalOperation::JobTimeLimitChange {
+                job_id,
+                time_limit_secs,
+            } => {
+                if let Some(job) = jobs.get_mut(job_id) {
+                    let limit = chrono::Duration::seconds(*time_limit_secs);
+                    let lowers = job.spec.time_limit.is_none_or(|current| limit < current);
+                    if matches!(job.state, JobState::Pending | JobState::Running)
+                        && wall_limit_is_replaceable(&job.spec)
+                        && lowers
+                    {
+                        job.spec.time_limit = Some(limit);
+                        job.spec.time_limit_from_wall_cap = true;
+                    }
+                }
+            }
             WalOperation::JobPriorityChange {
                 job_id,
                 new_priority,
@@ -14175,12 +14223,14 @@ fn apply_default_time_limit(
     };
 
     let mut chosen: Option<u32> = None;
+    let mut from_wall_cap = false;
     for part in &requested {
         match resolve(part) {
             // A requested partition that imposes no default leaves the job's wall
             // ceiling as the only source of one.
             None => {
                 chosen = wall_cap_default(&requested, caps);
+                from_wall_cap = true;
                 break;
             }
             Some(minutes) => chosen = Some(chosen.map_or(minutes, |c| c.min(minutes))),
@@ -14188,6 +14238,7 @@ fn apply_default_time_limit(
     }
     if let Some(minutes) = chosen {
         spec.time_limit = Some(chrono::Duration::minutes(i64::from(minutes)));
+        spec.time_limit_from_wall_cap = from_wall_cap;
     }
 }
 
@@ -14216,6 +14267,32 @@ fn wall_cap_default(requested: &[&Partition], caps: WallCaps) -> Option<u32> {
     };
 
     [Some(cap), partition_ceiling].into_iter().flatten().min()
+}
+
+/// Whether `spec`'s time limit is one a `MaxWall` supplied, or none at all, as
+/// opposed to a limit a user or an operator chose.
+fn wall_limit_is_replaceable(spec: &JobSpec) -> bool {
+    spec.time_limit.is_none() || spec.time_limit_from_wall_cap
+}
+
+/// The limit to lower `spec` to now that a `MaxWall` governs it, or `None` when it
+/// already fits, was chosen by someone, or no cap applies. Never lengthens a limit.
+fn lowered_wall_limit(
+    spec: &JobSpec,
+    partitions: &[Partition],
+    caps: WallCaps,
+) -> Option<chrono::Duration> {
+    if !wall_limit_is_replaceable(spec) {
+        return None;
+    }
+    let requested = partitions_for_defaulting(spec, partitions);
+    if requested.is_empty() {
+        return None;
+    }
+    let cap = chrono::Duration::minutes(i64::from(wall_cap_default(&requested, caps)?));
+    spec.time_limit
+        .is_none_or(|current| cap < current)
+        .then_some(cap)
 }
 
 /// Resolve the submitting user's default account from the association cache
@@ -43474,6 +43551,236 @@ state = "UP"
         }];
         super::apply_default_time_limit(&mut spec, &partitions, 0, qos_wall(720));
         assert_eq!(spec.time_limit, Some(chrono::Duration::minutes(30)));
+    }
+
+    #[test]
+    fn apply_default_time_limit_marks_a_limit_taken_from_max_wall() {
+        let (mut spec, partitions) = unbounded_spec_and_partition();
+        super::apply_default_time_limit(&mut spec, &partitions, 0, qos_wall(720));
+        assert!(spec.time_limit_from_wall_cap);
+    }
+
+    #[test]
+    fn apply_default_time_limit_does_not_mark_a_requested_or_partition_limit() {
+        let (mut spec, partitions) = unbounded_spec_and_partition();
+        spec.time_limit = Some(chrono::Duration::minutes(30));
+        super::apply_default_time_limit(&mut spec, &partitions, 0, qos_wall(720));
+        assert!(!spec.time_limit_from_wall_cap);
+
+        let mut spec = basic_spec("j");
+        spec.partition = Some("gpu".into());
+        spec.time_limit = None;
+        let partitions = vec![Partition {
+            name: "gpu".into(),
+            default_time_minutes: Some(30),
+            ..Default::default()
+        }];
+        super::apply_default_time_limit(&mut spec, &partitions, 0, qos_wall(720));
+        assert!(!spec.time_limit_from_wall_cap);
+    }
+
+    fn capped_job(limit_minutes: Option<i64>, from_wall_cap: bool) -> (JobSpec, Vec<Partition>) {
+        let (mut spec, partitions) = unbounded_spec_and_partition();
+        spec.time_limit = limit_minutes.map(chrono::Duration::minutes);
+        spec.time_limit_from_wall_cap = from_wall_cap;
+        (spec, partitions)
+    }
+
+    #[test]
+    fn lowered_wall_limit_shortens_a_limit_taken_from_a_larger_max_wall() {
+        let (spec, partitions) = capped_job(Some(720), true);
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, qos_wall(60)),
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[test]
+    fn lowered_wall_limit_bounds_a_job_with_no_limit() {
+        let (spec, partitions) = capped_job(None, false);
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, qos_wall(60)),
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[test]
+    fn lowered_wall_limit_leaves_a_limit_someone_chose() {
+        let (spec, partitions) = capped_job(Some(720), false);
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, qos_wall(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn lowered_wall_limit_never_lengthens_a_limit() {
+        let (spec, partitions) = capped_job(Some(60), true);
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, qos_wall(720)),
+            None
+        );
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, qos_wall(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn lowered_wall_limit_needs_a_cap() {
+        let (spec, partitions) = capped_job(None, false);
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, WallCaps::default()),
+            None
+        );
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, qos_wall(0)),
+            None
+        );
+    }
+
+    #[test]
+    fn lowered_wall_limit_stays_under_the_partition_max_time() {
+        let (spec, mut partitions) = capped_job(None, false);
+        partitions[0].max_time_minutes = Some(120);
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &partitions, qos_wall(720)),
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
+    async fn untimed_job_under_burst(cm: &ClusterManager, max_wall: Option<u32>) -> JobId {
+        cm.association_cache()
+            .insert_allowed_qos("testuser", "research", &["burst"]);
+        set_burst_max_wall(cm, max_wall);
+        let mut spec = basic_spec("untimed");
+        spec.account = Some("research".into());
+        spec.qos = Some("burst".into());
+        spec.time_limit = None;
+        submit_and_wait(cm, spec)
+    }
+
+    fn set_burst_max_wall(cm: &ClusterManager, max_wall: Option<u32>) {
+        cm.qos_cache().insert(qos_with_limits(
+            "burst",
+            spur_core::accounting::QosLimits {
+                max_wall_minutes: max_wall,
+                ..Default::default()
+            },
+            false,
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_lowers_a_limit_taken_from_a_qos_that_has_since_shrunk() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = untimed_job_under_burst(&cm, Some(720)).await;
+
+        set_burst_max_wall(&cm, Some(60));
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 1);
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(chrono::Duration::minutes(60)));
+        assert!(job.spec.time_limit_from_wall_cap);
+        assert_eq!(cm.reapply_max_wall().unwrap(), 0, "nothing left to lower");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_bounds_a_job_that_was_submitted_with_no_limit() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = untimed_job_under_burst(&cm, None).await;
+        assert_eq!(cm.get_job(id).unwrap().spec.time_limit, None);
+
+        set_burst_max_wall(&cm, Some(60));
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 1);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_leaves_a_limit_the_submitter_asked_for() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.association_cache()
+            .insert_allowed_qos("testuser", "research", &["burst"]);
+        set_burst_max_wall(&cm, Some(720));
+        let mut spec = basic_spec("explicit");
+        spec.account = Some("research".into());
+        spec.qos = Some("burst".into());
+        spec.time_limit = Some(chrono::Duration::minutes(600));
+        let id = submit_and_wait(&cm, spec);
+
+        set_burst_max_wall(&cm, Some(60));
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 0);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(600))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_leaves_a_limit_set_by_hand_after_submit() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = untimed_job_under_burst(&cm, Some(720)).await;
+        cm.apply_unlogged_job_fields(
+            id,
+            Some(chrono::Duration::minutes(600)),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        set_burst_max_wall(&cm, Some(60));
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 0);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(600))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_never_lengthens_a_limit_when_the_qos_grows() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = untimed_job_under_burst(&cm, Some(60)).await;
+
+        set_burst_max_wall(&cm, Some(720));
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 0);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaying_a_time_limit_change_skips_a_limit_someone_chose() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let mut spec = basic_spec("explicit");
+        spec.time_limit = Some(chrono::Duration::minutes(600));
+        let id = submit_and_wait(&cm, spec);
+
+        cm.apply_operation(&WalOperation::JobTimeLimitChange {
+            job_id: id,
+            time_limit_secs: 60 * 60,
+        });
+
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(600))
+        );
     }
 
     #[test]
