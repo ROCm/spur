@@ -1141,6 +1141,281 @@ class TestQosWallCapDefaulting:
         assert "Reason=TimeLimit" in show, show
 
 
+# The QOS cache refreshes every 10s and the watchdog pass runs every 10s, so a
+# changed MaxWall reaches a job's limit within about 20s; the margin covers load.
+REAPPLY_TIMEOUT = 75
+# Long enough for two full refresh-and-watchdog cycles to have run.
+REAPPLY_QUIET_SECS = 45
+
+
+def _wait_limit(cluster, job_id: int, expected: str, timeout: int = REAPPLY_TIMEOUT) -> str:
+    """Poll squeue until the job's limit reads ``expected``; return the last value read."""
+    deadline = time.time() + timeout
+    seen = ""
+    while time.time() < deadline:
+        seen = cluster.squeue(["-j", str(job_id), "-h", "-o", "%l", "-t", "all"]).strip()
+        if seen == expected:
+            break
+        time.sleep(3)
+    print(f"job {job_id} TimeLimit={seen}")
+    return seen
+
+
+def _assert_limit_holds(cluster, job_id: int, expected: str, secs: int = REAPPLY_QUIET_SECS):
+    """The limit reads ``expected`` for the whole window, and the job is still running."""
+    deadline = time.time() + secs
+    while time.time() < deadline:
+        seen = cluster.squeue(["-j", str(job_id), "-h", "-o", "%l", "-t", "all"]).strip()
+        assert seen == expected, f"job {job_id} limit moved to {seen!r}, expected {expected!r}"
+        time.sleep(5)
+    state = cluster.squeue(["-j", str(job_id), "-h", "-o", "%t", "-t", "all"]).strip()
+    print(f"job {job_id} TimeLimit={expected} held for {secs}s, state={state}")
+    assert state == "R", f"job {job_id} should still be running, got {state!r}"
+
+
+def _submit_untimed(cluster, name: str, qos: str, sleep_secs: int = 3000) -> int:
+    script = cluster.write_file(f"{name}.sh", f"#!/bin/bash\nsleep {sleep_secs}\n")
+    job_id = parse_job_id(cluster.sbatch(["-J", name, "-N", "1", "-q", qos, script]))
+    assert job_id is not None
+    return job_id
+
+
+class _UnboundedPartition:
+    @pytest.fixture
+    def cluster_config_overrides(self):
+        return {
+            "partitions": [
+                {"name": "default", "state": "UP", "default": True, "nodes": "ALL"}
+            ],
+            "scheduler": {"reapply_max_wall": True},
+        }
+
+
+class TestQosMaxWallReapplied(_UnboundedPartition):
+    """With ``reapply_max_wall`` on, a changed QOS MaxWall reaches jobs already
+    submitted: it lowers a limit the MaxWall supplied, bounds a job that had no
+    limit, ends a running job at the new cap, and leaves alone anything a user or
+    an operator chose, or any limit it would have to lengthen."""
+
+    def test_lowering_a_qos_maxwall_ends_a_running_untimed_job(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+
+        job_id = _submit_untimed(c, "reapply-untimed", "wallcap")
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+
+        limit = _wait_limit(c, job_id, "1:00")
+        assert limit == "1:00", (
+            f"a running job whose limit came from the QOS MaxWall must follow the "
+            f"lowered MaxWall, got {limit!r}"
+        )
+        state = wait_job(c, job_id, timeout=WALLCAP_FINISH_TIMEOUT)
+        show = c.scontrol("show", "job", str(job_id))
+        print(f"job {job_id} state={state} reason_timelimit={'Reason=TimeLimit' in show}")
+        assert state == "TO", f"expected TIMEOUT at the new cap, got {state}:\n{c.debug_job(job_id)}"
+        assert "Reason=TimeLimit" in show, show
+
+    def test_lowering_an_account_maxwall_bounds_a_running_untimed_job(self, accounting_cluster):
+        c = accounting_cluster
+        user = c.nodes[0].user
+        c.sacctmgr(["add", "account", "name=wallacct"])
+        c.sacctmgr(["add", "user", f"name={user}", "account=wallacct", "maxwall=240"])
+        time.sleep(15)
+
+        script = c.write_file("reapply-acct.sh", "#!/bin/bash\nsleep 3000\n")
+        job_id = parse_job_id(
+            c.sbatch(["-J", "reapply-acct", "-N", "1", "-A", "wallacct", script])
+        )
+        assert job_id is not None
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+
+        c.sacctmgr(["modify", "user", f"name={user}", "account=wallacct", "set", "maxwall=1"])
+
+        limit = _wait_limit(c, job_id, "1:00")
+        assert limit == "1:00", f"a lowered account MaxWall must reach the running job, got {limit!r}"
+
+    def test_a_job_with_no_limit_is_bounded_when_the_qos_gains_a_maxwall(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap"])
+        time.sleep(15)
+
+        job_id = _submit_untimed(c, "reapply-nolimit", "wallcap")
+        assert _wait_time_limit(c, job_id) == "UNLIMITED"
+        wait_job_state(c, job_id, "R", timeout=30)
+
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+
+        limit = _wait_limit(c, job_id, "1:00")
+        assert limit == "1:00", f"an UNLIMITED job must be bounded by the new MaxWall, got {limit!r}"
+        state = wait_job(c, job_id, timeout=WALLCAP_FINISH_TIMEOUT)
+        print(f"job {job_id} state={state}")
+        assert state == "TO", f"expected TIMEOUT, got {state}:\n{c.debug_job(job_id)}"
+
+    def test_a_held_pending_job_takes_the_lowered_maxwall(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+
+        script = c.write_file("reapply-held.sh", "#!/bin/bash\nsleep 3000\n")
+        job_id = parse_job_id(
+            c.sbatch(["-J", "reapply-held", "-N", "1", "-q", "wallcap", "-H", script])
+        )
+        assert job_id is not None
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+
+        limit = _wait_limit(c, job_id, "1:00")
+        assert limit == "1:00", f"a pending job must take the lowered MaxWall, got {limit!r}"
+        state = c.squeue(["-j", str(job_id), "-h", "-o", "%t"]).strip()
+        print(f"job {job_id} state={state}")
+        assert state == "PD", f"the held job must still be pending, got {state!r}"
+
+    def test_a_requested_or_hand_set_limit_survives_a_lower_maxwall(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+
+        script = c.write_file("reapply-asked.sh", "#!/bin/bash\nsleep 3000\n")
+        asked = parse_job_id(
+            c.sbatch(["-J", "reapply-asked", "-N", "1", "-q", "wallcap", "-t", "120", script])
+        )
+        assert asked is not None
+        by_hand = _submit_untimed(c, "reapply-byhand", "wallcap")
+        assert _wait_time_limit(c, by_hand) == "4:00:00"
+        c.scontrol("update", f"JobId={by_hand}", "TimeLimit=03:00:00")
+        # The control: a job that does take the lowered cap, so the pass is
+        # known to have run while the other two held.
+        follows = _submit_untimed(c, "reapply-follows", "wallcap")
+        for job_id in (asked, by_hand, follows):
+            wait_job_state(c, job_id, "R", timeout=30)
+
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+
+        assert _wait_limit(c, follows, "1:00") == "1:00", "the control job never followed the MaxWall"
+        assert _wait_limit(c, asked, "2:00:00") == "2:00:00"
+        assert _wait_limit(c, by_hand, "3:00:00") == "3:00:00"
+        for job_id in (asked, by_hand):
+            state = c.squeue(["-j", str(job_id), "-h", "-o", "%t"]).strip()
+            print(f"job {job_id} state={state}")
+            assert state == "R", f"job {job_id} must keep running, got {state!r}"
+
+    def test_a_maxwall_that_grows_does_not_lengthen_a_limit(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+        job_id = _submit_untimed(c, "reapply-grow", "wallcap")
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=480"])
+
+        _assert_limit_holds(c, job_id, "4:00:00")
+
+    def test_the_lowered_limit_survives_a_controller_restart(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+        job_id = _submit_untimed(c, "reapply-restart", "wallcap")
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=30"])
+        assert _wait_limit(c, job_id, "30:00") == "30:00"
+
+        # Off for the restart, so only the replicated log can supply 30:00; the
+        # job was submitted with 4:00:00.
+        c.config_overrides["scheduler"]["reapply_max_wall"] = False
+        c._write_config()
+        c.restart_controller()
+
+        _assert_limit_holds(c, job_id, "30:00", secs=20)
+
+
+class TestPartitionQosMaxWallReapplied:
+    """A partition QOS MaxWall is one of the caps a job inherits, so lowering it
+    reaches a job that took it at submit."""
+
+    @pytest.fixture
+    def cluster_config_overrides(self):
+        return {
+            "partitions": [
+                {
+                    "name": "default",
+                    "state": "UP",
+                    "default": True,
+                    "nodes": "ALL",
+                    "qos": "partcap",
+                }
+            ],
+            "scheduler": {"reapply_max_wall": True},
+        }
+
+    def test_lowering_a_partition_qos_maxwall_reaches_a_running_untimed_job(
+        self, accounting_cluster
+    ):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=partcap", "maxwall=240"])
+        time.sleep(15)
+
+        script = c.write_file("reapply-part.sh", "#!/bin/bash\nsleep 3000\n")
+        job_id = parse_job_id(c.sbatch(["-J", "reapply-part", "-N", "1", script]))
+        assert job_id is not None
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+
+        c.sacctmgr(["modify", "qos", "name=partcap", "set", "maxwall=1"])
+
+        limit = _wait_limit(c, job_id, "1:00")
+        assert limit == "1:00", f"a lowered partition QOS MaxWall must reach the job, got {limit!r}"
+
+
+class TestQosMaxWallNotReappliedByDefault:
+    """The default keeps the behaviour of earlier releases: a job holds the limit
+    it was submitted with when its QOS MaxWall later changes."""
+
+    @pytest.fixture
+    def cluster_config_overrides(self):
+        return {
+            "partitions": [
+                {"name": "default", "state": "UP", "default": True, "nodes": "ALL"}
+            ]
+        }
+
+    def test_a_lowered_maxwall_leaves_a_running_job_alone(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+        job_id = _submit_untimed(c, "reapply-off", "wallcap")
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+
+        _assert_limit_holds(c, job_id, "4:00:00")
+
+    def test_turning_the_switch_on_with_reconfigure_lowers_the_limit(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+        job_id = _submit_untimed(c, "reapply-reconf", "wallcap")
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+        _assert_limit_holds(c, job_id, "4:00:00", secs=20)
+
+        c.config_overrides.setdefault("scheduler", {})["reapply_max_wall"] = True
+        c._write_config()
+        c.scontrol("reconfigure")
+
+        limit = _wait_limit(c, job_id, "1:00")
+        assert limit == "1:00", f"the switch turned on by reconfigure must reach the job, got {limit!r}"
+
+
 class TestSacctmgrUserAssociationLimits:
     def test_maxjobs_set_via_add_user_blocks_a_second_job(self, accounting_cluster):
         c = accounting_cluster
