@@ -273,7 +273,13 @@ async fn terminate_hook_group(
         let _ = tokio::time::timeout_at(deadline, child.wait()).await;
     }
     // SIGKILL is delivered asynchronously, so the group can still be dying here.
-    hook_group_exits_by(pid, deadline).await;
+    wait_for_hook_group_exit_after_sigkill(pid, deadline).await;
+}
+
+async fn wait_for_hook_group_exit_after_sigkill(pid: Option<u32>, deadline: tokio::time::Instant) {
+    if !hook_group_exits_by(pid, deadline).await {
+        warn!(pid, "hook process group still has members after SIGKILL");
+    }
 }
 
 /// Whether the group of a reaped leader empties by `deadline`.
@@ -880,6 +886,28 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    #[derive(Clone, Default)]
+    struct CapturingWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for CapturingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+        type Writer = CapturingWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
     fn make_script(body: &str) -> tempfile::TempPath {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, "#!/bin/bash\n{}", body).unwrap();
@@ -1057,6 +1085,33 @@ mod tests {
 
     #[tokio::test]
     #[serial(run_hooks)]
+    async fn post_sigkill_group_survivor_is_logged() {
+        let log = CapturingWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        let _trace_guard = tracing::subscriber::set_default(subscriber);
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        wait_for_hook_group_exit_after_sigkill(pid, tokio::time::Instant::now()).await;
+
+        signal_hook_group(pid, nix::sys::signal::Signal::SIGKILL);
+        child.wait().await.unwrap();
+        let output = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        assert!(
+            output.contains("hook process group still has members after SIGKILL"),
+            "missing survivor warning: {output}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial(run_hooks)]
     async fn bounded_hook_timeout_waits_for_a_sigkilled_descendant_to_exit() {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("child.pid");
@@ -1065,7 +1120,7 @@ mod tests {
             "sh -c 'trap \"\" TERM; echo $$ > {}; exec sleep 300' 2>/dev/null &\nwait",
             pidfile.display()
         ));
-        let bound = HookBound::new(Duration::from_secs(1), Duration::from_millis(100));
+        let bound = HookBound::new(Some(Duration::from_secs(1)), Duration::from_millis(100));
         let err = run_hook_with(
             script.to_str().unwrap(),
             &test_ctx(),
