@@ -27,68 +27,56 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
-- Jobs are forked as their own process-group leaders, but signals follow the
-  **launcher rule** and the task-only rule below, and none is sent to the group
-  of a launcher-tracked step. The tracked process is sometimes a *launcher*, not the
-  workload: `unshare` (rootful batch script or standalone `srun`), `nsenter` (an
-  `srun` step joining its job), or a container's waiting parent, which is a
-  launcher whether or not `spurd` is root (`TrackedProcess::of_launch`, derived
-  from the launch config). A launcher dies on signals it has no handler for, so
-  the supervisor would report the step finished while the workload still runs.
-  `executor::deliver_signal` and `RunningJob::signal_workload` therefore never
-  signal the group. KILL, STOP and CONT go to the cgroup's members minus the
-  launcher's pid, or without a cgroup to the launcher's descendants (children of
-  every thread, not only the main one) plus, when it leads a process group (a
-  container's waiting parent does not), the rest of that group. Every other
-  signal goes to the step's task alone (`task_target::routes_to_task`): the
-  tracked process, or the launcher's single child, resolved by
-  `resolve_task_target` and held by `Stepd` once found (`TaskTarget`: a pidfd, or a
-  start-time-checked `kill` where pidfds are unavailable). The task is the user's program or a generated
-  wrapper that forwards to its ranks (`crates/spur-core/AGENTS.md`, Task
-  wrappers). If a launcher has not forked within `TASK_RESOLVE_BUDGET` (2 s,
-  counted from the supervisor's launch) the signal takes the whole-workload path,
-  and the next one looks again; a launcher that exited makes it a no-op. Callers without
-  a supervisor (the agent's direct fallbacks, test-only legacy launch) pass no
-  task and deliver to the whole tree: a launcher's descendants, or the negative
-  PID of a workload the tracked process leads.
-  Whether the launcher gets the signal too is per signal
-  (`TrackedProcess::spares_launcher`):
-  - SIGKILL reaches it first, so it cannot relay the dying workload's status as
-    its own exit.
-  - SIGCONT reaches it after the workload, because an `nsenter` that has
-    mirrored its child's stop stays stopped until it is continued. The workload
-    goes first, so an `nsenter` that has not yet read the child's stop report
-    never reads it.
-  - SIGSTOP skips it: `nsenter` mirrors its child's stop itself, and a second,
-    external stop can leave it stopped for good. Only while nothing is behind it
-    yet (a stop right after launch, before it forks) does it get the stop too, or
-    it would fork a running workload into a suspended job. A per-pid stop only
-    queues, and a process inside `fork()` publishes its child after any scan, so
-    `stop_to_fixpoint` waits until everything it stopped is really stopped (every
-    thread in `T`/`t`, a zombie, or gone) and rescans until a rescan finds
-    nothing new. The wait is bounded by `STOP_SETTLE_BUDGET` (1 s); on expiry it
-    stops what a last scan finds and warns. The cgroup path of `deliver_signal`
-    delivers per pid without this wait.
-  - Every other signal skips it (and, through a supervisor, reaches only the task).
-
-  The launcher exits on its own once the workload does, relaying its status. On
-  a rootful node the batch shell is PID 1 of its namespace, so it reacts only to
-  a signal it traps. The same holds for the command of a freshly created
-  container (a job's, or an `srun` step's own `StepContainerPlan::Fresh`), on
-  rootless agents too: an unhandled SIGTERM leaves the command running until the
-  SIGKILL, so it ends with signal 9 rather than 15. A step joins its job's
-  container (`StepContainerPlan::JoinParent`) wherever the job runs a process in
-  it (`JobEntry::is_enterable`): every node of a batch job, since each runs the
-  script (`all-nodes`) or the `allocation_holder` script
-  (`batch_companion_hold_script`, `batch-host`) in the job's container; a step
-  naming another image is refused. It enters the PID namespace through `nsenter`,
-  is not PID 1, and ends on an unhandled SIGTERM. A step gets `Fresh`, and its
-  command is PID 1, only where the job has no container process: the
-  `AllocationOnly` nodes of a standalone `srun` or `salloc`, or a job without an
-  image. The joined namespace belongs to the job's first process there, so a
-  step in a job with an image ends when that process exits: on a `batch-host`
-  job's other nodes, the holder script exits on its first TERM and the kernel
-  ends the namespace's steps with it, whatever the kill wait.
+- Signal routing. The tracked process is sometimes a *launcher*, not the workload:
+  `unshare` (rootful batch script, standalone `srun`), `nsenter` (a step joining its
+  job), or a container's waiting parent (any agent); `TrackedProcess::of_launch`
+  derives it from the launch config. A launcher dies on a signal it has no handler
+  for and the supervisor would report the step finished while the workload runs, so
+  `executor::deliver_signal` / `RunningJob::signal_workload` never signal the group
+  of a launcher-tracked step.
+  - Every signal except KILL/STOP/CONT (`task_target::routes_to_task`) goes to the
+    step's task alone: the tracked process, or the launcher's single child
+    (`resolve_task_target`, held by `Stepd` as `TaskTarget`: a pidfd, or a
+    start-time-checked `kill` where pidfds are unavailable). The task is the user's
+    program or a generated wrapper that forwards to its ranks
+    (`crates/spur-core/AGENTS.md`, Task wrappers). A task not found within
+    `TASK_RESOLVE_BUDGET` (2 s from the supervisor's launch) sends the signal down
+    the whole-workload path and is looked for again by the next one; a launcher that
+    exited makes it a no-op.
+  - KILL/STOP/CONT, the fallback path, and callers without a supervisor (the agent's
+    direct fallbacks, test-only legacy launch, which pass no task) reach the cgroup's
+    members per pid minus the launcher. Without a cgroup: a launcher's descendants
+    (children of every thread) plus its process group if it leads one (a container's
+    waiting parent does not); a workload-tracked step gets the negative PID
+    (`kill_signal`).
+  - Per signal, the launcher itself (`TrackedProcess::spares_launcher`): SIGKILL
+    reaches it first, so it cannot relay the workload's death as its own exit;
+    SIGCONT reaches it after the workload, because an `nsenter` that mirrored its
+    child's stop stays stopped until continued; SIGSTOP skips it (`nsenter` mirrors
+    the stop, and a second one can leave it stopped for good) except while nothing is
+    behind it yet; every other signal skips it.
+  - SIGSTOP on the launcher tree runs `stop_to_fixpoint`: a per-pid stop only queues
+    and a process inside `fork()` publishes its child after any scan, so it waits
+    (`STOP_SETTLE_BUDGET`, 1 s, then warns) until everything stopped is in `T`/`t`,
+    a zombie or gone, rescanning until nothing new turns up. The cgroup path delivers
+    per pid without this wait.
+  - PID 1: on a rootful node the batch shell is PID 1 of its namespace and reacts only
+    to a signal it traps. The first process of a freshly created container (a job's, or
+    an `srun` step's `StepContainerPlan::Fresh`; any agent) is PID 1 too: the command,
+    or the generated wrapper of a multi-task, labelled or `--mpi` step, which forwards
+    to its ranks. An unhandled SIGTERM leaves a command running until the SIGKILL
+    (signal 9, not 15). A plain single-task step (no label, no `--mpi`) is not
+    wrapped, so on a rootful node outside the job's namespace its program is PID 1
+    likewise.
+  - A step joins its job's container (`StepContainerPlan::JoinParent`) wherever the
+    job runs a process in it (`JobEntry::is_enterable`): every node of a batch job
+    with an image, since each runs the script (`all-nodes`) or the `allocation_holder`
+    script (`batch_companion_hold_script`, `batch-host`) there; a step naming another
+    image is refused. It enters through `nsenter` and is not PID 1. The namespace
+    belongs to the job's first process there, so those steps end when it exits: on a
+    `batch-host` job's other nodes the holder exits on its first TERM, whatever the
+    kill wait. A step gets `Fresh` only where the job has no container process:
+    `AllocationOnly` nodes of a standalone `srun` or `salloc`, or a job without an image.
 - The agent signals processes itself in two places and applies the same rule
   there. `CancelStep`, and the replay of a cancel that arrived while the step
   was launching, run as one detached task (`run_step_cancel`), so the

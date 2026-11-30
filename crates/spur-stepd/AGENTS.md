@@ -32,7 +32,7 @@ recovery are described in `docs/knowledge/execution/job-execution.md`.
   not found within `TASK_RESOLVE_BUDGET`, target the cgroup (`cgroup.procs`) first, falling back to
   `RunningJob::signal_workload` when the cgroup reached nobody. SIGKILL also writes `cgroup.kill`.
   `Shutdown { kill_wait_secs }` goes through `begin_teardown(kill_wait)` and the same routing. Both
-  paths use `executor::deliver_signal` (launcher rule in `docs/knowledge/execution/job-execution.md`);
+  paths use `executor::deliver_signal` (routing rules in `crates/spurd/AGENTS.md`);
   the supervisor holds `Stepd::tracked` (`TrackedProcess::of_launch`) and `poll_completion` reports
   the step finished only when the tracked process exits.
 - A job-lifetime owner (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress holds for sibling

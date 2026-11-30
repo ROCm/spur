@@ -1002,13 +1002,14 @@ the job is preempted immediately.
   for steps even when the batch script exits first, with the exceptions in the
   :ref:`kill wait note <kill-wait-steps-caveat>`.
 * **In a container, install a SIGTERM handler.** When a job or step creates its
-  container, your command runs as PID 1 of it, which sees SIGTERM only if it
-  installs a handler. Without one it runs until the SIGKILL. A step joins its
+  container, your command runs as PID 1 of it (a step with several tasks, labelled
+  output or ``--mpi`` runs its ranks behind a wrapper that forwards signals), which
+  sees SIGTERM only if it installs a handler. Without one it runs until the SIGKILL. A step joins its
   job's container on every node where the job runs a process in it, which for a
   batch job is every node, and there it is not PID 1: a SIGTERM it does not trap
   ends it. A step creates its own container, and its command is PID 1, only when
-  the job has no container of its own, as in a standalone ``srun`` or an
-  ``salloc`` allocation.
+  the job has no container process to join: a standalone ``srun``, an ``salloc``
+  allocation, or a batch job without ``--container-image``.
 * **Exiting early is fine.** A job that exits during its grace is recorded as
   ``PREEMPTED`` (``cancel`` mode) or goes back to ``PENDING`` (``requeue``
   mode), and the preempting job starts as soon as the nodes are free.
@@ -1642,13 +1643,15 @@ SIGSTOP and SIGCONT still reach every process of the step.
 
      prog & pid=$!
      trap 'kill -TERM $pid' TERM
-     wait $pid; wait $pid    # the second wait collects the status after the trap
+     wait $pid; st=$?
+     while kill -0 $pid 2>/dev/null; do wait $pid; st=$?; done
+     exit $st
 
   With ``exec prog`` instead, the program must handle SIGTERM itself on agents
   running as root and in containers, where it is PID 1 and ignores a signal it
   has no handler for.
-- A rank's own children are not signalled either: forward the signal from the
-  rank, or let it ``exec`` its program.
+- A rank's own children are not signalled either: have the rank start them in the
+  background and forward the signal as above, or ``exec`` its program.
 - The ``srun`` client inside a batch script is not signalled by a job stop, so a
   foreground ``srun`` keeps waiting and its step keeps its kill wait.
 - A step with several tasks per node, labelled output (``srun -l``) or ``--mpi``
@@ -1659,8 +1662,8 @@ SIGSTOP and SIGCONT still reach every process of the step.
   labelled output survives a stop. Each rank is signalled once per signal the
   wrapper receives, except that a signal arriving as a rank starts can end that
   rank or be lost, and two identical signals sent in quick succession can merge
-  into one. Whether a rank without a SIGQUIT handler ends on a forwarded SIGQUIT
-  is not defined.
+  into one. A rank without a SIGQUIT handler ends on a forwarded SIGQUIT, as on
+  SIGINT.
 - On agents running as root, and in container jobs on any agent, the batch script
   is PID 1 of its PID namespace, so a script without a ``trap`` ignores SIGTERM
   and carries on with its next command until it ends or the SIGKILL arrives. A job
@@ -1677,13 +1680,13 @@ SIGSTOP and SIGCONT still reach every process of the step.
    While a stop is in progress, a node keeps each step's full kill wait even if
    the job's own process on that node ends first: the batch script, the placeholder
    of a ``batch-host`` job's other nodes, or the allocation process of a
-   standalone ``srun`` or ``salloc``. This holds for jobs without
-   ``--container-image``; see the container limit below. The job's supervisor on
+   standalone ``srun`` or ``salloc``. This holds except in a batch job with
+   ``--container-image``; see the first limit below. The job's supervisor on
    the node waits for its steps for up to the kill wait plus 5 seconds, so a job
    can stay ``COMPLETING`` for up to the kill wait plus 5 seconds, plus cleanup
    and the epilog. These limits remain:
 
-   - In a job with ``--container-image``, steps share the job's PID namespace on
+   - In a batch job with ``--container-image``, steps share the job's PID namespace on
      every node, on any agent, and end when the job's process there exits. On a
      ``batch-host`` job's other nodes that process is the placeholder, which exits
      at the stop's first SIGTERM, so those steps get no kill wait. The same
@@ -1691,13 +1694,17 @@ SIGSTOP and SIGCONT still reach every process of the step.
    - On agents running as root, steps on the node that runs the batch script end
      when the script exits, because they share its PID namespace, so they lose the
      rest of their kill wait if the script exits first.
-   - On agents running as root, and in containers on any agent, a single-task step
-     with no SIGTERM handler that runs as PID 1 ignores SIGTERM until the SIGKILL.
-     This covers the other nodes of a ``batch-host`` job, a standalone ``srun``
-     and the steps of an ``salloc`` allocation.
-   - In a container that a job or step creates, your command runs as PID 1 and
-     sees SIGTERM only if it installs a handler. Otherwise it runs until the
-     SIGKILL.
+   - On agents running as root, a single-task step without ``-l`` or ``--mpi``
+     and with no SIGTERM handler is PID 1 and ignores SIGTERM until the SIGKILL
+     when it runs outside the job's namespace: on the other nodes of a
+     ``batch-host`` job, in a standalone ``srun``, and in the steps of an
+     ``salloc`` allocation. A labelled or ``--mpi`` single-task step runs behind a
+     wrapper that stays PID 1 and forwards the signal, so it reacts.
+   - In a container that a job or step creates, the first process is PID 1: your
+     command, or the generated wrapper of a multi-task, labelled or ``--mpi`` step.
+     A command sees SIGTERM only if it installs a handler; otherwise it runs
+     until the SIGKILL. A wrapper forwards the signal to its ranks, which are not
+     PID 1.
    - With cgroups, ``scontrol suspend`` stops a snapshot of the step's processes,
      so a process in the middle of ``fork`` can escape a suspend.
    - A signal sent in the first moments of a step, before its program has

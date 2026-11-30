@@ -44,20 +44,20 @@ Shared types for every other crate. General WAL schema rules are in root
 
 ## Task wrappers (`task_launch.rs`)
 
-A step's task is the generated bash wrapper when it has several ranks on a node,
-labelled output, or PMIx (`build_multi_task_wrapper`,
-`build_multi_task_pmix_wrapper`, `build_single_task_wrapper`). The supervisor
-signals only the wrapper (`crates/spurd/AGENTS.md`, Job execution), so the
-wrapper forwards TERM, INT, HUP, QUIT, USR1 and USR2 to every rank itself: each
-received signal is logged and each rank keeps a cursor into the log, so a rank
-gets each receipt once, including a rank started after it. It waits for all
-ranks, drains the label filters, and exits with the highest rank status (`128+N`
-for a rank killed by signal N). An unlabelled single rank and the `mpirun` driver
-`exec` their program instead, unless the wrapper is PID 1 of its PID namespace,
-where it stays and forwards because an exec'd PID 1 drops unhandled signals.
-A signal forwarded to a rank in the instant it starts can end the rank or be
-lost; whether a rank without a QUIT handler ends on a forwarded QUIT is not
-defined (`bash` starts background children with QUIT ignored).
+- A step's task is a generated bash wrapper when it has several ranks on a node, labelled
+  output, or PMIx (`build_multi_task_wrapper`, `build_multi_task_pmix_wrapper`,
+  `build_single_task_wrapper`). The supervisor signals only the wrapper (routing in
+  `crates/spurd/AGENTS.md`), so the wrapper forwards TERM, INT, HUP, QUIT, USR1 and USR2 to
+  every rank itself.
+- Forwarding: received signals go into a log and each rank keeps a cursor into it, so a rank
+  gets each receipt once, including a rank started after it. A signal arriving as a rank
+  starts can end that rank or be lost. A rank without a QUIT handler ends on a forwarded
+  QUIT, as on INT.
+- The wrapper waits for every rank, drains the label filters, and exits with the highest
+  rank status (`128+N` for a rank killed by signal N).
+- An unlabelled single rank and the `mpirun` driver `exec` their program, unless the wrapper
+  is PID 1 of its namespace (`exec_or_forward`): an exec'd PID 1 drops unhandled signals, so
+  the wrapper stays and forwards. A plain single-task step with no label or MPI has no wrapper.
 
 ## Config
 

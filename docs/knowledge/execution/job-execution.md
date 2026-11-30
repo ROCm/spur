@@ -92,10 +92,9 @@ Every production launch runs under `spurstepd`. The agent writes the
   `containers-k0s.md`.
 - The pid a launch tracks is sometimes a launcher, not the workload: `unshare`
   for a namespaced job, the waiting parent for a container, `nsenter` for a step
-  joining its job. Which processes a signal reaches (the launcher rule and the
-  task-only rule) is in `crates/spurd/AGENTS.md` (Job execution). The wrapper a
-  multi-rank step runs as its task is in `crates/spur-core/AGENTS.md` (Task
-  wrappers).
+  joining its job. Which processes a signal reaches is in `crates/spurd/AGENTS.md`
+  (Signal routing); the wrapper a multi-rank step runs as its task is in
+  `crates/spur-core/AGENTS.md` (Task wrappers).
 - The job script and namespace wrapper are written under node-local
   `/var/spool/spur/`, not the user's `work_dir`, because root writes to an NFS
   root_squash mount fail.
@@ -145,28 +144,27 @@ The supervisor's teardown order after the workload exits:
    `OOM_SIGNAL_FLAG` on the reported signal.
 2. Append `ExitObserved` to `obligations.jsonl` before any cleanup, so a crash
    in teardown or the epilog cannot erase the exit status.
-3. A job-lifetime owner (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress
-   holds here (`hold_for_siblings`) until no other step of the job attempt runs
-   on the node, so each keeps its own kill wait; a numbered step, or an owner
-   whose workload ended on its own, never holds. It grants a
-   `TeardownPhase::Cleanup` lease first, keeps serving control, and answers
-   `QueryState` as after any exit. The bound runs from the first `Shutdown`: its
-   `kill_wait_secs` + `SIBLING_KILL_MARGIN_SECS`
-   (`spur_core::config::SIBLING_KILL_MARGIN_SECS`), else `cleanup_timeout_secs`;
-   on expiry it logs the leaves and tears down over them. Siblings are the
-   populated `step_*` leaves of the job cgroup other than its own
-   (`cgroup_cleanup::populated_sibling_steps`), or, with no job cgroup on the
-   node, live sessions of the attempt with no recorded exit
-   (`StepdStore::running_sibling_sessions`). Nothing job-level runs, and the
-   agent is not notified, before the hold ends. The agent does not settle a live
-   supervisor whose exit is recorded but whose epilog has no outcome yet
-   (`StepdStore::is_tearing_down`). A node's worst case from SIGTERM to its
-   report is `kill_wait + SIBLING_KILL_MARGIN_SECS + cleanup_timeout_secs +
-   epilog ceiling` (`SlurmConfig::complete_wait_floor_secs`, which
-   `scheduler.complete_wait_secs` should exceed); with an unknown kill wait the
-   hold and the cleanup share one `cleanup_timeout_secs`, so it is `kill_wait +
-   cleanup_timeout_secs + epilog ceiling` (`Stepd::reap_budget_secs` gives the
-   cleanup what the hold left of the timeout, at least `MIN_REAP_BUDGET_SECS`).
+3. A job-lifetime owner (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress holds here
+   (`hold_for_siblings`) until no other step of the job attempt runs on the node, so each
+   keeps its own kill wait. A numbered step, or an owner whose workload ended on its own,
+   never holds.
+   - It grants a `TeardownPhase::Cleanup` lease first, keeps serving control, and answers
+     `QueryState` as after any exit. Nothing job-level runs and the agent is not notified
+     until the hold ends; the agent does not settle a live supervisor whose exit is recorded
+     but whose epilog has no outcome yet (`StepdStore::is_tearing_down`).
+   - The bound runs from the first `Shutdown`: its `kill_wait_secs` +
+     `SIBLING_KILL_MARGIN_SECS` (5 s, `spur_core::config`), else `cleanup_timeout_secs`. On
+     expiry it logs the leaves and tears down over them.
+   - Siblings are the populated `step_*` leaves of the job cgroup other than its own
+     (`cgroup_cleanup::populated_sibling_steps`), or, with no job cgroup on the node, live
+     sessions of the attempt with no recorded exit (`StepdStore::running_sibling_sessions`).
+   - A node's worst case from SIGTERM to its report is `kill_wait +
+     SIBLING_KILL_MARGIN_SECS + cleanup_timeout_secs + epilog ceiling`
+     (`SlurmConfig::complete_wait_floor_secs`, which `scheduler.complete_wait_secs` should
+     exceed). With an unknown kill wait the hold and the cleanup share one
+     `cleanup_timeout_secs`, so it is `kill_wait + cleanup_timeout_secs + epilog ceiling`:
+     `Stepd::reap_budget_secs` gives the cleanup what the hold left of the timeout, at least
+     `MIN_REAP_BUDGET_SECS` (5 s, capped at `cleanup_timeout_secs`).
 4. Run `TaskEpilog` as the job user inside the still-live step cgroup.
 5. Stop the PMIx server, reap the cgroup, and remove the container rootfs.
    The lifetime-owning step also removes the job spool; a step's spool
