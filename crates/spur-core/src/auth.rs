@@ -285,27 +285,21 @@ pub fn generate_token(
         admin: is_admin,
     };
 
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret),
-    )
-    .map_err(|e| AuthError::InvalidToken(e.to_string()))
+    EncodingKey::from_secret(secret)
+        .and_then(|key| encode(&Header::default(), &claims, &key))
+        .map_err(|e| AuthError::InvalidToken(e.to_string()))
 }
 
 /// Verify a JWT token and return the identity.
 pub fn verify_token(token: &str, secret: &[u8]) -> Result<Identity, AuthError> {
     use jsonwebtoken::{decode, DecodingKey, Validation};
 
-    let data = decode::<TokenClaims>(
-        token,
-        &DecodingKey::from_secret(secret),
-        &Validation::default(),
-    )
-    .map_err(|e| match e.kind() {
-        jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
-        _ => AuthError::InvalidToken(e.to_string()),
-    })?;
+    let data = DecodingKey::from_secret(secret)
+        .and_then(|key| decode::<TokenClaims>(token, &key, &Validation::default()))
+        .map_err(|e| match e.kind() {
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
+            _ => AuthError::InvalidToken(e.to_string()),
+        })?;
 
     Ok(Identity::posix(
         data.claims.sub,
