@@ -223,6 +223,9 @@ pub struct ControllerService {
     /// Default HA control-plane count (`[cluster] control_plane_replicas`) when `spur k8s up`
     /// requests neither `--replicas` nor an explicit node set.
     control_plane_replicas: u32,
+    /// Whether `main` started the k0s reconcile loop. Captured at startup, not read from the live
+    /// config: the loop is spawned once, and `scontrol reconfigure` can neither start nor stop it.
+    k0s_reconcile_running: bool,
     /// JWT signing key for node tokens, captured at startup. Deliberately NOT
     /// re-read on `scontrol reconfigure`: swapping it live would instantly fail
     /// verification of every outstanding node token (7-day TTL), silently
@@ -1389,6 +1392,17 @@ impl ControllerService {
         }
     }
 
+    /// `up`, `down` and `add-nodes` only record intent; the reconcile loop is what acts on it.
+    fn require_k0s_reconcile(&self, op: &str) -> Result<(), Status> {
+        if self.k0s_reconcile_running {
+            return Ok(());
+        }
+        Err(Status::failed_precondition(format!(
+            "{op}: k0s management is not running on this controller ([cluster] enabled was false \
+             when spurctld started); set it in spur.conf on every controller and restart spurctld"
+        )))
+    }
+
     fn caller_is_operator(&self, identity: Option<&spur_core::auth::Identity>) -> bool {
         identity_operates_jobs(&self.cluster, identity)
     }
@@ -2376,6 +2390,8 @@ impl SlurmController for ControllerService {
                     ("priority", req.priority.map(Into::into)),
                     ("comment", req.comment.clone().map(Into::into)),
                     ("exclude", req.exclude.clone().map(Into::into)),
+                    ("time_limit", req.time_limit.map(|d| d.seconds.into())),
+                    ("qos", req.qos.clone().map(Into::into)),
                 ]),
             )
             .asserted_actor(&req.user),
@@ -2416,16 +2432,15 @@ impl SlurmController for ControllerService {
         // Same ceiling as submit: a non-privileged caller cannot raise priority above the cap
         // post-submit. UpdateJob returns Empty, so there is no response field to carry a warning —
         // log it instead, so a clamp on this path is at least observable.
-        if let Some(w) = Self::clamp_priority(
+        let priority_warning = Self::clamp_priority(
             &mut req.priority,
             caller_is_privileged,
             self.cluster.config().scheduler.max_user_priority,
-        ) {
-            warn!(job_id = req.job_id, "{w}");
-        }
+        );
 
         let time_limit = req.time_limit.map(|d| chrono::Duration::seconds(d.seconds));
-
+        let may_raise_time_limit =
+            caller_is_privileged || self.caller_is_operator(__identity.as_ref());
         self.cluster
             .update_job(
                 req.job_id,
@@ -2436,9 +2451,13 @@ impl SlurmController for ControllerService {
                 req.account,
                 req.qos,
                 req.exclude,
+                may_raise_time_limit,
             )
             .map_err(update_job_err_to_status)?;
 
+        if let Some(w) = priority_warning {
+            warn!(job_id = req.job_id, "{w}");
+        }
         Ok(Response::new(()))
     }
 
@@ -4920,6 +4939,7 @@ impl SlurmController for ControllerService {
         let mut req = request.into_inner();
         Self::authoritative_user(&mut req.caller, __identity.as_ref());
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster up")?;
+        self.require_k0s_reconcile("k0s cluster up")?;
         let state = self.cluster.k0s_state();
         let nodes = self.cluster.get_nodes();
         let assigned = nodes.iter().any(|n| n.k0s_role.is_some());
@@ -5056,6 +5076,7 @@ impl SlurmController for ControllerService {
             .asserted_actor(&req.caller),
         );
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster add-nodes")?;
+        self.require_k0s_reconcile("k0s cluster add-nodes")?;
 
         let state = self.cluster.k0s_state();
         // Online add only makes sense on a running cluster.
@@ -5260,6 +5281,16 @@ impl SlurmController for ControllerService {
         let mut req = request.into_inner();
         Self::authoritative_user(&mut req.caller, __identity.as_ref());
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster down")?;
+        // With no role assigned, recording `Down` is the whole teardown, so a cluster left in
+        // `provisioning` by a controller without the loop can still be cleared.
+        let role_held = self
+            .cluster
+            .get_nodes()
+            .iter()
+            .any(|n| n.k0s_role.is_some());
+        if role_held {
+            self.require_k0s_reconcile("k0s cluster down")?;
+        }
         self.cluster
             .set_k0s_phase(
                 spur_core::k0s::K0sPhase::Down,
@@ -5386,7 +5417,7 @@ pub fn build_service(
     raft_handle: Arc<RaftHandle>,
     rpc_stats: Arc<RpcStatsCollector>,
     sched_stats: Arc<SchedStatsCollector>,
-    control_plane_replicas: u32,
+    startup_cluster: &spur_core::config::ClusterConfig,
     jwt_key: String,
     bearer: &spur_core::auth::BearerAuth,
 ) -> ControllerService {
@@ -5416,7 +5447,8 @@ pub fn build_service(
         leader_proxy,
         rpc_stats,
         sched_stats,
-        control_plane_replicas,
+        control_plane_replicas: startup_cluster.control_plane_replicas,
+        k0s_reconcile_running: startup_cluster.enabled,
         jwt_key,
         node_identity_key_configured,
         incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -6080,28 +6112,12 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
 
 fn proto_to_resource_set(r: spur_proto::proto::ResourceSet) -> spur_core::resource::ResourceSet {
     // Backfill so no stable_id==0 from a legacy/mixed-version agent reaches accounting.
+    #[allow(deprecated)]
+    let legacy_gpus = r.gpus;
     let mut rs = spur_core::resource::ResourceSet {
         cpus: r.cpus,
         memory_mb: r.memory_mb,
-        gpus: r
-            .gpus
-            .into_iter()
-            .map(|g| spur_core::resource::GpuResource {
-                device_id: g.device_id,
-                gpu_type: g.gpu_type,
-                memory_mb: g.memory_mb,
-                peer_gpus: g.peer_gpus,
-                link_type: match g.link_type {
-                    1 => spur_core::resource::GpuLinkType::XGMI,
-                    2 => spur_core::resource::GpuLinkType::NVLink,
-                    _ => spur_core::resource::GpuLinkType::PCIe,
-                },
-                topology: g.topology.map(spur_core::device_topology::from_proto),
-                stable_id: g.stable_id,
-                numa_node: g.numa_node,
-                affinity_cpus: g.affinity_cpus,
-            })
-            .collect(),
+        devices: spur_core::device::devices_from_proto(r.devices, legacy_gpus),
         generic: r.generic,
         generation: r.generation,
         fabric_binding_version: r.fabric_binding_version,
@@ -6835,37 +6851,13 @@ pub(crate) fn allocations_to_proto(
 pub(crate) fn resource_to_proto(
     r: &spur_core::resource::ResourceSet,
 ) -> spur_proto::proto::ResourceSet {
+    let (devices, legacy_gpus) = spur_core::device::devices_to_proto(&r.devices);
+    #[allow(deprecated)]
     spur_proto::proto::ResourceSet {
         cpus: r.cpus,
         memory_mb: r.memory_mb,
-        gpus: r
-            .gpus
-            .iter()
-            .map(|g| spur_proto::proto::GpuResource {
-                device_id: g.device_id,
-                gpu_type: g.gpu_type.clone(),
-                memory_mb: g.memory_mb,
-                peer_gpus: g.peer_gpus.clone(),
-                link_type: match g.link_type {
-                    spur_core::resource::GpuLinkType::XGMI => {
-                        spur_proto::proto::GpuLinkType::GpuLinkXgmi as i32
-                    }
-                    spur_core::resource::GpuLinkType::NVLink => {
-                        spur_proto::proto::GpuLinkType::GpuLinkNvlink as i32
-                    }
-                    spur_core::resource::GpuLinkType::PCIe => {
-                        spur_proto::proto::GpuLinkType::GpuLinkPcie as i32
-                    }
-                },
-                topology: g
-                    .topology
-                    .as_ref()
-                    .map(spur_core::device_topology::to_proto),
-                stable_id: g.stable_id,
-                numa_node: g.numa_node,
-                affinity_cpus: g.affinity_cpus.clone(),
-            })
-            .collect(),
+        gpus: legacy_gpus,
+        devices,
         generic: r.generic.clone(),
         generation: r.generation,
         fabric_binding_version: r.fabric_binding_version,
@@ -7038,6 +7030,7 @@ fn update_job_err_to_status(err: anyhow::Error) -> Status {
         Some(crate::cluster::JobUpdateRefusal::FailedPrecondition(m)) => {
             Status::failed_precondition(m)
         }
+        Some(crate::cluster::JobUpdateRefusal::PermissionDenied(m)) => Status::permission_denied(m),
         None => Status::internal(err.to_string()),
     }
 }
@@ -7223,6 +7216,7 @@ pub(crate) mod test_support {
             rpc_stats: Arc::new(RpcStatsCollector::new()),
             sched_stats: Arc::new(SchedStatsCollector::new("sched/backfill")),
             control_plane_replicas: 1,
+            k0s_reconcile_running: false,
             jwt_key: String::new(),
             node_identity_key_configured: false,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -7488,18 +7482,18 @@ mod tests {
 
     #[test]
     fn resource_set_proto_round_trip_preserves_stable_id_generation_topology_and_affinity() {
-        use spur_core::resource::{GpuLinkType, GpuResource, ResourceSet};
+        use spur_core::device::Device;
+        use spur_core::resource::ResourceSet;
         let rs = ResourceSet {
             fabric_binding_version: 0,
             block_file_revision: None,
             cpus: 8,
             memory_mb: 1024,
-            gpus: vec![GpuResource {
-                device_id: 1,
-                gpu_type: "mi300x".into(),
-                memory_mb: 196_608,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::XGMI,
+            devices: vec![Device {
+                gres_name: "gpu".into(),
+                device_type: "mi300x".into(),
+                stable_id: 129,
+                index: 1,
                 topology: Some(spur_core::resource::DeviceTopology {
                     pci_bdf: Some("0001:04:00.0".into()),
                     fabric: Some(spur_core::device_topology::FabricObservation {
@@ -7510,7 +7504,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                stable_id: 129,
                 numa_node: Some(1),
                 affinity_cpus: vec![64, 65, 192, 193],
             }],
@@ -7520,8 +7513,8 @@ mod tests {
         };
         let back = proto_to_resource_set(resource_to_proto(&rs));
         assert_eq!(back.generation, 42);
-        assert_eq!(back.gpus[0].stable_id, 129);
-        assert_eq!(back.gpus[0].device_id, 1);
+        assert_eq!(back.devices[0].stable_id, 129);
+        assert_eq!(back.devices[0].index, 1);
         assert_eq!(back, rs);
     }
 
@@ -9541,6 +9534,17 @@ mod tests {
         test_service_with(dir, step_test_config()).await
     }
 
+    fn k0s_test_config() -> spur_core::config::SlurmConfig {
+        let mut config = step_test_config();
+        config.cluster.enabled = true;
+        config
+    }
+
+    /// A controller started with `[cluster] enabled`, so its k0s reconcile loop runs.
+    async fn k0s_test_service(dir: &tempfile::TempDir) -> ControllerService {
+        test_service_with(dir, k0s_test_config()).await
+    }
+
     /// `test_service` with an explicit config, so a test can exercise a config-gated code path
     /// (e.g. `[cluster] allow_admin_kubeconfig`).
     async fn test_service_with(
@@ -9559,6 +9563,15 @@ mod tests {
         let cluster = std::sync::Arc::new(
             ClusterManager::new_with_config_path(config, dir.path(), config_path).unwrap(),
         );
+        test_service_over(dir, cluster).await
+    }
+
+    /// `test_service_with` over a caller-built `ClusterManager`, e.g. one given a config path so
+    /// the test can `reconfigure` it.
+    async fn test_service_over(
+        dir: &tempfile::TempDir,
+        cluster: std::sync::Arc<crate::cluster::ClusterManager>,
+    ) -> ControllerService {
         let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), cluster.clone())
             .await
             .unwrap();
@@ -9574,6 +9587,7 @@ mod tests {
         // key/mode pairing that the config it was built from would never produce.
         let jwt_key = resolve_startup_jwt_key(&cluster.config()).expect("resolve signing key");
         let node_identity_key_configured = cluster.config().auth.has_jwt_key();
+        let k0s_reconcile_running = cluster.config().cluster.enabled;
         ControllerService {
             cluster,
             raft: raft.clone(),
@@ -9582,6 +9596,7 @@ mod tests {
             rpc_stats: std::sync::Arc::new(RpcStatsCollector::new()),
             sched_stats: std::sync::Arc::new(SchedStatsCollector::new("backfill")),
             control_plane_replicas: 1,
+            k0s_reconcile_running,
             jwt_key,
             node_identity_key_configured,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -14036,10 +14051,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_job_step_rejects_a_changed_fabric_binding() {
+        use spur_core::device::Device;
         use spur_core::fabric::{FabricObservation, ObservationStatus};
         use spur_core::resource::{
-            AllocatedDevice, DeviceTopology, GpuLinkType, GpuResource, ResourceAllocations,
-            ResourceSet,
+            AllocatedDevice, DeviceTopology, ResourceAllocations, ResourceSet,
         };
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
@@ -14056,13 +14071,11 @@ mod tests {
                 local_endpoints: vec!["1".into()],
                 ..Default::default()
             };
-            let gpu = GpuResource {
-                device_id: 0,
+            let gpu = Device {
+                gres_name: "gpu".into(),
+                device_type: "test".into(),
                 stable_id: 42,
-                gpu_type: "test".into(),
-                memory_mb: 0,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::PCIe,
+                index: 0,
                 topology: Some(DeviceTopology {
                     fabric: Some(fabric),
                     ..Default::default()
@@ -14079,7 +14092,7 @@ mod tests {
                         memory_mb: 16000,
                         generation: 7,
                         fabric_binding_version: 1,
-                        gpus: vec![gpu],
+                        devices: vec![gpu],
                         ..Default::default()
                     },
                     "127.0.0.1".into(),
@@ -14095,7 +14108,7 @@ mod tests {
         };
         let domain_is = |domain: &str| {
             svc.cluster.get_node("n1").is_some_and(|node| {
-                node.total_resources.gpus[0]
+                node.total_resources.devices[0]
                     .topology
                     .as_ref()
                     .and_then(|t| t.fabric.as_ref())
@@ -15121,6 +15134,158 @@ mod tests {
         assert_eq!(
             svc.cluster.get_job(job_id).unwrap().spec.comment,
             Some("reviewed".into())
+        );
+    }
+
+    #[test]
+    fn only_a_longer_finite_limit_counts_as_a_raise() {
+        let mins = |m| Some(chrono::Duration::minutes(m));
+        use crate::cluster::raises_time_limit;
+        assert!(raises_time_limit(mins(60), mins(61)));
+        assert!(!raises_time_limit(mins(60), mins(60)));
+        assert!(!raises_time_limit(mins(60), mins(30)));
+        assert!(!raises_time_limit(None, mins(30)));
+        assert!(!raises_time_limit(mins(60), None));
+    }
+
+    async fn job_with_time_limit(svc: &ControllerService, owner: &str, minutes: i64) -> u32 {
+        let job_id = running_job_owned_by(svc, owner).await;
+        svc.cluster
+            .update_job(
+                job_id,
+                Some(chrono::Duration::minutes(minutes)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        job_id
+    }
+
+    fn time_limit_update(
+        job_id: u32,
+        minutes: i64,
+        as_user: &str,
+        is_admin: bool,
+    ) -> Request<UpdateJobRequest> {
+        let mut req = Request::new(UpdateJobRequest {
+            job_id,
+            time_limit: Some(prost_types::Duration {
+                seconds: minutes * 60,
+                nanos: 0,
+            }),
+            user: as_user.into(),
+            ..Default::default()
+        });
+        req.extensions_mut().insert(spur_core::auth::Identity {
+            user: as_user.into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin,
+            trusted_unix: false,
+        });
+        req
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_cannot_raise_their_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        let err = svc
+            .update_job(time_limit_update(job_id, 2880, "ubuntu", false))
+            .await
+            .expect_err("an owner must not lengthen their own job's limit");
+
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_can_shorten_their_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(time_limit_update(job_id, 30, "ubuntu", false))
+            .await
+            .expect("an owner may shorten their own job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(30))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_can_raise_a_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(time_limit_update(job_id, 120, "root", true))
+            .await
+            .expect("an admin may lengthen any job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operator_who_does_not_own_the_job_can_raise_its_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("dave", "Operator");
+
+        let mut req = time_limit_update(job_id, 120, "dave", false);
+        req.extensions_mut().insert(viewer("dave", false));
+        svc.update_job(req)
+            .await
+            .expect("an operator may lengthen a job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
+    /// Without a credential the caller is trusted as before (`permissive` mode), so an anonymous
+    /// request naming the owner may lengthen the limit. This pins that, so a change to
+    /// `caller_is_privileged` is a deliberate one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_anonymous_caller_naming_the_owner_can_raise_the_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(Request::new(UpdateJobRequest {
+            job_id,
+            time_limit: Some(prost_types::Duration {
+                seconds: 120 * 60,
+                nanos: 0,
+            }),
+            user: "ubuntu".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("an anonymous caller is trusted in permissive mode");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
         );
     }
 
@@ -16892,7 +17057,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_bare_reup_on_ha_cluster_is_idempotent() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         assign_ha_control_plane(&svc).await;
 
         let resp = svc
@@ -16911,7 +17076,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_mismatched_replicas_on_ha_cluster_is_rejected() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         assign_ha_control_plane(&svc).await;
 
         let err = svc
@@ -16929,7 +17094,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_denied_for_non_admin_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .association_cache()
             .insert_association("alice", "physics");
@@ -16948,7 +17113,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_denied_for_non_root_caller_on_cold_cache_with_accounting_enabled() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = k0s_test_config();
         config.accounting.database_url = "postgresql://unused-in-test".into();
         let svc = test_service_with(&dir, config).await;
         assert!(!svc.cluster.association_cache().is_loaded());
@@ -16966,7 +17131,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_down_denied_for_non_admin_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .association_cache()
             .insert_association("alice", "physics");
@@ -16983,7 +17148,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_allowed_for_admin_level_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .register_node(
                 "cp-a".into(),
@@ -17021,7 +17186,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_allowed_for_cluster_admins_identity() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = k0s_test_config();
         config.auth.cluster_admins = vec!["erin".into()];
         let svc = test_service_with(&dir, config).await;
         register_plain_node(&svc, "cp-a", 6818).await;
@@ -17108,7 +17273,8 @@ mod tests {
                 generation,
                 fabric_binding_version: 1,
                 block_file_revision: None,
-                gpus: vec![spur_proto::proto::GpuResource {
+                devices: vec![spur_proto::proto::Device {
+                    gres_name: "gpu".into(),
                     stable_id: 42,
                     topology: Some(spur_proto::proto::DeviceTopology {
                         pci_bdf: Some("0001:04:00.0".into()),
@@ -17354,9 +17520,171 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cluster_up_scopes_membership_to_selected_nodes() {
+    async fn cluster_up_is_refused_and_records_nothing_without_the_reconcile_loop() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        let err = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would ever act on the request");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("k0s management is not running"),
+            "got: {}",
+            err.message()
+        );
+        let state = svc.cluster.k0s_state();
+        assert_eq!(state.phase, spur_core::k0s::K0sPhase::Down);
+        assert!(
+            state.member_nodes.is_empty(),
+            "got: {:?}",
+            state.member_nodes
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_is_refused_without_the_reconcile_loop_while_a_role_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Ready,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        svc.cluster
+            .assign_node_k0s(
+                "node-a",
+                spur_core::k0s::K0sRole::Single,
+                "10.44.0.1",
+                "10.42.0.0/24",
+            )
+            .unwrap();
+        let err = svc
+            .cluster_down(Request::new(ClusterDownRequest {
+                caller: "root".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would stop the running components");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Ready
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_clears_a_stuck_provisioning_without_the_reconcile_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        svc.cluster_down(Request::new(ClusterDownRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("no role is held, so recording Down is the whole teardown");
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Down
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_add_nodes_is_refused_without_the_reconcile_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "node-b", 6819).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        let err = svc
+            .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
+                caller: "root".into(),
+                nodes: "node-b".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would enroll the node");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
+    }
+
+    /// `reconfigure` swaps the live config but cannot stop a loop started at boot, so a
+    /// controller that booted with `[cluster] enabled` must keep accepting `up`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_still_accepted_after_reconfigure_drops_the_cluster_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conf_path = dir.path().join("spur.conf");
+        let with_cluster = "cluster_name = \"test\"\n\
+             [controller]\nfirst_job_id = 1\n\
+             [[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n\
+             [cluster]\nenabled = true\n";
+        std::fs::write(&conf_path, with_cluster).unwrap();
+        let config = spur_core::config::SlurmConfig::load_from_file(&conf_path).unwrap();
+        let cluster = std::sync::Arc::new(
+            crate::cluster::ClusterManager::new_with_config_path(
+                config,
+                dir.path(),
+                Some(conf_path.clone()),
+            )
+            .unwrap(),
+        );
+        let svc = test_service_over(&dir, cluster).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+
+        std::fs::write(
+            &conf_path,
+            with_cluster.replace("[cluster]\nenabled = true\n", ""),
+        )
+        .unwrap();
+        svc.cluster.reconfigure().unwrap();
+        assert!(
+            !svc.cluster.config().cluster.enabled,
+            "reconfigure must swap the live config"
+        );
+
+        let resp = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("the loop started at boot is still running");
+        assert!(resp.into_inner().accepted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_scopes_membership_to_selected_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b", "node-c"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -17380,7 +17708,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejects_control_plane_outside_scope() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b", "node-c"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -17423,7 +17751,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_unions_into_scoped_member_set() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         // Scoped to {node-a, node-b}; node-c is registered but out of scope.
         scoped_assigned_cluster(&svc).await;
         let resp = svc
@@ -17445,7 +17773,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_rejected_on_whole_inventory_cluster() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -17473,7 +17801,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_rejects_control_plane_node() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await; // control plane = node-a
         let err = svc
             .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
@@ -17607,7 +17935,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_bare_reup_preserves_recorded_scope() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         let resp = svc
             .cluster_up(Request::new(ClusterUpRequest {
@@ -17628,7 +17956,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_with_identical_scope_is_a_noop() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         // Same scope expressed again (not a bare re-up) must not rewrite the recorded state.
         let resp = svc
@@ -17652,7 +17980,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejects_scope_change_on_assigned_cluster() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         let err = svc
             .cluster_up(Request::new(ClusterUpRequest {
@@ -17669,7 +17997,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejected_while_teardown_drains_roles() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         // down clears the recorded scope/CP immediately; node-a's role drains on a later tick. A
         // re-up in that window must be rejected, not silently widen to the whole inventory.
@@ -17831,7 +18159,7 @@ mod tests {
     async fn cluster_up_denied_for_named_caller_when_accounting_off() {
         // Cold cache = accounting disabled: a named caller is not admin, so up fails closed.
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         let err = svc
             .cluster_up(Request::new(ClusterUpRequest {
                 caller: "alice".into(),
@@ -18093,7 +18421,7 @@ mod tests {
     fn node_to_proto_carries_cpu_shape_gpu_cpus_and_capabilities() {
         use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
         use spur_core::cpu_topology::{CpuRecord, CpuTopology};
-        use spur_core::resource::{GpuLinkType, GpuResource};
+        use spur_core::device::Device;
         let records: Vec<CpuRecord> = (0..4)
             .flat_map(|core| {
                 [core, core + 4].map(|cpu| CpuRecord {
@@ -18104,21 +18432,14 @@ mod tests {
                 })
             })
             .collect();
-        let gpu = |stable_id: u64, numa_node: Option<u32>| GpuResource {
-            device_id: stable_id as u32,
-            gpu_type: "mi300x".into(),
-            memory_mb: 0,
-            peer_gpus: vec![],
-            link_type: GpuLinkType::XGMI,
-            stable_id,
-            topology: None,
+        let gpu = |stable_id: u64, numa_node: Option<u32>| Device {
             numa_node,
-            affinity_cpus: vec![],
+            ..Device::gpu(stable_id, "mi300x", stable_id as u32)
         };
         let mut node = spur_core::node::Node::new(
             "n1".into(),
             spur_core::resource::ResourceSet {
-                gpus: vec![gpu(1, Some(0)), gpu(2, None)],
+                devices: vec![gpu(1, Some(0)), gpu(2, None)],
                 ..Default::default()
             },
         );
@@ -19055,6 +19376,10 @@ mod tests {
             (
                 anyhow::Error::from(JobUpdateRefusal::InvalidArgument("bad list".into())),
                 Code::InvalidArgument,
+            ),
+            (
+                anyhow::Error::from(JobUpdateRefusal::PermissionDenied("operator only".into())),
+                Code::PermissionDenied,
             ),
             (anyhow::anyhow!("raft write failed"), Code::Internal),
         ];

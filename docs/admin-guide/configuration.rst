@@ -355,8 +355,9 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - Live
      - Ceiling on a single launch, allocation-register, or multi-node PMIx
        prepare RPC to an agent. The agent runs the node prolog and any
-       container image unpack before it answers, so this must exceed your
-       slowest prolog. Range 0-86400;
+       container image unpack before it answers, and the node epilog too when
+       the launch then fails, so this must exceed your slowest prolog plus
+       ``[hooks] epilog_timeout_secs`` and 11 seconds. Range 0-86400;
        ``0`` disables it. A node that has died or become unreachable is
        detected sooner by channel keepalive, when keepalive is enabled; an
        agent that is still running but whose launch never completes is
@@ -2600,8 +2601,9 @@ converges to hardware changes without an agent restart — see
      - File-based or countable GRES pools; see below.
 
 Each ``[[devices.gres]]`` entry uses Slurm GRES syntax with fields ``name``
-(required), ``type``, ``file``, ``multiple_files``, ``count``, ``cores``, ``links``,
-and ``flags`` ([string]). Examples:
+(required), ``type``, ``file``, ``multiple_files``, ``count``, ``cores`` and
+``flags`` ([string]). ``links`` is accepted for Slurm compatibility but has no
+effect. Examples:
 
 .. code-block:: toml
 
@@ -2623,8 +2625,8 @@ reserved cores; on other kinds it is accepted and has no effect. To set
 or from a CDI spec), give an entry of the same ``name`` that names one of its
 device nodes, for example a GPU's render node or the ``uverbs`` node of a NIC. The
 entry is merged into the devices it names instead of adding a device: its
-``type``, ``cores`` and ``links``, where set, replace what discovery or the CDI
-annotations reported, and each device keeps its discovered device nodes.
+``type`` and ``cores``, where set, replace what discovery or the CDI annotations
+reported, and each device keeps its discovered device nodes.
 ``/dev/kfd`` and other nodes every device of a kind shares do not name a
 device. A node several devices share, such as the ``/dev/dri/cardN`` of a
 partitioned GPU, names all of them unless the entry also names a node of only
@@ -3221,7 +3223,7 @@ submitting host on each invocation.
      - Agent restart
    * - ``epilog``
      - ``Epilog``
-     - compute node, at job termination
+     - compute node, at job termination — and when a launch fails after the ``prolog`` ran but before the job's supervisor started, before the failure is reported
      - Agent restart
    * - ``prolog_slurmctld``
      - ``PrologSlurmctld``
@@ -3490,7 +3492,9 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - ``false``
      - Restart
      - Enable the Spur-managed k0s cluster. Requires restarting the controller
-       **and** every agent.
+       **and** every agent. A controller started with it off refuses
+       ``spur k8s up`` and ``add-nodes``, and ``down`` while any node holds a
+       k0s role.
    * - ``distro``
      - string
      - ``"k0s"``

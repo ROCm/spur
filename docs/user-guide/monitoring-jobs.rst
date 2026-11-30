@@ -356,6 +356,12 @@ shows ``N/A``. In the partition view, where a row covers several nodes, the
 row shows the shared value only when every node in it agrees; otherwise, or
 when any node is unknown, it shows ``N/A``.
 
+The ``GRES`` column (``%G``), like ``Gres=`` in ``scontrol show node``, lists one
+``name[:type]:count`` entry per name and type: GPUs first in inventory order,
+then other device kinds by name, then countable pools, for example
+``gpu:mi300x:8,nic:pollara400:8,bandwidth:lustre:4096``. A node with none shows
+``(null)`` in ``sinfo`` and no ``Gres=`` line in ``scontrol``.
+
 ``-R`` / ``--list-reasons`` lists only nodes that are unavailable (``down``,
 ``drain``, ``drng``, ``err``), grouped by the admin reason set when the node was
 drained or downed, one row per reason with a compressed nodelist:
@@ -744,6 +750,30 @@ The user names are shown to the same audience as ``EndedBy`` in ``sacct``
    scontrol show job 1024
    spur show node node01
    scontrol show partition gpu
+
+One record per line — ``-o`` / ``--oneliner``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``-o`` (``--oneliner``) prints each job, node, partition, or reservation on a
+single line of space-separated ``Key=Value`` pairs instead of the indented
+multi-line block, which makes the output easy to filter with ``grep`` or
+``awk``. The flag may appear before or after the entity. Every other entity
+(``step``, ``config``, ``federation``, ``assoc_mgr``, ``topology``,
+``hostnames``, ``hostlist``, ``hostlistsorted``) accepts ``-o`` and prints its
+usual output.
+
+.. code-block:: bash
+
+   scontrol show reservation maint -o
+   # ReservationName=maint StartTime=... EndTime=... Nodes=n[1-2] Users=alice,bob
+
+   scontrol -o show reservation maint | grep -oE 'EndTime=[^ ]+|Users=[^ ]+'
+
+Values that contain spaces, such as a node's ``Reason=`` or a job's
+``Comment=``, are printed as-is, so a field-splitting parser should anchor on
+the next ``Key=`` rather than on whitespace alone. Repeated lines become
+repeated keys on the one line (a node prints one ``GPUDevice=`` group per GPU),
+so a parser that builds a key-to-value map keeps only the last of them.
 
 Expanding node lists — ``scontrol show hostnames`` / ``hostlist``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1600,8 +1630,10 @@ so the resources become usable within about 40 seconds.
 **Update a job or node** with ``scontrol update`` and ``Key=Value`` pairs. Job
 updates need ``JobId=`` and accept ``Priority=``, ``TimeLimit=``, ``Partition=``,
 ``Account=``, ``Comment=``, ``QOS=``, and ``ExcNodeList=`` (also spelled
-``ExcludedNodes=``). Node updates need ``NodeName=`` and accept ``State=`` and
-``Reason=``.
+``ExcludedNodes=``). A job's owner can shorten its ``TimeLimit=``, but only an
+operator or administrator can lengthen it. Under the default ``permissive`` auth
+mode, a request with no credential is trusted and can lengthen it. Node updates need
+``NodeName=`` and accept ``State=`` and ``Reason=``.
 
 ``ExcNodeList=`` takes a hostlist expression and replaces the job's excluded
 nodes, the list ``sbatch -x`` sets; an empty or blank value clears it, and an
