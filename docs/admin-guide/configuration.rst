@@ -355,8 +355,9 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - Live
      - Ceiling on a single launch, allocation-register, or multi-node PMIx
        prepare RPC to an agent. The agent runs the node prolog and any
-       container image unpack before it answers, so this must exceed your
-       slowest prolog. Range 0-86400;
+       container image unpack before it answers, and the node epilog too when
+       the launch then fails, so this must exceed your slowest prolog plus
+       ``[hooks] epilog_timeout_secs`` and 11 seconds. Range 0-86400;
        ``0`` disables it. A node that has died or become unreachable is
        detected sooner by channel keepalive, when keepalive is enabled; an
        agent that is still running but whose launch never completes is
@@ -2583,9 +2584,13 @@ converges to hardware changes without an agent restart — see
    * - ``auto_detect``
      - bool
      - ``true``
-     - Discover GPUs from AMD KFD sysfs when the CDI cache is empty (AMD only).
-       Also refresh topology for matching AMD devices in on-disk CDI specs;
-       see :doc:`fabric-observation`.
+     - Discover devices from sysfs (AMD GPUs via KFD) for every device kind
+       (``gpu``) that no on-disk CDI spec supplies. An on-disk spec supplying a
+       kind, under any CDI kind name (``amd.com/gpu`` or ``hpc.example.org/gpu``
+       both supply ``gpu``), turns off discovery of that kind only, and
+       ``spurd`` logs a warning saying so. For an on-disk ``amd.com/gpu`` spec,
+       only refresh topology for its matching AMD devices; see
+       :doc:`fabric-observation`.
    * - ``cdi_spec_dirs``
      - [string]
      - ``[]``
@@ -2597,8 +2602,9 @@ converges to hardware changes without an agent restart — see
      - File-based or countable GRES pools; see below.
 
 Each ``[[devices.gres]]`` entry uses Slurm GRES syntax with fields ``name``
-(required), ``type``, ``file``, ``multiple_files``, ``count``, ``cores``, ``links``,
-and ``flags`` ([string]). Examples:
+(required), ``type``, ``file``, ``multiple_files``, ``count``, ``cores`` and
+``flags`` ([string]). ``links`` is accepted for Slurm compatibility but has no
+effect. Examples:
 
 .. code-block:: toml
 
@@ -2613,16 +2619,25 @@ and ``flags`` ([string]). Examples:
    count = 4096
    flags = ["count_only"]
 
-``cores`` lists the cores near a GPU, by core index as in Slurm's
-``gres.conf Cores=`` (for example ``"0-63"``). To set it on a GPU that Spur
-already knows from CDI (auto-detected, or from a CDI spec), give an entry of the
-same ``name`` that names the GPU's render node. The entry is merged into that GPU
-instead of adding a second one: its ``type``, ``cores`` and ``links``, where set,
-replace what discovery or the CDI annotations reported, and the GPU keeps its
-discovered device nodes. A GPU with no ``cores`` uses the CPUs of its NUMA node.
-An entry that names no known render node (for example only ``/dev/dri/cardN``)
-is kept as a device of its own. Each partition of a partitioned GPU has its own
-render node, so give one entry per partition.
+``cores`` lists the cores near a device, by core index as in Slurm's
+``gres.conf Cores=`` (for example ``"0-63"``). Only GPUs use it, to place their
+reserved cores; on other kinds it is accepted and has no effect. To set
+``type`` or ``cores`` on a device Spur already knows from CDI (auto-detected,
+or from a CDI spec), give an entry of the same ``name`` that names one of its
+device nodes, for example a GPU's render node or the ``uverbs`` node of a NIC. The
+entry is merged into the devices it names instead of adding a device: its
+``type`` and ``cores``, where set, replace what discovery or the CDI annotations
+reported, and each device keeps its discovered device nodes.
+``/dev/kfd`` and other nodes every device of a kind shares do not name a
+device. A node several devices share, such as the ``/dev/dri/cardN`` of a
+partitioned GPU, names all of them unless the entry also names a node of only
+one. Device nodes of the entry outside the devices it names are dropped, with
+a warning in the ``spurd`` log. An entry that names no known device is a device
+of its own, unless it shares a device node with a discovered or CDI device;
+then it is dropped with a warning. Entries may share nodes with each other,
+such as a partitioned GPU's card node or a vendor control node. A GPU with no ``cores`` uses the CPUs of its NUMA
+node. Each partition of a partitioned GPU has its own render node, so give one
+entry per partition to set them apart.
 
 .. code-block:: toml
 
@@ -3209,7 +3224,7 @@ submitting host on each invocation.
      - Agent restart
    * - ``epilog``
      - ``Epilog``
-     - compute node, at job termination
+     - compute node, at job termination — and when a launch fails after the ``prolog`` ran but before the job's supervisor started, before the failure is reported
      - Agent restart
    * - ``prolog_slurmctld``
      - ``PrologSlurmctld``
@@ -3477,7 +3492,9 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - ``false``
      - Restart
      - Enable the Spur-managed k0s cluster. Requires restarting the controller
-       **and** every agent.
+       **and** every agent. A controller started with it off refuses
+       ``spur k8s up`` and ``add-nodes``, and ``down`` while any node holds a
+       k0s role.
    * - ``distro``
      - string
      - ``"k0s"``

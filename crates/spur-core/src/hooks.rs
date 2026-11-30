@@ -16,6 +16,7 @@ use crate::spur_env::SpurEnv;
 pub type JobId = u32;
 
 /// Context passed to prolog/epilog hook scripts via environment variables.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HookContext {
     pub job_id: JobId,
     pub work_dir: String,
@@ -84,13 +85,13 @@ pub fn bounded_hook_ceiling(timeout: Duration) -> Duration {
 }
 
 struct HookBound {
-    timeout: Duration,
+    timeout: Option<Duration>,
     kill_grace: Duration,
     group_token: String,
 }
 
 impl HookBound {
-    fn new(timeout: Duration, kill_grace: Duration) -> Self {
+    fn new(timeout: Option<Duration>, kill_grace: Duration) -> Self {
         use rand::RngExt;
         let token: u128 = rand::rng().random();
         Self {
@@ -119,7 +120,18 @@ pub async fn run_hook_bounded(
     timeout: Duration,
     on_spawn: impl FnOnce(u32, &str),
 ) -> anyhow::Result<()> {
-    let bound = HookBound::new(timeout, HOOK_KILL_GRACE);
+    let bound = HookBound::new(Some(timeout), HOOK_KILL_GRACE);
+    run_hook_with(script_path, ctx, Some(bound), on_spawn).await
+}
+
+/// [`run_hook`] in its own process group, which `on_spawn` receives as for
+/// [`run_hook_bounded`], with no time limit.
+pub async fn run_hook_grouped(
+    script_path: &str,
+    ctx: &HookContext,
+    on_spawn: impl FnOnce(u32, &str),
+) -> anyhow::Result<()> {
+    let bound = HookBound::new(None, HOOK_KILL_GRACE);
     run_hook_with(script_path, ctx, Some(bound), on_spawn).await
 }
 
@@ -165,11 +177,17 @@ async fn run_hook_with(
 
     let incomplete = || format!("{} script failed to complete", ctx.script_context);
     let status = match bound {
-        None => Some(child.wait().await.with_context(incomplete)?),
-        Some(bound) => match tokio::time::timeout(bound.timeout, child.wait()).await {
+        None | Some(HookBound { timeout: None, .. }) => {
+            Some(child.wait().await.with_context(incomplete)?)
+        }
+        Some(HookBound {
+            timeout: Some(timeout),
+            kill_grace,
+            ..
+        }) => match tokio::time::timeout(timeout, child.wait()).await {
             Ok(status) => Some(status.with_context(incomplete)?),
             Err(_) => {
-                terminate_hook_group(pid, bound.kill_grace, &mut child).await;
+                terminate_hook_group(pid, kill_grace, &mut child).await;
                 None
             }
         },
@@ -234,7 +252,7 @@ async fn finish_logging_stderr(logger: &mut tokio::task::JoinHandle<()>, ctx: &H
 }
 
 /// SIGTERMs a timed-out hook's process group and SIGKILLs whatever is left of
-/// it once `grace` passes, then waits at most one more grace for the leader.
+/// it once `grace` passes, then waits at most one more grace for the group to exit.
 async fn terminate_hook_group(
     pid: Option<u32>,
     grace: Duration,
@@ -250,12 +268,21 @@ async fn terminate_hook_group(
         return;
     }
     signal_hook_group(pid, nix::sys::signal::Signal::SIGKILL);
+    let deadline = tokio::time::Instant::now() + grace;
     if !leader_exited {
-        let _ = tokio::time::timeout(grace, child.wait()).await;
+        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+    }
+    // SIGKILL is delivered asynchronously, so the group can still be dying here.
+    wait_for_hook_group_exit_after_sigkill(pid, deadline).await;
+}
+
+async fn wait_for_hook_group_exit_after_sigkill(pid: Option<u32>, deadline: tokio::time::Instant) {
+    if !hook_group_exits_by(pid, deadline).await {
+        warn!(pid, "hook process group still has members after SIGKILL");
     }
 }
 
-/// Whether the group of a reaped leader empties by `deadline`.
+/// Whether the hook's process group has no members left by `deadline`.
 async fn hook_group_exits_by(pid: Option<u32>, deadline: tokio::time::Instant) -> bool {
     loop {
         if !hook_group_has_members(pid) {
@@ -859,6 +886,28 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    #[derive(Clone, Default)]
+    struct CapturingWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for CapturingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+        type Writer = CapturingWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
     fn make_script(body: &str) -> tempfile::TempPath {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, "#!/bin/bash\n{}", body).unwrap();
@@ -952,6 +1001,28 @@ mod tests {
 
     #[tokio::test]
     #[serial(run_hooks)]
+    async fn a_grouped_hook_leads_its_own_group_and_carries_its_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("token");
+        let script = make_script(&format!(
+            "printf %s \"${}\" > {}",
+            HOOK_GROUP_TOKEN_ENV,
+            seen.display()
+        ));
+        let reported = std::cell::RefCell::new(None);
+        run_hook_grouped(script.to_str().unwrap(), &test_ctx(), |pid, token| {
+            let pgid = nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32)));
+            *reported.borrow_mut() = Some((pid, pgid, token.to_string()));
+        })
+        .await
+        .unwrap();
+        let (pid, pgid, token) = reported.take().expect("on_spawn must receive the pid");
+        assert_eq!(pgid.unwrap().as_raw(), pid as i32);
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), token);
+    }
+
+    #[tokio::test]
+    #[serial(run_hooks)]
     async fn bounded_hook_failure_is_not_reported_as_a_timeout() {
         let script = make_script("exit 3");
         let err = run_hook_bounded(
@@ -998,7 +1069,58 @@ mod tests {
             "trap '' TERM\nsleep 300 &\necho $! > {}\nwait",
             pidfile.display()
         ));
-        let bound = HookBound::new(Duration::from_secs(1), Duration::from_millis(100));
+        let bound = HookBound::new(Some(Duration::from_secs(1)), Duration::from_millis(100));
+        let err = run_hook_with(
+            script.to_str().unwrap(),
+            &test_ctx(),
+            Some(bound),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(!process_is_running(pid_recorded_in(&pidfile)));
+    }
+
+    #[tokio::test]
+    #[serial(run_hooks)]
+    async fn post_sigkill_group_survivor_is_logged() {
+        let log = CapturingWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        let _trace_guard = tracing::subscriber::set_default(subscriber);
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        wait_for_hook_group_exit_after_sigkill(pid, tokio::time::Instant::now()).await;
+
+        signal_hook_group(pid, nix::sys::signal::Signal::SIGKILL);
+        child.wait().await.unwrap();
+        let output = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        assert!(
+            output.contains("hook process group still has members after SIGKILL"),
+            "missing survivor warning: {output}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial(run_hooks)]
+    async fn bounded_hook_timeout_waits_for_a_sigkilled_descendant_to_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        // Detached from the hook's stderr so the log drain cannot stand in for the group wait.
+        let script = make_script(&format!(
+            "sh -c 'trap \"\" TERM; echo $$ > {}; exec sleep 300' 2>/dev/null &\nwait",
+            pidfile.display()
+        ));
+        let bound = HookBound::new(Some(Duration::from_secs(1)), Duration::from_millis(100));
         let err = run_hook_with(
             script.to_str().unwrap(),
             &test_ctx(),
@@ -1022,7 +1144,7 @@ mod tests {
             "setsid sleep 60 &\necho $! > {}\nwait",
             pidfile.display()
         ));
-        let bound = HookBound::new(Duration::from_secs(1), Duration::from_millis(100));
+        let bound = HookBound::new(Some(Duration::from_secs(1)), Duration::from_millis(100));
         let err = run_hook_with(
             script.to_str().unwrap(),
             &test_ctx(),

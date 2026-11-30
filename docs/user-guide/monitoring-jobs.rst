@@ -356,6 +356,12 @@ shows ``N/A``. In the partition view, where a row covers several nodes, the
 row shows the shared value only when every node in it agrees; otherwise, or
 when any node is unknown, it shows ``N/A``.
 
+The ``GRES`` column (``%G``), like ``Gres=`` in ``scontrol show node``, lists one
+``name[:type]:count`` entry per name and type: GPUs first in inventory order,
+then other device kinds by name, then countable pools, for example
+``gpu:mi300x:8,nic:pollara400:8,bandwidth:lustre:4096``. A node with none shows
+``(null)`` in ``sinfo`` and no ``Gres=`` line in ``scontrol``.
+
 ``-R`` / ``--list-reasons`` lists only nodes that are unavailable (``down``,
 ``drain``, ``drng``, ``err``), grouped by the admin reason set when the node was
 drained or downed, one row per reason with a compressed nodelist:
@@ -489,8 +495,8 @@ Flags:
      - Comma-separated field names (see below).
    * - ``--long``
      - ``-l``
-     - Long form; adds DerivedExitCode, Start, End, TimeLimit, the three
-       preemption fields, and Reason.
+     - Long form; adds DerivedExitCode, Submit, Start, End, TimeLimit, the
+       three preemption fields, and Reason.
    * - ``--brief``
      - ``-b``
      - Brief form: JobID, State, ExitCode.
@@ -517,18 +523,40 @@ Flags:
        still exits 0.
 
 Unlike ``squeue``, ``--format`` here takes **comma-separated field names**, not
-``%`` letters. Available fields include ``JobID``, ``JobName``, ``User``,
-``Account``, ``Partition``, ``State``, ``Elapsed``, ``NNodes``, ``ExitCode``,
-``DerivedExitCode``, ``Start``, ``End``, ``Submit``, ``TimeLimit``, ``NodeList``,
-``NCPUS``, ``ReqMem``, ``QOS``, ``PreemptedBy``, ``PreemptMode``, ``PreemptQOS``,
-``Borrowed``, ``Reason``, ``ReasonDetail``, ``EndedBy``, and ``ReqGPUS``. Set a per-field width with
-``Field%N``, e.g. ``JobName%20``.
+``%`` letters. The available fields are ``JobID``, ``JobIDRaw``, ``JobName``,
+``User``, ``Account``, ``Partition``, ``State``, ``Elapsed``, ``ElapsedRaw``,
+``NNodes``, ``ExitCode``, ``DerivedExitCode``, ``Start``, ``End``, ``Submit``,
+``TimeLimit``, ``NodeList``, ``NCPUS``, ``AllocCPUS``, ``ReqMem``, ``QOS``,
+``Reservation``, ``PreemptedBy``, ``PreemptMode``, ``PreemptQOS``, ``Borrowed``,
+``ReqGPUS``, ``Reason``, ``ReasonDetail``, and ``EndedBy``. ``AllocCPUS`` is the
+same value as ``NCPUS``, as in Slurm, and ``Reservation`` is blank for a job that
+ran outside a reservation. ``JobIDRaw`` is the bare numeric job ID, and
+``ElapsedRaw`` is ``Elapsed`` in whole seconds (``0`` for a job that never
+started).
+Set a per-field width with ``Field%N``, e.g. ``JobName%20``. Names are matched in
+full, ignoring case.
+
+A Slurm field Spur does not provide, such as ``AllocTRES``, ``MaxRSS``, or
+``WorkDir``, prints as an ``N/A`` column under its Slurm name, so a Slurm script
+keeps its column positions. A name Slurm does not know either fails with
+``Invalid field requested: <name>``: ``sacct`` exits non-zero and prints no table.
 
 ``NodeList`` is the compressed hostlist of the nodes the job was allocated, in
 the same form ``squeue`` and ``scontrol show job`` print (``node[01-04]``). It
-is recorded when the job starts, so it stays available after the job leaves
-the controller; a requeued job shows the nodes of its latest run. Jobs that
-started before this release recorded no node list and show it empty.
+is recorded when the job starts and again when it ends, so it stays available
+after the job leaves the controller; a requeued job shows the nodes of its
+latest run. A job that was never given nodes, such as one cancelled while
+waiting in the queue, shows ``None assigned``, as Slurm prints it. A job
+cancelled while its launch was still being confirmed shows the nodes it was
+given, with ``Start`` reading ``Unknown``. Jobs that started before this
+release recorded no node list and show it empty.
+
+``QOS`` is the QOS the job ran under, including a default QOS applied at
+submission. Spur has no stock ``normal`` QOS: a job that resolved to no QOS,
+with no ``accounting.default_qos`` configured, shows it empty. ``Submit`` is
+when the job was submitted and stays fixed across requeues, so for a job that
+was never requeued ``Start`` minus ``Submit`` is how long it waited in the
+queue.
 
 ``NCPUS`` is the job's total allocated CPUs, recorded when the job starts: for
 a ``--cpus-per-gpu`` job this already counts the CPUs its GPUs brought in, so
@@ -593,7 +621,11 @@ example ``sacct -n -s FAILED,NODE_FAIL --format=Reason`` piped through
    * - ``CompletingTimeout``
      - FAILED
      - The controller stopped waiting for the job's nodes to report; the
-       detail lists the nodes that never did.
+       detail lists the nodes that never did. ``ExitCode`` still comes from the
+       node whose report decides the job, such as the first copy that failed,
+       and reads ``1:0`` only when that node exited cleanly. A node the kernel
+       OOM-killed ends the job ``OUT_OF_MEMORY`` instead, unless it was a copy
+       stopped after another copy failed.
    * - ``TimeLimit``
      - TIMEOUT
      - The job reached its time limit, however the process then died.
@@ -740,6 +772,30 @@ The user names are shown to the same audience as ``EndedBy`` in ``sacct``
    scontrol show job 1024
    spur show node node01
    scontrol show partition gpu
+
+One record per line — ``-o`` / ``--oneliner``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``-o`` (``--oneliner``) prints each job, node, partition, or reservation on a
+single line of space-separated ``Key=Value`` pairs instead of the indented
+multi-line block, which makes the output easy to filter with ``grep`` or
+``awk``. The flag may appear before or after the entity. Every other entity
+(``step``, ``config``, ``federation``, ``assoc_mgr``, ``topology``,
+``hostnames``, ``hostlist``, ``hostlistsorted``) accepts ``-o`` and prints its
+usual output.
+
+.. code-block:: bash
+
+   scontrol show reservation maint -o
+   # ReservationName=maint StartTime=... EndTime=... Nodes=n[1-2] Users=alice,bob
+
+   scontrol -o show reservation maint | grep -oE 'EndTime=[^ ]+|Users=[^ ]+'
+
+Values that contain spaces, such as a node's ``Reason=`` or a job's
+``Comment=``, are printed as-is, so a field-splitting parser should anchor on
+the next ``Key=`` rather than on whitespace alone. Repeated lines become
+repeated keys on the one line (a node prints one ``GPUDevice=`` group per GPU),
+so a parser that builds a key-to-value map keeps only the last of them.
 
 Expanding node lists — ``scontrol show hostnames`` / ``hostlist``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1676,8 +1732,10 @@ so the resources become usable within about 40 seconds.
 **Update a job or node** with ``scontrol update`` and ``Key=Value`` pairs. Job
 updates need ``JobId=`` and accept ``Priority=``, ``TimeLimit=``, ``Partition=``,
 ``Account=``, ``Comment=``, ``QOS=``, and ``ExcNodeList=`` (also spelled
-``ExcludedNodes=``). Node updates need ``NodeName=`` and accept ``State=`` and
-``Reason=``.
+``ExcludedNodes=``). A job's owner can shorten its ``TimeLimit=``, but only an
+operator or administrator can lengthen it. Under the default ``permissive`` auth
+mode, a request with no credential is trusted and can lengthen it. Node updates need
+``NodeName=`` and accept ``State=`` and ``Reason=``.
 
 ``ExcNodeList=`` takes a hostlist expression and replaces the job's excluded
 nodes, the list ``sbatch -x`` sets; an empty or blank value clears it, and an

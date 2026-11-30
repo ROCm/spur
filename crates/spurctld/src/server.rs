@@ -223,6 +223,9 @@ pub struct ControllerService {
     /// Default HA control-plane count (`[cluster] control_plane_replicas`) when `spur k8s up`
     /// requests neither `--replicas` nor an explicit node set.
     control_plane_replicas: u32,
+    /// Whether `main` started the k0s reconcile loop. Captured at startup, not read from the live
+    /// config: the loop is spawned once, and `scontrol reconfigure` can neither start nor stop it.
+    k0s_reconcile_running: bool,
     /// JWT signing key for node tokens, captured at startup. Deliberately NOT
     /// re-read on `scontrol reconfigure`: swapping it live would instantly fail
     /// verification of every outstanding node token (7-day TTL), silently
@@ -327,6 +330,12 @@ impl LeaderProxy {
 
 const STEP_REAWAIT_ATTEMPTS: u32 = 30;
 const STEP_REAWAIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long past the kill wait a client-ended step's nodes get to confirm it gone,
+/// before the run's end or the completing timeout is left to settle it.
+const STEP_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(90);
+/// Between `AwaitStep` calls to a node that is not sure yet: one mid-cleanup
+/// answers unavailable, and the step's own caller may still hold its waiter.
+const STEP_GONE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const STEP_REPLAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// tonic surfaces a dropped connection as Unknown/"transport error" rather than
@@ -489,6 +498,238 @@ async fn reawait_step(
     Err(Status::unavailable(
         "lost contact with the step's agent and could not re-attach",
     ))
+}
+
+/// This leader's claim on waiting for a step's nodes to confirm it gone, so the
+/// periodic pass and a client's end never wait on one step twice. Released on drop.
+struct StepEndConfirmation {
+    cluster: Arc<ClusterManager>,
+    job_id: u32,
+    run_attempt: u32,
+    step_id: u32,
+}
+
+impl StepEndConfirmation {
+    fn claim(
+        cluster: &Arc<ClusterManager>,
+        job_id: u32,
+        run_attempt: u32,
+        step_id: u32,
+    ) -> Option<Self> {
+        cluster
+            .begin_step_end_confirmation(job_id, run_attempt, step_id)
+            .then(|| Self {
+                cluster: cluster.clone(),
+                job_id,
+                run_attempt,
+                step_id,
+            })
+    }
+}
+
+impl Drop for StepEndConfirmation {
+    fn drop(&mut self) {
+        self.cluster
+            .end_step_end_confirmation(self.job_id, self.run_attempt, self.step_id);
+    }
+}
+
+/// Start waiting on its nodes for each step an ending run still records live on a
+/// node it keeps. Its client may be gone, so nothing else would record its end and
+/// the run would sit out the completing timeout. Returns how many waits it started.
+pub(crate) fn confirm_steps_on_kept_nodes(
+    cluster: &Arc<ClusterManager>,
+    job: &spur_core::job::Job,
+) -> usize {
+    if job.retained_nodes.is_empty() {
+        return 0;
+    }
+    let kill_wait =
+        crate::scheduler_loop::graceful_kill_wait_secs(&cluster.config().scheduler, job);
+    let mut started = 0;
+    for step in cluster.get_steps(job.job_id) {
+        let live = spur_core::step::is_user_step(step.step_id) && !step.state.is_terminal();
+        if !live
+            || !step
+                .nodes
+                .iter()
+                .any(|node| job.retained_nodes.contains(node))
+        {
+            continue;
+        }
+        let Some(claim) =
+            StepEndConfirmation::claim(cluster, job.job_id, job.run_attempt, step.step_id)
+        else {
+            continue;
+        };
+        tokio::spawn(record_step_end_once_gone(
+            claim,
+            step,
+            job.spec.user.clone(),
+            std::time::Duration::from_secs(u64::from(kill_wait)),
+            0,
+            true,
+        ));
+        started += 1;
+    }
+    started
+}
+
+/// Record an end of `step` once every node it was placed on confirms it gone.
+/// spurd answers `AwaitStep` only after a step's cleanup, while `CancelStep` just signals
+/// it; a cancel escalates to SIGKILL after the kill wait, as a job cancel does.
+async fn record_step_end_once_gone(
+    claim: StepEndConfirmation,
+    step: spur_core::step::JobStep,
+    user: String,
+    kill_wait: std::time::Duration,
+    exit_code: i32,
+    cancelled: bool,
+) {
+    let cluster = claim.cluster.clone();
+    let run_attempt = claim.run_attempt;
+    let (job_id, step_id) = (step.job_id, step.step_id);
+    let deadline = tokio::time::Instant::now() + kill_wait + STEP_GONE_GRACE;
+    let mut checks = tokio::task::JoinSet::new();
+    for node in step.nodes.clone() {
+        let (cluster, user, step) = (cluster.clone(), user.clone(), step.clone());
+        checks.spawn(async move {
+            step_gone_on(&cluster, &node, &step, run_attempt, &user, deadline).await
+        });
+    }
+    let kill = tokio::time::sleep(kill_wait);
+    tokio::pin!(kill);
+    let mut killed = !cancelled;
+    let mut all_gone = true;
+    loop {
+        tokio::select! {
+            checked = checks.join_next() => match checked {
+                Some(Ok(true)) => {}
+                Some(_) => all_gone = false,
+                None => break,
+            },
+            () = &mut kill, if !killed => {
+                killed = true;
+                crate::scheduler_loop::cancel_step_on_nodes(
+                    &cluster,
+                    job_id,
+                    run_attempt,
+                    step_id,
+                    &step.nodes,
+                    crate::scheduler_loop::SIGKILL,
+                )
+                .await;
+            }
+        }
+    }
+    if !all_gone {
+        warn!(
+            job_id,
+            step_id, "a step's nodes did not confirm it gone; leaving its end to the run's"
+        );
+        return;
+    }
+    if cluster
+        .get_step(job_id, step_id)
+        .is_none_or(|recorded| recorded.state.is_terminal())
+    {
+        return;
+    }
+    if let Err(error) = cluster.record_step_complete(job_id, step_id, exit_code, false, cancelled) {
+        warn!(job_id, step_id, %error, "failed to record step completion");
+    }
+}
+
+/// Whether an agent's not-found for a step is final rather than an agent just back that
+/// has not adopted its sessions yet: one registered before the step started has not
+/// restarted since, and one up as long as a re-attach waits has adopted all it will.
+fn not_found_is_final(
+    agent_registered: Option<DateTime<Utc>>,
+    step_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    adoption: std::time::Duration,
+) -> bool {
+    agent_registered.is_some_and(|registered| {
+        step_started.is_some_and(|started| registered < started)
+            || (now - registered).to_std().is_ok_and(|up| up >= adoption)
+    })
+}
+
+/// Whether `node`'s agent confirms the step gone by `deadline`: it answers `AwaitStep`
+/// once the step's cleanup is done, and not-found when it has nothing of the step,
+/// which counts once final (see `not_found_is_final`) or once it lasts a re-attach.
+async fn step_gone_on(
+    cluster: &ClusterManager,
+    node: &str,
+    step: &spur_core::step::JobStep,
+    run_attempt: u32,
+    user: &str,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let (job_id, step_id) = (step.job_id, step.step_id);
+    let adoption = STEP_REAWAIT_BACKOFF * STEP_REAWAIT_ATTEMPTS;
+    let mut not_found_since = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        // A node gone from the table has no slice left to free.
+        let Some(record) = cluster.get_node(node) else {
+            return true;
+        };
+        let answer = match crate::scheduler_loop::node_comm_http_url(&record) {
+            Some(addr) => {
+                await_step_at(addr, job_id, run_attempt, step_id, user, deadline - now).await
+            }
+            None => Err(Code::Unavailable),
+        };
+        match answer {
+            Ok(()) => return true,
+            Err(Code::NotFound) => {
+                let settled_agent = not_found_is_final(
+                    record.agent_start_time,
+                    step.start_time,
+                    Utc::now(),
+                    adoption,
+                );
+                if settled_agent || now - *not_found_since.get_or_insert(now) >= adoption {
+                    return true;
+                }
+            }
+            Err(_) => not_found_since = None,
+        }
+        tokio::time::sleep(STEP_GONE_POLL.min(deadline.saturating_duration_since(now))).await;
+    }
+}
+
+/// One `AwaitStep` call, which waits for the step to end, bounded by `limit`.
+async fn await_step_at(
+    addr: String,
+    job_id: u32,
+    run_attempt: u32,
+    step_id: u32,
+    user: &str,
+    limit: std::time::Duration,
+) -> Result<(), Code> {
+    let call = async {
+        let mut agent = crate::agent_client::connect(addr)
+            .await
+            .map_err(|_| Code::Unavailable)?;
+        agent
+            .await_step(spur_proto::AwaitStepRequest {
+                job_id,
+                step_id,
+                user: user.to_string(),
+                run_attempt,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code())
+    };
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or(Err(Code::DeadlineExceeded))
 }
 
 /// The credential the controller presents to agents. Unlike the admission key
@@ -763,7 +1004,7 @@ impl ControllerService {
 
         // A node that already reported its part of a victim's grace has no
         // supervisor left to answer, which is not a lost cohort.
-        let expected_nodes = job.held_nodes();
+        let expected_nodes = job.running_nodes();
         let mut missing = Vec::new();
         let mut set = tokio::task::JoinSet::new();
         let mut handle_to_node = HashMap::new();
@@ -1149,6 +1390,17 @@ impl ControllerService {
                 "{op} requires cluster admin"
             )))
         }
+    }
+
+    /// `up`, `down` and `add-nodes` only record intent; the reconcile loop is what acts on it.
+    fn require_k0s_reconcile(&self, op: &str) -> Result<(), Status> {
+        if self.k0s_reconcile_running {
+            return Ok(());
+        }
+        Err(Status::failed_precondition(format!(
+            "{op}: k0s management is not running on this controller ([cluster] enabled was false \
+             when spurctld started); set it in spur.conf on every controller and restart spurctld"
+        )))
     }
 
     fn caller_is_operator(&self, identity: Option<&spur_core::auth::Identity>) -> bool {
@@ -1633,7 +1885,8 @@ pub(crate) fn cancel_reclaim_grace(kill_wait_secs: u32) -> chrono::Duration {
 }
 
 /// Whether `node` may release its reported run (never one newer than this controller applied): the
-/// run is over, the job is active elsewhere or queued with no launch here, or unknown but ours.
+/// run is over, the job is active but no longer holds `node`, queued with no launch here, or
+/// unknown but ours.
 fn is_reclaimable(cluster: &ClusterManager, node: &str, report: &RunningJobStatus) -> bool {
     let Some(job) = cluster.get_job(report.job_id) else {
         return report.job_id < cluster.peek_next_job_id();
@@ -1661,9 +1914,7 @@ fn is_reclaimable(cluster: &ClusterManager, node: &str, report: &RunningJobStatu
     }
     // State and allocation commit as two WAL entries, so an empty nodelist
     // on an active job is not yet authoritative.
-    job.state.is_active()
-        && !job.allocated_nodes.is_empty()
-        && !job.allocated_nodes.iter().any(|n| n == node)
+    job.state.is_active() && !job.allocated_nodes.is_empty() && !job.is_held_on(node)
 }
 
 /// Jobs a heartbeat reported with a non-empty translated GPU set, for the
@@ -2139,6 +2390,8 @@ impl SlurmController for ControllerService {
                     ("priority", req.priority.map(Into::into)),
                     ("comment", req.comment.clone().map(Into::into)),
                     ("exclude", req.exclude.clone().map(Into::into)),
+                    ("time_limit", req.time_limit.map(|d| d.seconds.into())),
+                    ("qos", req.qos.clone().map(Into::into)),
                 ]),
             )
             .asserted_actor(&req.user),
@@ -2179,16 +2432,15 @@ impl SlurmController for ControllerService {
         // Same ceiling as submit: a non-privileged caller cannot raise priority above the cap
         // post-submit. UpdateJob returns Empty, so there is no response field to carry a warning —
         // log it instead, so a clamp on this path is at least observable.
-        if let Some(w) = Self::clamp_priority(
+        let priority_warning = Self::clamp_priority(
             &mut req.priority,
             caller_is_privileged,
             self.cluster.config().scheduler.max_user_priority,
-        ) {
-            warn!(job_id = req.job_id, "{w}");
-        }
+        );
 
         let time_limit = req.time_limit.map(|d| chrono::Duration::seconds(d.seconds));
-
+        let may_raise_time_limit =
+            caller_is_privileged || self.caller_is_operator(__identity.as_ref());
         self.cluster
             .update_job(
                 req.job_id,
@@ -2199,9 +2451,13 @@ impl SlurmController for ControllerService {
                 req.account,
                 req.qos,
                 req.exclude,
+                may_raise_time_limit,
             )
             .map_err(update_job_err_to_status)?;
 
+        if let Some(w) = priority_warning {
+            warn!(job_id = req.job_id, "{w}");
+        }
         Ok(Response::new(()))
     }
 
@@ -2901,6 +3157,7 @@ impl SlurmController for ControllerService {
                 self.stop_remaining_nodes(req.job_id, &result, &req.reporting_node);
                 Ok(Response::new(()))
             }
+            Some(Ok(NodeCompleteResult::StillRunning)) => Ok(Response::new(())),
             Some(Ok(NodeCompleteResult::AlreadyTerminal)) => {
                 warn!(
                     job_id = req.job_id,
@@ -3342,11 +3599,16 @@ impl SlurmController for ControllerService {
             )));
         }
 
-        // Not allocated_nodes: a node that already reported (a victim in its grace)
-        // was freed and may belong to another job now.
-        let step_nodes =
-            resolve_step_nodes(&job.held_nodes(), req.num_nodes, &req.nodelist, &req.node)
-                .map_err(Status::invalid_argument)?;
+        // Not allocated_nodes: a node that already reported has finished its part
+        // of the job, and may already belong to another one.
+        let step_nodes = resolve_step_nodes(
+            &job.running_nodes(),
+            &job.finished_nodes(),
+            req.num_nodes,
+            &req.nodelist,
+            &req.node,
+        )
+        .map_err(Status::invalid_argument)?;
         self.cluster
             .validate_step_bindings(&job, &step_nodes)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
@@ -3467,9 +3729,14 @@ impl SlurmController for ControllerService {
             )));
         }
 
-        self.cluster
-            .record_step_complete(job_id, req.step_id, req.exit_code, false, req.cancelled)
-            .map_err(|e| Status::internal(format!("failed to record step completion: {e}")))?;
+        // Ending the step there may free a node the run kept for it, so its nodes, not
+        // the client, have to confirm it gone before the end is recorded.
+        let confirm_first = crate::cluster::keeps_nodes_for_steps(&job);
+        if !confirm_first {
+            self.cluster
+                .record_step_complete(job_id, req.step_id, req.exit_code, false, req.cancelled)
+                .map_err(|e| Status::internal(format!("failed to record step completion: {e}")))?;
+        }
 
         // srun abandoning a step may have left an admitted retry running (or
         // about to claim) on its nodes: stop it there too, not just in the
@@ -3484,6 +3751,26 @@ impl SlurmController for ControllerService {
                 15,
             )
             .await;
+        }
+
+        let claim = confirm_first
+            .then(|| {
+                StepEndConfirmation::claim(&self.cluster, job_id, job.run_attempt, req.step_id)
+            })
+            .flatten();
+        if let Some(claim) = claim {
+            let kill_wait = crate::scheduler_loop::graceful_kill_wait_secs(
+                &self.cluster.config().scheduler,
+                &job,
+            );
+            tokio::spawn(record_step_end_once_gone(
+                claim,
+                step,
+                job.spec.user.clone(),
+                std::time::Duration::from_secs(u64::from(kill_wait)),
+                req.exit_code,
+                req.cancelled,
+            ));
         }
 
         Ok(Response::new(()))
@@ -3957,10 +4244,10 @@ impl SlurmController for ControllerService {
             )));
         }
 
-        // Not allocated_nodes: a node that already reported (a victim in its grace)
-        // was freed and may belong to another job now.
+        // Not allocated_nodes: a node that already reported has finished its part
+        // of the job, and may already belong to another one.
         let node_name =
-            job.held_nodes().into_iter().next().ok_or_else(|| {
+            job.running_nodes().into_iter().next().ok_or_else(|| {
                 Status::internal(format!("job {} has no allocated nodes", job_id))
             })?;
 
@@ -4032,10 +4319,10 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        // Not allocated_nodes: a node that already reported (a victim in its grace)
-        // was freed and may belong to another job now.
-        let held_nodes = job.held_nodes();
-        if held_nodes.is_empty() {
+        // Not allocated_nodes: a node that already reported has finished its part
+        // of the job, and may already belong to another one.
+        let running_nodes = job.running_nodes();
+        if running_nodes.is_empty() {
             return Err(Status::failed_precondition(format!(
                 "job {} has no allocated nodes — is the allocation still active?",
                 job_id
@@ -4057,8 +4344,15 @@ impl SlurmController for ControllerService {
                 .map(Response::new);
         }
 
-        validate_step_nodes_for_run(job_id, req.step_id, step.state, &step.nodes, &held_nodes)
-            .map_err(Status::failed_precondition)?;
+        validate_step_nodes_for_run(
+            job_id,
+            req.step_id,
+            step.state,
+            &step.nodes,
+            &running_nodes,
+            &job.finished_nodes(),
+        )
+        .map_err(Status::failed_precondition)?;
         self.cluster
             .validate_step_bindings(&job, &step.nodes)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
@@ -4645,6 +4939,7 @@ impl SlurmController for ControllerService {
         let mut req = request.into_inner();
         Self::authoritative_user(&mut req.caller, __identity.as_ref());
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster up")?;
+        self.require_k0s_reconcile("k0s cluster up")?;
         let state = self.cluster.k0s_state();
         let nodes = self.cluster.get_nodes();
         let assigned = nodes.iter().any(|n| n.k0s_role.is_some());
@@ -4781,6 +5076,7 @@ impl SlurmController for ControllerService {
             .asserted_actor(&req.caller),
         );
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster add-nodes")?;
+        self.require_k0s_reconcile("k0s cluster add-nodes")?;
 
         let state = self.cluster.k0s_state();
         // Online add only makes sense on a running cluster.
@@ -4985,6 +5281,16 @@ impl SlurmController for ControllerService {
         let mut req = request.into_inner();
         Self::authoritative_user(&mut req.caller, __identity.as_ref());
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster down")?;
+        // With no role assigned, recording `Down` is the whole teardown, so a cluster left in
+        // `provisioning` by a controller without the loop can still be cleared.
+        let role_held = self
+            .cluster
+            .get_nodes()
+            .iter()
+            .any(|n| n.k0s_role.is_some());
+        if role_held {
+            self.require_k0s_reconcile("k0s cluster down")?;
+        }
         self.cluster
             .set_k0s_phase(
                 spur_core::k0s::K0sPhase::Down,
@@ -5111,7 +5417,7 @@ pub fn build_service(
     raft_handle: Arc<RaftHandle>,
     rpc_stats: Arc<RpcStatsCollector>,
     sched_stats: Arc<SchedStatsCollector>,
-    control_plane_replicas: u32,
+    startup_cluster: &spur_core::config::ClusterConfig,
     jwt_key: String,
     bearer: &spur_core::auth::BearerAuth,
 ) -> ControllerService {
@@ -5141,7 +5447,8 @@ pub fn build_service(
         leader_proxy,
         rpc_stats,
         sched_stats,
-        control_plane_replicas,
+        control_plane_replicas: startup_cluster.control_plane_replicas,
+        k0s_reconcile_running: startup_cluster.enabled,
         jwt_key,
         node_identity_key_configured,
         incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -5370,8 +5677,18 @@ fn resolve_step_container(
     }
 }
 
+/// Why a step cannot use `node`: it already ended its part of the job, or never had one.
+fn unavailable_step_node(node: &str, finished: &[String]) -> String {
+    if finished.iter().any(|n| n == node) {
+        format!("node {node} already finished its part of this job")
+    } else {
+        format!("node {node} is not allocated to this job")
+    }
+}
+
 fn resolve_step_nodes(
     allocated: &[String],
+    finished: &[String],
     requested_count: u32,
     requested_list: &str,
     legacy_node: &str,
@@ -5394,7 +5711,7 @@ fn resolve_step_nodes(
                 ));
             }
             if !allocated.contains(node) {
-                return Err(format!("node {node} is not allocated to this job"));
+                return Err(unavailable_step_node(node, finished));
             }
         }
         if requested_count > 0 && requested_count as usize != requested.len() {
@@ -5407,7 +5724,7 @@ fn resolve_step_nodes(
     }
 
     if !legacy_node.is_empty() {
-        let node = select_step_node(allocated, legacy_node)?;
+        let node = select_step_node(allocated, finished, legacy_node)?;
         return Ok(vec![node.to_string()]);
     }
 
@@ -5430,6 +5747,7 @@ fn validate_step_nodes_for_run(
     state: spur_core::step::StepState,
     step_nodes: &[String],
     held: &[String],
+    finished: &[String],
 ) -> Result<(), String> {
     if state != spur_core::step::StepState::Running {
         return Err(format!(
@@ -5441,6 +5759,9 @@ fn validate_step_nodes_for_run(
         return Err(format!("step {job_id}.{step_id} has no nodes"));
     }
     for node in step_nodes {
+        if finished.contains(node) {
+            return Err(unavailable_step_node(node, finished));
+        }
         if !held.contains(node) {
             return Err(format!(
                 "step node {node} is not in the job's current allocation"
@@ -5477,7 +5798,11 @@ fn map_step_plan_to_nodes(
     }
 }
 
-fn select_step_node<'a>(allocated: &'a [String], requested: &str) -> Result<&'a str, String> {
+fn select_step_node<'a>(
+    allocated: &'a [String],
+    finished: &[String],
+    requested: &str,
+) -> Result<&'a str, String> {
     if requested.is_empty() {
         return allocated
             .first()
@@ -5488,7 +5813,7 @@ fn select_step_node<'a>(allocated: &'a [String], requested: &str) -> Result<&'a 
         .iter()
         .find(|n| n.as_str() == requested)
         .map(String::as_str)
-        .ok_or_else(|| format!("node {requested} is not allocated to this job"))
+        .ok_or_else(|| unavailable_step_node(requested, finished))
 }
 
 // ---- Proto conversion helpers ----
@@ -5787,28 +6112,12 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
 
 fn proto_to_resource_set(r: spur_proto::proto::ResourceSet) -> spur_core::resource::ResourceSet {
     // Backfill so no stable_id==0 from a legacy/mixed-version agent reaches accounting.
+    #[allow(deprecated)]
+    let legacy_gpus = r.gpus;
     let mut rs = spur_core::resource::ResourceSet {
         cpus: r.cpus,
         memory_mb: r.memory_mb,
-        gpus: r
-            .gpus
-            .into_iter()
-            .map(|g| spur_core::resource::GpuResource {
-                device_id: g.device_id,
-                gpu_type: g.gpu_type,
-                memory_mb: g.memory_mb,
-                peer_gpus: g.peer_gpus,
-                link_type: match g.link_type {
-                    1 => spur_core::resource::GpuLinkType::XGMI,
-                    2 => spur_core::resource::GpuLinkType::NVLink,
-                    _ => spur_core::resource::GpuLinkType::PCIe,
-                },
-                topology: g.topology.map(spur_core::device_topology::from_proto),
-                stable_id: g.stable_id,
-                numa_node: g.numa_node,
-                affinity_cpus: g.affinity_cpus,
-            })
-            .collect(),
+        devices: spur_core::device::devices_from_proto(r.devices, legacy_gpus),
         generic: r.generic,
         generation: r.generation,
         fabric_binding_version: r.fabric_binding_version,
@@ -6542,37 +6851,13 @@ pub(crate) fn allocations_to_proto(
 pub(crate) fn resource_to_proto(
     r: &spur_core::resource::ResourceSet,
 ) -> spur_proto::proto::ResourceSet {
+    let (devices, legacy_gpus) = spur_core::device::devices_to_proto(&r.devices);
+    #[allow(deprecated)]
     spur_proto::proto::ResourceSet {
         cpus: r.cpus,
         memory_mb: r.memory_mb,
-        gpus: r
-            .gpus
-            .iter()
-            .map(|g| spur_proto::proto::GpuResource {
-                device_id: g.device_id,
-                gpu_type: g.gpu_type.clone(),
-                memory_mb: g.memory_mb,
-                peer_gpus: g.peer_gpus.clone(),
-                link_type: match g.link_type {
-                    spur_core::resource::GpuLinkType::XGMI => {
-                        spur_proto::proto::GpuLinkType::GpuLinkXgmi as i32
-                    }
-                    spur_core::resource::GpuLinkType::NVLink => {
-                        spur_proto::proto::GpuLinkType::GpuLinkNvlink as i32
-                    }
-                    spur_core::resource::GpuLinkType::PCIe => {
-                        spur_proto::proto::GpuLinkType::GpuLinkPcie as i32
-                    }
-                },
-                topology: g
-                    .topology
-                    .as_ref()
-                    .map(spur_core::device_topology::to_proto),
-                stable_id: g.stable_id,
-                numa_node: g.numa_node,
-                affinity_cpus: g.affinity_cpus.clone(),
-            })
-            .collect(),
+        gpus: legacy_gpus,
+        devices,
         generic: r.generic.clone(),
         generation: r.generation,
         fabric_binding_version: r.fabric_binding_version,
@@ -6745,6 +7030,7 @@ fn update_job_err_to_status(err: anyhow::Error) -> Status {
         Some(crate::cluster::JobUpdateRefusal::FailedPrecondition(m)) => {
             Status::failed_precondition(m)
         }
+        Some(crate::cluster::JobUpdateRefusal::PermissionDenied(m)) => Status::permission_denied(m),
         None => Status::internal(err.to_string()),
     }
 }
@@ -6796,8 +7082,8 @@ fn stragglers_after_report(
     use crate::cluster::NodeCompleteResult;
 
     match result {
-        NodeCompleteResult::Completing => step_launch_stragglers(job, None),
-        NodeCompleteResult::InGrace => step_launch_stragglers(job, Some(reporting_node)),
+        NodeCompleteResult::Completing => ended_run_stragglers(job, reporting_node, false),
+        NodeCompleteResult::InGrace => ended_run_stragglers(job, reporting_node, true),
         _ => Vec::new(),
     }
 }
@@ -6822,13 +7108,23 @@ fn remaining_nodes_stop(
     })
 }
 
-/// Nodes to stop once a node of a batch-host run reports. With `primary_only`, only the batch
-/// host (the first allocated node) counts: the others run a hold script that never reports.
-fn step_launch_stragglers(job: &spur_core::job::Job, primary_only: Option<&str>) -> Vec<String> {
-    let launches_steps = job.script_placement() == ResolvedPlacement::BatchHost;
-    let reporter_ended_the_job = primary_only
-        .is_none_or(|node| job.allocated_nodes.first().map(String::as_str) == Some(node));
-    if launches_steps && reporter_ended_the_job {
+/// Nodes to stop when `reporting_node`'s report ended the run, or retries the one that did, even a
+/// finished copy's node held for a step. A per-node run ends at its first failed or last copy; a
+/// batch-host one at any report, but in a grace only at the batch host's: the rest just hold.
+fn ended_run_stragglers(
+    job: &spur_core::job::Job,
+    reporting_node: &str,
+    in_grace: bool,
+) -> Vec<String> {
+    let ended = match job.script_placement() {
+        ResolvedPlacement::BatchHost => {
+            !in_grace || job.allocated_nodes.first().map(String::as_str) == Some(reporting_node)
+        }
+        ResolvedPlacement::AllNodes => {
+            job.all_nodes_completed() || job.first_failed_node.as_deref() == Some(reporting_node)
+        }
+    };
+    if ended {
         job.held_nodes()
     } else {
         Vec::new()
@@ -6920,6 +7216,7 @@ pub(crate) mod test_support {
             rpc_stats: Arc::new(RpcStatsCollector::new()),
             sched_stats: Arc::new(SchedStatsCollector::new("sched/backfill")),
             control_plane_replicas: 1,
+            k0s_reconcile_running: false,
             jwt_key: String::new(),
             node_identity_key_configured: false,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -7185,18 +7482,18 @@ mod tests {
 
     #[test]
     fn resource_set_proto_round_trip_preserves_stable_id_generation_topology_and_affinity() {
-        use spur_core::resource::{GpuLinkType, GpuResource, ResourceSet};
+        use spur_core::device::Device;
+        use spur_core::resource::ResourceSet;
         let rs = ResourceSet {
             fabric_binding_version: 0,
             block_file_revision: None,
             cpus: 8,
             memory_mb: 1024,
-            gpus: vec![GpuResource {
-                device_id: 1,
-                gpu_type: "mi300x".into(),
-                memory_mb: 196_608,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::XGMI,
+            devices: vec![Device {
+                gres_name: "gpu".into(),
+                device_type: "mi300x".into(),
+                stable_id: 129,
+                index: 1,
                 topology: Some(spur_core::resource::DeviceTopology {
                     pci_bdf: Some("0001:04:00.0".into()),
                     fabric: Some(spur_core::device_topology::FabricObservation {
@@ -7207,7 +7504,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                stable_id: 129,
                 numa_node: Some(1),
                 affinity_cpus: vec![64, 65, 192, 193],
             }],
@@ -7217,8 +7513,8 @@ mod tests {
         };
         let back = proto_to_resource_set(resource_to_proto(&rs));
         assert_eq!(back.generation, 42);
-        assert_eq!(back.gpus[0].stable_id, 129);
-        assert_eq!(back.gpus[0].device_id, 1);
+        assert_eq!(back.devices[0].stable_id, 129);
+        assert_eq!(back.devices[0].index, 1);
         assert_eq!(back, rs);
     }
 
@@ -8275,6 +8571,43 @@ mod tests {
         );
     }
 
+    /// What an agent still holds of an active run on a node the run gave back is
+    /// reclaimable; on a node the run still charges, a finished copy's included, it is not.
+    #[tokio::test]
+    async fn is_reclaimable_follows_whether_the_active_run_still_holds_the_node() {
+        use crate::raft::StateMachineApply;
+        use spur_core::wal::WalOperation;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cluster =
+            Arc::new(crate::cluster::ClusterManager::new(test_slurm_config(), dir.path()).unwrap());
+        place(&cluster, 60, &["n1", "n2", "n3"], 1);
+        cluster.apply_operation(&WalOperation::job_state_change(
+            60,
+            JobState::Pending,
+            JobState::Running,
+        ));
+        let copy_exit = |node: &str, exit_code| WalOperation::JobCopyExited {
+            job_id: 60,
+            node_name: node.into(),
+            exit_code,
+            signal: 0,
+            run_attempt: 1,
+            at: None,
+        };
+
+        cluster.apply_operation(&copy_exit("n1", 0));
+        assert!(!is_reclaimable(&cluster, "n1", &report_run(60, 1)));
+
+        cluster.apply_operation(&copy_exit("n2", 3));
+        assert!(is_reclaimable(&cluster, "n1", &report_run(60, 1)));
+        assert!(is_reclaimable(&cluster, "n2", &report_run(60, 1)));
+        assert!(
+            !is_reclaimable(&cluster, "n3", &report_run(60, 1)),
+            "its copy is still being stopped"
+        );
+    }
+
     /// A hold naming an older run leaves the newer run's reservation in place,
     /// so the node being launched on must not be told to release it.
     #[tokio::test]
@@ -9201,6 +9534,17 @@ mod tests {
         test_service_with(dir, step_test_config()).await
     }
 
+    fn k0s_test_config() -> spur_core::config::SlurmConfig {
+        let mut config = step_test_config();
+        config.cluster.enabled = true;
+        config
+    }
+
+    /// A controller started with `[cluster] enabled`, so its k0s reconcile loop runs.
+    async fn k0s_test_service(dir: &tempfile::TempDir) -> ControllerService {
+        test_service_with(dir, k0s_test_config()).await
+    }
+
     /// `test_service` with an explicit config, so a test can exercise a config-gated code path
     /// (e.g. `[cluster] allow_admin_kubeconfig`).
     async fn test_service_with(
@@ -9219,6 +9563,15 @@ mod tests {
         let cluster = std::sync::Arc::new(
             ClusterManager::new_with_config_path(config, dir.path(), config_path).unwrap(),
         );
+        test_service_over(dir, cluster).await
+    }
+
+    /// `test_service_with` over a caller-built `ClusterManager`, e.g. one given a config path so
+    /// the test can `reconfigure` it.
+    async fn test_service_over(
+        dir: &tempfile::TempDir,
+        cluster: std::sync::Arc<crate::cluster::ClusterManager>,
+    ) -> ControllerService {
         let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), cluster.clone())
             .await
             .unwrap();
@@ -9234,6 +9587,7 @@ mod tests {
         // key/mode pairing that the config it was built from would never produce.
         let jwt_key = resolve_startup_jwt_key(&cluster.config()).expect("resolve signing key");
         let node_identity_key_configured = cluster.config().auth.has_jwt_key();
+        let k0s_reconcile_running = cluster.config().cluster.enabled;
         ControllerService {
             cluster,
             raft: raft.clone(),
@@ -9242,6 +9596,7 @@ mod tests {
             rpc_stats: std::sync::Arc::new(RpcStatsCollector::new()),
             sched_stats: std::sync::Arc::new(SchedStatsCollector::new("backfill")),
             control_plane_replicas: 1,
+            k0s_reconcile_running,
             jwt_key,
             node_identity_key_configured,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -12324,16 +12679,356 @@ mod tests {
     }
 
     async fn report_node_finished(svc: &ControllerService, job_id: u32, node: &str) {
+        report_node_exit(svc, job_id, node, 0).await;
+    }
+
+    async fn report_node_exit(svc: &ControllerService, job_id: u32, node: &str, exit_code: i32) {
         let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+        let state = if exit_code == 0 {
+            JobState::Completed
+        } else {
+            JobState::Failed
+        };
         svc.report_job_status(Request::new(ReportJobStatusRequest {
             job_id,
-            state: JobState::Completed.to_proto_i32(),
+            state: state.to_proto_i32(),
+            exit_code,
             reporting_node: node.into(),
             run_attempt,
             ..Default::default()
         }))
         .await
         .expect("completion report accepted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_copy_of_a_per_node_script_stops_the_other_nodes() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, n1_cancelled) = spawn_cancel_recording_agent().await;
+        let (n2, n2_cancelled) = spawn_cancel_recording_agent().await;
+        let job_id = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+
+        report_node_exit(&svc, job_id, "n2", 1).await;
+
+        wait_for_cancel(&n1_cancelled, job_id).await;
+        assert!(
+            n2_cancelled.lock().unwrap().is_empty(),
+            "the failed copy has already ended"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_copy_stops_a_finished_copys_node_still_running_a_step() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, n1_cancelled) = spawn_cancel_recording_agent().await;
+        let (n2, n2_cancelled) = spawn_cancel_recording_agent().await;
+        let job_id = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+        svc.cluster
+            .create_step(spur_core::step::JobStep {
+                job_id,
+                step_id: 0,
+                name: "eval".into(),
+                state: spur_core::step::StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            })
+            .expect("step");
+        report_node_exit(&svc, job_id, "n1", 0).await;
+
+        report_node_exit(&svc, job_id, "n2", 0).await;
+
+        wait_for_cancel(&n1_cancelled, job_id).await;
+        assert!(
+            n2_cancelled.lock().unwrap().is_empty(),
+            "no step of the job runs there"
+        );
+    }
+
+    /// An agent that records the step cancels it is sent and answers `AwaitStep` with
+    /// `awaited`, or, given `asked`, notifies it and never answers.
+    async fn spawn_step_agent(
+        awaited: Option<Result<spur_proto::proto::RunCommandResponse, Status>>,
+        asked: Option<Arc<tokio::sync::Notify>>,
+    ) -> (std::net::SocketAddr, StepCancelLog) {
+        let step_cancels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = spawn_probe_agent_server(ProbeAgent {
+            active: false,
+            step_response: awaited,
+            step_started: asked,
+            cancelled: None,
+            execs: None,
+            commands: None,
+            command_response: None,
+            step_cancels: Some(step_cancels.clone()),
+            claims: None,
+            claim_response: None,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
+        })
+        .await;
+        (addr, step_cancels)
+    }
+
+    /// A per-node job whose copy on n1 exited cleanly under a running step 0, and whose
+    /// copy on n2 then failed, so the ended run keeps n1 for the step.
+    async fn ended_run_keeping_n1_for_a_step(svc: &ControllerService, n1: u16, n2: u16) -> u32 {
+        let job_id = running_two_node_job(svc, "./train\n", n1, n2).await;
+        svc.cluster
+            .create_step(spur_core::step::JobStep {
+                job_id,
+                step_id: 0,
+                name: "eval".into(),
+                state: spur_core::step::StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            })
+            .expect("step");
+        let attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+        svc.cluster
+            .node_complete(job_id, "n1", 0, 0, attempt)
+            .expect("n1's copy");
+        svc.cluster
+            .node_complete(job_id, "n2", 3, 0, attempt)
+            .expect("n2's copy");
+        job_id
+    }
+
+    async fn abandon_step(svc: &ControllerService, job_id: u32, step_id: u32) {
+        svc.complete_job_step(Request::new(CompleteJobStepRequest {
+            job_id,
+            step_id,
+            cancelled: true,
+            user: "alice".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("the owner may abandon its step");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoning_a_step_keeps_its_node_charged_until_the_node_confirms_it_gone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let (n1, n1_step_cancels) = spawn_step_agent(None, Some(asked.clone())).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+
+        abandon_step(&svc, job_id, 0).await;
+        let ended = async {
+            while !svc
+                .cluster
+                .get_job(job_id)
+                .expect("job")
+                .state
+                .is_terminal()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        // n1's agent holds the controller's AwaitStep without answering, as one mid-cleanup.
+        tokio::select! {
+            () = asked.notified() => {}
+            () = ended => panic!("the run ended before n1's agent confirmed the step gone"),
+        }
+
+        assert_eq!(
+            n1_step_cancels.lock().unwrap()[0].signal,
+            15,
+            "the step is told to stop at once"
+        );
+        assert!(!svc
+            .cluster
+            .get_step(job_id, 0)
+            .expect("step")
+            .state
+            .is_terminal());
+        assert!(svc.cluster.get_node("n1").expect("n1").alloc_resources.cpus > 0);
+        assert_eq!(
+            svc.cluster.get_job(job_id).expect("job").state,
+            JobState::Completing
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_step_frees_its_node_once_the_node_confirms_it_gone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_step_agent(Some(Ok(Default::default())), None).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+
+        abandon_step(&svc, job_id, 0).await;
+
+        assert_the_run_ended_and_freed_n1(&svc, job_id).await;
+    }
+
+    /// Waits for the job set up by `ended_run_keeping_n1_for_a_step` to end, then checks
+    /// it took n2's failure, gave n1 back, and closed the step cancelled.
+    async fn assert_the_run_ended_and_freed_n1(svc: &ControllerService, job_id: u32) {
+        for _ in 0..400 {
+            if svc
+                .cluster
+                .get_job(job_id)
+                .expect("job")
+                .state
+                .is_terminal()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert_eq!((job.state, job.exit_code), (JobState::Failed, Some(3)));
+        assert_eq!(
+            svc.cluster.get_node("n1").expect("n1").alloc_resources.cpus,
+            0
+        );
+        assert_eq!(
+            svc.cluster.get_step(job_id, 0).expect("step").state,
+            spur_core::step::StepState::Cancelled
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_left_live_on_a_kept_node_ends_once_the_node_confirms_it_gone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_step_agent(Some(Ok(Default::default())), None).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+        let job = svc.cluster.get_job(job_id).expect("job");
+
+        let started = confirm_steps_on_kept_nodes(&svc.cluster, &job);
+
+        assert_eq!(started, 1);
+        assert_the_run_ended_and_freed_n1(&svc, job_id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_pass_does_not_wait_twice_on_one_step() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let (n1, _) = spawn_step_agent(None, Some(asked.clone())).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert_eq!(confirm_steps_on_kept_nodes(&svc.cluster, &job), 1);
+        asked.notified().await;
+
+        assert_eq!(confirm_steps_on_kept_nodes(&svc.cluster, &job), 0);
+    }
+
+    #[test]
+    fn only_an_agent_that_cannot_have_lost_the_step_has_the_final_word_on_it() {
+        let now = Utc::now();
+        let adoption = std::time::Duration::from_secs(60);
+        let ago = |secs| Some(now - chrono::Duration::seconds(secs));
+
+        assert!(
+            not_found_is_final(ago(30), ago(10), now, adoption),
+            "registered before the step started, so it never restarted under it"
+        );
+        assert!(
+            !not_found_is_final(ago(10), ago(30), now, adoption),
+            "back since the step started, and maybe still adopting its sessions"
+        );
+        assert!(
+            not_found_is_final(ago(90), ago(120), now, adoption),
+            "back long enough to have adopted everything"
+        );
+        assert!(!not_found_is_final(None, ago(30), now, adoption));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoning_a_step_a_settled_agent_never_ran_is_recorded_at_once() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let never_ran = Status::not_found("this node is not running that step");
+        let (n1, _) = spawn_step_agent(Some(Err(never_ran)), None).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+        svc.cluster
+            .set_agent_start_time("n1", Utc::now() - chrono::Duration::minutes(5));
+
+        abandon_step(&svc, job_id, 0).await;
+
+        assert_the_run_ended_and_freed_n1(&svc, job_id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clean_copy_of_a_per_node_script_stops_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_cancel_recording_agent().await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let per_node = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+        let batch_host = running_two_node_job(&svc, "srun ./train\n", n1.port(), n2.port()).await;
+        let clean_exit = |job_id, node| {
+            let attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+            svc.cluster
+                .node_complete(job_id, node, 0, 0, attempt)
+                .expect("report")
+        };
+
+        let copy = clean_exit(per_node, "n2");
+        let host = clean_exit(batch_host, "n1");
+
+        assert!(remaining_nodes_stop(&svc.cluster, per_node, &copy, "n2").is_none());
+        assert!(
+            remaining_nodes_stop(&svc.cluster, batch_host, &host, "n1").is_some(),
+            "the batch host's exit stops the rest"
+        );
+        assert_eq!(
+            svc.cluster.get_job(per_node).expect("job").state,
+            JobState::Running
+        );
+    }
+
+    /// A lone copy ends its run under either entry, so it keeps the one that a
+    /// controller predating `JobCopyExited` can still replicate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_single_node_script_exit_writes_the_older_entry() {
+        use spur_core::script_placement::ResolvedPlacement;
+        use spur_core::wal::WalOperation;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "u").await;
+        assert_eq!(
+            svc.cluster.get_job(job_id).expect("job").script_placement(),
+            ResolvedPlacement::AllNodes
+        );
+
+        report_node_finished(&svc, job_id, "n1").await;
+
+        let logged = logged_operations(dir.path());
+        assert!(logged.iter().any(|(_, op)| matches!(op,
+            WalOperation::JobNodeComplete { job_id: id, .. } if *id == job_id
+        )));
+        assert!(!logged
+            .iter()
+            .any(|(_, op)| matches!(op, WalOperation::JobCopyExited { .. })));
     }
 
     /// A non-primary node finishing early leaves the others to run out the grace;
@@ -12401,7 +13096,7 @@ mod tests {
         assert_eq!(err.code(), Code::FailedPrecondition);
         assert!(
             err.message()
-                .contains("n2 is not in the job's current allocation"),
+                .contains("node n2 already finished its part of this job"),
             "unexpected error: {}",
             err.message()
         );
@@ -12600,6 +13295,7 @@ mod tests {
             "in a grace a companion's report is a step event"
         );
         for result in [
+            NodeCompleteResult::StillRunning,
             NodeCompleteResult::AlreadyTerminal,
             NodeCompleteResult::StaleReport,
             NodeCompleteResult::AllDone {
@@ -12612,22 +13308,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_step_launching_script_has_stragglers_to_stop() {
+    fn only_a_report_that_ends_the_run_has_stragglers_to_stop() {
+        let exit = |code, signal| spur_core::job::NodeCompletion { code, signal };
         let mut job = spur_core::job::Job::new(1, spur_core::job::JobSpec::default());
         job.allocated_nodes = vec!["n1".into(), "n2".into(), "n3".into()];
-        job.node_completions.insert(
-            "n1".into(),
-            spur_core::job::NodeCompletion { code: 0, signal: 0 },
-        );
+        job.node_completions.insert("n1".into(), exit(0, 0));
 
         job.spec.script = Some("./train\n".into());
-        assert!(step_launch_stragglers(&job, None).is_empty());
-
-        job.spec.script = Some("srun ./train\n".into());
-        assert_eq!(
-            step_launch_stragglers(&job, None),
-            ["n2".to_string(), "n3".to_string()]
+        assert!(
+            ended_run_stragglers(&job, "n1", false).is_empty(),
+            "one copy of a per-node script ending cleanly ends nothing"
         );
+        job.first_failed_node = Some("n1".into());
+        assert_eq!(
+            ended_run_stragglers(&job, "n1", false),
+            ["n2", "n3"],
+            "the first failed copy ends a per-node run"
+        );
+        job.node_completions.insert("n2".into(), exit(0, 15));
+        assert!(
+            ended_run_stragglers(&job, "n2", false).is_empty(),
+            "a stopped copy's exit stops nothing more"
+        );
+        assert_eq!(
+            ended_run_stragglers(&job, "n1", false),
+            ["n3"],
+            "a retry of the failure stops what is still held"
+        );
+
+        job.first_failed_node = None;
+        job.spec.script = Some("srun ./train\n".into());
+        assert_eq!(ended_run_stragglers(&job, "n2", false), ["n3"]);
     }
 
     #[test]
@@ -12644,11 +13355,11 @@ mod tests {
         };
 
         assert!(
-            step_launch_stragglers(&reported("n2"), Some("n2")).is_empty(),
+            ended_run_stragglers(&reported("n2"), "n2", true).is_empty(),
             "a companion's report signals nobody"
         );
         assert_eq!(
-            step_launch_stragglers(&reported("n1"), Some("n1")),
+            ended_run_stragglers(&reported("n1"), "n1", true),
             ["n2".to_string()],
             "the primary's report stops the rest"
         );
@@ -12689,6 +13400,29 @@ mod tests {
         assert!(
             matches!(probe, StepdRecoveryProbe::Retained),
             "only n2 still holds the job, and it is alive"
+        );
+    }
+
+    /// A finished copy's node stays charged, but has no supervisor left either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stepd_recovery_probe_ignores_a_node_whose_copy_finished() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service_with_node_identity(&dir).await;
+        let finished = spawn_probe_agent(false).await;
+        let alive = spawn_probe_agent(true).await;
+        let job_id = running_two_node_job(&svc, "./train\n", finished.port(), alive.port()).await;
+        report_node_finished(&svc, job_id, "n1").await;
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert!(job.is_held_on("n1"));
+
+        let probe = svc
+            .probe_stepd_recovery("n2", job_id, job.run_attempt, spur_core::step::STEP_BATCH)
+            .await
+            .expect("probe");
+
+        assert!(
+            matches!(probe, StepdRecoveryProbe::Retained),
+            "only n2 still runs the job, and it is alive"
         );
     }
 
@@ -13317,10 +14051,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_job_step_rejects_a_changed_fabric_binding() {
+        use spur_core::device::Device;
         use spur_core::fabric::{FabricObservation, ObservationStatus};
         use spur_core::resource::{
-            AllocatedDevice, DeviceTopology, GpuLinkType, GpuResource, ResourceAllocations,
-            ResourceSet,
+            AllocatedDevice, DeviceTopology, ResourceAllocations, ResourceSet,
         };
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
@@ -13337,13 +14071,11 @@ mod tests {
                 local_endpoints: vec!["1".into()],
                 ..Default::default()
             };
-            let gpu = GpuResource {
-                device_id: 0,
+            let gpu = Device {
+                gres_name: "gpu".into(),
+                device_type: "test".into(),
                 stable_id: 42,
-                gpu_type: "test".into(),
-                memory_mb: 0,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::PCIe,
+                index: 0,
                 topology: Some(DeviceTopology {
                     fabric: Some(fabric),
                     ..Default::default()
@@ -13360,7 +14092,7 @@ mod tests {
                         memory_mb: 16000,
                         generation: 7,
                         fabric_binding_version: 1,
-                        gpus: vec![gpu],
+                        devices: vec![gpu],
                         ..Default::default()
                     },
                     "127.0.0.1".into(),
@@ -13376,7 +14108,7 @@ mod tests {
         };
         let domain_is = |domain: &str| {
             svc.cluster.get_node("n1").is_some_and(|node| {
-                node.total_resources.gpus[0]
+                node.total_resources.devices[0]
                     .topology
                     .as_ref()
                     .and_then(|t| t.fabric.as_ref())
@@ -14402,6 +15134,158 @@ mod tests {
         assert_eq!(
             svc.cluster.get_job(job_id).unwrap().spec.comment,
             Some("reviewed".into())
+        );
+    }
+
+    #[test]
+    fn only_a_longer_finite_limit_counts_as_a_raise() {
+        let mins = |m| Some(chrono::Duration::minutes(m));
+        use crate::cluster::raises_time_limit;
+        assert!(raises_time_limit(mins(60), mins(61)));
+        assert!(!raises_time_limit(mins(60), mins(60)));
+        assert!(!raises_time_limit(mins(60), mins(30)));
+        assert!(!raises_time_limit(None, mins(30)));
+        assert!(!raises_time_limit(mins(60), None));
+    }
+
+    async fn job_with_time_limit(svc: &ControllerService, owner: &str, minutes: i64) -> u32 {
+        let job_id = running_job_owned_by(svc, owner).await;
+        svc.cluster
+            .update_job(
+                job_id,
+                Some(chrono::Duration::minutes(minutes)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        job_id
+    }
+
+    fn time_limit_update(
+        job_id: u32,
+        minutes: i64,
+        as_user: &str,
+        is_admin: bool,
+    ) -> Request<UpdateJobRequest> {
+        let mut req = Request::new(UpdateJobRequest {
+            job_id,
+            time_limit: Some(prost_types::Duration {
+                seconds: minutes * 60,
+                nanos: 0,
+            }),
+            user: as_user.into(),
+            ..Default::default()
+        });
+        req.extensions_mut().insert(spur_core::auth::Identity {
+            user: as_user.into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin,
+            trusted_unix: false,
+        });
+        req
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_cannot_raise_their_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        let err = svc
+            .update_job(time_limit_update(job_id, 2880, "ubuntu", false))
+            .await
+            .expect_err("an owner must not lengthen their own job's limit");
+
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_can_shorten_their_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(time_limit_update(job_id, 30, "ubuntu", false))
+            .await
+            .expect("an owner may shorten their own job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(30))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_can_raise_a_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(time_limit_update(job_id, 120, "root", true))
+            .await
+            .expect("an admin may lengthen any job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operator_who_does_not_own_the_job_can_raise_its_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("dave", "Operator");
+
+        let mut req = time_limit_update(job_id, 120, "dave", false);
+        req.extensions_mut().insert(viewer("dave", false));
+        svc.update_job(req)
+            .await
+            .expect("an operator may lengthen a job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
+    /// Without a credential the caller is trusted as before (`permissive` mode), so an anonymous
+    /// request naming the owner may lengthen the limit. This pins that, so a change to
+    /// `caller_is_privileged` is a deliberate one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_anonymous_caller_naming_the_owner_can_raise_the_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(Request::new(UpdateJobRequest {
+            job_id,
+            time_limit: Some(prost_types::Duration {
+                seconds: 120 * 60,
+                nanos: 0,
+            }),
+            user: "ubuntu".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("an anonymous caller is trusted in permissive mode");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
         );
     }
 
@@ -16173,7 +17057,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_bare_reup_on_ha_cluster_is_idempotent() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         assign_ha_control_plane(&svc).await;
 
         let resp = svc
@@ -16192,7 +17076,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_mismatched_replicas_on_ha_cluster_is_rejected() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         assign_ha_control_plane(&svc).await;
 
         let err = svc
@@ -16210,7 +17094,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_denied_for_non_admin_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .association_cache()
             .insert_association("alice", "physics");
@@ -16229,7 +17113,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_denied_for_non_root_caller_on_cold_cache_with_accounting_enabled() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = k0s_test_config();
         config.accounting.database_url = "postgresql://unused-in-test".into();
         let svc = test_service_with(&dir, config).await;
         assert!(!svc.cluster.association_cache().is_loaded());
@@ -16247,7 +17131,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_down_denied_for_non_admin_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .association_cache()
             .insert_association("alice", "physics");
@@ -16264,7 +17148,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_allowed_for_admin_level_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .register_node(
                 "cp-a".into(),
@@ -16302,7 +17186,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_allowed_for_cluster_admins_identity() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = k0s_test_config();
         config.auth.cluster_admins = vec!["erin".into()];
         let svc = test_service_with(&dir, config).await;
         register_plain_node(&svc, "cp-a", 6818).await;
@@ -16389,7 +17273,8 @@ mod tests {
                 generation,
                 fabric_binding_version: 1,
                 block_file_revision: None,
-                gpus: vec![spur_proto::proto::GpuResource {
+                devices: vec![spur_proto::proto::Device {
+                    gres_name: "gpu".into(),
                     stable_id: 42,
                     topology: Some(spur_proto::proto::DeviceTopology {
                         pci_bdf: Some("0001:04:00.0".into()),
@@ -16635,9 +17520,171 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cluster_up_scopes_membership_to_selected_nodes() {
+    async fn cluster_up_is_refused_and_records_nothing_without_the_reconcile_loop() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        let err = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would ever act on the request");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("k0s management is not running"),
+            "got: {}",
+            err.message()
+        );
+        let state = svc.cluster.k0s_state();
+        assert_eq!(state.phase, spur_core::k0s::K0sPhase::Down);
+        assert!(
+            state.member_nodes.is_empty(),
+            "got: {:?}",
+            state.member_nodes
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_is_refused_without_the_reconcile_loop_while_a_role_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Ready,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        svc.cluster
+            .assign_node_k0s(
+                "node-a",
+                spur_core::k0s::K0sRole::Single,
+                "10.44.0.1",
+                "10.42.0.0/24",
+            )
+            .unwrap();
+        let err = svc
+            .cluster_down(Request::new(ClusterDownRequest {
+                caller: "root".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would stop the running components");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Ready
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_clears_a_stuck_provisioning_without_the_reconcile_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        svc.cluster_down(Request::new(ClusterDownRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("no role is held, so recording Down is the whole teardown");
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Down
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_add_nodes_is_refused_without_the_reconcile_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "node-b", 6819).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        let err = svc
+            .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
+                caller: "root".into(),
+                nodes: "node-b".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would enroll the node");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
+    }
+
+    /// `reconfigure` swaps the live config but cannot stop a loop started at boot, so a
+    /// controller that booted with `[cluster] enabled` must keep accepting `up`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_still_accepted_after_reconfigure_drops_the_cluster_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conf_path = dir.path().join("spur.conf");
+        let with_cluster = "cluster_name = \"test\"\n\
+             [controller]\nfirst_job_id = 1\n\
+             [[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n\
+             [cluster]\nenabled = true\n";
+        std::fs::write(&conf_path, with_cluster).unwrap();
+        let config = spur_core::config::SlurmConfig::load_from_file(&conf_path).unwrap();
+        let cluster = std::sync::Arc::new(
+            crate::cluster::ClusterManager::new_with_config_path(
+                config,
+                dir.path(),
+                Some(conf_path.clone()),
+            )
+            .unwrap(),
+        );
+        let svc = test_service_over(&dir, cluster).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+
+        std::fs::write(
+            &conf_path,
+            with_cluster.replace("[cluster]\nenabled = true\n", ""),
+        )
+        .unwrap();
+        svc.cluster.reconfigure().unwrap();
+        assert!(
+            !svc.cluster.config().cluster.enabled,
+            "reconfigure must swap the live config"
+        );
+
+        let resp = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("the loop started at boot is still running");
+        assert!(resp.into_inner().accepted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_scopes_membership_to_selected_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b", "node-c"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -16661,7 +17708,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejects_control_plane_outside_scope() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b", "node-c"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -16704,7 +17751,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_unions_into_scoped_member_set() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         // Scoped to {node-a, node-b}; node-c is registered but out of scope.
         scoped_assigned_cluster(&svc).await;
         let resp = svc
@@ -16726,7 +17773,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_rejected_on_whole_inventory_cluster() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -16754,7 +17801,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_rejects_control_plane_node() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await; // control plane = node-a
         let err = svc
             .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
@@ -16888,7 +17935,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_bare_reup_preserves_recorded_scope() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         let resp = svc
             .cluster_up(Request::new(ClusterUpRequest {
@@ -16909,7 +17956,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_with_identical_scope_is_a_noop() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         // Same scope expressed again (not a bare re-up) must not rewrite the recorded state.
         let resp = svc
@@ -16933,7 +17980,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejects_scope_change_on_assigned_cluster() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         let err = svc
             .cluster_up(Request::new(ClusterUpRequest {
@@ -16950,7 +17997,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejected_while_teardown_drains_roles() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         // down clears the recorded scope/CP immediately; node-a's role drains on a later tick. A
         // re-up in that window must be rejected, not silently widen to the whole inventory.
@@ -17112,7 +18159,7 @@ mod tests {
     async fn cluster_up_denied_for_named_caller_when_accounting_off() {
         // Cold cache = accounting disabled: a named caller is not admin, so up fails closed.
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         let err = svc
             .cluster_up(Request::new(ClusterUpRequest {
                 caller: "alice".into(),
@@ -17126,19 +18173,19 @@ mod tests {
     #[test]
     fn select_step_node_empty_request_uses_first_allocated() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert_eq!(select_step_node(&allocated, ""), Ok("node001"));
+        assert_eq!(select_step_node(&allocated, &[], ""), Ok("node001"));
     }
 
     #[test]
     fn select_step_node_named_request_targets_that_node() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert_eq!(select_step_node(&allocated, "node002"), Ok("node002"));
+        assert_eq!(select_step_node(&allocated, &[], "node002"), Ok("node002"));
     }
 
     #[test]
     fn select_step_node_rejects_node_outside_allocation() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        let err = select_step_node(&allocated, "node999").unwrap_err();
+        let err = select_step_node(&allocated, &[], "node999").unwrap_err();
         assert!(err.contains("node999"));
         assert!(err.contains("not allocated"));
     }
@@ -17146,13 +18193,13 @@ mod tests {
     #[test]
     fn select_step_node_empty_request_no_nodes_errors() {
         let allocated: Vec<String> = Vec::new();
-        assert!(select_step_node(&allocated, "").is_err());
+        assert!(select_step_node(&allocated, &[], "").is_err());
     }
 
     #[test]
     fn select_step_node_rejects_comma_joined_request() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert!(select_step_node(&allocated, "node001,node002").is_err());
+        assert!(select_step_node(&allocated, &[], "node001,node002").is_err());
     }
 
     #[test]
@@ -17163,7 +18210,7 @@ mod tests {
             "node003".to_string(),
         ];
         assert_eq!(
-            resolve_step_nodes(&allocated, 2, "", "").unwrap(),
+            resolve_step_nodes(&allocated, &[], 2, "", "").unwrap(),
             vec!["node001".to_string(), "node002".to_string()]
         );
     }
@@ -17176,7 +18223,7 @@ mod tests {
             "node003".to_string(),
         ];
         assert_eq!(
-            resolve_step_nodes(&allocated, 0, "node[003,001]", "").unwrap(),
+            resolve_step_nodes(&allocated, &[], 0, "node[003,001]", "").unwrap(),
             vec!["node003".to_string(), "node001".to_string()]
         );
     }
@@ -17184,10 +18231,10 @@ mod tests {
     #[test]
     fn resolve_step_nodes_rejects_unallocated_and_oversized_requests() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert!(resolve_step_nodes(&allocated, 3, "", "")
+        assert!(resolve_step_nodes(&allocated, &[], 3, "", "")
             .unwrap_err()
             .contains("only 2 allocated"));
-        assert!(resolve_step_nodes(&allocated, 0, "node003", "")
+        assert!(resolve_step_nodes(&allocated, &[], 0, "node003", "")
             .unwrap_err()
             .contains("not allocated"));
     }
@@ -17201,13 +18248,22 @@ mod tests {
             spur_core::job::NodeCompletion { code: 0, signal: 0 },
         );
         let held = job.held_nodes();
+        let finished = job.finished_nodes();
 
         assert_eq!(
-            resolve_step_nodes(&held, 0, "", "").unwrap(),
+            resolve_step_nodes(&held, &finished, 0, "", "").unwrap(),
             vec!["node002".to_string(), "node003".to_string()],
             "the default step skips the node that reported"
         );
-        assert!(resolve_step_nodes(&held, 0, "node001", "")
+        assert_eq!(
+            resolve_step_nodes(&held, &finished, 0, "node001", "").unwrap_err(),
+            "node node001 already finished its part of this job"
+        );
+        assert_eq!(
+            resolve_step_nodes(&held, &finished, 0, "", "node001").unwrap_err(),
+            "node node001 already finished its part of this job"
+        );
+        assert!(resolve_step_nodes(&held, &finished, 0, "node009", "")
             .unwrap_err()
             .contains("not allocated"));
     }
@@ -17215,7 +18271,7 @@ mod tests {
     #[test]
     fn resolve_step_nodes_rejects_conflicting_count_and_nodelist() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert!(resolve_step_nodes(&allocated, 1, "node[001-002]", "")
+        assert!(resolve_step_nodes(&allocated, &[], 1, "node[001-002]", "")
             .unwrap_err()
             .contains("nodelist names 2"));
     }
@@ -17224,33 +18280,52 @@ mod tests {
     fn validate_step_nodes_for_run_requires_running_on_allocated_nodes() {
         use spur_core::step::StepState;
         let allocated = vec!["n1".to_string(), "n2".to_string()];
-        validate_step_nodes_for_run(1, 0, StepState::Running, &["n1".into()], &allocated)
+        validate_step_nodes_for_run(1, 0, StepState::Running, &["n1".into()], &allocated, &[])
             .expect("running step on an allocated node is valid");
         assert!(validate_step_nodes_for_run(
             1,
             0,
             StepState::Completed,
             &["n1".into()],
-            &allocated
+            &allocated,
+            &[]
         )
         .unwrap_err()
         .contains("COMPLETED"));
-        assert!(
-            validate_step_nodes_for_run(1, 0, StepState::Pending, &["n1".into()], &allocated)
-                .unwrap_err()
-                .contains("PENDING")
-        );
+        assert!(validate_step_nodes_for_run(
+            1,
+            0,
+            StepState::Pending,
+            &["n1".into()],
+            &allocated,
+            &[]
+        )
+        .unwrap_err()
+        .contains("PENDING"));
         assert!(validate_step_nodes_for_run(
             1,
             0,
             StepState::Running,
             &["gone".into()],
-            &allocated
+            &allocated,
+            &[]
         )
         .unwrap_err()
         .contains("not in the job's current allocation"));
+        assert_eq!(
+            validate_step_nodes_for_run(
+                1,
+                0,
+                StepState::Running,
+                &["n3".into()],
+                &allocated,
+                &["n3".into()]
+            )
+            .unwrap_err(),
+            "node n3 already finished its part of this job"
+        );
         assert!(
-            validate_step_nodes_for_run(1, 0, StepState::Running, &[], &allocated)
+            validate_step_nodes_for_run(1, 0, StepState::Running, &[], &allocated, &[])
                 .unwrap_err()
                 .contains("has no nodes")
         );
@@ -17346,7 +18421,7 @@ mod tests {
     fn node_to_proto_carries_cpu_shape_gpu_cpus_and_capabilities() {
         use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
         use spur_core::cpu_topology::{CpuRecord, CpuTopology};
-        use spur_core::resource::{GpuLinkType, GpuResource};
+        use spur_core::device::Device;
         let records: Vec<CpuRecord> = (0..4)
             .flat_map(|core| {
                 [core, core + 4].map(|cpu| CpuRecord {
@@ -17357,21 +18432,14 @@ mod tests {
                 })
             })
             .collect();
-        let gpu = |stable_id: u64, numa_node: Option<u32>| GpuResource {
-            device_id: stable_id as u32,
-            gpu_type: "mi300x".into(),
-            memory_mb: 0,
-            peer_gpus: vec![],
-            link_type: GpuLinkType::XGMI,
-            stable_id,
-            topology: None,
+        let gpu = |stable_id: u64, numa_node: Option<u32>| Device {
             numa_node,
-            affinity_cpus: vec![],
+            ..Device::gpu(stable_id, "mi300x", stable_id as u32)
         };
         let mut node = spur_core::node::Node::new(
             "n1".into(),
             spur_core::resource::ResourceSet {
-                gpus: vec![gpu(1, Some(0)), gpu(2, None)],
+                devices: vec![gpu(1, Some(0)), gpu(2, None)],
                 ..Default::default()
             },
         );
@@ -18308,6 +19376,10 @@ mod tests {
             (
                 anyhow::Error::from(JobUpdateRefusal::InvalidArgument("bad list".into())),
                 Code::InvalidArgument,
+            ),
+            (
+                anyhow::Error::from(JobUpdateRefusal::PermissionDenied("operator only".into())),
+                Code::PermissionDenied,
             ),
             (anyhow::anyhow!("raft write failed"), Code::Internal),
         ];

@@ -146,27 +146,21 @@ pub fn generate_node_token(hostname: &str, jwt_key: &[u8]) -> Result<String, Adm
         iat: now,
     };
 
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(jwt_key),
-    )
-    .map_err(|e| AdmissionError::InvalidNodeToken(e.to_string()))
+    EncodingKey::from_secret(jwt_key)
+        .and_then(|key| encode(&Header::default(), &claims, &key))
+        .map_err(|e| AdmissionError::InvalidNodeToken(e.to_string()))
 }
 
 /// Verify a node identity JWT and extract the node's hostname.
 pub fn verify_node_token(token: &str, jwt_key: &[u8]) -> Result<NodeIdentity, AdmissionError> {
     use jsonwebtoken::{decode, DecodingKey, Validation};
 
-    let data = decode::<NodeTokenClaims>(
-        token,
-        &DecodingKey::from_secret(jwt_key),
-        &Validation::default(),
-    )
-    .map_err(|e| match e.kind() {
-        jsonwebtoken::errors::ErrorKind::ExpiredSignature => AdmissionError::NodeTokenExpired,
-        _ => AdmissionError::InvalidNodeToken(e.to_string()),
-    })?;
+    let data = DecodingKey::from_secret(jwt_key)
+        .and_then(|key| decode::<NodeTokenClaims>(token, &key, &Validation::default()))
+        .map_err(|e| match e.kind() {
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature => AdmissionError::NodeTokenExpired,
+            _ => AdmissionError::InvalidNodeToken(e.to_string()),
+        })?;
 
     Ok(NodeIdentity {
         hostname: data.claims.sub,
@@ -242,6 +236,19 @@ mod tests {
         let jwt = generate_node_token("node1", b"key1").unwrap();
         let result = verify_node_token(&jwt, b"key2");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_node_token_empty_key_rejected() {
+        assert!(matches!(
+            generate_node_token("node1", b""),
+            Err(AdmissionError::InvalidNodeToken(_))
+        ));
+        let jwt = generate_node_token("node1", b"key1").unwrap();
+        assert!(matches!(
+            verify_node_token(&jwt, b""),
+            Err(AdmissionError::InvalidNodeToken(_))
+        ));
     }
 
     #[test]

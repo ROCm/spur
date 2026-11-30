@@ -556,10 +556,12 @@ Reserved cores per GPU, per-step shares and CPU billing
   ``memory.high``. Upgrade every ``spurd`` before changing spec cores,
   ``reserved_memory_mb``, ``restricted_cores_per_gpu`` or a node's GPUs while
   jobs run.
-- ``[[devices.gres]]`` ``type``/``links`` **now override what discovery
-  reports** for the matching GPU, so an existing entry can change a GPU's type
-  on upgrade. An entry that matches only some of a render node's GPUs is
-  dropped with a warning in the ``spurd`` log.
+- ``[[devices.gres]]`` ``type`` and ``cores`` **now override what discovery
+  reports** for the devices an entry names, so an existing entry can
+  change a GPU's type on upgrade. Device nodes of an entry that belong to none
+  of the devices it names are dropped with a warning in the ``spurd`` log, and
+  an entry that shares a device node with a discovered or CDI device is
+  dropped.
 
 .. _cgroup-upgrade-notes:
 
@@ -961,6 +963,31 @@ link was found, which could name another device's card.
 * Jobs running at upgrade keep the device access they started with.
 * With ``[devices] auto_detect = false``, the spec is never rewritten.
 * Rolling ``spurd`` back to an older build brings the guessed card node back.
+
+GPU auto-detection per device kind
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``[devices] auto_detect`` on (the default), ``spurd`` now discovers each
+device kind live unless an on-disk CDI spec supplies devices of that kind, under
+any CDI kind name. Before, any on-disk spec turned live GPU discovery off, so an
+on-disk spec of another device kind no longer hides the node's GPUs. Discovered
+GPUs win over GPUs you configured another way:
+
+* **GRES GPUs on nodes with discovered GPUs.** A ``[[devices.gres]]`` GPU whose
+  ``file`` names a discovered GPU is merged into it instead of being reported
+  as a second GPU. Its ``type`` and ``cores``, where set, replace the
+  discovered ones, so jobs that request the configured type keep matching. The
+  GPU uses the discovered device nodes.
+* **GPU ids on nodes with GRES GPUs and a CDI spec of a non-GPU kind.** Such a node
+  used to keep positional GPU ids; it now discovers its GPUs live and reports
+  PCI-encoded ids. **Drain these nodes before upgrading ``spurd``**, so no
+  running job holds a positional id.
+* **GPU specs under another CDI kind.** A site spec supplying GPUs under a
+  kind other than ``amd.com/gpu`` (for example ``hpc.example.org/gpu``) keeps
+  GPU discovery off, as before: the node reports only the spec's GPUs. ``spurd``
+  now logs a warning that ``auto_detect`` is on but on-disk specs supply that
+  kind. If you describe all of a node's devices yourself, set
+  ``auto_detect = false``.
 
 Bounded controller shutdown (``shutdown_grace_secs``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1401,8 +1428,11 @@ Batch script placement (``script_placement``)
 This release adds ``sbatch --script-placement`` and the ``[controller]
 script_placement`` default (see :ref:`submit-script-placement`). Until a job asks for
 a placement or a default is set, every job runs its script where it did before,
-whatever release each controller, agent, and client runs. No new Raft entry type is
-added, so replication never stalls: existing entries only gain optional fields.
+whatever release each controller, agent, and client runs. Placement itself adds no
+new Raft entry type: the entries it touches only gain optional fields. The same
+release does add one for batch scripts that run on every node, which ordinary
+multi-node jobs write with no placement configured, so its upgrade order applies to
+every cluster (see :ref:`upgrading-per-node-runs`).
 
 **Upgrade every controller before using a placement**: before setting the
 ``[controller]`` default, and before users get an ``sbatch`` that accepts
@@ -1462,6 +1492,113 @@ The CLI refuses a reservation partition unless the controller advertises the
 creates an unbound reservation. Upgrade every controller replica before
 creating partition-bound reservations: an older replica that applies the create
 drops the partition from its copy.
+
+.. _upgrading-per-node-runs:
+
+Batch scripts that run on every node
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This release changes how a job ends when its script runs on every node, which
+includes an ``auto`` job whose script does not call ``srun``, ``mpirun``, or
+``mpiexec`` (see :ref:`submit-script-placement`). A copy that exits cleanly now
+leaves the job running, its node still allocated to the job until the job ends,
+and the first copy that fails ends the job with its exit code. When the job ends,
+a step still running on a finished copy's node is stopped, and the job stays
+``COMPLETING`` until it exits. No configuration change is needed.
+
+**Upgrade the leader last.** When a job's script runs on more than one node, each
+copy that exits while the job is still running writes a new Raft log entry,
+``JobCopyExited``. A controller that predates it
+cannot parse the entry and stops replicating until it is upgraded, so the order
+in :ref:`upgrading-leader-last` applies, and a rollback after the entry has been
+written is not supported: roll forward. A Raft snapshot taken while such a job
+has a finished copy's node still allocated, or has had a copy fail, is refused by
+an older controller in the same way, so a follower that needs a snapshot to catch
+up also stays stalled until it is upgraded.
+
+Until the leader runs this release, such a job still ends when its first copy
+exits: it moves to ``COMPLETING``, then after ``scheduler.complete_wait_secs``
+fails and drains the nodes still running a copy. Its outcome is taken from the
+first node alone. Every controller applies these older entries the same way, so
+controllers on different releases never disagree about a job.
+
+Generic device inventory
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Node inventory now lists every allocatable device, of every kind, in
+``ResourceSet.devices`` (``gres_name``, ``device_type``, ``stable_id``,
+``index``, ``topology``, ``numa_node``, ``affinity_cpus``). GPUs are entries with ``gres_name = "gpu"``.
+
+* **Deprecated: ``ResourceSet.gpus``, ``GpuResource`` and ``GpuLinkType``.** The gRPC API still
+  fills the GPU-only ``gpus`` list for this release, so existing clients keep
+  working, but it will be removed in a future release. Read ``devices``.
+  ``GpuResource.peer_gpus`` is now always empty and ``link_type`` always PCIe,
+  whatever the GPUs' real links: an ``XGMI`` node reports PCIe, so treat both as
+  unknown. ``memory_mb`` is derived from the device's VRAM
+  (``topology.vram_bytes``).
+* **Raft log and snapshots.** A controller reads node inventories written by
+  earlier releases, and keeps writing the old ``gpus`` list next to
+  ``devices``, so you can roll back to the previous release.
+* **Agent state files.** An upgraded ``spurd`` reads the
+  ``inventory-baseline.json`` and ``inventory-fences.json`` an earlier release
+  wrote, and writes both in a shape an older ``spurd`` reads, so a rollback
+  keeps withholding repartitioned GPUs.
+* **Node GRES output is aggregated.** ``Gres=`` in ``scontrol show node`` and
+  ``%G`` in ``sinfo`` print one ``name[:type]:count`` entry per name and type:
+  GPUs first in inventory order, then other device kinds by name, then
+  countable pools. ``gpu:mi300x:8`` replaces eight ``gpu:mi300x:1`` entries,
+  and a node with only countable pools no longer shows ``(null)``. Scripts that
+  count entries must read the count.
+* **Exclusive jobs take every device.** An ``--exclusive`` job is allocated
+  every device of every kind on its node, not only the GPUs. A node holding a
+  device id its inventory no longer reports offers no exclusive placement until
+  the job holding it ends.
+* **Kubernetes GPU lines.** On a Kubernetes node with
+  ``spur.amd.com/gpu-memory-mb`` set, ``scontrol show node`` prints one
+  ``GPUDevice=`` line per GPU, with only its type and VRAM known.
+* **Per-GPU CPU placement is carried by every device.** A device's NUMA node
+  and its ``cores=`` CPUs are reported on the generic ``Device`` (gRPC fields
+  ``numa_node`` and ``affinity_cpus``) and still written to the legacy
+  ``GpuResource``, so reserved cores per GPU keep working while controllers and
+  agents of both versions run. Only GPUs reserve cores; NIC-only jobs use the
+  general pool. Set ``restricted_cores_per_gpu`` or ``def_cpu_per_gpu`` only
+  after every controller and agent is upgraded; see
+  :ref:`gpu-cores-upgrade-notes`.
+* **No longer used.** The ``spur.amd.com/gpu-link`` Kubernetes node label and
+  the ``links`` field of ``[[devices.gres]]`` are accepted but have no effect;
+  both only fed ``peer_gpus`` and ``link_type``. The
+  ``spur.amd.com/memory-mb``, ``spur.amd.com/links`` and
+  ``spur.amd.com/link-type`` CDI annotations are still written, so an older
+  agent reads them, but are not read.
+
+Node epilog after a failed launch
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The node ``epilog`` now also runs when a launch fails after the node
+``prolog`` ran but before the job's supervisor started, before the agent
+reports the failure. Before, nothing undid the prolog for such a job, so
+whatever it wrote, such as the exporter label files in
+:doc:`/admin-guide/dme-integration`, stayed on the node. An epilog that
+assumes the job ran, for example one that reads the job's output, now also
+sees jobs that never started. It gets the same environment as the prolog.
+The job's resources on the node stay held until it exits, even if the job is
+cancelled meanwhile; if it fails, they stay held until the controller has
+drained the node, and the node refuses new work until then.
+
+When an ``epilog`` is configured, the agent keeps this obligation in
+``launch-holds/`` under its state directory, from the moment the ``prolog``
+starts. If ``spurd`` restarts before the job's supervisor started or the
+``epilog`` finished, the new agent holds the job's resources again before it
+serves, kills a ``prolog`` or ``epilog`` the old agent left running, and runs
+the ``epilog``, again if it had already started. An interrupted ``epilog``
+therefore can run twice for one job, so it must be safe to repeat. If the
+``epilog`` had already failed, or the job's resources cannot be held again, the
+new agent asks the controller to drain the node instead, and refuses new work
+until it does. The node ``prolog`` now runs in its
+own process group, and sees ``SPUR_HOOK_GROUP_TOKEN`` as the ``epilog`` does.
+
+A launch that fails after the supervisor started, and a supervisor the agent
+loses, still do not run the node ``epilog``.
 
 See Also
 --------
