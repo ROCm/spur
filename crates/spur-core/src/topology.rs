@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::hostlist;
 
+mod set;
+pub use set::{
+    wants_locality, NamedTopology, Topology, TopologySet, TopologySetError, DEFAULT_TOPOLOGY,
+};
+
 /// A switch in the fabric hierarchy.
 ///
 /// Leaf switches have `nodes` populated (directly attached compute nodes).
@@ -425,6 +430,24 @@ impl TopologyConfig {
             self.block_size.unwrap_or(18),
         ))
     }
+
+    /// The legacy section as one topology named `default`, or a flat default
+    /// when it configures no locality.
+    pub fn build_set(
+        &self,
+        nodes: &[crate::node::Node],
+        view: &crate::fabric::FabricView,
+    ) -> TopologySet {
+        let Some(tree) = self.build(nodes, view) else {
+            return TopologySet::flat();
+        };
+        let topology = if self.plugin == "block" {
+            Topology::Block(tree)
+        } else {
+            Topology::Tree(tree)
+        };
+        TopologySet::single(DEFAULT_TOPOLOGY, topology)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -688,6 +711,45 @@ mod discovery_tests {
             ..Default::default()
         };
         assert!(config.build(&[], &view).unwrap().switches.is_empty());
+    }
+
+    #[test]
+    fn legacy_tree_with_fabric_membership_stays_tree() {
+        let config = TopologyConfig {
+            plugin: "tree".into(),
+            ..Default::default()
+        };
+        let set = config.build_set(&[], &view());
+        let topology = &set.cluster_default().topology;
+        assert!(matches!(topology, Topology::Tree(_)));
+        assert_eq!(
+            topology.locality().expect("fabric locality").node_switch,
+            config.build(&[], &view()).expect("fabric tree").node_switch
+        );
+    }
+
+    #[test]
+    fn unreadable_fabric_evidence_keeps_an_empty_locality() {
+        let config = TopologyConfig {
+            plugin: "block".into(),
+            ..Default::default()
+        };
+        let mut view = view();
+        view.blocks.clear();
+        view.unresolved.push(UnresolvedFabricDevice {
+            device: FabricDeviceKey {
+                node: "n0".into(),
+                stable_id: 42,
+            },
+            issue: "missing_domain".into(),
+        });
+        let set = config.build_set(&[], &view);
+        let locality = set
+            .cluster_default()
+            .topology
+            .locality()
+            .expect("configured block topology keeps a locality");
+        assert!(locality.node_switch.is_empty());
     }
 
     #[test]
