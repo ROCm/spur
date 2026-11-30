@@ -282,7 +282,7 @@ async fn wait_for_hook_group_exit_after_sigkill(pid: Option<u32>, deadline: toki
     }
 }
 
-/// Whether the group of a reaped leader empties by `deadline`.
+/// Whether the hook's process group has no members left by `deadline`.
 async fn hook_group_exits_by(pid: Option<u32>, deadline: tokio::time::Instant) -> bool {
     loop {
         if !hook_group_has_members(pid) {
