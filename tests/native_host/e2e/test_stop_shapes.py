@@ -155,7 +155,7 @@ def _write_ticker(
         'echo "IDENT ${SLURM_PROCID:-} $(hostname)" >> "$log"\n'
         "end=999999\n"
         f"trap '{trap_body}' TERM\n"
-        'while [ "$SECONDS" -lt "$end" ]; do say "TICK $(date +%s)"; sleep 1; done\n'
+        'while [ "$SECONDS" -lt "$end" ]; do say "TICK $(date +%s)"; sleep 1 & wait $!; done\n'
         "exit 0\n",
         all_nodes=True,
     )
@@ -251,18 +251,22 @@ def _assert_kept_ticking_unless_limited(
     content: str, who: str, context: str, limitation: str | None
 ) -> None:
     """Like `_assert_kept_ticking`, but with a `limitation` the step is expected to lose its kill
-    wait, exactly as one SIGTERM followed by too short a tick run. Anything else fails, the
-    limitation not showing included, so a stale expectation is noticed."""
+    wait: it logs at most one SIGTERM and stops ticking well before the wait is over. Its end can
+    come before its own TERM handler has run, so no SIGTERM at all counts, measured from the time
+    limit. Anything else fails, the limitation not showing included, so a stale expectation is
+    noticed."""
     if limitation is None:
         _assert_kept_ticking(content, who, context)
         return
     terms = _timestamps(content, "TERM")
-    kept = max(_timestamps(content, "TICK"), default=terms[0] if terms else 0) - (terms[0] if terms else 0)
-    if len(terms) == 1 and kept < _MIN_TICKS_AFTER_TERM_SECS:
+    starts = _timestamps(content, "START")
+    stopped_at = terms[0] if terms else starts[0] + _TIME_LIMIT_MINUTES * 60 if starts else 0
+    kept = max(_timestamps(content, "TICK"), default=stopped_at) - stopped_at
+    if len(terms) <= 1 and kept < _MIN_TICKS_AFTER_TERM_SECS:
         pytest.xfail(limitation)
     pytest.fail(
-        f"{who}: expected the known limitation ({limitation}), i.e. one SIGTERM and under "
-        f"{_MIN_TICKS_AFTER_TERM_SECS}s of ticking after it; saw {len(terms)} SIGTERM(s) and "
+        f"{who}: expected the known limitation ({limitation}), i.e. at most one SIGTERM and under "
+        f"{_MIN_TICKS_AFTER_TERM_SECS}s of ticking after the stop; saw {len(terms)} SIGTERM(s) and "
         f"{kept}s ({context}):\n{content}"
     )
 
@@ -337,8 +341,8 @@ def _create_graced_qos_pair(cluster) -> None:
     time.sleep(_GRACE_QOS_CACHE_WARMUP_SECS)
 
 
-def _submit_victim(cluster, name: str, body: str) -> int:
-    job_id, _ = _submit_batch(cluster, name, body, "--exclusive", "-q", _VICTIM_QOS)
+def _submit_victim(cluster, name: str, body: str, *sbatch_args: str) -> int:
+    job_id, _ = _submit_batch(cluster, name, body, "--exclusive", "-q", _VICTIM_QOS, *sbatch_args)
     return job_id
 
 
@@ -349,10 +353,12 @@ def _submit_preemptor(cluster, name: str) -> int:
     return job_id
 
 
-def _grace_keeps_every_rank_ticking(cluster, name: str, srun_args: str, ranks: int) -> None:
+def _grace_keeps_every_rank_ticking(
+    cluster, name: str, srun_args: str, ranks: int, *sbatch_args: str
+) -> None:
     _create_graced_qos_pair(cluster)
     ticker, log = _write_ticker(cluster, name, per_rank=True)
-    victim = _submit_victim(cluster, name, f"srun {srun_args} {ticker}")
+    victim = _submit_victim(cluster, name, f"srun {srun_args} {ticker}", *sbatch_args)
     preemptor = None
     try:
         _wait_ranks_started(cluster, log, ranks)
@@ -451,7 +457,7 @@ def test_s2_script_on_every_node_keeps_each_nodes_step_its_kill_wait(two_node_cl
     cluster = two_node_cluster
     ticker, log = _write_ticker(cluster, "tl-allnodes")
     job_id, _ = _submit_batch(
-        cluster, "tl-allnodes", f"srun -N1 {ticker}", "-t", str(_TIME_LIMIT_MINUTES),
+        cluster, "tl-allnodes", f'srun -N1 -n1 -w "$(hostname)" {ticker}', "-t", str(_TIME_LIMIT_MINUTES),
         placement="all-nodes",
     )
     try:
@@ -660,7 +666,7 @@ class TestGrace:
         _grace_keeps_every_rank_ticking(grace_cluster, "g1", "-N2", ranks=2)
 
     def test_s3_every_rank_of_a_multi_rank_step_is_warned_once_and_keeps_the_grace(self, grace_cluster):
-        _grace_keeps_every_rank_ticking(grace_cluster, "g3", "-N2 --ntasks-per-node=3", ranks=6)
+        _grace_keeps_every_rank_ticking(grace_cluster, "g3", "-N2 --ntasks-per-node=3", 6, "--ntasks-per-node=3")
 
 
 class TestGraceWithoutCgroup:
@@ -675,7 +681,7 @@ class TestGraceWithoutCgroup:
         _grace_keeps_every_rank_ticking(grace_cluster, "nc1", "-N2", ranks=2)
 
     def test_s24_a_multi_rank_step_keeps_the_grace_without_cgroups(self, grace_cluster):
-        _grace_keeps_every_rank_ticking(grace_cluster, "nc3", "-N2 --ntasks-per-node=3", ranks=6)
+        _grace_keeps_every_rank_ticking(grace_cluster, "nc3", "-N2 --ntasks-per-node=3", 6, "--ntasks-per-node=3")
 
 
 class TestTimeLimitMultiRank:
