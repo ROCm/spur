@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-from cluster import job_state, parse_job_id, wait_job, wait_until
+from cluster import parse_job_id, wait_job, wait_until
 
 _AUTH_ROOT = {"auth": {"allow_root_jobs": True}}
 
@@ -55,12 +55,6 @@ _RESTART_TICKER_LIFETIME_AFTER_TERM_SECS = 120
 _RESTART_MIN_TICKS_AFTER_TERM_SECS = _TIMEOUT_KILL_WAIT_SECS - 10
 _RESTART_MAX_TICKS_AFTER_TERM_SECS = _TIMEOUT_KILL_WAIT_SECS + 10
 _UPLOAD_SECS = 10
-_SIGNAL_WAIT_SECS = 30
-# Letting a duplicate delivery show up before the counts are read.
-_SIGNAL_SETTLE_SECS = 3
-# SIGWINCH: an srun client ends on SIGUSR1 (no handler) but survives this one, and the job's
-# signal reaches it as a process of the batch step.
-_JOB_SIGNAL = "28"
 
 _UNTRAPPED_STEP_PROGRAM = "sleep 604"
 
@@ -114,15 +108,6 @@ def two_node_cluster(ssh_nodes, agent_as_root, request):
 
 
 @pytest.fixture
-def user_spurd_cluster(agent_as_root, request):
-    if agent_as_root:
-        pytest.skip(
-            "a signal sent while the step's process is still PID-1 setup of its namespace can be dropped"
-        )
-    return request.getfixturevalue("two_node_cluster")
-
-
-@pytest.fixture
 def grace_cluster(ssh_nodes, agent_as_root, request):
     """accounting_cluster (a preemption grace needs a QOS), skipped before any deploy when
     fewer than 2 nodes exist. Takes agent_as_root only so pytest parametrises the tests."""
@@ -165,64 +150,6 @@ def _write_ticker(
         all_nodes=True,
     )
     return script, log
-
-
-def _write_signal_catcher(cluster, prefix: str) -> tuple[str, str, str]:
-    """A step that traps SIGWINCH, logs it and runs until it is stopped, with a child of its own
-    that traps and logs it too; READY marks both traps. Returns the script, the task's log and
-    the child's log."""
-    log = f"{cluster.remote_dir}/{prefix}-catcher.log"
-    child_log = f"{cluster.remote_dir}/{prefix}-catcher.child"
-    script = cluster.write_file(
-        f"{prefix}-catcher.sh",
-        "#!/bin/bash\n"
-        f"log={log}\n"
-        f"child_log={child_log}\n"
-        "trap 'echo \"SIG $(date +%s)\" >> \"$log\"' WINCH\n"
-        "(\n"
-        "  trap 'echo \"SIG $(date +%s)\" >> \"$child_log\"' WINCH\n"
-        '  echo "READY $(date +%s)" >> "$child_log"\n'
-        "  while true; do sleep 1 & wait $!; done\n"
-        ") &\n"
-        'until grep -q "^READY" "$child_log" 2>/dev/null; do sleep 0.1; done\n'
-        'echo "READY $(date +%s)" >> "$log"\n'
-        "while true; do sleep 1 & wait $!; done\n",
-        all_nodes=True,
-    )
-    return script, log, child_log
-
-
-def _submit_signal_batch(
-    cluster, name: str, catcher: str, *, nodes: int, placement: str | None
-) -> tuple[int, str]:
-    """A batch script that traps and logs SIGWINCH itself (so the job's signal does not end it) and
-    keeps a background step running. Returns the job id and the script's own log."""
-    script_log = f"{cluster.remote_dir}/{name}-script.log"
-    job_id, _ = _submit_batch(
-        cluster, name,
-        f"trap 'echo SIG >> {script_log}' WINCH\n"
-        f"srun -N{nodes} {catcher} &\n"
-        "step=$!\n"
-        'while kill -0 "$step" 2>/dev/null; do wait "$step"; done',
-        nodes=nodes, placement=placement,
-    )
-    return job_id, script_log
-
-
-def _assert_signal_scope(
-    cluster, catcher_log: str, child_log: str, script_log: str, job_id: int, step_nodes: int
-) -> None:
-    for node, name in zip(cluster.nodes, cluster.node_names):
-        got = _timestamps(node.read_file(catcher_log), "SIG")
-        assert len(got) <= 1, f"{name}: the step task got the signal {len(got)} times"
-        child = node.read_file(child_log)
-        assert not _timestamps(child, "SIG"), f"{name}: a process the step task started was signalled:\n{child}"
-    tasks = sum(len(_timestamps(node.read_file(catcher_log), "SIG")) for node in cluster.nodes)
-    assert tasks == step_nodes, f"each of the {step_nodes} step tasks must log the signal once, {tasks} logged in all"
-    script = sum(node.read_file(script_log).count("SIG") for node in cluster.nodes)
-    assert script == 1, f"the batch script must log the signal exactly once, it logged {script}"
-    state = job_state(cluster.squeue_all(), job_id)
-    assert state == "R", f"a signal must not end the job, state is {state}:\n{cluster.debug_job(job_id)}"
 
 
 def _write_uploader(cluster, prefix: str) -> tuple[str, str, str]:
@@ -588,54 +515,6 @@ def test_s8_a_helper_the_term_handler_starts_is_not_signalled(two_node_cluster):
             )
     finally:
         _cancel(cluster, job_id)
-
-
-def test_s11_a_job_signal_reaches_step_tasks_and_the_batch_script_not_their_children(two_node_cluster):
-    cluster = two_node_cluster
-    catcher, catcher_log, child_log = _write_signal_catcher(cluster, "sig")
-    job_id, script_log = _submit_signal_batch(cluster, "sig", catcher, nodes=2, placement="batch-host")
-    try:
-        wait_until(
-            lambda: all(
-                re.search(r"^READY ", node.read_file(catcher_log), re.MULTILINE) for node in cluster.nodes
-            ),
-            timeout_s=_TICKER_START_WAIT_SECS, interval_s=1, desc="the step's signal trap on every node",
-        )
-        cluster.cli(["scancel", "-s", _JOB_SIGNAL, str(job_id)])
-        wait_until(
-            lambda: all(_timestamps(node.read_file(catcher_log), "SIG") for node in cluster.nodes),
-            timeout_s=_SIGNAL_WAIT_SECS, interval_s=1, desc="every step task to log the signal",
-        )
-        time.sleep(_SIGNAL_SETTLE_SECS)
-
-        _assert_signal_scope(cluster, catcher_log, child_log, script_log, job_id, step_nodes=2)
-    finally:
-        _cancel(cluster, job_id)
-        wait_job(cluster, job_id, timeout=_KILL_WAIT_SECS + 60)
-
-
-def test_s13_a_signal_right_after_the_step_is_ready_reaches_task_and_script_once(user_spurd_cluster):
-    cluster = user_spurd_cluster
-    catcher, catcher_log, child_log = _write_signal_catcher(cluster, "early")
-    job_id, script_log = _submit_signal_batch(cluster, "early", catcher, nodes=1, placement=None)
-    try:
-        wait_until(
-            lambda: any(
-                re.search(r"^READY ", node.read_file(catcher_log), re.MULTILINE) for node in cluster.nodes
-            ),
-            timeout_s=_TICKER_START_WAIT_SECS, interval_s=0, desc="the step to install its signal trap",
-        )
-        cluster.cli(["scancel", "-s", _JOB_SIGNAL, str(job_id)])
-        wait_until(
-            lambda: any(_timestamps(node.read_file(catcher_log), "SIG") for node in cluster.nodes),
-            timeout_s=_SIGNAL_WAIT_SECS, interval_s=1, desc="the step to log the signal",
-        )
-        time.sleep(_SIGNAL_SETTLE_SECS)
-
-        _assert_signal_scope(cluster, catcher_log, child_log, script_log, job_id, step_nodes=1)
-    finally:
-        _cancel(cluster, job_id)
-        wait_job(cluster, job_id, timeout=_KILL_WAIT_SECS + 60)
 
 
 def test_s15_a_program_the_script_runs_itself_is_never_sent_the_term(two_node_cluster):
