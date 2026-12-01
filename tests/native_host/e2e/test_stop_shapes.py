@@ -247,6 +247,26 @@ def _assert_kept_ticking(content: str, who: str, context: str, *, single_term: b
     )
 
 
+def _assert_kept_ticking_unless_limited(
+    content: str, who: str, context: str, limitation: str | None
+) -> None:
+    """Like `_assert_kept_ticking`, but with a `limitation` the step is expected to lose its kill
+    wait, exactly as one SIGTERM followed by too short a tick run. Anything else fails, the
+    limitation not showing included, so a stale expectation is noticed."""
+    if limitation is None:
+        _assert_kept_ticking(content, who, context)
+        return
+    terms = _timestamps(content, "TERM")
+    kept = max(_timestamps(content, "TICK"), default=terms[0] if terms else 0) - (terms[0] if terms else 0)
+    if len(terms) == 1 and kept < _MIN_TICKS_AFTER_TERM_SECS:
+        pytest.xfail(limitation)
+    pytest.fail(
+        f"{who}: expected the known limitation ({limitation}), i.e. one SIGTERM and under "
+        f"{_MIN_TICKS_AFTER_TERM_SECS}s of ticking after it; saw {len(terms)} SIGTERM(s) and "
+        f"{kept}s ({context}):\n{content}"
+    )
+
+
 def _assert_kept_ticking_after_term(
     cluster, log: str, context: str, *, single_term: bool = False
 ) -> None:
@@ -676,36 +696,24 @@ class TestBatchScriptExitsBeforeItsStep:
 
 
 class TestBatchScriptExitsBeforeItsStepOnItsHost:
-    @pytest.fixture(
-        params=[False, pytest.param(True, marks=pytest.mark.xfail(strict=True, reason=_L1))],
-        ids=["user-spurd", "root-spurd"],
-    )
-    def agent_as_root(self, request):
-        return request.param
-
-    def test_s9_the_batch_hosts_step_keeps_its_kill_wait(self, two_node_cluster):
+    def test_s9_the_batch_hosts_step_keeps_its_kill_wait(self, two_node_cluster, agent_as_root):
         cluster = two_node_cluster
         log, host = _script_exits_before_its_step(cluster)
 
-        _assert_kept_ticking(
+        _assert_kept_ticking_unless_limited(
             cluster.nodes[host].read_file(log), cluster.node_names[host],
-            "time limit, batch host",
+            "time limit, batch host", _L1 if agent_as_root else None,
         )
 
 
 class TestUntrappedStepOutsideTheJobNamespace:
-    @pytest.fixture(
-        params=[False, pytest.param(True, marks=pytest.mark.xfail(strict=True, reason=_L2))],
-        ids=["user-spurd", "root-spurd"],
-    )
-    def agent_as_root(self, request):
-        return request.param
-
     @pytest.fixture
     def cluster_config_overrides(self):
         return _grace_config()
 
-    def test_s10_an_untrapped_step_on_the_other_node_ends_at_the_warning(self, grace_cluster):
+    def test_s10_an_untrapped_step_on_the_other_node_ends_at_the_warning(
+        self, grace_cluster, agent_as_root
+    ):
         cluster = grace_cluster
         _create_graced_qos_pair(cluster)
         names = " ".join(cluster.node_names)
@@ -732,11 +740,18 @@ class TestUntrappedStepOutsideTheJobNamespace:
 
             preemptor = _submit_preemptor(cluster, "untrapped")
 
-            wait_until(
-                lambda: other.exec_allow_fail(running).strip() == "no",
-                timeout_s=_STEP_ENDS_AT_WARNING_WITHIN_SECS, interval_s=1,
-                desc="the untrapped step to end at the preemption warning",
-            )
+            try:
+                wait_until(
+                    lambda: other.exec_allow_fail(running).strip() == "no",
+                    timeout_s=_STEP_ENDS_AT_WARNING_WITHIN_SECS, interval_s=1,
+                    desc="the untrapped step to end at the preemption warning",
+                )
+            except TimeoutError:
+                if not agent_as_root:
+                    raise
+                pytest.xfail(_L2)
+            if agent_as_root:
+                pytest.fail(f"expected the known limitation ({_L2}), but the step ended at the warning")
         finally:
             _cancel(cluster, *(job for job in (victim_id, preemptor) if job is not None))
 
