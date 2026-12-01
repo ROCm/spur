@@ -1628,13 +1628,17 @@ earlier releases gave it 2 seconds.
 **Which processes a stop signals.** A stop (``scancel``, a time limit, a
 preemption warning or deadline) sends its SIGTERM, and any other signal except
 SIGKILL, SIGSTOP and SIGCONT, only to a step's task processes: each program
-``srun`` launched, and the batch script for the batch step. This matches Slurm
-with ``proctrack/cgroup``, which delivers such signals only to the processes its
-step daemon started. Processes a task starts itself are not signalled. SIGKILL,
+``srun`` launched, and the batch script for the batch step. This matches what
+Slurm's ``proctrack/cgroup`` does by default (``SignalChildrenProcesses=no``),
+which delivers such signals only to the processes its step daemon started.
+Processes a task starts itself are not signalled. SIGKILL,
 SIGSTOP and SIGCONT still reach every process of the step.
 
 - A program the batch script runs directly, without ``srun``, gets no SIGTERM on
-  a time limit or ``scancel``, only the final SIGKILL. The simplest fix is to
+  a time limit or ``scancel``, and is killed with SIGKILL as soon as its task
+  exits (at the latest at the end of the kill wait). On an agent not running as
+  root a batch script with no trap dies at the SIGTERM, so its direct program is
+  killed right away. The simplest fix is to
   start it with ``srun``. Otherwise run it in the background and forward the
   signal from a ``trap``; bash runs a trap only after a foreground command
   returns, so ``trap`` before a foreground program forwards nothing:
@@ -1650,8 +1654,18 @@ SIGSTOP and SIGCONT still reach every process of the step.
   With ``exec prog`` instead, the program must handle SIGTERM itself on agents
   running as root and in containers, where it is PID 1 and ignores a signal it
   has no handler for.
-- A rank's own children are not signalled either: have the rank start them in the
-  background and forward the signal as above, or ``exec`` its program.
+- A rank's own children are not signalled either, and are killed with SIGKILL as
+  soon as the rank exits. Have the rank start them in the background and forward
+  the signal as above, or ``exec`` its program.
+- In an interactive step (``srun --pty``) the task is the shell, which ignores
+  SIGTERM, and a program run from it gets no SIGTERM on a stop, only the SIGKILL
+  when the shell exits or the kill wait ends.
+- On a node without cgroup enforcement (``cgroup.enabled = false``, or an agent
+  not running as root without a delegated cgroup), the end of a step's task
+  kills with SIGKILL what is left in the task's process group, so a program the script ran
+  does not outlive the job. A process that left that group, by ``setsid`` or
+  ``setpgid`` for example, can still outlive the job and keep running beside a
+  newly placed one.
 - The ``srun`` client inside a batch script is not signalled by a job stop, so a
   foreground ``srun`` keeps waiting and its step keeps its kill wait.
 - A step with several tasks per node, labelled output (``srun -l``) or ``--mpi``
@@ -1670,8 +1684,10 @@ SIGSTOP and SIGCONT still reach every process of the step.
   with no ``srun`` steps and no trap therefore runs to the SIGKILL at the end of
   the kill wait, and its ``scancel`` or time limit takes the full wait.
 - ``scancel -s`` with a signal is a signal, not a stop: it goes to every step's
-  supervisor on the job's nodes, the batch step included, which applies the rule
-  above, with no kill wait and no waiting for steps.
+  supervisor on the job's nodes, with no kill wait and no waiting for steps. A
+  step's supervisor applies the rule above, but the batch step's reaches every
+  process of the batch step, the script and the programs it started, so a script
+  that does not trap the signal can be ended by it.
 
 .. _kill-wait-steps-caveat:
 

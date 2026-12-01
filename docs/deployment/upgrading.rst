@@ -1248,7 +1248,7 @@ Signals reach a step's task, not every process (behavior change)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A signal other than SIGKILL, SIGSTOP and SIGCONT is now delivered
-only to a step's task processes, as Slurm does with ``proctrack/cgroup``: each program ``srun`` launched, and the batch
+only to a step's task processes, as Slurm's ``proctrack/cgroup`` does by default (``SignalChildrenProcesses=no``): each program ``srun`` launched, and the batch
 script for the batch step. Processes a task starts itself no longer receive it
 unless the task forwards it. SIGKILL, SIGSTOP and SIGCONT still reach every
 process of the step. The signal also no longer goes to the *namespace launcher*,
@@ -1258,9 +1258,11 @@ agent, so a launcher that died on SIGTERM no longer ends a step whose workload
 runs on. See :ref:`which processes a stop signals <stop-signal-scope>` for the
 full rule.
 
-- **A program the batch script runs directly gets only the SIGKILL.** On a time
-  limit or ``scancel`` it receives no SIGTERM, and neither do a rank's own
-  children. Launch it with ``srun``, or run it in the background and forward the
+- **A program the batch script runs directly gets no SIGTERM.** On a time
+  limit or ``scancel`` it is killed with SIGKILL as soon as its task exits (at the
+  latest at the end of the kill wait), and so are a rank's own children. On an
+  agent not running as root a batch script with no trap dies at the SIGTERM, so its
+  direct program is killed right away. Launch it with ``srun``, or run it in the background and forward the
   signal from a ``trap`` followed by ``wait`` (bash runs a trap only after a
   foreground command returns, so a ``trap`` before a foreground program forwards
   nothing); the working pattern is in
@@ -1268,6 +1270,14 @@ full rule.
   program must handle SIGTERM itself on root agents and in containers. The
   ``srun`` client inside a batch script is no longer signalled by a job stop, so a
   foreground ``srun`` keeps waiting and its step keeps its kill wait.
+- **In an interactive step (``srun --pty``), a program run from the shell gets
+  no SIGTERM on a stop**, only the SIGKILL: the task is the shell, which ignores
+  SIGTERM.
+- **Without cgroup enforcement, a step's leftover processes are killed when its
+  task ends.** On a node with cgroups disabled, or an agent not running as root
+  without a delegated cgroup, the step's process group is killed with SIGKILL when its task
+  ends. A process that left the group (``setsid``, ``setpgid``) can still outlive
+  the job.
 - **On agents running as root, and in container jobs on any agent, a batch
   script with no ``trap`` ignores SIGTERM** and carries on with its next command
   until it ends or the SIGKILL arrives. The script is PID 1 of its PID namespace, so a
@@ -1313,7 +1323,7 @@ full rule.
   node's agent was upgraded keeps the old behavior until it ends, because its
   supervisor keeps running through the upgrade. A step launched after the upgrade
   inside such a job gets its grace, but a stop still ends it at once: the job's
-  older supervisor ends the batch script.
+  older supervisor reaps the whole job right away, which ends the new step.
 
 Known limits that remain, all on the kill-wait and grace paths:
 
@@ -1338,8 +1348,9 @@ Known limits that remain, all on the kill-wait and grace paths:
 - On agents running as root and in containers, a signal sent in the first moments
   of a step, before its program has started, can be dropped.
 - ``scancel -s`` with a signal is a signal, not a stop: it goes to every step's
-  supervisor on the job's nodes, the batch step included, with no kill wait and no
-  waiting for steps.
+  supervisor on the job's nodes, with no kill wait and no waiting for steps. A
+  numbered step's supervisor signals its task only; the batch step's signals every
+  process of the batch step.
 
 Preemption handoff
 ~~~~~~~~~~~~~~~~~~

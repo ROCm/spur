@@ -150,8 +150,10 @@ The supervisor's teardown order after the workload exits:
    never holds.
    - It grants a `TeardownPhase::Cleanup` lease first, keeps serving control, and answers
      `QueryState` as after any exit. Nothing job-level runs and the agent is not notified
-     until the hold ends; the agent does not settle a live supervisor whose exit is recorded
-     but whose epilog has no outcome yet (`StepdStore::is_tearing_down`).
+     until the hold ends. The agent does not settle a live supervisor with no epilog outcome
+     (`StepdStore::is_tearing_down`), exit recorded or not; `owners_last` only orders
+     `Shutdown`s (numbered steps first, owners last).
+   - The settle rule is stated only here; `crates/spurd/AGENTS.md` links to it.
    - The bound runs from the first `Shutdown`: its `kill_wait_secs` +
      `SIBLING_KILL_MARGIN_SECS` (5 s, `spur_core::config`), else `cleanup_timeout_secs`. On
      expiry it logs the leaves and tears down over them.
@@ -161,12 +163,16 @@ The supervisor's teardown order after the workload exits:
    - A node's worst case from SIGTERM to its report is `kill_wait +
      SIBLING_KILL_MARGIN_SECS + cleanup_timeout_secs + epilog ceiling`
      (`SlurmConfig::complete_wait_floor_secs`, which `scheduler.complete_wait_secs` should
-     exceed). With an unknown kill wait the hold and the cleanup share one
-     `cleanup_timeout_secs`, so it is `kill_wait + cleanup_timeout_secs + epilog ceiling`:
-     `Stepd::reap_budget_secs` gives the cleanup what the hold left of the timeout, at least
-     `MIN_REAP_BUDGET_SECS` (5 s, capped at `cleanup_timeout_secs`).
+     exceed). With an unknown kill wait the hold runs up to `cleanup_timeout_secs` from the stop
+     and the cleanup gets what the hold left of that timeout, at least `MIN_REAP_BUDGET_SECS`
+     (5 s, capped at `cleanup_timeout_secs`; `Stepd::reap_budget_secs`), so the worst case is
+     `cleanup_timeout_secs + MIN_REAP_BUDGET_SECS + epilog ceiling` from the stop.
 4. Run `TaskEpilog` as the job user inside the still-live step cgroup.
-5. Stop the PMIx server, reap the cgroup, and remove the container rootfs.
+5. Stop the PMIx server. A step with no cgroup SIGKILLs what its workload left in its own
+   process group (`Stepd::kill_leftovers`; the group is pinned when the leader exits, by
+   `Stepd::capture_leftovers` in `poll_completion`, and only while a pinned member still holds
+   the group id, so a reused id is never signalled). Processes that left the group stay. A
+   step with a cgroup reaps it instead, then the container rootfs is removed.
    The lifetime-owning step also removes the job spool; a step's spool
    outlives it so the agent can still read its output.
 6. For the step owning the job's lifetime only: node epilog (`[hooks] epilog`,

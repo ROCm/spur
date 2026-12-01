@@ -28,7 +28,7 @@ recovery are described in `docs/knowledge/execution/job-execution.md`.
 - Allocation-only (`salloc`) steps have no child process; a requested teardown is itself the
   completion signal.
 - Every signal except KILL/STOP/CONT (`routes_to_task`) goes to the step's task alone
-  (`task_target::resolve_task_target`, cached by `Stepd` once `Found`); KILL/STOP/CONT, or a task
+  (`Stepd::resolve_into` over `task_target::workload_target` / `resolve_launcher_child`, cached once `Found`; a reaped task is a no-op, and a lifetime owner's explicit `signal` takes the whole-workload path); KILL/STOP/CONT, or a task
   not found within `TASK_RESOLVE_BUDGET`, target the cgroup (`cgroup.procs`) first, falling back to
   `RunningJob::signal_workload` when the cgroup reached nobody. SIGKILL also writes `cgroup.kill`.
   `Shutdown { kill_wait_secs }` goes through `begin_teardown(kill_wait)` and the same routing. Both

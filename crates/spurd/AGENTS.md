@@ -36,13 +36,19 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   of a launcher-tracked step.
   - Every signal except KILL/STOP/CONT (`task_target::routes_to_task`) goes to the
     step's task alone: the tracked process, or the launcher's single child
-    (`resolve_task_target`, held by `Stepd` as `TaskTarget`: a pidfd, or a
+    (`workload_target` / `resolve_launcher_child`, run by `Stepd::resolve_into` and held as
+    `TaskTarget`: a pidfd, or a
     start-time-checked `kill` where pidfds are unavailable). The task is the user's
     program or a generated wrapper that forwards to its ranks
     (`crates/spur-core/AGENTS.md`, Task wrappers). A task not found within
     `TASK_RESOLVE_BUDGET` (2 s from the supervisor's launch) sends the signal down
-    the whole-workload path and is looked for again by the next one; a launcher that
-    exited makes it a no-op.
+    the whole-workload path and is looked for again by the next one; a task whose process
+    is already reaped makes it a no-op.
+  - Explicit signals (`StepdRequest::SignalAllocation`, `scancel -s`) to a lifetime owner
+    (`owns_job_lifetime`: the batch and extern steps) take the whole-workload path whatever
+    the signal: on a root agent the batch script is PID 1 and would drop a task-only TERM.
+    Task-only delivery applies to numbered steps for every routed signal, and to the batch
+    step's stop SIGTERM (`begin_teardown`).
   - KILL/STOP/CONT, the fallback path, and callers without a supervisor (the agent's
     direct fallbacks, test-only legacy launch, which pass no task) reach the cgroup's
     members per pid minus the launcher. Without a cgroup: a launcher's descendants
@@ -105,11 +111,10 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   sends it, other senders omit it; optional on the wire, an older supervisor ignores it). Before
   Start it cancels; after Start it triggers `begin_teardown`, which sends SIGTERM to the step's
   task, falling back to the whole workload only while the task is not found. A lifetime owner
-  holds for sibling steps before cleanup (`hold_for_siblings`;
-  `docs/knowledge/execution/job-execution.md`, "Completion and teardown"). The agent does not
-  settle a live supervisor whose exit is recorded but whose epilog has no outcome yet
-  (`StepdStore::is_tearing_down`; `owners_last` and the recovered-monitor guard in
-  `agent_server.rs`).
+  holds for sibling steps before cleanup, and the agent's settle rule is
+  `StepdStore::is_tearing_down` (`hold_for_siblings`;
+  `docs/knowledge/execution/job-execution.md`, "Completion and teardown"). A step with no
+  cgroup SIGKILLs its workload's leftover process group at teardown (same page).
 - `AllocationOnly` (a companion node's slice with no user code) must NOT be PID-namespaced:
   as PID 1 its unhandled signals are dropped by the kernel.
 - `heartbeat_loop` is spawned before stepd completion replay so a slow replay never looks like
