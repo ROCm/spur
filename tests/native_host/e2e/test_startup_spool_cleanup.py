@@ -6,6 +6,7 @@ Plants dirs under the real /var/spool/spur as root, so the nodes must be disposa
 
 import json
 import logging
+from pathlib import PurePosixPath
 import re
 import shlex
 import threading
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 SPOOL = "/var/spool/spur"
 CONTAINERS = f"{SPOOL}/containers"
+OWNERS = f"{CONTAINERS}/spur:owners"
 CGROUPS = "/sys/fs/cgroup/spur"
 OUTSIDE = "/var/spool/nhe2e-outside"
 # Ids below FIRST_JOB_ID read as issued then purged; NEVER_ISSUED sits above the controller's counter.
@@ -464,10 +466,26 @@ def test_deep_spool_is_kept_without_aborting_daemon_startup(host):
     assert "kept job spool: deeper than the traversal limit" in log, log
 
 
-def make_rootfs(host, base):
+def rootfs_owner_path(base):
+    return f"{OWNERS}/{PurePosixPath(base).name}"
+
+
+def write_rootfs_owner(host, base, kind="automatic"):
+    device, inode = map(int, host.root(f"stat -c '%d %i' {shlex.quote(base)}").split())
+    record = json.dumps({"version": 1, "kind": kind, "device": device, "inode": inode})
+    path = shlex.quote(rootfs_owner_path(base))
+    host.root(
+        f"mkdir -p {OWNERS} && chmod 700 {OWNERS} && rm -f {path} && "
+        f"(umask 077; printf %s {shlex.quote(record)} > {path})"
+    )
+
+
+def make_rootfs(host, base, owner="automatic"):
+    host.cleanup_later(f"{scrub(base)}; rm -f {shlex.quote(rootfs_owner_path(base))}")
     host.root(f"mkdir -p {base}/usr/lib && echo image > {base}/usr/lib/site.py")
     host.root(f"ln -s usr/lib {base}/lib && ln -s {OUTSIDE} {base}/host")
-    host.cleanup_later(f"rm -rf --one-file-system {base}")
+    if owner is not None:
+        write_rootfs_owner(host, base, owner)
     return base
 
 
@@ -476,15 +494,14 @@ def test_orphan_container_rootfs_is_unmounted_and_removed_after_serving(host):
     host.root(f"mkdir -p {CONTAINERS} {OUTSIDE} && chmod 755 {CONTAINERS} && echo host > {OUTSIDE}/sentinel")
     host.cleanup_later(f"rm -rf --one-file-system {OUTSIDE}")
     extracted = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
-    overlay = f"{CONTAINERS}/job_502"
+    overlay = make_rootfs(host, f"{CONTAINERS}/job_502")
     host.root(f"mkdir -p {overlay}/lower {overlay}/upper {overlay}/work {overlay}/merged")
     upper = f"{overlay}/upper"
-    host.cleanup_later(f"rm -rf --one-file-system {overlay}")
     host.cleanup_later(f"umount {upper} 2>/dev/null || umount -l {upper} 2>/dev/null; true")
     host.root(f"mount -t tmpfs tmpfs {upper}")
     first_step = make_rootfs(host, f"{CONTAINERS}/step_{ABSENT}_0")
-    decoy = make_rootfs(host, f"{CONTAINERS}/job_0{ABSENT}")
-    named = make_rootfs(host, f"{CONTAINERS}/my-image")
+    decoy = make_rootfs(host, f"{CONTAINERS}/job_0{ABSENT}", owner=None)
+    named = make_rootfs(host, f"{CONTAINERS}/my-image", owner="named")
     never_issued = make_rootfs(host, f"{CONTAINERS}/job_{NEVER_ISSUED}")
     log = host.restart()
     assert "queued orphan container rootfs for background deletion" in log, log
@@ -502,3 +519,200 @@ def test_orphan_container_rootfs_is_unmounted_and_removed_after_serving(host):
     assert host.read(f"{named}/usr/lib/site.py") == "image\n"
     assert host.read(f"{never_issued}/usr/lib/site.py") == "image\n"
     assert host.read(f"{OUTSIDE}/sentinel") == "host\n"
+
+
+@pytest.fixture(scope="module")
+def spool_container_image(spool_cluster, tmp_path_factory):
+    spool_cluster.container_preflight()
+    return spool_cluster.build_container_image(tmp_path_factory.mktemp("startup-container-image"))
+
+
+def job_descriptor(host, job):
+    runtime = f"{host.cluster.state_dir}/runtime"
+    names = [name for name in host.root(f"ls {runtime}").split() if name.startswith(f"{job}.")]
+    assert len(names) == 1, names
+    return json.loads(host.read(f"{runtime}/{names[0]}/descriptor.json"))
+
+
+def assert_supervisor_alive(host, descriptor):
+    pid = descriptor["pid"]
+    fields = host.read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()
+    assert fields[0] not in {"Z", "X"}, fields
+    assert int(fields[19]) == descriptor["process_start_ticks"], fields
+
+
+def test_running_container_rootfs_survives_two_agent_restarts(host, spool_container_image):
+    cluster = host.cluster
+    release = f"{cluster.remote_dir}/container-release"
+    output = f"{cluster.remote_dir}/container-survival.out"
+    host.root(f"rm -f {release}")
+    host.cleanup_later(f"touch {release}")
+    script = cluster.write_file(
+        "container-survival.sh",
+        "#!/bin/bash\necho CONTAINER_READY\n"
+        "while [ ! -e /control/container-release ]; do sleep 0.2; done\n"
+        "cat /tmp/startup-survival-marker\necho CONTAINER_DONE\n",
+    )
+    job = parse_job_id(cluster.sbatch([
+        "-J", "startup-container-survival", "-o", output,
+        f"--container-image={spool_container_image}",
+        f"--container-mounts={cluster.remote_dir}:/control", script,
+    ]))
+    host.jobs.append(job)
+    wait_job_state(cluster, job, "R")
+    wait_until(lambda: "CONTAINER_READY" in host.node.read_file(output), 60, 1, "container startup")
+    descriptor = job_descriptor(host, job)
+    base = f"{CONTAINERS}/job_{job}"
+    tree = f"{base}/merged" if descriptor["container_rootfs_mode"] == "Overlay" else base
+    marker = f"{tree}/tmp/startup-survival-marker"
+    host.root(f"echo ROOTFS_SURVIVED > {marker}")
+    identity = host.root(f"stat -c '%d %i' {base}").strip()
+    assert json.loads(host.read(rootfs_owner_path(base)))["kind"] == "automatic"
+    for _ in range(2):
+        unrelated = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+        log = host.restart()
+        assert_supervisor_alive(host, descriptor)
+        assert host.root(f"stat -c '%d %i' {base}").strip() == identity, log
+        assert host.read(marker) == "ROOTFS_SURVIVED\n", log
+        assert "JobState=RUNNING" in cluster.scontrol("show", "job", str(job)), log
+        wait_until(lambda: not host.exists(unrelated), 60, 1, "unrelated orphan rootfs removed")
+    host.root(f"touch {release}")
+    assert wait_job(cluster, job) == "CD"
+    wait_until(lambda: not host.exists(base), 60, 1, "completed container rootfs removed")
+    assert host.node.read_file(output).splitlines() == ["CONTAINER_READY", "ROOTFS_SURVIVED", "CONTAINER_DONE"]
+
+
+@pytest.mark.parametrize("name", ["nhe2e-persistent", f"job_{ABSENT}", f"step_{ABSENT}_0"])
+def test_named_container_rootfs_survives_startup(host, spool_container_image, name):
+    cluster = host.cluster
+    base = f"{CONTAINERS}/{name}"
+    host.cleanup_later(f"{scrub(base)}; rm -f {shlex.quote(rootfs_owner_path(base))}")
+    job = parse_job_id(cluster.sbatch([
+        f"--container-image={spool_container_image}", f"--container-name={name}", "--wrap", "true",
+    ]))
+    host.jobs.append(job)
+    assert wait_job(cluster, job) == "CD"
+    host.wait_settled(job)
+    assert host.exists(base)
+    record = host.read(rootfs_owner_path(base))
+    assert json.loads(record)["kind"] == "named", record
+    marker = f"{base}/startup-persistent-marker"
+    host.root(f"echo NAMED_SURVIVED > {marker}")
+    identity = host.root(f"stat -c '%d %i' {base}").strip()
+    log = host.restart()
+    assert host.root(f"stat -c '%d %i' {base}").strip() == identity, log
+    assert host.read(marker) == "NAMED_SURVIVED\n", log
+
+
+@pytest.mark.parametrize("fault", ["unmarked", "mismatched-inode", "future-version", "readable-record"])
+def test_unproven_rootfs_is_kept_while_a_proven_orphan_is_removed(host, fault):
+    kept = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}", owner=None if fault == "unmarked" else "automatic")
+    gone = make_rootfs(host, f"{CONTAINERS}/job_502")
+    record = rootfs_owner_path(kept)
+    if fault == "readable-record":
+        host.root(f"chmod 644 {shlex.quote(record)}")
+    elif fault != "unmarked":
+        content = json.loads(host.read(record))
+        if fault == "mismatched-inode":
+            content["inode"] += 1
+        else:
+            content["version"] += 1
+        host.root(f"printf %s {shlex.quote(json.dumps(content))} > {shlex.quote(record)}")
+    log = host.restart()
+    assert host.read(f"{kept}/usr/lib/site.py") == "image\n", log
+    assert not deleted(log, "container rootfs", ABSENT), log
+    wait_until(lambda: not host.exists(gone), 60, 1, "proven orphan rootfs removed")
+
+
+def test_idle_foreign_bind_with_the_same_path_prefix_keeps_its_source_rootfs(host):
+    code, _ = host.node.exec_with_exit(f"{host.sudo}unshare --mount --propagation private true")
+    if code:
+        pytest.skip("foreign rootfs mount test needs a root mount namespace")
+    kept = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+    gone = make_rootfs(host, f"{CONTAINERS}/job_502")
+    remote = host.cluster.remote_dir
+    staging = f"{remote}/foreign-bind-staging"
+    pidfile = f"{remote}/foreign-bind.pid"
+    ready = f"{remote}/foreign-bind.ready"
+    child_log = f"{remote}/foreign-bind.log"
+    target = f"{kept}/data"
+    host.cleanup_later(f"kill $(cat {pidfile}) 2>/dev/null; rm -f {pidfile} {ready}")
+    host.root(f"mkdir -p {staging}")
+    script = (
+        f"set -e; mount --bind {kept}/usr {staging}; "
+        f"mount -t tmpfs tmpfs {CONTAINERS}; mkdir -p {target}; "
+        f"mount --move {staging} {target}; cd /; echo $$ > {pidfile}; touch {ready}; exec sleep 3600"
+    )
+    host.root(
+        f"setsid -f unshare --mount --propagation private bash -c {shlex.quote(script)} "
+        f"</dev/null >{child_log} 2>&1"
+    )
+    wait_until(lambda: host.exists(ready), 30, 1, "foreign bind holder ready")
+    pid = host.read(pidfile).strip()
+    assert pid.isdigit(), host.read(child_log)
+    read_bound = f"nsenter -t {pid} -m -- cat {target}/lib/site.py"
+    assert host.root(read_bound) == "image\n"
+    log = host.restart()
+    assert host.alive(pid), log
+    assert host.read(f"{kept}/usr/lib/site.py") == "image\n", log
+    assert host.root(read_bound) == "image\n", log
+    wait_until(lambda: not host.exists(gone), 60, 1, "unrelated rootfs removed")
+    host.release(pid)
+    host.restart()
+    wait_until(lambda: not host.exists(kept), 60, 1, "rootfs removed after the bind owner exits")
+
+
+@pytest.mark.parametrize("owner", ["automatic", "mounted-only", "unmarked"])
+def test_base_mount_is_removed_only_with_proven_underlying_rootfs_ownership(host, owner):
+    base = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}", owner="automatic" if owner == "automatic" else None)
+    host.cleanup_later(f"umount {base} 2>/dev/null || umount -l {base} 2>/dev/null; true")
+    host.root(f"mount -t tmpfs tmpfs {base}; echo MOUNTED_SENTINEL > {base}/mounted-marker")
+    if owner == "mounted-only":
+        write_rootfs_owner(host, base)
+    log = host.restart()
+    if owner == "automatic":
+        wait_until(lambda: not host.exists(base), 60, 1, "proven mounted rootfs removed")
+        assert host.root(f"grep -c ' {base} ' /proc/self/mountinfo || true").strip() == "0", log
+    else:
+        assert host.read(f"{base}/mounted-marker") == "MOUNTED_SENTINEL\n", log
+        assert host.root(f"grep -c ' {base} ' /proc/self/mountinfo || true").strip() == "1", log
+        host.root(f"umount {base}")
+        assert host.read(f"{base}/usr/lib/site.py") == "image\n", log
+
+
+@pytest.mark.parametrize("fault", ["symlink", "readable", "group-writable"])
+def test_unsafe_container_trash_keeps_rootfs_and_outside_sentinels(host, fault):
+    trash = f"{CONTAINERS}/spur:trash"
+    saved = f"{host.cluster.remote_dir}/saved-container-trash"
+    outside = f"{OUTSIDE}/trash-target"
+    marker = f"{outside}/job_502.1.0/sentinel"
+    kept = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+    host.root(f"mkdir -p {outside}/job_502.1.0; echo OUTSIDE_SURVIVED > {marker}")
+    host.cleanup_later(f"rm -rf --one-file-system {OUTSIDE}")
+    restored = False
+
+    def restore():
+        nonlocal restored
+        if restored:
+            return
+        host.root(
+            f"if [ -L {trash} ]; then rm {trash}; else rm -rf --one-file-system {trash}; fi; "
+            f"if [ -d {saved} ]; then mv {saved} {trash}; fi"
+        )
+        restored = True
+
+    host.cleanup_later(restore)
+    host.root(f"if [ -d {trash} ]; then mv {trash} {saved}; fi")
+    if fault == "symlink":
+        host.root(f"ln -s {outside} {trash}")
+    else:
+        mode = "755" if fault == "readable" else "770"
+        host.root(f"mkdir -p {trash}; chmod {mode} {trash}")
+    log = host.restart()
+    assert "the trash is unusable" in log, log
+    assert host.read(f"{kept}/usr/lib/site.py") == "image\n", log
+    assert host.read(marker) == "OUTSIDE_SURVIVED\n", log
+    restore()
+    host.restart()
+    wait_until(lambda: not host.exists(kept), 60, 1, "orphan rootfs removed after trash repair")
+    assert host.read(marker) == "OUTSIDE_SURVIVED\n"
