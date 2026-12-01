@@ -487,13 +487,11 @@ ends this grace early; the supervisor records the exit after the grace ends.
 This is separate from the ten-minute retention of a finished step's recorded
 result.
 
-One case is not covered: a step given its own ``--container-image``. It ends
-when the agent stops, and its unpacked rootfs stays on the node at least until
-the agent next starts after the job has ended. A standalone
-``srun --pty`` that allocates its own job loses the job as well: ``srun``
-cancels the job it created as soon as its connection drops. Take an allocation
-first and run ``srun --pty`` inside it, so a restart costs you the terminal
-rather than the work:
+Steps given their own ``--container-image`` also use a supervisor and retain
+their rootfs while running across an agent restart. A standalone ``srun --pty``
+owns its allocation; when ``srun`` abandons the session, its cleanup cancels
+that allocation. Run inside a separate allocation to keep the allocation
+independent of the terminal session:
 
 .. code-block:: bash
 
