@@ -728,7 +728,7 @@ class TestUntrappedStepOutsideTheJobNamespace:
             f"for n in {names}; do\n"
             '  [ "$n" = "$(hostname -s)" ] || [ "$n" = "$(hostname)" ] || other=$n\n'
             "done\n"
-            f'srun -N1 -w "$other" {_UNTRAPPED_STEP_PROGRAM}',
+            f'srun -N1 -n1 -w "$other" {_UNTRAPPED_STEP_PROGRAM}',
             "--exclusive", "-q", _VICTIM_QOS,
         )
         preemptor = None
