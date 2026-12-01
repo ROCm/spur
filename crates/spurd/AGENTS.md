@@ -44,12 +44,19 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
     `TASK_RESOLVE_BUDGET` (2 s from the supervisor's launch) sends the signal down
     the whole-workload path and is looked for again by the next one; a task whose process
     is already reaped makes it a no-op.
-  - Explicit signals (`StepdRequest::SignalAllocation`, `scancel -s`) to a lifetime owner
-    (`owns_job_lifetime`: the batch and extern steps) take the whole-workload path whatever
+  - `Stepd::signal` (`StepdRequest::SignalAllocation`) on a lifetime owner
+    (`owns_job_lifetime`: the batch and extern steps) takes the whole-workload path whatever
     the signal: on a root agent the batch script is PID 1 and drops a TERM it does not
     trap, but its children still get a whole-workload one (a task-only TERM reaches nothing).
     Task-only delivery applies to numbered steps for every routed signal, and to the batch
     step's stop SIGTERM (`begin_teardown`).
+    Senders of `SignalAllocation` today: the SIGKILL timers (`sigkill_stepd_after`), the
+    agent's `CancelJob` with a signal above 0 (`send_explicit_signal`; spurctld sends only
+    SIGKILL this way), suspend/resume (STOP/CONT), `SignalJob` (`deliver_signal`; spurctld
+    sends `SignalTarget::Steps`, the preemption warning, which skips the batch supervisor,
+    and no spurctld code sends `Full`), and a numbered step's cancel
+    (`signal_step_through_supervisor`). `scancel -s` is not one: `spurctld`'s `cancel_job`
+    cancels gracefully whatever the signal (`send_cancel_to_nodes(..., 0)`).
   - KILL/STOP/CONT, the fallback path, and callers without a supervisor (the agent's
     direct fallbacks, test-only legacy launch, which pass no task) reach the cgroup's
     members per pid minus the launcher. Without a cgroup: a launcher's descendants

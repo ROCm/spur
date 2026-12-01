@@ -1591,7 +1591,7 @@ Controlling Jobs
 Filter flags include ``--user``/``-u``, ``--partition``/``-p``, ``--state``/``-t``
 (only ``PD`` or ``R``), ``--name``/``-n``, ``--account``/``-A``,
 ``--reservation``/``-R`` (drain a reservation's jobs, mirroring ``squeue -R``), and
-``--signal``/``-s`` (``KILL``/9, ``TERM``/15, ``INT``/2, and others). You must
+``--signal``/``-s`` (``KILL``/9, ``TERM``/15, ``INT``/2, and others; the signal is accepted but not delivered, see :ref:`which processes a stop signals <stop-signal-scope>`). You must
 supply job IDs or at least one of ``--user``, ``--name``, ``--partition``,
 ``--account``, or ``--reservation``; ``--state`` alone only narrows a selection.
 Without ``--user``, a filter matches every user's jobs you can see, as in Slurm,
@@ -1690,17 +1690,11 @@ SIGSTOP and SIGCONT still reach every process of the step.
   and carries on with its next command until it ends or the SIGKILL arrives. A job
   with no ``srun`` steps and no trap therefore runs to the SIGKILL at the end of
   the kill wait, and its ``scancel`` or time limit takes the full wait.
-- ``scancel -s`` with a signal is a signal, not a stop: it goes to every step's
-  supervisor on the job's nodes, with no kill wait and no waiting for steps. A
-  step's supervisor applies the rule above, but the batch step's reaches every
-  process of the batch step, the script and the programs it started. A script
-  with no trap for the signal can be ended by it, except where the script is
-  PID 1 (agents running as root, and containers), which ignores a signal it does
-  not trap: there the programs it started are ended, not the script. A
-  ``scancel -s TERM`` or ``-s KILL`` is treated as ending the job: if the job's
-  supervisor is still running 3 seconds after the signal, the agent kills it 30
-  seconds after the signal (later while it is still tearing the job down) and
-  frees the job's resources.
+- ``scancel -s`` (``--signal``) does not deliver its signal in this release. The
+  controller cancels the job as a plain ``scancel`` does, with SIGTERM and then
+  SIGKILL after the kill wait, whatever signal was named, ``KILL`` included, and
+  records the signal only in its audit entry. No process of the job receives the
+  named signal.
 
 .. _kill-wait-steps-caveat:
 

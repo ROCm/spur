@@ -1354,15 +1354,10 @@ Known limits that remain, all on the kill-wait and grace paths:
 - The ``scancel -b`` and ``--full`` signal scopes are not supported.
 - On agents running as root and in containers, a signal sent in the first moments
   of a step, before its program has started, can be dropped.
-- ``scancel -s`` with a signal is a signal, not a stop: it goes to every step's
-  supervisor on the job's nodes, with no kill wait and no waiting for steps. A
-  numbered step's supervisor signals its task only; the batch step's signals every
-  process of the batch step. Where the batch script is PID 1 (agents running as
-  root, containers) it ignores a signal it does not trap and only the programs it
-  started are ended. ``scancel -s TERM`` and ``-s KILL`` are treated as ending
-  the job: if the job's supervisor is still running 3 seconds after the signal,
-  the agent kills it 30 seconds after the signal (later while it is still tearing
-  the job down) and frees the job's resources.
+- ``scancel -s`` (``--signal``) does not deliver its signal: the controller cancels
+  the job as a plain ``scancel`` does, with SIGTERM and then SIGKILL after the
+  kill wait, whatever signal was named, and records the signal only in its audit
+  entry. Delivering the named signal is not part of this release.
 
 Preemption handoff
 ~~~~~~~~~~~~~~~~~~
