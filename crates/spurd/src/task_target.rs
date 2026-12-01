@@ -119,7 +119,8 @@ impl Leftovers {
     }
 
     /// SIGKILLs the group, but only while a captured member still holds its id:
-    /// once none does, the id may belong to an unrelated process.
+    /// once none does, the id may belong to an unrelated process. Members forked
+    /// after the capture are reached only while a captured one is still alive.
     pub(crate) fn kill(&self) {
         let holder_alive = self.members.iter().any(|member| {
             start_ticks(member.pid) == Some(member.start_ticks)

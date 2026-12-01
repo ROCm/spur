@@ -1072,12 +1072,16 @@ impl Stepd {
         };
         delivered.map_err(io::Error::other)?;
         if signal == nix::sys::signal::Signal::SIGKILL {
-            if let Some(cgroup_path) = self.cgroup_path.lock().await.as_deref() {
+            match self.cgroup_path.lock().await.as_deref() {
                 // Atomic kernel-level SIGKILL, reaching anything a
                 // cgroup.procs snapshot could have raced past.
-                if let Err(error) = crate::executor::cgroup_kill(cgroup_path) {
-                    tracing::warn!(%error, path = %cgroup_path.display(), "cgroup.kill failed");
+                Some(cgroup_path) => {
+                    if let Err(error) = crate::executor::cgroup_kill(cgroup_path) {
+                        tracing::warn!(%error, path = %cgroup_path.display(), "cgroup.kill failed");
+                    }
                 }
+                // The leader is reaped, so delivery found no pid.
+                None => self.kill_leftovers(),
             }
         }
         Ok(())
@@ -6089,8 +6093,18 @@ mod tests {
     /// pid on a `child` line.
     struct LeftoverStep {
         session: Stepd,
+        group: i32,
         child: i32,
         _output: tokio::io::BufReader<tokio::process::ChildStdout>,
+    }
+
+    impl Drop for LeftoverStep {
+        fn drop(&mut self) {
+            unsafe {
+                libc::killpg(self.group, libc::SIGKILL);
+                libc::kill(self.child, libc::SIGKILL);
+            }
+        }
     }
 
     const CHILD_AND_WAIT: &str = "sleep 300 & echo child $!; wait";
@@ -6112,6 +6126,7 @@ mod tests {
             .process_group(0);
         let mut child = command.spawn().expect("spawn the step");
         let mut output = tokio::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let group = child.id().expect("step pid") as i32;
         let session = Stepd::new(RunningJob::managed(child), 91, 1, step_id).tracking(tracked);
         let mut line = String::new();
         output.read_line(&mut line).await.expect("read child pid");
@@ -6122,22 +6137,34 @@ mod tests {
             .expect("the step announces its child");
         LeftoverStep {
             session,
+            group,
             child,
             _output: output,
         }
     }
 
+    fn is_running(pid: i32) -> bool {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit_once(')')?.1.trim_start().chars().next());
+        !matches!(state, None | Some('Z' | 'X'))
+    }
+
+    /// Waits for a kill that is already queued to take effect.
     async fn is_gone(pid: i32) -> bool {
-        for _ in 0..400 {
-            let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| stat.rsplit_once(')')?.1.trim_start().chars().next());
-            if matches!(state, None | Some('Z' | 'X')) {
+        for _ in 0..2000 {
+            if !is_running(pid) {
                 return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         false
+    }
+
+    /// Gives a wrongly queued kill time to land before checking.
+    async fn is_still_running(pid: i32) -> bool {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        is_running(pid)
     }
 
     async fn wait_until_finished(session: &Stepd) {
@@ -6148,10 +6175,6 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }
-
-    fn kill_group(pid: i32) {
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
     }
 
     #[tokio::test]
@@ -6199,33 +6222,60 @@ mod tests {
             spawn_leftover_step(CHILD_AND_EXIT, crate::executor::TrackedProcess::Workload, 1).await;
         let sibling =
             spawn_leftover_step(CHILD_AND_WAIT, crate::executor::TrackedProcess::Workload, 2).await;
-        let sibling_pid = sibling.session.job.lock().await.pid().expect("pid") as i32;
+        let sibling_pid = sibling.group;
         wait_until_finished(&step.session).await;
 
         step.session.kill_leftovers();
 
         assert!(is_gone(step.child).await, "the step's own child must go");
         assert!(
-            !is_gone(sibling.child).await,
+            is_still_running(sibling.child).await,
             "a sibling step's child must stay"
         );
         assert!(
             std::path::Path::new(&format!("/proc/{sibling_pid}")).exists(),
             "a sibling step's task must stay"
         );
-        kill_group(sibling_pid);
     }
 
     #[tokio::test]
     async fn a_task_still_running_leaves_the_rest_of_its_group_alone() {
         let step =
             spawn_leftover_step(CHILD_AND_WAIT, crate::executor::TrackedProcess::Workload, 1).await;
-        let pid = step.session.job.lock().await.pid().expect("pid") as i32;
 
         step.session.kill_leftovers();
 
-        assert!(!is_gone(step.child).await, "nothing ended yet");
-        kill_group(pid);
+        assert!(is_still_running(step.child).await, "nothing ended yet");
+    }
+
+    #[tokio::test]
+    async fn sigkill_reaches_the_leftovers_of_a_step_whose_task_was_reaped() {
+        let step =
+            spawn_leftover_step(CHILD_AND_EXIT, crate::executor::TrackedProcess::Workload, 1).await;
+        wait_until_finished(&step.session).await;
+
+        step.session.signal(libc::SIGKILL).await.expect("signal");
+
+        assert!(is_gone(step.child).await, "the task's child outlived it");
+    }
+
+    #[tokio::test]
+    async fn a_step_with_a_cgroup_leaves_its_processes_to_the_cgroup_reap() {
+        let cgroup = tempfile::tempdir().expect("tempdir");
+        let step =
+            spawn_leftover_step(CHILD_AND_EXIT, crate::executor::TrackedProcess::Workload, 1).await;
+        std::fs::write(cgroup.path().join("cgroup.procs"), "").expect("seed cgroup.procs");
+        step.session
+            .adopt_cgroup(Some(cgroup.path().to_path_buf()))
+            .await;
+        wait_until_finished(&step.session).await;
+
+        step.session.kill_leftovers();
+
+        assert!(
+            is_still_running(step.child).await,
+            "only the cgroup reap ends it"
+        );
     }
 
     #[tokio::test]
