@@ -612,9 +612,11 @@ class TestBatchScriptExitsBeforeItsStep:
         log, host = _script_exits_before_its_step(cluster)
 
         other = 1 - host
+        # The batch host's completion makes the controller stop this node a second time, which may
+        # TERM the step again; the kill wait still runs from the first TERM.
         _assert_kept_ticking(
             cluster.nodes[other].read_file(log), cluster.node_names[other],
-            "time limit, node without the batch script",
+            "time limit, node without the batch script", single_term=False,
         )
 
 
