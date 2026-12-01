@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::executor::RunningJob;
 use crate::task_target::{
-    resolve_task_target, routes_to_task, workload_target, TaskResolution, TASK_RESOLVE_BUDGET,
+    resolve_launcher_child, routes_to_task, workload_target, TaskResolution, TASK_RESOLVE_BUDGET,
 };
 use crate::teardown_lease::{self, TeardownLease, TeardownPhase};
 
@@ -883,9 +883,19 @@ impl Stepd {
         let resolution = match self.tracked {
             // Resolved under the guard: the unreaped child cannot be reused.
             crate::executor::TrackedProcess::Workload => workload_target(pid),
+            // The launcher's start time is read while the guard keeps it unreaped, so
+            // a reused pid cannot pass for it afterwards.
             crate::executor::TrackedProcess::Launcher => {
+                let ticks = u32::try_from(pid)
+                    .ok()
+                    .and_then(|p| process_start_ticks(p).ok());
                 drop(job);
-                resolve_task_target(pid, self.tracked, self.remaining_task_budget()).await
+                match ticks {
+                    Some(ticks) => {
+                        resolve_launcher_child(pid, ticks, self.remaining_task_budget()).await
+                    }
+                    None => TaskResolution::LauncherGone,
+                }
             }
         };
         match resolution {
@@ -3777,8 +3787,9 @@ impl StepdStore {
         Ok(outcome.is_some_and(|outcome| outcome != EpilogOutcome::Succeeded))
     }
 
-    /// Whether a live supervisor has recorded its workload's exit but not yet
-    /// the end of its teardown, so it still owns the job node and its report.
+    /// Whether a live supervisor has not yet recorded the end of its teardown (an
+    /// epilog outcome), so it may still own the job node and its report. No exit
+    /// need be recorded: a failed run tears down without one.
     pub(crate) fn is_tearing_down(&self, descriptor: &StepdDescriptor) -> bool {
         if !matches!(stepd_liveness(descriptor), Ok(StepdLiveness::Live)) {
             return false;
@@ -5863,6 +5874,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_that_cannot_be_signalled_is_rejected_not_hung() {
+        use crate::task_target::tree::{Shape, Tree};
+        let tree = Tree::spawn(Shape::full());
+        let session = session_over(&tree);
+        *session.task.lock().await = Some(TaskResolution::Found(
+            crate::task_target::TaskTarget::unsignalable(tree.task()),
+        ));
+        let (server_stream, client_stream) = UnixStream::pair().expect("socket pair");
+        let server = tokio::spawn(async move { serve_control(server_stream, &session).await });
+        let (reader, mut writer) = client_stream.into_split();
+        send(
+            &mut writer,
+            StepdRequest::SignalAllocation {
+                signal: libc::SIGUSR1,
+            },
+        )
+        .await;
+        drop(writer);
+
+        let mut line = String::new();
+        BufReader::new(reader)
+            .read_line(&mut line)
+            .await
+            .expect("read response");
+        assert!(
+            matches!(
+                serde_json::from_str::<StepdResponse>(&line).expect("decode"),
+                StepdResponse::Rejected { .. }
+            ),
+            "{line}"
+        );
+        server.await.expect("server task").expect("serve control");
+    }
+
+    #[tokio::test]
     async fn a_task_not_found_yet_is_resolved_by_the_next_signal() {
         use crate::task_target::tree::{Shape, Tree};
         let tree = Tree::spawn(Shape::full().gated());
@@ -6131,11 +6177,18 @@ mod tests {
                 .expect("send SIGUSR1");
             // Completes only if the resumed launcher reaps the worker.
             let mut snapshot = session.snapshot().await;
-            while snapshot.active {
+            for _ in 0..1_000 {
+                if !snapshot.active {
+                    break;
+                }
                 session.poll_completion().await.expect("poll");
                 snapshot = session.snapshot().await;
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            assert!(
+                !snapshot.active,
+                "the resumed launcher never reaped the worker"
+            );
             stand_in.settled = true;
             assert_eq!(snapshot.exit_code, Some(7));
             assert_eq!(snapshot.signal, Some(0));
@@ -8706,6 +8759,8 @@ mod tests {
         listener: Option<UnixListener>,
         probe: SiblingProbe,
         sibling_events: PathBuf,
+        job_node: PathBuf,
+        own_leaf: PathBuf,
     }
 
     fn held_owner(step_id: spur_core::step::StepId) -> HeldOwner {
@@ -8731,6 +8786,8 @@ mod tests {
         ));
         HeldOwner {
             sibling_events: sibling.join("cgroup.events"),
+            job_node,
+            own_leaf: own_leaf.clone(),
             probe: SiblingProbe::Cgroup { own_leaf },
             dir,
             descriptor,
@@ -8888,6 +8945,10 @@ mod tests {
     #[tokio::test]
     async fn a_kill_during_the_wait_is_acknowledged() {
         let mut owner = held_owner(spur_core::step::STEP_BATCH);
+        owner
+            .session
+            .adopt_cgroup(Some(owner.own_leaf.clone()))
+            .await;
         owner.session.begin_teardown(None).await;
         let hold = owner.hold();
         assert!(still_pending(&hold).await);
@@ -8899,10 +8960,18 @@ mod tests {
         .await
         .expect("a kill request is still answered during the wait");
         assert!(still_pending(&hold).await);
-        assert_eq!(
-            fs::read_to_string(&owner.sibling_events).expect("sibling events"),
-            "populated 1\n",
+        assert!(
+            owner.own_leaf.join("cgroup.kill").exists(),
+            "the kill reaches the owner's own leaf"
+        );
+        let sibling_leaf = owner.sibling_events.parent().expect("sibling leaf");
+        assert!(
+            !sibling_leaf.join("cgroup.kill").exists(),
             "the owner's own kill must not touch a sibling's leaf"
+        );
+        assert!(
+            !owner.job_node.join("cgroup.kill").exists(),
+            "the owner's own kill must not touch the job's node"
         );
         owner.end_sibling();
         finishes(hold).await;

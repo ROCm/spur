@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use tracing::warn;
 
-use crate::executor::{get_child_pids, pidfd_open, TrackedProcess};
+use crate::executor::{get_child_pids, pidfd_open};
 use crate::stepd::process_start_ticks;
 
 /// How long a signal waits for a launcher to fork its task before falling back
@@ -56,7 +57,22 @@ impl TaskTarget {
         };
         match sent {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-            other => other,
+            Err(error) => {
+                warn!(pid = self.pid, ?sig, %error, "signalling the step's task failed");
+                Err(error)
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// A target whose every delivery fails with something other than ESRCH.
+    #[cfg(test)]
+    pub(crate) fn unsignalable(pid: i32) -> Self {
+        let not_a_pidfd = std::fs::File::open("/dev/null").expect("open /dev/null");
+        Self {
+            pid,
+            pidfd: Some(not_a_pidfd.into()),
+            start_ticks: 0,
         }
     }
 
@@ -96,19 +112,6 @@ pub(crate) enum TaskResolution {
     NotYet,
 }
 
-/// Finds the task of a step whose tracked process is `tracked_pid`. Behind a
-/// launcher it waits up to `budget` for the launcher's single child to appear.
-pub(crate) async fn resolve_task_target(
-    tracked_pid: i32,
-    tracked: TrackedProcess,
-    budget: Duration,
-) -> TaskResolution {
-    match tracked {
-        TrackedProcess::Workload => workload_target(tracked_pid),
-        TrackedProcess::Launcher => launcher_child(tracked_pid, budget).await,
-    }
-}
-
 /// The supervisor's own child cannot be reused while it is unreaped, so only a
 /// process that is gone can fail to be captured.
 pub(crate) fn workload_target(pid: i32) -> TaskResolution {
@@ -118,16 +121,10 @@ pub(crate) fn workload_target(pid: i32) -> TaskResolution {
     }
 }
 
-async fn launcher_child(launcher: i32, budget: Duration) -> TaskResolution {
-    match start_ticks(launcher) {
-        Some(ticks) => resolve_launcher_child(launcher, ticks, budget).await,
-        None => TaskResolution::LauncherGone,
-    }
-}
-
-/// `launcher_ticks` pins the launcher: once its pid is reused, the children
-/// listed under it are someone else's.
-async fn resolve_launcher_child(
+/// Finds the one child of a launcher, waiting up to `budget` for it to appear.
+/// `launcher_ticks`, read while the launcher was known to be unreaped, pins it:
+/// once its pid is reused, the children listed under it are someone else's.
+pub(crate) async fn resolve_launcher_child(
     launcher: i32,
     launcher_ticks: u64,
     budget: Duration,
@@ -458,7 +455,7 @@ mod tests {
 
     use super::tree::{Shape, Tree};
     use super::*;
-    use crate::executor::{deliver_signal, RunningJob};
+    use crate::executor::{deliver_signal, RunningJob, TrackedProcess};
 
     const TERM: i32 = libc::SIGTERM;
     const USR1: i32 = libc::SIGUSR1;
@@ -489,6 +486,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         state_of(pid)
+    }
+
+    async fn resolve_task_target(
+        tracked_pid: i32,
+        tracked: TrackedProcess,
+        budget: Duration,
+    ) -> TaskResolution {
+        match tracked {
+            TrackedProcess::Workload => workload_target(tracked_pid),
+            TrackedProcess::Launcher => match start_ticks(tracked_pid) {
+                Some(ticks) => resolve_launcher_child(tracked_pid, ticks, budget).await,
+                None => TaskResolution::LauncherGone,
+            },
+        }
     }
 
     async fn resolve(tree: &Tree) -> TaskResolution {

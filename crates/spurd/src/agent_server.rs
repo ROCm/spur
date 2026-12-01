@@ -1684,6 +1684,13 @@ const STEP_CANCEL_TIMINGS: StepCancelTimings = StepCancelTimings {
     escalation: STEP_CANCEL_ESCALATION,
 };
 
+// A supervisor that waits longer than the agent for a launcher's task would be
+// given up on and signalled around while it still delivers afterwards.
+const _: () = assert!(
+    crate::task_target::TASK_RESOLVE_BUDGET.as_millis()
+        < STEP_CANCEL_TIMINGS.supervisor_wait.as_millis()
+);
+
 /// The whole of a step cancel. The SIGKILL goes straight to the step's own
 /// process after the grace period whatever the supervisor does, since a step
 /// cancel keeps the job's allocation and nothing else would reclaim a step a
@@ -26238,7 +26245,7 @@ mod tests {
     }
 
     async fn wait_for_queries(queries: &std::sync::atomic::AtomicUsize, at_least: usize) {
-        for _ in 0..1_000 {
+        for _ in 0..10_000 {
             if queries.load(std::sync::atomic::Ordering::SeqCst) >= at_least {
                 return;
             }
@@ -26247,7 +26254,7 @@ mod tests {
         panic!("the monitor never queried the supervisor {at_least} times");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_recovered_monitor_leaves_an_owner_that_is_still_holding_for_its_steps() {
         let _unbounded = crate::stepd::UnboundedRequests::new();
         let root = tempfile::tempdir().expect("state dir");
@@ -26293,9 +26300,9 @@ mod tests {
         svc.insert_test_job(job_id, tracked).await;
 
         svc.monitor_recovered_stepds(std::slice::from_ref(&descriptor));
-        // Two answered queries mean a whole pass has run over the holding owner.
-        wait_for_queries(&queries, 2).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // A third query means the pass before it has run to the end over the
+        // holding owner.
+        wait_for_queries(&queries, 3).await;
 
         assert!(
             svc.stepds
@@ -26317,7 +26324,7 @@ mod tests {
                 supervisor_lost: false,
             })
             .expect("record epilog");
-        for _ in 0..1_000 {
+        for _ in 0..10_000 {
             if !svc
                 .stepds
                 .lock()
@@ -30808,13 +30815,6 @@ mod tests {
     #[test]
     fn the_supervisor_is_waited_on_for_less_than_the_escalation_delay() {
         assert!(STEP_CANCEL_TIMINGS.supervisor_wait < STEP_CANCEL_TIMINGS.escalation);
-    }
-
-    // A supervisor that waits longer than the agent for a launcher's task would
-    // be given up on and signalled around while it still delivers afterwards.
-    #[test]
-    fn the_supervisor_resolves_a_task_within_the_agents_wait() {
-        assert!(crate::task_target::TASK_RESOLVE_BUDGET < STEP_CANCEL_TIMINGS.supervisor_wait);
     }
 
     #[tokio::test(start_paused = true)]
