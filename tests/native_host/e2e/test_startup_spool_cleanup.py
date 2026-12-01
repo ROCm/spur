@@ -59,10 +59,11 @@ def spool_cluster(ssh_nodes, remote_bin_dir):
     if "cgroup2fs" not in node.exec_allow_fail("stat -fc %T /sys/fs/cgroup"):
         pytest.skip("startup spool cleanup needs cgroup v2 on node 0")
     cluster = SpurCluster(ssh_nodes[:1], make_remote_dir(), remote_bin_dir)
-    cluster.root_agent_preflight()
     try:
+        cluster.provision()
+        cluster.root_agent_preflight()
         repair_leftovers(cluster)
-        cluster.deploy(config_overrides={"controller": {"first_job_id": FIRST_JOB_ID}}, agent_as_root=True)
+        cluster.start(config_overrides={"controller": {"first_job_id": FIRST_JOB_ID}}, agent_as_root=True)
         assert cluster.spurd_agent_user(0) == "root", "the startup pass needs a rootful agent"
         cluster.spool_mode = as_root(cluster, f"stat -c %a {SPOOL}").strip()
         assert cluster.spool_mode.isdigit() and cluster.spool_mode != "777", cluster.spool_mode
