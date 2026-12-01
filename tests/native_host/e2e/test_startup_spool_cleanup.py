@@ -271,7 +271,7 @@ def inject_fault(host, fault):
 FAULT_REASONS = {
     "disabled-cgroups": "skipped startup job spool cleanup: cgroups are disabled",
     "writable-root": "skipped unsafe or unreadable spool root",
-    "unknown-runtime": "retained directories: activity inventory uncertain",
+    "unknown-runtime": "retained job spools: activity inventory uncertain",
 }
 
 
