@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -296,23 +296,224 @@ pub(crate) struct SpoolRoot {
     directory: File,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Unmounted {
     pub(crate) count: usize,
     /// Whether a mount sat on the entry itself, so the directory underneath is a new identity.
     pub(crate) base: bool,
+    underlying: Option<Arc<File>>,
 }
 
-#[derive(Clone)]
+struct MountTarget {
+    parent: File,
+    name: OsString,
+    point: PathBuf,
+    target: File,
+    underlying: Arc<File>,
+    identity: (u64, u64),
+    mount_id: u64,
+}
+
+impl MountTarget {
+    fn open(root: &File, relative: &Path, mount: &Mount) -> io::Result<Option<Self>> {
+        let parent_path = relative
+            .parent()
+            .ok_or_else(|| io::Error::other(Kept(CHANGED)))?;
+        let name = relative
+            .file_name()
+            .ok_or_else(|| io::Error::other(Kept(CHANGED)))?;
+        let parent = open_mount_parent(root, parent_path)?;
+        let target = raw_mount_directory(&parent, name)?;
+        if mount_id(&target)? != mount.id {
+            return Ok(None);
+        }
+        let underlying = pin_underlying_directory(&parent, name)?;
+        Ok(Some(Self {
+            identity: inode_identity(&target.metadata()?),
+            parent,
+            name: name.to_owned(),
+            point: mount.point.clone(),
+            target,
+            underlying,
+            mount_id: mount.id,
+        }))
+    }
+
+    fn check(&self) -> io::Result<()> {
+        let parent_path = std::fs::read_link(format!("/proc/self/fd/{}", self.parent.as_raw_fd()))?;
+        let target_path = std::fs::read_link(format!("/proc/self/fd/{}", self.target.as_raw_fd()))?;
+        if Some(parent_path.as_path()) != self.point.parent() || target_path != self.point {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        let target = raw_mount_directory(&self.parent, &self.name)?;
+        if inode_identity(&target.metadata()?) != self.identity
+            || mount_id(&target)? != self.mount_id
+        {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        Ok(())
+    }
+
+    fn unmount(self, trash: &SpoolRoot) -> io::Result<()> {
+        self.check()?;
+        self.detach_and_unmount(trash)
+    }
+
+    fn detach_and_unmount(self, trash: &SpoolRoot) -> io::Result<()> {
+        let stage = MountStage::new(trash)?;
+        move_pinned_mount(&self.target, &stage.directory)?;
+        // Non-lazy unmount rejects our own target descriptor; its new parent is owner-only.
+        drop(self.target);
+        if let Err(error) = stage.unmount() {
+            if let Err(restore) = stage.restore(&self.parent, &self.name, &self.underlying) {
+                tracing::error!(mount = %self.point.display(), stage = %stage.path.display(), %restore,
+                    "could not restore a busy rootfs mount; kept it mounted in the private stage");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+struct MountStage {
+    parent: File,
+    directory: File,
+    name: OsString,
+    path: PathBuf,
+}
+
+impl MountStage {
+    fn new(trash: &SpoolRoot) -> io::Result<Self> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        verify_root(&trash.directory)?;
+        if trash.directory.metadata()?.mode() & 0o077 != 0 {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = OsString::from(format!(
+            ".unmount.{now}.{}",
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        mkdirat(&trash.directory, name.as_os_str(), Mode::S_IRWXU)?;
+        let directory = open_child(&trash.directory, &name, OFlag::O_PATH | OFlag::O_DIRECTORY)?;
+        Ok(Self {
+            parent: trash.directory.try_clone()?,
+            directory,
+            path: trash.real_path.join(&name),
+            name,
+        })
+    }
+
+    fn unmount(&self) -> io::Result<()> {
+        let path =
+            PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd())).join(&self.name);
+        umount2(&path, MntFlags::UMOUNT_NOFOLLOW).map_err(Into::into)
+    }
+
+    fn restore(&self, parent: &File, name: &OsStr, underlying: &File) -> io::Result<()> {
+        let uncovered = raw_mount_directory(parent, name)?;
+        if !same_identity(&uncovered.metadata()?, &underlying.metadata()?)
+            || mount_id(&uncovered)? != mount_id(parent)?
+        {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        let mounted = raw_mount_directory(&self.parent, &self.name)?;
+        move_pinned_mount(&mounted, &uncovered)
+    }
+}
+
+impl Drop for MountStage {
+    fn drop(&mut self) {
+        let _ = unlinkat(
+            &self.parent,
+            self.name.as_os_str(),
+            UnlinkatFlags::RemoveDir,
+        );
+    }
+}
+
+fn move_pinned_mount(source: &File, destination: &File) -> io::Result<()> {
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
+    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            source.as_raw_fd(),
+            c"".as_ptr(),
+            destination.as_raw_fd(),
+            c"".as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn raw_mount_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    Ok(openat(
+        parent,
+        name,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+fn open_mount_parent(root: &File, relative: &Path) -> io::Result<File> {
+    let mut directory = root.try_clone()?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::other(Kept(CHANGED)));
+        };
+        directory = raw_mount_directory(&directory, name)?;
+    }
+    Ok(directory)
+}
+
+fn pin_underlying_directory(parent: &File, name: &OsStr) -> io::Result<Arc<File>> {
+    // A nonrecursive clone omits child mounts, exposing the covered inode without unmounting it.
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            parent.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH as libc::c_uint | OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint,
+        )
+    };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let clone = unsafe { File::from_raw_fd(descriptor as std::os::fd::RawFd) };
+    Ok(Arc::new(open_child(
+        &clone,
+        name,
+        OFlag::O_PATH | OFlag::O_DIRECTORY,
+    )?))
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct JobSpool {
     pub(crate) job_id: u32,
     pub(crate) kind: SpoolKind,
     name: OsString,
     metadata: Metadata,
     roots: Vec<(u64, u64)>,
+    top_mount_id: Option<u64>,
+    // A rebound mount can keep its visible inode while changing the directory it covers.
+    base_pin: Option<Arc<File>>,
 }
 
 impl JobSpool {
+    pub(crate) fn ownership_pin_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.base_pin.as_ref().map(|pin| pin.as_raw_fd())
+    }
+
     /// Inodes a process would hold as its root or cwd while using this entry.
     pub(crate) fn identities(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once(inode_identity(&self.metadata)).chain(self.roots.iter().copied())
@@ -359,6 +560,26 @@ impl SpoolRoot {
         Ok(inode_identity(&self.directory.metadata()?))
     }
 
+    pub(crate) fn rootfs_ownership_metadata(&self, name: &OsStr) -> io::Result<Metadata> {
+        verify_root(&self.directory)?;
+        if Self::open(self.path.clone())?.identity()? != self.identity()? {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        let entry = self.open_entry(SpoolKind::Rootfs, name)?;
+        let metadata = entry.metadata()?;
+        if mount_id(&entry)? == mount_id(&self.directory)? {
+            return Ok(metadata);
+        }
+        let underlying = pin_underlying_directory(&self.directory, name)?;
+        let current = self.open_entry(SpoolKind::Rootfs, name)?;
+        if !same_identity(&current.metadata()?, &metadata)
+            || mount_id(&current)? != mount_id(&entry)?
+        {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        underlying.metadata()
+    }
+
     /// Unmounts every mount at or beneath the entry in the agent's namespace, deepest first;
     /// any that remain keep it.
     pub(crate) fn unmount_beneath(
@@ -366,44 +587,106 @@ impl SpoolRoot {
         spool: &JobSpool,
         mountinfo: &Path,
     ) -> io::Result<Unmounted> {
+        self.check_unmount_entry(spool, &Unmounted::default())?;
         let base = self.entry_path(spool);
-        let beneath = |mounts: Vec<Mount>| -> Vec<PathBuf> {
-            let mut points: Vec<_> = mounts
-                .into_iter()
-                .map(|mount| mount.point)
-                .filter(|point| point.starts_with(&base))
-                .collect();
-            points.sort_by_key(|point| std::cmp::Reverse(point.as_os_str().len()));
-            points
-        };
+        let trash = self.trash()?;
         let mut detached = Unmounted::default();
+        let mounts = read_mounts(mountinfo)?;
+        if mounts.iter().any(|mount| mount.point == base) {
+            detached.underlying = Some(
+                spool
+                    .base_pin
+                    .clone()
+                    .ok_or_else(|| io::Error::other(Kept(CHANGED)))?,
+            );
+            self.check_unmount_entry(spool, &detached)?;
+        }
         for _ in 0..MAX_UNMOUNT_ROUNDS {
-            let points = beneath(read_mounts(mountinfo)?);
-            if points.is_empty() {
+            self.check_unmount_entry(spool, &detached)?;
+            let mut mounts: Vec<_> = read_mounts(mountinfo)?
+                .into_iter()
+                .filter(|mount| mount.point.starts_with(&base))
+                .collect();
+            if mounts.is_empty() {
                 return Ok(detached);
             }
-            for point in points {
-                match umount2(&point, MntFlags::UMOUNT_NOFOLLOW) {
-                    Ok(()) => {
-                        detached.count += 1;
-                        detached.base |= point == base;
-                    }
-                    Err(Errno::EINVAL | Errno::ENOENT) => {}
-                    Err(error) => {
-                        tracing::warn!(job_id = spool.job_id, mount = %point.display(), %error,
-                            "could not unmount a mount beneath an orphan entry");
-                        return Err(io::Error::other(Kept(UNMOUNT_FAILED)));
-                    }
+            mounts.sort_by_key(|mount| std::cmp::Reverse(mount.point.as_os_str().len()));
+            let mut targets = Vec::new();
+            for mount in mounts {
+                let relative = mount
+                    .point
+                    .strip_prefix(&self.real_path)
+                    .map_err(|_| io::Error::other(Kept(CHANGED)))?;
+                if let Some(target) = MountTarget::open(&self.directory, relative, &mount)? {
+                    targets.push(target);
                 }
             }
+            for target in targets {
+                self.check_unmount_entry(spool, &detached)?;
+                let is_base = target.point == base;
+                let point = target.point.clone();
+                if let Err(error) = target.unmount(&trash) {
+                    tracing::warn!(job_id = spool.job_id, mount = %point.display(), %error,
+                        "could not unmount a mount beneath an orphan entry");
+                    if kept_reason(&error).is_some() {
+                        return Err(error);
+                    }
+                    return Err(io::Error::other(Kept(UNMOUNT_FAILED)));
+                }
+                detached.count += 1;
+                detached.base |= is_base;
+            }
         }
-        let remaining = beneath(read_mounts(mountinfo)?);
-        if remaining.is_empty() {
+        if read_mounts(mountinfo)?
+            .iter()
+            .all(|mount| !mount.point.starts_with(&base))
+        {
             return Ok(detached);
         }
-        tracing::warn!(job_id = spool.job_id, mounts = ?remaining,
-            "mounts beneath an orphan entry would not unmount");
         Err(io::Error::other(Kept(UNMOUNT_FAILED)))
+    }
+
+    fn check_unmount_entry(&self, spool: &JobSpool, unmounted: &Unmounted) -> io::Result<()> {
+        verify_root(&self.directory)?;
+        if Self::open(self.path.clone())?.identity()? != self.identity()? {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        let current_entry = self.open_entry(spool.kind, &spool.name)?;
+        let current = current_entry.metadata()?;
+        let expected = if unmounted.base {
+            unmounted
+                .underlying
+                .as_ref()
+                .ok_or_else(|| io::Error::other(Kept(CHANGED)))?
+                .metadata()?
+        } else {
+            spool.metadata.clone()
+        };
+        if !same_identity(&current, &expected) {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        if !unmounted.base
+            && spool
+                .top_mount_id
+                .is_some_and(|id| mount_id(&current_entry).ok() != Some(id))
+        {
+            return Err(io::Error::other(Kept(CHANGED)));
+        }
+        let ownership = if let Some(pin) = &spool.base_pin {
+            let original = pin.metadata()?;
+            if !unmounted.base
+                && !same_identity(&self.rootfs_ownership_metadata(&spool.name)?, &original)
+            {
+                return Err(io::Error::other(Kept(CHANGED)));
+            }
+            original
+        } else {
+            expected
+        };
+        if !crate::rootfs_owner::matches_automatic(&self.directory, &spool.name, &ownership)? {
+            return Err(io::Error::other(Kept("automatic ownership is unconfirmed")));
+        }
+        Ok(())
     }
 
     pub(crate) fn candidates(&self, kind: SpoolKind) -> io::Result<Vec<JobSpool>> {
@@ -434,22 +717,87 @@ impl SpoolRoot {
                     continue;
                 }
             }
-            let opened = self
-                .open_entry(kind, &name)
-                .and_then(|directory| Ok((rootfs_roots(kind, &directory)?, directory.metadata()?)));
-            match opened {
-                Ok((roots, metadata)) => candidates.push(JobSpool {
-                    job_id,
-                    kind,
-                    roots,
-                    metadata,
-                    name,
-                }),
+            match self.capture_entry(kind, &name) {
+                Ok(candidate) => candidates.push(candidate),
+                Err(error) if kind == SpoolKind::Rootfs => {
+                    tracing::warn!(job_id, entry = ?name, root = %self.path.display(), %error,
+                        "retained container rootfs: ownership could not be verified");
+                }
                 Err(error) => tracing::warn!(job_id, root = %self.path.display(), %error,
                     "skipped unsafe or unreadable {}", kind.label()),
             }
         }
         Ok(candidates)
+    }
+
+    fn capture_entry(&self, kind: SpoolKind, name: &OsStr) -> io::Result<JobSpool> {
+        let job_id = kind.job_id(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a canonical automatic entry name",
+            )
+        })?;
+        let directory = self.open_entry(kind, name)?;
+        let metadata = directory.metadata()?;
+        let roots = rootfs_roots(kind, &directory)?;
+        let top_mount_id = (kind == SpoolKind::Rootfs)
+            .then(|| mount_id(&directory))
+            .transpose()?;
+        let base_pin =
+            if kind == SpoolKind::Rootfs && top_mount_id != Some(mount_id(&self.directory)?) {
+                Some(pin_underlying_directory(&self.directory, name)?)
+            } else {
+                None
+            };
+        if kind == SpoolKind::Rootfs {
+            let underlying = match &base_pin {
+                Some(pin) => pin.metadata()?,
+                None => metadata.clone(),
+            };
+            if !crate::rootfs_owner::matches_automatic(&self.directory, name, &underlying)? {
+                return Err(io::Error::other(Kept("automatic ownership is unconfirmed")));
+            }
+            let current = self.open_entry(kind, name)?;
+            if !same_identity(&current.metadata()?, &metadata)
+                || Some(mount_id(&current)?) != top_mount_id
+            {
+                return Err(io::Error::other(Kept(CHANGED)));
+            }
+        }
+        Ok(JobSpool {
+            job_id,
+            kind,
+            name: name.to_owned(),
+            metadata,
+            roots,
+            top_mount_id,
+            base_pin,
+        })
+    }
+
+    pub(crate) fn cleanup_owned_rootfs(&self, name: &OsStr) -> io::Result<()> {
+        if canonical_rootfs_job_id(name).is_none() {
+            return Err(io::Error::other(Kept("automatic ownership is unconfirmed")));
+        }
+        let entry = match fstatat(&self.directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(entry) => entry,
+            Err(Errno::ENOENT) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if entry.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err(io::Error::other(Kept("entry is a symlink, not followed")));
+        }
+        let spool = match self.capture_entry(SpoolKind::Rootfs, name) {
+            Ok(spool) => spool,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let unmounted = self.unmount_beneath(&spool, Path::new("/proc/self/mountinfo"))?;
+        let uncovered = self.reopen(&spool, &unmounted)?;
+        let trash = self.trash()?;
+        let moved = self.move_to(&uncovered, &trash)?;
+        self.forget_rootfs_owner(&uncovered)?;
+        trash.delete(&moved, &Bound::default())
     }
 
     // A rootfs base may itself be a mount point; it is unmounted before anything is deleted.
@@ -472,19 +820,33 @@ impl SpoolRoot {
     }
 
     /// The entry after unmounting; only a mount removed from the entry itself may change its identity.
-    pub(crate) fn reopen(&self, spool: &JobSpool, unmounted: Unmounted) -> io::Result<JobSpool> {
+    pub(crate) fn reopen(&self, spool: &JobSpool, unmounted: &Unmounted) -> io::Result<JobSpool> {
         let directory = open_child(
             &self.directory,
             &spool.name,
             OFlag::O_RDONLY | OFlag::O_DIRECTORY,
         )?;
         let metadata = directory.metadata()?;
-        if !unmounted.base && !same_identity(&metadata, &spool.metadata) {
+        let expected = if unmounted.base {
+            unmounted
+                .underlying
+                .as_ref()
+                .ok_or_else(|| io::Error::other(Kept(CHANGED)))?
+                .metadata()?
+        } else {
+            spool.metadata.clone()
+        };
+        if !same_identity(&metadata, &expected) {
             return Err(io::Error::other(Kept(CHANGED)));
+        }
+        if !crate::rootfs_owner::matches_automatic(&self.directory, &spool.name, &metadata)? {
+            return Err(io::Error::other(Kept("automatic ownership is unconfirmed")));
         }
         Ok(JobSpool {
             roots: rootfs_roots(spool.kind, &directory)?,
             metadata,
+            top_mount_id: Some(mount_id(&directory)?),
+            base_pin: None,
             ..spool.clone()
         })
     }
@@ -513,6 +875,13 @@ impl SpoolRoot {
             real_path: self.real_path.join(name),
             directory,
         })
+    }
+
+    pub(crate) fn forget_rootfs_owner(&self, spool: &JobSpool) -> io::Result<()> {
+        if spool.kind != SpoolKind::Rootfs {
+            return Ok(());
+        }
+        crate::rootfs_owner::forget_automatic(&self.directory, &spool.name, &spool.metadata)
     }
 
     /// Moves the entry into `trash` under a fresh name; the moved entry keeps its identity.
@@ -588,6 +957,8 @@ impl SpoolRoot {
                 kind: SpoolKind::Rootfs,
                 metadata,
                 roots: Vec::new(),
+                top_mount_id: None,
+                base_pin: None,
                 name,
             });
         }
@@ -873,6 +1244,8 @@ pub(crate) fn cleanup_job_spool_under(root: &Path, job_id: u32) -> io::Result<()
             kind: SpoolKind::Spool,
             metadata: directory.metadata()?,
             roots: Vec::new(),
+            top_mount_id: None,
+            base_pin: None,
             name,
         },
         &Bound::until(Instant::now() + COMPLETION_BUDGET),

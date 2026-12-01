@@ -12,14 +12,14 @@ a controller-driven k0s layer whose k0s process is owned by systemd, not by
 
 ### Rootfs
 
-- `setup_rootfs` loop-mounts the squashfs read-only under a tmpfs overlay (no
-  disk copy) only for a root agent and an unnamed container. A non-root agent,
-  a named container, or an overlay failure falls back to `unsquashfs`
-  extraction.
-- Named containers reuse an existing rootfs directory across jobs. Unnamed
-  ones are torn down after the job (`cleanup_rootfs`); crash leftovers are
-  reclaimed by spurd's startup orphan pass. See the job execution notes for
-  ownership checks and background deletion.
+- `setup_rootfs` attempts a read-only squashfs mount with a writable overlay
+  only for a root agent and an unnamed container. A non-root agent, a named
+  container, or an overlay preparation failure uses `unsquashfs` extraction.
+- Named containers preserve their rootfs across jobs and agent restarts, even
+  when their names resemble automatic job/step roots. Normal teardown and the
+  startup orphan pass require matching automatic provenance; legacy unmarked
+  roots remain untouched. Setup/record coupling is in `crates/spurd/AGENTS.md`;
+  startup ordering and safe mount handling are in the job execution notes.
 - `mksquashfs` (import) and `unsquashfs` (extraction) both come from
   `squashfs-tools`; a missing tool fails with an install hint.
 

@@ -477,11 +477,14 @@ fn move_to_trash(
     spool: &JobSpool,
     trash: Arc<SpoolRoot>,
 ) -> io::Result<Candidate> {
-    let spool = root.move_to(spool, &trash)?;
+    let moved = root.move_to(spool, &trash)?;
+    if let Err(error) = root.forget_rootfs_owner(spool) {
+        warn!(job_id = spool.job_id, %error, "could not remove trashed rootfs ownership record");
+    }
     Ok(Candidate {
-        path: trash.entry_path(&spool),
+        path: trash.entry_path(&moved),
         root: trash,
-        spool,
+        spool: moved,
     })
 }
 
@@ -494,7 +497,7 @@ fn unmount_rootfs(
     let unmounted = candidate
         .root
         .unmount_beneath(&candidate.spool, mountinfo)?;
-    let spool = candidate.root.reopen(&candidate.spool, unmounted)?;
+    let spool = candidate.root.reopen(&candidate.spool, &unmounted)?;
     // The directory a mount hid is not among the identities discovered for the entry.
     if spool.identities().any(|id| held.contains(&id)) {
         return Ok((unmounted.count, None));
@@ -748,7 +751,7 @@ fn protect_bound_rootfs(
         if candidate.spool.kind != SpoolKind::Rootfs {
             continue;
         }
-        // Located through the parent: mounts on or under the rootfs are its own and get unmounted.
+        // The parent identifies the underlying filesystem even when the rootfs itself is mounted.
         let (Some(parent), Some(name)) = (candidate.path.parent(), candidate.path.file_name())
         else {
             continue;
@@ -757,10 +760,12 @@ fn protect_bound_rootfs(
             continue;
         };
         let inside = inside.join(name);
-        let bound = std::iter::once(host)
-            .chain(namespaces.values())
-            .flat_map(|table| &table.mounts)
+        // Foreign namespaces can reuse this path spelling without sharing our mount point.
+        let bound = host
+            .mounts
+            .iter()
             .filter(|mount| !mount.point.starts_with(&candidate.path))
+            .chain(namespaces.values().flat_map(|table| &table.mounts))
             .any(|mount| mount.device == device && mount.root.starts_with(&inside));
         if bound {
             protected.insert(candidate.spool.job_id);
@@ -965,8 +970,35 @@ fn inspect_process(
             Err(error) => return Err(error),
         }
     }
+    let own_pid = path
+        .parent()
+        .and_then(|root| fs::read_link(root.join("self")).ok())
+        .and_then(|target| target.file_name()?.to_str()?.parse::<u32>().ok());
+    let own_process = own_pid.is_some()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<u32>().ok())
+            == own_pid;
+    let proof_fds: HashSet<_> = if own_process {
+        candidates
+            .iter()
+            .filter_map(|candidate| candidate.spool.ownership_pin_fd())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     for fd in fs::read_dir(path.join("fd"))? {
         let fd = fd?;
+        // This pass's private proof handles are not workload ownership.
+        if fd
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            .is_some_and(|number| proof_fds.contains(&number))
+        {
+            continue;
+        }
         let mount = fd_mount_id(&path.join("fdinfo").join(fd.file_name()));
         let fd = fd.path();
         match fs::read_link(&fd) {

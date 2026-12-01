@@ -209,43 +209,66 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   so a second agent from another cluster on the same host could remove the
   first agent's leftover directories.
 
-The same pass handles leftover container root filesystems in the container
-directory: ``$SPUR_CONTAINER_DIR`` if set for ``spurd``, else
+The same pass handles automatically created container root filesystems in the
+container directory: ``$SPUR_CONTAINER_DIR`` if set for ``spurd``, else
 ``/var/spool/spur/containers`` (created if missing) if writable, else
-``$HOME/.spur/containers``. The spool-root rule applies to it too: it must be
-owned by the ``spurd`` user and not writable by group or others.
+``$HOME/.spur/containers``. Container setup and cleanup require that directory
+to be owned by the ``spurd`` user and not writable by group or others.
 
-* Only unnamed rootfs directories are considered: ``job_<id>`` for a job and
-  ``step_<id>_<step>`` for a step. A named container (``--container-name``)
-  whose name is exactly one of those forms is treated as that job's rootfs;
-  other names outside ``spur:trash`` (below) are never touched.
-* The controller confirmation and the job checks above apply. As with spools, a
-  process whose working directory or open file is under the rootfs path, or
-  whose root directory is the rootfs, keeps it; a process in another mount
-  namespace (such as the container itself) is checked against its own mount
-  table, and a bind mount of the rootfs directory or anything under it on the
-  same filesystem, in the agent's or a running process's mount namespace, keeps
-  it. A bind of something inside an overlay or tmpfs layer is not detected. A
-  mount table that cannot be read keeps every directory.
-* Every mount at or beneath the rootfs (overlay ``lower``, ``upper`` and
-  ``merged``, or a mount on the directory itself) is unmounted first, without a
-  lazy detach. If one stays mounted the directory is kept, possibly with other
-  layers already unmounted, and ``kept container rootfs: a mount beneath it
-  could not be unmounted`` is logged; the next start tries again.
-* The pass then moves the directory, still under its job's lock, into
-  ``spur:trash`` inside the container directory, so its job's path is free
-  before the agent accepts work. The trash must be owned by the ``spurd`` user
-  and accessible only to it; ``spurd`` creates it that way. If the move fails
-  the directory, now unmounted, is kept for the next start. In the rare case
-  that the moved directory no longer matches and cannot be moved back, it stays
-  in the trash and is deleted with it (logged at error level).
+* Spur records each root filesystem's ownership outside the image, in
+  ``spur:owners/<directory-name>``. The records distinguish automatic job/step
+  directories from persistent named containers and identify the directory by
+  its device and inode. Spur creates this metadata directory with mode ``0700``
+  and its regular record files with mode ``0600``, owned by the daemon.
+* Only directories named ``job_<id>`` or ``step_<id>_<step>`` with a valid,
+  matching automatic ownership record are candidates. Named containers persist,
+  including names with those forms. Existing directories without records, or
+  with unreadable, malformed, unsupported or mismatched records, are retained.
+  This applies to job-end cleanup as well as startup. Legacy directories are
+  not classified as automatic from their names during an upgrade.
+* A new automatic launch requires a fresh directory. It refuses to reuse an
+  existing rootfs, including a proven automatic root that cleanup retained
+  because it was busy or unsafe. Explicit named-container reuse can record a
+  legacy directory as named; it cannot adopt a recorded automatic directory.
+  Spur writes automatic ownership before populating a new rootfs, so a failed
+  extraction still has provenance for later cleanup.
+* The controller confirmation and local job checks above also apply. A process
+  using the rootfs as its working directory, through an open file beneath its
+  path, or as its root keeps it. Each process is checked against its own mount
+  namespace. Bind mounts of the underlying rootfs directory or its subtrees
+  protect it across visible process mount namespaces, even when a foreign
+  namespace uses the same destination path as the agent. A mount table that
+  cannot be read keeps every candidate.
+* Mounts at or beneath a confirmed rootfs are handled deepest-first. The agent
+  pins each mount through directory handles, moves it into a private temporary
+  stage under ``spur:trash``, and unmounts it without lazy detach. This avoids
+  unmounting a different mount after a path is replaced. If the kernel cannot
+  safely relocate a mount, including shared-parent propagation restrictions,
+  the rootfs is kept. A busy mount is restored when its source directory is
+  unchanged. If restoration is unsafe, the mount stays in the private stage
+  and an error is logged; later cleanup does not cross that mount.
+* When the rootfs directory itself is a mount point, the agent verifies its
+  underlying device and inode against the ownership record using a
+  nonrecursive ``open_tree`` clone. It pins that underlying directory before
+  unmounting and accepts only the same directory afterward. If this proof is
+  unavailable, the mounted entry is retained. Mounted cleanup needs the Linux
+  ``open_tree`` and ``move_mount`` system calls and mount privileges; ordinary
+  unmounted cleanup does not.
+  Normal job-end rootfs cleanup uses the same guarded mount removal and
+  descriptor-relative deletion; an unmount or identity error keeps the rootfs.
+* The pass then renames the confirmed, unmounted rootfs into ``spur:trash``,
+  still under its job's lock, freeing the job's path before the agent accepts
+  work. The trash must be daemon-owned and accessible only to that owner;
+  Spur creates it that way and checks it before unmounting. A failed move keeps
+  the rootfs. A changed entry is moved back when possible; if that also fails,
+  it remains in the trash and the error is logged.
 * The trash is emptied in the background after ``spurd`` starts serving, one
-  directory at a time, with no time limit, so a large image does not delay
-  startup; until then it holds the disk space. Stopping ``spurd`` halts the
-  deletion. The next start deletes whatever is left in the trash without asking
-  the controller, as long as the pass runs: cgroups enabled, and the container
-  directory passes the ownership check above and can be listed in time. An entry
-  moved after the 60-second budget ran out also waits for the next start.
+  directory at a time, without the job lock or a time limit. Stopping ``spurd``
+  halts deletion. The next start deletes ordinary leftover trash directories
+  without querying the controller again, provided cgroups are enabled and the
+  container root and trash pass their safety checks. A mount left in a private
+  unmount stage is retained for administrator recovery, not automatically
+  restored or traversed on the next start.
 
 Container rootfs decisions are logged as ``retained container rootfs:
 <reason>``, ``retained locally owned container rootfs``, ``kept container

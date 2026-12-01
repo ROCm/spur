@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -113,20 +114,24 @@ pub(crate) fn container_dir() -> PathBuf {
         }
     }
     let system_dir = Path::new(DEFAULT_CONTAINER_DIR);
-    // Check if system dir is writable (need to extract rootfs into it)
-    if system_dir.is_dir() {
-        let test_file = system_dir.join(".spur_write_test");
-        if std::fs::write(&test_file, b"").is_ok() {
-            let _ = std::fs::remove_file(&test_file);
-            return system_dir.to_path_buf();
-        }
-    } else if std::fs::create_dir_all(system_dir).is_ok() {
+    if container_root_available(system_dir) {
         return system_dir.to_path_buf();
     }
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home).join(".spur/containers");
     }
     system_dir.to_path_buf()
+}
+
+fn container_root_available(path: &Path) -> bool {
+    if path.is_dir() {
+        return nix::unistd::eaccess(path, nix::unistd::AccessFlags::W_OK).is_ok();
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path)
+        .is_ok()
 }
 
 /// A parsed bind mount specification.
@@ -380,14 +385,43 @@ pub fn setup_rootfs(
     name: Option<&str>,
 ) -> anyhow::Result<(PathBuf, RootfsMode)> {
     let cdir = container_dir();
-    let base_dir = if let Some(name) = name {
-        cdir.join(spur_net::oci::sanitize_name(name))
-    } else {
-        cdir.join(base)
-    };
+    setup_rootfs_under(&cdir, image_path, base, name)
+}
 
-    // If named container already exists, reuse it
-    if base_dir.exists() && name.is_some() {
+fn setup_rootfs_under(
+    cdir: &Path,
+    image_path: &Path,
+    base: &str,
+    name: Option<&str>,
+) -> anyhow::Result<(PathBuf, RootfsMode)> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(cdir)
+        .context("create container root")?;
+    let root = crate::spool_fs::open_directory(cdir).context("open container root")?;
+    let entry = if let Some(name) = name {
+        std::ffi::OsString::from(spur_net::oci::sanitize_name(name))
+    } else {
+        std::ffi::OsString::from(base)
+    };
+    let kind = if name.is_some() {
+        crate::rootfs_owner::Kind::Named
+    } else {
+        crate::rootfs_owner::Kind::Automatic
+    };
+    let prepared = crate::rootfs_owner::prepare(&root, &entry, kind)
+        .context("establish container rootfs ownership")?;
+    if prepared.existed && name.is_none() {
+        bail!("existing automatic container rootfs must be cleaned before reuse");
+    }
+    let base_dir = cdir.join(&entry);
+    let metadata = prepared.directory.metadata().context("rootfs identity")?;
+    if !rootfs_identity_matches(cdir, &root, &entry, &metadata) {
+        bail!("container rootfs identity changed during setup");
+    }
+
+    if prepared.existed && name.is_some() {
         debug!(path = %base_dir.display(), "reusing named container");
         return Ok((base_dir, RootfsMode::Extracted));
     }
@@ -398,6 +432,9 @@ pub fn setup_rootfs(
             return Ok((merged, RootfsMode::Overlay));
         }
         debug!("overlayfs mount failed, falling back to extraction");
+        // A failed overlay setup removes the base, so fallback needs its new inode recorded.
+        crate::rootfs_owner::prepare(&root, &entry, kind)
+            .context("establish fallback rootfs ownership")?;
     }
 
     // Fallback: extract with unsquashfs
@@ -541,36 +578,53 @@ pub fn parse_mount(spec: &str) -> anyhow::Result<BindMount> {
     }
 }
 
-/// Clean up an unnamed container rootfs.
-///
-/// Handles both overlay (unmount) and extracted (rm -rf) modes.
+/// The caller must preserve lifecycle exclusion while retiring the reusable rootfs path.
 pub fn cleanup_rootfs(base: &str, mode: &RootfsMode) {
-    let base_dir = container_dir().join(base);
-    if !base_dir.exists() {
-        return;
-    }
+    cleanup_rootfs_under(&container_dir(), base, mode);
+}
 
-    if *mode == RootfsMode::Overlay {
-        // Unmount in reverse order: overlay, upper tmpfs, lower squashfs
-        let merged = base_dir.join("merged");
-        let upper = base_dir.join("upper");
-        let lower = base_dir.join("lower");
-        for mount_point in [&merged, &upper, &lower] {
-            let _ = std::process::Command::new("umount")
-                .arg(mount_point)
-                .output();
+fn cleanup_rootfs_under(cdir: &Path, base: &str, _mode: &RootfsMode) {
+    let root = match crate::spool_fs::SpoolRoot::open(cdir.to_owned()) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            warn!(base, %error, "kept container rootfs: could not open container root");
+            return;
         }
+    };
+    match root.cleanup_owned_rootfs(std::ffi::OsStr::new(base)) {
+        Ok(()) => debug!(base, root = %cdir.display(), "container rootfs cleanup finished"),
+        Err(error) => match crate::spool_fs::kept_reason(&error) {
+            Some(reason) => warn!(base, root = %cdir.display(), reason, "kept container rootfs"),
+            None => {
+                warn!(base, root = %cdir.display(), %error, "failed to clean up container rootfs")
+            }
+        },
     }
+}
 
-    if let Err(e) = std::fs::remove_dir_all(&base_dir) {
-        warn!(
-            path = %base_dir.display(),
-            error = %e,
-            "failed to clean up container rootfs"
-        );
-    } else {
-        debug!(path = %base_dir.display(), "container rootfs cleaned up");
-    }
+fn rootfs_identity_matches(
+    cdir: &Path,
+    root: &std::fs::File,
+    name: &std::ffi::OsStr,
+    metadata: &std::fs::Metadata,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let current = (|| -> std::io::Result<bool> {
+        let current_root = crate::spool_fs::open_directory(cdir)?.metadata()?;
+        let original_root = root.metadata()?;
+        let current_entry = crate::spool_fs::open_child(
+            root,
+            name,
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+        )?
+        .metadata()?;
+        Ok(current_root.dev() == original_root.dev()
+            && current_root.ino() == original_root.ino()
+            && current_entry.dev() == metadata.dev()
+            && current_entry.ino() == metadata.ino())
+    })();
+    current.unwrap_or(false)
 }
 
 /// Creates a file or directory at the mount-point destination to match the
@@ -1442,6 +1496,165 @@ pub fn container_init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn container_root_fixture() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("container root");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private container root");
+        directory
+    }
+
+    #[test]
+    fn checking_container_root_writability_does_not_modify_a_probe_target() {
+        let directory = container_root_fixture();
+        let target = directory.path().join("sentinel");
+        std::fs::write(&target, "preserved").expect("sentinel");
+        std::os::unix::fs::symlink(&target, directory.path().join(".spur_write_test"))
+            .expect("probe symlink");
+
+        assert!(container_root_available(directory.path()));
+
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("sentinel contents"),
+            "preserved"
+        );
+    }
+
+    #[test]
+    fn a_named_rootfs_with_an_automatic_name_survives_normal_cleanup() {
+        let directory = container_root_fixture();
+        let named = directory.path().join("job_1");
+        std::fs::create_dir(&named).expect("existing named rootfs");
+        std::fs::write(named.join("marker"), "persistent").expect("persistent contents");
+
+        let (reused, mode) = setup_rootfs_under(
+            directory.path(),
+            Path::new("unused-image"),
+            "job_2",
+            Some("job_1"),
+        )
+        .expect("reuse named rootfs");
+        assert_eq!(reused, named);
+        cleanup_rootfs_under(directory.path(), "job_1", &mode);
+        assert_eq!(
+            std::fs::read_to_string(named.join("marker")).expect("persistent marker"),
+            "persistent"
+        );
+        let root = std::fs::File::open(directory.path()).expect("container root");
+        assert_eq!(
+            crate::rootfs_owner::read(&root, std::ffi::OsStr::new("job_1"))
+                .expect("read owner")
+                .expect("named provenance")
+                .kind,
+            crate::rootfs_owner::Kind::Named
+        );
+    }
+
+    #[test]
+    fn normal_cleanup_requires_automatic_provenance() {
+        let directory = container_root_fixture();
+        let root = std::fs::File::open(directory.path()).expect("container root");
+        crate::rootfs_owner::prepare(
+            &root,
+            std::ffi::OsStr::new("job_1"),
+            crate::rootfs_owner::Kind::Automatic,
+        )
+        .expect("automatic rootfs");
+        std::fs::write(directory.path().join("job_1/marker"), "automatic")
+            .expect("automatic contents");
+        let unknown = directory.path().join("job_2");
+        std::fs::create_dir(&unknown).expect("unknown rootfs");
+        std::fs::write(unknown.join("marker"), "legacy").expect("unknown contents");
+
+        cleanup_rootfs_under(directory.path(), "job_1", &RootfsMode::Extracted);
+        cleanup_rootfs_under(directory.path(), "job_2", &RootfsMode::Extracted);
+
+        assert!(!directory.path().join("job_1").exists());
+        assert!(
+            crate::rootfs_owner::read(&root, std::ffi::OsStr::new("job_1"))
+                .expect("read cleared owner")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read_to_string(unknown.join("marker")).expect("unknown marker"),
+            "legacy"
+        );
+    }
+
+    #[test]
+    fn automatic_setup_refuses_unknown_and_named_directories_before_image_access() {
+        let directory = container_root_fixture();
+        std::fs::create_dir(directory.path().join("job_1")).expect("unknown rootfs");
+        assert!(
+            setup_rootfs_under(directory.path(), Path::new("unused-image"), "job_1", None,)
+                .is_err()
+        );
+        setup_rootfs_under(
+            directory.path(),
+            Path::new("unused-image"),
+            "job_2",
+            Some("job_1"),
+        )
+        .expect("register named reuse");
+        assert!(
+            setup_rootfs_under(directory.path(), Path::new("unused-image"), "job_1", None,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn normal_cleanup_preserves_a_replacement_rootfs() {
+        let directory = container_root_fixture();
+        let root = std::fs::File::open(directory.path()).expect("container root");
+        crate::rootfs_owner::prepare(
+            &root,
+            std::ffi::OsStr::new("job_1"),
+            crate::rootfs_owner::Kind::Automatic,
+        )
+        .expect("original rootfs");
+        let original = directory.path().join("job_1");
+        std::fs::rename(&original, directory.path().join("saved")).expect("save original");
+        std::fs::create_dir(&original).expect("replacement rootfs");
+        std::fs::write(original.join("marker"), "replacement").expect("replacement contents");
+
+        cleanup_rootfs_under(directory.path(), "job_1", &RootfsMode::Extracted);
+
+        assert_eq!(
+            std::fs::read_to_string(original.join("marker")).expect("replacement marker"),
+            "replacement"
+        );
+        assert!(directory.path().join("saved").is_dir());
+    }
+
+    #[test]
+    fn automatic_setup_preserves_an_existing_automatic_rootfs() {
+        let directory = container_root_fixture();
+        let root = std::fs::File::open(directory.path()).expect("container root");
+        let prepared = crate::rootfs_owner::prepare(
+            &root,
+            std::ffi::OsStr::new("job_1"),
+            crate::rootfs_owner::Kind::Automatic,
+        )
+        .expect("automatic rootfs");
+        let path = directory.path().join("job_1");
+        std::fs::write(path.join("marker"), "retained").expect("retained contents");
+
+        let error = setup_rootfs_under(directory.path(), Path::new("unused-image"), "job_1", None)
+            .expect_err("existing automatic roots cannot be reused");
+
+        assert!(error.to_string().contains("must be cleaned before reuse"));
+        assert_eq!(
+            std::fs::read_to_string(path.join("marker")).expect("retained marker"),
+            "retained"
+        );
+        assert!(crate::rootfs_owner::matches_automatic(
+            &root,
+            std::ffi::OsStr::new("job_1"),
+            &prepared.directory.metadata().expect("original identity"),
+        )
+        .expect("original automatic ownership"));
+    }
 
     #[test]
     fn an_entry_script_lands_in_the_rootfs_tmp() {

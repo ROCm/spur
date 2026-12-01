@@ -103,22 +103,51 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   supervisor. It is in-memory and per process; once a supervisor exists its stepd descriptor
   records the share, so running steps survive an agent restart with limits intact.
 
+## Rootfs ownership and cleanup
+
+- `rootfs_owner` keeps provenance outside images in `spur:owners/<exact-name>`.
+  The daemon-owned directory is private, and records are private regular files.
+  The versioned JSON couples `kind` (`automatic` or `named`) with device/inode
+  identity; setup, normal teardown, startup discovery and crash fixtures must
+  agree on this format.
+- Automatic provenance is recorded before image population. If overlay failure
+  removes the base, extraction fallback records the recreated inode. Initial
+  automatic setup refuses every existing rootfs, including a proven automatic
+  root retained by cleanup; only fallback within the same setup invocation can
+  reprepare its own root. Explicit named reuse can mark an unrecorded directory
+  as named, but cannot take an automatic root. Names alone never authorize
+  deletion of legacy or named directories.
+- A matching automatic record is released only after its original path is gone.
+  A reused path or changed record must not be removed by the old run's cleanup.
+- A base mount's provenance is checked against the covered inode obtained by a
+  nonrecursive `open_tree` parent clone. Unmount must keep that inode pinned;
+  seeing a different directory after unmount is a replacement, not permission
+  to adopt it.
+- Rootfs mount removal uses the pinned mount and `move_mount` into an owner-only trash
+  stage before non-lazy unmount. Do not add a path-only or lazy fallback when the
+  kernel cannot provide this isolation. A busy mount is restored only onto its
+  unchanged covered directory; an unsafe restoration keeps it mounted in the
+  stage, where later deletion must not cross it.
+- Normal completion uses the same guarded unmount and descriptor deletion for
+  a known rootfs. An unmount or identity error must stop deletion, not fall back
+  to recursive path removal. Rootfs removal keeps its existing unbounded policy.
+- Bind sources in foreign process mount namespaces protect a rootfs regardless
+  of destination spelling. Only the agent's own mounts beneath the rootfs can
+  be excluded as layers it will unmount.
+- Startup rootfs renaming into the trash holds the job lock so relaunch sees a free
+  original path. Background deletion holds no job lock; dropping `RootfsCleanup`
+  stops it at agent exit, and the next startup resumes ordinary trash entries.
+
 ## Testing
 
-- Startup rootfs cleanup shares spool eligibility and ownership checks, but
-  unmounts and renames confirmed orphan root filesystems into owner-only
-  `spur:trash` under the job lock before serving, freeing the original path for
-  relaunch. Background deletion runs without that lock; dropping `RootfsCleanup`
-  stops it at agent exit and the next startup resumes leftover trash.
-- A process root or a bind mount in any readable process mount namespace
-  protects a rootfs; unreadable namespace inventories retain the batch.
-
 - Startup spool cleanup requires an authoritative controller response; absence
-  is confirmed only below `next_job_id`. See the orphan cleanup section in
-  `docs/knowledge/execution/job-execution.md` for startup ordering and safeguards.
+  is confirmed only below `next_job_id`. See startup orphan cleanup in
+  `docs/knowledge/execution/job-execution.md` for ordering and safeguards.
 - Spool and cgroup roots are fixed paths: independent clusters on one host can
-  remove each other's leftovers. Native-host E2E runs need disposable nodes.
+  remove each other's leftovers. Native-host E2E runs need disposable nodes or
+  separate PID, mount and cgroup namespaces with private spool directories.
 - Reading other processes during startup cleanup needs `CAP_SYS_PTRACE`;
   uncertain process inventories retain the batch.
-
+- Native-host rootfs mount cases need `open_tree`/`move_mount` and mount
+  privileges. Without safe proof, production retains the mounted candidate.
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.

@@ -565,6 +565,652 @@ fn rootfs_names_are_parsed_strictly() {
     }
 }
 
+fn record_automatic_rootfs(root: &Path, name: &str) {
+    let directory = File::open(root).unwrap();
+    let metadata = std::fs::metadata(root.join(name)).unwrap();
+    crate::rootfs_owner::record(
+        &directory,
+        OsStr::new(name),
+        crate::rootfs_owner::Kind::Automatic,
+        &metadata,
+    )
+    .unwrap();
+}
+
+#[test]
+fn rootfs_discovery_keeps_unknown_named_and_replaced_directories() {
+    let (_directory, root) = fixture();
+    for name in ["job_1", "job_2", "job_3", "job_4"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+    let directory = File::open(&root).unwrap();
+    crate::rootfs_owner::record(
+        &directory,
+        OsStr::new("job_2"),
+        crate::rootfs_owner::Kind::Named,
+        &std::fs::metadata(root.join("job_2")).unwrap(),
+    )
+    .unwrap();
+    record_automatic_rootfs(&root, "job_3");
+    record_automatic_rootfs(&root, "job_4");
+    std::fs::rename(root.join("job_3"), root.join("saved")).unwrap();
+    std::fs::create_dir(root.join("job_3")).unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let candidates = spool_root.candidates(SpoolKind::Rootfs).unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|spool| spool.job_id)
+            .collect::<Vec<_>>(),
+        [4]
+    );
+    for name in ["job_1", "job_2", "job_3", "job_4"] {
+        assert!(root.join(name).is_dir());
+    }
+}
+
+#[test]
+fn ordinary_rootfs_candidates_do_not_retain_discovery_descriptors() {
+    let (_directory, root) = fixture();
+    for id in 1..=16 {
+        let name = format!("job_{id}");
+        std::fs::create_dir(root.join(&name)).unwrap();
+        record_automatic_rootfs(&root, &name);
+    }
+    let spool_root = SpoolRoot::open(root).unwrap();
+    let candidates = spool_root.candidates(SpoolKind::Rootfs).unwrap();
+    assert_eq!(candidates.len(), 16);
+    assert!(candidates
+        .iter()
+        .all(|candidate| candidate.ownership_pin_fd().is_none()));
+    assert!(candidates
+        .iter()
+        .all(|candidate| candidate.top_mount_id == Some(mount_id(&spool_root.directory).unwrap())));
+}
+
+#[test]
+fn moving_a_rootfs_to_trash_forgets_only_its_automatic_record() {
+    let (_directory, root) = fixture();
+    std::fs::create_dir(root.join("job_1")).unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    let spool_root = SpoolRoot::open(root).unwrap();
+    let spool = spool_root
+        .candidates(SpoolKind::Rootfs)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let trash = spool_root.trash().unwrap();
+    spool_root.move_to(&spool, &trash).unwrap();
+    spool_root.forget_rootfs_owner(&spool).unwrap();
+    assert!(
+        crate::rootfs_owner::read(&spool_root.directory, OsStr::new("job_1"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn owned_rootfs_cleanup_preserves_named_unknown_replaced_and_linked_entries() {
+    let (directory, root) = fixture();
+    let outside = directory.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), "untouched").unwrap();
+    for name in ["job_1", "job_2", "job_3", "job_5"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("sentinel"), name).unwrap();
+    }
+    record_automatic_rootfs(&root, "job_1");
+    record_automatic_rootfs(&root, "job_5");
+    symlink(&outside, root.join("job_1/link")).unwrap();
+    symlink(&outside, root.join("job_4")).unwrap();
+    let parent = File::open(&root).unwrap();
+    crate::rootfs_owner::record(
+        &parent,
+        OsStr::new("job_3"),
+        crate::rootfs_owner::Kind::Named,
+        &std::fs::metadata(root.join("job_3")).unwrap(),
+    )
+    .unwrap();
+    std::fs::rename(root.join("job_5"), root.join("saved")).unwrap();
+    std::fs::create_dir(root.join("job_5")).unwrap();
+    std::fs::write(root.join("job_5/sentinel"), "replacement").unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_1"))
+        .unwrap();
+    spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_99"))
+        .unwrap();
+    assert!(!root.join("job_1").exists());
+    for name in ["job_2", "job_3", "job_5"] {
+        assert_eq!(
+            kept_reason(
+                &spool_root
+                    .cleanup_owned_rootfs(OsStr::new(name))
+                    .unwrap_err()
+            ),
+            Some("automatic ownership is unconfirmed")
+        );
+        assert!(root.join(name).join("sentinel").is_file());
+    }
+    assert_eq!(
+        kept_reason(
+            &spool_root
+                .cleanup_owned_rootfs(OsStr::new("job_4"))
+                .unwrap_err()
+        ),
+        Some("entry is a symlink, not followed")
+    );
+    assert!(root.join("job_4").is_symlink());
+    assert!(root.join("saved/sentinel").is_file());
+    assert!(crate::rootfs_owner::read(&parent, OsStr::new("job_1"))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("sentinel")).unwrap(),
+        "untouched"
+    );
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn owned_rootfs_cleanup_unmounts_a_bind_without_deleting_its_source() {
+    const CHILD: &str = "SPUR_SPOOL_FS_OWNED_BIND_CHILD";
+    if enter_private_mount_namespace(
+        "owned_rootfs_cleanup_unmounts_a_bind_without_deleting_its_source",
+        CHILD,
+    ) {
+        return;
+    }
+    let (directory, root) = fixture();
+    let outside = directory.path().join("outside");
+    let layer = root.join("job_1/layer");
+    std::fs::create_dir_all(&layer).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), "untouched").unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    nix::mount::mount(
+        Some(&outside),
+        &layer,
+        None::<&str>,
+        nix::mount::MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let _mounts = MountedPaths(vec![layer]);
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_1"))
+        .unwrap();
+    assert!(!root.join("job_1").exists());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("sentinel")).unwrap(),
+        "untouched"
+    );
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn owned_rootfs_cleanup_keeps_a_busy_mount_and_its_record() {
+    const CHILD: &str = "SPUR_SPOOL_FS_OWNED_BUSY_CHILD";
+    if enter_private_mount_namespace(
+        "owned_rootfs_cleanup_keeps_a_busy_mount_and_its_record",
+        CHILD,
+    ) {
+        return;
+    }
+    let (_directory, root) = fixture();
+    let layer = root.join("job_1/upper");
+    std::fs::create_dir_all(&layer).unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&layer, &mut mounts);
+    std::fs::write(layer.join("sentinel"), "busy").unwrap();
+    let busy = File::open(layer.join("sentinel")).unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    assert_eq!(
+        kept_reason(
+            &spool_root
+                .cleanup_owned_rootfs(OsStr::new("job_1"))
+                .unwrap_err()
+        ),
+        Some(UNMOUNT_FAILED)
+    );
+    assert_eq!(
+        std::fs::read_to_string(layer.join("sentinel")).unwrap(),
+        "busy"
+    );
+    assert!(
+        crate::rootfs_owner::read(&spool_root.directory, OsStr::new("job_1"))
+            .unwrap()
+            .is_some()
+    );
+    drop(busy);
+    spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_1"))
+        .unwrap();
+    assert!(!root.join("job_1").exists());
+}
+
+#[test]
+fn rootfs_unmount_rejects_replaced_roots_and_entries_before_side_effects() {
+    for replace_root in [false, true] {
+        let (directory, root) = fixture();
+        let entry = root.join("job_1");
+        std::fs::create_dir(&entry).unwrap();
+        record_automatic_rootfs(&root, "job_1");
+        let spool_root = SpoolRoot::open(root.clone()).unwrap();
+        let spool = spool_root
+            .candidates(SpoolKind::Rootfs)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let replaced = if replace_root { &root } else { &entry };
+        std::fs::rename(replaced, directory.path().join("saved")).unwrap();
+        std::fs::create_dir(replaced).unwrap();
+        std::fs::set_permissions(replaced, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if replace_root {
+            std::fs::create_dir(&entry).unwrap();
+        }
+        std::fs::write(entry.join("replacement"), "untouched").unwrap();
+        let error = spool_root
+            .unmount_beneath(&spool, &directory.path().join("missing-mountinfo"))
+            .unwrap_err();
+        assert_eq!(kept_reason(&error), Some(CHANGED));
+        assert_eq!(
+            std::fs::read_to_string(entry.join("replacement")).unwrap(),
+            "untouched"
+        );
+    }
+}
+
+fn enter_private_mount_namespace(test: &str, marker: &str) -> bool {
+    if std::env::var_os(marker).is_some() {
+        return false;
+    }
+    let mut command = Command::new("unshare");
+    command
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+        ])
+        .arg(std::env::current_exe().unwrap());
+    run_child(command, test, marker, "1", true);
+    true
+}
+
+fn mount_tmpfs(path: &Path, mounts: &mut MountedPaths) {
+    nix::mount::mount(
+        Some("tmpfs"),
+        path,
+        Some("tmpfs"),
+        nix::mount::MsFlags::empty(),
+        Some("mode=700"),
+    )
+    .unwrap();
+    mounts.0.push(path.to_owned());
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn mounted_rootfs_reopen_keeps_the_verified_underlying_directory() {
+    const CHILD: &str = "SPUR_SPOOL_FS_UNDERLYING_CHILD";
+    if enter_private_mount_namespace(
+        "mounted_rootfs_reopen_keeps_the_verified_underlying_directory",
+        CHILD,
+    ) {
+        return;
+    }
+    let (directory, root) = fixture();
+    let entry = root.join("job_1");
+    std::fs::create_dir(&entry).unwrap();
+    std::fs::write(entry.join("underneath"), "original").unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&entry, &mut mounts);
+    std::fs::write(entry.join("on-mount"), "mounted").unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let spool = spool_root
+        .candidates(SpoolKind::Rootfs)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let unmounted = spool_root
+        .unmount_beneath(&spool, Path::new("/proc/self/mountinfo"))
+        .unwrap();
+    assert!(unmounted.base);
+    assert_eq!(unmounted.count, 1);
+    let uncovered = spool_root.reopen(&spool, &unmounted).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(entry.join("underneath")).unwrap(),
+        "original"
+    );
+    std::fs::rename(&entry, directory.path().join("saved")).unwrap();
+    std::fs::create_dir(&entry).unwrap();
+    std::fs::write(entry.join("replacement"), "untouched").unwrap();
+    assert_eq!(
+        kept_reason(&spool_root.reopen(&spool, &unmounted).unwrap_err()),
+        Some(CHANGED)
+    );
+    assert_eq!(
+        kept_reason(
+            &spool_root
+                .reopen(&uncovered, &Unmounted::default())
+                .unwrap_err()
+        ),
+        Some(CHANGED)
+    );
+    assert_eq!(
+        std::fs::read_to_string(entry.join("replacement")).unwrap(),
+        "untouched"
+    );
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn a_mounted_view_cannot_hide_a_replaced_underlying_rootfs() {
+    const CHILD: &str = "SPUR_SPOOL_FS_UNDERLYING_REPLACEMENT_CHILD";
+    if enter_private_mount_namespace(
+        "a_mounted_view_cannot_hide_a_replaced_underlying_rootfs",
+        CHILD,
+    ) {
+        return;
+    }
+    let (directory, root) = fixture();
+    let entry = root.join("job_1");
+    let holding = directory.path().join("holding-mount");
+    let saved = directory.path().join("saved-original");
+    std::fs::create_dir(&entry).unwrap();
+    std::fs::create_dir(&holding).unwrap();
+    std::fs::write(entry.join("underneath"), "original").unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&entry, &mut mounts);
+    std::fs::write(entry.join("mounted"), "same-view").unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let spool = spool_root
+        .candidates(SpoolKind::Rootfs)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(spool.ownership_pin_fd().is_some());
+    {
+        let source = raw_mount_directory(&spool_root.directory, OsStr::new("job_1")).unwrap();
+        let destination = open_directory(&holding).unwrap();
+        move_pinned_mount(&source, &destination).unwrap();
+    }
+    std::fs::rename(&entry, &saved).unwrap();
+    std::fs::create_dir(&entry).unwrap();
+    std::fs::write(entry.join("underneath"), "replacement").unwrap();
+    {
+        let source = open_directory(&holding).unwrap();
+        let destination = open_directory(&entry).unwrap();
+        move_pinned_mount(&source, &destination).unwrap();
+    }
+    let current = spool_root
+        .open_entry(SpoolKind::Rootfs, OsStr::new("job_1"))
+        .unwrap();
+    assert_eq!(
+        inode_identity(&current.metadata().unwrap()),
+        inode_identity(&spool.metadata)
+    );
+    assert_eq!(Some(mount_id(&current).unwrap()), spool.top_mount_id);
+    drop(current);
+    let error = spool_root
+        .unmount_beneath(&spool, Path::new("/proc/self/mountinfo"))
+        .unwrap_err();
+    assert_eq!(kept_reason(&error), Some(CHANGED));
+    assert_eq!(
+        std::fs::read_to_string(entry.join("mounted")).unwrap(),
+        "same-view"
+    );
+    assert_eq!(
+        std::fs::read_to_string(saved.join("underneath")).unwrap(),
+        "original"
+    );
+    nix::mount::umount2(&entry, MntFlags::empty()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(entry.join("underneath")).unwrap(),
+        "replacement"
+    );
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn rootfs_unmount_keeps_mounts_on_replacement_directories() {
+    const CHILD: &str = "SPUR_SPOOL_FS_REPLACEMENT_MOUNTS_CHILD";
+    if enter_private_mount_namespace(
+        "rootfs_unmount_keeps_mounts_on_replacement_directories",
+        CHILD,
+    ) {
+        return;
+    }
+    for replace_root in [false, true] {
+        let (directory, root) = fixture();
+        let entry = root.join("job_1");
+        std::fs::create_dir(&entry).unwrap();
+        record_automatic_rootfs(&root, "job_1");
+        let spool_root = SpoolRoot::open(root.clone()).unwrap();
+        let spool = spool_root
+            .candidates(SpoolKind::Rootfs)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let replaced = if replace_root { &root } else { &entry };
+        std::fs::rename(replaced, directory.path().join("saved")).unwrap();
+        std::fs::create_dir(replaced).unwrap();
+        std::fs::set_permissions(replaced, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if replace_root {
+            std::fs::create_dir(&entry).unwrap();
+        }
+        let mut mounts = MountedPaths(Vec::new());
+        mount_tmpfs(&entry, &mut mounts);
+        std::fs::write(entry.join("on-mount"), "untouched").unwrap();
+        assert_eq!(
+            kept_reason(
+                &spool_root
+                    .unmount_beneath(&spool, Path::new("/proc/self/mountinfo"))
+                    .unwrap_err()
+            ),
+            Some(CHANGED)
+        );
+        assert_eq!(
+            std::fs::read_to_string(entry.join("on-mount")).unwrap(),
+            "untouched"
+        );
+        assert!(read_mounts(Path::new("/proc/self/mountinfo"))
+            .unwrap()
+            .iter()
+            .any(|mount| mount.point == entry));
+    }
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn an_unmount_target_keeps_mounts_when_its_parent_is_replaced() {
+    const CHILD: &str = "SPUR_SPOOL_FS_UNMOUNT_PARENT_CHILD";
+    if enter_private_mount_namespace(
+        "an_unmount_target_keeps_mounts_when_its_parent_is_replaced",
+        CHILD,
+    ) {
+        return;
+    }
+    let (directory, root) = fixture();
+    let parent = root.join("job_1/parent");
+    let mounted = parent.join("layer");
+    let outside = directory.path().join("outside");
+    std::fs::create_dir_all(&mounted).unwrap();
+    std::fs::create_dir_all(outside.join("layer")).unwrap();
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&mounted, &mut mounts);
+    mount_tmpfs(&outside.join("layer"), &mut mounts);
+    std::fs::write(outside.join("layer/sentinel"), "untouched").unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let mount = read_mounts(Path::new("/proc/self/mountinfo"))
+        .unwrap()
+        .into_iter()
+        .find(|mount| mount.point == mounted)
+        .unwrap();
+    let target = MountTarget::open(
+        &spool_root.directory,
+        mounted.strip_prefix(&root).unwrap(),
+        &mount,
+    )
+    .unwrap()
+    .unwrap();
+    let saved = directory.path().join("saved");
+    std::fs::rename(&parent, &saved).unwrap();
+    mounts.0[0] = saved.join("layer");
+    symlink(&outside, &parent).unwrap();
+    assert_eq!(
+        kept_reason(&target.unmount(&spool_root.trash().unwrap()).unwrap_err()),
+        Some(CHANGED)
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("layer/sentinel")).unwrap(),
+        "untouched"
+    );
+    assert!(read_mounts(Path::new("/proc/self/mountinfo"))
+        .unwrap()
+        .iter()
+        .any(|mount| mount.point == saved.join("layer")));
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn a_leaf_swapped_after_validation_cannot_redirect_unmount() {
+    const CHILD: &str = "SPUR_SPOOL_FS_UNMOUNT_LEAF_CHILD";
+    if enter_private_mount_namespace(
+        "a_leaf_swapped_after_validation_cannot_redirect_unmount",
+        CHILD,
+    ) {
+        return;
+    }
+    let (_directory, root) = fixture();
+    let original = root.join("job_1/a");
+    let replacement = root.join("job_1/b");
+    let saved = root.join("job_1/saved");
+    std::fs::create_dir_all(&original).unwrap();
+    std::fs::create_dir_all(&replacement).unwrap();
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&original, &mut mounts);
+    mount_tmpfs(&replacement, &mut mounts);
+    std::fs::write(replacement.join("sentinel"), "untouched").unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let mount = read_mounts(Path::new("/proc/self/mountinfo"))
+        .unwrap()
+        .into_iter()
+        .find(|mount| mount.point == original)
+        .unwrap();
+    let original_mount_id = mount.id;
+    let target = MountTarget::open(
+        &spool_root.directory,
+        original.strip_prefix(&root).unwrap(),
+        &mount,
+    )
+    .unwrap()
+    .unwrap();
+    target.check().unwrap();
+    let output = Command::new("unshare").args(["--mount", "bash", "-c"])
+        .arg("mount --make-rprivate / && umount -l -- \"$1\" \"$2\" && mv -- \"$1\" \"$3\" && mv -- \"$2\" \"$1\"")
+        .arg("swap").arg(&original).arg(&replacement).arg(&saved).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    mounts.0 = vec![saved, original.clone()];
+    target
+        .detach_and_unmount(&spool_root.trash().unwrap())
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(original.join("sentinel")).unwrap(),
+        "untouched"
+    );
+    let remaining = read_mounts(Path::new("/proc/self/mountinfo")).unwrap();
+    assert!(remaining.iter().any(|mount| mount.point == original));
+    assert!(remaining.iter().all(|mount| mount.id != original_mount_id));
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn a_busy_rootfs_mount_is_restored_without_lazy_detach() {
+    const CHILD: &str = "SPUR_SPOOL_FS_BUSY_UNMOUNT_CHILD";
+    if enter_private_mount_namespace("a_busy_rootfs_mount_is_restored_without_lazy_detach", CHILD) {
+        return;
+    }
+    let (_directory, root) = fixture();
+    let entry = root.join("job_1");
+    let layer = entry.join("upper");
+    std::fs::create_dir_all(&layer).unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&layer, &mut mounts);
+    std::fs::write(layer.join("sentinel"), "busy").unwrap();
+    let _busy = File::open(layer.join("sentinel")).unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let spool = spool_root
+        .candidates(SpoolKind::Rootfs)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let error = spool_root
+        .unmount_beneath(&spool, Path::new("/proc/self/mountinfo"))
+        .unwrap_err();
+    assert_eq!(kept_reason(&error), Some(UNMOUNT_FAILED));
+    assert_eq!(
+        std::fs::read_to_string(layer.join("sentinel")).unwrap(),
+        "busy"
+    );
+    let remaining = read_mounts(Path::new("/proc/self/mountinfo")).unwrap();
+    assert!(remaining.iter().any(|mount| mount.point == layer));
+    assert!(remaining
+        .iter()
+        .all(|mount| !mount.point.starts_with(root.join(TRASH_NAME))));
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn a_shared_mount_parent_is_kept_without_side_effects() {
+    const CHILD: &str = "SPUR_SPOOL_FS_SHARED_UNMOUNT_CHILD";
+    if enter_private_mount_namespace("a_shared_mount_parent_is_kept_without_side_effects", CHILD) {
+        return;
+    }
+    let (_directory, root) = fixture();
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&root, &mut mounts);
+    nix::mount::mount(
+        None::<&str>,
+        &root,
+        None::<&str>,
+        nix::mount::MsFlags::MS_SHARED,
+        None::<&str>,
+    )
+    .unwrap();
+    let entry = root.join("job_1");
+    std::fs::create_dir(&entry).unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    mount_tmpfs(&entry, &mut mounts);
+    std::fs::write(entry.join("sentinel"), "untouched").unwrap();
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let spool = spool_root
+        .candidates(SpoolKind::Rootfs)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let error = spool_root
+        .unmount_beneath(&spool, Path::new("/proc/self/mountinfo"))
+        .unwrap_err();
+    assert_eq!(kept_reason(&error), Some(UNMOUNT_FAILED));
+    assert_eq!(
+        std::fs::read_to_string(entry.join("sentinel")).unwrap(),
+        "untouched"
+    );
+    assert!(read_mounts(Path::new("/proc/self/mountinfo"))
+        .unwrap()
+        .iter()
+        .any(|mount| mount.point == entry));
+}
+
 #[test]
 fn a_stop_request_halts_deletion_and_keeps_the_rest() {
     let (_directory, root) = fixture();

@@ -277,7 +277,7 @@ the new `spurd` reconnects over their sockets. On startup:
    (`report_stepd_recovery`), which may fence it; a fenced session is torn
    down.
 
-### Orphan job spools
+### Startup orphan cleanup
 
 After initial completion replay, runtime pruning, supervisor adoption and
 stale-session settlement, `spurd` makes one pass over direct `job<id>`
@@ -344,7 +344,7 @@ Automatic deletion is skipped when cgroups are disabled. Traversal streams
 directory entries and stops at 256 levels (the inode check holds two
 descriptors per level, deletion one); deletion is depth-first, so a deeper tree
 may be partly removed before it is kept. A directory that keeps refilling is
-kept. Completion cleanup has its own 60-second budget. Traversal uses `openat2`
+kept. Completion job-spool cleanup has its own 60-second budget. Traversal uses `openat2`
 where available and otherwise combines `openat` with no-follow opens and
 descriptor mount IDs. Deletion follows neither symlinks nor mount points and
 shares the per-job launch/teardown lock, except for container rootfs trees
@@ -355,31 +355,59 @@ Logs record deletions, retention reasons, errors and the final count. A failed
 or partial deletion is reconsidered on the next startup; the container trash is
 the only persistent queue, deleted without asking the controller again.
 
-Unnamed container rootfs dirs (`job_<id>`, `step_<id>_<step>`, step ids from
-0) under `container::container_dir()` are candidates too, keyed by the same job
-id and gated the same way; `/proc/<pid>/root` joins the inventory, and a rootfs
-counts as held when its base or overlay `merged` root inode is held (no full
-walk). A process in another mount namespace has its links classified against
-its own `/proc/<pid>/mountinfo` (fds by `fdinfo` `mnt_id`), so network and FUSE
-files are never stat-ed and a pivoted container's root is. A mount in the host
-or any scanned namespace whose source is the rootfs or a subtree of it (same
-device, `root` field under the rootfs path) keeps it. Mounts at or beneath the
-base are unmounted deepest-first without `MNT_DETACH`, for up to four rounds;
-any that remain keep it. The entry is then reopened: its identity may change
-only when a mount on the entry itself was removed, and the uncovered directory
-is checked against held inodes. Still in the startup worker, under the job's
-lifecycle lock, the entry is renamed (`RENAME_NOREPLACE`, a wall-clock suffix)
-into `spur:trash` in the container dir (opened beneath the root, owner-only:
-spool-root checks plus no group/other access), so a relaunch never finds the
-old tree at its path; a rename that fails, or whose moved entry no longer
-matches, keeps it in place for the next start (unless moving it back fails too,
-which is logged and leaves it in the trash). The trash is emptied after the
-agent serves, one entry at a time, without the lock, with no time budget and a
-stop flag set when the agent exits by any path. Entries left by an
-interrupted run are found by discovery and deleted without asking the
-controller.
-Binds are matched only on the container dir's filesystem, so a bind of an
-overlay layer's subtree is not detected.
+#### Container rootfs provenance and deletion
+
+Automatically created container roots share the job-state and local-ownership
+gates above, but their names alone cannot establish ownership: named containers
+can use the same spelling, and directories created before ownership records
+existed are ambiguous. `container::setup_rootfs`, normal `cleanup_rootfs`, and
+startup discovery use the same external provenance record. Named, unknown,
+unsafe or mismatched ownership is retained. Initial automatic setup requires a
+fresh path and refuses even a proven automatic root that cleanup retained;
+fallback within the same setup invocation can reprepare its own root. The
+record format and setup/cleanup coupling are in `crates/spurd/AGENTS.md`.
+
+`/proc/<pid>/root` joins the inventory. A rootfs is held when its base or
+overlay `merged` root inode is held; scanning every image file would make
+startup scale with unpacked image size. Each process's paths are classified
+against its own mount table (fds by `fdinfo` `mnt_id`), so remote/FUSE paths are
+not stat-ed and pivoted container roots are checked correctly. A bind whose
+source is the underlying rootfs filesystem and its directory or a subtree
+protects it in every visible process mount namespace. Foreign destination
+spelling must not exempt it: another namespace can mount a source at a path
+that resembles the agent's own rootfs path. This source matching covers the
+underlying container filesystem, not an overlay or tmpfs layer's filesystem.
+
+The startup worker checks the private trash before touching mounts and handles
+mounts deepest-first. `MountTarget` pins the mount, its parent and its covered
+directory, then uses `move_mount` to relocate the pinned mount into an
+owner-only stage under the trash before non-lazy unmount. A checked pathname
+cannot redirect this unmount. Kernel refusal, including unavailable syscalls
+or shared-source-parent restrictions, keeps the entry. A busy mount is restored
+only when its original uncovered directory still matches; otherwise the mount
+stays in the private stage and is logged for administrator recovery. Restart
+cleanup refuses to cross a still-mounted stage.
+
+Normal completion uses the same guarded unmount and descriptor deletion for
+the rootfs whose lifetime it owns, stopping on an unmount or identity error.
+It does not query the controller again and keeps its existing unbounded
+rootfs-removal policy.
+
+For a mount on the rootfs base, a nonrecursive `open_tree` clone of its parent
+exposes the covered inode without unmounting. Discovery checks that inode
+against automatic provenance, and unmount pins it so reopening must match the
+same underlying directory. An unprovable or replaced base is retained; removing
+a base mount does not authorize adoption of whatever directory appears there.
+The uncovered directory is also checked against held inodes.
+
+During startup, under the job's lifecycle lock, the confirmed unmounted rootfs
+is renamed into owner-only `spur:trash` and its matching automatic record is released. This
+frees the job's original path before serving so a relaunch cannot reuse the old
+tree. Background deletion then runs one entry at a time without that lock or a
+time budget; a stop flag cancels it on agent exit. Ordinary entries left in the
+trusted trash are resumed on the next startup without another controller
+query. A changed entry is restored when possible; if restoration fails, the
+error is logged and it remains in the trash.
 
 This pass does not roll back failed launches or run epilogs. Deleting a spool
 does not establish epilog completion or change node-drain policy.

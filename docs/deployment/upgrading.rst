@@ -390,7 +390,12 @@ Follow this order for any cluster upgrade:
 2. **Upgrade controllers before agents.** Both playbooks do this automatically, one
    controller at a time to preserve quorum. Agents retain leftover job spool
    and container rootfs candidates when the queried controller cannot establish
-   authoritative state (see :doc:`native-host`).
+   authoritative state (see :doc:`native-host`). Container directories without a
+   trusted ownership record are retained after the upgrade, including at normal
+   job teardown; names alone cannot distinguish legacy automatic roots from
+   persistent named containers.
+   New automatic launches require a fresh directory and refuse to adopt an
+   existing rootfs, including a proven automatic root retained by cleanup.
 3. **Drain agents before swapping binaries.** The rolling playbook drains automatically; a
    running job blocks the swap unless you force it. The exception is
    ``spur_in_place_upgrade=true``, which deliberately never drains and relies on

@@ -151,6 +151,14 @@ impl SpoolFixture {
         )
         .unwrap();
         symlink("usr/lib", base.join("lib")).unwrap();
+        let root = fs::File::open(self.containers()).unwrap();
+        crate::rootfs_owner::record(
+            &root,
+            std::ffi::OsStr::new(name),
+            crate::rootfs_owner::Kind::Automatic,
+            &fs::metadata(&base).unwrap(),
+        )
+        .unwrap();
         base
     }
 
@@ -980,7 +988,7 @@ async fn container_processes_keep_their_rootfs_through_their_root() {
     spool_response(&controller, true, &[]);
     let fixture = SpoolFixture::new(&controller, &[]);
     let extracted = fixture.rootfs("job_1");
-    let overlay = fixture.containers().join("job_2");
+    let overlay = fixture.rootfs("job_2");
     fs::create_dir_all(overlay.join("merged/usr")).unwrap();
     let idle = fixture.rootfs("job_3");
     // A pivoted process reports its root as "/"; only the inode ties it to the rootfs.
@@ -1052,33 +1060,41 @@ async fn processes_in_another_mount_namespace_are_judged_by_their_own_mounts() {
 
 #[tokio::test]
 async fn a_rootfs_subtree_bound_in_any_namespace_keeps_the_rootfs() {
-    let controller = ControllerFixture::new(true);
-    spool_response(&controller, true, &[]);
-    let fixture = SpoolFixture::new(&controller, &[]);
-    let bound = fixture.rootfs("job_1");
-    let free = fixture.rootfs("job_2");
-    let proc_root = fixture.paths().proc_root;
-    fs::create_dir_all(proc_root.join("self")).unwrap();
-    fs::write(
-        proc_root.join("self/mountinfo"),
-        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
-    )
-    .unwrap();
-    let process = fixture.process(100, &["python3"], b"");
-    fs::write(
-        process.join("mountinfo"),
-        format!(
-            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:1 {} /data rw - ext4 /dev/sda1 rw\n",
-            fs::canonicalize(&bound).unwrap().join("usr").display()
-        ),
-    )
-    .unwrap();
-    fs::create_dir(process.join("ns")).unwrap();
-    symlink("mnt:[2]", process.join("ns/mnt")).unwrap();
-    let summary = fixture.run_and_drain().await;
-    assert_eq!(summary.retained, 1);
-    assert!(bound.join("usr/lib/python3/site.py").is_file());
-    assert!(!free.exists());
+    for destination_under_candidate in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[]);
+        let bound = fixture.rootfs("job_1");
+        let free = fixture.rootfs("job_2");
+        let destination = if destination_under_candidate {
+            bound.join("data")
+        } else {
+            PathBuf::from("/data")
+        };
+        let proc_root = fixture.paths().proc_root;
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(
+            proc_root.join("self/mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
+        )
+        .unwrap();
+        let process = fixture.process(100, &["python3"], b"");
+        fs::write(
+            process.join("mountinfo"),
+            format!(
+                "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:1 {} {} rw - ext4 /dev/sda1 rw\n",
+                fs::canonicalize(&bound).unwrap().join("usr").display(),
+                destination.display()
+            ),
+        )
+        .unwrap();
+        fs::create_dir(process.join("ns")).unwrap();
+        symlink("mnt:[2]", process.join("ns/mnt")).unwrap();
+        let summary = fixture.run_and_drain().await;
+        assert_eq!(summary.retained, 1, "destination {destination:?}");
+        assert!(bound.join("usr/lib/python3/site.py").is_file());
+        assert!(!free.exists());
+    }
 }
 
 #[tokio::test]
@@ -1305,10 +1321,24 @@ async fn orphan_rootfs_mounts_are_unmounted_before_deletion_and_kept_if_one_stay
             .unwrap();
             fs::write(base.join(layer).join("data"), layer).unwrap();
         }
+        crate::rootfs_owner::record(
+            &fs::File::open(fixture.containers()).unwrap(),
+            std::ffi::OsStr::new(name),
+            crate::rootfs_owner::Kind::Automatic,
+            &fs::metadata(&base).unwrap(),
+        )
+        .unwrap();
         layers.push(base);
     }
     let mounted_base = fixture.containers().join("job_3");
     fs::create_dir_all(mounted_base.join("underneath")).unwrap();
+    crate::rootfs_owner::record(
+        &fs::File::open(fixture.containers()).unwrap(),
+        std::ffi::OsStr::new("job_3"),
+        crate::rootfs_owner::Kind::Automatic,
+        &fs::metadata(&mounted_base).unwrap(),
+    )
+    .unwrap();
     nix::mount::mount(
         Some("tmpfs"),
         &mounted_base,

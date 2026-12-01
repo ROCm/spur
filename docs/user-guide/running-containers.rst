@@ -58,10 +58,10 @@ runs inside the container.
      - Working directory inside the container.
    * - ``--container-name <name>``
      - Persist the container across jobs. Required for ``spur image export``.
-       Avoid names of the form ``job_<id>`` or ``step_<id>_<step>``: those
-       are reserved for unnamed containers. Such a directory may be removed
-       when job ``<id>`` ends on that node, or by the agent's startup cleanup
-       once it has ended.
+       Named containers retain their root filesystem across job completion and
+       agent restarts, including names such as ``job_<id>`` or
+       ``step_<id>_<step>``. A name already owned by an automatic job or step
+       container cannot be reused as a named container.
    * - ``--container-readonly``
      - Not yet implemented — rejected at submission. (A read-only container
        root is not enforced yet; the flag is refused rather than silently
@@ -111,6 +111,23 @@ at once:
 .. code-block:: bash
 
    srun --pty --container-image ubuntu:22.04 --container-mount-home bash
+
+Root Filesystem Lifetime
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+An unnamed container is temporary. After a crash or interrupted launch, its
+root filesystem is eligible for cleanup on a later startup once the controller
+confirms that the job has ended or no longer exists and no local owner still
+uses it. After verifying ownership and safe unmounting, the agent moves the
+orphan out of its original path during startup and deletes its old contents in
+the background after it begins serving.
+
+``--container-name`` makes the root filesystem persistent and reusable across
+jobs and agent restarts. Spur records ownership separately from the image, so
+an automatic-looking name does not make a named container temporary. Legacy
+directories without ownership records remain intact. Automatic launches use a
+fresh directory and refuse to reuse a rootfs that remains from an earlier run.
+See :doc:`../deployment/native-host` for the cleanup safeguards and upgrade policy.
 
 How the Image Is Treated
 ~~~~~~~~~~~~~~~~~~~~~~~~
