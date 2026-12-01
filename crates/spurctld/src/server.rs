@@ -9,14 +9,13 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 use tonic::metadata::MetadataValue;
 use tonic::{Code, Request, Response, Status};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use spur_core::job::NodeCompleteError;
 use spur_core::mpi::MPI_PMIX;
 use spur_core::reservation::Reservation;
-use spur_core::task_launch::{
-    batch_script_uses_step_launch, build_step_task_plan, step_needs_pmix_prepare,
-};
+use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
+use spur_core::task_launch::{build_step_task_plan, step_needs_pmix_prepare};
 use spur_proto::proto::slurm_controller_server::SlurmController;
 use spur_proto::proto::*;
 
@@ -28,6 +27,7 @@ use crate::raft::RaftHandle;
 use crate::rpc_middleware::RpcStatsLayer;
 use crate::rpc_stats::RpcStatsCollector;
 use crate::sched_stats::SchedStatsCollector;
+use crate::step_claims;
 
 use spur_core::native_peer::FORWARDED_HEADER;
 const LEADER_HEADER: &str = "x-spur-leader";
@@ -203,6 +203,12 @@ fn read_forwarding_policy(is_leader: bool, is_forwarded: bool) -> bool {
     !is_leader && !is_forwarded
 }
 
+/// `own` narrowed to the names `leader` also advertises: a follower must never
+/// claim a `Ping` capability the leader lacks.
+fn narrow_to_leader_capabilities(own: Vec<String>, leader: &[String]) -> Vec<String> {
+    own.into_iter().filter(|c| leader.contains(c)).collect()
+}
+
 /// Every field is an `Arc` or immutable config, so clones share state rather
 /// than fork it — the recovery fences below must be one map, not several.
 #[derive(Clone)]
@@ -217,6 +223,9 @@ pub struct ControllerService {
     /// Default HA control-plane count (`[cluster] control_plane_replicas`) when `spur k8s up`
     /// requests neither `--replicas` nor an explicit node set.
     control_plane_replicas: u32,
+    /// Whether `main` started the k0s reconcile loop. Captured at startup, not read from the live
+    /// config: the loop is spawned once, and `scontrol reconfigure` can neither start nor stop it.
+    k0s_reconcile_running: bool,
     /// JWT signing key for node tokens, captured at startup. Deliberately NOT
     /// re-read on `scontrol reconfigure`: swapping it live would instantly fail
     /// verification of every outstanding node token (7-day TTL), silently
@@ -259,35 +268,46 @@ impl LeaderProxy {
         }
     }
 
-    /// An open channel to the current leader. Forwarding drives the RPC over this
-    /// with a codec (see [`PassthroughCodec`]); a typed client is not needed.
-    async fn get_leader_channel(&self) -> Result<tonic::transport::Channel, Status> {
+    /// The current leader's id and an unconnected endpoint to it.
+    fn leader_endpoint(&self) -> Result<(u64, tonic::transport::Endpoint), Status> {
         let leader_id = self
             .raft
             .current_leader()
             .ok_or_else(|| Status::unavailable("no leader elected yet"))?;
+        let addr = self
+            .client_addrs
+            .get(&leader_id)
+            .ok_or_else(|| Status::unavailable("leader address unknown"))?;
+        let url = if addr.starts_with("http") {
+            addr.clone()
+        } else {
+            format!("http://{}", addr)
+        };
+        // Every dial to the leader (forwarding writes and reads, the uncached resend,
+        // and the capability probe) shares this, so it must not exceed the probe's own
+        // bound: a hung dial fails at that bound instead of hanging past it.
+        let connect_timeout =
+            std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
+        let endpoint = tonic::transport::Endpoint::from_shared(url)
+            .map_err(|e| Status::unavailable(format!("invalid leader endpoint: {e}")))?
+            .connect_timeout(connect_timeout);
+        Ok((leader_id, endpoint))
+    }
+
+    /// An open channel to the current leader, cached and shared across forwards.
+    /// Forwarding drives the RPC over this with a codec (see [`PassthroughCodec`]);
+    /// a typed client is not needed.
+    async fn get_leader_channel(&self) -> Result<tonic::transport::Channel, Status> {
+        let (leader_id, endpoint) = self.leader_endpoint()?;
 
         let mut cached = self.cached_channel.lock().await;
-
         if let Some((id, ref channel)) = *cached {
             if id == leader_id {
                 return Ok(channel.clone());
             }
         }
 
-        let addr = self
-            .client_addrs
-            .get(&leader_id)
-            .ok_or_else(|| Status::unavailable("leader address unknown"))?;
-
-        let url = if addr.starts_with("http") {
-            addr.clone()
-        } else {
-            format!("http://{}", addr)
-        };
-
-        let channel = tonic::transport::Endpoint::from_shared(url)
-            .map_err(|e| Status::unavailable(format!("invalid leader endpoint: {e}")))?
+        let channel = endpoint
             .connect()
             .await
             .map_err(|e| Status::unavailable(format!("cannot reach leader: {e}")))?;
@@ -295,10 +315,27 @@ impl LeaderProxy {
         *cached = Some((leader_id, channel.clone()));
         Ok(channel)
     }
+
+    /// A fresh, uncached connection to the current leader, to resend a request the
+    /// leader rejected as corrupted on the hop: a new connection sidesteps the stream
+    /// path that mangled the body, and the shared channel stays up for other forwards.
+    async fn dial_leader(&self) -> Result<tonic::transport::Channel, Status> {
+        let (_, endpoint) = self.leader_endpoint()?;
+        endpoint
+            .connect()
+            .await
+            .map_err(|e| Status::unavailable(format!("cannot reach leader: {e}")))
+    }
 }
 
 const STEP_REAWAIT_ATTEMPTS: u32 = 30;
 const STEP_REAWAIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long past the kill wait a client-ended step's nodes get to confirm it gone,
+/// before the run's end or the completing timeout is left to settle it.
+const STEP_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(90);
+/// Between `AwaitStep` calls to a node that is not sure yet: one mid-cleanup
+/// answers unavailable, and the step's own caller may still hold its waiter.
+const STEP_GONE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const STEP_REPLAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// tonic surfaces a dropped connection as Unknown/"transport error" rather than
@@ -379,7 +416,26 @@ async fn replay_completed_step(
         stderr,
         node: step.nodes.join(","),
         warnings,
+        oom_killed: step.state == spur_core::step::StepState::OutOfMemory,
     })
+}
+
+/// A cancelled step never ran; replaying it as a completion would turn a
+/// retried RunStep into a false success. Callers must have already released
+/// any claims held for this step before calling this.
+async fn settle_terminal_step(
+    cluster: &ClusterManager,
+    job: &spur_core::job::Job,
+    step: &spur_core::step::JobStep,
+) -> Result<RunStepResponse, Status> {
+    if step.state == spur_core::step::StepState::Cancelled {
+        return Err(Status::failed_precondition(format!(
+            "step {}.{} was cancelled",
+            step.job_id, step.step_id
+        )));
+    }
+
+    replay_completed_step(cluster, job, step).await
 }
 
 async fn completed_step_output(
@@ -442,6 +498,238 @@ async fn reawait_step(
     Err(Status::unavailable(
         "lost contact with the step's agent and could not re-attach",
     ))
+}
+
+/// This leader's claim on waiting for a step's nodes to confirm it gone, so the
+/// periodic pass and a client's end never wait on one step twice. Released on drop.
+struct StepEndConfirmation {
+    cluster: Arc<ClusterManager>,
+    job_id: u32,
+    run_attempt: u32,
+    step_id: u32,
+}
+
+impl StepEndConfirmation {
+    fn claim(
+        cluster: &Arc<ClusterManager>,
+        job_id: u32,
+        run_attempt: u32,
+        step_id: u32,
+    ) -> Option<Self> {
+        cluster
+            .begin_step_end_confirmation(job_id, run_attempt, step_id)
+            .then(|| Self {
+                cluster: cluster.clone(),
+                job_id,
+                run_attempt,
+                step_id,
+            })
+    }
+}
+
+impl Drop for StepEndConfirmation {
+    fn drop(&mut self) {
+        self.cluster
+            .end_step_end_confirmation(self.job_id, self.run_attempt, self.step_id);
+    }
+}
+
+/// Start waiting on its nodes for each step an ending run still records live on a
+/// node it keeps. Its client may be gone, so nothing else would record its end and
+/// the run would sit out the completing timeout. Returns how many waits it started.
+pub(crate) fn confirm_steps_on_kept_nodes(
+    cluster: &Arc<ClusterManager>,
+    job: &spur_core::job::Job,
+) -> usize {
+    if job.retained_nodes.is_empty() {
+        return 0;
+    }
+    let kill_wait =
+        crate::scheduler_loop::graceful_kill_wait_secs(&cluster.config().scheduler, job);
+    let mut started = 0;
+    for step in cluster.get_steps(job.job_id) {
+        let live = spur_core::step::is_user_step(step.step_id) && !step.state.is_terminal();
+        if !live
+            || !step
+                .nodes
+                .iter()
+                .any(|node| job.retained_nodes.contains(node))
+        {
+            continue;
+        }
+        let Some(claim) =
+            StepEndConfirmation::claim(cluster, job.job_id, job.run_attempt, step.step_id)
+        else {
+            continue;
+        };
+        tokio::spawn(record_step_end_once_gone(
+            claim,
+            step,
+            job.spec.user.clone(),
+            std::time::Duration::from_secs(u64::from(kill_wait)),
+            0,
+            true,
+        ));
+        started += 1;
+    }
+    started
+}
+
+/// Record an end of `step` once every node it was placed on confirms it gone.
+/// spurd answers `AwaitStep` only after a step's cleanup, while `CancelStep` just signals
+/// it; a cancel escalates to SIGKILL after the kill wait, as a job cancel does.
+async fn record_step_end_once_gone(
+    claim: StepEndConfirmation,
+    step: spur_core::step::JobStep,
+    user: String,
+    kill_wait: std::time::Duration,
+    exit_code: i32,
+    cancelled: bool,
+) {
+    let cluster = claim.cluster.clone();
+    let run_attempt = claim.run_attempt;
+    let (job_id, step_id) = (step.job_id, step.step_id);
+    let deadline = tokio::time::Instant::now() + kill_wait + STEP_GONE_GRACE;
+    let mut checks = tokio::task::JoinSet::new();
+    for node in step.nodes.clone() {
+        let (cluster, user, step) = (cluster.clone(), user.clone(), step.clone());
+        checks.spawn(async move {
+            step_gone_on(&cluster, &node, &step, run_attempt, &user, deadline).await
+        });
+    }
+    let kill = tokio::time::sleep(kill_wait);
+    tokio::pin!(kill);
+    let mut killed = !cancelled;
+    let mut all_gone = true;
+    loop {
+        tokio::select! {
+            checked = checks.join_next() => match checked {
+                Some(Ok(true)) => {}
+                Some(_) => all_gone = false,
+                None => break,
+            },
+            () = &mut kill, if !killed => {
+                killed = true;
+                crate::scheduler_loop::cancel_step_on_nodes(
+                    &cluster,
+                    job_id,
+                    run_attempt,
+                    step_id,
+                    &step.nodes,
+                    crate::scheduler_loop::SIGKILL,
+                )
+                .await;
+            }
+        }
+    }
+    if !all_gone {
+        warn!(
+            job_id,
+            step_id, "a step's nodes did not confirm it gone; leaving its end to the run's"
+        );
+        return;
+    }
+    if cluster
+        .get_step(job_id, step_id)
+        .is_none_or(|recorded| recorded.state.is_terminal())
+    {
+        return;
+    }
+    if let Err(error) = cluster.record_step_complete(job_id, step_id, exit_code, false, cancelled) {
+        warn!(job_id, step_id, %error, "failed to record step completion");
+    }
+}
+
+/// Whether an agent's not-found for a step is final rather than an agent just back that
+/// has not adopted its sessions yet: one registered before the step started has not
+/// restarted since, and one up as long as a re-attach waits has adopted all it will.
+fn not_found_is_final(
+    agent_registered: Option<DateTime<Utc>>,
+    step_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    adoption: std::time::Duration,
+) -> bool {
+    agent_registered.is_some_and(|registered| {
+        step_started.is_some_and(|started| registered < started)
+            || (now - registered).to_std().is_ok_and(|up| up >= adoption)
+    })
+}
+
+/// Whether `node`'s agent confirms the step gone by `deadline`: it answers `AwaitStep`
+/// once the step's cleanup is done, and not-found when it has nothing of the step,
+/// which counts once final (see `not_found_is_final`) or once it lasts a re-attach.
+async fn step_gone_on(
+    cluster: &ClusterManager,
+    node: &str,
+    step: &spur_core::step::JobStep,
+    run_attempt: u32,
+    user: &str,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let (job_id, step_id) = (step.job_id, step.step_id);
+    let adoption = STEP_REAWAIT_BACKOFF * STEP_REAWAIT_ATTEMPTS;
+    let mut not_found_since = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        // A node gone from the table has no slice left to free.
+        let Some(record) = cluster.get_node(node) else {
+            return true;
+        };
+        let answer = match crate::scheduler_loop::node_comm_http_url(&record) {
+            Some(addr) => {
+                await_step_at(addr, job_id, run_attempt, step_id, user, deadline - now).await
+            }
+            None => Err(Code::Unavailable),
+        };
+        match answer {
+            Ok(()) => return true,
+            Err(Code::NotFound) => {
+                let settled_agent = not_found_is_final(
+                    record.agent_start_time,
+                    step.start_time,
+                    Utc::now(),
+                    adoption,
+                );
+                if settled_agent || now - *not_found_since.get_or_insert(now) >= adoption {
+                    return true;
+                }
+            }
+            Err(_) => not_found_since = None,
+        }
+        tokio::time::sleep(STEP_GONE_POLL.min(deadline.saturating_duration_since(now))).await;
+    }
+}
+
+/// One `AwaitStep` call, which waits for the step to end, bounded by `limit`.
+async fn await_step_at(
+    addr: String,
+    job_id: u32,
+    run_attempt: u32,
+    step_id: u32,
+    user: &str,
+    limit: std::time::Duration,
+) -> Result<(), Code> {
+    let call = async {
+        let mut agent = crate::agent_client::connect(addr)
+            .await
+            .map_err(|_| Code::Unavailable)?;
+        agent
+            .await_step(spur_proto::AwaitStepRequest {
+                job_id,
+                step_id,
+                user: user.to_string(),
+                run_attempt,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|status| status.code())
+    };
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or(Err(Code::DeadlineExceeded))
 }
 
 /// The credential the controller presents to agents. Unlike the admission key
@@ -553,17 +841,95 @@ impl ControllerService {
             .map_err(|e| Status::internal(format!("encode forwarded request: {e}")))?;
         let body = bytes::Bytes::from(body);
         let digest = spur_core::native_peer::request_digest(&body);
-        let meta = Self::forwarded_metadata_for(orig_meta, identity.as_ref(), digest, path)?;
-        let fwd = Request::from_parts(meta, http::Extensions::default(), body);
-        let mut grpc = tonic::client::Grpc::new(channel)
-            .max_decoding_message_size(spur_proto::MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(spur_proto::MAX_GRPC_REQUEST_SIZE);
-        grpc.ready()
-            .await
-            .map_err(|e| Status::unavailable(format!("leader connection not ready: {e}")))?;
-        let path = http::uri::PathAndQuery::try_from(path)
+        let rpc_path = http::uri::PathAndQuery::try_from(path)
             .map_err(|e| Status::internal(format!("invalid RPC path: {e}")))?;
-        grpc.unary(fwd, path, PassthroughCodec::<Resp>::new()).await
+
+        // Retry once, but only for the pre-handler integrity DataLoss the leader
+        // raises (FORWARDED_INTEGRITY_FAILURE): that rejection precedes any propose,
+        // so a resend cannot apply a write twice. A DataLoss from any other source
+        // may be post-propose, so it is returned as-is. The metadata — and its
+        // envelope nonce — is rebuilt each attempt, or the leader's replay cache
+        // would reject the retry as a duplicate.
+        let mut channel = channel;
+        let mut attempt = 0u8;
+        loop {
+            let meta = Self::forwarded_metadata_for(orig_meta, identity.as_ref(), digest, path)?;
+            let fwd = Request::from_parts(meta, http::Extensions::default(), body.clone());
+            let mut grpc = tonic::client::Grpc::new(channel.clone())
+                .max_decoding_message_size(spur_proto::MAX_GRPC_MESSAGE_SIZE)
+                .max_encoding_message_size(spur_proto::MAX_GRPC_REQUEST_SIZE);
+            grpc.ready()
+                .await
+                .map_err(|e| Status::unavailable(format!("leader connection not ready: {e}")))?;
+            match grpc
+                .unary(fwd, rpc_path.clone(), PassthroughCodec::<Resp>::new())
+                .await
+            {
+                Err(status)
+                    if status.code() == Code::DataLoss
+                        && attempt == 0
+                        && status
+                            .message()
+                            .contains(spur_core::native_peer::FORWARDED_INTEGRITY_FAILURE) =>
+                {
+                    warn!("leader reported a corrupted forwarded body; retrying on a fresh connection");
+                    channel = self.leader_proxy.dial_leader().await?;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Capabilities to advertise on `Ping`: a follower must not out-advertise the leader it
+    /// forwards SubmitJob/RunStep to, or the leader silently drops fields it doesn't know yet.
+    /// The leader, and an already-forwarded probe (this method's own query below), answer own.
+    async fn ping_capabilities<T>(&self, request: &Request<T>) -> Vec<String> {
+        let own = Self::own_capabilities();
+        if self.raft.is_leader() || Self::is_already_forwarded(request) {
+            return own;
+        }
+        match self.leader_capabilities().await {
+            Ok(leader) => narrow_to_leader_capabilities(own, &leader),
+            Err(e) => {
+                debug!("no leader capabilities for Ping, advertising none: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    // srun refuses step flags, sbatch/salloc/srun refuse per-GPU job options,
+    // and scontrol refuses reservation partitions, against a controller that
+    // lacks these.
+    fn own_capabilities() -> Vec<String> {
+        vec![
+            spur_core::node::CAP_STEP_RESOURCES.to_string(),
+            spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
+            spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
+        ]
+    }
+
+    /// A bounded `Ping` to the leader over the same channel [`Self::forward_to_leader`]
+    /// uses, marked already-forwarded so the far side (the leader, or a stale cached
+    /// "leader" that has since lost the role) answers its own capabilities rather than
+    /// forwarding again. The timeout wraps channel acquisition too, not just the ping
+    /// call: `get_leader_channel` has no bound of its own, so a dial that hangs (leader
+    /// gone unreachable mid-term) would otherwise block every other caller behind its
+    /// `cached_channel` mutex until the OS connect timeout, not this one.
+    async fn leader_capabilities(&self) -> Result<Vec<String>, Status> {
+        let timeout =
+            std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
+        let probe = async {
+            let channel = self.leader_proxy.get_leader_channel().await?;
+            let mut client = spur_proto::controller_client(channel);
+            let mut request = Request::new(());
+            *request.metadata_mut() = Self::forwarded_metadata();
+            client.ping(request).await
+        };
+        let response = tokio::time::timeout(timeout, probe)
+            .await
+            .map_err(|_| Status::deadline_exceeded("leader probe timed out"))??;
+        Ok(response.into_inner().capabilities)
     }
 
     // Claims the right to fence an incomplete cohort past its grace period.
@@ -638,7 +1004,7 @@ impl ControllerService {
 
         // A node that already reported its part of a victim's grace has no
         // supervisor left to answer, which is not a lost cohort.
-        let expected_nodes = job.held_nodes();
+        let expected_nodes = job.running_nodes();
         let mut missing = Vec::new();
         let mut set = tokio::task::JoinSet::new();
         let mut handle_to_node = HashMap::new();
@@ -830,8 +1196,7 @@ impl ControllerService {
 
     /// Send a cancel to a node still holding a run the controller no longer
     /// believes belongs to it there (see `is_reclaimable`). Best-effort.
-    fn reclaim_stale_agent_jobs(&self, node: &str, reported: &[RunningJobStatus]) {
-        let stale = stale_reported_jobs(&self.cluster, node, reported);
+    fn reclaim_stale_agent_jobs(&self, node: &str, stale: Vec<RunningJobStatus>) {
         if stale.is_empty() {
             return;
         }
@@ -1027,6 +1392,17 @@ impl ControllerService {
         }
     }
 
+    /// `up`, `down` and `add-nodes` only record intent; the reconcile loop is what acts on it.
+    fn require_k0s_reconcile(&self, op: &str) -> Result<(), Status> {
+        if self.k0s_reconcile_running {
+            return Ok(());
+        }
+        Err(Status::failed_precondition(format!(
+            "{op}: k0s management is not running on this controller ([cluster] enabled was false \
+             when spurctld started); set it in spur.conf on every controller and restart spurctld"
+        )))
+    }
+
     fn caller_is_operator(&self, identity: Option<&spur_core::auth::Identity>) -> bool {
         identity_operates_jobs(&self.cluster, identity)
     }
@@ -1067,6 +1443,7 @@ impl ControllerService {
         let end_time = start_time + chrono::Duration::minutes(req.duration_minutes as i64);
         let flags = spur_core::reservation::ReservationFlags::parse_list(&req.flags)
             .map_err(Status::invalid_argument)?;
+        let partition = Some(req.partition.trim().to_string()).filter(|p| !p.is_empty());
         let reservation = Reservation {
             name: req.name,
             start_time,
@@ -1076,6 +1453,7 @@ impl ControllerService {
             users: req.users,
             flags,
             owner: req.user,
+            partition,
         };
         self.cluster
             .create_reservation(reservation)
@@ -1211,6 +1589,11 @@ impl ControllerService {
         action: &str,
     ) -> Result<tonic::metadata::MetadataMap, Status> {
         let peer = crate::native_keys::peer();
+        // Sent on every forwarded request, in every auth mode, so the leader can
+        // catch a body corrupted on the hop before any handler decodes it.
+        let digest_header = Self::hex_lower(&digest)
+            .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+            .map_err(|e| Status::internal(format!("encode forwarded digest header: {e}")))?;
         match forward_auth_decision(peer.is_some(), identity) {
             // Native plugin with a verified identity: sign an envelope. A failure
             // here must NOT degrade to an unsigned forward, which would silently
@@ -1233,13 +1616,34 @@ impl ControllerService {
                     })?;
                 let mut meta = Self::forwarded_metadata();
                 meta.insert(spur_core::native_peer::IDENTITY_HEADER, value);
+                meta.insert(
+                    spur_core::native_peer::FORWARDED_DIGEST_HEADER,
+                    digest_header,
+                );
                 Ok(meta)
             }
             // Anonymous caller (permissive/disabled), or the JWT plugin (no peer
             // keys): forward without an envelope, preserving any Authorization
             // header so the leader authorizes the original caller.
-            ForwardAuth::Preserve => Ok(Self::forwarded_metadata_preserving(orig)),
+            ForwardAuth::Preserve => {
+                let mut meta = Self::forwarded_metadata_preserving(orig);
+                meta.insert(
+                    spur_core::native_peer::FORWARDED_DIGEST_HEADER,
+                    digest_header,
+                );
+                Ok(meta)
+            }
         }
+    }
+
+    /// Lowercase hex of a byte slice, for an ASCII metadata header value.
+    fn hex_lower(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
     }
 
     fn spawn_cancel_for_evicted(&self, evicted: &[crate::raft::JobFinalized]) {
@@ -1481,7 +1885,8 @@ pub(crate) fn cancel_reclaim_grace(kill_wait_secs: u32) -> chrono::Duration {
 }
 
 /// Whether `node` may release its reported run (never one newer than this controller applied): the
-/// run is over, the job is active elsewhere or queued with no launch here, or unknown but ours.
+/// run is over, the job is active but no longer holds `node`, queued with no launch here, or
+/// unknown but ours.
 fn is_reclaimable(cluster: &ClusterManager, node: &str, report: &RunningJobStatus) -> bool {
     let Some(job) = cluster.get_job(report.job_id) else {
         return report.job_id < cluster.peek_next_job_id();
@@ -1509,9 +1914,7 @@ fn is_reclaimable(cluster: &ClusterManager, node: &str, report: &RunningJobStatu
     }
     // State and allocation commit as two WAL entries, so an empty nodelist
     // on an active job is not yet authoritative.
-    job.state.is_active()
-        && !job.allocated_nodes.is_empty()
-        && !job.allocated_nodes.iter().any(|n| n == node)
+    job.state.is_active() && !job.allocated_nodes.is_empty() && !job.is_held_on(node)
 }
 
 /// Jobs a heartbeat reported with a non-empty translated GPU set, for the
@@ -1987,6 +2390,8 @@ impl SlurmController for ControllerService {
                     ("priority", req.priority.map(Into::into)),
                     ("comment", req.comment.clone().map(Into::into)),
                     ("exclude", req.exclude.clone().map(Into::into)),
+                    ("time_limit", req.time_limit.map(|d| d.seconds.into())),
+                    ("qos", req.qos.clone().map(Into::into)),
                 ]),
             )
             .asserted_actor(&req.user),
@@ -2027,16 +2432,15 @@ impl SlurmController for ControllerService {
         // Same ceiling as submit: a non-privileged caller cannot raise priority above the cap
         // post-submit. UpdateJob returns Empty, so there is no response field to carry a warning —
         // log it instead, so a clamp on this path is at least observable.
-        if let Some(w) = Self::clamp_priority(
+        let priority_warning = Self::clamp_priority(
             &mut req.priority,
             caller_is_privileged,
             self.cluster.config().scheduler.max_user_priority,
-        ) {
-            warn!(job_id = req.job_id, "{w}");
-        }
+        );
 
         let time_limit = req.time_limit.map(|d| chrono::Duration::seconds(d.seconds));
-
+        let may_raise_time_limit =
+            caller_is_privileged || self.caller_is_operator(__identity.as_ref());
         self.cluster
             .update_job(
                 req.job_id,
@@ -2047,9 +2451,13 @@ impl SlurmController for ControllerService {
                 req.account,
                 req.qos,
                 req.exclude,
+                may_raise_time_limit,
             )
             .map_err(update_job_err_to_status)?;
 
+        if let Some(w) = priority_warning {
+            warn!(job_id = req.job_id, "{w}");
+        }
         Ok(Response::new(()))
     }
 
@@ -2367,15 +2775,24 @@ impl SlurmController for ControllerService {
         } else {
             Some(req.reason)
         };
-        if self.cluster.get_node(&req.name).is_none() {
+        let Some(node) = self.cluster.get_node(&req.name) else {
             return Err(Status::not_found(format!("node {} not found", req.name)));
-        }
+        };
+        let mut runs = self.cluster.runs_on_node(&req.name);
         let evicted = self
             .cluster
             .remove_node(&req.name, req.force, reason)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        // Also any run placed between the capture above and the removal.
+        runs.extend(
+            evicted
+                .iter()
+                .filter_map(|fin| self.cluster.get_job(fin.job_id))
+                .map(|job| (job.job_id, job.run_attempt)),
+        );
         self.spawn_cancel_for_evicted(&evicted);
-        self.cluster.complete_evicted_steps(&evicted);
+        // The fan-out above resolves addresses from the node table, which no longer has this node.
+        crate::scheduler_loop::spawn_kill_runs_on_node(&node, &runs);
         Ok(Response::new(spur_proto::proto::DeregisterNodeResponse {
             evicted_jobs_count: evicted.len() as u32,
         }))
@@ -2412,7 +2829,6 @@ impl SlurmController for ControllerService {
             )
             .map_err(|e| Status::internal(e.to_string()))?;
         self.spawn_cancel_for_evicted(&evicted);
-        self.cluster.complete_evicted_steps(&evicted);
         Ok(Response::new(()))
     }
 
@@ -2436,7 +2852,7 @@ impl SlurmController for ControllerService {
         Ok(Response::new(GetPartitionsResponse { partitions: proto }))
     }
 
-    async fn ping(&self, _request: Request<()>) -> Result<Response<PingResponse>, Status> {
+    async fn ping(&self, request: Request<()>) -> Result<Response<PingResponse>, Status> {
         let hostname: String = hostname::get()
             .map(|h| h.to_string_lossy().to_string())
             .unwrap_or_else(|_| "unknown".into());
@@ -2451,6 +2867,7 @@ impl SlurmController for ControllerService {
             .collect();
 
         let config = self.cluster.config();
+        let capabilities = self.ping_capabilities(&request).await;
         Ok(Response::new(PingResponse {
             hostname,
             server_time: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
@@ -2464,6 +2881,7 @@ impl SlurmController for ControllerService {
             timeout_kill_wait_secs: Some(config.scheduler.effective_timeout_kill_wait_secs()),
             tres_billing_weights: config.scheduler.tres_billing_weights.clone(),
             usage_reset_period: config.scheduler.usage_reset_period.as_str().to_owned(),
+            capabilities,
         }))
     }
 
@@ -2521,8 +2939,11 @@ impl SlurmController for ControllerService {
             return self.forward_to_leader(request).await;
         }
 
+        let snapshot = self
+            .cluster
+            .with_preemption_stats(self.sched_stats.snapshot());
         Ok(Response::new(crate::metrics_proto::sched_stats_to_proto(
-            &self.sched_stats.snapshot(),
+            &snapshot,
         )))
     }
 
@@ -2597,6 +3018,11 @@ impl SlurmController for ControllerService {
         let caller_privileged = self.caller_is_privileged(Self::verified_identity(&request));
 
         let req = request.into_inner();
+        // Token first, so in token mode an unauthenticated caller cannot probe which names are listed.
+        let node_token_response = self.validate_admission(&req.join_token, &req.hostname)?;
+        self.cluster
+            .check_node_inventory(&req.hostname)
+            .map_err(register_node_rpc_status)?;
         let mut resources = req.resources.map(proto_to_resource_set).unwrap_or_default();
         // Carry the agent's reported CPU topology into the inventory so the
         // controller can compute this node's core layout. Absent
@@ -2615,14 +3041,15 @@ impl SlurmController for ControllerService {
 
         let agent_port = if req.port > 0 { req.port as u16 } else { 6818 };
 
-        let node_token_response = self.validate_admission(&req.join_token, &req.hostname)?;
-
         let source = spur_core::node::node_source_from_registration(&req.version, &req.labels);
-        self.cluster
-            .register_node(
+        let cluster = self.cluster.clone();
+        let hostname = req.hostname.clone();
+        tokio::task::spawn_blocking(move || {
+            cluster.register_agent_node(
+                req.agent_instance,
                 // NodeName and NodeHostname are the same until agents can supply both.
                 req.hostname.clone(),
-                req.hostname.clone(),
+                req.hostname,
                 resources,
                 agent_addr,
                 agent_port,
@@ -2633,11 +3060,19 @@ impl SlurmController for ControllerService {
                 req.capabilities,
                 caller_privileged,
             )
-            .map_err(register_node_rpc_status)?;
+        })
+        .await
+        .map_err(|error| Status::internal(format!("node registration task failed: {error}")))?
+        .map_err(register_node_rpc_status)?;
+
+        // Registered with no heartbeat yet is not a clean report: hold the node's
+        // recovery until a heartbeat enumerates its jobs.
+        self.cluster
+            .record_node_report(&hostname, Some(crate::cluster::NodeReport::Unknown));
 
         // Deliver the node's freshly computed layout so the agent can enforce
         // spec cores/memory immediately, before its first heartbeat.
-        let delivery = self.cluster.node_layout_delivery(&req.hostname);
+        let delivery = self.cluster.node_layout_delivery(&hostname);
 
         Ok(Response::new(RegisterAgentResponse {
             accepted: true,
@@ -2722,6 +3157,7 @@ impl SlurmController for ControllerService {
                 self.stop_remaining_nodes(req.job_id, &result, &req.reporting_node);
                 Ok(Response::new(()))
             }
+            Some(Ok(NodeCompleteResult::StillRunning)) => Ok(Response::new(())),
             Some(Ok(NodeCompleteResult::AlreadyTerminal)) => {
                 warn!(
                     job_id = req.job_id,
@@ -2764,6 +3200,20 @@ impl SlurmController for ControllerService {
 
         self.verify_node_identity(&req.hostname, &req.node_token)?;
 
+        // Recorded before the heartbeat lands, so a health pass never sees the node
+        // back without its report. An incomplete list is Unknown, never clean.
+        let stale_runs = stale_reported_jobs(&self.cluster, &req.hostname, &req.running_jobs);
+        let report = if !stale_runs.is_empty() {
+            let mut job_ids: Vec<u32> = stale_runs.iter().map(|r| r.job_id).collect();
+            job_ids.sort_unstable();
+            job_ids.dedup();
+            Some(crate::cluster::NodeReport::StaleJobs(job_ids))
+        } else if req.running_jobs_incomplete {
+            Some(crate::cluster::NodeReport::Unknown)
+        } else {
+            None
+        };
+        self.cluster.record_node_report(&req.hostname, report);
         if self
             .cluster
             .update_heartbeat(&req.hostname, req.cpu_load, req.free_memory_mb)
@@ -2777,14 +3227,14 @@ impl SlurmController for ControllerService {
                 info!(node = %req.hostname, "learned updated WireGuard mesh key from heartbeat");
             }
             // Converge the used-view to the agent's translated held GPU set
-            // before the stale-job scan, so an upgraded node's live GPUs stop
-            // reading free. Only jobs that reported a set participate.
+            // before stale jobs are reclaimed, so an upgraded node's live GPUs
+            // stop reading free. Only jobs that reported a set participate.
             let reported_gpu_ids = reported_held_gpu_ids(&req.running_jobs);
             if !reported_gpu_ids.is_empty() {
                 self.cluster
                     .reconcile_node_gpu_allocations(&req.hostname, &reported_gpu_ids);
             }
-            self.reclaim_stale_agent_jobs(&req.hostname, &req.running_jobs);
+            self.reclaim_stale_agent_jobs(&req.hostname, stale_runs);
             if let Some(k0s) = &req.k0s_status {
                 self.record_k0s_node_status(&req.hostname, k0s);
             }
@@ -2792,8 +3242,35 @@ impl SlurmController for ControllerService {
                 &req.hostname,
                 req.core_layout_fingerprint,
                 &req.spec_enforcement_error,
-            );
+                &req.layout_blocked_cpus,
+            ) || self
+                .cluster
+                .agent_instance_unrecorded(&req.hostname, &req.agent_instance);
             Ok(Response::new(HeartbeatResponse { reregister }))
+        } else if let Some(deleted) = self
+            .cluster
+            .deleted_agent(&req.hostname, &req.agent_instance)
+        {
+            if self.cluster.first_refused_heartbeat(&req.hostname) {
+                info!(node = %req.hostname, "refusing heartbeats from the spurd this node was removed under");
+            }
+            // Nothing runs on a removed node legitimately; repeating each beat retries a lost kill.
+            let runs: Vec<_> = req
+                .running_jobs
+                .iter()
+                .map(|run| (run.job_id, run.run_attempt))
+                .collect();
+            match deleted.comm_url {
+                Some(url) => crate::scheduler_loop::spawn_kill_runs_at(url, &runs),
+                None if !runs.is_empty() => {
+                    warn!(node = %req.hostname, "no comm address — cannot kill runs on removed node")
+                }
+                None => {}
+            }
+            // Not NotFound: that would send the agent straight back to re-register.
+            Err(register_node_rpc_status(
+                crate::cluster::deleted_agent_error(&req.hostname),
+            ))
         } else {
             Err(Status::not_found(format!(
                 "node {} not found — is the node registered?",
@@ -3122,11 +3599,16 @@ impl SlurmController for ControllerService {
             )));
         }
 
-        // Not allocated_nodes: a node that already reported (a victim in its grace)
-        // was freed and may belong to another job now.
-        let step_nodes =
-            resolve_step_nodes(&job.held_nodes(), req.num_nodes, &req.nodelist, &req.node)
-                .map_err(Status::invalid_argument)?;
+        // Not allocated_nodes: a node that already reported has finished its part
+        // of the job, and may already belong to another one.
+        let step_nodes = resolve_step_nodes(
+            &job.running_nodes(),
+            &job.finished_nodes(),
+            req.num_nodes,
+            &req.nodelist,
+            &req.node,
+        )
+        .map_err(Status::invalid_argument)?;
         self.cluster
             .validate_step_bindings(&job, &step_nodes)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
@@ -3239,9 +3721,57 @@ impl SlurmController for ControllerService {
             return Ok(Response::new(()));
         }
 
-        self.cluster
-            .record_step_complete(job_id, req.step_id, req.exit_code)
-            .map_err(|e| Status::internal(format!("failed to record step completion: {e}")))?;
+        // RunStep records dispatched steps itself; a client may only abandon one or close its PTY step.
+        if !req.cancelled && !step.pty {
+            return Err(Status::invalid_argument(format!(
+                "step {}.{} is recorded by the controller; a client may only cancel it",
+                job_id, req.step_id
+            )));
+        }
+
+        // Ending the step there may free a node the run kept for it, so its nodes, not
+        // the client, have to confirm it gone before the end is recorded.
+        let confirm_first = crate::cluster::keeps_nodes_for_steps(&job);
+        if !confirm_first {
+            self.cluster
+                .record_step_complete(job_id, req.step_id, req.exit_code, false, req.cancelled)
+                .map_err(|e| Status::internal(format!("failed to record step completion: {e}")))?;
+        }
+
+        // srun abandoning a step may have left an admitted retry running (or
+        // about to claim) on its nodes: stop it there too, not just in the
+        // controller's record.
+        if req.cancelled && !step.nodes.is_empty() {
+            crate::scheduler_loop::cancel_step_on_nodes(
+                &self.cluster,
+                job_id,
+                job.run_attempt,
+                req.step_id,
+                &step.nodes,
+                15,
+            )
+            .await;
+        }
+
+        let claim = confirm_first
+            .then(|| {
+                StepEndConfirmation::claim(&self.cluster, job_id, job.run_attempt, req.step_id)
+            })
+            .flatten();
+        if let Some(claim) = claim {
+            let kill_wait = crate::scheduler_loop::graceful_kill_wait_secs(
+                &self.cluster.config().scheduler,
+                &job,
+            );
+            tokio::spawn(record_step_end_once_gone(
+                claim,
+                step,
+                job.spec.user.clone(),
+                std::time::Duration::from_secs(u64::from(kill_wait)),
+                req.exit_code,
+                req.cancelled,
+            ));
+        }
 
         Ok(Response::new(()))
     }
@@ -3323,8 +3853,9 @@ impl SlurmController for ControllerService {
 
         let preempt_mode = spur_core::partition::parse_preempt_mode(&req.preempt_mode)
             .map_err(Status::invalid_argument)?;
+        let limits = create_request_limits(&req)?;
 
-        let partition = spur_core::partition::Partition {
+        let mut partition = spur_core::partition::Partition {
             name: req.name,
             state,
             is_default: req.is_default,
@@ -3345,8 +3876,10 @@ impl SlurmController for ControllerService {
             preempt_mode,
             preempt_exempt_time: req.preempt_exempt_time,
             grace_time: req.grace_time,
+            qos: Some(req.qos).filter(|q| !q.is_empty()),
             ..Default::default()
         };
+        limits.apply_to(&mut partition);
 
         self.cluster
             .create_partition(partition)
@@ -3380,6 +3913,7 @@ impl SlurmController for ControllerService {
             ),
         );
 
+        let limits = update_request_limits(&req);
         let state = req
             .state
             .map(|s| match s.to_uppercase().as_str() {
@@ -3462,6 +3996,8 @@ impl SlurmController for ControllerService {
                     req.preempt_exempt_time.map(Some)
                 },
                 grace_time,
+                limits,
+                req.qos.map(|q| Some(q).filter(|q| !q.is_empty())),
             )
             .map_err(partition_rpc_status)?;
 
@@ -3495,9 +4031,21 @@ impl SlurmController for ControllerService {
 
         self.require_admin(&request, "reconfigure")?;
 
-        self.cluster
-            .reconfigure()
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let cluster = self.cluster.clone();
+        tokio::task::spawn_blocking(move || cluster.reconfigure())
+            .await
+            .map_err(|error| Status::internal(format!("reconfigure task failed: {error}")))?
+            .map_err(
+                |e| match e.downcast_ref::<crate::cluster::NodeInventoryError>() {
+                    Some(crate::cluster::NodeInventoryError::Invalid(_)) => {
+                        Status::invalid_argument(e.to_string())
+                    }
+                    Some(crate::cluster::NodeInventoryError::Refused(_)) => {
+                        Status::failed_precondition(e.to_string())
+                    }
+                    None => Status::internal(e.to_string()),
+                },
+            )?;
 
         Ok(Response::new(()))
     }
@@ -3526,6 +4074,7 @@ impl SlurmController for ControllerService {
                     &req.accounts,
                     &req.users,
                     &req.flags,
+                    &req.partition,
                 ),
             )
             .asserted_actor(&req.user),
@@ -3642,6 +4191,7 @@ impl SlurmController for ControllerService {
                 flags: r.flags.display_csv(),
                 state: r.state_label(now).into(),
                 owner: r.owner.clone(),
+                partition: r.partition.clone().unwrap_or_default(),
             })
             .collect();
         Ok(Response::new(ListReservationsResponse {
@@ -3694,10 +4244,10 @@ impl SlurmController for ControllerService {
             )));
         }
 
-        // Not allocated_nodes: a node that already reported (a victim in its grace)
-        // was freed and may belong to another job now.
+        // Not allocated_nodes: a node that already reported has finished its part
+        // of the job, and may already belong to another one.
         let node_name =
-            job.held_nodes().into_iter().next().ok_or_else(|| {
+            job.running_nodes().into_iter().next().ok_or_else(|| {
                 Status::internal(format!("job {} has no allocated nodes", job_id))
             })?;
 
@@ -3769,10 +4319,10 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        // Not allocated_nodes: a node that already reported (a victim in its grace)
-        // was freed and may belong to another job now.
-        let held_nodes = job.held_nodes();
-        if held_nodes.is_empty() {
+        // Not allocated_nodes: a node that already reported has finished its part
+        // of the job, and may already belong to another one.
+        let running_nodes = job.running_nodes();
+        if running_nodes.is_empty() {
             return Err(Status::failed_precondition(format!(
                 "job {} has no allocated nodes — is the allocation still active?",
                 job_id
@@ -3789,13 +4339,20 @@ impl SlurmController for ControllerService {
             })?;
 
         if step.state.is_terminal() {
-            return replay_completed_step(&self.cluster, &job, &step)
+            return settle_terminal_step(&self.cluster, &job, &step)
                 .await
                 .map(Response::new);
         }
 
-        validate_step_nodes_for_run(job_id, req.step_id, step.state, &step.nodes, &held_nodes)
-            .map_err(Status::failed_precondition)?;
+        validate_step_nodes_for_run(
+            job_id,
+            req.step_id,
+            step.state,
+            &step.nodes,
+            &running_nodes,
+            &job.finished_nodes(),
+        )
+        .map_err(Status::failed_precondition)?;
         self.cluster
             .validate_step_bindings(&job, &step.nodes)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
@@ -3848,6 +4405,25 @@ impl SlurmController for ControllerService {
                             continue;
                         }
                     };
+                    if step_takes_own_share(req.resources.as_ref())
+                        && !node.supports(spur_core::node::CAP_STEP_RESOURCES)
+                    {
+                        let message = if matches!(
+                            node.source,
+                            spur_core::node::NodeSource::Kubernetes { .. }
+                        ) {
+                            format!(
+                                "typed steps (-c, --mem*, --cpus-per-gpu, --gpus*) are not \
+                                 supported on Kubernetes-backed node {node_name}"
+                            )
+                        } else {
+                            format!(
+                                "this step asks for its own CPU, memory or GPU share, which \
+                                 spurd on {node_name} cannot enforce: upgrade spurd on {node_name}"
+                            )
+                        };
+                        return Err(Status::failed_precondition(message));
+                    }
                     dispatches.push(NodeDispatch {
                         node_name,
                         agent_addr,
@@ -3865,72 +4441,189 @@ impl SlurmController for ControllerService {
             )));
         }
 
-        let pmix_peers = if mpi == MPI_PMIX {
-            Some(
-                spur_core::mpi::PmixStepPeers::from_participants(
-                    dispatches
-                        .iter()
-                        .map(|dispatch| dispatch.node_tasks.node_index)
-                        .collect(),
-                    |idx| {
-                        let name = step.nodes.get(idx as usize)?;
-                        self.cluster
-                            .get_node(name)
-                            .and_then(|n| n.comm_addr().map(str::to_string))
-                    },
-                )
-                .map_err(Status::failed_precondition)?,
+        // Two-phase dispatch: a typed, non-overlap step claims its share on every
+        // node first, so a busy node waits rather than leaving a sibling running.
+        let step_claim_targets: Vec<step_claims::ClaimTarget> = dispatches
+            .iter()
+            .map(|d| step_claims::ClaimTarget {
+                node_name: d.node_name.clone(),
+                agent_addr: d.agent_addr.clone(),
+                tasks_on_node: d.node_tasks.tasks_on_node,
+            })
+            .collect();
+        let mut claimed_nodes: Vec<String> = Vec::new();
+        // Gates both running the claim phase below and releasing afterward:
+        // an untyped or overlap step never claims, so it must never release.
+        let claim_phase_ran = step_takes_own_share(req.resources.as_ref()) && !req.overlap;
+        // Releases every target if this future is dropped (e.g. srun killed)
+        // before the claims are handed to the RunCommand dispatch below —
+        // backstops the explicit releases on every return path in between.
+        let mut claim_release_guard: Option<step_claims::StepClaimReleaseGuard> = None;
+        if claim_phase_ran {
+            claim_release_guard = Some(step_claims::StepClaimReleaseGuard::new(
+                step_claim_targets.clone(),
+                job_id,
+                job.run_attempt,
+                step_id,
+            ));
+            let claim_request = ClaimStepRequest {
+                job_id,
+                step_id,
+                run_attempt: job.run_attempt,
+                num_tasks: 0,
+                nodelist: step.nodes.join(","),
+                resources: req.resources.clone(),
+                execution_credential: req.execution_credential.clone(),
+                release: false,
+                // Outlasts the claim phase plus the PMIx prepare, each bounded by the deadline.
+                ttl_secs: crate::scheduler_loop::dispatch_deadline(&self.cluster).map_or(0, |d| {
+                    d.as_secs()
+                        .saturating_mul(2)
+                        .saturating_add(30)
+                        .min(u32::MAX.into()) as u32
+                }),
+            };
+            match step_claims::claim_on_nodes(
+                &step_claim_targets,
+                claim_request,
+                crate::scheduler_loop::dispatch_deadline(&self.cluster),
             )
-        } else {
-            None
-        };
-        let needs_pmix_prepare = pmix_peers.as_ref().is_some_and(|peers| {
-            step_needs_pmix_prepare(
-                peers.num_nodes,
-                job.spec.mpi.as_deref(),
-                job.allocated_nodes.len() as u32,
-                job.spec.script.as_deref(),
-            )
-        });
+            .await
+            {
+                step_claims::ClaimVerdict::Busy { message } => {
+                    step_claims::release_on_nodes(
+                        &step_claim_targets,
+                        job_id,
+                        job.run_attempt,
+                        step_id,
+                    )
+                    .await;
+                    if let Some(guard) = claim_release_guard.as_mut() {
+                        guard.disarm();
+                    }
+                    if !req.wait_if_busy {
+                        if let Err(e) = self
+                            .cluster
+                            .record_step_complete(job_id, step_id, 0, false, true)
+                        {
+                            warn!(job_id, step_id, error = %e, "failed to record step completion");
+                        }
+                    }
+                    return Err(spur_proto::step_share_busy(message));
+                }
+                step_claims::ClaimVerdict::Refused { failures } => {
+                    step_claims::release_on_nodes(
+                        &step_claim_targets,
+                        job_id,
+                        job.run_attempt,
+                        step_id,
+                    )
+                    .await;
+                    if let Some(guard) = claim_release_guard.as_mut() {
+                        guard.disarm();
+                    }
+                    let failure_codes: Vec<Code> = failures.iter().map(|s| s.code()).collect();
+                    let messages: Vec<String> =
+                        failures.iter().map(|s| s.message().to_string()).collect();
+                    return finish_failed_step(
+                        &self.cluster,
+                        job_id,
+                        step_id,
+                        &[],
+                        &failure_codes,
+                        &messages,
+                        1,
+                        false,
+                        String::new(),
+                        format!("srun step dispatch errors:\n{}\n", messages.join("\n")),
+                        req.resources.as_ref(),
+                    );
+                }
+                step_claims::ClaimVerdict::Claimed(nodes) => {
+                    claimed_nodes = nodes;
+                }
+            }
+        }
+
         let run_attempt = job.run_attempt;
         let step_nodelist = step.nodes.join(",");
 
-        let dispatch_pmix_plans: Vec<Option<spur_proto::proto::PmixLaunchPlan>> =
-            if let Some(peers) = pmix_peers.as_ref() {
-                dispatches
-                    .iter()
-                    .map(|node_dispatch| {
-                        let local = spur_core::mpi::pmix_local_dispatch_for_step(
-                            peers,
-                            node_dispatch.node_tasks.node_index,
-                            job_id,
-                            step.step_id,
-                            step_num_tasks,
-                            node_dispatch.node_tasks.task_offset,
-                            node_dispatch.node_tasks.tasks_on_node,
-                            pmix_tmpdir.clone(),
-                            uid,
-                            gid,
-                            modex_connect_timeout_secs,
-                            modex_fence_timeout_secs,
-                            modex_verify_timeout_secs,
-                        )
-                        .map_err(Status::failed_precondition)?;
-                        spur_core::mpi::build_validated_pmix_plan_proto(mpi.as_str(), local)
-                            .map_err(Status::failed_precondition)?
-                            .ok_or_else(|| {
-                                Status::failed_precondition("job is not configured for PMIx")
-                            })
-                            .map(Some)
-                    })
-                    .collect::<Result<Vec<_>, Status>>()?
+        // Everything from here through PMIx prepare can fail after the claim
+        // phase above already holds `claimed_nodes` on the agents; any error
+        // must release them before returning, or they sit until their TTL.
+        let pmix_setup: Result<
+            (
+                bool,
+                Vec<Option<spur_proto::proto::PmixLaunchPlan>>,
+                Option<pmix_dispatch::PmixPreparedReleaseGuard>,
+            ),
+            Status,
+        > = async {
+            let pmix_peers = if mpi == MPI_PMIX {
+                Some(
+                    spur_core::mpi::PmixStepPeers::from_participants(
+                        dispatches
+                            .iter()
+                            .map(|dispatch| dispatch.node_tasks.node_index)
+                            .collect(),
+                        |idx| {
+                            let name = step.nodes.get(idx as usize)?;
+                            self.cluster
+                                .get_node(name)
+                                .and_then(|n| n.comm_addr().map(str::to_string))
+                        },
+                    )
+                    .map_err(Status::failed_precondition)?,
+                )
             } else {
-                vec![None; dispatches.len()]
+                None
             };
+            let needs_pmix_prepare = pmix_peers.as_ref().is_some_and(|peers| {
+                step_needs_pmix_prepare(
+                    peers.num_nodes,
+                    job.spec.mpi.as_deref(),
+                    job.allocated_nodes.len() as u32,
+                    job.script_placement(),
+                )
+            });
 
-        let mut pmix_prepare_guard = None;
+            let dispatch_pmix_plans: Vec<Option<spur_proto::proto::PmixLaunchPlan>> =
+                if let Some(peers) = pmix_peers.as_ref() {
+                    dispatches
+                        .iter()
+                        .map(|node_dispatch| {
+                            let local = spur_core::mpi::pmix_local_dispatch_for_step(
+                                peers,
+                                node_dispatch.node_tasks.node_index,
+                                job_id,
+                                step.step_id,
+                                step_num_tasks,
+                                node_dispatch.node_tasks.task_offset,
+                                node_dispatch.node_tasks.tasks_on_node,
+                                pmix_tmpdir.clone(),
+                                uid,
+                                gid,
+                                modex_connect_timeout_secs,
+                                modex_fence_timeout_secs,
+                                modex_verify_timeout_secs,
+                            )
+                            .map_err(Status::failed_precondition)?;
+                            spur_core::mpi::build_validated_pmix_plan_proto(mpi.as_str(), local)
+                                .map_err(Status::failed_precondition)?
+                                .ok_or_else(|| {
+                                    Status::failed_precondition("job is not configured for PMIx")
+                                })
+                                .map(Some)
+                        })
+                        .collect::<Result<Vec<_>, Status>>()?
+                } else {
+                    vec![None; dispatches.len()]
+                };
 
-        if needs_pmix_prepare {
+            if !needs_pmix_prepare {
+                return Ok((needs_pmix_prepare, dispatch_pmix_plans, None));
+            }
+
             if let Some(detail) = pmix_dispatch::multi_node_pmix_unsupported(
                 dispatches.iter().filter_map(|dispatch| {
                     self.cluster
@@ -3972,12 +4665,69 @@ impl SlurmController for ControllerService {
                 )));
             }
             let addrs: Vec<String> = dispatches.iter().map(|d| d.agent_addr.clone()).collect();
-            pmix_prepare_guard = Some(pmix_dispatch::PmixPreparedReleaseGuard::new(job_id, addrs));
+            Ok((
+                needs_pmix_prepare,
+                dispatch_pmix_plans,
+                Some(pmix_dispatch::PmixPreparedReleaseGuard::new(job_id, addrs)),
+            ))
+        }
+        .await;
+
+        let (needs_pmix_prepare, dispatch_pmix_plans, mut pmix_prepare_guard) = match pmix_setup {
+            Ok(v) => v,
+            Err(e) => {
+                if claim_phase_ran {
+                    step_claims::release_on_nodes(
+                        &step_claim_targets,
+                        job_id,
+                        job.run_attempt,
+                        step_id,
+                    )
+                    .await;
+                    if let Some(guard) = claim_release_guard.as_mut() {
+                        guard.disarm();
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        // A cancelled or otherwise-ended step must not dispatch once every
+        // node has claimed — release the claims and replay the step's
+        // already-settled outcome instead of starting it.
+        if let Some(settled) = self
+            .cluster
+            .get_step(job_id, step_id)
+            .filter(|s| s.state.is_terminal())
+        {
+            if claim_phase_ran {
+                step_claims::release_on_nodes(
+                    &step_claim_targets,
+                    job_id,
+                    job.run_attempt,
+                    step_id,
+                )
+                .await;
+                if let Some(guard) = claim_release_guard.as_mut() {
+                    guard.disarm();
+                }
+            }
+            return settle_terminal_step(&self.cluster, &job, &settled)
+                .await
+                .map(Response::new);
+        }
+
+        // Claims are handed to the RunCommand dispatch below (each agent
+        // consumes its own via `claimed`); a drop past this point must not
+        // re-release what RunCommand now owns.
+        if let Some(guard) = claim_release_guard.as_mut() {
+            guard.disarm();
         }
 
         let mut set = tokio::task::JoinSet::new();
         for (dispatch, pmix_plan) in dispatches.iter().zip(dispatch_pmix_plans) {
             let node_name = dispatch.node_name.clone();
+            let claimed = claimed_nodes.contains(&dispatch.node_name);
             let agent_addr = dispatch.agent_addr.clone();
             let node_tasks = dispatch.node_tasks.clone();
             let command = command.clone();
@@ -3985,9 +4735,11 @@ impl SlurmController for ControllerService {
             let environment = environment.clone();
             let step_mpi = mpi.clone();
             let container = step_container.clone();
+            let resources = req.resources.clone();
             let step_nodelist = step_nodelist.clone();
             let step_user = job.spec.user.clone();
             let execution_credential = req.execution_credential.clone();
+            let overlap = req.overlap;
             set.spawn(async move {
                 let mut agent = crate::agent_client::connect(agent_addr.clone())
                     .await
@@ -4014,6 +4766,9 @@ impl SlurmController for ControllerService {
                         container,
                         nodelist: step_nodelist.clone(),
                         execution_credential: execution_credential.clone(),
+                        resources,
+                        overlap,
+                        claimed,
                     })
                     .await;
 
@@ -4030,10 +4785,15 @@ impl SlurmController for ControllerService {
                         reawait_step(&agent_addr, job_id, run_attempt, step_id, &step_user).await?
                     }
                     Err(error) => {
-                        return Err(Status::internal(format!(
-                            "run_command on {} failed: {}",
-                            node_name, error
-                        )))
+                        let message =
+                            format!("run_command on {} failed: {}", node_name, error.message());
+                        // Status::new drops metadata, so the busy marker must be
+                        // reapplied rather than just carried on the rewrapped error.
+                        return Err(if spur_proto::is_step_share_busy(&error) {
+                            spur_proto::step_share_busy(message)
+                        } else {
+                            Status::new(error.code(), message)
+                        });
                     }
                 };
 
@@ -4041,6 +4801,9 @@ impl SlurmController for ControllerService {
             });
         }
 
+        let mut failure_codes = Vec::new();
+        let mut busy_refusals = Vec::new();
+        let mut oom_killed = false;
         let mut max_exit = 0i32;
         let mut stdout = String::new();
         let mut stderr = String::new();
@@ -4051,6 +4814,7 @@ impl SlurmController for ControllerService {
         while let Some(result) = set.join_next().await {
             match result {
                 Ok(Ok((node_name, agent_resp))) => {
+                    oom_killed |= agent_resp.oom_killed;
                     max_exit = max_exit.max(agent_resp.exit_code);
                     stdout.push_str(&agent_resp.stdout);
                     stderr.push_str(&agent_resp.stderr);
@@ -4058,9 +4822,14 @@ impl SlurmController for ControllerService {
                 }
                 Ok(Err(e)) => {
                     warn!(job_id, step_id, error = %e, "step dispatch failed on one node");
-                    dispatch_errors.push(e.to_string());
+                    let busy = spur_proto::is_step_share_busy(&e);
+                    failure_codes.push(e.code());
+                    busy_refusals.push(busy);
+                    dispatch_errors.push(e.message().to_string());
                     max_exit = max_exit.max(1);
-                    if !step_abort_sent {
+                    // A busy node started nothing; cancelling it would tombstone
+                    // the launch acceptance the retry needs.
+                    if !busy && !step_abort_sent {
                         step_abort_sent = true;
                         crate::scheduler_loop::cancel_step_on_nodes(
                             &self.cluster,
@@ -4075,6 +4844,8 @@ impl SlurmController for ControllerService {
                 }
                 Err(e) => {
                     warn!(job_id, step_id, error = %e, "step dispatch task panicked");
+                    failure_codes.push(Code::Internal);
+                    busy_refusals.push(false);
                     dispatch_errors.push(format!("step dispatch task panicked: {e}"));
                     max_exit = max_exit.max(1);
                     if !step_abort_sent {
@@ -4109,22 +4880,50 @@ impl SlurmController for ControllerService {
             pmix_dispatch::release_pmix_on_agents(&addrs, job_id).await;
         }
 
-        if let Err(e) = self.cluster.record_step_complete(job_id, step_id, max_exit) {
-            warn!(
+        // Every node refused busy: the step never ran anywhere, so it stays
+        // runnable for srun's retry rather than completing as failed.
+        let busy_everywhere = ran_nodes.is_empty()
+            && !busy_refusals.is_empty()
+            && busy_refusals.iter().all(|busy| *busy);
+        if busy_everywhere {
+            if !req.wait_if_busy {
+                if let Err(e) = self
+                    .cluster
+                    .record_step_complete(job_id, step_id, 0, false, true)
+                {
+                    warn!(job_id, step_id, error = %e, "failed to record step completion");
+                }
+            }
+            return Err(spur_proto::step_share_busy(dispatch_errors.join("; ")));
+        }
+        // A node that refused busy started nothing, but another node may have
+        // started (or refused for an unrelated reason): the step as a whole
+        // cannot continue, so stop it where it did claim or run.
+        if !step_abort_sent && busy_refusals.iter().any(|busy| *busy) {
+            crate::scheduler_loop::cancel_step_on_nodes(
+                &self.cluster,
                 job_id,
+                run_attempt,
                 step_id,
-                error = %e,
-                "failed to record step completion"
-            );
+                &step_node_names,
+                15,
+            )
+            .await;
         }
 
-        Ok(Response::new(RunStepResponse {
-            exit_code: max_exit,
+        finish_failed_step(
+            &self.cluster,
+            job_id,
+            step_id,
+            &ran_nodes,
+            &failure_codes,
+            &dispatch_errors,
+            max_exit,
+            oom_killed,
             stdout,
             stderr,
-            node: ran_nodes.join(","),
-            warnings: Vec::new(),
-        }))
+            req.resources.as_ref(),
+        )
     }
 
     // -- Native cluster (k0s) lifecycle. Leader-gated; record intent in the
@@ -4140,6 +4939,7 @@ impl SlurmController for ControllerService {
         let mut req = request.into_inner();
         Self::authoritative_user(&mut req.caller, __identity.as_ref());
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster up")?;
+        self.require_k0s_reconcile("k0s cluster up")?;
         let state = self.cluster.k0s_state();
         let nodes = self.cluster.get_nodes();
         let assigned = nodes.iter().any(|n| n.k0s_role.is_some());
@@ -4276,6 +5076,7 @@ impl SlurmController for ControllerService {
             .asserted_actor(&req.caller),
         );
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster add-nodes")?;
+        self.require_k0s_reconcile("k0s cluster add-nodes")?;
 
         let state = self.cluster.k0s_state();
         // Online add only makes sense on a running cluster.
@@ -4480,6 +5281,16 @@ impl SlurmController for ControllerService {
         let mut req = request.into_inner();
         Self::authoritative_user(&mut req.caller, __identity.as_ref());
         self.require_k0s_admin(__identity.as_ref(), &req.caller, "k0s cluster down")?;
+        // With no role assigned, recording `Down` is the whole teardown, so a cluster left in
+        // `provisioning` by a controller without the loop can still be cleared.
+        let role_held = self
+            .cluster
+            .get_nodes()
+            .iter()
+            .any(|n| n.k0s_role.is_some());
+        if role_held {
+            self.require_k0s_reconcile("k0s cluster down")?;
+        }
         self.cluster
             .set_k0s_phase(
                 spur_core::k0s::K0sPhase::Down,
@@ -4606,7 +5417,7 @@ pub fn build_service(
     raft_handle: Arc<RaftHandle>,
     rpc_stats: Arc<RpcStatsCollector>,
     sched_stats: Arc<SchedStatsCollector>,
-    control_plane_replicas: u32,
+    startup_cluster: &spur_core::config::ClusterConfig,
     jwt_key: String,
     bearer: &spur_core::auth::BearerAuth,
 ) -> ControllerService {
@@ -4636,7 +5447,8 @@ pub fn build_service(
         leader_proxy,
         rpc_stats,
         sched_stats,
-        control_plane_replicas,
+        control_plane_replicas: startup_cluster.control_plane_replicas,
+        k0s_reconcile_running: startup_cluster.enabled,
         jwt_key,
         node_identity_key_configured,
         incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -4837,6 +5649,7 @@ fn container_spec_from_job_spec(spec: &spur_core::job::JobSpec) -> Option<Contai
         env: spec.container_env.clone(),
         entrypoint: spec.container_entrypoint.clone().unwrap_or_default(),
         remap_root: spec.container_remap_root,
+        auth_socket: spec.container_auth_socket,
     })
 }
 
@@ -4857,14 +5670,25 @@ fn resolve_step_container(
                 env.extend(step.env);
                 step.env = env;
             }
+            step.auth_socket |= job_spec.container_auth_socket;
             Some(step)
         }
         None => container_spec_from_job_spec(job_spec),
     }
 }
 
+/// Why a step cannot use `node`: it already ended its part of the job, or never had one.
+fn unavailable_step_node(node: &str, finished: &[String]) -> String {
+    if finished.iter().any(|n| n == node) {
+        format!("node {node} already finished its part of this job")
+    } else {
+        format!("node {node} is not allocated to this job")
+    }
+}
+
 fn resolve_step_nodes(
     allocated: &[String],
+    finished: &[String],
     requested_count: u32,
     requested_list: &str,
     legacy_node: &str,
@@ -4887,7 +5711,7 @@ fn resolve_step_nodes(
                 ));
             }
             if !allocated.contains(node) {
-                return Err(format!("node {node} is not allocated to this job"));
+                return Err(unavailable_step_node(node, finished));
             }
         }
         if requested_count > 0 && requested_count as usize != requested.len() {
@@ -4900,7 +5724,7 @@ fn resolve_step_nodes(
     }
 
     if !legacy_node.is_empty() {
-        let node = select_step_node(allocated, legacy_node)?;
+        let node = select_step_node(allocated, finished, legacy_node)?;
         return Ok(vec![node.to_string()]);
     }
 
@@ -4923,6 +5747,7 @@ fn validate_step_nodes_for_run(
     state: spur_core::step::StepState,
     step_nodes: &[String],
     held: &[String],
+    finished: &[String],
 ) -> Result<(), String> {
     if state != spur_core::step::StepState::Running {
         return Err(format!(
@@ -4934,6 +5759,9 @@ fn validate_step_nodes_for_run(
         return Err(format!("step {job_id}.{step_id} has no nodes"));
     }
     for node in step_nodes {
+        if finished.contains(node) {
+            return Err(unavailable_step_node(node, finished));
+        }
         if !held.contains(node) {
             return Err(format!(
                 "step node {node} is not in the job's current allocation"
@@ -4970,7 +5798,11 @@ fn map_step_plan_to_nodes(
     }
 }
 
-fn select_step_node<'a>(allocated: &'a [String], requested: &str) -> Result<&'a str, String> {
+fn select_step_node<'a>(
+    allocated: &'a [String],
+    finished: &[String],
+    requested: &str,
+) -> Result<&'a str, String> {
     if requested.is_empty() {
         return allocated
             .first()
@@ -4981,10 +5813,65 @@ fn select_step_node<'a>(allocated: &'a [String], requested: &str) -> Result<&'a 
         .iter()
         .find(|n| n.as_str() == requested)
         .map(String::as_str)
-        .ok_or_else(|| format!("node {requested} is not allocated to this job"))
+        .ok_or_else(|| unavailable_step_node(requested, finished))
 }
 
 // ---- Proto conversion helpers ----
+
+/// Whether a step asks for its own share instead of sharing the job's.
+fn step_takes_own_share(resources: Option<&spur_proto::proto::StepResources>) -> bool {
+    resources.is_some_and(spur_core::step_shape::takes_own_share)
+}
+
+/// The agents' verdict when every node refused the step with the same one, so
+/// srun can retry a busy share or show a bad request as is. Transport failures
+/// stay folded into the step's output: the CLI would retry those against the
+/// controller and re-dispatch the step.
+fn refused_everywhere(ran_nodes: &[String], failure_codes: &[Code]) -> Option<Code> {
+    let first = *failure_codes.first()?;
+    let verdict = matches!(
+        first,
+        Code::ResourceExhausted | Code::InvalidArgument | Code::FailedPrecondition
+    );
+    (verdict && ran_nodes.is_empty() && failure_codes.iter().all(|c| *c == first)).then_some(first)
+}
+
+/// Shared tail for `run_step`'s claim and run phases: records the step's completion
+/// and returns the agents' uniform refusal, if any, else the output collected so far.
+/// Only a typed step enforces its own share, so only a typed step's refusal
+/// is worth surfacing as `Err` instead of folding into the step's exit code.
+#[allow(clippy::too_many_arguments)]
+fn finish_failed_step(
+    cluster: &Arc<ClusterManager>,
+    job_id: u32,
+    step_id: u32,
+    ran_nodes: &[String],
+    failure_codes: &[Code],
+    dispatch_errors: &[String],
+    max_exit: i32,
+    oom_killed: bool,
+    stdout: String,
+    stderr: String,
+    resources: Option<&spur_proto::proto::StepResources>,
+) -> Result<Response<RunStepResponse>, Status> {
+    let refused = step_takes_own_share(resources)
+        .then(|| refused_everywhere(ran_nodes, failure_codes))
+        .flatten();
+    if let Err(e) = cluster.record_step_complete(job_id, step_id, max_exit, oom_killed, false) {
+        warn!(job_id, step_id, error = %e, "failed to record step completion");
+    }
+    if let Some(code) = refused {
+        return Err(Status::new(code, dispatch_errors.join("; ")));
+    }
+    Ok(Response::new(RunStepResponse {
+        exit_code: max_exit,
+        stdout,
+        stderr,
+        node: ran_nodes.join(","),
+        warnings: Vec::new(),
+        oom_killed,
+    }))
+}
 
 fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
     let mut gres = spec.gres;
@@ -4995,8 +5882,11 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
     let gpus = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus);
     let gpus_per_node = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_node);
     let gpus_per_task = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_task);
+    let script_placement =
+        ScriptPlacement::from_wire(&spec.script_placement).map_err(Status::invalid_argument)?;
 
     let job_spec = spur_core::job::JobSpec {
+        submitted_at: None,
         name: spec.name,
         partition: if spec.partition.is_empty() {
             None
@@ -5025,6 +5915,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
             None
         },
         cpus_per_task: spec.cpus_per_task.max(1),
+        cpus_per_task_unset: spec.cpus_per_task == 0,
         memory_per_node_mb: if spec.memory_per_node_mb > 0 {
             Some(spec.memory_per_node_mb)
         } else {
@@ -5035,6 +5926,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         } else {
             None
         },
+        memory_per_gpu_mb: (spec.memory_per_gpu_mb > 0).then_some(spec.memory_per_gpu_mb),
         gres,
         gpus,
         gpus_per_node,
@@ -5171,6 +6063,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
             Some(spec.container_entrypoint)
         },
         container_remap_root: spec.container_remap_root,
+        container_auth_socket: spec.container_auth_socket,
         burst_buffer: if spec.burst_buffer.is_empty() {
             None
         } else {
@@ -5207,6 +6100,8 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         pty: spec.pty,
         submit_line: sanitize_submit_line(&spec.submit_line),
         client_keepalive: spec.client_keepalive,
+        cpus_per_gpu: spec.cpus_per_gpu,
+        script_placement,
     };
 
     // GPU demand is validated in `Cluster::submit_job` after node-count
@@ -5217,26 +6112,12 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
 
 fn proto_to_resource_set(r: spur_proto::proto::ResourceSet) -> spur_core::resource::ResourceSet {
     // Backfill so no stable_id==0 from a legacy/mixed-version agent reaches accounting.
+    #[allow(deprecated)]
+    let legacy_gpus = r.gpus;
     let mut rs = spur_core::resource::ResourceSet {
         cpus: r.cpus,
         memory_mb: r.memory_mb,
-        gpus: r
-            .gpus
-            .into_iter()
-            .map(|g| spur_core::resource::GpuResource {
-                device_id: g.device_id,
-                gpu_type: g.gpu_type,
-                memory_mb: g.memory_mb,
-                peer_gpus: g.peer_gpus,
-                link_type: match g.link_type {
-                    1 => spur_core::resource::GpuLinkType::XGMI,
-                    2 => spur_core::resource::GpuLinkType::NVLink,
-                    _ => spur_core::resource::GpuLinkType::PCIe,
-                },
-                topology: g.topology.map(spur_core::device_topology::from_proto),
-                stable_id: g.stable_id,
-            })
-            .collect(),
+        devices: spur_core::device::devices_from_proto(r.devices, legacy_gpus),
         generic: r.generic,
         generation: r.generation,
         fabric_binding_version: r.fabric_binding_version,
@@ -5347,7 +6228,14 @@ fn assoc_mgr_user_filter(scope: &spur_core::rbac::ReadScope, requested: &str) ->
 fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
     use spur_core::hostlist;
 
+    // A reservation's nodes and placement stay provisional until the run starts.
+    let run_started = job.start_time.is_some();
     JobInfo {
+        preemption_usage: Some(crate::metrics_proto::preemption_usage_to_proto(
+            &job.preemption_usage,
+        )),
+        cpus_per_gpu: job.spec.cpus_per_gpu,
+        alloc_cpus: None,
         gpu_bindings: job
             .per_node_alloc
             .iter()
@@ -5373,15 +6261,13 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
         user: job.spec.user.clone(),
         uid: job.spec.uid,
         partition: job.spec.partition.clone().unwrap_or_default(),
+        effective_partition: job.effective_partition.clone().unwrap_or_default(),
         account: job.spec.account.clone().unwrap_or_default(),
         state: job.state.to_proto_i32(),
         state_reason: job.state_reason(),
         submit_time: Some(datetime_to_proto(job.submit_time)),
         start_time: job.start_time.map(datetime_to_proto),
-        end_time: job
-            .end_time
-            .or(job.preempt_grace().map(|p| p.deadline))
-            .map(datetime_to_proto),
+        end_time: job.reported_end_time().map(datetime_to_proto),
         preempt_time: job
             .preempt_grace()
             .map(|p| datetime_to_proto(p.signaled_at)),
@@ -5448,6 +6334,11 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
         min_memory_node_mb: min_memory_requested_mb(&job.spec),
         min_memory_is_per_cpu: job.spec.memory_per_node_mb.is_none()
             && job.spec.memory_per_cpu_mb.is_some(),
+        mem_per_tres: job
+            .spec
+            .memory_per_gpu_mb
+            .map(|mb| format!("gpu:{mb}"))
+            .unwrap_or_default(),
         idle_fill: job.idle_fill,
         end_reason: String::new(),
         end_reason_detail: String::new(),
@@ -5482,14 +6373,24 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
             .requeue_count
             .saturating_add(job.preempt_requeue_count)
             .saturating_add(job.user_requeue_count),
-        // srun and salloc synthesize a script too, so its presence alone does not
-        // mean the batch submission Slurm's flag denotes.
-        batch_flag: job.spec.script.is_some() && !job.spec.srun_job && !job.spec.interactive,
+        batch_flag: job.spec.is_batch(),
         exclusive: job.spec.exclusive,
         // Filled by annotate_jobs_with_planned_reservations: the scheduler's
         // plan lives on the cluster, not the job record.
         planned_start_time: None,
         sched_nodelist: String::new(),
+        batch_host: job
+            .allocated_nodes
+            .first()
+            .filter(|_| run_started && job.spec.is_batch())
+            .cloned()
+            .unwrap_or_default(),
+        script_placement: ScriptPlacement::to_wire(job.spec.script_placement),
+        resolved_script_placement: if run_started {
+            job.script_placement().to_string()
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -5538,7 +6439,9 @@ fn tasks_per_node(spec: &spur_core::job::JobSpec) -> u64 {
 }
 
 fn min_cpus_per_node(spec: &spur_core::job::JobSpec) -> u64 {
-    tasks_per_node(spec).saturating_mul(u64::from(spec.cpus_per_task.max(1)))
+    let tasks = u32::try_from(tasks_per_node(spec)).unwrap_or(u32::MAX);
+    let gpus = u32::try_from(spur_core::partition_limits::even_node_gpus(spec)).unwrap_or(u32::MAX);
+    u64::from(spec.cpus_on_node(tasks, gpus).max(1))
 }
 
 /// The memory floor as requested. A `--mem-per-cpu` job reports the per-CPU
@@ -5549,27 +6452,22 @@ fn min_memory_requested_mb(spec: &spur_core::job::JobSpec) -> u64 {
         .unwrap_or(0)
 }
 
-/// Total per-node memory the job implies, for the TRES roll-up.
-fn min_memory_per_node_mb(spec: &spur_core::job::JobSpec) -> u64 {
-    if let Some(mb) = spec.memory_per_node_mb {
-        return mb;
-    }
-    spec.memory_per_cpu_mb
-        .map(|per_cpu| per_cpu.saturating_mul(min_cpus_per_node(spec)))
-        .unwrap_or(0)
-}
-
 /// Slurm-style requested TRES summary. `billing` is omitted: Spur has no TRES
 /// billing weights, and emitting a made-up value would misreport usage.
 fn requested_tres(spec: &spur_core::job::JobSpec) -> String {
     let nodes = u64::from(spec.num_nodes.max(1));
     // The CPU total is the job's real ask, not the per-node minimum scaled up:
     // an uneven split (-N2 -n7) would otherwise round the total upward.
-    let cpu_total =
-        u64::from(spec.num_tasks.max(1)).saturating_mul(u64::from(spec.cpus_per_task.max(1)));
+    let cpu_total = spec.total_cpus().max(1);
     let mut parts = vec![format!("cpu={cpu_total}"), format!("node={nodes}")];
 
-    let mem_mb = min_memory_per_node_mb(spec).saturating_mul(nodes);
+    // Memory totals the real ask too: per-CPU memory over the CPU total, and
+    // per-GPU memory (which differs per node) over the GPU total.
+    let mem_mb = match (spec.memory_per_node_mb, spec.memory_per_cpu_mb) {
+        (Some(per_node), _) => per_node.saturating_mul(nodes),
+        (None, Some(per_cpu)) => per_cpu.saturating_mul(cpu_total),
+        (None, None) => spur_core::job::effective_memory_mb(spec, nodes as u32),
+    };
     if mem_mb > 0 {
         parts.insert(1, format!("mem={mem_mb}M"));
     }
@@ -5711,6 +6609,32 @@ fn cap_names(caps: Vec<spur_core::accounting::Cap>, scope: AssocMgrScope) -> Vec
         .collect()
 }
 
+/// The GPU-reserved CPU list and the cores each GPU reserves (one GPU's
+/// count: every GPU gets the same number or the layout fails).
+fn reserved_display(node: &spur_core::node::Node) -> (String, u32) {
+    let Some(layout) = node.core_layout.as_ref() else {
+        return (String::new(), 0);
+    };
+    let mut all: Vec<u32> = layout
+        .gpu_reserved
+        .iter()
+        .flat_map(|g| g.cpus.iter().copied())
+        .collect();
+    all.sort_unstable();
+    let per_gpu = match (
+        layout.gpu_reserved.first(),
+        &node.detected_resources.topology,
+    ) {
+        (Some(first), Some(topology)) => topology
+            .cores
+            .iter()
+            .filter(|c| c.cpus.iter().any(|cpu| first.cpus.contains(cpu)))
+            .count() as u32,
+        _ => 0,
+    };
+    (spur_core::cpu_topology::format_cpu_list(&all), per_gpu)
+}
+
 fn node_to_proto(node: &spur_core::node::Node) -> NodeInfo {
     // Core-spec display fields come from the CPU layout; the memory reservation
     // is shown for memory-only nodes too, which have no CPU layout.
@@ -5732,6 +6656,7 @@ fn node_to_proto(node: &spur_core::node::Node) -> NodeInfo {
         }
         _ => (String::new(), 0),
     };
+    let (reserved_cpus, restricted_cores_per_gpu) = reserved_display(node);
     let spec_mem_mb = node.spec_memory_mb;
     let layout_drain = node.layout_drain_reason();
     let state = if layout_drain.is_some() {
@@ -5776,6 +6701,24 @@ fn node_to_proto(node: &spur_core::node::Node) -> NodeInfo {
         core_spec_count: spec_core_count,
         mem_spec_mb: spec_mem_mb,
         cpu_tot: node.cpu_tot(),
+        not_responding: node.not_responding,
+        restricted_cores_per_gpu,
+        reserved_cpus,
+        socket_core_thread: node.socket_core_thread().map(|s| SocketCoreThread {
+            sockets: s.sockets,
+            cores_per_socket: s.cores_per_socket,
+            threads_per_core: s.threads_per_core,
+        }),
+        gpu_cpus: node
+            .gpu_cpus()
+            .into_iter()
+            .map(|g| GpuCpus {
+                stable_id: g.stable_id,
+                reserved_cpus: spur_core::cpu_topology::format_cpu_list(&g.reserved),
+                affinity_cpus: spur_core::cpu_topology::format_cpu_list(&g.affinity),
+            })
+            .collect(),
+        capabilities: node.capabilities.clone(),
     }
 }
 
@@ -5808,6 +6751,65 @@ fn partition_to_proto(part: &spur_core::partition::Partition) -> PartitionInfo {
         priority_tier: part.priority_tier,
         preempt_exempt_time: part.preempt_exempt_time,
         grace_time: part.grace_time,
+        max_cpus_per_node: part
+            .max_tres_per_node
+            .get(spur_core::partition::TRES_CPU)
+            .map(|&cpus| u32::try_from(cpus).unwrap_or(u32::MAX)),
+        max_tres_per_node: part
+            .max_tres_per_node
+            .iter()
+            .map(|(key, limit)| (key.clone(), *limit))
+            .collect(),
+        max_mem_per_node: part.max_mem_per_node,
+        max_mem_per_cpu: part.max_mem_per_cpu,
+        def_mem_per_node: part.def_mem_per_node,
+        def_mem_per_cpu: part.def_mem_per_cpu,
+        def_mem_per_gpu: part.def_mem_per_gpu,
+        qos: part.qos.clone().unwrap_or_default(),
+        def_cpu_per_gpu: part.def_cpu_per_gpu,
+    }
+}
+
+/// Resource caps and memory policy a partition is created with; the `max_cpus_per_node`
+/// alias with a `cpu` map key is rejected, as in `spur.conf`.
+fn create_request_limits(
+    req: &CreatePartitionRequest,
+) -> Result<spur_core::partition_limits::PartitionResourceLimits, Status> {
+    // 0 is how scontrol sends UNLIMITED, and it clears on update, so a 0 alias
+    // or memory knob reads as unset; only an explicit map entry of 0 forbids.
+    let set = |value: Option<u64>| value.filter(|v| *v != 0);
+    let max_tres_per_node = spur_core::partition_limits::fold_max_cpus_per_node(
+        req.max_tres_per_node.clone().into_iter().collect(),
+        req.max_cpus_per_node.filter(|cpus| *cpus != 0),
+    )
+    .map_err(Status::invalid_argument)?;
+    Ok(spur_core::partition_limits::PartitionResourceLimits {
+        max_tres_per_node,
+        max_mem_per_node: set(req.max_mem_per_node),
+        max_mem_per_cpu: set(req.max_mem_per_cpu),
+        def_mem_per_node: set(req.def_mem_per_node),
+        def_mem_per_cpu: set(req.def_mem_per_cpu),
+        def_mem_per_gpu: set(req.def_mem_per_gpu),
+        def_cpu_per_gpu: req.def_cpu_per_gpu.filter(|v| *v != 0),
+    })
+}
+
+/// Resource-limit changes an update asks for: a `max_cpus_per_node` or memory knob of 0
+/// clears it (proto contract); the map is replaced only when asked to.
+fn update_request_limits(
+    req: &UpdatePartitionRequest,
+) -> spur_core::partition_limits::PartitionLimitsUpdate {
+    let clearable = |value: Option<u64>| value.map(|v| (v != 0).then_some(v));
+    let replace_map = req.set_max_tres_per_node || !req.max_tres_per_node.is_empty();
+    spur_core::partition_limits::PartitionLimitsUpdate {
+        max_tres_per_node: replace_map.then(|| req.max_tres_per_node.clone().into_iter().collect()),
+        max_cpus_per_node: req.max_cpus_per_node.map(|v| (v != 0).then_some(v)),
+        max_mem_per_node: clearable(req.max_mem_per_node),
+        max_mem_per_cpu: clearable(req.max_mem_per_cpu),
+        def_mem_per_node: clearable(req.def_mem_per_node),
+        def_mem_per_cpu: clearable(req.def_mem_per_cpu),
+        def_mem_per_gpu: clearable(req.def_mem_per_gpu),
+        def_cpu_per_gpu: req.def_cpu_per_gpu.map(|v| (v != 0).then_some(v)),
     }
 }
 
@@ -5842,41 +6844,20 @@ pub(crate) fn allocations_to_proto(
             .fabric_binding
             .as_ref()
             .map(spur_core::fabric_binding::to_proto),
+        reserved_cpus: r.reserved_cpus,
     }
 }
 
 pub(crate) fn resource_to_proto(
     r: &spur_core::resource::ResourceSet,
 ) -> spur_proto::proto::ResourceSet {
+    let (devices, legacy_gpus) = spur_core::device::devices_to_proto(&r.devices);
+    #[allow(deprecated)]
     spur_proto::proto::ResourceSet {
         cpus: r.cpus,
         memory_mb: r.memory_mb,
-        gpus: r
-            .gpus
-            .iter()
-            .map(|g| spur_proto::proto::GpuResource {
-                device_id: g.device_id,
-                gpu_type: g.gpu_type.clone(),
-                memory_mb: g.memory_mb,
-                peer_gpus: g.peer_gpus.clone(),
-                link_type: match g.link_type {
-                    spur_core::resource::GpuLinkType::XGMI => {
-                        spur_proto::proto::GpuLinkType::GpuLinkXgmi as i32
-                    }
-                    spur_core::resource::GpuLinkType::NVLink => {
-                        spur_proto::proto::GpuLinkType::GpuLinkNvlink as i32
-                    }
-                    spur_core::resource::GpuLinkType::PCIe => {
-                        spur_proto::proto::GpuLinkType::GpuLinkPcie as i32
-                    }
-                },
-                topology: g
-                    .topology
-                    .as_ref()
-                    .map(spur_core::device_topology::to_proto),
-                stable_id: g.stable_id,
-            })
-            .collect(),
+        gpus: legacy_gpus,
+        devices,
         generic: r.generic.clone(),
         generation: r.generation,
         fabric_binding_version: r.fabric_binding_version,
@@ -5999,6 +6980,7 @@ fn submit_rpc_status(err: crate::cluster::SubmitError) -> Status {
 fn register_node_rpc_status(err: crate::cluster::RegisterNodeError) -> Status {
     match err {
         crate::cluster::RegisterNodeError::PermissionDenied(m) => Status::permission_denied(m),
+        crate::cluster::RegisterNodeError::Deleted(m) => Status::failed_precondition(m),
         crate::cluster::RegisterNodeError::Internal(m) => Status::internal(m),
     }
 }
@@ -6048,6 +7030,7 @@ fn update_job_err_to_status(err: anyhow::Error) -> Status {
         Some(crate::cluster::JobUpdateRefusal::FailedPrecondition(m)) => {
             Status::failed_precondition(m)
         }
+        Some(crate::cluster::JobUpdateRefusal::PermissionDenied(m)) => Status::permission_denied(m),
         None => Status::internal(err.to_string()),
     }
 }
@@ -6099,8 +7082,8 @@ fn stragglers_after_report(
     use crate::cluster::NodeCompleteResult;
 
     match result {
-        NodeCompleteResult::Completing => step_launch_stragglers(job, None),
-        NodeCompleteResult::InGrace => step_launch_stragglers(job, Some(reporting_node)),
+        NodeCompleteResult::Completing => ended_run_stragglers(job, reporting_node, false),
+        NodeCompleteResult::InGrace => ended_run_stragglers(job, reporting_node, true),
         _ => Vec::new(),
     }
 }
@@ -6125,18 +7108,23 @@ fn remaining_nodes_stop(
     })
 }
 
-/// Nodes to stop once one of a job's nodes has reported, for a batch script that
-/// launches ranks with `srun`. With `primary_only`, only the batch script's node
-/// (the first allocated) counts: the others run a hold script that never reports.
-fn step_launch_stragglers(job: &spur_core::job::Job, primary_only: Option<&str>) -> Vec<String> {
-    let launches_steps = job
-        .spec
-        .script
-        .as_deref()
-        .is_some_and(batch_script_uses_step_launch);
-    let reporter_ended_the_job = primary_only
-        .is_none_or(|node| job.allocated_nodes.first().map(String::as_str) == Some(node));
-    if launches_steps && reporter_ended_the_job {
+/// Nodes to stop when `reporting_node`'s report ended the run, or retries the one that did, even a
+/// finished copy's node held for a step. A per-node run ends at its first failed or last copy; a
+/// batch-host one at any report, but in a grace only at the batch host's: the rest just hold.
+fn ended_run_stragglers(
+    job: &spur_core::job::Job,
+    reporting_node: &str,
+    in_grace: bool,
+) -> Vec<String> {
+    let ended = match job.script_placement() {
+        ResolvedPlacement::BatchHost => {
+            !in_grace || job.allocated_nodes.first().map(String::as_str) == Some(reporting_node)
+        }
+        ResolvedPlacement::AllNodes => {
+            job.all_nodes_completed() || job.first_failed_node.as_deref() == Some(reporting_node)
+        }
+    };
+    if ended {
         job.held_nodes()
     } else {
         Vec::new()
@@ -6228,6 +7216,7 @@ pub(crate) mod test_support {
             rpc_stats: Arc::new(RpcStatsCollector::new()),
             sched_stats: Arc::new(SchedStatsCollector::new("sched/backfill")),
             control_plane_replicas: 1,
+            k0s_reconcile_running: false,
             jwt_key: String::new(),
             node_identity_key_configured: false,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -6492,19 +7481,19 @@ mod tests {
     }
 
     #[test]
-    fn resource_set_proto_round_trip_preserves_stable_id_generation_and_topology() {
-        use spur_core::resource::{GpuLinkType, GpuResource, ResourceSet};
+    fn resource_set_proto_round_trip_preserves_stable_id_generation_topology_and_affinity() {
+        use spur_core::device::Device;
+        use spur_core::resource::ResourceSet;
         let rs = ResourceSet {
             fabric_binding_version: 0,
             block_file_revision: None,
             cpus: 8,
             memory_mb: 1024,
-            gpus: vec![GpuResource {
-                device_id: 1,
-                gpu_type: "mi300x".into(),
-                memory_mb: 196_608,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::XGMI,
+            devices: vec![Device {
+                gres_name: "gpu".into(),
+                device_type: "mi300x".into(),
+                stable_id: 129,
+                index: 1,
                 topology: Some(spur_core::resource::DeviceTopology {
                     pci_bdf: Some("0001:04:00.0".into()),
                     fabric: Some(spur_core::device_topology::FabricObservation {
@@ -6515,7 +7504,8 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                stable_id: 129,
+                numa_node: Some(1),
+                affinity_cpus: vec![64, 65, 192, 193],
             }],
             generic: Default::default(),
             generation: 42,
@@ -6523,8 +7513,8 @@ mod tests {
         };
         let back = proto_to_resource_set(resource_to_proto(&rs));
         assert_eq!(back.generation, 42);
-        assert_eq!(back.gpus[0].stable_id, 129);
-        assert_eq!(back.gpus[0].device_id, 1);
+        assert_eq!(back.devices[0].stable_id, 129);
+        assert_eq!(back.devices[0].index, 1);
         assert_eq!(back, rs);
     }
 
@@ -6755,6 +7745,55 @@ mod tests {
         let eff = resolve_step_container(Some(step), &job).expect("effective container");
         assert_eq!(eff.env.get("A").map(String::as_str), Some("parent"));
         assert_eq!(eff.env.get("B").map(String::as_str), Some("step"));
+    }
+
+    #[test]
+    fn resolve_step_container_carries_the_jobs_auth_socket_grant() {
+        let mut job = owned_job("u", "/w");
+        job.container_image = Some("parent.sqsh".into());
+        job.container_auth_socket = true;
+        assert!(
+            resolve_step_container(None, &job)
+                .expect("inherit")
+                .auth_socket
+        );
+        let step = ContainerSpec {
+            image: "step.sqsh".into(),
+            ..Default::default()
+        };
+        assert!(
+            resolve_step_container(Some(step), &job)
+                .expect("override")
+                .auth_socket,
+            "a step image inherits the socket the job was granted"
+        );
+        job.container_auth_socket = false;
+        assert!(
+            !resolve_step_container(None, &job)
+                .expect("inherit")
+                .auth_socket
+        );
+    }
+
+    #[test]
+    fn a_step_image_inherits_the_auth_socket_grant_of_an_allocation_without_an_image() {
+        let mut job = owned_job("u", "/w");
+        job.container_auth_socket = true;
+        let step = ContainerSpec {
+            image: "step.sqsh".into(),
+            ..Default::default()
+        };
+        assert!(
+            resolve_step_container(Some(step.clone()), &job)
+                .expect("override")
+                .auth_socket
+        );
+        job.container_auth_socket = false;
+        assert!(
+            !resolve_step_container(Some(step), &job)
+                .expect("override")
+                .auth_socket
+        );
     }
 
     #[test]
@@ -7229,6 +8268,8 @@ mod tests {
             memory_mb: 0,
             devices: std::collections::HashMap::new(),
             generation: 0,
+            reserved_cpus: 0,
+            layout_fingerprint: 0,
         };
         let mut per_node = std::collections::HashMap::new();
         per_node.insert("n1".to_string(), res.clone());
@@ -7325,6 +8366,8 @@ mod tests {
             memory_mb: 0,
             devices: std::collections::HashMap::new(),
             generation: 0,
+            reserved_cpus: 0,
+            layout_fingerprint: 0,
         };
         let mut per_node = std::collections::HashMap::new();
         per_node.insert("n1".to_string(), res.clone());
@@ -7420,7 +8463,12 @@ mod tests {
             JobState::Pending,
             JobState::Cancelled,
         ));
-        apply(&WalOperation::EvictTerminalJobs { job_ids: vec![20] });
+        apply(&WalOperation::EvictTerminalJobs {
+            preemption_release: None,
+            before: None,
+            at: None,
+            job_ids: vec![20],
+        });
 
         assert_eq!(job_state(&cluster, 20), None, "eviction drops the record");
         let issued = cluster.peek_next_job_id();
@@ -7523,6 +8571,43 @@ mod tests {
         );
     }
 
+    /// What an agent still holds of an active run on a node the run gave back is
+    /// reclaimable; on a node the run still charges, a finished copy's included, it is not.
+    #[tokio::test]
+    async fn is_reclaimable_follows_whether_the_active_run_still_holds_the_node() {
+        use crate::raft::StateMachineApply;
+        use spur_core::wal::WalOperation;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cluster =
+            Arc::new(crate::cluster::ClusterManager::new(test_slurm_config(), dir.path()).unwrap());
+        place(&cluster, 60, &["n1", "n2", "n3"], 1);
+        cluster.apply_operation(&WalOperation::job_state_change(
+            60,
+            JobState::Pending,
+            JobState::Running,
+        ));
+        let copy_exit = |node: &str, exit_code| WalOperation::JobCopyExited {
+            job_id: 60,
+            node_name: node.into(),
+            exit_code,
+            signal: 0,
+            run_attempt: 1,
+            at: None,
+        };
+
+        cluster.apply_operation(&copy_exit("n1", 0));
+        assert!(!is_reclaimable(&cluster, "n1", &report_run(60, 1)));
+
+        cluster.apply_operation(&copy_exit("n2", 3));
+        assert!(is_reclaimable(&cluster, "n1", &report_run(60, 1)));
+        assert!(is_reclaimable(&cluster, "n2", &report_run(60, 1)));
+        assert!(
+            !is_reclaimable(&cluster, "n3", &report_run(60, 1)),
+            "its copy is still being stopped"
+        );
+    }
+
     /// A hold naming an older run leaves the newer run's reservation in place,
     /// so the node being launched on must not be told to release it.
     #[tokio::test]
@@ -7557,6 +8642,7 @@ mod tests {
         let mut per_node = std::collections::HashMap::new();
         per_node.insert("n1".to_string(), res.clone());
         apply(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 52,
             nodes: vec!["n1".into()],
             resources: res,
@@ -7564,7 +8650,10 @@ mod tests {
             srun_step_dispatch: false,
             run_attempt: 2,
             idle_fill: false,
+            resolved_placement: None,
             at: None,
+            effective_partition: None,
+            memory_adjustment: None,
         });
         apply(&WalOperation::JobPriorityChange {
             job_id: 52,
@@ -7621,6 +8710,7 @@ mod tests {
             let res = spur_core::resource::ResourceAllocations::with_scalar(1, 0);
             let per_node_alloc = std::collections::HashMap::from([("n1".to_string(), res.clone())]);
             apply(&WalOperation::JobStart {
+                preemption_observation: None,
                 job_id: 60,
                 nodes: vec!["n1".into()],
                 resources: res,
@@ -7628,7 +8718,10 @@ mod tests {
                 srun_step_dispatch: false,
                 run_attempt,
                 idle_fill: false,
+                resolved_placement: None,
                 at: None,
+                effective_partition: None,
+                memory_adjustment: None,
             });
             apply(&WalOperation::job_state_change(
                 60,
@@ -7720,6 +8813,8 @@ mod tests {
             memory_mb: 0,
             devices: std::collections::HashMap::new(),
             generation: 0,
+            reserved_cpus: 0,
+            layout_fingerprint: 0,
         };
         let mut per_node = std::collections::HashMap::new();
         per_node.insert("n2".to_string(), res.clone());
@@ -8019,6 +9114,7 @@ mod tests {
             apply(&WalOperation::JobPreemptSignaled {
                 job_id,
                 pending: PreemptPending {
+                    preemption_claim: None,
                     signaled_at,
                     deadline: signaled_at + chrono::Duration::seconds(60),
                     preempted_by: 99,
@@ -8037,6 +9133,7 @@ mod tests {
                 at: Some(signaled_at),
             });
             apply(&WalOperation::JobPreemptCancel {
+                preemption_claim: None,
                 job_id,
                 preempted_by: Some(99),
                 preempt_qos: None,
@@ -8097,6 +9194,8 @@ mod tests {
             memory_mb: 0,
             devices: std::collections::HashMap::new(),
             generation: 0,
+            reserved_cpus: 0,
+            layout_fingerprint: 0,
         };
         let mut per_node = std::collections::HashMap::new();
         per_node.insert("n1".to_string(), res.clone());
@@ -8158,6 +9257,7 @@ mod tests {
             });
         }
         cluster.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: id,
             nodes: nodes.iter().map(|n| n.to_string()).collect(),
             resources: res,
@@ -8165,6 +9265,9 @@ mod tests {
             srun_step_dispatch: false,
             run_attempt,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
     }
@@ -8383,7 +9486,11 @@ mod tests {
             "cluster_name = \"test\"\n[auth]\nplugin = \"jwt\"\njwt_key = \"new-secret\"\n",
         )
         .unwrap();
-        cluster.reconfigure().unwrap();
+        let reloading = cluster.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
 
         // The live config reflects the new key (proving reconfigure did swap
         // config)...
@@ -8427,14 +9534,44 @@ mod tests {
         test_service_with(dir, step_test_config()).await
     }
 
+    fn k0s_test_config() -> spur_core::config::SlurmConfig {
+        let mut config = step_test_config();
+        config.cluster.enabled = true;
+        config
+    }
+
+    /// A controller started with `[cluster] enabled`, so its k0s reconcile loop runs.
+    async fn k0s_test_service(dir: &tempfile::TempDir) -> ControllerService {
+        test_service_with(dir, k0s_test_config()).await
+    }
+
     /// `test_service` with an explicit config, so a test can exercise a config-gated code path
     /// (e.g. `[cluster] allow_admin_kubeconfig`).
     async fn test_service_with(
         dir: &tempfile::TempDir,
         config: spur_core::config::SlurmConfig,
     ) -> ControllerService {
+        test_service_with_config_path(dir, config, None).await
+    }
+
+    async fn test_service_with_config_path(
+        dir: &tempfile::TempDir,
+        config: spur_core::config::SlurmConfig,
+        config_path: Option<std::path::PathBuf>,
+    ) -> ControllerService {
         use crate::cluster::ClusterManager;
-        let cluster = std::sync::Arc::new(ClusterManager::new(config, dir.path()).unwrap());
+        let cluster = std::sync::Arc::new(
+            ClusterManager::new_with_config_path(config, dir.path(), config_path).unwrap(),
+        );
+        test_service_over(dir, cluster).await
+    }
+
+    /// `test_service_with` over a caller-built `ClusterManager`, e.g. one given a config path so
+    /// the test can `reconfigure` it.
+    async fn test_service_over(
+        dir: &tempfile::TempDir,
+        cluster: std::sync::Arc<crate::cluster::ClusterManager>,
+    ) -> ControllerService {
         let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), cluster.clone())
             .await
             .unwrap();
@@ -8450,6 +9587,7 @@ mod tests {
         // key/mode pairing that the config it was built from would never produce.
         let jwt_key = resolve_startup_jwt_key(&cluster.config()).expect("resolve signing key");
         let node_identity_key_configured = cluster.config().auth.has_jwt_key();
+        let k0s_reconcile_running = cluster.config().cluster.enabled;
         ControllerService {
             cluster,
             raft: raft.clone(),
@@ -8458,12 +9596,58 @@ mod tests {
             rpc_stats: std::sync::Arc::new(RpcStatsCollector::new()),
             sched_stats: std::sync::Arc::new(SchedStatsCollector::new("backfill")),
             control_plane_replicas: 1,
+            k0s_reconcile_running,
             jwt_key,
             node_identity_key_configured,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
             auth_audience: String::new(),
             auth_epoch: 0,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preemption_diagnostics_report_cluster_totals_and_reset_preserves_totals() {
+        use crate::raft::StateMachineApply;
+        for category in ["jobs", "usage"] {
+            let dir = tempfile::tempdir().expect("temporary state");
+            let mut config = step_test_config();
+            config.auth.private_data = test_support::test_slurm_config_private(&[category])
+                .auth
+                .private_data;
+            let service = test_service_with(&dir, config).await;
+            service.cluster.restore_from_snapshot(br#"{"jobs":[],"nodes":[],"reservations":[],"steps":[],"license_pool":{},"preemption_usage":{"cluster":{"used":2}}}"#).expect("usage fixture");
+            let mut request = Request::new(());
+            request
+                .extensions_mut()
+                .insert(test_support::viewer("alice", false));
+            let stats = service
+                .get_sched_stats(request)
+                .await
+                .expect("stats")
+                .into_inner();
+            assert_eq!(stats.preemption_usage.expect("totals").used, 2);
+            let mut reset = Request::new(());
+            reset
+                .extensions_mut()
+                .insert(test_support::viewer("admin", true));
+            service.reset_diag_stats(reset).await.expect("reset");
+            assert_eq!(service.cluster.preemption_usage().used, 2);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ping_advertises_step_resources() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let resp = svc.ping(Request::new(())).await.unwrap().into_inner();
+        assert_eq!(
+            resp.capabilities,
+            vec![
+                spur_core::node::CAP_STEP_RESOURCES.to_string(),
+                spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
+                spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
+            ]
+        );
     }
 
     // Ping carries the configured cluster name so `scontrol show config` can
@@ -8534,6 +9718,9 @@ mod tests {
 
     type CancelLog = Arc<std::sync::Mutex<Vec<AgentCancelJobRequest>>>;
     type ExecLog = Arc<std::sync::Mutex<Vec<spur_proto::proto::ExecInJobRequest>>>;
+    type CommandLog = Arc<std::sync::Mutex<Vec<spur_proto::proto::RunCommandRequest>>>;
+    type StepCancelLog = Arc<std::sync::Mutex<Vec<spur_proto::proto::CancelStepRequest>>>;
+    type ClaimLog = Arc<std::sync::Mutex<Vec<spur_proto::proto::ClaimStepRequest>>>;
 
     struct ProbeAgent {
         active: bool,
@@ -8543,6 +9730,30 @@ mod tests {
         cancelled: Option<CancelLog>,
         /// Execs this agent was sent, for tests that assert on them.
         execs: Option<ExecLog>,
+        /// Step commands this agent was sent, and what it answers them with.
+        commands: Option<CommandLog>,
+        command_response: Option<Result<spur_proto::proto::RunCommandResponse, Status>>,
+        /// `CancelStep` requests this agent was sent, for tests that assert a
+        /// busy refusal sends none.
+        step_cancels: Option<StepCancelLog>,
+        /// `ClaimStep` requests this agent was sent.
+        claims: Option<ClaimLog>,
+        /// What `claim_step` answers with; defaults to `Ok(())` when `None`.
+        claim_response: Option<Result<(), Status>>,
+        /// Runs synchronously inside `claim_step`, before `claim_response` is
+        /// returned — for a test simulating the step ending while claiming.
+        on_claim: Option<Arc<dyn Fn() + Send + Sync>>,
+        /// Blocks `run_command` until this agent's `cancel_step` is called —
+        /// for a test racing a sibling node's lost claim against this node's
+        /// dispatch.
+        block_on_cancel: Option<Arc<tokio::sync::Notify>>,
+        /// Blocks a non-release `claim_step` until notified — for a test
+        /// that drops the `run_step` future mid-claim.
+        block_on_claim: Option<Arc<tokio::sync::Notify>>,
+        /// Notified once this agent answers a release (`release: true`)
+        /// `claim_step` call — for a test synchronizing on the guard's
+        /// spawned release RPC instead of polling.
+        release_seen: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[tonic::async_trait]
@@ -8645,15 +9856,54 @@ mod tests {
         }
         async fn run_command(
             &self,
-            _request: Request<spur_proto::proto::RunCommandRequest>,
+            request: Request<spur_proto::proto::RunCommandRequest>,
         ) -> Result<Response<spur_proto::proto::RunCommandResponse>, Status> {
-            Err(Status::unimplemented("not used in tests"))
+            if let Some(log) = &self.commands {
+                log.lock().expect("command log").push(request.into_inner());
+            }
+            if let Some(notify) = &self.block_on_cancel {
+                notify.notified().await;
+            }
+            match &self.command_response {
+                Some(response) => response.clone().map(Response::new),
+                None => Err(Status::unimplemented("not used in tests")),
+            }
         }
         async fn cancel_step(
             &self,
-            _request: Request<spur_proto::proto::CancelStepRequest>,
+            request: Request<spur_proto::proto::CancelStepRequest>,
         ) -> Result<Response<()>, Status> {
+            if let Some(log) = &self.step_cancels {
+                log.lock().unwrap().push(request.into_inner());
+            }
+            if let Some(notify) = &self.block_on_cancel {
+                notify.notify_one();
+            }
             Ok(Response::new(()))
+        }
+        async fn claim_step(
+            &self,
+            request: Request<spur_proto::proto::ClaimStepRequest>,
+        ) -> Result<Response<()>, Status> {
+            let req = request.into_inner();
+            let is_release = req.release;
+            if let Some(log) = &self.claims {
+                log.lock().unwrap().push(req);
+            }
+            if let Some(hook) = &self.on_claim {
+                hook();
+            }
+            if is_release {
+                if let Some(notify) = &self.release_seen {
+                    notify.notify_one();
+                }
+            } else if let Some(notify) = &self.block_on_claim {
+                notify.notified().await;
+            }
+            match &self.claim_response {
+                Some(response) => response.clone().map(Response::new),
+                None => Ok(Response::new(())),
+            }
         }
         async fn register_job_allocation(
             &self,
@@ -8739,6 +9989,15 @@ mod tests {
             step_started: None,
             cancelled: None,
             execs: None,
+            commands: None,
+            command_response: None,
+            step_cancels: None,
+            claims: None,
+            claim_response: None,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
         })
         .await
     }
@@ -8752,6 +10011,15 @@ mod tests {
             step_started: None,
             cancelled: Some(cancelled.clone()),
             execs: None,
+            commands: None,
+            command_response: None,
+            step_cancels: None,
+            claims: None,
+            claim_response: None,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
         })
         .await;
         (addr, cancelled)
@@ -8766,6 +10034,15 @@ mod tests {
             step_started: None,
             cancelled: None,
             execs: Some(execs.clone()),
+            commands: None,
+            command_response: None,
+            step_cancels: None,
+            claims: None,
+            claim_response: None,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
         })
         .await;
         (addr, execs)
@@ -8784,6 +10061,541 @@ mod tests {
         addr
     }
 
+    /// A controller stub that answers `Ping` with a configurable capability
+    /// list and refuses every other RPC; a stand-in for "the leader" when only
+    /// its advertised capabilities matter to the test.
+    struct ProbeController {
+        capabilities: Vec<String>,
+        /// Set from inside `ping` when the request arrives already marked
+        /// forwarded, so a test can confirm the probe used the loop-breaker.
+        forwarded_header_seen: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    #[tonic::async_trait]
+    impl spur_proto::proto::slurm_controller_server::SlurmController for ProbeController {
+        async fn submit_job(
+            &self,
+            _request: Request<SubmitJobRequest>,
+        ) -> Result<Response<SubmitJobResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_jobs(
+            &self,
+            _request: Request<GetJobsRequest>,
+        ) -> Result<Response<GetJobsResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_job(
+            &self,
+            _request: Request<GetJobRequest>,
+        ) -> Result<Response<JobInfo>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn cancel_job(
+            &self,
+            _request: Request<CancelJobRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn complete_job(
+            &self,
+            _request: Request<CompleteJobRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn job_keepalive(
+            &self,
+            _request: Request<JobKeepaliveRequest>,
+        ) -> Result<Response<JobKeepaliveResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn suspend_job(
+            &self,
+            _request: Request<SuspendJobRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn resume_job(
+            &self,
+            _request: Request<ResumeJobRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn update_job(
+            &self,
+            _request: Request<UpdateJobRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn requeue_job(
+            &self,
+            _request: Request<RequeueJobRequest>,
+        ) -> Result<Response<RequeueJobResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_nodes(
+            &self,
+            _request: Request<GetNodesRequest>,
+        ) -> Result<Response<GetNodesResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_fabric_topology(
+            &self,
+            _request: Request<()>,
+        ) -> Result<Response<GetFabricTopologyResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn validate_block_file(
+            &self,
+            _request: Request<ValidateBlockFileRequest>,
+        ) -> Result<Response<GetFabricTopologyResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_node(
+            &self,
+            _request: Request<GetNodeRequest>,
+        ) -> Result<Response<NodeInfo>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn update_node(
+            &self,
+            _request: Request<UpdateNodeRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn drain_node(
+            &self,
+            _request: Request<DrainNodeRequest>,
+        ) -> Result<Response<DrainNodeResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn deregister_node(
+            &self,
+            _request: Request<DeregisterNodeRequest>,
+        ) -> Result<Response<DeregisterNodeResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn deregister_agent(
+            &self,
+            _request: Request<DeregisterAgentRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_partitions(
+            &self,
+            _request: Request<GetPartitionsRequest>,
+        ) -> Result<Response<GetPartitionsResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_job_steps(
+            &self,
+            _request: Request<GetJobStepsRequest>,
+        ) -> Result<Response<GetJobStepsResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn create_job_step(
+            &self,
+            _request: Request<CreateJobStepRequest>,
+        ) -> Result<Response<CreateJobStepResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn complete_job_step(
+            &self,
+            _request: Request<CompleteJobStepRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn ping(&self, request: Request<()>) -> Result<Response<PingResponse>, Status> {
+            if let Some(seen) = &self.forwarded_header_seen {
+                seen.store(
+                    request.metadata().get(FORWARDED_HEADER).is_some(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            Ok(Response::new(PingResponse {
+                capabilities: self.capabilities.clone(),
+                ..Default::default()
+            }))
+        }
+        async fn get_job_metrics(
+            &self,
+            _request: Request<()>,
+        ) -> Result<Response<JobMetrics>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_node_metrics(
+            &self,
+            _request: Request<()>,
+        ) -> Result<Response<NodeMetrics>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_rpc_stats(&self, _request: Request<()>) -> Result<Response<RpcStats>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn reset_diag_stats(&self, _request: Request<()>) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_sched_stats(
+            &self,
+            _request: Request<()>,
+        ) -> Result<Response<SchedStats>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_assoc_mgr_info(
+            &self,
+            _request: Request<GetAssocMgrInfoRequest>,
+        ) -> Result<Response<GetAssocMgrInfoResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn register_agent(
+            &self,
+            _request: Request<RegisterAgentRequest>,
+        ) -> Result<Response<RegisterAgentResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn heartbeat(
+            &self,
+            _request: Request<HeartbeatRequest>,
+        ) -> Result<Response<HeartbeatResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn report_stepd_recovery(
+            &self,
+            _request: Request<StepdRecoveryRequest>,
+        ) -> Result<Response<StepdRecoveryResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn create_token(
+            &self,
+            _request: Request<CreateTokenRequest>,
+        ) -> Result<Response<CreateTokenResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn list_tokens(
+            &self,
+            _request: Request<ListTokensRequest>,
+        ) -> Result<Response<ListTokensResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn revoke_token(
+            &self,
+            _request: Request<RevokeTokenRequest>,
+        ) -> Result<Response<RevokeTokenResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn report_job_status(
+            &self,
+            _request: Request<ReportJobStatusRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn create_partition(
+            &self,
+            _request: Request<CreatePartitionRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn update_partition(
+            &self,
+            _request: Request<UpdatePartitionRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn delete_partition(
+            &self,
+            _request: Request<DeletePartitionRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn reconfigure(&self, _request: Request<()>) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn create_reservation(
+            &self,
+            _request: Request<CreateReservationRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn update_reservation(
+            &self,
+            _request: Request<UpdateReservationRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn delete_reservation(
+            &self,
+            _request: Request<DeleteReservationRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn list_reservations(
+            &self,
+            _request: Request<ListReservationsRequest>,
+        ) -> Result<Response<ListReservationsResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn exec_in_job(
+            &self,
+            _request: Request<ExecInJobRequest>,
+        ) -> Result<Response<ExecInJobResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn run_step(
+            &self,
+            _request: Request<RunStepRequest>,
+        ) -> Result<Response<RunStepResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn cluster_up(
+            &self,
+            _request: Request<ClusterUpRequest>,
+        ) -> Result<Response<ClusterUpResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn cluster_down(
+            &self,
+            _request: Request<ClusterDownRequest>,
+        ) -> Result<Response<ClusterDownResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn cluster_status(
+            &self,
+            _request: Request<ClusterStatusRequest>,
+        ) -> Result<Response<ClusterStatusResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn cluster_kubeconfig(
+            &self,
+            _request: Request<ClusterKubeconfigRequest>,
+        ) -> Result<Response<ClusterKubeconfigResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn cluster_add_nodes(
+            &self,
+            _request: Request<ClusterAddNodesRequest>,
+        ) -> Result<Response<ClusterAddNodesResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn cluster_remove_nodes(
+            &self,
+            _request: Request<ClusterRemoveNodesRequest>,
+        ) -> Result<Response<ClusterRemoveNodesResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+    }
+
+    async fn spawn_probe_controller_server(capabilities: Vec<String>) -> std::net::SocketAddr {
+        spawn_probe_controller_server_with(capabilities, None).await
+    }
+
+    async fn spawn_probe_controller_server_with(
+        capabilities: Vec<String>,
+        forwarded_header_seen: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> std::net::SocketAddr {
+        let incoming =
+            tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = incoming.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(spur_proto::controller_server(ProbeController {
+                    capabilities,
+                    forwarded_header_seen,
+                }))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        addr
+    }
+
+    /// A `ControllerService` whose single-node Raft is always its own, stable
+    /// leader (no peer exists to contest or destabilize it), with the
+    /// `LeaderProxy` pointed at `leader_addr` for that node id. Used to drive
+    /// `leader_capabilities()` directly against a real [`ProbeController`]
+    /// stub without depending on live multi-node election timing.
+    async fn service_with_leader_addr(
+        dir: &tempfile::TempDir,
+        leader_addr: std::net::SocketAddr,
+    ) -> ControllerService {
+        let mut svc = test_service(dir).await;
+        let mut client_addrs = BTreeMap::new();
+        client_addrs.insert(svc.raft.node_id, leader_addr.to_string());
+        svc.leader_proxy = LeaderProxy::new(svc.raft.clone(), client_addrs);
+        svc
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leader_capabilities_returns_whatever_the_leader_advertises() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub_addr =
+            spawn_probe_controller_server(vec![spur_core::node::CAP_STEP_RESOURCES.to_string()])
+                .await;
+        let svc = service_with_leader_addr(&dir, stub_addr).await;
+
+        let caps = svc.leader_capabilities().await.unwrap();
+        assert_eq!(caps, vec![spur_core::node::CAP_STEP_RESOURCES.to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leader_capabilities_marks_its_probe_as_already_forwarded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stub_addr = spawn_probe_controller_server_with(Vec::new(), Some(seen.clone())).await;
+        let svc = service_with_leader_addr(&dir, stub_addr).await;
+
+        svc.leader_capabilities().await.unwrap();
+        assert!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the leader-bound probe must carry the loop-breaker header, or a stale \
+             cached \"leader\" that has since lost the role would chase its own leader"
+        );
+    }
+
+    /// Fills a listener's one-connection accept backlog with two peers that are never
+    /// accepted, so the kernel silently drops the SYN for any further connect attempt
+    /// instead of answering or refusing it. This reproduces, deterministically and on
+    /// loopback only (no dependency on external network routing), the TCP-level hang
+    /// that `Endpoint::connect_timeout` exists to bound. The returned streams must be
+    /// held for the caller's whole test, or dropping them frees the backlog slot.
+    async fn backlog_saturated_addr() -> (std::net::SocketAddr, Vec<tokio::net::TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::mem::forget(listener); // never accept(): nothing ever drains the backlog
+
+        let mut fillers = Vec::new();
+        for _ in 0..2 {
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                fillers.push(stream);
+            }
+        }
+        (addr, fillers)
+    }
+
+    /// `service_with_leader_addr`, but the `RaftHandle` reports a `node_id` that
+    /// deliberately doesn't match the real elected leader, so `is_leader()` is false
+    /// and `ping_capabilities()` takes the leader-probe branch instead of answering
+    /// its own capabilities. A single-node test Raft always self-elects, so this is
+    /// the only way to exercise the follower path without a slower multi-node cluster.
+    /// `current_leader()` reads Raft metrics directly, not `node_id`, so forwarding
+    /// still resolves the real elected id.
+    async fn follower_service_with_leader_addr(
+        dir: &tempfile::TempDir,
+        leader_addr: std::net::SocketAddr,
+    ) -> ControllerService {
+        let mut svc = test_service(dir).await;
+        let elected_leader_id = svc.raft.node_id;
+        let mut client_addrs = BTreeMap::new();
+        client_addrs.insert(elected_leader_id, leader_addr.to_string());
+        let follower_raft = Arc::new(crate::raft::RaftHandle {
+            raft: svc.raft.raft.clone(),
+            node_id: elected_leader_id + 1,
+            peers: svc.raft.peers.clone(),
+            boot_epoch: svc.raft.boot_epoch,
+        });
+        svc.leader_proxy = LeaderProxy::new(follower_raft.clone(), client_addrs);
+        svc.raft = follower_raft;
+        svc
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leader_capabilities_is_bounded_when_the_leader_is_unreachable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (addr, _fillers) = backlog_saturated_addr().await;
+        let svc = follower_service_with_leader_addr(&dir, addr).await;
+
+        let bound =
+            std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
+        let started = std::time::Instant::now();
+        // The regression here is an unbounded hang, not a slow CI box, so the guard is
+        // generous relative to `bound`; only an actual hang trips it, not scheduling noise.
+        let err = tokio::time::timeout(bound * 10, svc.leader_capabilities())
+            .await
+            .expect("leader_capabilities() must not hang past its own probe bound")
+            .expect_err("an unreachable leader must not report capabilities");
+        assert!(
+            started.elapsed() < bound + std::time::Duration::from_secs(2),
+            "leader_capabilities() took {:?}, well past its {:?} bound (err: {err})",
+            started.elapsed(),
+            bound
+        );
+
+        let caps = svc.ping_capabilities(&Request::new(())).await;
+        assert!(
+            caps.is_empty(),
+            "ping must advertise no capabilities when the leader is unreachable"
+        );
+    }
+
+    #[test]
+    fn narrow_to_leader_capabilities_keeps_only_what_the_leader_also_has() {
+        let own = vec![
+            spur_core::node::CAP_STEP_RESOURCES.to_string(),
+            spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
+        ];
+        assert_eq!(
+            narrow_to_leader_capabilities(own.clone(), &[]),
+            Vec::<String>::new(),
+            "a leader stub lacking every capability narrows to none"
+        );
+        assert_eq!(
+            narrow_to_leader_capabilities(own.clone(), &own),
+            own,
+            "a leader with matching capabilities is advertised in full"
+        );
+        assert_eq!(
+            narrow_to_leader_capabilities(
+                own.clone(),
+                &[spur_core::node::CAP_STEP_RESOURCES.to_string()]
+            ),
+            vec![spur_core::node::CAP_STEP_RESOURCES.to_string()],
+            "only the overlap survives"
+        );
+    }
+
+    /// The write side already fails closed with no leader
+    /// (`submit_job_fails_when_no_leader_elected`); `Ping` still answers, but
+    /// with no capabilities rather than guessing.
+    #[tokio::test]
+    async fn ping_advertises_no_capabilities_without_a_leader() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cluster =
+            Arc::new(crate::cluster::ClusterManager::new(test_slurm_config(), dir.path()).unwrap());
+        let svc = no_leader_service(cluster, dir.path()).await;
+
+        let resp = svc.ping(Request::new(())).await.unwrap().into_inner();
+        assert!(resp.capabilities.is_empty());
+    }
+
+    /// A probe already marked forwarded (this controller's own leader-capability
+    /// query landing on a stale cached "leader" that has since lost the role)
+    /// must answer its own list rather than chasing a further leader — the same
+    /// loop-breaker `is_already_forwarded` uses for mutating RPCs.
+    #[tokio::test]
+    async fn ping_already_marked_forwarded_answers_its_own_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cluster =
+            Arc::new(crate::cluster::ClusterManager::new(test_slurm_config(), dir.path()).unwrap());
+        let svc = no_leader_service(cluster, dir.path()).await;
+
+        let mut req = Request::new(());
+        *req.metadata_mut() = ControllerService::forwarded_metadata();
+        let resp = svc.ping(req).await.unwrap().into_inner();
+        assert_eq!(
+            resp.capabilities,
+            vec![
+                spur_core::node::CAP_STEP_RESOURCES.to_string(),
+                spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
+                spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
+            ]
+        );
+    }
+
     /// A service under token admission, where registration makes a caller prove
     /// an identity rather than merely assert a hostname.
     async fn test_service_with_token_admission(dir: &tempfile::TempDir) -> ControllerService {
@@ -8792,6 +10604,213 @@ mod tests {
         config.auth.jwt_key = Some("test-node-identity-key".into());
         config.admission.mode = spur_core::config::AdmissionMode::Token;
         test_service_with(dir, config).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_agent_enforces_node_inventory_in_both_admission_modes() {
+        use spur_core::config::AdmissionMode;
+        for mode in [AdmissionMode::Open, AdmissionMode::Token] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut config = step_test_config();
+            config.admission.mode = mode.clone();
+            config.admission.node_names = Some(vec!["n1".into()]);
+            let svc = test_service_with(&dir, config).await;
+            let join_token = if mode == AdmissionMode::Token {
+                svc.cluster.create_token(None).unwrap().1
+            } else {
+                String::new()
+            };
+            let rejected = svc
+                .register_agent(Request::new(RegisterAgentRequest {
+                    hostname: "unlisted".into(),
+                    address: "unresolvable.invalid".into(),
+                    join_token: join_token.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.code(), tonic::Code::PermissionDenied);
+            assert!(rejected.message().contains("admission.node_names"));
+            if mode == AdmissionMode::Token {
+                for hostname in ["n1", "unlisted"] {
+                    let denied = svc
+                        .register_agent(Request::new(RegisterAgentRequest {
+                            hostname: hostname.into(),
+                            address: "127.0.0.1".into(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(denied.code(), tonic::Code::Unauthenticated, "{hostname}");
+                }
+            }
+            let response = svc
+                .register_agent(Request::new(RegisterAgentRequest {
+                    hostname: "n1".into(),
+                    address: "127.0.0.1".into(),
+                    join_token,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(response.accepted);
+            assert!(svc.cluster.get_node("n1").is_some());
+            assert!(svc.cluster.get_node("unlisted").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_node_names_registrations_run_off_the_runtime_thread() {
+        use spur_core::config::AdmissionMode;
+
+        for mode in [AdmissionMode::Open, AdmissionMode::Token] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut config = step_test_config();
+            config.admission.mode = mode.clone();
+            config.admission.node_names = Some(vec!["n[1-3]".into()]);
+            let svc = test_service_with(&dir, config).await;
+            let token = if mode == AdmissionMode::Token {
+                let cluster = svc.cluster.clone();
+                tokio::task::spawn_blocking(move || cluster.create_token(None).unwrap().1)
+                    .await
+                    .unwrap()
+            } else {
+                String::new()
+            };
+            let register = |hostname: &str| {
+                svc.register_agent(Request::new(RegisterAgentRequest {
+                    hostname: hostname.into(),
+                    address: "127.0.0.1".into(),
+                    join_token: token.clone(),
+                    ..Default::default()
+                }))
+            };
+            let (first, second, third) =
+                tokio::join!(register("n1"), register("n2"), register("n3"));
+
+            for response in [first, second, third] {
+                assert!(response.unwrap().into_inner().accepted);
+            }
+            assert_eq!(svc.cluster.get_nodes().len(), 3);
+            for name in ["n1", "n2", "n3"] {
+                assert!(svc.cluster.get_node(name).is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_node_names_reconfigures_run_off_the_runtime_thread() {
+        use spur_core::config::SlurmConfig;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("spur.conf");
+        let config_text = |names: &str| {
+            format!(
+                "cluster_name = 'test'\n[admission]\nnode_names = [{names}]\n\
+                 [[partitions]]\nname = 'default'\ndefault = true\nnodes = 'ALL'\n"
+            )
+        };
+        std::fs::write(&path, config_text("'n1', 'n2'")).unwrap();
+        let config = SlurmConfig::load_from_file(&path).unwrap();
+        let svc = test_service_with_config_path(&dir, config, Some(path.clone())).await;
+        for hostname in ["n1", "n2"] {
+            assert!(
+                svc.register_agent(Request::new(RegisterAgentRequest {
+                    hostname: hostname.into(),
+                    address: "127.0.0.1".into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .accepted
+            );
+        }
+
+        std::fs::write(&path, config_text("'n1'")).unwrap();
+        let (first, second, third) = tokio::join!(
+            svc.reconfigure(admin_request(())),
+            svc.reconfigure(admin_request(())),
+            svc.reconfigure(admin_request(())),
+        );
+        first.unwrap();
+        second.unwrap();
+        third.unwrap();
+        assert_eq!(svc.cluster.get_nodes().len(), 1);
+        assert!(svc.cluster.get_node("n1").is_some());
+        assert!(svc.cluster.get_node("n2").is_none());
+        assert!(svc.cluster.check_node_inventory("n2").is_err());
+        assert_eq!(
+            svc.cluster.config().admission.node_names,
+            Some(vec!["n1".into()])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_reports_node_names_refusals_as_failed_preconditions() {
+        use crate::raft::StateMachineApply;
+        use spur_core::config::SlurmConfig;
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::wal::WalOperation;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("spur.conf");
+        let config_text =
+            |names: &str| format!("cluster_name = 'test'\n[admission]\nnode_names = [{names}]\n");
+        std::fs::write(&path, config_text("'n1'")).unwrap();
+        let config = SlurmConfig::load_from_file(&path).unwrap();
+        let svc = test_service_with_config_path(&dir, config, Some(path.clone())).await;
+        svc.register_agent(Request::new(RegisterAgentRequest {
+            hostname: "n1".into(),
+            address: "127.0.0.1".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let apply = |op: &WalOperation| {
+            <crate::cluster::ClusterManager as StateMachineApply>::apply_operation(
+                svc.cluster.as_ref(),
+                op,
+            )
+        };
+        apply(&WalOperation::JobSubmit {
+            job_id: 42,
+            spec: Box::new(spur_core::job::JobSpec::default()),
+        });
+        assert!(
+            apply(&WalOperation::job_start(
+                42,
+                vec!["n1".into()],
+                ResourceAllocations::with_scalar(1, 100),
+                [("n1".into(), ResourceAllocations::with_scalar(1, 100))]
+                    .into_iter()
+                    .collect(),
+            ))
+            .job_started
+        );
+
+        std::fs::write(&path, config_text("")).unwrap();
+        let refused = svc.reconfigure(admin_request(())).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert!(refused.message().contains("job allocations"));
+
+        std::fs::write(&path, config_text("'node*'")).unwrap();
+        let invalid = svc.reconfigure(admin_request(())).await.unwrap_err();
+        assert_eq!(invalid.code(), tonic::Code::InvalidArgument, "{invalid:?}");
+        assert!(
+            invalid.message().contains("admission.node_names"),
+            "{invalid:?}"
+        );
+        assert!(svc.cluster.get_node("n1").is_some());
+        assert_eq!(
+            svc.cluster.config().admission.node_names,
+            Some(vec!["n1".into()])
+        );
     }
 
     // Open admission must not mint an identity for a caller-asserted hostname —
@@ -8833,6 +10852,291 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("node {name} never became visible");
+    }
+
+    fn agent_registration(instance: &str) -> Request<RegisterAgentRequest> {
+        Request::new(RegisterAgentRequest {
+            hostname: "n1".into(),
+            address: "127.0.0.1".into(),
+            port: 6818,
+            agent_instance: instance.into(),
+            ..Default::default()
+        })
+    }
+
+    async fn heartbeat_code(svc: &ControllerService, instance: &str) -> Code {
+        svc.heartbeat(Request::new(HeartbeatRequest {
+            hostname: "n1".into(),
+            agent_instance: instance.into(),
+            ..Default::default()
+        }))
+        .await
+        .map_or_else(|status| status.code(), |_| Code::Ok)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleted_node_answers_its_running_spurd_without_a_reregister_hint() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        svc.register_agent(agent_registration("first"))
+            .await
+            .expect("first registration");
+        await_registered_node(&svc, "n1").await;
+        svc.cluster
+            .remove_node("n1", false, None)
+            .expect("delete n1");
+
+        assert_eq!(
+            heartbeat_code(&svc, "first").await,
+            Code::FailedPrecondition
+        );
+        assert_eq!(heartbeat_code(&svc, "second").await, Code::NotFound);
+        assert_eq!(heartbeat_code(&svc, "").await, Code::NotFound);
+        let refused = svc
+            .register_agent(agent_registration("first"))
+            .await
+            .expect_err("the deleted spurd stays out");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert!(svc.cluster.get_node("n1").is_none());
+
+        svc.register_agent(agent_registration("second"))
+            .await
+            .expect("a restarted spurd is admitted");
+        assert_eq!(heartbeat_code(&svc, "second").await, Code::Ok);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forced_removal_cancels_the_run_on_the_removed_node() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, n1_cancelled) = spawn_cancel_recording_agent().await;
+        let (n2, n2_cancelled) = spawn_cancel_recording_agent().await;
+        let job_id = running_two_node_job(&svc, "srun ./train\n", n1.port(), n2.port()).await;
+        let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+
+        svc.deregister_node(Request::new(spur_proto::proto::DeregisterNodeRequest {
+            name: "n1".into(),
+            force: true,
+            reason: String::new(),
+        }))
+        .await
+        .expect("forced removal");
+
+        wait_for_cancel(&n1_cancelled, job_id).await;
+        wait_for_cancel(&n2_cancelled, job_id).await;
+        assert_eq!(n1_cancelled.lock().unwrap()[0].run_attempt, run_attempt);
+        assert_eq!(n2_cancelled.lock().unwrap()[0].run_attempt, run_attempt);
+        assert!(svc.cluster.get_node("n1").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleted_spurd_heartbeat_kills_the_runs_it_still_reports() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (agent, cancelled) = spawn_cancel_recording_agent().await;
+        svc.register_agent(Request::new(RegisterAgentRequest {
+            hostname: "n1".into(),
+            address: "127.0.0.1".into(),
+            port: agent.port().into(),
+            agent_instance: "first".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("register n1");
+        await_registered_node(&svc, "n1").await;
+        svc.cluster
+            .remove_node("n1", false, None)
+            .expect("delete n1");
+
+        let refused = svc
+            .heartbeat(Request::new(HeartbeatRequest {
+                hostname: "n1".into(),
+                agent_instance: "first".into(),
+                running_jobs: vec![spur_proto::proto::RunningJobStatus {
+                    job_id: 42,
+                    run_attempt: 3,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+            .await
+            .expect_err("n1 was deleted");
+
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        wait_for_cancel(&cancelled, 42).await;
+        let cancel = cancelled.lock().unwrap()[0];
+        assert_eq!((cancel.run_attempt, cancel.signal), (3, 9));
+    }
+
+    // An older spurd sends no instance; it must never be refused, kept out, or killed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_spurd_is_always_admitted() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (agent, cancelled) = spawn_cancel_recording_agent().await;
+        let registration = |instance: &str| {
+            Request::new(RegisterAgentRequest {
+                hostname: "n1".into(),
+                address: "127.0.0.1".into(),
+                port: agent.port().into(),
+                agent_instance: instance.into(),
+                ..Default::default()
+            })
+        };
+        let old_heartbeat = |job_id: u32| {
+            Request::new(HeartbeatRequest {
+                hostname: "n1".into(),
+                running_jobs: (job_id > 0)
+                    .then(|| spur_proto::proto::RunningJobStatus {
+                        job_id,
+                        run_attempt: 3,
+                        ..Default::default()
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        svc.register_agent(registration("first"))
+            .await
+            .expect("a current spurd registers");
+        await_registered_node(&svc, "n1").await;
+        svc.cluster
+            .remove_node("n1", false, None)
+            .expect("delete n1");
+
+        let unknown = svc
+            .heartbeat(old_heartbeat(42))
+            .await
+            .expect_err("n1 is gone");
+        assert_eq!(
+            unknown.code(),
+            Code::NotFound,
+            "an older spurd re-registers on NotFound"
+        );
+        svc.register_agent(registration(""))
+            .await
+            .expect("an older spurd is admitted over the keep-out record");
+        await_registered_node(&svc, "n1").await;
+        let accepted = svc
+            .heartbeat(old_heartbeat(0))
+            .await
+            .expect("its heartbeats are accepted")
+            .into_inner();
+
+        assert!(!accepted.reregister);
+        assert!(!svc.cluster.is_deleted_agent("n1", "first"));
+        assert!(
+            !cancelled_jobs(&cancelled).contains(&42),
+            "no removed-node kill reaches an older spurd"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removed_node_kills_are_deduplicated_and_capped() {
+        let (agent, cancelled) = spawn_cancel_recording_agent().await;
+        let mut runs: Vec<(u32, u32)> = (1..=100).map(|job| (job, 1)).collect();
+        runs.push((1, 1));
+
+        crate::scheduler_loop::spawn_kill_runs_at(format!("http://{agent}"), &runs);
+
+        for _ in 0..400 {
+            if cancelled.lock().unwrap().len() >= 64 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let jobs = cancelled_jobs(&cancelled);
+        assert_eq!(jobs, (1..=64).collect::<Vec<_>>());
+        assert!(cancelled
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|kill| kill.signal == crate::scheduler_loop::SIGKILL));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_asks_an_unrecorded_instance_to_register_again() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        svc.register_agent(agent_registration(""))
+            .await
+            .expect("registered without an instance, as through an older controller");
+        await_registered_node(&svc, "n1").await;
+        let reregister = |instance: &'static str| {
+            let svc = &svc;
+            async move {
+                svc.heartbeat(Request::new(HeartbeatRequest {
+                    hostname: "n1".into(),
+                    agent_instance: instance.into(),
+                    ..Default::default()
+                }))
+                .await
+                .expect("heartbeat")
+                .into_inner()
+                .reregister
+            }
+        };
+
+        assert!(reregister("first").await);
+        svc.register_agent(agent_registration("first"))
+            .await
+            .expect("register again");
+        assert!(!reregister("first").await);
+        assert!(!reregister("").await, "an older agent is never asked");
+        assert!(
+            !reregister("second").await,
+            "a second spurd under the same name must not trade places on every beat"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleted_node_answer_still_requires_the_node_credential() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service_with_token_admission(&dir).await;
+        svc.cluster
+            .register_agent_node(
+                "first".into(),
+                "n1".into(),
+                "n1".into(),
+                spur_core::resource::ResourceSet {
+                    cpus: 4,
+                    memory_mb: 8000,
+                    ..Default::default()
+                },
+                "127.0.0.1".into(),
+                6818,
+                String::new(),
+                String::new(),
+                spur_core::node::NodeSource::NativeHost,
+                HashMap::new(),
+                Vec::new(),
+                true,
+            )
+            .expect("register n1");
+        svc.cluster
+            .remove_node("n1", false, None)
+            .expect("delete n1");
+        let heartbeat = |node_token: String| HeartbeatRequest {
+            hostname: "n1".into(),
+            node_token,
+            agent_instance: "first".into(),
+            ..Default::default()
+        };
+
+        let anonymous = svc
+            .heartbeat(Request::new(heartbeat(String::new())))
+            .await
+            .expect_err("no credential");
+        assert_eq!(anonymous.code(), Code::Unauthenticated);
+
+        let token = spur_core::admission::generate_node_token("n1", svc.jwt_key.as_bytes())
+            .expect("node token");
+        let deleted = svc
+            .heartbeat(Request::new(heartbeat(token)))
+            .await
+            .expect_err("n1 was deleted");
+        assert_eq!(deleted.code(), Code::FailedPrecondition);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9472,6 +11776,105 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_heartbeat_records_whether_the_node_still_reports_ended_jobs() {
+        use crate::raft::StateMachineApply;
+        use spur_core::wal::WalOperation;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        point_node_at_probe_agent(&svc, "n1", 6818).await;
+        let apply = |op: &WalOperation| {
+            <crate::cluster::ClusterManager as StateMachineApply>::apply_operation(
+                svc.cluster.as_ref(),
+                op,
+            );
+        };
+        apply(&WalOperation::JobSubmit {
+            job_id: 30,
+            spec: Box::new(spur_core::job::JobSpec {
+                name: "ended".into(),
+                user: "alice".into(),
+                num_nodes: 1,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                work_dir: "/tmp".into(),
+                ..Default::default()
+            }),
+        });
+        apply(&WalOperation::job_state_change(
+            30,
+            JobState::Pending,
+            JobState::Cancelled,
+        ));
+        let beat = |running: &[u32]| {
+            Request::new(HeartbeatRequest {
+                hostname: "n1".into(),
+                running_jobs: running
+                    .iter()
+                    .map(|&job_id| RunningJobStatus {
+                        job_id,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        };
+
+        svc.heartbeat(beat(&[30])).await.expect("heartbeat");
+        assert!(svc.cluster.reports_stale_jobs("n1"));
+
+        svc.heartbeat(beat(&[])).await.expect("heartbeat");
+        assert!(!svc.cluster.reports_stale_jobs("n1"));
+
+        // An incomplete list (the agent's running-job map was locked) is not a
+        // clean report, even when empty, so it must not release a hold.
+        svc.heartbeat(Request::new(HeartbeatRequest {
+            hostname: "n1".into(),
+            running_jobs: vec![],
+            running_jobs_incomplete: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat");
+        assert!(svc.cluster.reports_stale_jobs("n1"));
+
+        // Named stale ids still need reclaiming, so they outrank the incomplete flag.
+        svc.heartbeat(Request::new(HeartbeatRequest {
+            running_jobs_incomplete: true,
+            ..beat(&[30]).into_inner()
+        }))
+        .await
+        .expect("heartbeat");
+        assert_eq!(
+            svc.cluster.node_report("n1"),
+            Some(crate::cluster::NodeReport::StaleJobs(vec![30]))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registration_is_not_a_clean_report_until_the_first_heartbeat() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+
+        svc.register_agent(Request::new(RegisterAgentRequest {
+            hostname: "n1".into(),
+            address: "127.0.0.1".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("register");
+        assert!(svc.cluster.reports_stale_jobs("n1"));
+
+        svc.heartbeat(Request::new(HeartbeatRequest {
+            hostname: "n1".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("heartbeat");
+        assert!(!svc.cluster.reports_stale_jobs("n1"));
+    }
+
     // Open admission issues no credential whether or not a key is configured, so
     // a heartbeat carrying none is the normal case and must be served.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9798,6 +12201,32 @@ mod tests {
     /// Re-point a registered node at a probe agent and wait for the change to
     /// land, so a recovery probe reaches that agent and not the old address.
     async fn point_node_at_probe_agent(svc: &ControllerService, name: &str, port: u16) {
+        point_node_at_agent_with(svc, name, port, Vec::new()).await;
+    }
+
+    async fn point_node_at_agent_with(
+        svc: &ControllerService,
+        name: &str,
+        port: u16,
+        capabilities: Vec<String>,
+    ) {
+        point_node_at_agent_with_source(
+            svc,
+            name,
+            port,
+            capabilities,
+            spur_core::node::NodeSource::NativeHost,
+        )
+        .await
+    }
+
+    async fn point_node_at_agent_with_source(
+        svc: &ControllerService,
+        name: &str,
+        port: u16,
+        capabilities: Vec<String>,
+        source: spur_core::node::NodeSource,
+    ) {
         svc.cluster
             .register_node(
                 name.into(),
@@ -9811,9 +12240,9 @@ mod tests {
                 port,
                 String::new(),
                 String::new(),
-                spur_core::node::NodeSource::NativeHost,
+                source,
                 std::collections::HashMap::new(),
-                Vec::new(),
+                capabilities,
                 true,
             )
             .expect("point the node at its probe agent");
@@ -10234,6 +12663,7 @@ mod tests {
         let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
         let signaled_at = Utc::now();
         let pending = spur_core::job::PreemptPending {
+            preemption_claim: None,
             signaled_at,
             deadline: signaled_at + chrono::Duration::seconds(600),
             preempted_by: 99,
@@ -10249,16 +12679,356 @@ mod tests {
     }
 
     async fn report_node_finished(svc: &ControllerService, job_id: u32, node: &str) {
+        report_node_exit(svc, job_id, node, 0).await;
+    }
+
+    async fn report_node_exit(svc: &ControllerService, job_id: u32, node: &str, exit_code: i32) {
         let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+        let state = if exit_code == 0 {
+            JobState::Completed
+        } else {
+            JobState::Failed
+        };
         svc.report_job_status(Request::new(ReportJobStatusRequest {
             job_id,
-            state: JobState::Completed.to_proto_i32(),
+            state: state.to_proto_i32(),
+            exit_code,
             reporting_node: node.into(),
             run_attempt,
             ..Default::default()
         }))
         .await
         .expect("completion report accepted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_copy_of_a_per_node_script_stops_the_other_nodes() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, n1_cancelled) = spawn_cancel_recording_agent().await;
+        let (n2, n2_cancelled) = spawn_cancel_recording_agent().await;
+        let job_id = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+
+        report_node_exit(&svc, job_id, "n2", 1).await;
+
+        wait_for_cancel(&n1_cancelled, job_id).await;
+        assert!(
+            n2_cancelled.lock().unwrap().is_empty(),
+            "the failed copy has already ended"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_copy_stops_a_finished_copys_node_still_running_a_step() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, n1_cancelled) = spawn_cancel_recording_agent().await;
+        let (n2, n2_cancelled) = spawn_cancel_recording_agent().await;
+        let job_id = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+        svc.cluster
+            .create_step(spur_core::step::JobStep {
+                job_id,
+                step_id: 0,
+                name: "eval".into(),
+                state: spur_core::step::StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            })
+            .expect("step");
+        report_node_exit(&svc, job_id, "n1", 0).await;
+
+        report_node_exit(&svc, job_id, "n2", 0).await;
+
+        wait_for_cancel(&n1_cancelled, job_id).await;
+        assert!(
+            n2_cancelled.lock().unwrap().is_empty(),
+            "no step of the job runs there"
+        );
+    }
+
+    /// An agent that records the step cancels it is sent and answers `AwaitStep` with
+    /// `awaited`, or, given `asked`, notifies it and never answers.
+    async fn spawn_step_agent(
+        awaited: Option<Result<spur_proto::proto::RunCommandResponse, Status>>,
+        asked: Option<Arc<tokio::sync::Notify>>,
+    ) -> (std::net::SocketAddr, StepCancelLog) {
+        let step_cancels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = spawn_probe_agent_server(ProbeAgent {
+            active: false,
+            step_response: awaited,
+            step_started: asked,
+            cancelled: None,
+            execs: None,
+            commands: None,
+            command_response: None,
+            step_cancels: Some(step_cancels.clone()),
+            claims: None,
+            claim_response: None,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
+        })
+        .await;
+        (addr, step_cancels)
+    }
+
+    /// A per-node job whose copy on n1 exited cleanly under a running step 0, and whose
+    /// copy on n2 then failed, so the ended run keeps n1 for the step.
+    async fn ended_run_keeping_n1_for_a_step(svc: &ControllerService, n1: u16, n2: u16) -> u32 {
+        let job_id = running_two_node_job(svc, "./train\n", n1, n2).await;
+        svc.cluster
+            .create_step(spur_core::step::JobStep {
+                job_id,
+                step_id: 0,
+                name: "eval".into(),
+                state: spur_core::step::StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            })
+            .expect("step");
+        let attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+        svc.cluster
+            .node_complete(job_id, "n1", 0, 0, attempt)
+            .expect("n1's copy");
+        svc.cluster
+            .node_complete(job_id, "n2", 3, 0, attempt)
+            .expect("n2's copy");
+        job_id
+    }
+
+    async fn abandon_step(svc: &ControllerService, job_id: u32, step_id: u32) {
+        svc.complete_job_step(Request::new(CompleteJobStepRequest {
+            job_id,
+            step_id,
+            cancelled: true,
+            user: "alice".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("the owner may abandon its step");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoning_a_step_keeps_its_node_charged_until_the_node_confirms_it_gone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let (n1, n1_step_cancels) = spawn_step_agent(None, Some(asked.clone())).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+
+        abandon_step(&svc, job_id, 0).await;
+        let ended = async {
+            while !svc
+                .cluster
+                .get_job(job_id)
+                .expect("job")
+                .state
+                .is_terminal()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        // n1's agent holds the controller's AwaitStep without answering, as one mid-cleanup.
+        tokio::select! {
+            () = asked.notified() => {}
+            () = ended => panic!("the run ended before n1's agent confirmed the step gone"),
+        }
+
+        assert_eq!(
+            n1_step_cancels.lock().unwrap()[0].signal,
+            15,
+            "the step is told to stop at once"
+        );
+        assert!(!svc
+            .cluster
+            .get_step(job_id, 0)
+            .expect("step")
+            .state
+            .is_terminal());
+        assert!(svc.cluster.get_node("n1").expect("n1").alloc_resources.cpus > 0);
+        assert_eq!(
+            svc.cluster.get_job(job_id).expect("job").state,
+            JobState::Completing
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_step_frees_its_node_once_the_node_confirms_it_gone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_step_agent(Some(Ok(Default::default())), None).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+
+        abandon_step(&svc, job_id, 0).await;
+
+        assert_the_run_ended_and_freed_n1(&svc, job_id).await;
+    }
+
+    /// Waits for the job set up by `ended_run_keeping_n1_for_a_step` to end, then checks
+    /// it took n2's failure, gave n1 back, and closed the step cancelled.
+    async fn assert_the_run_ended_and_freed_n1(svc: &ControllerService, job_id: u32) {
+        for _ in 0..400 {
+            if svc
+                .cluster
+                .get_job(job_id)
+                .expect("job")
+                .state
+                .is_terminal()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert_eq!((job.state, job.exit_code), (JobState::Failed, Some(3)));
+        assert_eq!(
+            svc.cluster.get_node("n1").expect("n1").alloc_resources.cpus,
+            0
+        );
+        assert_eq!(
+            svc.cluster.get_step(job_id, 0).expect("step").state,
+            spur_core::step::StepState::Cancelled
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_left_live_on_a_kept_node_ends_once_the_node_confirms_it_gone() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_step_agent(Some(Ok(Default::default())), None).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+        let job = svc.cluster.get_job(job_id).expect("job");
+
+        let started = confirm_steps_on_kept_nodes(&svc.cluster, &job);
+
+        assert_eq!(started, 1);
+        assert_the_run_ended_and_freed_n1(&svc, job_id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_pass_does_not_wait_twice_on_one_step() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let (n1, _) = spawn_step_agent(None, Some(asked.clone())).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert_eq!(confirm_steps_on_kept_nodes(&svc.cluster, &job), 1);
+        asked.notified().await;
+
+        assert_eq!(confirm_steps_on_kept_nodes(&svc.cluster, &job), 0);
+    }
+
+    #[test]
+    fn only_an_agent_that_cannot_have_lost_the_step_has_the_final_word_on_it() {
+        let now = Utc::now();
+        let adoption = std::time::Duration::from_secs(60);
+        let ago = |secs| Some(now - chrono::Duration::seconds(secs));
+
+        assert!(
+            not_found_is_final(ago(30), ago(10), now, adoption),
+            "registered before the step started, so it never restarted under it"
+        );
+        assert!(
+            !not_found_is_final(ago(10), ago(30), now, adoption),
+            "back since the step started, and maybe still adopting its sessions"
+        );
+        assert!(
+            not_found_is_final(ago(90), ago(120), now, adoption),
+            "back long enough to have adopted everything"
+        );
+        assert!(!not_found_is_final(None, ago(30), now, adoption));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoning_a_step_a_settled_agent_never_ran_is_recorded_at_once() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let never_ran = Status::not_found("this node is not running that step");
+        let (n1, _) = spawn_step_agent(Some(Err(never_ran)), None).await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = ended_run_keeping_n1_for_a_step(&svc, n1.port(), n2.port()).await;
+        svc.cluster
+            .set_agent_start_time("n1", Utc::now() - chrono::Duration::minutes(5));
+
+        abandon_step(&svc, job_id, 0).await;
+
+        assert_the_run_ended_and_freed_n1(&svc, job_id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clean_copy_of_a_per_node_script_stops_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_cancel_recording_agent().await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let per_node = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+        let batch_host = running_two_node_job(&svc, "srun ./train\n", n1.port(), n2.port()).await;
+        let clean_exit = |job_id, node| {
+            let attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+            svc.cluster
+                .node_complete(job_id, node, 0, 0, attempt)
+                .expect("report")
+        };
+
+        let copy = clean_exit(per_node, "n2");
+        let host = clean_exit(batch_host, "n1");
+
+        assert!(remaining_nodes_stop(&svc.cluster, per_node, &copy, "n2").is_none());
+        assert!(
+            remaining_nodes_stop(&svc.cluster, batch_host, &host, "n1").is_some(),
+            "the batch host's exit stops the rest"
+        );
+        assert_eq!(
+            svc.cluster.get_job(per_node).expect("job").state,
+            JobState::Running
+        );
+    }
+
+    /// A lone copy ends its run under either entry, so it keeps the one that a
+    /// controller predating `JobCopyExited` can still replicate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_single_node_script_exit_writes_the_older_entry() {
+        use spur_core::script_placement::ResolvedPlacement;
+        use spur_core::wal::WalOperation;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "u").await;
+        assert_eq!(
+            svc.cluster.get_job(job_id).expect("job").script_placement(),
+            ResolvedPlacement::AllNodes
+        );
+
+        report_node_finished(&svc, job_id, "n1").await;
+
+        let logged = logged_operations(dir.path());
+        assert!(logged.iter().any(|(_, op)| matches!(op,
+            WalOperation::JobNodeComplete { job_id: id, .. } if *id == job_id
+        )));
+        assert!(!logged
+            .iter()
+            .any(|(_, op)| matches!(op, WalOperation::JobCopyExited { .. })));
     }
 
     /// A non-primary node finishing early leaves the others to run out the grace;
@@ -10326,7 +13096,7 @@ mod tests {
         assert_eq!(err.code(), Code::FailedPrecondition);
         assert!(
             err.message()
-                .contains("n2 is not in the job's current allocation"),
+                .contains("node n2 already finished its part of this job"),
             "unexpected error: {}",
             err.message()
         );
@@ -10525,6 +13295,7 @@ mod tests {
             "in a grace a companion's report is a step event"
         );
         for result in [
+            NodeCompleteResult::StillRunning,
             NodeCompleteResult::AlreadyTerminal,
             NodeCompleteResult::StaleReport,
             NodeCompleteResult::AllDone {
@@ -10537,22 +13308,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_step_launching_script_has_stragglers_to_stop() {
+    fn only_a_report_that_ends_the_run_has_stragglers_to_stop() {
+        let exit = |code, signal| spur_core::job::NodeCompletion { code, signal };
         let mut job = spur_core::job::Job::new(1, spur_core::job::JobSpec::default());
         job.allocated_nodes = vec!["n1".into(), "n2".into(), "n3".into()];
-        job.node_completions.insert(
-            "n1".into(),
-            spur_core::job::NodeCompletion { code: 0, signal: 0 },
-        );
+        job.node_completions.insert("n1".into(), exit(0, 0));
 
         job.spec.script = Some("./train\n".into());
-        assert!(step_launch_stragglers(&job, None).is_empty());
-
-        job.spec.script = Some("srun ./train\n".into());
-        assert_eq!(
-            step_launch_stragglers(&job, None),
-            ["n2".to_string(), "n3".to_string()]
+        assert!(
+            ended_run_stragglers(&job, "n1", false).is_empty(),
+            "one copy of a per-node script ending cleanly ends nothing"
         );
+        job.first_failed_node = Some("n1".into());
+        assert_eq!(
+            ended_run_stragglers(&job, "n1", false),
+            ["n2", "n3"],
+            "the first failed copy ends a per-node run"
+        );
+        job.node_completions.insert("n2".into(), exit(0, 15));
+        assert!(
+            ended_run_stragglers(&job, "n2", false).is_empty(),
+            "a stopped copy's exit stops nothing more"
+        );
+        assert_eq!(
+            ended_run_stragglers(&job, "n1", false),
+            ["n3"],
+            "a retry of the failure stops what is still held"
+        );
+
+        job.first_failed_node = None;
+        job.spec.script = Some("srun ./train\n".into());
+        assert_eq!(ended_run_stragglers(&job, "n2", false), ["n3"]);
     }
 
     #[test]
@@ -10569,11 +13355,11 @@ mod tests {
         };
 
         assert!(
-            step_launch_stragglers(&reported("n2"), Some("n2")).is_empty(),
+            ended_run_stragglers(&reported("n2"), "n2", true).is_empty(),
             "a companion's report signals nobody"
         );
         assert_eq!(
-            step_launch_stragglers(&reported("n1"), Some("n1")),
+            ended_run_stragglers(&reported("n1"), "n1", true),
             ["n2".to_string()],
             "the primary's report stops the rest"
         );
@@ -10614,6 +13400,29 @@ mod tests {
         assert!(
             matches!(probe, StepdRecoveryProbe::Retained),
             "only n2 still holds the job, and it is alive"
+        );
+    }
+
+    /// A finished copy's node stays charged, but has no supervisor left either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stepd_recovery_probe_ignores_a_node_whose_copy_finished() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service_with_node_identity(&dir).await;
+        let finished = spawn_probe_agent(false).await;
+        let alive = spawn_probe_agent(true).await;
+        let job_id = running_two_node_job(&svc, "./train\n", finished.port(), alive.port()).await;
+        report_node_finished(&svc, job_id, "n1").await;
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert!(job.is_held_on("n1"));
+
+        let probe = svc
+            .probe_stepd_recovery("n2", job_id, job.run_attempt, spur_core::step::STEP_BATCH)
+            .await
+            .expect("probe");
+
+        assert!(
+            matches!(probe, StepdRecoveryProbe::Retained),
+            "only n2 still runs the job, and it is alive"
         );
     }
 
@@ -11242,10 +14051,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_job_step_rejects_a_changed_fabric_binding() {
+        use spur_core::device::Device;
         use spur_core::fabric::{FabricObservation, ObservationStatus};
         use spur_core::resource::{
-            AllocatedDevice, DeviceTopology, GpuLinkType, GpuResource, ResourceAllocations,
-            ResourceSet,
+            AllocatedDevice, DeviceTopology, ResourceAllocations, ResourceSet,
         };
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
@@ -11262,17 +14071,17 @@ mod tests {
                 local_endpoints: vec!["1".into()],
                 ..Default::default()
             };
-            let gpu = GpuResource {
-                device_id: 0,
+            let gpu = Device {
+                gres_name: "gpu".into(),
+                device_type: "test".into(),
                 stable_id: 42,
-                gpu_type: "test".into(),
-                memory_mb: 0,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::PCIe,
+                index: 0,
                 topology: Some(DeviceTopology {
                     fabric: Some(fabric),
                     ..Default::default()
                 }),
+                numa_node: None,
+                affinity_cpus: Vec::new(),
             };
             svc.cluster
                 .register_node(
@@ -11283,7 +14092,7 @@ mod tests {
                         memory_mb: 16000,
                         generation: 7,
                         fabric_binding_version: 1,
-                        gpus: vec![gpu],
+                        devices: vec![gpu],
                         ..Default::default()
                     },
                     "127.0.0.1".into(),
@@ -11299,7 +14108,7 @@ mod tests {
         };
         let domain_is = |domain: &str| {
             svc.cluster.get_node("n1").is_some_and(|node| {
-                node.total_resources.gpus[0]
+                node.total_resources.devices[0]
                     .topology
                     .as_ref()
                     .and_then(|t| t.fabric.as_ref())
@@ -11739,6 +14548,27 @@ mod tests {
         .step_id
     }
 
+    /// Create a non-interactive step and return its id, so completion tests
+    /// can exercise the controller-recorded (non-PTY) path.
+    async fn non_pty_step_on(svc: &ControllerService, job_id: u32, owner: &str) -> u32 {
+        svc.create_job_step(Request::new(CreateJobStepRequest {
+            job_id,
+            command: vec!["bash".into()],
+            num_tasks: 1,
+            cpus_per_task: 1,
+            overlap: true,
+            pty: false,
+            winsize: None,
+            node: String::new(),
+            user: owner.into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("owner may create a step")
+        .into_inner()
+        .step_id
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn complete_job_step_denies_non_owner() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -11800,6 +14630,180 @@ mod tests {
         assert_eq!(
             job.derived_exit_code, 7,
             "step exit must reach DerivedExitCode"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn complete_job_step_with_cancelled_ends_the_step_cancelled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let step_id = interactive_step_on(&svc, job_id, "ubuntu").await;
+
+        svc.complete_job_step(Request::new(CompleteJobStepRequest {
+            job_id,
+            step_id,
+            exit_code: 0,
+            user: "ubuntu".into(),
+            cancelled: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("the owner may cancel their own step");
+
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == step_id)
+            .expect("step still present");
+        assert_eq!(step.state, spur_core::step::StepState::Cancelled);
+    }
+
+    /// RunStep records a dispatched step's real result itself; a client
+    /// reporting one as if it ran must not be able to overwrite that record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_cannot_complete_a_running_non_pty_step() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let step_id = non_pty_step_on(&svc, job_id, "ubuntu").await;
+
+        let err = svc
+            .complete_job_step(Request::new(CompleteJobStepRequest {
+                job_id,
+                step_id,
+                exit_code: 0,
+                user: "ubuntu".into(),
+                cancelled: false,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a client must not report a non-PTY step's result");
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        svc.cluster
+            .record_step_complete(job_id, step_id, 3, false, false)
+            .expect("test setup: the controller's own report still lands");
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == step_id)
+            .expect("step still present");
+        assert_eq!(
+            step.exit_code,
+            Some(3),
+            "the rejected client call must not have masked the real result"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_may_cancel_a_running_step() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let step_id = non_pty_step_on(&svc, job_id, "ubuntu").await;
+
+        svc.complete_job_step(Request::new(CompleteJobStepRequest {
+            job_id,
+            step_id,
+            exit_code: 0,
+            user: "ubuntu".into(),
+            cancelled: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("a client may still abandon a step that never reported in");
+
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == step_id)
+            .expect("step still present");
+        assert_eq!(step.state, spur_core::step::StepState::Cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pty_step_records_its_client_reported_exit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let step_id = interactive_step_on(&svc, job_id, "ubuntu").await;
+
+        svc.complete_job_step(Request::new(CompleteJobStepRequest {
+            job_id,
+            step_id,
+            exit_code: 5,
+            user: "ubuntu".into(),
+            cancelled: false,
+            ..Default::default()
+        }))
+        .await
+        .expect("a PTY step may report its own client-observed exit");
+
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == step_id)
+            .expect("step still present");
+        assert_eq!(step.exit_code, Some(5));
+    }
+
+    /// srun abandoning a step must stop it on its nodes too, so an admitted
+    /// retry can't keep running (or claiming) after the controller records
+    /// the step cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_step_completion_cancels_the_step_on_its_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _commands, step_cancels) =
+            step_on_recording_agent_with_cancel_log(&svc, Vec::new(), Ok(ran(0, false))).await;
+
+        svc.complete_job_step(Request::new(CompleteJobStepRequest {
+            job_id,
+            step_id: 0,
+            exit_code: 0,
+            user: "ubuntu".into(),
+            cancelled: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("the owner may cancel their own step");
+
+        assert_eq!(
+            step_cancels.lock().unwrap().len(),
+            1,
+            "n1 must see a CancelStep"
+        );
+    }
+
+    // step_on_recording_agent_with_cancel_log seeds a pty: true step, so this
+    // covers a PTY step's own completion, not a non-PTY step (see
+    // a_client_cannot_complete_a_running_non_pty_step for that rejection).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pty_steps_own_completion_sends_no_cancel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _commands, step_cancels) =
+            step_on_recording_agent_with_cancel_log(&svc, Vec::new(), Ok(ran(0, false))).await;
+
+        svc.complete_job_step(Request::new(CompleteJobStepRequest {
+            job_id,
+            step_id: 0,
+            exit_code: 0,
+            user: "ubuntu".into(),
+            cancelled: false,
+            ..Default::default()
+        }))
+        .await
+        .expect("a PTY step's own completion is accepted");
+
+        assert!(
+            step_cancels.lock().unwrap().is_empty(),
+            "a PTY step's own completion must not cancel anything on its nodes"
         );
     }
 
@@ -12133,6 +15137,158 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_longer_finite_limit_counts_as_a_raise() {
+        let mins = |m| Some(chrono::Duration::minutes(m));
+        use crate::cluster::raises_time_limit;
+        assert!(raises_time_limit(mins(60), mins(61)));
+        assert!(!raises_time_limit(mins(60), mins(60)));
+        assert!(!raises_time_limit(mins(60), mins(30)));
+        assert!(!raises_time_limit(None, mins(30)));
+        assert!(!raises_time_limit(mins(60), None));
+    }
+
+    async fn job_with_time_limit(svc: &ControllerService, owner: &str, minutes: i64) -> u32 {
+        let job_id = running_job_owned_by(svc, owner).await;
+        svc.cluster
+            .update_job(
+                job_id,
+                Some(chrono::Duration::minutes(minutes)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        job_id
+    }
+
+    fn time_limit_update(
+        job_id: u32,
+        minutes: i64,
+        as_user: &str,
+        is_admin: bool,
+    ) -> Request<UpdateJobRequest> {
+        let mut req = Request::new(UpdateJobRequest {
+            job_id,
+            time_limit: Some(prost_types::Duration {
+                seconds: minutes * 60,
+                nanos: 0,
+            }),
+            user: as_user.into(),
+            ..Default::default()
+        });
+        req.extensions_mut().insert(spur_core::auth::Identity {
+            user: as_user.into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin,
+            trusted_unix: false,
+        });
+        req
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_cannot_raise_their_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        let err = svc
+            .update_job(time_limit_update(job_id, 2880, "ubuntu", false))
+            .await
+            .expect_err("an owner must not lengthen their own job's limit");
+
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_can_shorten_their_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(time_limit_update(job_id, 30, "ubuntu", false))
+            .await
+            .expect("an owner may shorten their own job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(30))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_can_raise_a_jobs_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(time_limit_update(job_id, 120, "root", true))
+            .await
+            .expect("an admin may lengthen any job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operator_who_does_not_own_the_job_can_raise_its_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("dave", "Operator");
+
+        let mut req = time_limit_update(job_id, 120, "dave", false);
+        req.extensions_mut().insert(viewer("dave", false));
+        svc.update_job(req)
+            .await
+            .expect("an operator may lengthen a job's limit");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
+    /// Without a credential the caller is trusted as before (`permissive` mode), so an anonymous
+    /// request naming the owner may lengthen the limit. This pins that, so a change to
+    /// `caller_is_privileged` is a deliberate one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_anonymous_caller_naming_the_owner_can_raise_the_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = job_with_time_limit(&svc, "ubuntu", 60).await;
+
+        svc.update_job(Request::new(UpdateJobRequest {
+            job_id,
+            time_limit: Some(prost_types::Duration {
+                seconds: 120 * 60,
+                nanos: 0,
+            }),
+            user: "ubuntu".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("an anonymous caller is trusted in permissive mode");
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(120))
+        );
+    }
+
     /// The owner check must key off the *authenticated* identity, not the
     /// wire-asserted `user`: a caller cannot spoof the owner's name to slip past
     /// the gate. `authoritative_user` overwrites the field before the check.
@@ -12329,7 +15485,7 @@ mod tests {
             })
             .expect("test setup: seed step");
         svc.cluster
-            .record_step_complete(job_id, 0, exit_code)
+            .record_step_complete(job_id, 0, exit_code, false, false)
             .expect("test setup: complete step");
         job_id
     }
@@ -12346,6 +15502,7 @@ mod tests {
                 exit_code: 99,
                 stdout: original_stdout.clone(),
                 stderr: "original stderr\n".into(),
+                oom_killed: false,
             })),
         )
         .await;
@@ -12452,6 +15609,15 @@ mod tests {
             step_started: Some(started.clone()),
             cancelled: None,
             execs: None,
+            commands: None,
+            command_response: None,
+            step_cancels: None,
+            claims: None,
+            claim_response: None,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
         })
         .await;
         let replay = tokio::spawn(completed_step_output(
@@ -12483,6 +15649,7 @@ mod tests {
                 exit_code: 0,
                 stdout: "retained stdout".into(),
                 stderr: "retained stderr".into(),
+                oom_killed: false,
             })),
         )
         .await;
@@ -12520,7 +15687,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_step_replays_cancelled_step_output() {
+    async fn run_step_refuses_to_replay_cancelled_step_output() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
         let job_id = completed_step_owned_by(&svc, 137).await;
@@ -12538,12 +15705,15 @@ mod tests {
                 exit_code: 99,
                 stdout: "output before cancellation\n".into(),
                 stderr: "stderr before cancellation\n".into(),
+                oom_killed: false,
             })),
         )
         .await;
         point_node_at_probe_agent(&svc, "n1", agent.port()).await;
 
-        let response = svc
+        // A cancelled step never ran; replaying it would report a false
+        // success to a client that retries the RunStep that found it cancelled.
+        let err = svc
             .run_step(Request::new(RunStepRequest {
                 job_id,
                 step_id: 1,
@@ -12551,11 +15721,9 @@ mod tests {
                 ..Default::default()
             }))
             .await
-            .expect("a cancelled step replays its recorded result")
-            .into_inner();
-        assert_eq!(response.exit_code, 137);
-        assert_eq!(response.stdout, "output before cancellation\n");
-        assert_eq!(response.stderr, "stderr before cancellation\n");
+            .expect_err("a cancelled step must never be replayed as a success");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("was cancelled"), "{}", err.message());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12604,7 +15772,7 @@ mod tests {
         );
 
         svc.cluster
-            .record_step_complete(job_id, 0, 0)
+            .record_step_complete(job_id, 0, 0, false, false)
             .expect("test setup: complete step");
         let err = svc
             .run_step(Request::new(RunStepRequest {
@@ -12620,6 +15788,1133 @@ mod tests {
         assert!(err
             .message()
             .contains("not in the job's current allocation"));
+    }
+
+    /// A running job whose step 0 runs on n1, served by a recording agent.
+    async fn step_on_recording_agent(
+        svc: &ControllerService,
+        capabilities: Vec<String>,
+        response: Result<spur_proto::proto::RunCommandResponse, Status>,
+    ) -> (u32, CommandLog) {
+        let (job_id, commands, _cancelled) =
+            step_on_recording_agent_with_cancel_log(svc, capabilities, response).await;
+        (job_id, commands)
+    }
+
+    /// As [`step_on_recording_agent`], but also returns the `CancelStep`
+    /// requests the agent received, for tests asserting a busy refusal sends
+    /// none.
+    async fn step_on_recording_agent_with_cancel_log(
+        svc: &ControllerService,
+        capabilities: Vec<String>,
+        response: Result<spur_proto::proto::RunCommandResponse, Status>,
+    ) -> (u32, CommandLog, StepCancelLog) {
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::step::{JobStep, StepState, TaskDistribution};
+        let job_id = running_job_owned_by(svc, "ubuntu").await;
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let step_cancels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = spawn_probe_agent_server(ProbeAgent {
+            active: true,
+            step_response: None,
+            step_started: None,
+            cancelled: None,
+            execs: None,
+            commands: Some(commands.clone()),
+            command_response: Some(response),
+            step_cancels: Some(step_cancels.clone()),
+            claims: None,
+            claim_response: None,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
+        })
+        .await;
+        point_node_at_agent_with(svc, "n1", addr.port(), capabilities).await;
+        svc.cluster
+            .create_step(JobStep {
+                job_id,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: true,
+                job_shell: false,
+            })
+            .expect("test setup: seed step");
+        (job_id, commands, step_cancels)
+    }
+
+    fn ran(exit_code: i32, oom_killed: bool) -> spur_proto::proto::RunCommandResponse {
+        spur_proto::proto::RunCommandResponse {
+            exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+            oom_killed,
+        }
+    }
+
+    fn step_request(job_id: u32, overlap: bool, typed: bool) -> RunStepRequest {
+        RunStepRequest {
+            job_id,
+            command: vec!["true".into()],
+            step_id: 0,
+            user: "ubuntu".into(),
+            overlap,
+            resources: typed.then(|| spur_proto::proto::StepResources {
+                cpus_per_task: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_a_uniform_agent_verdict_is_returned_as_the_step_status() {
+        let none: [String; 0] = [];
+        let one_ran = ["n2".to_string()];
+        assert_eq!(
+            refused_everywhere(&none, &[Code::ResourceExhausted, Code::ResourceExhausted]),
+            Some(Code::ResourceExhausted)
+        );
+        assert_eq!(
+            refused_everywhere(&none, &[Code::InvalidArgument]),
+            Some(Code::InvalidArgument)
+        );
+        assert_eq!(
+            refused_everywhere(&none, &[Code::Unavailable]),
+            None,
+            "transport"
+        );
+        assert_eq!(
+            refused_everywhere(&none, &[Code::ResourceExhausted, Code::InvalidArgument]),
+            None,
+            "mixed verdicts"
+        );
+        assert_eq!(
+            refused_everywhere(&one_ran, &[Code::ResourceExhausted]),
+            None,
+            "a node ran it"
+        );
+        assert_eq!(refused_everywhere(&none, &[]), None);
+    }
+
+    fn step_capable() -> Vec<String> {
+        vec![spur_core::node::CAP_STEP_RESOURCES.to_string()]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_forwards_overlap_to_the_agent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, commands) = step_on_recording_agent(&svc, Vec::new(), Ok(ran(0, false))).await;
+        svc.run_step(Request::new(step_request(job_id, true, false)))
+            .await
+            .expect("an untyped overlap step runs");
+        let sent = commands.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].overlap);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_refuses_a_typed_step_on_an_agent_without_step_resources() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, commands) = step_on_recording_agent(&svc, Vec::new(), Ok(ran(0, false))).await;
+        let err = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("an old agent cannot enforce a step's own share");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("upgrade spurd on n1"),
+            "{}",
+            err.message()
+        );
+        assert!(commands.lock().unwrap().is_empty(), "nothing dispatched");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_refuses_a_typed_step_on_a_kubernetes_backed_node() {
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::step::{JobStep, StepState, TaskDistribution};
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        point_node_at_agent_with_source(
+            &svc,
+            "n1",
+            9,
+            Vec::new(),
+            spur_core::node::NodeSource::Kubernetes {
+                namespace: "ns".into(),
+            },
+        )
+        .await;
+        svc.cluster
+            .create_step(JobStep {
+                job_id,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: true,
+                job_shell: false,
+            })
+            .expect("test setup: seed step");
+        let err = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("a kubernetes-backed node cannot enforce a step's own share");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("Kubernetes-backed node n1"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_dispatches_a_typed_step_to_a_capable_agent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, commands) =
+            step_on_recording_agent(&svc, step_capable(), Ok(ran(0, false))).await;
+        svc.run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect("a capable agent takes typed steps");
+        assert_eq!(commands.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_returns_the_agents_code_when_every_node_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _, step_cancels) = step_on_recording_agent_with_cancel_log(
+            &svc,
+            step_capable(),
+            Err(spur_proto::step_share_busy("step resources are busy")),
+        )
+        .await;
+        let mut req = step_request(job_id, false, true);
+        req.wait_if_busy = true;
+        let err = svc
+            .run_step(Request::new(req))
+            .await
+            .expect_err("srun retries a busy share, so it must see the code");
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        assert!(spur_proto::is_step_share_busy(&err));
+        assert!(
+            err.message().contains("step resources are busy"),
+            "{}",
+            err.message()
+        );
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert!(
+            !step.state.is_terminal(),
+            "a busy step must stay runnable when the client waits for it"
+        );
+        assert!(
+            step_cancels.lock().unwrap().is_empty(),
+            "a busy refusal must send no CancelStep"
+        );
+    }
+
+    // Without wait_if_busy, a busy-everywhere step is recorded CANCELLED at
+    // once rather than left RUNNING for an older srun that never retries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_cancels_a_busy_everywhere_step_without_wait_if_busy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _) = step_on_recording_agent(
+            &svc,
+            step_capable(),
+            Err(spur_proto::step_share_busy("step resources are busy")),
+        )
+        .await;
+        let err = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("busy status is still returned on this first call");
+        assert!(spur_proto::is_step_share_busy(&err));
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert_eq!(
+            step.state,
+            spur_core::step::StepState::Cancelled,
+            "an older srun's give-up must not leave the step RUNNING"
+        );
+    }
+
+    /// Unlike a marked busy share, a plain `ResourceExhausted` (the node
+    /// cleanup gate, say) is recorded as a real failure, not left runnable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_records_an_unmarked_resource_exhausted_as_failed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _) = step_on_recording_agent(
+            &svc,
+            step_capable(),
+            Err(Status::resource_exhausted("pending job cleanup")),
+        )
+        .await;
+        let err = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("an unmarked ResourceExhausted must still fail the call");
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        assert!(!spur_proto::is_step_share_busy(&err));
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert_eq!(step.state, spur_core::step::StepState::Failed);
+    }
+
+    /// A plain step has no typed share to enforce, so a uniform refusal folds
+    /// into its exit code like any other dispatch error, same as main.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_folds_a_plain_steps_refusal_into_its_exit_code() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _) = step_on_recording_agent(
+            &svc,
+            Vec::new(),
+            Err(Status::invalid_argument("bad step args")),
+        )
+        .await;
+        let resp = svc
+            .run_step(Request::new(step_request(job_id, false, false)))
+            .await
+            .expect("a plain step's refusal still returns Ok so srun runs its epilog")
+            .into_inner();
+        assert_eq!(resp.exit_code, 1);
+        assert!(resp.stderr.contains("bad step args"), "{}", resp.stderr);
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert_eq!(step.state, spur_core::step::StepState::Failed);
+    }
+
+    /// A running 2-node job owned by `owner`, with step 0 across both nodes.
+    async fn two_node_typed_step_job(
+        svc: &ControllerService,
+        owner: &str,
+        n1_port: u16,
+        n2_port: u16,
+        capabilities: Vec<String>,
+    ) -> u32 {
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::step::{JobStep, StepState, TaskDistribution};
+
+        point_node_at_agent_with(svc, "n1", n1_port, capabilities.clone()).await;
+        point_node_at_agent_with(svc, "n2", n2_port, capabilities).await;
+        let spec = spur_core::job::JobSpec {
+            name: "two-node-typed".into(),
+            user: owner.into(),
+            num_nodes: 2,
+            num_tasks: 2,
+            cpus_per_task: 1,
+            work_dir: "/tmp".into(),
+            ..Default::default()
+        };
+        let job_id = svc.cluster.submit_job(spec).unwrap().job_id;
+        let res = ResourceAllocations::with_scalar(1, 1000);
+        let per_node: std::collections::HashMap<_, _> = [
+            ("n1".to_string(), res.clone()),
+            ("n2".to_string(), res.clone()),
+        ]
+        .into_iter()
+        .collect();
+        svc.cluster
+            .start_job(job_id, vec!["n1".into(), "n2".into()], res, per_node)
+            .expect("start two-node job");
+        for _ in 0..200 {
+            if svc.cluster.get_job(job_id).map(|j| j.state) == Some(JobState::Running) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        svc.cluster
+            .create_step(JobStep {
+                job_id,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 2,
+                cpus_per_task: 1,
+                resources: ResourceAllocations::default(),
+                nodes: vec!["n1".into(), "n2".into()],
+                distribution: TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            })
+            .expect("test setup: seed two-node step");
+        job_id
+    }
+
+    fn claim_recording_agent(
+        command_response: Option<Result<spur_proto::proto::RunCommandResponse, Status>>,
+        claim_response: Option<Result<(), Status>>,
+    ) -> (ProbeAgent, ClaimLog, CommandLog, StepCancelLog) {
+        let claims = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let step_cancels = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = ProbeAgent {
+            active: true,
+            step_response: None,
+            step_started: None,
+            cancelled: None,
+            execs: None,
+            commands: Some(commands.clone()),
+            command_response,
+            step_cancels: Some(step_cancels.clone()),
+            claims: Some(claims.clone()),
+            claim_response,
+            on_claim: None,
+            block_on_cancel: None,
+            block_on_claim: None,
+            release_seen: None,
+        };
+        (agent, claims, commands, step_cancels)
+    }
+
+    // A multi-node typed step must wait as a whole when one node's share is
+    // busy, not leave the willing node's claim dangling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_multi_node_typed_step_waits_when_one_node_is_busy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (n1_agent, n1_claims, n1_commands, n1_cancels) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+        let (n2_agent, n2_claims, n2_commands, n2_cancels) = claim_recording_agent(
+            Some(Ok(ran(0, false))),
+            Some(Err(spur_proto::step_share_busy("n2 is busy"))),
+        );
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+
+        let mut req = step_request(job_id, false, true);
+        req.wait_if_busy = true;
+        let err = svc
+            .run_step(Request::new(req))
+            .await
+            .expect_err("n2's busy claim must wait the whole step");
+        assert!(spur_proto::is_step_share_busy(&err));
+
+        assert_eq!(
+            n1_claims.lock().unwrap().len(),
+            2,
+            "n1 sees exactly a claim then a release"
+        );
+        assert!(n1_claims.lock().unwrap()[1].release);
+        assert_eq!(
+            n2_claims.lock().unwrap().len(),
+            2,
+            "n2's own busy claim, then a release"
+        );
+        assert!(n2_claims.lock().unwrap()[1].release);
+
+        assert!(n1_commands.lock().unwrap().is_empty(), "n1 must not run");
+        assert!(n2_commands.lock().unwrap().is_empty(), "n2 must not run");
+        assert!(
+            n1_cancels.lock().unwrap().is_empty(),
+            "n1 must not be cancelled"
+        );
+        assert!(
+            n2_cancels.lock().unwrap().is_empty(),
+            "n2 must not be cancelled"
+        );
+
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert_eq!(
+            step.state,
+            spur_core::step::StepState::Running,
+            "the client asked to wait for its busy share"
+        );
+    }
+
+    // Same claim-phase busy outcome, but without wait_if_busy: the step must
+    // not be left RUNNING for a client that never retries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_multi_node_typed_step_is_cancelled_when_busy_without_wait_if_busy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (n1_agent, n1_claims, n1_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+        let (n2_agent, n2_claims, n2_commands, _) = claim_recording_agent(
+            Some(Ok(ran(0, false))),
+            Some(Err(spur_proto::step_share_busy("n2 is busy"))),
+        );
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+
+        let err = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("busy status is still returned on this first call");
+        assert!(spur_proto::is_step_share_busy(&err));
+
+        assert!(n1_claims.lock().unwrap()[1].release);
+        assert!(n2_claims.lock().unwrap()[1].release);
+        assert!(n1_commands.lock().unwrap().is_empty(), "n1 must not run");
+        assert!(n2_commands.lock().unwrap().is_empty(), "n2 must not run");
+
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert_eq!(
+            step.state,
+            spur_core::step::StepState::Cancelled,
+            "no client asked to wait, so the busy step must not stay RUNNING"
+        );
+    }
+
+    // A later RunStep for a step the controller already cancelled on a busy
+    // outcome must refuse the replay, never report success, and never re-dispatch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_refuses_a_replay_of_a_step_cancelled_by_a_busy_refusal_without_waiting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, commands) = step_on_recording_agent(
+            &svc,
+            step_capable(),
+            Err(spur_proto::step_share_busy("step resources are busy")),
+        )
+        .await;
+        svc.run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("first call still returns the busy status");
+        assert_eq!(
+            svc.cluster.get_step(job_id, 0).unwrap().state,
+            spur_core::step::StepState::Cancelled
+        );
+        let dispatches_after_first_call = commands.lock().unwrap().len();
+
+        let err = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("a replay of a cancelled step must not report success");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message().contains("was cancelled"),
+            "message was: {}",
+            err.message()
+        );
+        assert_eq!(
+            commands.lock().unwrap().len(),
+            dispatches_after_first_call,
+            "a cancelled step must never be dispatched again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_typed_step_runs_only_after_every_node_claimed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (n1_agent, n1_claims, n1_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+        let (n2_agent, n2_claims, n2_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+
+        svc.run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect("both nodes claim then run");
+
+        assert_eq!(n1_claims.lock().unwrap().len(), 1);
+        assert_eq!(n2_claims.lock().unwrap().len(), 1);
+        assert_eq!(n1_commands.lock().unwrap().len(), 1, "n1 ran once claimed");
+        assert_eq!(n2_commands.lock().unwrap().len(), 1, "n2 ran once claimed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_untyped_or_overlap_step_skips_the_claim_phase() {
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::step::{JobStep, StepState, TaskDistribution};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let (agent, claims, _, _) = claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let addr = spawn_probe_agent_server(agent).await;
+        point_node_at_agent_with(&svc, "n1", addr.port(), step_capable()).await;
+
+        for step_id in [0u32, 1u32] {
+            svc.cluster
+                .create_step(JobStep {
+                    job_id,
+                    step_id,
+                    name: "step".into(),
+                    state: StepState::Running,
+                    num_tasks: 1,
+                    cpus_per_task: 1,
+                    resources: ResourceAllocations::default(),
+                    nodes: vec!["n1".into()],
+                    distribution: TaskDistribution::Block,
+                    start_time: Some(chrono::Utc::now()),
+                    end_time: None,
+                    exit_code: None,
+                    pty: false,
+                    job_shell: false,
+                })
+                .expect("test setup: seed step");
+        }
+
+        svc.run_step(Request::new(RunStepRequest {
+            job_id,
+            command: vec!["true".into()],
+            step_id: 0,
+            user: "ubuntu".into(),
+            overlap: false,
+            resources: None,
+            ..Default::default()
+        }))
+        .await
+        .expect("an untyped step runs directly");
+        assert!(
+            claims.lock().unwrap().is_empty(),
+            "an untyped step must not claim"
+        );
+
+        svc.run_step(Request::new(RunStepRequest {
+            job_id,
+            command: vec!["true".into()],
+            step_id: 1,
+            user: "ubuntu".into(),
+            overlap: true,
+            resources: Some(StepResources {
+                cpus_per_task: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("a typed overlap step still skips the claim phase");
+        assert!(
+            claims.lock().unwrap().is_empty(),
+            "an overlap step must not claim either"
+        );
+    }
+
+    // A `gpu_type` alone is a filter on a count, not a request: it must not
+    // run the claim phase or mark the launch as claimed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_type_only_step_skips_the_claim_phase() {
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::step::{JobStep, StepState, TaskDistribution};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let (agent, claims, commands, _) = claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let addr = spawn_probe_agent_server(agent).await;
+        point_node_at_agent_with(&svc, "n1", addr.port(), step_capable()).await;
+        svc.cluster
+            .create_step(JobStep {
+                job_id,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            })
+            .expect("test setup: seed step");
+
+        svc.run_step(Request::new(RunStepRequest {
+            job_id,
+            command: vec!["true".into()],
+            step_id: 0,
+            user: "ubuntu".into(),
+            overlap: false,
+            resources: Some(StepResources {
+                gpu_type: "mi355x".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("a type-only step runs directly");
+
+        assert!(
+            claims.lock().unwrap().is_empty(),
+            "a gpu_type alone must not claim"
+        );
+        let command = commands
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("RunCommand was sent");
+        assert!(
+            !command.claimed,
+            "a gpu_type alone must not mark the launch as claimed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_without_claim_step_is_refused() {
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::step::{JobStep, StepState, TaskDistribution};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let (agent, claims, commands, _) = claim_recording_agent(
+            Some(Ok(ran(0, false))),
+            Some(Err(Status::unimplemented("ClaimStep"))),
+        );
+        let addr = spawn_probe_agent_server(agent).await;
+        point_node_at_agent_with(&svc, "n1", addr.port(), step_capable()).await;
+        svc.cluster
+            .create_step(JobStep {
+                job_id,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: TaskDistribution::Block,
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            })
+            .expect("test setup: seed step");
+
+        let response = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect("an agent without ClaimStep fails the step rather than dispatching to it")
+            .into_inner();
+        assert_eq!(response.exit_code, 1);
+        assert_eq!(
+            claims.lock().unwrap().len(),
+            2,
+            "the claim attempt, then its release"
+        );
+        assert!(
+            commands.lock().unwrap().is_empty(),
+            "RunCommand must not run"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_command_carries_claimed_and_claim_ttl() {
+        use spur_core::resource::ResourceAllocations;
+        use spur_core::step::{JobStep, StepState, TaskDistribution};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let (agent, claims, commands, _) = claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let addr = spawn_probe_agent_server(agent).await;
+        point_node_at_agent_with(&svc, "n1", addr.port(), step_capable()).await;
+
+        for step_id in [0u32, 1u32] {
+            svc.cluster
+                .create_step(JobStep {
+                    job_id,
+                    step_id,
+                    name: "step".into(),
+                    state: StepState::Running,
+                    num_tasks: 1,
+                    cpus_per_task: 1,
+                    resources: ResourceAllocations::default(),
+                    nodes: vec!["n1".into()],
+                    distribution: TaskDistribution::Block,
+                    start_time: Some(chrono::Utc::now()),
+                    end_time: None,
+                    exit_code: None,
+                    pty: false,
+                    job_shell: false,
+                })
+                .expect("test setup: seed step");
+        }
+
+        svc.run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect("typed step claims then runs");
+        let claim = claims
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a claim was sent");
+        assert!(claim.ttl_secs > 0, "ttl sized from the dispatch deadline");
+        let command = commands
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("RunCommand was sent");
+        assert!(command.claimed, "a typed step marks the launch as claimed");
+
+        svc.run_step(Request::new(RunStepRequest {
+            job_id,
+            command: vec!["true".into()],
+            step_id: 1,
+            user: "ubuntu".into(),
+            overlap: false,
+            resources: None,
+            ..Default::default()
+        }))
+        .await
+        .expect("untyped step runs directly");
+        let command = commands
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("untyped RunCommand was sent");
+        assert!(!command.claimed, "an untyped step never claims");
+    }
+
+    // A node whose claim is lost by the time it is asked to run (e.g. the TTL
+    // lapsed) refuses RunCommand; the other node, already running, must be
+    // cancelled rather than left to finish alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_claim_on_one_node_cancels_the_other_before_returning() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (n1_agent, _, _, _) = claim_recording_agent(
+            Some(Err(Status::failed_precondition(
+                "n1's claimed share expired before launch",
+            ))),
+            None,
+        );
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (mut n2_agent, _, _, n2_cancels) = claim_recording_agent(Some(Ok(ran(0, false))), None);
+        n2_agent.block_on_cancel = Some(notify);
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+        let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+
+        // A hang here (n1's loss never cancelling n2) IS the regression this
+        // test guards, so a hang must fail the test rather than wedge the suite.
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            svc.run_step(Request::new(step_request(job_id, false, true))),
+        )
+        .await
+        .expect("run_step hung: n1's lost claim did not cancel n2")
+        .expect("n2 ran, so the step completes rather than erroring")
+        .into_inner();
+        assert_eq!(response.exit_code, 1, "n1's lost claim failed the step");
+
+        let cancels = n2_cancels.lock().unwrap();
+        assert_eq!(cancels.len(), 1, "n2 recorded a CancelStep for the step");
+        assert_eq!(cancels[0].job_id, job_id);
+        assert_eq!(cancels[0].run_attempt, run_attempt);
+        assert_eq!(cancels[0].step_id, 0);
+    }
+
+    // PMIx prepare runs after the claim phase; a failure there must release
+    // every node's claim, not just the one(s) PMIx prepare touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pmix_prepare_failure_releases_every_claim() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (n1_agent, n1_claims, n1_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+        let (n2_agent, n2_claims, n2_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+
+        let mut req = step_request(job_id, false, true);
+        // ProbeAgent's prepare_pmix always refuses; this step's 2-node PMIx
+        // plan needs prepare, so that refusal is the failure under test.
+        req.mpi = spur_core::mpi::MPI_PMIX.into();
+
+        svc.run_step(Request::new(req))
+            .await
+            .expect_err("PMIx prepare failing must fail the step");
+
+        assert_eq!(
+            n1_claims.lock().unwrap().len(),
+            2,
+            "n1 sees a claim then a release"
+        );
+        assert!(n1_claims.lock().unwrap()[1].release);
+        assert_eq!(
+            n2_claims.lock().unwrap().len(),
+            2,
+            "n2 sees a claim then a release"
+        );
+        assert!(n2_claims.lock().unwrap()[1].release);
+        assert!(
+            n1_commands.lock().unwrap().is_empty(),
+            "PMIx prepare failure must stop dispatch"
+        );
+        assert!(n2_commands.lock().unwrap().is_empty());
+    }
+
+    // Dropping the `run_step` future mid-claim (e.g. a killed srun) must not
+    // leave any node's claim held until its TTL — the drop guard releases
+    // every target, not just the ones that had already answered.
+    //
+    // Synchronized on explicit signals only (no sleeps, no timeouts): both
+    // nodes' claim arrival is awaited before the future is dropped (claim_on_nodes
+    // fans the two ClaimStep RPCs out concurrently, so n1's can otherwise still
+    // be in flight — unseen by n1_claims — when n2's claim is aborted), and
+    // both nodes' release arrival is awaited before asserting on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_future_dropped_mid_claim_releases_every_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (mut n1_agent, n1_claims, n1_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n1_claim_entered = Arc::new(tokio::sync::Notify::new());
+        let n1_claim_entered_set = n1_claim_entered.clone();
+        n1_agent.on_claim = Some(Arc::new(move || {
+            n1_claim_entered_set.notify_one();
+        }));
+        let n1_release_seen = Arc::new(tokio::sync::Notify::new());
+        n1_agent.release_seen = Some(n1_release_seen.clone());
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+
+        let (mut n2_agent, n2_claims, n2_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n2_claim_entered = Arc::new(tokio::sync::Notify::new());
+        let n2_claim_entered_set = n2_claim_entered.clone();
+        n2_agent.on_claim = Some(Arc::new(move || {
+            n2_claim_entered_set.notify_one();
+        }));
+        // Never notified: n2's claim handler stalls here for the rest of the
+        // test, standing in for a claim RPC still on the wire when srun dies.
+        n2_agent.block_on_claim = Some(Arc::new(tokio::sync::Notify::new()));
+        let n2_release_seen = Arc::new(tokio::sync::Notify::new());
+        n2_agent.release_seen = Some(n2_release_seen.clone());
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+
+        let svc_for_task = svc.clone();
+        let req = step_request(job_id, false, true);
+        let handle = tokio::spawn(async move { svc_for_task.run_step(Request::new(req)).await });
+
+        // Wait for both claims to land (n1's answers immediately; n2's stalls
+        // right after logging, inside its handler) before dropping the future —
+        // otherwise n1's ClaimStep can still be on the wire, unseen by
+        // n1_claims, when the abort races it.
+        tokio::join!(n1_claim_entered.notified(), n2_claim_entered.notified());
+        handle.abort();
+        let _ = handle.await;
+
+        // The guard's spawned release task answers both nodes independently;
+        // wait for each rather than asserting against a length that may not
+        // have landed yet.
+        tokio::join!(n1_release_seen.notified(), n2_release_seen.notified());
+
+        assert_eq!(
+            n1_claims.lock().unwrap().len(),
+            2,
+            "n1 sees a claim then a release from the dropped future's guard"
+        );
+        assert!(n1_claims.lock().unwrap()[1].release);
+        assert_eq!(
+            n2_claims.lock().unwrap().len(),
+            2,
+            "n2 sees a claim then a release even though its first claim never answered"
+        );
+        assert!(n2_claims.lock().unwrap()[1].release);
+        assert!(n1_commands.lock().unwrap().is_empty());
+        assert!(n2_commands.lock().unwrap().is_empty());
+    }
+
+    // An untyped step never enters the claim phase, so a PMIx prepare
+    // failure on it must not send any ClaimStep (claim or release) either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_untyped_steps_pmix_prepare_failure_sends_no_claim_release() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (n1_agent, n1_claims, n1_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+        let (n2_agent, n2_claims, n2_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+
+        let mut req = step_request(job_id, false, false);
+        req.mpi = spur_core::mpi::MPI_PMIX.into();
+
+        svc.run_step(Request::new(req))
+            .await
+            .expect_err("PMIx prepare failing must fail the step");
+
+        assert!(
+            n1_claims.lock().unwrap().is_empty(),
+            "n1 never claimed, so it must not see a release either"
+        );
+        assert!(
+            n2_claims.lock().unwrap().is_empty(),
+            "n2 never claimed, so it must not see a release either"
+        );
+        assert!(n1_commands.lock().unwrap().is_empty());
+        assert!(n2_commands.lock().unwrap().is_empty());
+    }
+
+    // The claim phase re-checks the step's terminal state before dispatching:
+    // a step cancelled while claiming must never see a RunCommand, and its
+    // already-granted claims must be released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_does_not_dispatch_a_step_cancelled_while_claiming() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+
+        let (n1_agent, n1_claims, n1_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+
+        let svc_for_hook = svc.clone();
+        let job_for_hook = Arc::new(std::sync::OnceLock::new());
+        let job_for_hook_set = job_for_hook.clone();
+        let (n2_agent, n2_claims, n2_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), None);
+        let mut n2_agent = n2_agent;
+        n2_agent.on_claim = Some(Arc::new(move || {
+            if let Some(job_id) = job_for_hook_set.get() {
+                svc_for_hook
+                    .cluster
+                    .record_step_complete(*job_id, 0, 0, false, true)
+                    .expect("mark the step cancelled while n2 is claiming");
+            }
+        }));
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+
+        let job_id =
+            two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), step_capable()).await;
+        job_for_hook.set(job_id).expect("set once");
+
+        let status = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect_err("a step cancelled while claiming must never report a false success");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("was cancelled"));
+
+        assert!(n1_commands.lock().unwrap().is_empty(), "n1 must not run");
+        assert!(n2_commands.lock().unwrap().is_empty(), "n2 must not run");
+        assert_eq!(
+            n1_claims.lock().unwrap().len(),
+            2,
+            "n1's claim is released once the step is seen cancelled"
+        );
+        assert!(n1_claims.lock().unwrap()[1].release);
+        assert_eq!(
+            n2_claims.lock().unwrap().len(),
+            2,
+            "n2's own claim is released too"
+        );
+        assert!(n2_claims.lock().unwrap()[1].release);
+
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert_eq!(step.state, spur_core::step::StepState::Cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_records_an_oom_killed_step() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _) = step_on_recording_agent(&svc, step_capable(), Ok(ran(137, true))).await;
+        let resp = svc
+            .run_step(Request::new(step_request(job_id, false, true)))
+            .await
+            .expect("an OOM-killed step still reports")
+            .into_inner();
+        assert!(resp.oom_killed);
+        let step = svc
+            .cluster
+            .get_steps(job_id)
+            .into_iter()
+            .find(|s| s.step_id == 0)
+            .expect("step");
+        assert_eq!(step.state, spur_core::step::StepState::OutOfMemory);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12762,7 +17057,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_bare_reup_on_ha_cluster_is_idempotent() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         assign_ha_control_plane(&svc).await;
 
         let resp = svc
@@ -12781,7 +17076,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_mismatched_replicas_on_ha_cluster_is_rejected() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         assign_ha_control_plane(&svc).await;
 
         let err = svc
@@ -12799,7 +17094,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_denied_for_non_admin_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .association_cache()
             .insert_association("alice", "physics");
@@ -12818,7 +17113,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_denied_for_non_root_caller_on_cold_cache_with_accounting_enabled() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = k0s_test_config();
         config.accounting.database_url = "postgresql://unused-in-test".into();
         let svc = test_service_with(&dir, config).await;
         assert!(!svc.cluster.association_cache().is_loaded());
@@ -12836,7 +17131,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_down_denied_for_non_admin_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .association_cache()
             .insert_association("alice", "physics");
@@ -12853,7 +17148,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_allowed_for_admin_level_caller() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         svc.cluster
             .register_node(
                 "cp-a".into(),
@@ -12891,7 +17186,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_allowed_for_cluster_admins_identity() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = k0s_test_config();
         config.auth.cluster_admins = vec!["erin".into()];
         let svc = test_service_with(&dir, config).await;
         register_plain_node(&svc, "cp-a", 6818).await;
@@ -12978,7 +17273,8 @@ mod tests {
                 generation,
                 fabric_binding_version: 1,
                 block_file_revision: None,
-                gpus: vec![spur_proto::proto::GpuResource {
+                devices: vec![spur_proto::proto::Device {
+                    gres_name: "gpu".into(),
                     stable_id: 42,
                     topology: Some(spur_proto::proto::DeviceTopology {
                         pci_bdf: Some("0001:04:00.0".into()),
@@ -13224,9 +17520,171 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cluster_up_scopes_membership_to_selected_nodes() {
+    async fn cluster_up_is_refused_and_records_nothing_without_the_reconcile_loop() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        let err = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would ever act on the request");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("k0s management is not running"),
+            "got: {}",
+            err.message()
+        );
+        let state = svc.cluster.k0s_state();
+        assert_eq!(state.phase, spur_core::k0s::K0sPhase::Down);
+        assert!(
+            state.member_nodes.is_empty(),
+            "got: {:?}",
+            state.member_nodes
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_is_refused_without_the_reconcile_loop_while_a_role_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Ready,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        svc.cluster
+            .assign_node_k0s(
+                "node-a",
+                spur_core::k0s::K0sRole::Single,
+                "10.44.0.1",
+                "10.42.0.0/24",
+            )
+            .unwrap();
+        let err = svc
+            .cluster_down(Request::new(ClusterDownRequest {
+                caller: "root".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would stop the running components");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Ready
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_clears_a_stuck_provisioning_without_the_reconcile_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        svc.cluster_down(Request::new(ClusterDownRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("no role is held, so recording Down is the whole teardown");
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Down
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_add_nodes_is_refused_without_the_reconcile_loop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "node-b", 6819).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        let err = svc
+            .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
+                caller: "root".into(),
+                nodes: "node-b".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("nothing would enroll the node");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
+    }
+
+    /// `reconfigure` swaps the live config but cannot stop a loop started at boot, so a
+    /// controller that booted with `[cluster] enabled` must keep accepting `up`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_still_accepted_after_reconfigure_drops_the_cluster_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conf_path = dir.path().join("spur.conf");
+        let with_cluster = "cluster_name = \"test\"\n\
+             [controller]\nfirst_job_id = 1\n\
+             [[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n\
+             [cluster]\nenabled = true\n";
+        std::fs::write(&conf_path, with_cluster).unwrap();
+        let config = spur_core::config::SlurmConfig::load_from_file(&conf_path).unwrap();
+        let cluster = std::sync::Arc::new(
+            crate::cluster::ClusterManager::new_with_config_path(
+                config,
+                dir.path(),
+                Some(conf_path.clone()),
+            )
+            .unwrap(),
+        );
+        let svc = test_service_over(&dir, cluster).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+
+        std::fs::write(
+            &conf_path,
+            with_cluster.replace("[cluster]\nenabled = true\n", ""),
+        )
+        .unwrap();
+        svc.cluster.reconfigure().unwrap();
+        assert!(
+            !svc.cluster.config().cluster.enabled,
+            "reconfigure must swap the live config"
+        );
+
+        let resp = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("the loop started at boot is still running");
+        assert!(resp.into_inner().accepted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_scopes_membership_to_selected_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b", "node-c"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -13250,7 +17708,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejects_control_plane_outside_scope() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b", "node-c"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -13293,7 +17751,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_unions_into_scoped_member_set() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         // Scoped to {node-a, node-b}; node-c is registered but out of scope.
         scoped_assigned_cluster(&svc).await;
         let resp = svc
@@ -13315,7 +17773,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_rejected_on_whole_inventory_cluster() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         for (i, n) in ["node-a", "node-b"].iter().enumerate() {
             register_plain_node(&svc, n, 6818 + i as u16).await;
         }
@@ -13343,7 +17801,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_add_nodes_rejects_control_plane_node() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await; // control plane = node-a
         let err = svc
             .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
@@ -13477,7 +17935,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_bare_reup_preserves_recorded_scope() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         let resp = svc
             .cluster_up(Request::new(ClusterUpRequest {
@@ -13498,7 +17956,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_with_identical_scope_is_a_noop() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         // Same scope expressed again (not a bare re-up) must not rewrite the recorded state.
         let resp = svc
@@ -13522,7 +17980,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejects_scope_change_on_assigned_cluster() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         let err = svc
             .cluster_up(Request::new(ClusterUpRequest {
@@ -13539,7 +17997,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_rejected_while_teardown_drains_roles() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         scoped_assigned_cluster(&svc).await;
         // down clears the recorded scope/CP immediately; node-a's role drains on a later tick. A
         // re-up in that window must be rejected, not silently widen to the whole inventory.
@@ -13701,7 +18159,7 @@ mod tests {
     async fn cluster_up_denied_for_named_caller_when_accounting_off() {
         // Cold cache = accounting disabled: a named caller is not admin, so up fails closed.
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = k0s_test_service(&dir).await;
         let err = svc
             .cluster_up(Request::new(ClusterUpRequest {
                 caller: "alice".into(),
@@ -13715,19 +18173,19 @@ mod tests {
     #[test]
     fn select_step_node_empty_request_uses_first_allocated() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert_eq!(select_step_node(&allocated, ""), Ok("node001"));
+        assert_eq!(select_step_node(&allocated, &[], ""), Ok("node001"));
     }
 
     #[test]
     fn select_step_node_named_request_targets_that_node() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert_eq!(select_step_node(&allocated, "node002"), Ok("node002"));
+        assert_eq!(select_step_node(&allocated, &[], "node002"), Ok("node002"));
     }
 
     #[test]
     fn select_step_node_rejects_node_outside_allocation() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        let err = select_step_node(&allocated, "node999").unwrap_err();
+        let err = select_step_node(&allocated, &[], "node999").unwrap_err();
         assert!(err.contains("node999"));
         assert!(err.contains("not allocated"));
     }
@@ -13735,13 +18193,13 @@ mod tests {
     #[test]
     fn select_step_node_empty_request_no_nodes_errors() {
         let allocated: Vec<String> = Vec::new();
-        assert!(select_step_node(&allocated, "").is_err());
+        assert!(select_step_node(&allocated, &[], "").is_err());
     }
 
     #[test]
     fn select_step_node_rejects_comma_joined_request() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert!(select_step_node(&allocated, "node001,node002").is_err());
+        assert!(select_step_node(&allocated, &[], "node001,node002").is_err());
     }
 
     #[test]
@@ -13752,7 +18210,7 @@ mod tests {
             "node003".to_string(),
         ];
         assert_eq!(
-            resolve_step_nodes(&allocated, 2, "", "").unwrap(),
+            resolve_step_nodes(&allocated, &[], 2, "", "").unwrap(),
             vec!["node001".to_string(), "node002".to_string()]
         );
     }
@@ -13765,7 +18223,7 @@ mod tests {
             "node003".to_string(),
         ];
         assert_eq!(
-            resolve_step_nodes(&allocated, 0, "node[003,001]", "").unwrap(),
+            resolve_step_nodes(&allocated, &[], 0, "node[003,001]", "").unwrap(),
             vec!["node003".to_string(), "node001".to_string()]
         );
     }
@@ -13773,10 +18231,10 @@ mod tests {
     #[test]
     fn resolve_step_nodes_rejects_unallocated_and_oversized_requests() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert!(resolve_step_nodes(&allocated, 3, "", "")
+        assert!(resolve_step_nodes(&allocated, &[], 3, "", "")
             .unwrap_err()
             .contains("only 2 allocated"));
-        assert!(resolve_step_nodes(&allocated, 0, "node003", "")
+        assert!(resolve_step_nodes(&allocated, &[], 0, "node003", "")
             .unwrap_err()
             .contains("not allocated"));
     }
@@ -13790,13 +18248,22 @@ mod tests {
             spur_core::job::NodeCompletion { code: 0, signal: 0 },
         );
         let held = job.held_nodes();
+        let finished = job.finished_nodes();
 
         assert_eq!(
-            resolve_step_nodes(&held, 0, "", "").unwrap(),
+            resolve_step_nodes(&held, &finished, 0, "", "").unwrap(),
             vec!["node002".to_string(), "node003".to_string()],
             "the default step skips the node that reported"
         );
-        assert!(resolve_step_nodes(&held, 0, "node001", "")
+        assert_eq!(
+            resolve_step_nodes(&held, &finished, 0, "node001", "").unwrap_err(),
+            "node node001 already finished its part of this job"
+        );
+        assert_eq!(
+            resolve_step_nodes(&held, &finished, 0, "", "node001").unwrap_err(),
+            "node node001 already finished its part of this job"
+        );
+        assert!(resolve_step_nodes(&held, &finished, 0, "node009", "")
             .unwrap_err()
             .contains("not allocated"));
     }
@@ -13804,7 +18271,7 @@ mod tests {
     #[test]
     fn resolve_step_nodes_rejects_conflicting_count_and_nodelist() {
         let allocated = vec!["node001".to_string(), "node002".to_string()];
-        assert!(resolve_step_nodes(&allocated, 1, "node[001-002]", "")
+        assert!(resolve_step_nodes(&allocated, &[], 1, "node[001-002]", "")
             .unwrap_err()
             .contains("nodelist names 2"));
     }
@@ -13813,33 +18280,52 @@ mod tests {
     fn validate_step_nodes_for_run_requires_running_on_allocated_nodes() {
         use spur_core::step::StepState;
         let allocated = vec!["n1".to_string(), "n2".to_string()];
-        validate_step_nodes_for_run(1, 0, StepState::Running, &["n1".into()], &allocated)
+        validate_step_nodes_for_run(1, 0, StepState::Running, &["n1".into()], &allocated, &[])
             .expect("running step on an allocated node is valid");
         assert!(validate_step_nodes_for_run(
             1,
             0,
             StepState::Completed,
             &["n1".into()],
-            &allocated
+            &allocated,
+            &[]
         )
         .unwrap_err()
         .contains("COMPLETED"));
-        assert!(
-            validate_step_nodes_for_run(1, 0, StepState::Pending, &["n1".into()], &allocated)
-                .unwrap_err()
-                .contains("PENDING")
-        );
+        assert!(validate_step_nodes_for_run(
+            1,
+            0,
+            StepState::Pending,
+            &["n1".into()],
+            &allocated,
+            &[]
+        )
+        .unwrap_err()
+        .contains("PENDING"));
         assert!(validate_step_nodes_for_run(
             1,
             0,
             StepState::Running,
             &["gone".into()],
-            &allocated
+            &allocated,
+            &[]
         )
         .unwrap_err()
         .contains("not in the job's current allocation"));
+        assert_eq!(
+            validate_step_nodes_for_run(
+                1,
+                0,
+                StepState::Running,
+                &["n3".into()],
+                &allocated,
+                &["n3".into()]
+            )
+            .unwrap_err(),
+            "node n3 already finished its part of this job"
+        );
         assert!(
-            validate_step_nodes_for_run(1, 0, StepState::Running, &[], &allocated)
+            validate_step_nodes_for_run(1, 0, StepState::Running, &[], &allocated, &[])
                 .unwrap_err()
                 .contains("has no nodes")
         );
@@ -13886,6 +18372,211 @@ mod tests {
             stored("sbatch \u{1b}[2Kjob.sh"),
             Some("sbatch  [2Kjob.sh".to_string())
         );
+    }
+
+    #[test]
+    fn node_to_proto_shows_the_reserved_cores_per_gpu() {
+        use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
+        use spur_core::cpu_topology::{CpuRecord, CpuTopology};
+        let records: Vec<CpuRecord> = (0..4)
+            .flat_map(|core| {
+                [core, core + 4].map(|cpu| CpuRecord {
+                    cpu,
+                    socket: 0,
+                    core_id: core,
+                    numa_node: Some(0),
+                })
+            })
+            .collect();
+        let mut node = spur_core::node::Node::new("n1".into(), Default::default());
+        node.detected_resources.topology = Some(CpuTopology::from_cpus(&records));
+        node.core_layout = Some(CoreLayout {
+            spec_cpus: vec![],
+            mem_spec_mb: 0,
+            gpu_reserved: vec![
+                GpuReservedCpus {
+                    stable_id: 1,
+                    cpus: vec![0, 4],
+                },
+                GpuReservedCpus {
+                    stable_id: 2,
+                    cpus: vec![1, 5],
+                },
+            ],
+            general_cpus: vec![2, 3, 6, 7],
+            daemons_off_spec: false,
+            trimmed_cpus: vec![],
+        });
+        let info = node_to_proto(&node);
+        assert_eq!(info.restricted_cores_per_gpu, 1, "one core, two threads");
+        assert_eq!(info.reserved_cpus, "0-1,4-5");
+
+        node.core_layout = None;
+        let info = node_to_proto(&node);
+        assert_eq!(info.restricted_cores_per_gpu, 0);
+        assert_eq!(info.reserved_cpus, "");
+    }
+
+    #[test]
+    fn node_to_proto_carries_cpu_shape_gpu_cpus_and_capabilities() {
+        use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
+        use spur_core::cpu_topology::{CpuRecord, CpuTopology};
+        use spur_core::device::Device;
+        let records: Vec<CpuRecord> = (0..4)
+            .flat_map(|core| {
+                [core, core + 4].map(|cpu| CpuRecord {
+                    cpu,
+                    socket: 0,
+                    core_id: core,
+                    numa_node: Some(0),
+                })
+            })
+            .collect();
+        let gpu = |stable_id: u64, numa_node: Option<u32>| Device {
+            numa_node,
+            ..Device::gpu(stable_id, "mi300x", stable_id as u32)
+        };
+        let mut node = spur_core::node::Node::new(
+            "n1".into(),
+            spur_core::resource::ResourceSet {
+                devices: vec![gpu(1, Some(0)), gpu(2, None)],
+                ..Default::default()
+            },
+        );
+        node.detected_resources.topology = Some(CpuTopology::from_cpus(&records));
+        node.core_layout = Some(CoreLayout {
+            spec_cpus: vec![],
+            mem_spec_mb: 0,
+            gpu_reserved: vec![
+                GpuReservedCpus {
+                    stable_id: 1,
+                    cpus: vec![0, 4],
+                },
+                GpuReservedCpus {
+                    stable_id: 2,
+                    cpus: vec![1, 5],
+                },
+            ],
+            general_cpus: vec![2, 3, 6, 7],
+            daemons_off_spec: false,
+            trimmed_cpus: vec![],
+        });
+        node.capabilities = vec!["signal-job".into(), "step-resources".into()];
+
+        let info = node_to_proto(&node);
+        assert_eq!(
+            info.socket_core_thread,
+            Some(SocketCoreThread {
+                sockets: 1,
+                cores_per_socket: 4,
+                threads_per_core: 2
+            })
+        );
+        assert_eq!(
+            info.gpu_cpus,
+            vec![
+                GpuCpus {
+                    stable_id: 1,
+                    reserved_cpus: "0,4".into(),
+                    affinity_cpus: "0-7".into()
+                },
+                GpuCpus {
+                    stable_id: 2,
+                    reserved_cpus: "1,5".into(),
+                    affinity_cpus: String::new()
+                },
+            ]
+        );
+        assert_eq!(info.capabilities, node.capabilities);
+
+        node.detected_resources.topology = None;
+        node.core_layout = None;
+        node.capabilities.clear();
+        let info = node_to_proto(&node);
+        assert_eq!(
+            info.socket_core_thread, None,
+            "unknown stays unset, not zero"
+        );
+        assert!(info.gpu_cpus.is_empty());
+        assert!(info.capabilities.is_empty());
+    }
+
+    #[test]
+    fn def_cpu_per_gpu_round_trips_through_partition_requests() {
+        let create = CreatePartitionRequest {
+            def_cpu_per_gpu: Some(8),
+            ..Default::default()
+        };
+        let limits = create_request_limits(&create).expect("valid");
+        assert_eq!(limits.def_cpu_per_gpu, Some(8));
+        let zero = CreatePartitionRequest {
+            def_cpu_per_gpu: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            create_request_limits(&zero).expect("valid").def_cpu_per_gpu,
+            None
+        );
+
+        let update = |def| UpdatePartitionRequest {
+            def_cpu_per_gpu: def,
+            ..Default::default()
+        };
+        assert_eq!(
+            update_request_limits(&update(None)).def_cpu_per_gpu,
+            None,
+            "no change"
+        );
+        assert_eq!(
+            update_request_limits(&update(Some(0))).def_cpu_per_gpu,
+            Some(None),
+            "clear"
+        );
+        assert_eq!(
+            update_request_limits(&update(Some(16))).def_cpu_per_gpu,
+            Some(Some(16))
+        );
+
+        let part = spur_core::partition::Partition {
+            name: "gpu".into(),
+            def_cpu_per_gpu: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(partition_to_proto(&part).def_cpu_per_gpu, Some(8));
+    }
+
+    #[test]
+    fn proto_to_job_spec_reads_a_zero_cpus_per_task_as_not_given() {
+        let spec = |cpus_per_task| spur_proto::proto::JobSpec {
+            name: "j".into(),
+            cpus_per_task,
+            ..Default::default()
+        };
+        let unset = proto_to_job_spec(spec(0)).expect("valid");
+        assert_eq!(unset.cpus_per_task, 1);
+        assert!(unset.cpus_per_task_unset);
+        let explicit = proto_to_job_spec(spec(1)).expect("valid");
+        assert_eq!(explicit.cpus_per_task, 1);
+        assert!(
+            !explicit.cpus_per_task_unset,
+            "an old client's 1 is explicit"
+        );
+    }
+
+    #[test]
+    fn proto_to_job_spec_maps_the_per_gpu_options() {
+        let spec = |cpus_per_gpu, memory_per_gpu_mb| spur_proto::proto::JobSpec {
+            name: "j".into(),
+            cpus_per_gpu,
+            memory_per_gpu_mb,
+            ..Default::default()
+        };
+        let set = proto_to_job_spec(spec(Some(8), 32_000)).expect("valid");
+        assert_eq!(set.cpus_per_gpu, Some(8));
+        assert_eq!(set.memory_per_gpu_mb, Some(32_000));
+        let unset = proto_to_job_spec(spec(None, 0)).expect("valid");
+        assert_eq!(unset.cpus_per_gpu, None);
+        assert_eq!(unset.memory_per_gpu_mb, None);
     }
 
     #[test]
@@ -14007,6 +18698,86 @@ mod tests {
     }
 
     #[test]
+    fn proto_to_job_spec_carries_the_requested_script_placement() {
+        use spur_core::script_placement::ScriptPlacement;
+
+        let spec = |script_placement: &str| spur_proto::proto::JobSpec {
+            name: "j".into(),
+            script_placement: script_placement.into(),
+            ..Default::default()
+        };
+        let stored = |value: &str| {
+            proto_to_job_spec(spec(value))
+                .expect("valid spec")
+                .script_placement
+        };
+
+        assert_eq!(stored(""), None, "unset leaves it to the cluster default");
+        assert_eq!(stored("auto"), Some(ScriptPlacement::Auto));
+        assert_eq!(stored("batch-host"), Some(ScriptPlacement::BatchHost));
+        assert_eq!(stored("all-nodes"), Some(ScriptPlacement::AllNodes));
+
+        let err = proto_to_job_spec(spec("bogus")).unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("batch-host"), "{}", err.message());
+    }
+
+    #[test]
+    fn job_to_proto_reports_the_batch_host_and_both_placements() {
+        use spur_core::job::{Job, JobSpec};
+        use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
+
+        let mut job = Job::new(
+            7,
+            JobSpec {
+                script: Some("#!/bin/bash\n./train\n".into()),
+                script_placement: Some(ScriptPlacement::Auto),
+                ..Default::default()
+            },
+        );
+        let pending = job_to_proto(&job);
+        assert_eq!(pending.batch_host, "");
+        assert_eq!(pending.script_placement, "auto");
+        assert_eq!(pending.resolved_script_placement, "");
+
+        job.allocated_nodes = vec!["n2".into(), "n1".into()];
+        job.resolved_placement = Some(ResolvedPlacement::BatchHost);
+        let reserved = job_to_proto(&job);
+        assert_eq!(reserved.batch_host, "", "a reservation is not a start");
+        assert_eq!(reserved.resolved_script_placement, "");
+
+        job.start_time = Some(chrono::Utc::now());
+        let started = job_to_proto(&job);
+        assert_eq!(started.batch_host, "n2", "the first allocated node");
+        assert_eq!(started.resolved_script_placement, "batch-host");
+
+        job.resolved_placement = None;
+        assert_eq!(
+            job_to_proto(&job).resolved_script_placement,
+            "all-nodes",
+            "a run an older controller started follows its script"
+        );
+    }
+
+    #[test]
+    fn only_a_batch_job_reports_a_batch_host() {
+        use spur_core::job::{Job, JobSpec};
+
+        let mut job = Job::new(
+            7,
+            JobSpec {
+                script: Some("sleep infinity".into()),
+                interactive: true,
+                ..Default::default()
+            },
+        );
+        job.allocated_nodes = vec!["n1".into()];
+        job.start_time = Some(chrono::Utc::now());
+
+        assert_eq!(job_to_proto(&job).batch_host, "");
+    }
+
+    #[test]
     fn job_to_proto_reports_requested_placement_and_submit_line() {
         use spur_core::job::{Job, JobSpec};
 
@@ -14047,6 +18818,7 @@ mod tests {
         let signaled_at = Utc::now();
         let deadline = signaled_at + Duration::seconds(60);
         job.preempt_pending = Some(PreemptPending {
+            preemption_claim: None,
             signaled_at,
             deadline,
             preempted_by: 9,
@@ -14076,6 +18848,38 @@ mod tests {
     }
 
     #[test]
+    fn job_to_proto_reports_the_effective_partition_beside_the_request() {
+        use spur_core::job::{Job, JobSpec};
+
+        let mut job = Job::new(
+            7,
+            JobSpec {
+                partition: Some("cpu,wide".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(job_to_proto(&job).effective_partition, "");
+        job.start_in_partition(Some("wide".into()), None);
+        let info = job_to_proto(&job);
+        assert_eq!(info.partition, "cpu,wide");
+        assert_eq!(info.effective_partition, "wide");
+    }
+
+    #[test]
+    fn job_to_proto_reports_per_gpu_memory_as_mem_per_tres() {
+        use spur_core::job::{Job, JobSpec};
+
+        let mut job = Job::new(7, JobSpec::default());
+        assert_eq!(job_to_proto(&job).mem_per_tres, "");
+        job.spec.memory_per_gpu_mb = Some(8192);
+        job.spec.cpus_per_gpu = Some(8);
+        let info = job_to_proto(&job);
+        assert_eq!(info.mem_per_tres, "gpu:8192");
+        assert_eq!(info.min_memory_node_mb, 0);
+        assert_eq!(info.cpus_per_gpu, Some(8));
+    }
+
+    #[test]
     fn requested_tres_summarizes_cpu_memory_nodes_and_gpus() {
         use spur_core::job::JobSpec;
 
@@ -14089,7 +18893,6 @@ mod tests {
         };
         assert_eq!(requested_tres(&spec), "cpu=16,mem=32000M,node=2,gres/gpu=8");
         assert_eq!(min_cpus_per_node(&spec), 8);
-        assert_eq!(min_memory_per_node_mb(&spec), 16000);
     }
 
     #[test]
@@ -14109,6 +18912,41 @@ mod tests {
     }
 
     #[test]
+    fn requested_tres_memory_per_cpu_totals_the_real_cpu_ask() {
+        use spur_core::job::JobSpec;
+
+        // -N2 -n3 --mem-per-cpu=4096: the busier node needs 8192, but the job
+        // asks for 3 CPUs x 4096, not 8192 on both nodes.
+        let spec = JobSpec {
+            num_nodes: 2,
+            num_tasks: 3,
+            cpus_per_task: 1,
+            memory_per_cpu_mb: Some(4096),
+            ..Default::default()
+        };
+        assert_eq!(requested_tres(&spec), "cpu=3,mem=12288M,node=2");
+    }
+
+    #[test]
+    fn requested_tres_and_min_cpus_count_cpus_per_gpu() {
+        let spec = spur_core::job::JobSpec {
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 1,
+            cpus_per_task_unset: true,
+            cpus_per_gpu: Some(8),
+            gres: vec!["gpu:2".into()],
+            ..Default::default()
+        };
+        assert!(
+            requested_tres(&spec).starts_with("cpu=16,"),
+            "{}",
+            requested_tres(&spec)
+        );
+        assert_eq!(min_cpus_per_node(&spec), 16);
+    }
+
+    #[test]
     fn requested_tres_saturates_instead_of_overflowing() {
         use spur_core::job::JobSpec;
 
@@ -14124,7 +18962,6 @@ mod tests {
             requested_tres(&spec),
             format!("cpu=18446744065119617025,mem={}M,node=1", u64::MAX)
         );
-        assert_eq!(min_memory_per_node_mb(&spec), u64::MAX);
     }
 
     #[test]
@@ -14138,7 +18975,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(requested_tres(&spec), "cpu=1,node=1");
-        assert_eq!(min_memory_per_node_mb(&spec), 0);
+    }
+
+    #[test]
+    fn requested_tres_totals_per_gpu_memory_over_the_gpu_total() {
+        let spec = spur_core::job::JobSpec {
+            num_nodes: 2,
+            num_tasks: 2,
+            memory_per_gpu_mb: Some(1000),
+            gpus: Some(spur_core::gpu_request::GpuRequest {
+                count: 3,
+                gpu_type: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(requested_tres(&spec), "cpu=2,mem=3000M,node=2,gres/gpu=3");
+        assert_eq!(min_memory_requested_mb(&spec), 0);
     }
 
     #[test]
@@ -14186,7 +19038,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(min_cpus_per_node(&spec), 8);
-        assert_eq!(min_memory_per_node_mb(&spec), 8000);
     }
 
     #[test]
@@ -14251,6 +19102,7 @@ mod tests {
             users: Vec::new(),
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         }
     }
 
@@ -14455,6 +19307,7 @@ mod tests {
                 ..Default::default()
             },
             owner: String::new(),
+            partition: None,
         };
         let maint = Reservation {
             name: "maint".into(),
@@ -14469,6 +19322,7 @@ mod tests {
                 ..Default::default()
             },
             owner: String::new(),
+            partition: None,
         };
         let reservations = vec![plain, maint];
         annotate_nodes_with_reservations(&mut nodes, &reservations, Utc::now(), |_| true);
@@ -14522,6 +19376,10 @@ mod tests {
             (
                 anyhow::Error::from(JobUpdateRefusal::InvalidArgument("bad list".into())),
                 Code::InvalidArgument,
+            ),
+            (
+                anyhow::Error::from(JobUpdateRefusal::PermissionDenied("operator only".into())),
+                Code::PermissionDenied,
             ),
             (anyhow::anyhow!("raft write failed"), Code::Internal),
         ];
@@ -14735,37 +19593,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn list_reservations_filters_by_name() {
-        use spur_core::resource::ResourceSet;
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
-
-        for n in ["n1", "n2"] {
-            svc.cluster
-                .register_node(
-                    n.into(),
-                    n.into(),
-                    ResourceSet {
-                        cpus: 4,
-                        memory_mb: 8000,
-                        ..Default::default()
-                    },
-                    "127.0.0.1".into(),
-                    6818,
-                    String::new(),
-                    String::new(),
-                    spur_core::node::NodeSource::NativeHost,
-                    std::collections::HashMap::new(),
-                    Vec::new(),
-                    true,
-                )
-                .unwrap();
-        }
-        for _ in 0..200 {
-            if svc.cluster.get_node("n1").is_some() && svc.cluster.get_node("n2").is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        register_reservation_nodes(&svc, &["n1", "n2"]).await;
 
         for (name, node) in [("rocm_patch", "n1"), ("other_resv", "n2")] {
             svc.create_reservation(admin_request(CreateReservationRequest {
@@ -14777,6 +19607,7 @@ mod tests {
                 users: Vec::new(),
                 flags: Vec::new(),
                 user: String::new(),
+                partition: String::new(),
             }))
             .await
             .unwrap();
@@ -14826,6 +19657,102 @@ mod tests {
             reservation_read_scope(&svc.cluster, Some(&viewer("alice", false))),
             spur_core::rbac::ReadScope::All
         ));
+    }
+
+    async fn register_reservation_nodes(svc: &ControllerService, nodes: &[&str]) {
+        use spur_core::resource::ResourceSet;
+        for &n in nodes {
+            svc.cluster
+                .register_node(
+                    n.into(),
+                    n.into(),
+                    ResourceSet {
+                        cpus: 4,
+                        memory_mb: 8000,
+                        ..Default::default()
+                    },
+                    "127.0.0.1".into(),
+                    6818,
+                    String::new(),
+                    String::new(),
+                    spur_core::node::NodeSource::NativeHost,
+                    std::collections::HashMap::new(),
+                    Vec::new(),
+                    true,
+                )
+                .unwrap();
+        }
+        for _ in 0..200 {
+            if nodes.iter().all(|n| svc.cluster.get_node(n).is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    fn partitioned_reservation_request(
+        name: &str,
+        node: &str,
+        partition: &str,
+    ) -> CreateReservationRequest {
+        CreateReservationRequest {
+            name: name.into(),
+            start_time: "now".into(),
+            duration_minutes: 60,
+            nodes: vec![node.into()],
+            accounts: Vec::new(),
+            users: Vec::new(),
+            flags: Vec::new(),
+            user: String::new(),
+            partition: partition.into(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_reservation_rejects_unknown_partition() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_reservation_nodes(&svc, &["n1"]).await;
+
+        let status = svc
+            .create_reservation(admin_request(partitioned_reservation_request(
+                "r1", "n1", "nope",
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_reservations_reports_partition() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_reservation_nodes(&svc, &["n1", "n2"]).await;
+
+        for (name, node, partition) in [("r1", "n1", " default "), ("r2", "n2", "   ")] {
+            svc.create_reservation(admin_request(partitioned_reservation_request(
+                name, node, partition,
+            )))
+            .await
+            .unwrap();
+        }
+
+        let all = svc
+            .list_reservations(Request::new(ListReservationsRequest {
+                name: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .reservations;
+        let partition_of = |name: &str| {
+            all.iter()
+                .find(|r| r.name == name)
+                .map(|r| r.partition.clone())
+                .unwrap()
+        };
+        assert_eq!(partition_of("r1"), "default");
+        assert_eq!(partition_of("r2"), "");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14885,6 +19812,7 @@ mod tests {
                 users,
                 flags: Vec::new(),
                 user: String::new(),
+                partition: String::new(),
             }))
             .await
             .unwrap();
@@ -15206,6 +20134,264 @@ mod tests {
             !token_resp.into_inner().token_id.is_empty(),
             "the admin's token must be issued"
         );
+    }
+
+    async fn partition_info(svc: &ControllerService, name: &str) -> PartitionInfo {
+        svc.get_partitions(Request::new(GetPartitionsRequest { name: name.into() }))
+            .await
+            .unwrap()
+            .into_inner()
+            .partitions
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partition_resource_limits_round_trip_through_the_partition_api() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        svc.create_partition(admin_request(CreatePartitionRequest {
+            name: "cpu".into(),
+            nodes: "ALL".into(),
+            max_cpus_per_node: Some(64),
+            max_tres_per_node: [("mem".to_string(), 131_072), ("gres/gpu".to_string(), 0)].into(),
+            max_mem_per_node: Some(65_536),
+            def_mem_per_cpu: Some(1024),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+        let info = partition_info(&svc, "cpu").await;
+        assert_eq!(info.max_cpus_per_node, Some(64));
+        assert_eq!(
+            info.max_tres_per_node,
+            [
+                ("cpu".to_string(), 64),
+                ("mem".to_string(), 131_072),
+                ("gres/gpu".to_string(), 0)
+            ]
+            .into()
+        );
+        assert_eq!(info.max_mem_per_node, Some(65_536));
+        assert_eq!(info.def_mem_per_cpu, Some(1024));
+        assert_eq!(info.max_mem_per_cpu, None);
+
+        svc.update_partition(admin_request(UpdatePartitionRequest {
+            name: "cpu".into(),
+            max_cpus_per_node: Some(0),
+            max_mem_per_node: Some(0),
+            max_mem_per_cpu: Some(2048),
+            def_mem_per_gpu: Some(8192),
+            def_mem_per_cpu: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let info = partition_info(&svc, "cpu").await;
+        assert_eq!(info.max_cpus_per_node, None, "0 clears the cpu cap");
+        assert!(info.max_tres_per_node.contains_key("mem"));
+        assert_eq!(info.max_mem_per_node, None);
+        assert_eq!(info.max_mem_per_cpu, Some(2048));
+        assert_eq!(info.def_mem_per_cpu, None);
+        assert_eq!(info.def_mem_per_gpu, Some(8192));
+
+        svc.update_partition(admin_request(UpdatePartitionRequest {
+            name: "cpu".into(),
+            set_max_tres_per_node: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert!(partition_info(&svc, "cpu")
+            .await
+            .max_tres_per_node
+            .is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partition_api_rejects_conflicting_or_invalid_limits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let alias_and_key = svc
+            .create_partition(admin_request(CreatePartitionRequest {
+                name: "cpu".into(),
+                nodes: "ALL".into(),
+                max_cpus_per_node: Some(8),
+                max_tres_per_node: [("cpu".to_string(), 8)].into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(alias_and_key.code(), Code::InvalidArgument);
+
+        let both_max = svc
+            .create_partition(admin_request(CreatePartitionRequest {
+                name: "cpu".into(),
+                nodes: "ALL".into(),
+                max_mem_per_node: Some(1),
+                max_mem_per_cpu: Some(1),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(both_max.code(), Code::InvalidArgument);
+
+        svc.create_partition(admin_request(CreatePartitionRequest {
+            name: "cpu".into(),
+            nodes: "ALL".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let bad_key = svc
+            .update_partition(admin_request(UpdatePartitionRequest {
+                name: "cpu".into(),
+                max_tres_per_node: [("disk".to_string(), 1)].into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_key.code(), Code::InvalidArgument);
+        let conflict = svc
+            .update_partition(admin_request(UpdatePartitionRequest {
+                name: "cpu".into(),
+                max_cpus_per_node: Some(4),
+                max_tres_per_node: [("cpu".to_string(), 4)].into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partition_limit_fields_are_gated_like_every_other_partition_field() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        fn as_mallory<T>(inner: T) -> Request<T> {
+            let mut r = Request::new(inner);
+            r.extensions_mut().insert(viewer("mallory", false));
+            r
+        }
+        svc.create_partition(admin_request(CreatePartitionRequest {
+            name: "cpu".into(),
+            nodes: "ALL".into(),
+            max_cpus_per_node: Some(8),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let configured = partition_info(&svc, "cpu").await;
+
+        let plain_create = CreatePartitionRequest {
+            name: "pwn".into(),
+            nodes: "ALL".into(),
+            ..Default::default()
+        };
+        let capped_create = CreatePartitionRequest {
+            max_cpus_per_node: Some(64),
+            max_tres_per_node: [("mem".to_string(), 1)].into(),
+            def_mem_per_cpu: Some(1),
+            ..plain_create.clone()
+        };
+        let plain = svc
+            .create_partition(as_mallory(plain_create))
+            .await
+            .unwrap_err();
+        let capped = svc
+            .create_partition(as_mallory(capped_create))
+            .await
+            .unwrap_err();
+        assert_eq!(capped.code(), Code::PermissionDenied);
+        assert_eq!(capped.message(), plain.message());
+
+        let plain_update = UpdatePartitionRequest {
+            name: "cpu".into(),
+            priority_tier: Some(9),
+            ..Default::default()
+        };
+        let capped_update = UpdatePartitionRequest {
+            max_cpus_per_node: Some(64),
+            max_tres_per_node: [("gres/gpu".to_string(), 8)].into(),
+            set_max_tres_per_node: true,
+            max_mem_per_node: Some(1),
+            ..plain_update.clone()
+        };
+        let plain = svc
+            .update_partition(as_mallory(plain_update))
+            .await
+            .unwrap_err();
+        let capped = svc
+            .update_partition(as_mallory(capped_update.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(capped.code(), Code::PermissionDenied);
+        assert_eq!(capped.message(), plain.message());
+
+        assert!(svc.cluster.get_partitions().iter().all(|p| p.name != "pwn"));
+        assert_eq!(partition_info(&svc, "cpu").await, configured);
+
+        svc.update_partition(admin_request(capped_update))
+            .await
+            .expect("an admin may set the same fields");
+        assert_eq!(
+            partition_info(&svc, "cpu").await.max_cpus_per_node,
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn create_treats_a_zero_max_cpus_per_node_as_unset() {
+        let limits = create_request_limits(&CreatePartitionRequest {
+            name: "cpu".into(),
+            max_cpus_per_node: Some(0),
+            max_tres_per_node: [("mem".to_string(), 1024)].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            limits.max_tres_per_node,
+            [("mem".to_string(), 1024)].into(),
+            "UNLIMITED (0) must not become a 0-CPU cap"
+        );
+    }
+
+    #[test]
+    fn create_keeps_an_explicit_zero_cpu_tres_entry() {
+        let limits = create_request_limits(&CreatePartitionRequest {
+            name: "nocpu".into(),
+            max_cpus_per_node: Some(0),
+            max_tres_per_node: [("cpu".to_string(), 0)].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(limits.max_tres_per_node, [("cpu".to_string(), 0)].into());
+    }
+
+    #[test]
+    fn partition_info_without_limits_encodes_no_new_fields() {
+        use prost::encoding::{decode_key, skip_field, DecodeContext};
+        use prost::Message;
+        let info = partition_to_proto(&spur_core::partition::Partition {
+            name: "plain".into(),
+            ..Default::default()
+        });
+        let wire = info.encode_to_vec();
+        let mut buf: &[u8] = &wire;
+        let mut tags = Vec::new();
+        while !buf.is_empty() {
+            let (tag, wire_type) = decode_key(&mut buf).unwrap();
+            skip_field(wire_type, tag, &mut buf, DecodeContext::default()).unwrap();
+            tags.push(tag);
+        }
+        let limit_tags = 46..=52;
+        assert!(
+            !tags.iter().any(|tag| limit_tags.contains(tag)),
+            "an older client must see the same bytes, got tags {tags:?}"
+        );
+        assert!(tags.contains(&1), "the name is still encoded: {tags:?}");
     }
 
     // --- register_agent relabeling gate ---

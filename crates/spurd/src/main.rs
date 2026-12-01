@@ -115,6 +115,41 @@ fn log_cgroup_status(cgroup: &spur_core::config::CgroupConfig) {
     }
 }
 
+/// Directories a root spurd reads and then acts on: the job spool root (scripts,
+/// wrappers) and the supervisor state dir (its `runtime/<session>/launch.json`
+/// names the uid and script root runs). Whoever can write one can act as root here.
+fn log_root_trusted_dirs(stepd_state_dir: &std::path::Path) {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let spool_root = spurd::executor::job_spool_root();
+    warn_if_untrusted(spool_root, "the job spool root");
+    // runtime/ here holds the launch specs root runs; renaming it aside needs
+    // only write access to this parent, so root owning runtime/ itself is not
+    // enough — this parent needs the same ownership as the spool root.
+    if stepd_state_dir != spool_root {
+        warn_if_untrusted(stepd_state_dir, "the supervisor state directory");
+    }
+}
+
+fn warn_if_untrusted(path: &std::path::Path, what: &str) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    if spurd::executor::is_root_trusted_dir(metadata.uid(), metadata.mode()) {
+        return;
+    }
+    warn!(
+        path = %path.display(),
+        owner_uid = metadata.uid(),
+        mode = format!("{:o}", metadata.mode() & 0o7777),
+        "{what} is not root-owned or is writable by others, so that account can act as root \
+         on this node; make it root-owned 0755 and give spurctld its own --state-dir"
+    );
+}
+
 /// Whether a best-effort config load failed only because no file exists at the default
 /// path, which is the expected shape for an agent configured entirely by flags.
 ///
@@ -382,6 +417,20 @@ async fn main() -> anyhow::Result<()> {
     }
     // Recording the exit lets replay resume after cleanup or confirmed quarantine.
     for descriptor in &stale_stepds {
+        match stepds.settle_interrupted_teardown(descriptor) {
+            Ok(true) => warn!(
+                job_id = descriptor.job_id,
+                run_attempt = descriptor.run_attempt,
+                "supervisor lost mid-teardown while the agent was down; its completion will drain the node"
+            ),
+            Ok(false) => {}
+            Err(error) => warn!(
+                job_id = descriptor.job_id,
+                run_attempt = descriptor.run_attempt,
+                %error,
+                "failed to settle a teardown the lost supervisor left unfinished"
+            ),
+        }
         match stepds.record_lost_supervisor_exit(descriptor) {
             Ok(true) => warn!(
                 job_id = descriptor.job_id,
@@ -527,7 +576,8 @@ async fn main() -> anyhow::Result<()> {
     reporter::refresh_block_file(&mut resources, block_file.as_deref());
     // Exactly the sessions replay puts back on the ledger: pinning a GPU no
     // job holds would advertise it as free.
-    let held_gpu_ids = agent_server::startup_held_gpu_ids(&recovered_stepds, &resources.gpus);
+    let current_gpus: Vec<_> = resources.gpus().cloned().collect();
+    let held_gpu_ids = agent_server::startup_held_gpu_ids(&recovered_stepds, &current_gpus);
     let startup = reporter::startup_inventory(
         &resources,
         reporter::load_baseline(stepds.root()).as_ref(),
@@ -540,18 +590,19 @@ async fn main() -> anyhow::Result<()> {
     {
         let mut reg = registry.lock().await;
         let discovered = std::mem::take(&mut *reg);
-        let reported = resources.gpus.iter().map(|g| g.stable_id).collect();
+        let reported = resources.gpus().map(|g| g.stable_id).collect();
         *reg = discovered.with_pinned(
             &DeviceRegistry::new(),
             "gpu",
             &reported,
             &startup.fences.pinned_ids(),
         );
+        warn_skipped_discovery(&DeviceRegistry::new(), &reg);
     }
     info!(
         cpus = resources.cpus,
         memory_mb = resources.memory_mb,
-        gpus = resources.gpus.len(),
+        gpus = resources.total_gpus(),
         "resources discovered"
     );
 
@@ -655,6 +706,7 @@ async fn main() -> anyhow::Result<()> {
     };
     log_memlock_status(limits.memlock);
     log_cgroup_status(&cgroup_config);
+    log_root_trusted_dirs(std::path::Path::new(&stepd_state_dir));
     let cluster_config = config
         .as_ref()
         .map(|c| c.cluster.clone())
@@ -710,12 +762,16 @@ async fn main() -> anyhow::Result<()> {
     agent_service
         .replay_adopted_allocations(&recovered_stepds, &startup.renamed)
         .await;
+    agent_service.recover_launch_holds().await;
+    // Replay has refilled the ledger, so blocked reserved CPUs can be counted;
+    // report them now rather than a period late.
+    reporter.request_heartbeat();
     // After the replay above, so an exit it has already reported is still on
     // disk to be read here, and before the server accepts its first re-attach.
     agent_service.settle_stale_stepds(&stale_stepds).await;
-    // stepd_state_dir is shared with spurctld's own state_dir when the operator
-    // hasn't set SPUR_STEPD_STATE_DIR, so it can't be required to be
-    // exclusively spurd's — use the runtime/ subdir spurd already owns.
+    // Shared with spurctld's state_dir unless --state-dir is set, so spurd owns
+    // only the runtime/ subdir here; the parent must still be root-owned (see
+    // log_root_trusted_dirs), or whoever owns it can swap in their own runtime/.
     stepd::create_private_dir_all(stepds.root())?;
     // Saved only now: the registration above is the first controller ack, and
     // the runtime dir may not have existed before this point.
@@ -1073,7 +1129,7 @@ fn spawn_inventory_refresh(
             let suspect_dropout = is_suspect_gpu_dropout(&old, &fresh);
             if suspect_dropout {
                 warn!(
-                    old_gpus = old.gpus.len(),
+                    old_gpus = old.total_gpus(),
                     "discovery returned zero GPUs; retaining capacity with unavailable fabric observations"
                 );
                 fresh = old.clone();
@@ -1134,7 +1190,7 @@ fn spawn_inventory_refresh(
                             &mut a,
                             &tick,
                             &reported,
-                            &reporter.held_spec_cpus(),
+                            &reporter.held_exclusions(),
                         )
                     };
                     match change {
@@ -1175,7 +1231,7 @@ fn spawn_inventory_refresh(
                 reporter::RefreshAction::ReportLost => {
                     let lost: Vec<u64> = {
                         let ids = |set: &spur_core::resource::ResourceSet| -> Vec<u64> {
-                            set.gpus.iter().map(|g| g.stable_id).collect()
+                            set.gpus().map(|g| g.stable_id).collect()
                         };
                         let new_ids: std::collections::HashSet<u64> =
                             ids(&fresh).into_iter().collect();
@@ -1214,7 +1270,7 @@ fn spawn_inventory_refresh(
                             &mut a,
                             &tick,
                             &reconciled,
-                            &reporter.held_spec_cpus(),
+                            &reporter.held_exclusions(),
                         )
                     };
                     if let CapacityChange::AllocatedDevicesLost(v) = change {
@@ -1286,7 +1342,7 @@ fn is_suspect_gpu_dropout(
     old: &spur_core::resource::ResourceSet,
     fresh: &spur_core::resource::ResourceSet,
 ) -> bool {
-    fresh.gpus.is_empty() && !old.gpus.is_empty()
+    fresh.gpus().next().is_none() && old.gpus().next().is_some()
 }
 
 /// Swap the candidate registry into the shared one ONLY once the tick committed
@@ -1304,10 +1360,31 @@ async fn publish_registry(
     if commit != reporter::BaselineCommit::Commit {
         return;
     }
-    let ids = reported.gpus.iter().map(|g| g.stable_id).collect();
+    let ids = reported.gpus().map(|g| g.stable_id).collect();
     let mut reg = registry.lock().await;
     let previous = std::mem::take(&mut *reg);
     *reg = candidate.with_pinned(&previous, "gpu", &ids, pinned);
+    warn_skipped_discovery(&previous, &reg);
+}
+
+/// The registry is rebuilt every refresh, so only a change is worth a warning.
+fn skipped_discovery_to_warn<'a>(
+    previous: &std::collections::BTreeSet<String>,
+    next: &'a std::collections::BTreeSet<String>,
+) -> Option<&'a std::collections::BTreeSet<String>> {
+    (!next.is_empty() && next != previous).then_some(next)
+}
+
+fn warn_skipped_discovery(previous: &DeviceRegistry, next: &DeviceRegistry) {
+    if let Some(kinds) =
+        skipped_discovery_to_warn(previous.skipped_discovery(), next.skipped_discovery())
+    {
+        warn!(
+            ?kinds,
+            "[devices] auto_detect is on, but on-disk CDI specs supply these device kinds; \
+             using the specs and not discovering them live"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1474,6 +1551,7 @@ mod tests {
             .append(&stepd::StepdObligation::ExitObserved {
                 exit_code: 0,
                 signal: 0,
+                synthesized: false,
             })
             .expect("record the step's exit");
 
@@ -1519,21 +1597,22 @@ mod tests {
     }
 
     fn rs_with_gpus(n: usize) -> spur_core::resource::ResourceSet {
-        use spur_core::resource::{GpuLinkType, GpuResource};
+        use spur_core::device::Device;
         spur_core::resource::ResourceSet {
             fabric_binding_version: 0,
             block_file_revision: None,
             cpus: 8,
             memory_mb: 1024,
-            gpus: (0..n as u32)
-                .map(|i| GpuResource {
-                    device_id: i,
-                    gpu_type: "mi300x".into(),
-                    memory_mb: 0,
-                    peer_gpus: vec![],
-                    link_type: GpuLinkType::XGMI,
-                    topology: None,
+            devices: (0..n as u32)
+                .map(|i| Device {
+                    gres_name: "gpu".into(),
+                    device_type: "mi300x".into(),
                     stable_id: 128 + i as u64,
+                    numa_node: None,
+                    affinity_cpus: Vec::new(),
+
+                    index: i,
+                    topology: None,
                 })
                 .collect(),
             generic: Default::default(),
@@ -1562,6 +1641,17 @@ mod tests {
         let mut reg = DeviceRegistry::new();
         reg.populate(&CdiCache::new(), &gres_cache);
         reg
+    }
+
+    #[test]
+    fn skipped_discovery_warns_only_when_the_set_changes() {
+        use std::collections::BTreeSet;
+        let none = BTreeSet::new();
+        let gpu = BTreeSet::from(["gpu".to_string()]);
+        assert!(skipped_discovery_to_warn(&none, &none).is_none());
+        assert_eq!(skipped_discovery_to_warn(&none, &gpu), Some(&gpu));
+        assert!(skipped_discovery_to_warn(&gpu, &gpu).is_none());
+        assert!(skipped_discovery_to_warn(&gpu, &none).is_none());
     }
 
     #[tokio::test]
@@ -1618,7 +1708,7 @@ mod tests {
         registry
             .list()
             .iter()
-            .map(|e| (e.stable_id, e.device_paths.clone()))
+            .map(|e| (e.stable_id, e.node_paths().map(str::to_owned).collect()))
             .collect()
     }
 
@@ -1630,8 +1720,8 @@ mod tests {
         let candidate = gpu_registry("/dev/dri/renderD[200-202]");
         let new_devices = device_paths(&candidate);
         let mut reported = rs_with_gpus(2);
-        reported.gpus[0].stable_id = 0;
-        reported.gpus[1].stable_id = 1;
+        reported.devices[0].stable_id = 0;
+        reported.devices[1].stable_id = 1;
 
         publish_registry(
             &shared,
@@ -1677,9 +1767,9 @@ mod tests {
             &old,
         ));
         let mut reported = old.clone();
-        reported.gpus.truncate(1);
+        reported.devices.truncate(1);
         let fences = reporter::Fences {
-            anchors: [(128, vec![reported.gpus[0].clone()])].into(),
+            anchors: [(128, vec![reported.devices[0].clone()])].into(),
         };
         let mut last = reporter::InventoryDelta::Unchanged;
 

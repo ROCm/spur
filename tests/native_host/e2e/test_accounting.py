@@ -159,8 +159,9 @@ class TestSacctUnstartedMetadata:
         c.scancel(job_id)
         assert _wait_end(c.cli, job_id)["reason"] == "UserCancel"
 
+        # job_id is the int sbatch returned; psql() has no parameter binding.
         row = c.psql(
-            "SELECT name,user_name,account,partition_name,state,num_nodes,num_tasks,"
+            "SELECT name,user_name,account,partition_name,state,num_nodes,num_tasks,"  # nosec B608
             "cpus_per_task,memory_mb,start_time IS NULL,reason,usage_recorded,"
             "time_limit_secs,to_char(submit_time AT TIME ZONE 'UTC',"
             "'YYYY-MM-DD\"T\"HH24:MI:SS') "
@@ -171,6 +172,8 @@ class TestSacctUnstartedMetadata:
             "2", "128", "t", "UserCancel", "f", "90", submit_time,
         ], row
         assert _sacct_field(c.cli, job_id, "Start", 30) == "Unknown"
+        assert _sacct_field(c.cli, job_id, "Submit", 30) == submit_time
+        assert _sacct_field(c.cli, job_id, "NodeList", 30) == "None assigned"
         output = c.sacct(["-j", str(job_id)])
         assert output.splitlines()[0].split()[-1] == "Reason", output
         assert output.splitlines()[-1].split()[-1] == "UserCancel", output
@@ -412,6 +415,38 @@ class TestSacctNodeList:
             assert _wait_sacct_nodelist(c, job_id, second) == second
         finally:
             c.cli_allow_fail(["scancel", str(job_id)])
+
+
+class TestSacctFinishedJobRecord:
+    """A finished job keeps the nodes it ran on, the QOS it ran under and when
+    it was submitted, so its placement and queue wait stay recoverable."""
+
+    def test_finished_job_reports_nodelist_qos_and_submit(self, accounting_cluster):
+        c = accounting_cluster
+        qos = "finished_qos"
+        c.sacctmgr(["add", "qos", f"name={qos}"])
+        # Long enough that the 2s squeue poll reliably sees it running.
+        script = c.write_file("acct-finished.sh", "#!/bin/bash\nsleep 20\n")
+        job_id = parse_job_id(
+            c.sbatch_when_qos_ready(["-J", "acct-finished", "-N", "1", "-q", qos, script])
+        )
+        assert job_id is not None, "acct-finished: submit failed"
+        wait_job_state(c, job_id, "R", timeout=60)
+        node = _allocated_nodes(c, job_id)
+        show = c.scontrol("show", "job", str(job_id))
+        submit_time = re.search(r"SubmitTime=(\S+)", show).group(1)
+        wait_job(c, job_id, timeout=90)
+
+        # The start record lands first; poll until the end write marks it done.
+        deadline = time.time() + 60
+        fields = []
+        while time.time() < deadline:
+            row = wait_sacct_row(c, job_id, "JobID,State,NodeList%60,QOS%30,Submit")
+            fields = row.split()
+            if fields[1] == "COMPLETED":
+                break
+            time.sleep(2)
+        assert fields[1:] == ["COMPLETED", node, qos, submit_time], fields
 
 
 def _reason(cluster, job_id: int) -> str:
@@ -881,6 +916,64 @@ class TestQosLimitReasons:
         finally:
             for job_id in submitted:
                 c.scancel(job_id)
+
+    def test_jobs_queued_for_a_busy_node_hold_no_grp_node_quota_and_the_started_job_does(
+        self, accounting_cluster
+    ):
+        """Jobs pinned to a busy node fit a grp node=1 cap but cannot start, so none of
+        them may hold it from a job behind them that can start on a free node. Once that
+        job runs it holds the cap, so none of them start when the busy node frees."""
+        c = accounting_cluster
+        if len(c.node_names) < 2:
+            pytest.skip("requires 2 nodes: one busy, one free")
+        busy = c.node_names[0]
+
+        c.sacctmgr(["add", "qos", "name=queuecap", "grptres=node=1"])
+        time.sleep(15)
+
+        hold = c.write_file("queuecap-hold.sh", "#!/bin/bash\nsleep 900\n")
+        submitted = []
+
+        def submit(name, minutes, *flags):
+            job_id = parse_job_id(
+                c.sbatch(["-J", name, "-N", "1", "--exclusive", "-t", str(minutes), *flags, hold])
+            )
+            assert job_id is not None
+            submitted.append(job_id)
+            return job_id
+
+        try:
+            # Outside the QOS, so the cap starts empty.
+            occupied = submit("qc-hold", 30, "-w", busy)
+            wait_job_state(c, occupied, "R", timeout=60)
+
+            pinned = [submit(f"qc-pinned-{i}", 10, "-q", "queuecap", "-w", busy) for i in range(10)]
+            free = submit("qc-free", 10, "-q", "queuecap")
+            try:
+                wait_job_state(c, free, "R", timeout=90)
+            except (AssertionError, TimeoutError) as exc:
+                raise AssertionError(
+                    f"jobs queued for a busy node held grp node quota: {_reason(c, free)!r}\n"
+                    f"{c.squeue(['-t', 'all', '-o', '%i %j %t %r'])}"
+                ) from exc
+            out = c.squeue_all()
+            assert job_state(out, occupied) == "R"
+            assert all(job_state(out, j) == "PD" for j in pinned), out
+
+            c.scancel(occupied)
+            wait_job(c, occupied, timeout=60)
+            # Several scheduler passes with the busy node free.
+            time.sleep(20)
+            out = c.squeue_all()
+            assert job_state(out, free) == "R", out
+            started = [j for j in pinned if job_state(out, j) != "PD"]
+            assert not started, f"grptres=node=1 over-subscribed by pinned jobs {started}\n{out}"
+            assert _reason(c, pinned[0]) == "QOSGrpNodeLimit", (
+                f"pinned job {pinned[0]} reason: {_reason(c, pinned[0])!r}"
+            )
+        finally:
+            for job_id in submitted:
+                c.cli_allow_fail(["scancel", str(job_id)])
 
     def test_jobs_that_can_both_start_cannot_go_over_the_grp_node_cap_together(
         self, accounting_cluster
@@ -1974,6 +2067,40 @@ class TestShowAssociation:
         assert any("alice" in ln for ln in rows), f"alice missing: {only_alice}"
         assert not any("bob" in ln for ln in rows), (
             f"user=alice filter must exclude bob: {only_alice}"
+        )
+
+    def test_account_qos_shows_without_users_and_users_inherit_it(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["-i", "add", "qos", "name=amd-collectives-qos"])
+        c.sacctmgr(["-i", "add", "qos", "name=amd-burst-qos"])
+        c.sacctmgr(["-i", "add", "account", "name=amd-collectives"])
+        c.sacctmgr(
+            ["-i", "modify", "account", "name=amd-collectives", "set",
+             "qos=amd-collectives-qos,amd-burst-qos"]
+        )
+
+        # The account itself is a row, even before any user is added.
+        assoc = c.sacctmgr(["show", "association", "account=amd-collectives"])
+        assert "amd-collectives-qos,amd-burst-qos" in assoc, (
+            f"account QOS missing from show association:\n{assoc}"
+        )
+
+        c.sacctmgr(["-i", "add", "user", "name=aliceacctqos", "account=amd-collectives"])
+        shown = c.sacctmgr(["show", "user", "user=aliceacctqos"])
+        alice = next(ln for ln in shown.splitlines() if "aliceacctqos" in ln)
+        assert "amd-collectives-qos,amd-burst-qos" in alice, (
+            f"user with no qos= must show the account list:\n{shown}"
+        )
+
+        c.sacctmgr(
+            ["-i", "modify", "user", "name=aliceacctqos", "account=amd-collectives",
+             "set", "qos=amd-burst-qos"]
+        )
+        shown = c.sacctmgr(["show", "user", "user=aliceacctqos"])
+        alice = next(ln for ln in shown.splitlines() if "aliceacctqos" in ln)
+        assert "amd-burst-qos" in alice, f"user qos= must be kept:\n{shown}"
+        assert "amd-collectives-qos" not in alice, (
+            f"user qos= must replace the account list:\n{shown}"
         )
 
 

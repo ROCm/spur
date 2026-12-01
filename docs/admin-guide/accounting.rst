@@ -28,7 +28,9 @@ each builds on the one before it:
   ``sacctmgr``; the cluster already exists once the controller is running.
 - **Account** — a group that owns usage and limits (a project, team, or lab).
   Accounts form a tree: an account may have a **parent** account, and limits and
-  fairshare flow down the hierarchy.
+  fairshare flow down the hierarchy. An account may also carry a QOS allow-list;
+  a user who has no allow-list of their own uses their direct account's list.
+  The list is not inherited from parent accounts.
 - **User** — a person who submits jobs. A user is attached to one or more
   accounts.
 - **Association** — the tuple ``(cluster, account, user, partition)`` that binds
@@ -168,7 +170,7 @@ Modify an account
 
 .. code-block:: bash
 
-   sacctmgr modify account name=ml set fairshare=80
+   sacctmgr modify account ml set fairshare=80 qos=highprio,normal
 
 Delete an account
 ~~~~~~~~~~~~~~~~~~
@@ -183,6 +185,10 @@ Show accounts
 .. code-block:: bash
 
    sacctmgr show account
+
+The default columns leave out the account's QOS allow-list. Add it with
+``format=Account,QOS`` or ``--long``, or read it from the account row of
+``sacctmgr show association`` (see `Show associations`_).
 
 With ``private_data = ["accounts"]``, a User sees an account only when they
 coordinate it. A user who coordinates nothing is denied once the association
@@ -237,6 +243,12 @@ Account keys
    * - ``grptres``
      - ``""``
      - Aggregate TRES cap for the account (see `TRES`_).
+   * - ``qos``
+     - unset
+     - Comma-separated allow-list of QOS this account may use. A user in the
+       account who has no ``qos=`` of their own inherits this list, both for
+       ``sacctmgr show user`` and for job admission. Set ``qos=`` empty to clear
+       it.
 
 .. note::
 
@@ -324,7 +336,8 @@ accounts the caller coordinates (see :ref:`private-data`).
 ``show user`` also prints the per-association limits (``MaxJobs``,
 ``MaxSubmit``, ``GrpSubmit``, ``MaxWall``, ``MaxTRES``, ``GrpTRES``), so you can
 read back what ``add``/``modify user`` set. An unset limit renders as a blank
-cell.
+cell. The ``QOS`` column is the user's own allow-list, or the account's list
+when the user has none.
 
 .. code-block:: text
 
@@ -335,28 +348,38 @@ cell.
 Show associations
 ~~~~~~~~~~~~~~~~~~
 
-``show association`` lists each ``(user, account)`` association as its own row,
-an association-first view of the same data ``show user`` presents user-first.
-Filter by ``account=`` and/or ``user=``.
+``show association`` lists each account and each ``(user, account)`` association
+as its own row. ``list`` is the same command as ``show``, and ``assoc`` is
+accepted as ``association``. The account row has a blank ``User``. Filter by
+``account=`` and/or ``user=``. A ``user=`` filter omits the account row. Use
+``format=`` to select columns (for example, ``format=QOS``).
+
+With ``private_data = ["accounts"]``, a User who coordinates no account gets
+the user rows without the account rows, because account definitions are visible
+only to coordinators (see `Show accounts`_). If the controller cannot list
+accounts yet (for example, while it is still loading after a restart), the user
+rows still print, and a warning on stderr says the account rows were omitted.
 
 .. code-block:: bash
 
-   sacctmgr show association account=ml user=alice
+   sacctmgr show association account=ml
 
-The columns are ``User``, ``Account``, ``Partition``, ``Share`` (this
-``(user, account)`` association's own fairshare weight, stored on the
-association and distinct from the account's weight — changing the account's
-weight does not change it), and ``Default`` (the association's default QOS).
-``Partition`` is blank for an all-partitions association. ``Share`` is blank only
-when the controller does not report a weight (an older controller predating the
-column); a stored weight of ``0`` renders ``0``.
+The columns are ``User``, ``Account``, ``Partition``, ``Share``, ``QOS``, and
+``Default``. On a user row, ``Share`` is that association's own fairshare
+weight (distinct from the account's weight — changing the account's weight
+does not change it) and ``Default`` is the association's default QOS. On the
+account row, ``Share`` is the account's fairshare weight and ``QOS`` is the
+account allow-list. ``Partition`` is blank for an all-partitions association.
+``Share`` is blank only when the controller does not report a weight (an older
+controller predating the column); a stored weight of ``0`` renders ``0``.
 
 .. code-block:: text
 
-   User            Account              Partition       Share      Default
-   ----------------------------------------------------------------------
-   alice           ml                                   1          highprio
-   carol           ml                                   1
+   User            Account              Partition       Share      QOS                            Default
+   ---------------------------------------------------------------------------------------------------------
+                   ml                                   50         highprio,normal
+   alice           ml                                   1          highprio,normal                highprio
+   carol           ml                                   1          highprio,normal
 
 User keys
 ~~~~~~~~~
@@ -384,8 +407,9 @@ User keys
      - ``""``
      - QOS applied when the user does not request one.
    * - ``qos``
-     - ``""``
-     - Comma-separated allow-list of QOS the user may request.
+     - inherited
+     - Comma-separated allow-list of QOS the user may request. When unset, the
+       user uses the account's ``qos`` list. An explicit list replaces it.
    * - ``maxrunningjobs`` (alias ``maxjobs``)
      - unset (no limit)
      - Maximum jobs running at once for this association. See
@@ -593,13 +617,11 @@ QOS keys
      - TRES cap across all of one user's jobs under this QOS.
    * - ``grptres``
      - ``""``
-     - Aggregate TRES cap across all jobs under this QOS. Counted against running
-       jobs and the jobs starting in the same scheduling pass. A pending job that
-       fits the cap but cannot be placed yet, for example because it waits for a
-       busy node, keeps its place in the queue but does not hold the rest of the
-       cap from lower-priority jobs that can start now. A pass re-checks up to
-       eight times, so a longer chain of such waiting jobs can still hold the
-       cap. The same applies to an account's ``grptres``.
+     - Aggregate TRES cap across all jobs under this QOS. Charged when a job
+       starts, on the nodes it got, so a waiting job holds none of the cap,
+       except a job whose preemption is still in flight (see
+       :ref:`limits-charged-at-start`). The same applies to an account's
+       ``grptres``.
    * - ``grpwall``
      - unset (no limit)
      - Aggregate wall-clock budget across all jobs under this QOS. A bare integer
@@ -612,6 +634,74 @@ QOS keys
      - ``""``
      - Comma-separated QOS flags. ``DenyOnLimit`` is supported (see
        :ref:`deny-on-limit`).
+
+.. _partition-qos:
+
+Partition QOS: capping a user across accounts
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A job QOS counts usage per QOS, and an association counts it per account, so a
+user who submits from several accounts, each with its own team QOS, is never
+summed in one place. A partition QOS closes that gap. Attach a QOS to a partition
+and its limits apply to every job in the partition, in addition to the job's own
+QOS, with usage counted over every job running there whatever its account or job
+QOS.
+
+.. code-block:: bash
+
+   sacctmgr add qos name=usercap maxtresperuser=node=8,gres/gpu=64
+   scontrol update PartitionName=gpu QOS=usercap
+
+or in ``spur.conf``:
+
+.. code-block:: toml
+
+   [[partitions]]
+   name = "gpu"
+   nodes = "gpu[001-064]"
+   qos = "usercap"
+
+A user over the cap waits with the usual QOS reason (``QOSMaxNodePerUserLimit``,
+``QOSMaxGRESPerUser``, …); other users and other partitions are unaffected.
+``scontrol show partition`` prints the partition QOS as ``QoS=``.
+
+How it behaves:
+
+- Every resource and running-job limit of the partition QOS applies:
+  ``MaxTRESPU``, ``MaxJobsPU``, ``MaxTRESPJ``, ``GrpTRES`` and ``MaxWall``.
+  Submit-count limits (``MaxSubmitJobsPU``, ``MaxSubmitJobsPA``, ``GrpSubmit``)
+  and ``GrpWall`` on a partition QOS are not enforced.
+- The partition QOS limits are checked while scheduling, never at submit.
+  ``DenyOnLimit`` on it has no effect, and a job that can never meet its
+  ``MaxTRESPJ`` or ``MaxWall`` is accepted and pends with that limit as its reason.
+- A job that requests no wall time takes the partition QOS ``MaxWall`` as its time
+  limit, as it does a job QOS one (see :ref:`maxwall-default`).
+- ``GrpTRES=node=N`` counts distinct nodes, as for a job QOS: a job that packs
+  onto a node the partition QOS already holds needs no new node (see
+  :ref:`grptres-node-packing`).
+- A job submitted to several partitions (``-p gpu,cpu``) is narrowed to the
+  partitions whose QOS still admits it, and waits only when none does. It is
+  charged to the QOS of the partition it starts in, when it starts (see
+  `When limits are charged`_). If an earlier start in the same scheduling pass
+  fills that QOS, the job is refused there and runs in another of its partitions
+  from the next pass.
+- Idle-fill borrowed jobs count toward the partition QOS, and a job is never lent
+  idle capacity past it: the cap bounds what a user holds, borrowed or not. A
+  suspended job, and one still in its kill wait, count until each of their nodes
+  is released.
+- ``scontrol reconfigure`` keeps a partition QOS set with ``scontrol update``
+  when ``spur.conf`` has no ``qos`` key for that partition, so a reload never
+  lifts the cap. A ``qos`` value in ``spur.conf`` replaces it, and ``qos = ""``
+  clears it.
+- A partition QOS that names no defined QOS holds the partition's jobs with
+  ``InvalidQOS`` rather than silently lifting the cap. While the QOS cache is
+  still loading, the partition's jobs wait with ``AccountingUnavailable``.
+- The same QOS may be both a partition QOS and a job QOS; both checks then apply.
+- Several partitions may name the same partition QOS, and a user's usage in all of
+  them adds up against it. Naming one QOS on every partition caps a user across the
+  whole cluster.
+- A partition QOS needs accounting. With accounting disabled no QOS is defined, so
+  the partition QOS has no effect.
 
 .. _deny-on-limit:
 
@@ -632,7 +722,10 @@ Three families behave differently:
   association limits alike, so a permissive QOS (``DenyOnLimit`` off) pends an
   association TRES breach instead of rejecting it. A job that resolves to **no
   QOS** is treated as ``DenyOnLimit`` on, so a request that can never fit is
-  rejected rather than pending forever.
+  rejected rather than pending forever. When a partition's memory policy
+  changes the job's CPU or memory request, the request it would get in each
+  requested partition is checked, and the job is rejected only if none of them
+  fits (see :doc:`partition-resource-limits`).
 - **Running-count limits** (``maxjobs``, ``maxjobsperuser``) never reject at
   submit. They count only **running** jobs, so the submit is always accepted and
   the job **pends** once the running cap is reached.
@@ -654,6 +747,43 @@ Set ``DenyOnLimit`` through the QOS ``flags`` key:
 
    sacctmgr modify qos name=highprio set flags=DenyOnLimit
 
+.. _limits-charged-at-start:
+
+When limits are charged
+~~~~~~~~~~~~~~~~~~~~~~~
+
+The limits that count running work (``grptres``, ``maxtresperuser``,
+``maxjobsperuser`` and an association's ``maxrunningjobs``) are charged when a
+job starts, on the nodes it got, as in Slurm. This holds for the job QOS, the
+association and the partition QOS, which is charged in the partition the job
+starts in (see `Partition QOS: capping a user across accounts`_). A scheduling
+pass checks each start, in the order it places jobs, against the running jobs
+and the starts before it in the same pass, so no start goes over a cap.
+
+A waiting job holds no room. A job that cannot be placed yet, for example
+because it is pinned to a busy node, waits for a reservation or needs a node
+that is draining, keeps its place in the queue but does not stop lower-priority
+jobs under the same limit from starting.
+
+A job that fits its limits on its own, but not after the jobs started earlier in
+the same pass, is not started. It holds no future slot and starts no burst-buffer
+stage-in, and pends with its limit reason, for example ``QOSGrpNodeLimit``. A
+heterogeneous job's components that can start in the same pass are checked
+together, and start together or not at all. A pass places all its components one
+after another, at the first component's place in the queue, so the jobs queued
+behind them can use a refused job's nodes in the same pass.
+
+The exception is a job that preempted others: it keeps its share of its limits
+while its eviction is in flight (see the preemption note in
+:doc:`configuration`), so another job under the same limit can't take that room.
+Preemption, idle-fill reclaim and federation forwarding act only for a job that
+still fits its limits after the starts in the same pass and the evictions in
+flight.
+
+Licenses and burst-buffer capacity are not charged this way: a pass reserves
+them when it first considers a job, before placing it, so a job that is then not
+started or not staged in holds them for that pass.
+
 .. _maxwall-default:
 
 MaxWall as the default time limit
@@ -665,8 +795,10 @@ report ``UNLIMITED``, and the running-job watchdog — which acts on a job's own
 limit — would have no deadline to enforce, so the cap would hold only for jobs
 that named a limit themselves.
 
-Both the QOS and the association carry ``maxwall``, and a job has to satisfy
-both, so the smaller of the two is what it inherits.
+The QOS, the association and the partition QOS (see `Partition QOS: capping a
+user across accounts`_) all carry ``maxwall``, and a job has to satisfy each, so
+the smallest is what it inherits. A job that may run in several partitions takes
+the smallest partition QOS ``maxwall`` among them.
 
 The limit is filled in at submit, so ``squeue`` and ``scontrol show job`` report
 it, and it is the job's own limit from then on: a later change to the QOS does
@@ -676,7 +808,7 @@ Precedence for a job that requests nothing, first match winning:
 
 1. The partition's ``DefaultTime``, or the chain described under
    ``default_time_limit_minutes`` in :doc:`configuration`.
-2. The smaller of the QOS and association ``maxwall``.
+2. The smallest of the QOS, association and partition QOS ``maxwall``.
 3. Otherwise the job stays unbounded.
 
 So a partition ``DefaultTime`` shorter than ``maxwall`` still wins — ``maxwall``
@@ -696,7 +828,11 @@ applied over it.
    Jobs already running when this behaviour arrives keep the unbounded limit they
    were submitted with; the QOS cap applies to submissions from then on. To bound
    an existing job, set its limit directly with
-   ``scontrol update JobId=<id> TimeLimit=<time>``.
+   ``scontrol update JobId=<id> TimeLimit=<time>``. With ``[auth] mode =
+   "required"``, only an operator or administrator can lengthen a limit this way,
+   so an owner cannot run past the cap the QOS gave their job at submit. Under the
+   default ``permissive`` mode, a request with no credential is trusted as before
+   and can lengthen it.
 
 .. _limits-unreadable:
 
@@ -900,6 +1036,20 @@ The table assumes the allow-list, rank, node-overlap, reservation, and exempt-ti
 guards have all passed; any of those failing skips the victim regardless of the
 action configured.
 
+Victim selection also checks that releasing the selected allocations would place
+the complete pending request now. Protected co-residents retain their allocations;
+their presence does not shield eligible jobs sharing the node. CPU, memory, GPU
+identity, exclusivity, node-list requirements, reservations, and partition resource
+limits all participate in that check. Nodes flagged ``NOT_RESPONDING`` cannot
+satisfy placement, even while their state remains up. Only a sufficient set of
+eligible jobs is evicted, and unnecessary victims are removed from that set.
+
+The search is bounded and deterministic, rather than an exhaustive search for a
+globally smallest victim set. Reaching an internal resource or work limit defers
+the pending request without evicting any jobs. Heterogeneous job groups and
+requests requiring GPU property or fabric binding currently defer this victim
+search as well.
+
 A QOS's ``preemptmode`` always outranks its partitions': unset defers to the
 partition action, but any explicit value — including ``off`` — wins outright.
 ``preemptmode=off`` on a QOS is therefore a real protection: it keeps that
@@ -1053,9 +1203,10 @@ preempt the job that displaced it. Without that rule a self-listing QOS using
 ``preemptmode=requeue`` would ping-pong indefinitely and neither job would
 finish.
 
-Victims are considered least-important-first (by QOS priority, then job ID), so
-within a single QOS the oldest eligible job is picked. At most one victim is
-preempted per pending job per scheduling cycle.
+Among the jobs that pass every guard below, the scheduler builds a set of whole
+nodes that lets the pending job run, as described under *Choosing among eligible
+victims* below. At most one pending job triggers preemption per scheduling
+cycle.
 
 **Guards checked before a victim is selected**
 
@@ -1086,6 +1237,99 @@ failure moves the scheduler on to the next candidate.
        its matched partitions, else the global
        ``scheduler.preempt_exempt_time``. A job with no recorded start time
        gets no protection from this guard.
+
+**Choosing among eligible victims**
+
+The guards decide who *may* be preempted; they do not decide who *is*. The
+scheduler subtracts selected jobs' exact held CPU, memory, and device allocations
+from a private projection. Protected, suspended, completing, and other retained
+allocations stay charged. A small request can therefore reclaim a share of a
+node without evicting its other tenants. Nothing is evicted unless immediate
+placement succeeds under the normal resource, partition, reservation, topology,
+and handoff rules. If an eviction later fails partway, victims already evicted
+stay evicted.
+
+The scheduler first ranks candidate nodes to choose a preferred group of
+victims. The rank is:
+
+1. The highest QOS ``priority`` among eligible jobs on the node, lowest first.
+2. The keys of ``scheduler.preempt_victim_order`` (below).
+3. Node name.
+
+A multi-node victim contributes to every candidate node it covers. The ranker
+counts nodes whose eligible holders would all be selected, up to the remaining
+node shortfall. This is a ranking estimate; protected allocations remain charged
+in the placement trials that decide whether eviction can help.
+
+The exact allocation search grows a prefix of jobs, ordered by QOS priority,
+then preference for the ranked group, then the configured keys, node name, and
+job ID. It checks placement after each addition and repeatedly removes victims
+whose eviction is unnecessary. Idle-fill reclaim uses the same search.
+Ordering never makes a job preemptable or exempt: eligibility and
+``preempt_exempt_time`` are settled first.
+
+.. code-block:: toml
+
+   [scheduler]
+   preempt_victim_order = ["least_work", "fewest_jobs", "hash"]
+
+The keys above are the default, so the line is only needed to change the order.
+Keys apply in the order listed: the first that tells two nodes apart decides, and
+later keys only break ties, with node name last. An empty list ``[]`` ranks by node
+name alone, which takes victims of equal QOS priority from the lowest-named node
+first. The ranking estimate and exact allocation checks apply under ``[]`` too.
+
+``fewest_jobs`` and ``least_work`` are compared per credited node, so a wide
+job's benefit is capped at the nodes still needed. When ordering individual
+jobs within the preferred group, the credit is its width capped by the request's
+node count.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Key
+     - Goes first
+   * - ``least_work``
+     - The pick that loses the least work per node freed. Work is the current run's
+       elapsed time, less time spent suspended, times the nodes the job holds, summed
+       over the node's new jobs. The run time restarts on a requeue, and a job with
+       no recorded start time counts as no work. Whole nodes are counted, so ten
+       small jobs sharing a node count as ten node-hours per hour.
+   * - ``fewest_jobs``
+     - The pick that evicts the fewest new jobs per node freed. A job the set
+       already holds adds nothing.
+   * - ``hash``
+     - The node with the lowest stable 64-bit hash of the preempting job's ID and
+       the node name. This removes the bias towards low node names while keeping a
+       given decision repeatable; different preempting jobs spread over different
+       nodes.
+
+None of the keys reads the accounting database or fair-share; they use only what
+the controller holds in memory.
+
+For uniform requests, the selector calculates the resource shortfall on each
+eligible node, chooses sufficient victim groups, and verifies the combined set
+with the normal placement rules. Other placement shapes use a bounded fallback
+that prunes unnecessary victims. Neither path guarantees a globally cheapest set.
+
+Reclaim and QOS preemption have separate budgets, each allowing 2064 placement
+trials and two million work units per cycle. Input limits bound copied metadata,
+4096 nodes, and 1024 selected victims. A larger eligible pool can still yield a
+small sufficient set within the work and metadata limits; unusually large
+metadata can reach its own limit before the node count. Exhaustion evicts nothing and logs a deferred-selection
+warning, distinct from finding that no eligible victims can help. Complex requests
+can remain pending at these limits. Reclaim skips the allocation snapshot when
+there are no eligible borrowed jobs.
+
+``least_work`` comes first in the default because the cost of ``fewest_jobs`` grows
+with the victim's width: with one node needed, it prefers one 64-node job, 64
+node-hours lost, to two 1-node jobs on a single node. List ``fewest_jobs`` first to
+prefer fewer evictions over less lost work.
+
+On upgrade, with no configuration change, the recount and the default keys change
+which victims are chosen and how many jobs are evicted, not only the order among
+tied nodes. Set ``preempt_victim_order = []`` for node-name order among tied nodes.
 
 **Comparison with Slurm**
 
@@ -1220,8 +1464,9 @@ How a job's QOS is resolved
 At submit, Spur resolves the job's QOS in this order, matching Slurm:
 
 1. **Explicit** ``--qos`` on the job. The named QOS must exist **and** be
-   permitted for the association (present in the association's allow-list or its
-   default). Otherwise the job is rejected with ``QOS 'X' does not exist`` or
+   permitted for the association: present in the user's allow-list, or in the
+   account's allow-list when the user has none, or equal to the association's
+   default. Otherwise the job is rejected with ``QOS 'X' does not exist`` or
    ``QOS 'X' is not permitted for user '…' under account '…'``.
 2. Otherwise the **association's default QOS**, if it still exists. A stale
    default (deleted QOS) is ignored with a warning.
@@ -1275,8 +1520,10 @@ Associations
 
 An association is the ``(cluster, account, user, partition)`` tuple. Associations
 are created implicitly by ``sacctmgr add user`` — there is no standalone ``add
-association`` command. Inspect them through ``sacctmgr show user``, which lists
-each user's account, default account, QOS, and per-association limits.
+association`` command. ``sacctmgr show association`` lists each account and each
+user association, including share, the QOS allow-list, and default QOS.
+``sacctmgr show user`` lists each person with their account, default account,
+effective QOS, and per-association limits.
 
 Limits resolve in two layers:
 
@@ -1292,7 +1539,8 @@ Limits resolve in two layers:
   reason even when a QOS limit also applies.
 
 Associations are managed via ``add user`` and inspected via ``sacctmgr show
-user`` (see `Managing users`_).
+association`` or ``sacctmgr show user`` (see `Show associations`_ and
+`Managing users`_).
 
 How a job's account is resolved
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1402,7 +1650,20 @@ use only part of each node's resources. Placement honors this: when a job is
 admitted on the basis that it can pack onto specific already-occupied nodes,
 scheduling actually places it there (as if those nodes had been given as an
 additive ``--nodelist``), rather than spreading it to an idle node elsewhere
-in the cluster and silently exceeding the cap. ``MaxTRESPerJob``'s and
+in the cluster and silently exceeding the cap. The cap is checked again when
+the job starts, on the nodes it got (see :ref:`limits-charged-at-start`): a
+node the group already occupies adds no node, and a job whose nodes would take
+the group over the cap is not started. Several jobs that fit only by packing
+may be steered to the same nodes; one that no longer fits there once the
+earlier ones start waits for a later pass. Packing applies only when a
+node cap is configured for that QOS or account; without one, jobs are placed
+as if the group held no nodes. An occupied node counts toward packing only if
+the job would also fit under the
+:doc:`partition cap <partition-resource-limits>` there, in one of its
+partitions that contains the node. When the job packs entirely onto occupied
+nodes it runs there, even if a higher ``priority_tier`` partition in its
+``--partition`` list has room elsewhere: keeping within the node cap takes
+precedence over tier order. ``MaxTRESPerJob``'s and
 ``MaxTRESPerUser``'s own ``node=`` caps are unaffected by this and always use
 a job's actual requested node count, since they bound a single job's or
 user's own footprint rather than group-wide capacity reuse.
@@ -1453,9 +1714,9 @@ delimited output as unambiguous only when the fields you select cannot contain `
 
 .. note::
 
-   ``-p`` and ``-P`` work for ``show account``, ``show qos``, and ``show txn``.
-   For ``show user``, ``show association``, and ``show tres``, Spur does not model
-   the columns, so it refuses the flag with an error naming the entity rather than
+   ``-p`` and ``-P`` work for ``show account``, ``show qos``, ``show association``,
+   and ``show txn``. For ``show user`` and ``show tres``, Spur does not model the
+   columns, so it refuses the flag with an error naming the entity rather than
    printing padded text a script cannot parse. ``-n`` works for every entity.
 
    Passing both ``-p`` and ``-P`` gives ``-P``. Slurm applies whichever came
@@ -1479,6 +1740,76 @@ unrecognized state defaults to idle with a warning.
 An allocated node reports ``DRAINING`` until its last CPU or device allocation
 is released, then reports ``DRAINED`` in ``scontrol show node`` while keeping
 the administrative reason. An empty node enters ``DRAINED`` immediately.
+
+To remove a departed node's record, use any of these forms. Removal works
+even when its agent or container no longer exists:
+
+.. code-block:: bash
+
+   scontrol delete NodeName=gpu001
+   scontrol delete node=gpu001
+   scontrol delete node gpu001
+   spur node remove gpu001
+
+These commands use the existing native node-removal RPC and its checks for
+allocated running, completing, or suspended jobs. Drain a node and wait for
+its jobs to finish before removing it. A removed node registers again on its
+agent's next heartbeat or start unless ``admission.node_names`` excludes it; to
+keep it out, use :ref:`configured-node-list`.
+``NodeName=`` accepts a hostname, a comma-separated list, a hostlist such as
+``gpu[001-004]``, or ``ALL`` for every registered node. A malformed hostlist with
+an empty component, such as ``gpu[]`` or ``gpu[1,]``, is rejected before
+connecting.
+Overlapping targets are removed once, in the order of
+their first appearance. A failed removal is reported per node; remaining
+nodes are still attempted, and the command exits unsuccessfully if any
+removal fails. An empty cluster with ``ALL`` is also an error.
+
+``scontrol delete`` accepts one entity and one target as ``key=value`` or
+``key value``. Entity keys are ``NodeName``, ``PartitionName``, and
+``ReservationName``; like Slurm, they ignore case and accept any prefix of at
+least three characters. For example, ``nod``, ``node``, and ``NODENAME`` all
+select nodes, ``par`` and ``partition`` select partitions, and ``res`` and
+``reservation`` select reservations. Target names retain their case. A target
+is required: ``scontrol delete node`` alone is an error. Node targets accept
+the same host lists and ``ALL`` in either syntax. Named Slurm ``NodeSet`` groups
+are not expanded.
+
+For a removal reason or to evict active jobs, use
+``spur node remove <hostlist> --reason "decommissioned"`` or its ``--force``
+option. Node removal requires Administrator when the caller has a verified
+identity; see :ref:`privileged-operations`.
+
+.. _removed-node-keep-out:
+
+Removal does not stop the agent or change ``spur.conf``. A ``spurd`` that
+keeps running after its node is removed stays out: its heartbeats are refused,
+and it logs ``node <name> was deleted; restart its spurd to add it back``
+instead of registering again (once, and again after a controller outage). A
+forced removal also kills (SIGKILL) the node's evicted jobs on that ``spurd``,
+and any job it still reports is killed again on each refused heartbeat.
+Restarting ``spurd`` (or rebooting the host) adds the node back, as a
+restarted ``slurmd`` re-creates a deleted Slurm dynamic node. To keep a host
+out for good, also stop and disable ``spurd`` on it, for example with
+``systemctl disable --now spurd``. This is not a security control; with token
+admission, also revoke the host's admission token (``spur token revoke``).
+
+Each ``spurd`` process sends a random instance ID, so the controller can tell
+a restart from the process that was running when the node was removed. The
+record of which ``spurd`` to keep out is replicated and survives a controller
+restart or failover. Nodes registered by agents older than this release, or by
+the Kubernetes operator, send no instance ID and register again on their next
+heartbeat as before.
+
+During a rolling upgrade, keeping a removed node out is best effort: controllers
+older than this release drop the instance ID from the log entries they store
+and forward. Once every controller runs this release, restart each ``spurd``
+(or let a heartbeat reach the leader, which asks agents it has no instance for
+to register again) before relying on removals to stick.
+
+Slurm restricts this command to dynamic nodes without running jobs or
+reservation membership; Spur uses its native registered-node removal rules and
+does not currently guard reservation membership.
 
 .. note::
 
@@ -1744,6 +2075,73 @@ number of days:
 
 Leaving it unset (the default) or ``0`` keeps records forever, matching Slurm's
 default purge-off behavior; a positive value enables the purge.
+
+.. _preemption-outcome-export:
+
+Preemption outcome export
+-------------------------
+
+:doc:`/user-guide/monitoring-jobs` describes the preemption outcome counts.
+With accounting enabled, the controller leader also exports each requesting
+job's counts to PostgreSQL, where ``sreport preemptions`` reads lifetime totals
+per requesting user and account.
+
+Every ten seconds the leader exports up to 1000 jobs whose counts changed. A
+job's counts and its rollups commit in one transaction, keyed by job ID
+and submission time, so a repeated or older export does not count twice and a
+reused job ID starts a new key. The requesting user and account are fixed at
+the first export: a later account change on the job does not move counts
+already recorded, and those stay visible to the original account's coordinator.
+
+A job whose export fails is logged and skipped; later jobs keep exporting. Each
+export has a 10-second attempt deadline, including connection acquisition, with
+a 5-second lock wait and an 8-second statement timeout. A job whose export times
+out ends that pass, and the next pass starts after it. A database connection
+failure ends the pass until the next tick.
+
+While accounting is enabled, a finished job with counts stays in the controller
+past ``terminal_job_retention_secs`` until its latest counts are exported, so an
+accounting outage grows controller memory and snapshots. ``sdiag`` and two
+scheduler metrics show the jobs held past retention this way:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 50 50
+
+   * - Metric
+     - Meaning
+   * - ``spur_scheduler_preemption_exports_pending``
+     - Finished jobs past retention kept until their counts reach accounting.
+   * - ``spur_scheduler_preemption_export_oldest_seconds``
+     - Age of the oldest of those jobs, from its end time.
+
+If a job's counts are still not exported 24 hours after
+``terminal_job_retention_secs`` would have evicted it, the job is evicted anyway,
+with a warning in the controller log; those counts never reach the rollups. A
+rising pending count or an oldest age near that limit means exports are failing.
+
+The controller checks up to 100 open checkpoints per pass, continuing from the
+previous page and starting over after reaching the end. Retained jobs do not
+prevent later checkpoints from being checked. The scan uses the same database
+and client timeouts as exports; cleanup stops on the first stalled write and
+resumes on the next pass. After reading each nonempty page, the controller
+confirms leadership with a quorum and waits for Raft apply to catch up before
+checking job history. When the controller no longer holds a job, its remaining
+open observations are closed as ``ended_other`` /
+``unknown``, with a warning in the controller log. This covers a job evicted by
+the limit above and one evicted by an older controller. The scan position is
+kept in memory; it adds no Raft writes.
+
+Job history also stores each job's counts in ``preemption_usage``, written when
+the job ends and by the accounting reconcile pass. ``sacct`` does not show them;
+the ``GetJobHistory`` API returns them. Rollups survive job-history deletion,
+account deletion, and fairshare resets. The per-job checkpoint table has one row
+per requesting job and is not pruned.
+
+Exports, report reads, and export acknowledgements add no Raft writes. A
+requesting launch with tracked preemptions adds at most one log entry to confirm
+the outcome, independent of the number of victims; a failed write is retried
+without counting twice.
 
 Declarative management with Ansible
 -----------------------------------

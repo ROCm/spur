@@ -3,10 +3,10 @@ Submitting Batch Jobs
 
 A batch job is a shell script that Spur runs on your behalf when the requested
 resources become available. Submit it with ``spur submit`` (Slurm ``sbatch``)
-and the controller queues it, allocates nodes, and runs the script on the first
-allocated node. This page covers writing a job script, the options that control
-the allocation, job arrays and dependencies, and the environment variables your
-script sees at run time.
+and the controller queues it, allocates nodes, and runs the script on them (see
+:ref:`submit-script-placement` for which ones). This page covers writing a job
+script, the options that control the allocation, job arrays and dependencies, and
+the environment variables your script sees at run time.
 
 Script Body Sources
 -------------------
@@ -45,6 +45,8 @@ best-effort basis (``-N`` to ``--job-name``, ``-l walltime=`` to ``--time``,
 ``-l nodes=N:ppn=M`` to ``--nodes``/``--ntasks-per-node``, plus ``-o``, ``-e``,
 ``-A``, and ``-l mem=``).
 
+.. _submit-option-precedence:
+
 Option Precedence
 -----------------
 
@@ -54,10 +56,40 @@ order (highest wins), matching Slurm:
 1. A command-line flag.
 2. An ``SBATCH_*`` environment variable (e.g. ``SBATCH_PARTITION``).
 3. A ``#SBATCH`` directive in the script header.
-4. The built-in default.
+4. The built-in default, or for ``--script-placement`` the cluster's default.
 
 So ``spur submit --nodes=4 train.sh`` overrides a ``#SBATCH --nodes=2`` directive
 inside ``train.sh``.
+
+Two option groups conflict by *source* rather than per flag, matching Slurm:
+``-c``/``--cpus-per-task`` vs. ``--cpus-per-gpu``, and ``--mem`` vs.
+``--mem-per-cpu`` vs. ``--mem-per-gpu``. A command-line flag or a ``#SBATCH``
+directive counts as **explicit**; an ``SPUR_*``/``SBATCH_*`` environment
+variable counts as **env**. ``--cpus-per-gpu`` and ``--mem-per-gpu`` are the
+exception: for ``sbatch`` they read only
+``SBATCH_CPUS_PER_GPU``/``SBATCH_MEM_PER_GPU`` (``salloc`` reads its own
+``SALLOC_CPUS_PER_GPU``/``SALLOC_MEM_PER_GPU``), not an ``SPUR_*`` twin —
+spurd exports that twin into every running job, and reading it back would
+make a nested ``sbatch``/``salloc`` inherit the enclosing job's per-GPU
+sizing. Within a group, two explicit values (or two env values) are
+rejected; one explicit and one env value is not an error — the env value is
+silently dropped and the explicit one is used:
+
+.. code-block:: console
+
+   $ sbatch --cpus-per-gpu=8 -c 2 --gres=gpu:1 train.sh
+   error: --cpus-per-gpu cannot be combined with --cpus-per-task (-c)
+
+   $ sbatch --mem=4G --mem-per-cpu=1G train.sh
+   error: --mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive
+
+``--cpus-per-gpu`` and ``--mem-per-gpu`` also require the job to request GPUs
+(``--gpus``, ``--gpus-per-node``, ``--gpus-per-task``, or ``--gres=gpu:...``);
+without one they are rejected before the job reaches the controller. If
+neither ``-c`` nor ``--cpus-per-gpu`` survives this rule, a GPU job may still
+get a default CPUs-per-GPU count from the partition's (or ``[scheduler]``'s)
+``def_cpu_per_gpu``. ``--cpus-per-gpu=0`` (from the CLI, ``SBATCH_CPUS_PER_GPU``,
+or the equivalent ``srun``/``salloc`` env variable) is rejected, matching Slurm.
 
 A Sample Batch Script
 ---------------------
@@ -102,6 +134,87 @@ For scripting, ``--parsable`` prints only the job ID so you can capture it:
 
    jobid=$(sbatch --parsable train.sh)
 
+.. _submit-script-placement:
+
+Where Your Batch Script Runs
+----------------------------
+
+A multi-node job can run its script once, on the first allocated node (the
+*batch host*), or once on every allocated node. ``--script-placement`` chooses:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 82
+
+   * - Value
+     - Where the script runs
+   * - ``auto``
+     - On the batch host when the script itself calls ``srun``, ``mpirun``, or
+       ``mpiexec``; on every node otherwise. This is the default unless your
+       administrator changed it.
+   * - ``batch-host``
+     - On the batch host only, as in Slurm. The other nodes stay allocated until
+       the script exits, so ``srun``, or an ``mpirun`` that places its daemons
+       with ``srun``, can reach any of them at any time.
+   * - ``all-nodes``
+     - On every allocated node, each with its own ``SLURM_NODEID``.
+
+``auto`` reads only the script's own text. It misses a launcher one level
+down, such as one in a script the batch script runs, behind a wrapper, or in a
+variable like ``$LAUNCHER``, and then runs the whole script on every node. Set
+``batch-host`` for such scripts:
+
+.. code-block:: bash
+
+   #!/bin/bash
+   #SBATCH --nodes=8
+   #SBATCH --script-placement=batch-host
+
+   # Each test calls `mpirun --mca plm slurm ...`.
+   for test in tests/*.sh; do
+       bash "$test"
+   done
+
+The value resolves like any other option: the command line, then
+``SPUR_SCRIPT_PLACEMENT`` or ``SBATCH_SCRIPT_PLACEMENT``, then a ``#SBATCH``
+line, then the cluster default, ``[controller] script_placement`` (see
+:doc:`/admin-guide/configuration`). Real Slurm rejects an unknown ``#SBATCH``
+option, so a script that must also run on Slurm should get the value from the
+environment variable instead.
+
+To run a command on every node from a ``batch-host`` script, launch it as a
+step, as in Slurm:
+
+.. code-block:: bash
+
+   srun --ntasks-per-node=1 ./prepare-node.sh
+
+When the script runs on every node, each copy ends on its own. A copy that exits
+cleanly leaves the job running, and the job ends once every copy has exited.
+Until then, a node whose copy has finished stays allocated to the job, as in
+Slurm, so a step still running there keeps its resources. When the job ends,
+Spur stops such steps too, and the job stays ``COMPLETING`` until they exit: a
+node is released once no step of the job runs there. A step that has not exited
+within ``scheduler.complete_wait_secs`` gets its node drained, as a node that
+never reports does. A step you cancel in such a job, for example by
+interrupting its ``srun``, ends once its processes have exited on every node it
+ran on, and is killed if it still runs after ``scheduler.kill_wait_secs``. The first copy that
+fails, with a non-zero exit, a signal, or by running out of memory, ends the
+job: Spur stops the other copies, and the job takes the failed copy's state and
+exit code, even if a copy being stopped then runs out of memory. A node whose
+copy has finished cannot take new ``srun`` steps, and a step
+aimed at it fails with "already finished its part of this job".
+
+``scontrol show job`` reports the outcome. ``ScriptPlacement=`` shows the
+requested value while the job is pending and the one it runs with once it
+starts, and from then ``BatchHost=`` names the first allocated node, the one a
+``batch-host`` script runs on.
+
+Nodes managed by the Kubernetes operator launch only SpurJobs, one Pod per node,
+so a batch job never runs on them, whatever its placement: it runs on other nodes
+in its partition, and waits with a reason saying so when there are too few.
+Submitting one whose ``--nodelist`` leaves too few other nodes fails.
+
 Common Options
 --------------
 
@@ -138,13 +251,24 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      - Tasks to launch per node.
    * - ``--cpus-per-task``
      - ``-c``
-     - CPUs per task. Default ``1``.
+     - CPUs per task. When not given on a GPU job, the partition's (or
+       ``[scheduler]``'s) ``def_cpu_per_gpu`` sets CPUs per GPU instead — it
+       does not set ``-c`` itself. See :ref:`submit-option-precedence`.
    * - ``--mem``
      -
      - Memory per node. ``512G`` and ``4096M`` use suffixes; a bare ``4096`` means MB.
    * - ``--mem-per-cpu``
      -
      - Memory per allocated CPU instead of per node.
+   * - ``--cpus-per-gpu``
+     -
+     - CPUs per allocated GPU instead of per task. Needs a GPU request;
+       conflicts with ``-c`` by source. See :ref:`submit-option-precedence`.
+   * - ``--mem-per-gpu``
+     -
+     - Memory per allocated GPU instead of per node or per CPU. Needs a GPU
+       request; conflicts with ``--mem``/``--mem-per-cpu`` by source. See
+       :ref:`submit-option-precedence`.
    * - ``--gres``
      -
      - Generic resources, e.g. ``gpu:4`` or ``gpu:mi300x:8``. See
@@ -188,7 +312,8 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      - Exclude specific nodes from the allocation.
    * - ``--exclusive``
      -
-     - Do not share allocated nodes with other jobs. Default off.
+     - Do not share allocated nodes with other jobs. The job is allocated every
+       device of every kind on its nodes. Default off.
    * - ``--topology``
      -
      - Prefer locality with ``block`` or ``tree``; ``none`` skips the hint.
@@ -226,6 +351,11 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
    * - ``--licenses``
      - ``-L``
      - Request licenses. Repeatable; values accumulate.
+   * - ``--script-placement``
+     -
+     - Run the script on the batch host only (``batch-host``), on every node
+       (``all-nodes``), or let Spur decide (``auto``). See
+       :ref:`submit-script-placement`.
    * - ``--wrap``
      -
      - Wrap a command instead of using a script file.
@@ -246,7 +376,10 @@ Topology Locality and Block Containment
 When the administrator enables block topology, automatically discovered vPods
 or administrator-declared node groups supply the existing topology model.
 ``--topology block`` and ``--topology tree`` use the configured model to prefer
-nearby nodes. These options permit allocations across blocks when needed.
+nearby nodes among candidates available by the earliest sufficient start time.
+Locality does not delay a job to wait for nearby nodes when enough candidates
+are already available. These options permit allocations across blocks when
+needed. Required nodes in an additive ``--nodelist`` still take precedence.
 
 To require all allocated GPUs inside one block, add a same-fabric constraint.
 Both jobs below use the same partition and discovered topology:
@@ -419,7 +552,11 @@ works unchanged. The most useful are below.
    * - ``SPUR_NODELIST``
      - The allocated node list.
    * - ``SPUR_CPUS_ON_NODE``
-     - CPUs available on the current node.
+     - CPUs allocated on the current node.
+   * - ``SPUR_LOCAL_GPUS``
+     - Set only inside a step that holds its own GPU share: the step's GPUs
+       renumbered from ``0`` to match what the GPU runtime sees there.
+       ``SPUR_JOB_GPUS`` keeps the node's own ids in every case.
    * - ``SPUR_PROCID``
      - The task's global rank (twin ``SLURM_PROCID``).
    * - ``SPUR_LOCALID``

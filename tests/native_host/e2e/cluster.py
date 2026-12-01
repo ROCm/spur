@@ -145,7 +145,7 @@ def block_agent_port(cluster: "SpurCluster", node_index: int, port: int = AGENT_
     Always removes the rule on exit, including when the body raises.
     """
     controller = cluster.nodes[0]
-    target = cluster.nodes[node_index].host
+    target = cluster.nodes[node_index].address
     rule_args = f"-d {target} -p tcp --dport {port} -j DROP"
     controller.exec(f"sudo iptables -A OUTPUT {rule_args}")
     try:
@@ -159,7 +159,7 @@ def cut_off_node(cluster: "SpurCluster", node_index: int):
     """Drop one node's heartbeats and the controller's RPCs to it, at the controller.
     Inserted first so an earlier ESTABLISHED accept rule cannot keep live connections up."""
     controller = cluster.nodes[0]
-    target = cluster.nodes[node_index].host
+    target = cluster.nodes[node_index].address
     rules = [
         f"INPUT -s {target} -p tcp --dport {CONTROLLER_PORT} -j DROP",
         f"OUTPUT -d {target} -p tcp --dport {AGENT_PORT} -j DROP",
@@ -175,17 +175,70 @@ def cut_off_node(cluster: "SpurCluster", node_index: int):
             controller.exec_allow_fail(f"sudo iptables -D {rule}")
 
 
+@contextlib.contextmanager
+def block_heartbeats_from(cluster: "SpurCluster", node_index: int, port: int = CONTROLLER_PORT):
+    """Drop one node's outbound traffic to every controller's client port, so its
+    agent cannot heartbeat but controllers can still reach it. Always undone on exit."""
+    node = cluster.nodes[node_index]
+    rule_args = f"-p tcp --dport {port} -j DROP"
+    node.exec(f"sudo iptables -I OUTPUT {rule_args}")
+    try:
+        yield
+    finally:
+        node.exec_allow_fail(f"sudo iptables -D OUTPUT {rule_args}")
+
+
+@contextlib.contextmanager
+def block_controller_port(cluster: "SpurCluster", node_index: int, port: int = CONTROLLER_PORT):
+    """Drop inbound traffic to one controller's client port from every node, so no
+    heartbeat reaches it while Raft and its calls to agents keep working.
+    Always undone on exit."""
+    controller = cluster.nodes[node_index]
+    sources = ",".join(node.host for node in cluster.nodes)
+    rule_args = f"-p tcp --dport {port} -s {sources} -j DROP"
+    controller.exec(f"sudo iptables -I INPUT {rule_args}")
+    try:
+        yield
+    finally:
+        controller.exec_allow_fail(f"sudo iptables -D INPUT {rule_args}")
+
+
+@contextlib.contextmanager
+def isolate_controller(cluster: "SpurCluster", node_index: int):
+    """Cut one controller off from every node both ways, keeping Raft up, so it can
+    neither hear a heartbeat nor probe an agent. Always undone on exit."""
+    controller = cluster.nodes[node_index]
+    hosts = ",".join(node.host for node in cluster.nodes)
+    rules = [
+        f"INPUT -p tcp --dport {CONTROLLER_PORT} -s {hosts} -j DROP",
+        f"OUTPUT -p tcp --dport {AGENT_PORT} -d {hosts} -j DROP",
+    ]
+    added = []
+    try:
+        for rule in rules:
+            controller.exec(f"sudo iptables -I {rule}")
+            added.append(rule)
+        yield
+    finally:
+        for rule in added:
+            controller.exec_allow_fail(f"sudo iptables -D {rule}")
+
+
 class SshNode:
     """SSH connection to a single test node."""
 
-    def __init__(self, host: str, user: str, password: str | None = None, key_path: str | None = None):
+    def __init__(self, host: str, user: str, password: str | None = None,
+                 key_path: str | None = None, port: int = 22, address: str | None = None):
         self.host = host
+        # Where other nodes/daemons reach this node, e.g. the underlay IP
+        # behind an SSH tunnel's `localhost`. Defaults to `host`.
+        self.address = address or host
         self.user = user
         self.client = paramiko.SSHClient()
         # Test nodes are disposable VMs re-provisioned per run, so there is no stable host key to pin.
         self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # nosec B507
 
-        connect_kwargs = {"hostname": host, "username": user}
+        connect_kwargs = {"hostname": host, "port": port, "username": user}
         if key_path:
             connect_kwargs["key_filename"] = key_path
         elif password:
@@ -360,7 +413,7 @@ class SpurCluster:
         self.etc_dir = f"{remote_dir}/etc"
         self.state_dir = f"{remote_dir}/state"
         self.log_dir = f"{remote_dir}/log"
-        self.controller_addr = f"http://{nodes[0].host}:{CONTROLLER_PORT}"
+        self.controller_addr = f"http://{nodes[0].address}:{CONTROLLER_PORT}"
         self.config_overrides: dict = {}
         self.agent_as_root: bool = False
         self.agent_labels: dict[int, dict[str, str]] = {}
@@ -674,15 +727,36 @@ class SpurCluster:
         *,
         salloc_args: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
+        all_nodes: bool = False,
+        tty: bool = False,
     ) -> tuple[int, str]:
         """Run salloc with *shell_body* as the allocation shell (via ``SHELL``).
 
         salloc exports allocation env vars into the shell, then cancels the job
         when the shell exits.  Returns ``(exit_code, combined_output)``.
+        Set *all_nodes* when the shell runs on an allocated node rather than
+        here (``salloc --interactive-step``), and *tty* to give salloc a
+        terminal for stdin instead of the harness's non-TTY SSH channel.
         """
+        cmd = self.salloc_command(shell_body, salloc_args=salloc_args,
+                                  extra_env=extra_env, all_nodes=all_nodes)
+        if tty:
+            cmd = f"script -qec {shlex.quote(cmd)} /dev/null"
+        return self.nodes[0].exec_with_exit(cmd)
+
+    def salloc_command(
+        self,
+        shell_body: str,
+        *,
+        salloc_args: list[str] | None = None,
+        extra_env: dict[str, str] | None = None,
+        all_nodes: bool = False,
+    ) -> str:
+        """The command line :meth:`salloc_run` runs, for tests that drive it."""
         script_path = self.write_file(
             f"salloc-shell-{time.time_ns()}.sh",
             f"#!/bin/bash\nset -euo pipefail\n{shell_body}\n",
+            all_nodes=all_nodes,
         )
 
         cmd_parts = self._cli_env_assignments()
@@ -692,7 +766,7 @@ class SpurCluster:
         cmd_parts.append(shlex.quote(f"{self.bin_dir}/spur"))
         cmd_parts.append("salloc")
         cmd_parts.extend(shlex.quote(a) for a in (salloc_args or ["-N", "1", "-t", "0:05"]))
-        return self.nodes[0].exec_with_exit(" ".join(cmd_parts))
+        return " ".join(cmd_parts)
 
     def squeue(self, args: list[str]) -> str:
         return self.cli(["squeue"] + args)
@@ -1137,9 +1211,22 @@ class SpurCluster:
             if "Gres=" not in line:
                 continue
             gres = line.split("Gres=", 1)[1].strip()
-            if not gres:
-                return 0
-            return len(re.findall(r"gpu:[^,]+", gres))
+            # One `gpu[:type]:count` entry per GPU type.
+            return sum(int(n) for n in re.findall(r"(?:^|,)gpu:(?:[^,:]+:)?(\d+)", gres))
+        return 0
+
+    def node_real_memory_mb(self, node_name: str) -> int:
+        """Return the node's schedulable memory (MB) from scontrol show node.
+
+        This is the same figure spurctld sends agents as a job's memory
+        ceiling when it has no memory request of its own, so tests can assert
+        against it without hardcoding a node's memory size.
+        """
+        out = self.scontrol_show_node(node_name)
+        for line in out.splitlines():
+            match = re.search(r"RealMemory=(\d+)", line)
+            if match:
+                return int(match.group(1))
         return 0
 
     def assert_sinfo_gpus(self, min_per_node: int = 1):
@@ -1319,11 +1406,9 @@ class SpurCluster:
             f"within {timeout}s"
         )
 
-    def restart_controller(self):
-        """Restart spurctld without touching the agents. State is recovered
-        from the Raft log on the existing state-dir. Waits for the controller
-        to answer queries again (does not require nodes to be idle, since a
-        suspended job keeps its allocation)."""
+    def restart_controller(self, *, expected_nodes: list[str] | None = None):
+        """Restart spurctld only and wait until ``expected_nodes`` (default: all)
+        are listed again; nodes need not be idle."""
         if self.ha_controller_count > 1:
             # Node 0 is hardcoded below, and sinfo would be answered by any
             # peer, so the readiness poll proves nothing under HA.
@@ -1331,8 +1416,9 @@ class SpurCluster:
         self._pkill(self.nodes[0], f"{self.bin_dir}/spurctld", use_sudo=False)
         time.sleep(1)
         self._start_controller()
+        expected = set(self.node_names if expected_nodes is None else expected_nodes)
         wait_until(
-            lambda: set(self.node_names) <= self.sinfo_nodes().keys(),
+            lambda: expected <= self.sinfo_nodes().keys(),
             timeout_s=60, interval_s=2,
             desc="controller recovery after restart", tolerate=(Exception,),
         )
@@ -1383,7 +1469,7 @@ R='{rootfs}'
 mkdir -p "$R/bin" "$R/usr/bin" "$R/lib" "$R/lib64" \
   "$R/etc" "$R/dev" "$R/proc" "$R/sys" "$R/tmp" \
   "$R/run" "$R/home" "$R/mnt"
-for b in bash cat echo sleep hostname id df env stat ls wc head tail tr touch mkdir getent pwd grep awk; do
+for b in bash cat echo sleep hostname id df env stat ls wc head tail tr touch mkdir getent pwd grep awk sed seq; do
   src=$(which "$b" 2>/dev/null) || continue
   [ -f "$src" ] && cp "$src" "$R/usr/bin/"
 done
@@ -1643,14 +1729,14 @@ tar -C "$R" -czf '{local_tar}' .
         # Agent-only hosts (beyond n_controllers) never get the HA rewrite
         # below, so write the shared config everywhere first.
         self._write_config()
-        peers = [f"{self.nodes[i].host}:{raft_port}" for i in range(n_controllers)]
+        peers = [f"{self.nodes[i].address}:{raft_port}" for i in range(n_controllers)]
         for i in range(n_controllers):
             self._write_ha_controller_config(i, peers, i + 1, raft_port)
         self.ha_controllers_started_at = time.time()
         for i in range(n_controllers):
             self._start_controller_on(i)
         self.controller_addr = ",".join(
-            f"http://{self.nodes[i].host}:{CONTROLLER_PORT}" for i in range(n_controllers)
+            f"http://{self.nodes[i].address}:{CONTROLLER_PORT}" for i in range(n_controllers)
         )
         # spurd's registration has no retry, so agents must not start until a
         # real election has produced a leader (a fixed sleep is too racy).
@@ -1728,6 +1814,16 @@ tar -C "$R" -czf '{local_tar}' .
             time.sleep(2)
         raise RuntimeError("Postgres did not become ready in time")
 
+    def pause_accounting(self):
+        """Stop database progress without changing its published port."""
+        if not self.accounting_enabled:
+            raise RuntimeError("pause_accounting() requires accounting")
+        self.nodes[0].exec(f"docker pause {shlex.quote(self._pg_container)}")
+
+    def resume_accounting(self):
+        self.nodes[0].exec(f"docker unpause {shlex.quote(self._pg_container)}")
+        self._wait_pg(self.nodes[0])
+
     def psql(self, sql: str) -> str:
         """Run *sql* against the accounting database and return stdout.
 
@@ -1785,6 +1881,12 @@ tar -C "$R" -czf '{local_tar}' .
         """Send *sig* (e.g. ``STOP``/``CONT``) to the spurctld on nodes[index]."""
         self._pkill(self.nodes[index], f"{self.bin_dir}/spurctld", sig=sig)
 
+    def signal_agent(self, index: int, sig: str):
+        """Send *sig* (e.g. ``KILL``) to the spurd on nodes[index]."""
+        self._pkill(
+            self.nodes[index], f"{self.bin_dir}/spurd", use_sudo=self.agent_as_root, sig=sig
+        )
+
     def _kill_mint(self):
         for node in self.nodes:
             self._pkill(node, f"{self.bin_dir}/spurauthd")
@@ -1803,7 +1905,7 @@ tar -C "$R" -czf '{local_tar}' .
     def _spurd_start_cmd(self, node_index: int) -> str:
         node = self.nodes[node_index]
         hostname = self.node_names[node_index]
-        address = node.host
+        address = node.address
         agent_listen = f"0.0.0.0:{AGENT_PORT}"
         # `env VAR=val` runs under any sudo prefix, so the canary lands in spurd's
         # own environment in both the rootless and rootful launch shapes. Any
@@ -1869,6 +1971,90 @@ tar -C "$R" -czf '{local_tar}' .
             1 for name in self.node_names if states[name].startswith("idle")
         )
         return idle >= len(self.node_names)
+
+
+# --- CPU / GPU resource helpers ---
+
+# Prints the caller's CPU affinity, its own and its job's cgroup memory limit,
+# and the per-GPU sizing variables, one KEY=value per line.
+RESOURCE_PROBE = r"""#!/bin/bash
+CG=""
+while IFS= read -r line; do
+  case "$line" in 0::*) CG="${line#0::}" ;; esac
+done < /proc/self/cgroup
+JOB_CG="$CG"
+case "$CG" in */step_*) JOB_CG="${CG%/step_*}" ;; esac
+echo "CGROUP_PATH=$CG"
+echo "CPUS=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)"
+echo "NPROC=$(nproc)"
+echo "MEM_MAX=$(cat "/sys/fs/cgroup$CG/memory.max" 2>/dev/null || echo UNREADABLE)"
+echo "JOB_MEM_MAX=$(cat "/sys/fs/cgroup$JOB_CG/memory.max" 2>/dev/null || echo UNREADABLE)"
+for v in SPUR_CPUS_ON_NODE SPUR_CPUS_PER_GPU SLURM_CPUS_PER_GPU SPUR_MEM_PER_GPU \
+         SLURM_MEM_PER_GPU SPUR_JOB_GPUS ROCR_VISIBLE_DEVICES OMP_NUM_THREADS; do
+  echo "$v=${!v-unset}"
+done
+echo RESOURCE_PROBE_OK
+"""
+
+
+def key_values(output: str) -> dict[str, str]:
+    """Parse ``KEY=value`` lines (the last occurrence of a key wins)."""
+    values = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip()
+    return values
+
+
+def expand_cpulist(cpulist: str) -> set[int]:
+    """Expand a kernel CPU list like ``0-2,5`` into a set of CPU IDs."""
+    cpus: set[int] = set()
+    for part in cpulist.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        low, _, high = part.partition("-")
+        cpus.update(range(int(low), int(high or low) + 1))
+    return cpus
+
+
+def numa_cpus(node: SshNode) -> list[set[int]]:
+    """CPU set of each NUMA node on *node*."""
+    out = node.exec("cat /sys/devices/system/node/node*/cpulist")
+    return [expand_cpulist(line) for line in out.split() if line]
+
+
+def threads_per_core(node: SshNode) -> int:
+    """Hardware threads per core on *node* (SMT siblings)."""
+    cpus = int(node.exec("nproc --all").strip())
+    cores = int(node.exec("lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l").strip())
+    return max(1, cpus // max(1, cores))
+
+
+def restricted_cores_config(node: SshNode, per_gpu: int = 8) -> dict:
+    """Config overrides reserving cores for every GPU on *node*.
+
+    Halves *per_gpu* until the reserved cores leave a general pool, and skips
+    the test when even one core per GPU does not fit.
+    """
+    gpus = int(node.exec("ls /dev/dri/renderD* 2>/dev/null | wc -l").strip())
+    if gpus == 0:
+        pytest.skip("no GPU render nodes on node 0")
+    cpus = int(node.exec("nproc --all").strip())
+    threads = threads_per_core(node)
+    while per_gpu and gpus * per_gpu * threads >= cpus:
+        per_gpu //= 2
+    if not per_gpu:
+        pytest.skip(f"{cpus} CPUs leave no general pool beside {gpus} GPUs' reserved cores")
+    return {"nodes": [{"names": "ALL", "restricted_cores_per_gpu": per_gpu}]}
+
+
+def node_reserved_cpus(show_node: str) -> tuple[int, set[int]]:
+    """``RestrictedCoresPerGPU=<R>(CPUs:<list>)`` from ``scontrol show node``."""
+    m = re.search(r"RestrictedCoresPerGPU=(\d+)\(CPUs:([^)]*)\)", show_node)
+    assert m, f"no GPU-reserved CPUs shown:\n{show_node}"
+    return int(m.group(1)), expand_cpulist(m.group(2))
 
 
 # --- Job helpers ---

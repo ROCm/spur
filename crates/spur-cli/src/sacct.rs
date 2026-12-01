@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use spur_core::accounting::{MAX_JOB_HISTORY_FETCH, MAX_JOB_HISTORY_ROWS};
 use spur_proto::proto::GetJobHistoryRequest;
 
 use crate::exit_fmt::format_exit;
@@ -15,8 +16,12 @@ use crate::timefmt::format_duration_dhms as format_duration;
 #[command(name = "sacct", about = "Display accounting data for jobs")]
 pub struct SacctArgs {
     /// Show jobs for this user
-    #[arg(short = 'u', long)]
+    #[arg(short = 'u', long, overrides_with = "allusers")]
     pub user: Option<String>,
+
+    /// Show jobs for all users you may read (the default); the last of -a and -u wins
+    #[arg(short = 'a', long, overrides_with_all = ["allusers", "user"])]
+    pub allusers: bool,
 
     /// Show jobs for this account
     #[arg(short = 'A', long)]
@@ -58,6 +63,10 @@ pub struct SacctArgs {
     #[arg(long)]
     pub noconvert: bool,
 
+    /// Accepted for Slurm compatibility; history already has one row per job
+    #[arg(short = 'X', long, overrides_with = "allocations")]
+    pub allocations: bool,
+
     /// Output '|' delimited with a trailing '|'
     #[arg(short = 'p', long, overrides_with = "parsable2")]
     pub parsable: bool,
@@ -66,9 +75,10 @@ pub struct SacctArgs {
     #[arg(short = 'P', long, overrides_with = "parsable")]
     pub parsable2: bool,
 
-    /// Max records
-    #[arg(long, default_value = "100")]
-    pub limit: u32,
+    /// Maximum rows to print, at least 1. Without -j the default is 100. With
+    /// -j and no --limit, every requested id is returned, up to 10000.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub limit: Option<u32>,
 
     /// Controller address (accounting is served on the same port)
     #[arg(
@@ -95,72 +105,189 @@ impl SacctArgs {
 
 const SACCT_DEFAULT_FORMAT: &str = "%.8i %.15j %.10u %.10a %.10P %.8T %10M %.8D %6x %18r";
 const SACCT_LONG_FORMAT: &str =
-    "%.8i %.15j %.10u %.10a %.10P %.8T %10M %.8D %6x %.10X %.19S %.19E %.10l %8y %8m %12q %18r";
+    "%.8i %.15j %.10u %.10a %.10P %.8T %10M %.8D %6x %.10X %.19V %.19S %.19E %.10l %8y %8m %12q %18r";
 const SACCT_BRIEF_FORMAT: &str = "%.8i %.8T %6x";
 
+/// Slurm's `NodeList` for a job that never got nodes.
+const NO_NODES_ASSIGNED: &str = "None assigned";
+
+/// `--format` names and their letters. Names can share a letter (`AllocCPUS` is
+/// `NCPUS`); the first name listed is that letter's header in the built-in layouts.
+const SACCT_FORMAT_FIELDS: &[(&str, char)] = &[
+    ("JobID", 'i'),
+    ("JobIDRaw", 'I'),
+    ("JobName", 'j'),
+    ("User", 'u'),
+    ("Account", 'a'),
+    ("Partition", 'P'),
+    ("State", 'T'),
+    ("Elapsed", 'M'),
+    ("ElapsedRaw", 'K'),
+    ("NNodes", 'D'),
+    ("ExitCode", 'x'),
+    ("DerivedExitCode", 'X'),
+    ("Start", 'S'),
+    ("End", 'E'),
+    ("Submit", 'V'),
+    ("TimeLimit", 'l'),
+    ("NodeList", 'n'),
+    ("NCPUS", 'C'),
+    ("AllocCPUS", 'C'),
+    ("ReqMem", 'R'),
+    ("QOS", 'Q'),
+    ("Reservation", 'v'),
+    ("PreemptedBy", 'y'),
+    ("PreemptMode", 'm'),
+    ("PreemptQOS", 'q'),
+    ("Borrowed", 'W'),
+    ("ReqGPUS", 'G'),
+    ("Reason", 'r'),
+    ("ReasonDetail", 'z'),
+    ("EndedBy", 'e'),
+];
+
 pub fn sacct_header(spec: char) -> &'static str {
-    match spec {
-        'i' => "JobID",
-        'j' => "JobName",
-        'u' => "User",
-        'a' => "Account",
-        'P' => "Partition",
-        'T' => "State",
-        't' => "State",
-        'M' => "Elapsed",
-        'D' => "NNodes",
-        'x' => "ExitCode",
-        'X' => "DerivedExitCode",
-        'S' => "Start",
-        'E' => "End",
-        'V' => "Submit",
-        'l' => "TimeLimit",
-        'n' => "NodeList",
-        'C' => "NCPUS",
-        'R' => "ReqMem",
-        'Q' => "QOS",
-        'y' => "PreemptedBy",
-        'm' => "PreemptMode",
-        'q' => "PreemptQOS",
-        'W' => "Borrowed",
-        'G' => "ReqGPUS",
-        'r' => "Reason",
-        'z' => "ReasonDetail",
-        'e' => "EndedBy",
-        _ => "?",
-    }
+    SACCT_FORMAT_FIELDS
+        .iter()
+        .find(|&&(_, field_spec)| field_spec == spec)
+        .map_or("?", |&(name, _)| name)
 }
 
-fn sacct_field_spec(name: &str) -> Option<char> {
-    match name.to_lowercase().as_str() {
-        "jobid" => Some('i'),
-        "jobname" => Some('j'),
-        "user" => Some('u'),
-        "account" => Some('a'),
-        "partition" => Some('P'),
-        "state" => Some('T'),
-        "elapsed" => Some('M'),
-        "nnodes" => Some('D'),
-        "exitcode" => Some('x'),
-        "derivedexitcode" => Some('X'),
-        "start" => Some('S'),
-        "end" => Some('E'),
-        "submit" => Some('V'),
-        "timelimit" => Some('l'),
-        "nodelist" => Some('n'),
-        "ncpus" => Some('C'),
-        "reqmem" => Some('R'),
-        "qos" => Some('Q'),
-        "preemptedby" => Some('y'),
-        "preemptmode" => Some('m'),
-        "preemptqos" => Some('q'),
-        "borrowed" => Some('W'),
-        "reqgpus" => Some('G'),
-        "reason" => Some('r'),
-        "reasondetail" => Some('z'),
-        "endedby" => Some('e'),
-        _ => None,
+/// Shared letter for every [`SLURM_ONLY_FORMAT_FIELDS`] name; it renders as `N/A`.
+const NOT_PROVIDED: char = '-';
+
+/// Slurm `sacct` fields Spur does not provide. They print as an `N/A` column under
+/// their Slurm name, so a Slurm script asking for one keeps its column positions.
+const SLURM_ONLY_FORMAT_FIELDS: &[&str] = &[
+    "AdminComment",
+    "AllocNodes",
+    "AllocTRES",
+    "AssocID",
+    "AveCPU",
+    "AveCPUFreq",
+    "AveDiskRead",
+    "AveDiskWrite",
+    "AvePages",
+    "AvePids",
+    "AveRSS",
+    "AveVMSize",
+    "Billing",
+    "BillingRaw",
+    "BlockID",
+    "Cluster",
+    "Comment",
+    "Constraints",
+    "ConsumedEnergy",
+    "ConsumedEnergyRaw",
+    "Container",
+    "CPUTime",
+    "CPUTimeRAW",
+    "DBIndex",
+    "Eligible",
+    "Exclusive",
+    "Extra",
+    "FailedNode",
+    "Flags",
+    "GID",
+    "Group",
+    "Layout",
+    "Licenses",
+    "MaxDiskRead",
+    "MaxDiskReadNode",
+    "MaxDiskReadTask",
+    "MaxDiskWrite",
+    "MaxDiskWriteNode",
+    "MaxDiskWriteTask",
+    "MaxPages",
+    "MaxPagesNode",
+    "MaxPagesTask",
+    "MaxPids",
+    "MaxPidsNode",
+    "MaxPidsTask",
+    "MaxRSS",
+    "MaxRSSNode",
+    "MaxRSSTask",
+    "MaxVMSize",
+    "MaxVMSizeNode",
+    "MaxVMSizeTask",
+    "McsLabel",
+    "MinCPU",
+    "MinCPUNode",
+    "MinCPUTask",
+    "NTasks",
+    "OriginalSLUID",
+    "OverSubscribe",
+    "Planned",
+    "PlannedCPU",
+    "PlannedCPURAW",
+    "Priority",
+    "QOSRAW",
+    "QOSREQ",
+    "ReqCPUFreq",
+    "ReqCPUFreqGov",
+    "ReqCPUFreqMax",
+    "ReqCPUFreqMin",
+    "ReqCPUS",
+    "ReqNodes",
+    "ReqTRES",
+    "ReservationId",
+    "ReqReservation",
+    "Restarts",
+    "SegmentSize",
+    "SLUID",
+    "SlurmRC",
+    "StdErr",
+    "StdIn",
+    "StdOut",
+    "SubmitLine",
+    "Suspended",
+    "SystemComment",
+    "SystemCPU",
+    "TimelimitRaw",
+    "TotalCPU",
+    "TRESUsageInAve",
+    "TRESUsageInMax",
+    "TRESUsageInMaxNode",
+    "TRESUsageInMaxTask",
+    "TRESUsageInMin",
+    "TRESUsageInMinNode",
+    "TRESUsageInMinTask",
+    "TRESUsageInTot",
+    "TRESUsageOutAve",
+    "TRESUsageOutMax",
+    "TRESUsageOutMaxNode",
+    "TRESUsageOutMaxTask",
+    "TRESUsageOutMin",
+    "TRESUsageOutMinNode",
+    "TRESUsageOutMinTask",
+    "TRESUsageOutTot",
+    "UID",
+    "UserCPU",
+    "WCKey",
+    "WCKeyID",
+    "WorkDir",
+];
+
+/// The letter and header for a `--format` name, matched in full and ignoring case.
+fn sacct_field(name: &str) -> Option<(char, &'static str)> {
+    if let Some(&(field, spec)) = SACCT_FORMAT_FIELDS
+        .iter()
+        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+    {
+        return Some((spec, field));
     }
+    SLURM_ONLY_FORMAT_FIELDS
+        .iter()
+        .find(|field| field.eq_ignore_ascii_case(name))
+        .map(|&field| (NOT_PROVIDED, field))
+}
+
+fn supported_format_fields() -> String {
+    SACCT_FORMAT_FIELDS
+        .iter()
+        .map(|(field, _)| *field)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub async fn main() -> Result<()> {
@@ -171,55 +298,25 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let args = crate::clap_exit::parse_or_exit::<SacctArgs>(&args);
     let style = args.output_style();
     let fields = output_fields(&args)?;
-
-    // Parse state filter
-    let states: Vec<i32> = args
-        .state
-        .as_ref()
-        .map(|s| {
-            s.split(',')
-                .filter_map(|st| parse_acct_state(st.trim()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let job_ids = args
-        .jobs
-        .as_deref()
-        .map(crate::job_id_arg::parse_job_ids)
-        .transpose()?
-        .unwrap_or_default();
+    let (request, page) = job_history_request(&args)?;
 
     let channel = crate::authclient::connect(&args.controller)
         .await
         .context("failed to connect to controller")?;
     let mut client = spur_proto::accounting_client(channel);
 
-    let start_after = args
-        .starttime
-        .as_deref()
-        .and_then(parse_time_arg)
-        .map(datetime_to_proto);
-    let start_before = args
-        .endtime
-        .as_deref()
-        .and_then(parse_time_arg)
-        .map(datetime_to_proto);
-
     let response = client
-        .get_job_history(GetJobHistoryRequest {
-            user: args.user.unwrap_or_default(),
-            account: args.account.unwrap_or_default(),
-            start_after,
-            start_before,
-            states,
-            job_ids,
-            limit: args.limit,
-        })
+        .get_job_history(request)
         .await
         .context("failed to get job history")?;
 
-    let jobs = response.into_inner().jobs;
+    let (jobs, truncated) = take_visible(response.into_inner().jobs, page.show);
+    if truncated {
+        eprintln!(
+            "sacct: warning: results truncated at {}; more jobs matched",
+            page.show
+        );
+    }
     for line in render(style, &fields, &jobs) {
         println!("{line}");
     }
@@ -227,10 +324,92 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// Printed rows for `sacct` with no `-j` and no `--limit`.
+const DEFAULT_HISTORY_ROWS: u32 = 100;
+
+#[derive(Debug)]
+struct HistoryPage {
+    show: u32,
+    fetch: u32,
+}
+
+fn history_page(explicit: Option<u32>, job_ids: usize) -> HistoryPage {
+    match explicit {
+        Some(limit) => page_with_probe(limit),
+        None if job_ids > 0 => page_for_job_ids(job_ids),
+        None => page_with_probe(DEFAULT_HISTORY_ROWS),
+    }
+}
+
+fn page_for_job_ids(job_ids: usize) -> HistoryPage {
+    match u32::try_from(job_ids) {
+        Ok(count) if count <= MAX_JOB_HISTORY_ROWS => HistoryPage {
+            show: count,
+            fetch: count,
+        },
+        _ => page_with_probe(MAX_JOB_HISTORY_ROWS),
+    }
+}
+
+fn page_with_probe(limit: u32) -> HistoryPage {
+    let show = limit.min(MAX_JOB_HISTORY_ROWS);
+    HistoryPage {
+        show,
+        // Stay inside the cap the controller will actually return.
+        fetch: show.saturating_add(1).min(MAX_JOB_HISTORY_FETCH),
+    }
+}
+
+fn job_history_request(args: &SacctArgs) -> Result<(GetJobHistoryRequest, HistoryPage)> {
+    let job_ids = args
+        .jobs
+        .as_deref()
+        .map(crate::job_id_arg::parse_job_ids)
+        .transpose()?
+        .unwrap_or_default();
+    let page = history_page(args.limit, job_ids.len());
+    let request = history_request(args, job_ids, &page)?;
+    Ok((request, page))
+}
+
+fn history_request(
+    args: &SacctArgs,
+    job_ids: Vec<u32>,
+    page: &HistoryPage,
+) -> Result<GetJobHistoryRequest> {
+    let states = args
+        .state
+        .as_deref()
+        .map(crate::squeue::parse_states_arg)
+        .transpose()?
+        .unwrap_or_default();
+    let time_arg =
+        |t: &Option<String>| t.as_deref().and_then(parse_time_arg).map(datetime_to_proto);
+    Ok(GetJobHistoryRequest {
+        user: args.user.clone().unwrap_or_default(),
+        account: args.account.clone().unwrap_or_default(),
+        start_after: time_arg(&args.starttime),
+        start_before: time_arg(&args.endtime),
+        states: states.into_iter().map(|state| state as i32).collect(),
+        job_ids,
+        limit: page.fetch,
+    })
+}
+
+fn take_visible<T>(mut rows: Vec<T>, show: u32) -> (Vec<T>, bool) {
+    let show = show as usize;
+    if rows.len() <= show {
+        return (rows, false);
+    }
+    rows.truncate(show);
+    (rows, true)
+}
+
 fn output_fields(args: &SacctArgs) -> Result<Vec<format_engine::FormatToken>> {
     // -o/--format uses Slurm's comma-separated field-name syntax, not %-specifiers.
     if let Some(ref f) = args.format {
-        let fields = format_engine::parse_named_format(f, &sacct_field_spec, &sacct_header);
+        let fields = format_engine::parse_named_format_strict(f, &sacct_field)
+            .map_err(|e| anyhow::anyhow!("sacct: {e}\nSupported: {}", supported_format_fields()))?;
         if fields.is_empty() {
             anyhow::bail!("sacct: no recognized fields in --format='{f}'");
         }
@@ -262,12 +441,20 @@ fn render(
 fn resolve_sacct_field(job: &spur_proto::proto::JobInfo, spec: char) -> String {
     match spec {
         'i' => job.job_id.to_string(),
+        // Slurm's JobID gains array and het suffixes (`123_4`); JobIDRaw never does.
+        'I' => job.job_id.to_string(),
         'j' => job.name.clone(),
         'u' => job.user.clone(),
         'a' => job.account.clone(),
         'P' => job.partition.clone(),
-        'T' | 't' => state_name(job.state),
+        'T' => state_name(job.state),
         'M' => format_elapsed(job),
+        // The magnitude, as Elapsed prints it, so the two never disagree.
+        'K' => job
+            .run_time
+            .as_ref()
+            .map_or(0, |rt| rt.seconds.unsigned_abs())
+            .to_string(),
         'D' => job.num_nodes.to_string(),
         'x' => format_exit(job.exit_code, job.exit_signal),
         'X' => format_exit(job.derived_exit_code, 0),
@@ -278,9 +465,11 @@ fn resolve_sacct_field(job: &spur_proto::proto::JobInfo, spec: char) -> String {
         'S' => format_timestamp(job.start_time.as_ref()),
         'E' => format_timestamp(job.end_time.as_ref()),
         'V' => format_timestamp(job.submit_time.as_ref()),
-        'n' => job.nodelist.clone(),
-        'C' => (job.num_tasks * job.cpus_per_task.max(1)).to_string(),
+        'n' => format_nodelist(job),
+        'C' => ncpus(job).to_string(),
         'Q' => job.qos.clone(),
+        // Blank without a reservation, as in Slurm and squeue's %v.
+        'v' => job.reservation.clone(),
         'y' => {
             if job.preempted_by == 0 {
                 "N/A".into()
@@ -328,31 +517,42 @@ fn resolve_sacct_field(job: &spur_proto::proto::JobInfo, spec: char) -> String {
                 job.ended_by.clone()
             }
         }
+        NOT_PROVIDED => "N/A".into(),
         _ => "?".into(),
     }
+}
+
+/// CPU count a job holds: a history row's recorded allocation, else the `cpu=`
+/// entry in `req_tres` (already counts `--cpus-per-gpu`), else
+/// `num_tasks * cpus_per_task.max(1)` for rows that carry neither.
+pub(crate) fn ncpus(job: &spur_proto::proto::JobInfo) -> u32 {
+    if let Some(cpus) = job.alloc_cpus {
+        return u32::try_from(cpus).unwrap_or(u32::MAX);
+    }
+    job.req_tres
+        .split(',')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(key, _)| *key == "cpu")
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .unwrap_or_else(|| job.num_tasks.saturating_mul(job.cpus_per_task.max(1)))
+}
+
+/// An empty list on a job that started means its nodes went unrecorded, so it
+/// stays blank rather than claiming no nodes were assigned.
+fn format_nodelist(job: &spur_proto::proto::JobInfo) -> String {
+    if !job.nodelist.is_empty() {
+        return job.nodelist.clone();
+    }
+    if job.start_time.is_none() {
+        return NO_NODES_ASSIGNED.into();
+    }
+    String::new()
 }
 
 fn state_name(state: i32) -> String {
     spur_core::job::JobState::from_proto_i32(state)
         .map(|s| s.display().to_string())
         .unwrap_or_else(|| "UNKNOWN".into())
-}
-
-fn parse_acct_state(s: &str) -> Option<i32> {
-    match s.to_uppercase().as_str() {
-        "CD" | "COMPLETED" => Some(3),
-        "F" | "FAILED" => Some(4),
-        "CA" | "CANCELLED" => Some(5),
-        "TO" | "TIMEOUT" => Some(6),
-        "NF" | "NODE_FAIL" => Some(7),
-        "PR" | "PREEMPTED" => Some(8),
-        "DL" | "DEADLINE" => Some(10),
-        "OOM" | "OUT_OF_MEMORY" => Some(11),
-        "RQ" | "REQUEUED" => Some(12),
-        "R" | "RUNNING" => Some(1),
-        "PD" | "PENDING" => Some(0),
-        _ => None,
-    }
 }
 
 fn format_elapsed(job: &spur_proto::proto::JobInfo) -> String {
@@ -421,6 +621,40 @@ mod tests {
     }
 
     #[test]
+    fn long_format_shows_submit_ahead_of_start_and_end() {
+        let args = SacctArgs::try_parse_from(["sacct", "-l"]).unwrap();
+        let fields = output_fields(&args).unwrap();
+        let header = render(args.output_style(), &fields, &[]).remove(0);
+        let columns: Vec<&str> = header.split_whitespace().collect();
+        let position = |name: &str| columns.iter().position(|c| *c == name);
+        let submit = position("Submit").expect("long format has a Submit column");
+        assert_eq!(position("Start"), Some(submit + 1), "{header}");
+        assert_eq!(position("End"), Some(submit + 2), "{header}");
+    }
+
+    #[test]
+    fn nodelist_reads_none_assigned_only_for_a_job_that_never_started() {
+        let never_started = JobInfo::default();
+        assert_eq!(resolve_sacct_field(&never_started, 'n'), "None assigned");
+
+        let ran = JobInfo {
+            nodelist: "node[01-02]".into(),
+            start_time: Some(prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(resolve_sacct_field(&ran, 'n'), "node[01-02]");
+
+        let unrecorded = JobInfo {
+            nodelist: String::new(),
+            ..ran
+        };
+        assert_eq!(resolve_sacct_field(&unrecorded, 'n'), "");
+    }
+
+    #[test]
     fn default_output_ends_with_reason() {
         let args = SacctArgs::try_parse_from(["sacct"]).unwrap();
         let fields = output_fields(&args).unwrap();
@@ -463,47 +697,15 @@ mod tests {
         assert_eq!(resolve_sacct_field(&j, 'l'), format_duration(3600));
     }
 
-    #[test]
-    fn parse_acct_state_maps_deadline() {
-        // Both the long form and the squeue short code resolve to the proto
-        // JobDeadline discriminant, so `sacct --state=DEADLINE` filters work.
-        assert_eq!(
-            parse_acct_state("DEADLINE"),
-            Some(JobState::JobDeadline as i32)
-        );
-        assert_eq!(parse_acct_state("DL"), Some(JobState::JobDeadline as i32));
-        assert_eq!(
-            parse_acct_state("deadline"),
-            Some(JobState::JobDeadline as i32)
-        );
-    }
-
-    #[test]
-    fn parse_acct_state_round_trips_known_states() {
-        let cases = [
-            ("COMPLETED", JobState::JobCompleted),
-            ("FAILED", JobState::JobFailed),
-            ("CANCELLED", JobState::JobCancelled),
-            ("TIMEOUT", JobState::JobTimeout),
-            ("NODE_FAIL", JobState::JobNodeFail),
-            ("PREEMPTED", JobState::JobPreempted),
-            ("DEADLINE", JobState::JobDeadline),
-            ("OUT_OF_MEMORY", JobState::JobOutOfMemory),
-            ("REQUEUED", JobState::JobRequeued),
-        ];
-        for (s, expected) in cases {
-            assert_eq!(parse_acct_state(s), Some(expected as i32), "state {s}");
+    #[tokio::test]
+    async fn unknown_state_fails_before_connecting_to_accounting() {
+        for filter in ["COMPLTED", "FAILED,COMPLTED"] {
+            let args = ["sacct", "--state", filter, "--controller", "invalid"]
+                .map(str::to_string)
+                .to_vec();
+            let error = main_with_args(args).await.unwrap_err();
+            assert!(error.to_string().contains("COMPLTED"), "{error}");
         }
-    }
-
-    #[test]
-    fn parse_acct_state_accepts_oom_and_rq_short_codes() {
-        // --state=OOM/RQ must filter, not silently drop into an unconstrained query.
-        assert_eq!(
-            parse_acct_state("OOM"),
-            Some(JobState::JobOutOfMemory as i32)
-        );
-        assert_eq!(parse_acct_state("RQ"), Some(JobState::JobRequeued as i32));
     }
 
     #[test]
@@ -520,13 +722,68 @@ mod tests {
 
     #[test]
     fn reqmem_renders_suffixed_matching_scontrol() {
-        // Regression: this field was registered in the header and name tables but had no
-        // resolver, so `sacct --format=ReqMem` printed "?". Found by the three-way
-        // registration test below.
         let mut j = job(0, 0, 0);
         assert_eq!(resolve_sacct_field(&j, 'R'), "0");
         j.min_memory_node_mb = 16000;
         assert_eq!(resolve_sacct_field(&j, 'R'), "16000M");
+    }
+
+    #[test]
+    fn ncpus_reads_a_history_rows_allocated_cpus() {
+        // A history row carries no req_tres; a one-task --cpus-per-gpu=8 job on
+        // two GPUs held 16 CPUs.
+        let j = JobInfo {
+            alloc_cpus: Some(16),
+            num_tasks: 1,
+            cpus_per_task: 1,
+            ..Default::default()
+        };
+        assert_eq!(ncpus(&j), 16);
+        assert_eq!(resolve_sacct_field(&j, 'C'), "16");
+    }
+
+    #[test]
+    fn ncpus_uses_the_req_tres_cpu_value_when_present() {
+        // req_tres already counts --cpus-per-gpu, so it must win over the naive
+        // num_tasks * cpus_per_task product.
+        let j = JobInfo {
+            req_tres: "cpu=16,node=1".into(),
+            num_tasks: 1,
+            cpus_per_task: 1,
+            ..Default::default()
+        };
+        assert_eq!(ncpus(&j), 16);
+        assert_eq!(resolve_sacct_field(&j, 'C'), "16");
+    }
+
+    #[test]
+    fn ncpus_falls_back_to_tasks_times_cpus_per_task_when_req_tres_is_empty() {
+        // Accounting-history rows may predate req_tres and leave it empty.
+        let j = JobInfo {
+            num_tasks: 4,
+            cpus_per_task: 2,
+            ..Default::default()
+        };
+        assert_eq!(ncpus(&j), 8);
+    }
+
+    #[test]
+    fn ncpus_falls_back_when_req_tres_has_no_cpu_entry_or_fails_to_parse() {
+        let no_cpu_key = JobInfo {
+            req_tres: "node=1,mem=1000M".into(),
+            num_tasks: 2,
+            cpus_per_task: 1,
+            ..Default::default()
+        };
+        assert_eq!(ncpus(&no_cpu_key), 2);
+
+        let malformed = JobInfo {
+            req_tres: "cpu=bogus".into(),
+            num_tasks: 3,
+            cpus_per_task: 1,
+            ..Default::default()
+        };
+        assert_eq!(ncpus(&malformed), 3);
     }
 
     #[test]
@@ -538,48 +795,14 @@ mod tests {
 
     #[test]
     fn every_named_field_resolves_to_a_header_and_a_value() {
-        // A field is only usable when all three registrations agree: the name -> letter
-        // lookup, the letter -> header name, and the letter -> value resolver. Half-
-        // registering one is silent, and shipped documentation once described a field
-        // that had a column and a header but no resolver, so this walks the whole set.
-        let names = [
-            "jobid",
-            "jobname",
-            "user",
-            "account",
-            "partition",
-            "state",
-            "elapsed",
-            "nnodes",
-            "exitcode",
-            "derivedexitcode",
-            "start",
-            "end",
-            "submit",
-            "timelimit",
-            "nodelist",
-            "ncpus",
-            "reqmem",
-            "qos",
-            "preemptedby",
-            "preemptmode",
-            "preemptqos",
-            "borrowed",
-            "reason",
-            "reasondetail",
-            "endedby",
-            "reqgpus",
-        ];
+        // A letter in the table without a resolver arm renders "?" and nothing else
+        // notices, so this walks the whole table.
         let job = JobInfo::default();
-        for name in names {
-            let spec = sacct_field_spec(name).unwrap_or_else(|| panic!("{name} has no field spec"));
-            assert_ne!(
-                sacct_header(spec),
-                "?",
-                "{name} maps to '{spec}' which has no header name"
-            );
-            // An unresolved letter falls through to "?", so this catches a letter that
-            // was added to the tables but never given a value.
+        for (name, expected_spec) in SACCT_FORMAT_FIELDS {
+            let (spec, header) =
+                sacct_field(name).unwrap_or_else(|| panic!("{name} has no field spec"));
+            assert_eq!(spec, *expected_spec, "{name}");
+            assert_eq!(header, *name);
             assert_ne!(
                 resolve_sacct_field(&job, spec),
                 "?",
@@ -589,21 +812,123 @@ mod tests {
     }
 
     #[test]
-    fn sacct_field_spec_is_case_insensitive_and_rejects_unknown_names() {
+    fn sacct_field_is_case_insensitive_and_rejects_unknown_names() {
         for name in ["JobID", "jobid", "JOBID"] {
-            assert_eq!(sacct_field_spec(name), Some('i'));
+            assert_eq!(sacct_field(name), Some(('i', "JobID")));
         }
-        assert_eq!(sacct_field_spec("NotAField"), None);
+        assert_eq!(sacct_field("maxrss"), Some((NOT_PROVIDED, "MaxRSS")));
+        assert_eq!(sacct_field("NotAField"), None);
+    }
+
+    #[test]
+    fn no_slurm_only_field_is_one_spur_provides() {
+        for name in SLURM_ONLY_FORMAT_FIELDS {
+            assert!(
+                !SACCT_FORMAT_FIELDS
+                    .iter()
+                    .any(|(field, _)| field.eq_ignore_ascii_case(name)),
+                "{name} is in both field tables"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slurm_field_spur_does_not_provide_is_an_na_column_under_its_slurm_name() {
+        let args = SacctArgs::try_parse_from(["sacct", "-P", "--format=JobID,maxrss,AllocTRES%10"])
+            .unwrap();
+        let fields = output_fields(&args).unwrap();
+        let ran = JobInfo {
+            job_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            render(args.output_style(), &fields, &[ran]),
+            ["JobID|MaxRSS|AllocTRES", "7|N/A|N/A"]
+        );
+    }
+
+    #[test]
+    fn alloc_cpus_is_ncpus_under_its_own_header() {
+        let args = SacctArgs::try_parse_from(["sacct", "-P", "--format=NCPUS,AllocCPUS"]).unwrap();
+        let fields = output_fields(&args).unwrap();
+        let ran = JobInfo {
+            alloc_cpus: Some(16),
+            ..Default::default()
+        };
+        assert_eq!(
+            render(args.output_style(), &fields, &[ran]),
+            ["NCPUS|AllocCPUS", "16|16"]
+        );
+    }
+
+    #[test]
+    fn raw_fields_print_the_bare_id_and_elapsed_seconds() {
+        let args = SacctArgs::try_parse_from([
+            "sacct",
+            "-P",
+            "--format=JobID,JobIDRaw,Elapsed,ElapsedRaw",
+        ])
+        .unwrap();
+        let fields = output_fields(&args).unwrap();
+        let ran = JobInfo {
+            job_id: 42,
+            run_time: Some(prost_types::Duration {
+                seconds: 3725,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let never_started = JobInfo {
+            job_id: 43,
+            ..Default::default()
+        };
+        assert_eq!(
+            render(args.output_style(), &fields, &[ran, never_started]),
+            [
+                "JobID|JobIDRaw|Elapsed|ElapsedRaw",
+                "42|42|01:02:05|3725",
+                "43|43|00:00:00|0"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_built_in_layout_letter_has_a_header() {
+        let layouts: [&[&str]; 3] = [&[], &["-l"], &["-b"]];
+        for flags in layouts {
+            let args =
+                SacctArgs::try_parse_from(std::iter::once("sacct").chain(flags.iter().copied()))
+                    .unwrap();
+            for token in output_fields(&args).unwrap() {
+                if let format_engine::FormatToken::Field(field) = token {
+                    assert_ne!(field.header, "?", "{flags:?} uses '{}'", field.spec);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_letter_takes_the_first_listed_name_as_its_header() {
+        assert_eq!(sacct_header('C'), "NCPUS");
+        assert_eq!(sacct_header('?'), "?");
+    }
+
+    #[test]
+    fn reservation_prints_the_recorded_name_or_nothing() {
+        let reserved = JobInfo {
+            reservation: "maint".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_sacct_field(&reserved, 'v'), "maint");
+        assert_eq!(resolve_sacct_field(&JobInfo::default(), 'v'), "");
     }
 
     #[test]
     fn custom_format_comma_separated_names_populate_requested_columns() {
         // Real Slurm's sacct --format syntax; used to produce blank columns.
-        let fields = format_engine::parse_named_format(
-            "JobID,JobName,Partition,State",
-            &sacct_field_spec,
-            &sacct_header,
-        );
+        let fields =
+            format_engine::parse_named_format_strict("JobID,JobName,Partition,State", &sacct_field)
+                .unwrap();
         let field_count = fields
             .iter()
             .filter(|t| matches!(t, format_engine::FormatToken::Field(_)))
@@ -620,11 +945,8 @@ mod tests {
     }
 
     fn coco_fields() -> Vec<format_engine::FormatToken> {
-        format_engine::parse_named_format(
-            "JobID,State,ExitCode,NodeList",
-            &sacct_field_spec,
-            &sacct_header,
-        )
+        format_engine::parse_named_format_strict("JobID,State,ExitCode,NodeList", &sacct_field)
+            .unwrap()
     }
 
     fn history() -> Vec<JobInfo> {
@@ -655,7 +977,7 @@ mod tests {
         let expected = [
             "JobID|State|ExitCode|NodeList",
             "34|TIMEOUT|143:0|node1",
-            "35|CANCELLED|0:0|",
+            "35|CANCELLED|0:0|None assigned",
         ];
         assert_eq!(render_with(&["-P"]), expected);
         assert_eq!(render_with(&["--parsable2"]), expected);
@@ -666,7 +988,7 @@ mod tests {
         let expected = [
             "JobID|State|ExitCode|NodeList|",
             "34|TIMEOUT|143:0|node1|",
-            "35|CANCELLED|0:0||",
+            "35|CANCELLED|0:0|None assigned|",
         ];
         assert_eq!(render_with(&["-p"]), expected);
         assert_eq!(render_with(&["--parsable"]), expected);
@@ -676,7 +998,7 @@ mod tests {
     fn noheader_drops_the_parsable_header_line() {
         assert_eq!(
             render_with(&["-n", "-P"]),
-            ["34|TIMEOUT|143:0|node1", "35|CANCELLED|0:0|"]
+            ["34|TIMEOUT|143:0|node1", "35|CANCELLED|0:0|None assigned"]
         );
     }
 
@@ -698,15 +1020,300 @@ mod tests {
         assert!(lines[1].starts_with("-----"), "{lines:?}");
     }
 
-    #[tokio::test]
-    async fn format_with_no_recognized_fields_fails_fast() {
-        // Errors before ever connecting, so no server/network is needed here.
-        let err = main_with_args(vec![
-            "sacct".into(),
-            "--format=NotAField,AlsoNotAField".into(),
-        ])
-        .await
-        .unwrap_err();
+    #[test]
+    fn format_with_only_unknown_fields_names_the_first() {
+        let args =
+            SacctArgs::try_parse_from(["sacct", "--format=NotAField,AlsoNotAField"]).unwrap();
+        let message = output_fields(&args).unwrap_err().to_string();
+        assert!(
+            message.starts_with("sacct: Invalid field requested: NotAField\nSupported: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn format_with_one_unknown_field_names_it_and_lists_the_supported_ones() {
+        let args = SacctArgs::try_parse_from(["sacct", "--format=JobID,Bogus"]).unwrap();
+        let message = output_fields(&args).unwrap_err().to_string();
+        assert!(
+            message.starts_with("sacct: Invalid field requested: Bogus\nSupported: JobID, "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unknown_field_with_a_width_reports_the_name_only() {
+        let args = SacctArgs::try_parse_from(["sacct", "--format=JobID,Bogus%10"]).unwrap();
+        let message = output_fields(&args).unwrap_err().to_string();
+        assert!(
+            message.starts_with("sacct: Invalid field requested: Bogus\n"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_width_suffix_does_not_make_a_known_field_unknown() {
+        let args = SacctArgs::try_parse_from(["sacct", "--format=JobName%20,JobID%-8"]).unwrap();
+        let fields = output_fields(&args).unwrap();
+        let specs: Vec<char> = fields
+            .iter()
+            .filter_map(|token| match token {
+                format_engine::FormatToken::Field(field) => Some(field.spec),
+                format_engine::FormatToken::Literal(_) => None,
+            })
+            .collect();
+        assert_eq!(specs, vec!['j', 'i']);
+    }
+
+    #[test]
+    fn format_with_only_commas_still_errors() {
+        let args = SacctArgs::try_parse_from(["sacct", "--format=,,,"]).unwrap();
+        let err = output_fields(&args).unwrap_err();
         assert!(err.to_string().contains("no recognized fields"));
+    }
+
+    #[test]
+    fn job_id_list_is_fetched_in_full_when_limit_is_omitted() {
+        let page = history_page(None, 150);
+        assert_eq!((page.show, page.fetch), (150, 150));
+    }
+
+    #[test]
+    fn an_open_query_fetches_one_past_the_default_page() {
+        let page = history_page(None, 0);
+        assert_eq!((page.show, page.fetch), (100, 101));
+    }
+
+    #[test]
+    fn an_open_query_asks_the_server_for_the_probe_row() {
+        let args = SacctArgs::try_parse_from(["sacct"]).unwrap();
+        let page = history_page(args.limit, 0);
+        let req = history_request(&args, vec![], &page).unwrap();
+        assert_eq!(req.limit, DEFAULT_HISTORY_ROWS + 1);
+    }
+
+    #[test]
+    fn a_job_id_list_asks_the_server_for_every_parsed_id() {
+        let args = SacctArgs::try_parse_from(["sacct", "-j", "30.0,30.1"]).unwrap();
+        let ids = crate::job_id_arg::parse_job_ids(args.jobs.as_deref().unwrap()).unwrap();
+        let page = history_page(args.limit, ids.len());
+        let req = history_request(&args, ids, &page).unwrap();
+        assert_eq!(req.job_ids, vec![30, 30]);
+        assert_eq!(req.limit, 2);
+    }
+
+    #[test]
+    fn history_request_carries_the_user_state_and_time_filters() {
+        let args = SacctArgs::try_parse_from([
+            "sacct",
+            "-u",
+            "alice",
+            "-A",
+            "research",
+            "-s",
+            "FAILED,CD",
+            "-S",
+            "2026-07-01",
+        ])
+        .unwrap();
+        let req = history_request(&args, vec![], &history_page(args.limit, 0)).unwrap();
+        assert_eq!(req.user, "alice");
+        assert_eq!(req.account, "research");
+        assert_eq!(req.states.len(), 2);
+        assert!(req.start_after.is_some());
+        assert!(req.start_before.is_none());
+    }
+
+    #[test]
+    fn an_explicit_limit_wins_over_a_longer_job_id_list() {
+        let page = history_page(Some(10), 150);
+        assert_eq!((page.show, page.fetch), (10, 11));
+    }
+
+    #[test]
+    fn a_zero_limit_is_rejected() {
+        let err = SacctArgs::try_parse_from(["sacct", "--limit", "0"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--limit"), "{msg}");
+        assert!(msg.contains('1'), "{msg}");
+    }
+
+    #[test]
+    fn a_job_id_list_at_the_cap_needs_no_probe_row() {
+        let page = history_page(None, MAX_JOB_HISTORY_ROWS as usize);
+        assert_eq!(
+            (page.show, page.fetch),
+            (MAX_JOB_HISTORY_ROWS, MAX_JOB_HISTORY_ROWS)
+        );
+    }
+
+    #[test]
+    fn a_job_id_list_past_the_cap_asks_for_one_probe_row() {
+        let page = history_page(None, (MAX_JOB_HISTORY_ROWS as usize) + 5_000);
+        assert_eq!(
+            (page.show, page.fetch),
+            (MAX_JOB_HISTORY_ROWS, MAX_JOB_HISTORY_FETCH)
+        );
+    }
+
+    #[test]
+    fn an_explicit_limit_above_the_cap_keeps_one_probe_row() {
+        let page = history_page(Some(MAX_JOB_HISTORY_ROWS + 10_000), 0);
+        assert_eq!(
+            (page.show, page.fetch),
+            (MAX_JOB_HISTORY_ROWS, MAX_JOB_HISTORY_FETCH)
+        );
+    }
+
+    #[test]
+    fn take_visible_drops_the_probe_row_and_reports_the_cut() {
+        let (rows, truncated) = take_visible(vec!["a", "b", "c"], 2);
+        assert_eq!(rows, ["a", "b"]);
+        assert!(truncated);
+        let (rows, truncated) = take_visible(vec!["a", "b"], 2);
+        assert_eq!(rows, ["a", "b"]);
+        assert!(!truncated);
+    }
+
+    fn parse(argv: &[&str]) -> SacctArgs {
+        SacctArgs::try_parse_from(std::iter::once("sacct").chain(argv.iter().copied())).unwrap()
+    }
+
+    fn request(args: &SacctArgs) -> GetJobHistoryRequest {
+        job_history_request(args).unwrap().0
+    }
+
+    const ISSUE_ARGV: [&[&str]; 3] = [
+        &[
+            "-a",
+            "--allusers",
+            "--parsable2",
+            "-n",
+            "-X",
+            "--format=JobID",
+            "-S",
+            "2026-11-22",
+            "-E",
+            "2026-11-23",
+        ],
+        &[
+            "--allusers",
+            "--parsable2",
+            "-n",
+            "-X",
+            "--format=JobID",
+            "-S",
+            "2026-11-22",
+            "-E",
+            "2026-11-23",
+        ],
+        &[
+            "--parsable2",
+            "-n",
+            "-X",
+            "--format=JobID",
+            "-S",
+            "2026-11-22",
+            "-E",
+            "2026-11-23",
+        ],
+    ];
+
+    fn utc_midnight(year: i32, month: u32, day: u32) -> prost_types::Timestamp {
+        let seconds = chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        prost_types::Timestamp { seconds, nanos: 0 }
+    }
+
+    #[test]
+    fn the_issue_command_lines_request_every_permitted_user_in_the_window() {
+        for argv in ISSUE_ARGV {
+            let req = request(&parse(argv));
+            assert_eq!(req.user, "", "{argv:?}");
+            assert_eq!(
+                req.start_after,
+                Some(utc_midnight(2026, 11, 22)),
+                "{argv:?}"
+            );
+            assert_eq!(
+                req.start_before,
+                Some(utc_midnight(2026, 11, 23)),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_issue_command_lines_print_bare_job_ids() {
+        for argv in ISSUE_ARGV {
+            let args = parse(argv);
+            let lines = render(
+                args.output_style(),
+                &output_fields(&args).unwrap(),
+                &history(),
+            );
+            assert_eq!(lines, ["34", "35"], "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn the_last_of_allusers_and_user_wins_as_in_slurm() {
+        let cases: [(&[&str], &str); 6] = [
+            (&["-u", "alice", "-a"], ""),
+            (&["-a", "-u", "alice"], "alice"),
+            (&["--user", "alice", "--allusers"], ""),
+            (&["--allusers", "--user", "alice"], "alice"),
+            (&["-u", "bob", "-a", "-u", "carol"], "carol"),
+            (&["-a", "-u", "bob", "-a"], ""),
+        ];
+        for (argv, user) in cases {
+            assert_eq!(request(&parse(argv)).user, user, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn allusers_and_allocations_tolerate_repeats() {
+        for argv in [["-a", "--allusers"], ["-a", "-a"]] {
+            assert!(parse(&argv).allusers, "{argv:?}");
+        }
+        for argv in [["-X", "--allocations"], ["-X", "-X"]] {
+            assert!(parse(&argv).allocations, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn clustered_short_flags_parse() {
+        let args = parse(&["-aX"]);
+        assert!(args.allusers && args.allocations);
+
+        let args = parse(&["-anPX"]);
+        assert!(args.allusers && args.noheader && args.parsable2 && args.allocations);
+    }
+
+    #[test]
+    fn allocations_does_not_change_the_request() {
+        let bases: [&[&str]; 2] = [&["-S", "2026-11-22"], &["-j", "30.0", "-u", "alice"]];
+        for base in bases {
+            let with_x: Vec<&str> = base.iter().copied().chain(["-X"]).collect();
+            assert_eq!(request(&parse(&with_x)), request(&parse(base)), "{base:?}");
+        }
+        assert_eq!(
+            request(&parse(&["-j", "30.0", "-u", "alice", "-X"])).job_ids,
+            [30]
+        );
+    }
+
+    #[test]
+    fn help_lists_allusers_and_allocations() {
+        let help = <SacctArgs as clap::CommandFactory>::command()
+            .render_help()
+            .to_string();
+        for flag in ["-a, --allusers", "-X, --allocations"] {
+            assert!(help.contains(flag), "{flag} missing from:\n{help}");
+        }
     }
 }

@@ -36,6 +36,24 @@ pub fn register_nodes(registry: &mut Registry, snap: &NodeMetricsSnapshot) {
         let help = format!("Number of nodes in {} state", state.display());
         register_gauge(registry, &name, &help, snap.count_state(state));
     }
+    register_gauge(
+        registry,
+        "spur_nodes_not_responding",
+        "Number of nodes the leader is not hearing heartbeats from, in any state",
+        snap.not_responding,
+    );
+    register_gauge(
+        registry,
+        "spur_nodes_liveness_breaker_tripped",
+        "1 if the last health pass marked no node down because too many went silent at once",
+        u64::from(snap.liveness_breaker_tripped),
+    );
+    register_gauge(
+        registry,
+        "spur_nodes_silent_answering",
+        "Number of nodes kept up because their agent answers the leader though their heartbeats do not reach it",
+        snap.silent_answering,
+    );
 
     register_gauge(
         registry,
@@ -141,28 +159,49 @@ pub fn encode_nodes_metrics(snap: &NodeMetricsSnapshot) -> String {
 mod tests {
     use super::*;
     use crate::node::NodeMetricsSnapshot;
+    use spur_core::device::Device;
     use spur_core::node::Node;
-    use spur_core::resource::{GpuLinkType, GpuResource, ResourceSet};
+    use spur_core::resource::ResourceSet;
 
     #[test]
     fn empty_nodes_export_has_zeroes_and_eof() {
         let body = encode_nodes_metrics(&NodeMetricsSnapshot::default());
         assert!(body.contains("spur_nodes 0\n"));
         assert!(body.contains("spur_nodes_idle 0\n"));
+        assert!(body.contains("spur_nodes_not_responding 0\n"));
+        assert!(body.contains("spur_nodes_liveness_breaker_tripped 0\n"));
+        assert!(body.contains("spur_nodes_silent_answering 0\n"));
         assert!(body.ends_with("# EOF\n"));
+    }
+
+    #[test]
+    fn export_reports_not_responding_nodes_and_a_tripped_breaker() {
+        let snap = NodeMetricsSnapshot {
+            not_responding: 3,
+            liveness_breaker_tripped: true,
+            silent_answering: 2,
+            ..Default::default()
+        };
+        let body = encode_nodes_metrics(&snap);
+        assert!(body.contains("# TYPE spur_nodes_not_responding gauge"));
+        assert!(body.contains("spur_nodes_not_responding 3\n"));
+        assert!(body.contains("# TYPE spur_nodes_liveness_breaker_tripped gauge"));
+        assert!(body.contains("spur_nodes_liveness_breaker_tripped 1\n"));
+        assert!(body.contains("# TYPE spur_nodes_silent_answering gauge"));
+        assert!(body.contains("spur_nodes_silent_answering 2\n"));
     }
 
     fn resources(cpus: u32, memory_mb: u64, gpu_count: u32) -> ResourceSet {
         let mut gpus = Vec::new();
         for i in 0..gpu_count {
-            gpus.push(GpuResource {
-                device_id: i,
-                gpu_type: "mi300x".into(),
-                memory_mb: 0,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::XGMI,
-                topology: None,
+            gpus.push(Device {
+                numa_node: None,
+                affinity_cpus: Vec::new(),
+                gres_name: "gpu".into(),
+                device_type: "mi300x".into(),
                 stable_id: i as u64,
+                index: i,
+                topology: None,
             });
         }
         ResourceSet {
@@ -170,7 +209,7 @@ mod tests {
             block_file_revision: None,
             cpus,
             memory_mb,
-            gpus,
+            devices: gpus,
             generic: Default::default(),
             generation: 0,
             topology: None,

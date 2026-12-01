@@ -29,8 +29,34 @@ pub fn rpc_stats_to_proto(snap: &RpcStatsSnapshot) -> RpcStats {
     RpcStats { by_operation }
 }
 
+pub fn preemption_usage_to_proto(
+    usage: &spur_core::preemption_usage::PreemptionUsage,
+) -> spur_proto::proto::PreemptionUsage {
+    spur_proto::proto::PreemptionUsage {
+        used: usage.used,
+        unused: usage.unused_total(),
+        open: usage.open,
+        unused_by_cause: usage
+            .unused
+            .iter()
+            .flat_map(|(reason, counts)| {
+                counts.iter().map(move |(initiator, count)| {
+                    spur_proto::proto::UnusedPreemptionCount {
+                        reason: reason.as_str().into(),
+                        initiator: initiator.as_str().into(),
+                        count: *count,
+                    }
+                })
+            })
+            .collect(),
+    }
+}
+
 pub fn sched_stats_to_proto(snap: &SchedStatsSnapshot) -> SchedStats {
     SchedStats {
+        preemption_usage: Some(preemption_usage_to_proto(&snap.preemption_usage)),
+        preemption_exports_pending: snap.preemption_exports_pending,
+        preemption_export_oldest_secs: snap.preemption_export_oldest_secs,
         plugin: snap.plugin.clone(),
         cycles: snap.cycles,
         cycle_total_time_us: snap.cycle_total_time_us,
@@ -108,9 +134,10 @@ pub fn node_metrics_to_proto(snap: &NodeMetricsSnapshot) -> NodeMetrics {
 
 #[cfg(test)]
 mod tests {
+    use spur_core::device::Device;
     use spur_core::job::{Job, JobSpec, JobState, PendingReason};
     use spur_core::node::{Node, NodeState};
-    use spur_core::resource::{GpuLinkType, GpuResource, ResourceAllocations, ResourceSet};
+    use spur_core::resource::{ResourceAllocations, ResourceSet};
     use spur_metrics::export::jobs::{encode_job_metrics, job_state_metric_suffix};
     use spur_metrics::export::nodes::encode_nodes_metrics;
     use spur_metrics::export::rpc::encode_rpc_metrics;
@@ -164,14 +191,14 @@ mod tests {
     fn resources(cpus: u32, memory_mb: u64, gpu_count: u32) -> ResourceSet {
         let mut gpus = Vec::new();
         for i in 0..gpu_count {
-            gpus.push(GpuResource {
-                device_id: i,
-                gpu_type: "mi300x".into(),
-                memory_mb: 0,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::XGMI,
-                topology: None,
+            gpus.push(Device {
+                numa_node: None,
+                affinity_cpus: Vec::new(),
+                gres_name: "gpu".into(),
+                device_type: "mi300x".into(),
                 stable_id: i as u64,
+                index: i,
+                topology: None,
             });
         }
         ResourceSet {
@@ -179,7 +206,7 @@ mod tests {
             block_file_revision: None,
             cpus,
             memory_mb,
-            gpus,
+            devices: gpus,
             generic: Default::default(),
             generation: 0,
             topology: None,
@@ -306,6 +333,9 @@ mod tests {
     #[test]
     fn sched_proto_matches_http_gauges() {
         let snap = SchedStatsSnapshot {
+            preemption_usage: Default::default(),
+            preemption_exports_pending: 0,
+            preemption_export_oldest_secs: 0,
             plugin: "backfill".into(),
             cycles: 10,
             cycle_total_time_us: 5000,

@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
 
 use crate::burst_buffer::BbStageState;
@@ -354,6 +354,9 @@ pub enum PendingReason {
     Resources,
     PartitionDown,
     PartitionNodeLimit,
+    /// Placing the job would push a partition past its `max_tres_per_node` cap. No Slurm
+    /// counterpart; the numbers go in `pending_reason_desc`.
+    PartitionTresLimit,
     PartitionTimeLimit,
     Dependency,
     NodeDown,
@@ -469,6 +472,7 @@ impl PendingReason {
             Self::Resources => "Resources",
             Self::PartitionDown => "PartitionDown",
             Self::PartitionNodeLimit => "PartitionNodeLimit",
+            Self::PartitionTresLimit => "PartitionTresLimit",
             Self::PartitionTimeLimit => "PartitionTimeLimit",
             Self::Dependency => "Dependency",
             Self::NodeDown => "NodeDown",
@@ -573,9 +577,97 @@ impl std::fmt::Display for PendingReason {
     }
 }
 
+/// One partition cap a job would overshoot on one node. `mem` values are MiB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionTresOvershoot {
+    pub node: String,
+    pub resource: String,
+    pub used: u64,
+    pub requested: u64,
+    pub limit: u64,
+}
+
+impl PartitionTresOvershoot {
+    fn total(&self) -> u64 {
+        self.used.saturating_add(self.requested)
+    }
+
+    fn is_over(&self) -> bool {
+        self.total() > self.limit
+    }
+
+    fn report_key(&self) -> (u8, &str) {
+        (
+            crate::partition::tres_key_report_rank(&self.resource),
+            &self.resource,
+        )
+    }
+
+    /// Overshoot relative to the limit, so nodes reported on different
+    /// resources compare without mixing units (CPUs vs. MiB).
+    fn relative_excess_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let excess = |o: &Self| u128::from(o.total() - o.limit);
+        let limit = |o: &Self| u128::from(o.limit.max(1));
+        (excess(self) * limit(other)).cmp(&(excess(other) * limit(self)))
+    }
+}
+
+/// `pending_reason_desc` for [`PendingReason::PartitionTresLimit`]: the node closest to
+/// fitting, its first over-limit key, and how many others are blocked; `None` if none is over.
+pub fn partition_tres_limit_desc(
+    partition: &str,
+    overshoots: &[PartitionTresOvershoot],
+) -> Option<String> {
+    let mut per_node: BTreeMap<&str, &PartitionTresOvershoot> = BTreeMap::new();
+    for o in overshoots.iter().filter(|o| o.is_over()) {
+        per_node
+            .entry(&o.node)
+            .and_modify(|cur| {
+                if o.report_key() < cur.report_key() {
+                    *cur = o;
+                }
+            })
+            .or_insert(o);
+    }
+    let closest = per_node
+        .values()
+        .min_by(|a, b| a.relative_excess_cmp(b).then_with(|| a.node.cmp(&b.node)))?;
+    let others = per_node.len() - 1;
+
+    let values = [
+        closest.used,
+        closest.requested,
+        closest.total(),
+        closest.limit,
+    ];
+    let is_mem = closest.resource == crate::partition::TRES_MEM;
+    let unit = match is_mem {
+        false => None,
+        true if values.iter().all(|v| v.is_multiple_of(1024)) => Some(("G", 1024)),
+        true => Some(("M", 1)),
+    };
+    let [used, requested, total, limit] = values.map(|v| match unit {
+        Some((suffix, div)) => format!("{}{suffix}", v / div),
+        None => v.to_string(),
+    });
+    let kind = if is_mem { " memory" } else { "" };
+    let mut desc = format!(
+        "Partition {partition}{kind} limit reached on {}: {} {used} in use + {requested} requested = {total} > max {limit}",
+        closest.node, closest.resource,
+    );
+    if others > 0 {
+        let noun = if others == 1 { "node" } else { "nodes" };
+        desc.push_str(&format!(" ({others} other {noun} also over limit)"));
+    }
+    Some(desc)
+}
+
 /// Job specification submitted by the user.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSpec {
+    /// Leader-stamped submission identity; absent in pre-upgrade entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_at: Option<DateTime<Utc>>,
     pub name: String,
     pub partition: Option<String>,
     pub account: Option<String>,
@@ -590,6 +682,17 @@ pub struct JobSpec {
     pub cpus_per_task: u32,
     pub memory_per_node_mb: Option<u64>,
     pub memory_per_cpu_mb: Option<u64>,
+    /// Memory per allocated GPU (MiB): `--mem-per-gpu`, or a partition's
+    /// `def_mem_per_gpu` when the job names no memory.
+    #[serde(default)]
+    pub memory_per_gpu_mb: Option<u64>,
+    /// CPUs per allocated GPU (`--cpus-per-gpu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus_per_gpu: Option<u32>,
+    /// `-c` was not given, so `cpus_per_task` holds the default 1 and a
+    /// `def_cpu_per_gpu` may apply. Resolved at submit, never persisted.
+    #[serde(skip)]
+    pub cpus_per_task_unset: bool,
     pub gres: Vec<String>,
     /// GPU requests. At most one is set (see `gpu_request::resolve_gpu_demand`).
     /// `gpus` = total across the job, the others are per-node / per-task. A
@@ -670,6 +773,8 @@ pub struct JobSpec {
     pub container_env: HashMap<String, String>,
     pub container_entrypoint: Option<String>,
     pub container_remap_root: bool,
+    #[serde(default)]
+    pub container_auth_socket: bool,
 
     // Burst buffer
     pub burst_buffer: Option<String>,
@@ -718,11 +823,16 @@ pub struct JobSpec {
     /// leave it false and stay exempt.
     #[serde(default)]
     pub client_keepalive: bool,
+
+    /// Where the batch script runs; `None` leaves it to the cluster default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_placement: Option<crate::script_placement::ScriptPlacement>,
 }
 
 impl Default for JobSpec {
     fn default() -> Self {
         Self {
+            submitted_at: None,
             name: String::new(),
             partition: None,
             account: None,
@@ -735,6 +845,9 @@ impl Default for JobSpec {
             cpus_per_task: 1,
             memory_per_node_mb: None,
             memory_per_cpu_mb: None,
+            memory_per_gpu_mb: None,
+            cpus_per_gpu: None,
+            cpus_per_task_unset: false,
             gres: Vec::new(),
             gpus: None,
             gpus_per_node: None,
@@ -781,6 +894,7 @@ impl Default for JobSpec {
             container_env: HashMap::new(),
             container_entrypoint: None,
             container_remap_root: false,
+            container_auth_socket: false,
             burst_buffer: None,
             begin_time: None,
             deadline: None,
@@ -795,11 +909,18 @@ impl Default for JobSpec {
             pty: false,
             submit_line: None,
             client_keepalive: false,
+            script_placement: None,
         }
     }
 }
 
 impl JobSpec {
+    /// A batch submission (sbatch, FFI, REST). srun and salloc synthesize a
+    /// script too, so its presence alone does not make one.
+    pub fn is_batch(&self) -> bool {
+        self.script.is_some() && !self.srun_job && !self.interactive
+    }
+
     /// Node count to actually allocate: `min(num_nodes, num_tasks)`, since a
     /// task never spans nodes. An explicit `--ntasks-per-node` pins the layout
     /// and skips the cap.
@@ -811,18 +932,85 @@ impl JobSpec {
             nodes.min(self.num_tasks.max(1))
         }
     }
+
+    /// CPUs the job needs on a node holding `tasks_on_node` of its tasks and
+    /// `gpus_on_node` of its GPUs.
+    pub fn cpus_on_node(&self, tasks_on_node: u32, gpus_on_node: u32) -> u32 {
+        let by_task = tasks_on_node.saturating_mul(self.cpus_per_task.max(1));
+        let by_gpu = self.cpus_per_gpu.unwrap_or(0).saturating_mul(gpus_on_node);
+        by_task.max(by_gpu)
+    }
+
+    /// CPUs the job needs in total, for job-wide limits: each node's floor at
+    /// the even task and GPU spread, so a node short of GPUs still counts its tasks.
+    pub fn total_cpus(&self) -> u64 {
+        let by_task = u64::from(self.num_tasks).saturating_mul(u64::from(self.cpus_per_task));
+        let Some(per_gpu) = self.cpus_per_gpu else {
+            return by_task;
+        };
+        let by_gpu = u64::from(per_gpu).saturating_mul(effective_gpus(self, self.num_nodes));
+        let tasks = crate::gpu_request::tasks_per_node_counts(self, self.num_nodes.max(1));
+        let by_node: u64 = tasks
+            .into_iter()
+            .zip(gpus_per_node_counts(self))
+            .map(|(tasks, gpus)| u64::from(self.cpus_on_node(tasks, gpus)))
+            .sum();
+        by_task.max(by_gpu).max(by_node)
+    }
+
+    /// A batch job. The K8s operator's virtual agents launch only SpurJobs, which
+    /// carry no script, so only native nodes can run one.
+    pub fn needs_native_nodes(&self) -> bool {
+        self.is_batch()
+    }
+
+    /// Whether this job's nodes must honor its placement rather than read it off
+    /// the script, as an agent without the `script-placement` capability does.
+    pub fn needs_placement_aware_agents(
+        &self,
+        cluster_default: crate::script_placement::ScriptPlacement,
+    ) -> bool {
+        use crate::script_placement::{ResolvedPlacement, ScriptPlacement};
+
+        let requested = self.script_placement.unwrap_or(cluster_default);
+        // `auto` is the scan itself, so it never differs and needs no scan here.
+        if !self.is_batch() || requested == ScriptPlacement::Auto {
+            return false;
+        }
+        let script = self.script.as_deref();
+        requested.resolve(script).launches_differently_from(
+            ResolvedPlacement::scanned(script),
+            self.num_nodes.max(1) as usize,
+            self.mpi.as_deref(),
+        )
+    }
 }
 
-/// Total memory (MB) a job of `num_nodes` nodes requests, derived from
-/// either an explicit per-node request or a per-CPU request applied across
-/// the job's total CPU count. Falls back to 0 (unconstrained) if neither is
-/// set.
+/// GPUs on each node: a job total spread evenly with the remainder on the first
+/// nodes, zeros when the job asks for none or the request is invalid.
+pub fn gpus_per_node_counts(spec: &JobSpec) -> Vec<u32> {
+    let nodes = spec.num_nodes.max(1);
+    match crate::gpu_request::resolve_gpu_demand(spec) {
+        Ok(crate::gpu_request::GpuDemand::PerNode { counts, .. }) => counts,
+        Ok(crate::gpu_request::GpuDemand::Total { count, .. }) => (0..nodes)
+            .map(|i| count / nodes + u32::from(i < count % nodes))
+            .collect(),
+        Ok(crate::gpu_request::GpuDemand::None) | Err(_) => vec![0; nodes as usize],
+    }
+}
+
+/// Total memory (MB) a job of `num_nodes` nodes requests: per-node, or per-CPU/per-GPU
+/// applied across its total CPUs/GPUs; 0 (unconstrained) if none is set.
 pub fn effective_memory_mb(spec: &JobSpec, num_nodes: u32) -> u64 {
     spec.memory_per_node_mb
         .map(|mem| mem * num_nodes as u64)
         .or_else(|| {
             spec.memory_per_cpu_mb
-                .map(|mem| mem * spec.num_tasks as u64 * spec.cpus_per_task as u64)
+                .map(|mem| mem.saturating_mul(spec.total_cpus()))
+        })
+        .or_else(|| {
+            spec.memory_per_gpu_mb
+                .map(|mem| mem.saturating_mul(effective_gpus(spec, num_nodes)))
         })
         .unwrap_or(0)
 }
@@ -869,6 +1057,8 @@ pub fn effective_gpus(spec: &JobSpec, num_nodes: u32) -> u64 {
 /// grace period instead of restarting it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreemptPending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preemption_claim: Option<crate::preemption_usage::PreemptionClaim>,
     pub signaled_at: DateTime<Utc>,
     pub deadline: DateTime<Utc>,
     pub preempted_by: JobId,
@@ -888,9 +1078,24 @@ pub struct NodeCompletion {
     pub signal: i32,
 }
 
+/// What a run's node reports say it ended with (see `Job::reported_outcome`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedOutcome {
+    pub state: JobState,
+    pub exit_code: i32,
+    /// The deciding node's signal; an OOM kill shows in `state` instead.
+    pub signal: i32,
+    pub reason: PendingReason,
+}
+
 /// Internal job record held by the controller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default)]
+    pub preemption_usage: crate::preemption_usage::PreemptionUsage,
+    /// Defer eviction when the last outcome arrives after job completion.
+    #[serde(default)]
+    pub preemption_usage_updated_at: Option<DateTime<Utc>>,
     pub job_id: JobId,
     pub spec: JobSpec,
     pub state: JobState,
@@ -956,9 +1161,25 @@ pub struct Job {
     #[serde(default)]
     pub node_completions: HashMap<String, NodeCompletion>,
 
+    /// The first node whose copy of a per-node script failed. It ended the run,
+    /// so its exit is the run's. Cleared on requeue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failed_node: Option<String>,
+
+    /// Nodes whose copy of a per-node script exited cleanly while the run went
+    /// on. They reported, but keep their slice until the run ends, as `spurd`
+    /// keeps the allocation while any of the job's steps still run there.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retained_nodes: BTreeSet<String>,
+
     /// Standalone srun: native step dispatch after allocation registration.
     #[serde(default)]
     pub srun_step_dispatch: bool,
+
+    /// Where this run's batch script runs, recorded at dispatch. `None` before
+    /// dispatch and for a run dispatched before placements were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_placement: Option<crate::script_placement::ResolvedPlacement>,
 
     /// Wall-clock instant the controller signalled this run for exceeding its
     /// time limit, cleared on requeue. Replicated rather than kept in the
@@ -1048,6 +1269,16 @@ pub struct Job {
     #[serde(default)]
     pub idle_fill: bool,
 
+    /// Partition this run is charged to, chosen among the requested ones at start (`None`
+    /// while pending); caps count its usage against it until the job ends.
+    #[serde(default)]
+    pub effective_partition: Option<String>,
+
+    /// The request as submitted, kept while a partition's memory policy has adjusted the
+    /// spec, so a requeued run is re-adjusted from it rather than another partition's result.
+    #[serde(default)]
+    pub original_request: Option<crate::partition_limits::MemoryAdjustment>,
+
     /// Nodes the QOS/account grp-node admission check credited this job for
     /// reusing (they had spare capacity), recomputed fresh every scheduling
     /// pass. Consulted by `NodePlacement` as a nodelist fallback so placement
@@ -1079,14 +1310,17 @@ impl Job {
             // before the scheduler has evaluated the job.
             PendingReason::None
         };
+        let submit_time = spec.submitted_at.unwrap_or_else(Utc::now);
         Self {
+            preemption_usage: Default::default(),
+            preemption_usage_updated_at: None,
             job_id,
             spec,
             state,
             pending_reason,
             pending_reason_desc: None,
             priority,
-            submit_time: Utc::now(),
+            submit_time,
             start_time: None,
             end_time: None,
             allocated_nodes: Vec::new(),
@@ -1102,6 +1336,8 @@ impl Job {
             het_job_id: None,
             het_group: None,
             node_completions: HashMap::new(),
+            first_failed_node: None,
+            retained_nodes: BTreeSet::new(),
             time_limit_signaled_at: None,
             cancel_signaled_at: None,
             preempt_pending: None,
@@ -1109,6 +1345,7 @@ impl Job {
             suspended_secs: 0,
             bb_stage_state: BbStageState::None,
             srun_step_dispatch: false,
+            resolved_placement: None,
             actual_stdout_path: None,
             actual_stderr_path: None,
             launch_failure_detail: None,
@@ -1121,6 +1358,8 @@ impl Job {
             preempt_mode: None,
             preempt_qos: None,
             idle_fill: false,
+            effective_partition: None,
+            original_request: None,
             preferred_nodes: HashSet::new(),
             last_sched_eval: None,
         }
@@ -1139,6 +1378,36 @@ impl Job {
             }
         }
         self.pending_reason.display().to_string()
+    }
+
+    /// The run's outcome from its node reports, decided by the first failed copy
+    /// of a per-node script, else the batch node (the first allocated). The one
+    /// selection both the last report and the completing timeout's force-finish use.
+    pub fn reported_outcome(&self) -> ReportedOutcome {
+        let deciding_node = self
+            .first_failed_node
+            .as_deref()
+            .or_else(|| self.allocated_nodes.first().map(String::as_str))
+            .unwrap_or_default();
+        let (derived_state, exit_code, raw_signal) =
+            Self::derived_completion(&self.node_completions, deciding_node);
+        // spurd flags an OOM kill with a sentinel bit in the signal; strip it so
+        // the stored signal is the real SIGKILL and the state says OUT_OF_MEMORY.
+        let signal = raw_signal & !OOM_SIGNAL_FLAG;
+        // A recorded first failure decides alone, OOM included. Without one any
+        // node's OOM counts, as on older controllers, whose logs must replay alike.
+        let oom = if self.first_failed_node.is_some() {
+            raw_signal & OOM_SIGNAL_FLAG != 0
+        } else {
+            self.reported_oom()
+        };
+        let (state, reason) = self.completion_verdict(derived_state, exit_code, signal, oom);
+        ReportedOutcome {
+            state,
+            exit_code,
+            signal,
+            reason,
+        }
     }
 
     /// Derive a job's `ExitCode` and state from per-node completions, matching
@@ -1242,6 +1511,26 @@ impl Job {
     /// Whether this node is still charged for this job. One definition, so the
     /// derived totals and the reconciled set cannot drift apart.
     pub fn is_held_on(&self, node: &str) -> bool {
+        self.allocated_nodes.iter().any(|n| n == node) && self.still_charges(node)
+    }
+
+    /// The allocated nodes still charged for this job, in allocation order. What
+    /// asks which nodes the job occupies now reads this, not `allocated_nodes`.
+    pub fn held_node_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.allocated_nodes
+            .iter()
+            .map(String::as_str)
+            .filter(|node| self.still_charges(node))
+    }
+
+    /// An allocated node's slice goes back at its report, unless it is retained.
+    fn still_charges(&self, node: &str) -> bool {
+        !self.node_completions.contains_key(node) || self.retained_nodes.contains(node)
+    }
+
+    /// Whether this node has yet to report its part of the run. A node that
+    /// reported may still be charged (see `retained_nodes`).
+    pub fn still_runs_on(&self, node: &str) -> bool {
         self.allocated_nodes.iter().any(|n| n == node) && !self.node_completions.contains_key(node)
     }
 
@@ -1253,13 +1542,73 @@ impl Job {
             .filter(|pending| pending.run_attempt == self.run_attempt)
     }
 
+    /// The `EndTime` every job API reports: when the job ended or, while it is
+    /// inside a preemption grace, the grace deadline.
+    pub fn reported_end_time(&self) -> Option<DateTime<Utc>> {
+        self.end_time
+            .or_else(|| self.preempt_grace().map(|pending| pending.deadline))
+    }
+
+    /// Where this run's batch script runs: as recorded at dispatch, else by the
+    /// `auto` rule, which is what agents that predate the record applied.
+    pub fn script_placement(&self) -> crate::script_placement::ResolvedPlacement {
+        self.resolved_placement.unwrap_or_else(|| {
+            crate::script_placement::ResolvedPlacement::scanned(self.spec.script.as_deref())
+        })
+    }
+
     /// The allocated nodes still charged for this job, in allocation order.
     pub fn held_nodes(&self) -> Vec<String> {
+        self.held_node_names().map(str::to_string).collect()
+    }
+
+    pub fn held_allocations(&self) -> impl Iterator<Item = (&String, &ResourceAllocations)> {
+        let nodes = (self.allocated_nodes.len() > 2)
+            .then(|| self.allocated_nodes.iter().collect::<HashSet<_>>());
+        self.per_node_alloc.iter().filter(move |(node, _)| {
+            let allocated = match &nodes {
+                Some(nodes) => nodes.contains(node),
+                None => self.allocated_nodes.contains(node),
+            };
+            allocated && self.still_charges(node)
+        })
+    }
+
+    /// The allocated nodes that already reported, in allocation order.
+    pub fn finished_nodes(&self) -> Vec<String> {
         self.allocated_nodes
             .iter()
-            .filter(|node| self.is_held_on(node))
+            .filter(|node| self.node_completions.contains_key(*node))
             .cloned()
             .collect()
+    }
+
+    /// The allocated nodes still running their part of the run, in allocation order.
+    pub fn running_nodes(&self) -> Vec<String> {
+        self.running_node_names().map(str::to_string).collect()
+    }
+
+    /// `running_nodes` without the copies.
+    pub fn running_node_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.allocated_nodes
+            .iter()
+            .map(String::as_str)
+            .filter(|node| !self.node_completions.contains_key(*node))
+    }
+
+    /// The allocated nodes whose slice already went back, in allocation order.
+    pub fn released_nodes(&self) -> Vec<String> {
+        self.allocated_nodes
+            .iter()
+            .filter(|node| !self.still_charges(node))
+            .cloned()
+            .collect()
+    }
+
+    /// Forget the run's node reports. Callers free every slice still charged first.
+    pub fn clear_node_reports(&mut self) {
+        self.node_completions.clear();
+        self.retained_nodes.clear();
     }
 
     /// A standalone `srun --pty` allocation, whose shell is its workload. A salloc
@@ -1278,7 +1627,17 @@ impl Job {
     pub fn holds_a_placement(&self) -> bool {
         self.allocated_nodes
             .iter()
-            .any(|node| self.is_held_on(node))
+            .any(|node| self.still_charges(node))
+    }
+
+    /// Drop what a reservation recorded on the job: nodes, resources, partition, and
+    /// resolved placement. Freeing the nodes' side is the caller's job.
+    pub fn clear_placement(&mut self) {
+        self.allocated_nodes.clear();
+        self.allocated_resources = None;
+        self.per_node_alloc.clear();
+        self.resolved_placement = None;
+        self.leave_partition();
     }
 
     /// Whether this job currently occupies node/TRES capacity: either Running,
@@ -1288,6 +1647,15 @@ impl Job {
     pub fn occupies_resources(&self) -> bool {
         self.state == JobState::Running
             || (self.state == JobState::Pending && self.holds_a_placement())
+    }
+
+    /// Whether this job still holds any of its allocation. Unlike
+    /// [`Self::occupies_resources`], a suspended run and one in its kill wait count,
+    /// because neither has released its nodes.
+    pub fn holds_allocation(&self) -> bool {
+        self.occupies_resources()
+            || (matches!(self.state, JobState::Suspended | JobState::Completing)
+                && self.holds_a_placement())
     }
 
     /// A run the controller stopped for a time or inactivity limit that is still
@@ -1313,8 +1681,13 @@ impl Job {
 
     /// Compute the run time.
     pub fn run_time(&self) -> Option<chrono::Duration> {
+        self.run_time_at(Utc::now())
+    }
+
+    /// Run time as of `now`, less time spent suspended.
+    pub fn run_time_at(&self, now: DateTime<Utc>) -> Option<chrono::Duration> {
         let start = self.start_time?;
-        let end = self.end_time.unwrap_or_else(Utc::now);
+        let end = self.end_time.unwrap_or(now);
         let mut suspended = self.suspended_secs;
         if let Some(since) = self.suspended_at {
             suspended += (end - since).num_seconds().max(0);
@@ -1515,6 +1888,12 @@ pub enum TransitionOutcome {
 }
 
 impl Job {
+    /// The id shared by a heterogeneous job's components: the first component's.
+    pub fn het_key(&self) -> Option<JobId> {
+        self.het_job_id
+            .or((self.het_group == Some(0)).then_some(self.job_id))
+    }
+
     /// True while a future `begin_time` defers this job's start, whether it came
     /// from `--begin`, a preemption requeue, or a launch-failure backoff.
     pub fn is_begin_held(&self, now: DateTime<Utc>) -> bool {
@@ -1539,6 +1918,30 @@ impl Job {
             self.suspended_secs += (at - since).num_seconds().max(0);
         }
         self.suspended_by = None;
+    }
+
+    /// Record a run's partition and reshape the spec to the request that
+    /// partition's memory policy produced, keeping the submitted one.
+    pub fn start_in_partition(
+        &mut self,
+        partition: Option<String>,
+        adjustment: Option<crate::partition_limits::MemoryAdjustment>,
+    ) {
+        self.effective_partition = partition;
+        let Some(adjustment) = adjustment else {
+            return;
+        };
+        self.original_request
+            .get_or_insert_with(|| crate::partition_limits::MemoryAdjustment::of(&self.spec));
+        adjustment.apply_to(&mut self.spec);
+    }
+
+    /// Undo [`Job::start_in_partition`] when the job goes back to pending.
+    pub fn leave_partition(&mut self) {
+        self.effective_partition = None;
+        if let Some(original) = self.original_request.take() {
+            original.apply_to(&mut self.spec);
+        }
     }
 
     /// Set the scheduling reason, dropping any description the previous reason
@@ -1744,6 +2147,356 @@ mod tests {
             .insert("n2".into(), NodeCompletion { code: 0, signal: 0 });
 
         assert_eq!(job.held_nodes(), ["n1".to_string(), "n3".to_string()]);
+    }
+
+    #[test]
+    fn held_allocations_exclude_completed_and_unassigned_nodes_without_duplicates() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n3".into(), "n2".into(), "n1".into(), "n3".into()];
+        job.node_completions
+            .insert("n2".into(), NodeCompletion::default());
+        for (name, cpus) in [("n1", 1), ("n2", 2), ("n3", 3), ("other", 4)] {
+            job.per_node_alloc
+                .insert(name.into(), ResourceAllocations::with_scalar(cpus, 0));
+        }
+        let allocations: HashMap<_, _> = job
+            .held_allocations()
+            .map(|(node, slice)| (node.as_str(), slice.cpus))
+            .collect();
+        assert_eq!(allocations, [("n1", 1), ("n3", 3)].into());
+        assert_eq!(job.held_allocations().count(), 2);
+        assert_eq!(job.held_nodes(), ["n3", "n1", "n3"]);
+        assert!(job.holds_a_placement());
+        for name in ["n1", "n3"] {
+            job.node_completions
+                .insert(name.into(), NodeCompletion::default());
+        }
+        assert!(!job.holds_a_placement());
+        assert!(job.held_nodes().is_empty());
+        assert_eq!(job.held_allocations().count(), 0);
+    }
+
+    #[test]
+    fn small_held_allocations_exclude_completed_and_unassigned_nodes() {
+        for names in [vec!["n1"], vec!["n1", "n2"]] {
+            let mut job = make_job();
+            job.allocated_nodes = names.into_iter().map(String::from).collect();
+            for name in ["n1", "n2", "other"] {
+                job.per_node_alloc
+                    .insert(name.into(), ResourceAllocations::with_scalar(1, 0));
+            }
+            job.node_completions
+                .insert("n2".into(), NodeCompletion::default());
+            let held: Vec<_> = job
+                .held_allocations()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(held, ["n1"]);
+        }
+    }
+
+    #[test]
+    fn a_retained_node_reported_but_is_still_charged() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n1".into(), "n2".into(), "n3".into()];
+        for node in ["n1", "n2"] {
+            job.node_completions
+                .insert(node.into(), NodeCompletion { code: 0, signal: 0 });
+        }
+        job.retained_nodes.insert("n2".into());
+
+        assert_eq!(job.held_nodes(), ["n2".to_string(), "n3".to_string()]);
+        assert_eq!(job.held_node_names().collect::<Vec<_>>(), ["n2", "n3"]);
+        assert_eq!(job.running_nodes(), ["n3".to_string()]);
+        assert_eq!(job.released_nodes(), ["n1".to_string()]);
+        assert!(job.is_held_on("n2") && !job.still_runs_on("n2"));
+
+        for node in ["n1", "n2", "n3"] {
+            job.per_node_alloc
+                .insert(node.into(), ResourceAllocations::with_scalar(1, 0));
+        }
+        let mut held: Vec<_> = job
+            .held_allocations()
+            .map(|(node, _)| node.as_str())
+            .collect();
+        held.sort_unstable();
+        assert_eq!(held, ["n2", "n3"]);
+
+        job.node_completions
+            .insert("n3".into(), NodeCompletion { code: 0, signal: 0 });
+        assert!(job.holds_a_placement());
+
+        job.clear_node_reports();
+        assert!(job.node_completions.is_empty() && job.retained_nodes.is_empty());
+    }
+
+    #[test]
+    fn finished_nodes_are_the_allocated_ones_that_reported() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n1".into(), "n2".into(), "n3".into()];
+        job.node_completions
+            .insert("n3".into(), NodeCompletion { code: 0, signal: 0 });
+        job.node_completions
+            .insert("n2".into(), NodeCompletion { code: 1, signal: 0 });
+
+        assert_eq!(job.finished_nodes(), ["n2".to_string(), "n3".to_string()]);
+    }
+
+    // A snapshot from before the field existed must still restore.
+    #[test]
+    fn a_job_without_a_first_failed_node_still_deserializes() {
+        let mut job = make_job();
+        job.first_failed_node = Some("n2".into());
+        let mut value = serde_json::to_value(&job).unwrap();
+        value.as_object_mut().unwrap().remove("first_failed_node");
+
+        let back: Job = serde_json::from_value(value).unwrap();
+        assert_eq!(back.first_failed_node, None);
+    }
+
+    #[test]
+    fn a_job_without_retained_nodes_still_deserializes() {
+        let mut job = make_job();
+        job.retained_nodes.insert("n1".into());
+        let mut value = serde_json::to_value(&job).unwrap();
+        assert!(value.get("retained_nodes").is_some());
+        value.as_object_mut().unwrap().remove("retained_nodes");
+
+        let back: Job = serde_json::from_value(value).unwrap();
+        assert!(back.retained_nodes.is_empty());
+    }
+
+    #[test]
+    fn the_first_failed_copy_decides_the_reported_outcome() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n1".into(), "n2".into()];
+        job.node_completions.insert(
+            "n1".into(),
+            NodeCompletion {
+                code: 0,
+                signal: 15,
+            },
+        );
+        job.node_completions
+            .insert("n2".into(), NodeCompletion { code: 3, signal: 0 });
+        assert_eq!(
+            job.reported_outcome().signal,
+            15,
+            "without a failed copy the batch node decides"
+        );
+
+        job.first_failed_node = Some("n2".into());
+
+        let outcome = job.reported_outcome();
+        assert_eq!(
+            (outcome.state, outcome.exit_code, outcome.signal),
+            (JobState::Failed, 3, 0)
+        );
+        assert_eq!(outcome.reason, PendingReason::NonZeroExitCode);
+    }
+
+    #[test]
+    fn a_reported_oom_kill_shows_in_the_state_not_the_signal() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n1".into()];
+        job.node_completions.insert(
+            "n1".into(),
+            NodeCompletion {
+                code: 0,
+                signal: 9 | OOM_SIGNAL_FLAG,
+            },
+        );
+
+        let outcome = job.reported_outcome();
+
+        assert_eq!(outcome.state, JobState::OutOfMemory);
+        assert_eq!(outcome.signal, 9);
+    }
+
+    fn oom_kill() -> NodeCompletion {
+        NodeCompletion {
+            code: 0,
+            signal: 9 | OOM_SIGNAL_FLAG,
+        }
+    }
+
+    #[test]
+    fn a_later_oom_kill_cannot_override_the_first_failure() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n1".into(), "n2".into(), "n3".into()];
+        job.first_failed_node = Some("n2".into());
+        job.node_completions.insert(
+            "n1".into(),
+            NodeCompletion {
+                code: 0,
+                signal: 15,
+            },
+        );
+        job.node_completions
+            .insert("n2".into(), NodeCompletion { code: 3, signal: 0 });
+        job.node_completions.insert("n3".into(), oom_kill());
+
+        let outcome = job.reported_outcome();
+
+        assert_eq!(
+            (outcome.state, outcome.exit_code, outcome.signal),
+            (JobState::Failed, 3, 0)
+        );
+    }
+
+    #[test]
+    fn a_first_failure_that_was_an_oom_kill_ends_the_run_as_one() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n1".into(), "n2".into()];
+        job.first_failed_node = Some("n2".into());
+        job.node_completions.insert(
+            "n1".into(),
+            NodeCompletion {
+                code: 0,
+                signal: 15,
+            },
+        );
+        job.node_completions.insert("n2".into(), oom_kill());
+
+        let outcome = job.reported_outcome();
+
+        assert_eq!((outcome.state, outcome.signal), (JobState::OutOfMemory, 9));
+    }
+
+    /// Older controllers apply this rule to every log they write, so a run
+    /// without a recorded first failure must keep it.
+    #[test]
+    fn without_a_recorded_first_failure_any_nodes_oom_kill_counts() {
+        let mut job = make_job();
+        job.allocated_nodes = vec!["n1".into(), "n2".into()];
+        job.node_completions
+            .insert("n1".into(), NodeCompletion { code: 0, signal: 0 });
+        job.node_completions.insert("n2".into(), oom_kill());
+
+        assert_eq!(job.reported_outcome().state, JobState::OutOfMemory);
+    }
+
+    #[test]
+    fn a_run_without_a_recorded_placement_follows_its_script() {
+        use crate::script_placement::ResolvedPlacement;
+
+        let mut job = make_job();
+        job.spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
+        assert_eq!(job.script_placement(), ResolvedPlacement::BatchHost);
+
+        job.spec.script = Some("#!/bin/bash\n./train\n".into());
+        assert_eq!(job.script_placement(), ResolvedPlacement::AllNodes);
+    }
+
+    #[test]
+    fn a_run_with_a_recorded_placement_keeps_it_whatever_its_script() {
+        use crate::script_placement::ResolvedPlacement;
+
+        let mut job = make_job();
+        job.spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
+        job.resolved_placement = Some(ResolvedPlacement::AllNodes);
+
+        assert_eq!(job.script_placement(), ResolvedPlacement::AllNodes);
+    }
+
+    fn runner_spec(
+        num_nodes: u32,
+        requested: Option<crate::script_placement::ScriptPlacement>,
+    ) -> JobSpec {
+        JobSpec {
+            script: Some("#!/bin/bash\n./runner.sh\n".into()),
+            script_placement: requested,
+            num_nodes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_placement_the_scan_would_miss_on_several_nodes_needs_aware_agents() {
+        use crate::script_placement::ScriptPlacement::{Auto, BatchHost};
+
+        assert!(runner_spec(2, Some(BatchHost)).needs_placement_aware_agents(Auto));
+        assert!(
+            runner_spec(2, None).needs_placement_aware_agents(BatchHost),
+            "the cluster default applies to a job that chose nothing"
+        );
+        let pmix = JobSpec {
+            mpi: Some("pmix".into()),
+            ..runner_spec(1, Some(BatchHost))
+        };
+        assert!(
+            pmix.needs_placement_aware_agents(Auto),
+            "a PMIx batch host runs the script as a rank or a driver"
+        );
+    }
+
+    #[test]
+    fn a_launch_the_placement_does_not_change_needs_no_aware_agents() {
+        use crate::script_placement::ScriptPlacement::{AllNodes, Auto, BatchHost};
+
+        assert!(!runner_spec(2, None).needs_placement_aware_agents(Auto));
+        assert!(
+            !runner_spec(2, Some(AllNodes)).needs_placement_aware_agents(BatchHost),
+            "the scan already runs this script on every node"
+        );
+        assert!(
+            !runner_spec(1, Some(BatchHost)).needs_placement_aware_agents(Auto),
+            "one node runs the script once either way"
+        );
+        let srun = JobSpec {
+            srun_job: true,
+            ..runner_spec(2, Some(BatchHost))
+        };
+        assert!(!srun.needs_placement_aware_agents(Auto));
+    }
+
+    #[test]
+    fn every_batch_job_needs_native_nodes() {
+        use crate::script_placement::ScriptPlacement::AllNodes;
+
+        assert!(runner_spec(1, None).needs_native_nodes());
+        assert!(runner_spec(2, Some(AllNodes)).needs_native_nodes());
+        let spurjob = JobSpec {
+            script: None,
+            argv: vec!["./train".into()],
+            ..runner_spec(2, None)
+        };
+        assert!(
+            !spurjob.needs_native_nodes(),
+            "a SpurJob carries no script, so the operator can launch it"
+        );
+    }
+
+    #[test]
+    fn a_requested_placement_round_trips_through_the_spec() {
+        use crate::script_placement::ScriptPlacement;
+
+        let spec = JobSpec {
+            script_placement: Some(ScriptPlacement::BatchHost),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json["script_placement"], "batch-host");
+        let back: JobSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back.script_placement, Some(ScriptPlacement::BatchHost));
+    }
+
+    // Pre-placement JobSpec and Job must still deserialize, or spurctld crashes on replay.
+    #[test]
+    fn a_spec_and_job_without_placements_still_deserialize() {
+        let mut job = make_job();
+        job.spec.script_placement = Some(crate::script_placement::ScriptPlacement::AllNodes);
+        job.resolved_placement = Some(crate::script_placement::ResolvedPlacement::AllNodes);
+        let mut value = serde_json::to_value(&job).unwrap();
+        value.as_object_mut().unwrap().remove("resolved_placement");
+        value["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("script_placement");
+
+        let back: Job = serde_json::from_value(value).unwrap();
+        assert_eq!(back.spec.script_placement, None);
+        assert_eq!(back.resolved_placement, None);
     }
 
     #[test]
@@ -1960,6 +2713,126 @@ mod tests {
         };
         // 4 tasks * 2 cpus/task * 512 MB/cpu
         assert_eq!(effective_memory_mb(&spec, 1), 4096);
+    }
+
+    #[test]
+    fn effective_memory_mb_falls_back_to_per_gpu_over_the_gpu_total() {
+        let spec = JobSpec {
+            memory_per_gpu_mb: Some(1024),
+            num_nodes: 2,
+            num_tasks: 2,
+            gpus: Some(crate::gpu_request::GpuRequest {
+                count: 3,
+                gpu_type: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(effective_memory_mb(&spec, 2), 3072);
+    }
+
+    #[test]
+    fn cpus_on_node_takes_the_larger_of_task_and_gpu_sizing() {
+        let mut spec = JobSpec {
+            cpus_per_task: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            spec.cpus_on_node(4, 2),
+            8,
+            "no cpus_per_gpu: task sizing only"
+        );
+        spec.cpus_per_task = 1;
+        spec.cpus_per_gpu = Some(16);
+        assert_eq!(spec.cpus_on_node(1, 2), 32);
+        spec.cpus_per_task = 64;
+        spec.cpus_per_gpu = Some(4);
+        assert_eq!(
+            spec.cpus_on_node(1, 1),
+            64,
+            "-c dominates a small per-GPU count"
+        );
+    }
+
+    #[test]
+    fn total_cpus_sizes_a_per_gpu_job_by_its_gpus() {
+        let spec = JobSpec {
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 1,
+            cpus_per_gpu: Some(8),
+            gres: vec!["gpu:4".into()],
+            ..Default::default()
+        };
+        assert_eq!(spec.total_cpus(), 32);
+    }
+
+    #[test]
+    fn total_cpus_sums_each_nodes_task_and_gpu_floor() {
+        // -N2 -n10 --gpus=3 --cpus-per-gpu=4: GPUs [2,1], tasks [5,5] -> [8,5].
+        let spec = JobSpec {
+            num_nodes: 2,
+            num_tasks: 10,
+            cpus_per_task: 1,
+            cpus_per_gpu: Some(4),
+            gpus: Some(crate::gpu_request::GpuRequest {
+                count: 3,
+                gpu_type: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(spec.total_cpus(), 13);
+    }
+
+    #[test]
+    fn total_cpus_without_cpus_per_gpu_is_tasks_times_cpus_per_task() {
+        let spec = JobSpec {
+            num_nodes: 2,
+            num_tasks: 3,
+            cpus_per_task: 4,
+            ..Default::default()
+        };
+        assert_eq!(spec.total_cpus(), 12);
+    }
+
+    #[test]
+    fn gpus_per_node_counts_spreads_a_total_evenly() {
+        let spec = JobSpec {
+            num_nodes: 2,
+            gpus: Some(crate::gpu_request::GpuRequest::new(3, None)),
+            ..Default::default()
+        };
+        assert_eq!(gpus_per_node_counts(&spec), vec![2, 1]);
+        let none = JobSpec {
+            num_nodes: 2,
+            ..Default::default()
+        };
+        assert_eq!(gpus_per_node_counts(&none), vec![0, 0]);
+    }
+
+    #[test]
+    fn effective_memory_mb_per_cpu_uses_the_per_gpu_cpu_count() {
+        let spec = JobSpec {
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 1,
+            cpus_per_gpu: Some(8),
+            memory_per_cpu_mb: Some(100),
+            gres: vec!["gpu:2".into()],
+            ..Default::default()
+        };
+        assert_eq!(effective_memory_mb(&spec, 1), 1600);
+    }
+
+    #[test]
+    fn cpus_per_task_unset_is_never_persisted_and_cpus_per_gpu_is() {
+        let spec = JobSpec {
+            cpus_per_task_unset: true,
+            cpus_per_gpu: Some(8),
+            ..Default::default()
+        };
+        let back: JobSpec = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert!(!back.cpus_per_task_unset);
+        assert_eq!(back.cpus_per_gpu, Some(8));
     }
 
     #[test]
@@ -2367,7 +3240,9 @@ mod tests {
     fn a_frozen_job_from_before_preempt_pending_has_no_grace() {
         let job: Job = serde_json::from_str(FROZEN_PRE_GRACE_JOB).unwrap();
         assert!(job.preempt_pending.is_none());
+        assert!(job.spec.submitted_at.is_none());
         assert!(job.preempt_grace().is_none());
+        assert_eq!(job.preemption_usage, Default::default());
     }
 
     #[test]
@@ -2382,6 +3257,7 @@ mod tests {
             .expect("fixture instant")
             .with_timezone(&Utc);
         let pending = PreemptPending {
+            preemption_claim: None,
             signaled_at: at,
             deadline: at + chrono::Duration::seconds(90),
             preempted_by: 9,
@@ -2406,6 +3282,7 @@ mod tests {
         assert!(job.preempt_grace().is_none());
 
         job.preempt_pending = Some(PreemptPending {
+            preemption_claim: None,
             signaled_at: at,
             deadline: at + chrono::Duration::seconds(90),
             preempted_by: 9,
@@ -3191,5 +4068,248 @@ mod tests {
             },
         );
         assert_eq!(job.eligible_time(), job.submit_time);
+    }
+
+    fn overshoot(
+        node: &str,
+        resource: &str,
+        used: u64,
+        requested: u64,
+        limit: u64,
+    ) -> PartitionTresOvershoot {
+        PartitionTresOvershoot {
+            node: node.into(),
+            resource: resource.into(),
+            used,
+            requested,
+            limit,
+        }
+    }
+
+    #[test]
+    fn partition_tres_limit_displays_its_own_code() {
+        assert_eq!(
+            PendingReason::PartitionTresLimit.display(),
+            "PartitionTresLimit"
+        );
+    }
+
+    #[test]
+    fn descriptive_pending_reason_cpu_overshoot() {
+        let desc =
+            partition_tres_limit_desc("cpu", &[overshoot("n03", "cpu", 48, 24, 64)]).unwrap();
+        assert_eq!(
+            desc,
+            "Partition cpu limit reached on n03: cpu 48 in use + 24 requested = 72 > max 64"
+        );
+
+        let mut job = make_job();
+        job.set_pending_reason_desc(PendingReason::PartitionTresLimit, desc.clone());
+        assert_eq!(job.state_reason(), desc);
+        assert_eq!(job.state_reason_display(), desc);
+    }
+
+    #[test]
+    fn descriptive_pending_reason_typed_gpu_overshoot() {
+        let desc = partition_tres_limit_desc("gpu", &[overshoot("n07", "gres/gpu:a100", 2, 1, 2)]);
+        assert_eq!(
+            desc.as_deref(),
+            Some(
+                "Partition gpu limit reached on n07: gres/gpu:a100 2 in use + 1 requested = 3 > max 2"
+            )
+        );
+    }
+
+    #[test]
+    fn descriptive_pending_reason_memory_overshoot_closest_node() {
+        let gib = 1024;
+        let mut blocked = vec![overshoot("n03", "mem", 120 * gib, 16 * gib, 128 * gib)];
+        for (i, used) in (121..128).enumerate() {
+            blocked.push(overshoot(
+                &format!("n1{i}"),
+                "mem",
+                used * gib,
+                16 * gib,
+                128 * gib,
+            ));
+        }
+        assert_eq!(
+            partition_tres_limit_desc("cpu", &blocked).as_deref(),
+            Some(
+                "Partition cpu memory limit reached on n03: mem 120G in use + 16G requested = 136G > max 128G (7 other nodes also over limit)"
+            )
+        );
+
+        assert_eq!(
+            partition_tres_limit_desc("cpu", &blocked[..1]).as_deref(),
+            Some(
+                "Partition cpu memory limit reached on n03: mem 120G in use + 16G requested = 136G > max 128G"
+            )
+        );
+        assert!(partition_tres_limit_desc("cpu", &blocked[..2])
+            .unwrap()
+            .ends_with("(1 other node also over limit)"));
+    }
+
+    #[test]
+    fn descriptive_pending_reason_resource_ordering_multiple_keys() {
+        let gpu = overshoot("n05", "gres/gpu:a100", 4, 4, 1);
+        let mem = overshoot("n05", "mem", 100, 30, 128);
+        let cpu = overshoot("n05", "cpu", 60, 5, 64);
+
+        let all = partition_tres_limit_desc("p", &[gpu.clone(), mem.clone(), cpu]).unwrap();
+        assert!(all.contains(": cpu 60 in use"), "{all}");
+
+        let no_cpu = partition_tres_limit_desc("p", &[gpu.clone(), mem]).unwrap();
+        assert!(no_cpu.contains(": mem 100M in use"), "{no_cpu}");
+
+        let gpu_only = partition_tres_limit_desc("p", &[gpu]).unwrap();
+        assert!(gpu_only.contains(": gres/gpu:a100 4 in use"), "{gpu_only}");
+    }
+
+    #[test]
+    fn descriptive_pending_reason_ranks_nodes_by_relative_overshoot() {
+        // n01 is over by 1 CPU of 64; n02 by 2 MiB of 128 GiB. Comparing the
+        // raw numbers would pick n01, but n02 is far closer to fitting.
+        let blocked = [
+            overshoot("n01", "cpu", 64, 1, 64),
+            overshoot("n02", "mem", 131072, 2, 131072),
+        ];
+        let desc = partition_tres_limit_desc("p", &blocked).unwrap();
+        assert!(desc.contains("reached on n02"), "{desc}");
+        assert!(desc.ends_with("(1 other node also over limit)"), "{desc}");
+    }
+
+    #[test]
+    fn descriptive_pending_reason_ties_break_on_node_name() {
+        let blocked = [
+            overshoot("n09", "cpu", 8, 1, 8),
+            overshoot("n02", "cpu", 8, 1, 8),
+        ];
+        let desc = partition_tres_limit_desc("p", &blocked).unwrap();
+        assert!(desc.contains("reached on n02"), "{desc}");
+    }
+
+    #[test]
+    fn descriptive_pending_reason_uses_one_memory_unit_per_line() {
+        let desc =
+            partition_tres_limit_desc("p", &[overshoot("n1", "mem", 120 * 1024, 1500, 120 * 1024)])
+                .unwrap();
+        assert!(
+            desc.ends_with("mem 122880M in use + 1500M requested = 124380M > max 122880M"),
+            "{desc}"
+        );
+    }
+
+    #[test]
+    fn descriptive_pending_reason_zero_limit_reports_the_request() {
+        let desc = partition_tres_limit_desc("cpu", &[overshoot("n1", "gres/gpu", 0, 2, 0)]);
+        assert_eq!(
+            desc.as_deref(),
+            Some("Partition cpu limit reached on n1: gres/gpu 0 in use + 2 requested = 2 > max 0")
+        );
+    }
+
+    #[test]
+    fn descriptive_pending_reason_ignores_entries_within_the_limit() {
+        assert_eq!(partition_tres_limit_desc("p", &[]), None);
+        let fits = overshoot("n1", "cpu", 32, 32, 64);
+        assert_eq!(
+            partition_tres_limit_desc("p", std::slice::from_ref(&fits)),
+            None
+        );
+
+        let over = overshoot("n2", "cpu", 60, 8, 64);
+        let desc = partition_tres_limit_desc("p", &[fits, over]).unwrap();
+        assert!(desc.contains("reached on n2"), "{desc}");
+        assert!(!desc.contains("other"), "{desc}");
+    }
+
+    #[test]
+    fn descriptive_pending_reason_saturates_instead_of_overflowing() {
+        let desc =
+            partition_tres_limit_desc("p", &[overshoot("n1", "cpu", u64::MAX, 1, 64)]).unwrap();
+        assert!(desc.contains(&format!("= {} > max 64", u64::MAX)), "{desc}");
+    }
+
+    #[test]
+    fn effective_partition_defaults_to_none_and_survives_snapshot_round_trip() {
+        let mut job = make_job();
+        assert_eq!(job.effective_partition, None);
+
+        job.effective_partition = Some("cpu".into());
+        let value = serde_json::to_value(&job).expect("serialize job");
+        let back: Job = serde_json::from_value(value).expect("deserialize job");
+        assert_eq!(back.effective_partition.as_deref(), Some("cpu"));
+    }
+
+    #[test]
+    fn leaving_a_partition_restores_the_submitted_request() {
+        use crate::partition_limits::MemoryAdjustment;
+        let mut job = make_job();
+        let submitted = MemoryAdjustment::of(&job.spec);
+        let adjusted = MemoryAdjustment {
+            cpus_per_task: 6,
+            memory_per_node_mb: None,
+            memory_per_cpu_mb: Some(1707),
+            memory_per_gpu_mb: None,
+            cpus_per_gpu: None,
+        };
+
+        job.start_in_partition(Some("a".into()), Some(adjusted));
+        assert_eq!(MemoryAdjustment::of(&job.spec), adjusted);
+        job.leave_partition();
+        assert_eq!(job.effective_partition, None);
+        assert_eq!(MemoryAdjustment::of(&job.spec), submitted);
+        assert_eq!(job.original_request, None);
+
+        job.start_in_partition(Some("b".into()), None);
+        assert_eq!(job.effective_partition.as_deref(), Some("b"));
+        assert_eq!(MemoryAdjustment::of(&job.spec), submitted);
+    }
+
+    #[test]
+    fn a_job_snapshot_without_an_effective_partition_still_deserializes() {
+        let mut value = serde_json::to_value(make_job()).expect("serialize job");
+        value
+            .as_object_mut()
+            .expect("job serializes as an object")
+            .remove("effective_partition");
+        let back: Job = serde_json::from_value(value).expect("deserialize job");
+        assert_eq!(back.effective_partition, None);
+    }
+
+    #[test]
+    fn partition_tres_limit_round_trips_through_serde() {
+        let mut job = make_job();
+        job.set_pending_reason(PendingReason::PartitionTresLimit);
+        let json = serde_json::to_string(&job).expect("serialize job");
+        let back: Job = serde_json::from_str(&json).expect("deserialize job");
+        assert_eq!(back.pending_reason, PendingReason::PartitionTresLimit);
+    }
+
+    // The variant name is the persisted and API-visible code; renaming it
+    // breaks WAL replay and every client matching on the reason.
+    #[test]
+    fn partition_tres_limit_has_a_stable_wire_name() {
+        assert_eq!(
+            serde_json::to_value(PendingReason::PartitionTresLimit).unwrap(),
+            serde_json::json!("PartitionTresLimit")
+        );
+        let back: PendingReason =
+            serde_json::from_value(serde_json::json!("PartitionTresLimit")).unwrap();
+        assert_eq!(back, PendingReason::PartitionTresLimit);
+    }
+
+    #[test]
+    fn a_job_snapshot_from_before_partition_limits_deserializes_with_defaults() {
+        let mut value = serde_json::to_value(make_job()).expect("serialize job");
+        let fields = value.as_object_mut().expect("job serializes as an object");
+        for field in ["effective_partition", "original_request"] {
+            assert!(fields.remove(field).is_some(), "{field} must serialize");
+        }
+        let back: Job = serde_json::from_value(value).expect("deserialize job");
+        assert_eq!(back.effective_partition, None);
+        assert_eq!(back.original_request, None);
     }
 }

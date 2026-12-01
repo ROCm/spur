@@ -8,6 +8,7 @@ use crate::job::{JobId, JobSpec, JobState, PendingReason};
 use crate::k0s::{K0sPhase, K0sRole};
 use crate::node::{NodeSource, NodeState};
 use crate::partition::Partition;
+use crate::partition_limits::{MemoryAdjustment, PartitionLimitsUpdate};
 use crate::reservation::Reservation;
 use std::collections::HashMap;
 
@@ -20,7 +21,7 @@ fn default_port() -> u16 {
 /// Deserializer for `Option<Option<T>>` patch fields: absent is no change (via
 /// `#[serde(default)]`), `null` clears, a value sets. Pair with
 /// `skip_serializing_if = "Option::is_none"` so a clear is not read back as absent.
-fn clear_or_set<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn clear_or_set<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -64,6 +65,8 @@ pub enum WalOperation {
         at: Option<chrono::DateTime<chrono::Utc>>,
     },
     JobStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preemption_observation: Option<u64>,
         job_id: JobId,
         nodes: Vec<String>,
         resources: ResourceAllocations,
@@ -81,6 +84,17 @@ pub enum WalOperation {
         /// `Job` field is what survives snapshot and failover.
         #[serde(default)]
         idle_fill: bool,
+        /// Partition the run is charged to for partition caps. `None` in
+        /// pre-upgrade entries.
+        #[serde(default)]
+        effective_partition: Option<String>,
+        /// The request as that partition's memory policy adjusted it, when it
+        /// changed anything.
+        #[serde(default)]
+        memory_adjustment: Option<MemoryAdjustment>,
+        /// Where the run's batch script runs. `None` in pre-upgrade entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_placement: Option<crate::script_placement::ResolvedPlacement>,
         /// Stamped on the leader so a replay dates the run from the dispatch
         /// rather than from its own clock. `None` in pre-upgrade entries.
         #[serde(default)]
@@ -101,6 +115,10 @@ pub enum WalOperation {
         /// turn such a completion into the preemption outcome.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         controller_initiated: bool,
+        /// The exit signal a force-finish read from the deciding node's report.
+        /// Absent leaves the job's signal as it is, as older controllers do.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<chrono::DateTime<chrono::Utc>>,
     },
@@ -139,6 +157,12 @@ pub enum WalOperation {
         job_id: JobId,
         step_id: u32,
         exit_code: i32,
+        /// Killed for running out of memory, by its own limit or by the job's.
+        #[serde(default)]
+        oom_killed: bool,
+        /// The client gave up on the step before it ran.
+        #[serde(default)]
+        cancelled: bool,
     },
     /// Record a job step at creation so `run_step` survives controller restart.
     JobStepCreate {
@@ -177,6 +201,8 @@ pub enum WalOperation {
     /// Replace the user-editable fields of a job (`scontrol update`): each `Some` field
     /// is written on every replica, so the change survives a leader change and a replay.
     /// `time_limit_secs` is the new total limit in seconds from the job's start.
+    /// Without `may_raise_time_limit` the whole update is refused when it would
+    /// lengthen the limit the job has at this point in the log.
     JobSpecUpdate {
         job_id: JobId,
         #[serde(default)]
@@ -189,6 +215,8 @@ pub enum WalOperation {
         account: Option<String>,
         #[serde(default)]
         qos: Option<String>,
+        #[serde(default)]
+        may_raise_time_limit: bool,
     },
     /// Back off a job that failed dispatch before ever leaving Pending, where
     /// `JobStateChange`'s transition-gated backoff can't apply. NoOp on replay
@@ -221,6 +249,8 @@ pub enum WalOperation {
     /// the leader-computed absolute instant (already max'd against any user
     /// `--begin`); followers apply it verbatim and re-apply is a NoOp.
     JobPreemptRequeue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preemption_claim: Option<crate::preemption_usage::PreemptionClaim>,
         job_id: JobId,
         begin_time: chrono::DateTime<chrono::Utc>,
         /// Job that triggered this preemption. Absent in WAL entries written by
@@ -248,6 +278,8 @@ pub enum WalOperation {
     /// dependents and arrays resolve. Single atomic entry so a leadership
     /// change cannot strand the job running with its allocations held.
     JobPreemptCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preemption_claim: Option<crate::preemption_usage::PreemptionClaim>,
         job_id: JobId,
         /// Job that triggered this preemption. Absent in WAL entries written by
         /// older controllers; defaults to `None` on replay.
@@ -340,6 +372,8 @@ pub enum WalOperation {
         source: NodeSource,
         #[serde(default)]
         capabilities: Vec<String>,
+        #[serde(default)]
+        agent_instance: String,
     },
     NodeUpdate {
         name: String,
@@ -354,6 +388,8 @@ pub enum WalOperation {
         source: NodeSource,
         #[serde(default)]
         capabilities: Vec<String>,
+        #[serde(default)]
+        agent_instance: String,
     },
     NodeStateChange {
         name: String,
@@ -383,6 +419,11 @@ pub enum WalOperation {
         reason: Option<String>,
         #[serde(default)]
         at: Option<chrono::DateTime<chrono::Utc>>,
+        /// The spurd to keep out, set by the leader so every replica records the same one.
+        #[serde(default)]
+        agent_instance: String,
+        #[serde(default)]
+        comm_url: Option<String>,
     },
 
     // Admission token operations
@@ -422,6 +463,15 @@ pub enum WalOperation {
             skip_serializing_if = "Option::is_none"
         )]
         grace_time: Option<Option<u32>>,
+        /// Merged into the partition's limits when the entry applies.
+        #[serde(default)]
+        resource_limits: Option<PartitionLimitsUpdate>,
+        #[serde(
+            default,
+            deserialize_with = "clear_or_set",
+            skip_serializing_if = "Option::is_none"
+        )]
+        qos: Option<Option<String>>,
     },
     PartitionDelete {
         name: String,
@@ -467,9 +517,16 @@ pub enum WalOperation {
         name: String,
     },
 
-    /// Evict the named terminal jobs to bound controller memory. The leader
-    /// resolves the aged-out set so every replica evicts identically.
+    /// Evict the named terminal jobs to bound controller memory, or, with an empty
+    /// `job_ids`, confirm a preemption launch: older controllers apply that as a no-op.
     EvictTerminalJobs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preemption_release: Option<crate::preemption_usage::PreemptionRelease>,
+        /// Apply-side cutoff: jobs that ended or changed preemption counts after it stay.
+        #[serde(default)]
+        before: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default)]
+        at: Option<chrono::DateTime<chrono::Utc>>,
         job_ids: Vec<JobId>,
     },
     NodeK0sSetError {
@@ -502,6 +559,20 @@ pub enum WalOperation {
         job_id: JobId,
         pending: crate::job::PreemptPending,
     },
+    NodeInventoryUpdate {
+        inventory: crate::config::NodeInventory,
+    },
+    /// One node's copy exited in a multi-node run whose script runs on every
+    /// node. Not a `JobNodeComplete`, so a controller that predates per-node
+    /// endings stops replicating instead of ending the run the old way.
+    JobCopyExited {
+        job_id: JobId,
+        node_name: String,
+        exit_code: i32,
+        signal: i32,
+        run_attempt: u32,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    },
 }
 
 impl WalOperation {
@@ -513,6 +584,7 @@ impl WalOperation {
             unreported_nodes: Vec::new(),
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: None,
         }
     }
@@ -527,6 +599,7 @@ impl WalOperation {
             unreported_nodes: Vec::new(),
             cancel: None,
             controller_initiated: true,
+            signal: None,
             at: None,
         }
     }
@@ -539,6 +612,7 @@ impl WalOperation {
             unreported_nodes: Vec::new(),
             cancel: Some(cancel),
             controller_initiated: false,
+            signal: None,
             at: None,
         }
     }
@@ -642,6 +716,7 @@ impl WalOperation {
         per_node_alloc: HashMap<String, ResourceAllocations>,
     ) -> Self {
         Self::JobStart {
+            preemption_observation: None,
             job_id,
             nodes,
             resources,
@@ -649,6 +724,9 @@ impl WalOperation {
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         }
     }
@@ -657,11 +735,15 @@ impl WalOperation {
     /// Replays must date from here, not their own clock. `None` pre-upgrade.
     pub fn occurred_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         match self {
-            Self::JobStart { at, .. }
+            Self::JobSubmit { spec, .. } => spec.submitted_at,
+            Self::EvictTerminalJobs { at, .. }
+            | Self::JobStart { at, .. }
             | Self::JobStateChange { at, .. }
             | Self::JobComplete { at, .. }
             | Self::JobNodeComplete { at, .. }
+            | Self::JobCopyExited { at, .. }
             | Self::JobPreemptRequeue { at, .. }
+            | Self::JobPreemptCancel { at, .. }
             | Self::JobUserRequeue { at, .. }
             | Self::JobEvict { at, .. }
             | Self::NodeStateChange { at, .. }
@@ -674,18 +756,17 @@ impl WalOperation {
             Self::JobPreemptSignaled { pending, .. } => Some(pending.signaled_at),
             // Exhaustive on purpose: a new variant that dates something a user
             // reads back must be a compile error here, not a silent `None`.
-            Self::JobSubmit { .. }
-            | Self::JobStepComplete { .. }
+            Self::JobStepComplete { .. }
             | Self::JobStepCreate { .. }
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
             | Self::JobSpecUpdate { .. }
             | Self::JobDispatchBackoff { .. }
-            | Self::JobPreemptCancel { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
             | Self::NodeUpdate { .. }
             | Self::NodeLabelsUpdate { .. }
+            | Self::NodeInventoryUpdate { .. }
             | Self::TokenCreate { .. }
             | Self::TokenRevoke { .. }
             | Self::PartitionCreate { .. }
@@ -699,8 +780,7 @@ impl WalOperation {
             | Self::NodeK0sClear { .. }
             | Self::NodeK0sSetError { .. }
             | Self::K0sMemberNodesAdd { .. }
-            | Self::K0sMemberNodesRemove { .. }
-            | Self::EvictTerminalJobs { .. } => None,
+            | Self::K0sMemberNodesRemove { .. } => None,
         }
     }
 
@@ -708,11 +788,15 @@ impl WalOperation {
     /// An entry that already carries one keeps it.
     pub fn stamp_occurred_at(&mut self, now: chrono::DateTime<chrono::Utc>) {
         let slot = match self {
-            Self::JobStart { at, .. }
+            Self::JobSubmit { spec, .. } => &mut spec.submitted_at,
+            Self::EvictTerminalJobs { at, .. }
+            | Self::JobStart { at, .. }
             | Self::JobStateChange { at, .. }
             | Self::JobComplete { at, .. }
             | Self::JobNodeComplete { at, .. }
+            | Self::JobCopyExited { at, .. }
             | Self::JobPreemptRequeue { at, .. }
+            | Self::JobPreemptCancel { at, .. }
             | Self::JobUserRequeue { at, .. }
             | Self::JobEvict { at, .. }
             | Self::NodeStateChange { at, .. }
@@ -725,18 +809,17 @@ impl WalOperation {
             | Self::JobTimeLimitExpired { .. }
             | Self::JobPreemptSignaled { .. }
             | Self::JobCancelSignaled { .. }
-            | Self::JobSubmit { .. }
             | Self::JobStepComplete { .. }
             | Self::JobStepCreate { .. }
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
             | Self::JobSpecUpdate { .. }
             | Self::JobDispatchBackoff { .. }
-            | Self::JobPreemptCancel { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
             | Self::NodeUpdate { .. }
             | Self::NodeLabelsUpdate { .. }
+            | Self::NodeInventoryUpdate { .. }
             | Self::TokenCreate { .. }
             | Self::TokenRevoke { .. }
             | Self::PartitionCreate { .. }
@@ -750,8 +833,7 @@ impl WalOperation {
             | Self::NodeK0sClear { .. }
             | Self::NodeK0sSetError { .. }
             | Self::K0sMemberNodesAdd { .. }
-            | Self::K0sMemberNodesRemove { .. }
-            | Self::EvictTerminalJobs { .. } => return,
+            | Self::K0sMemberNodesRemove { .. } => return,
         };
         slot.get_or_insert(now);
     }
@@ -761,6 +843,20 @@ impl WalOperation {
 mod job_state_change_wal_tests {
     use super::*;
 
+    #[test]
+    fn node_inventory_has_a_stable_wire_form() {
+        const FROZEN: &str = r#"{"NodeInventoryUpdate":{"inventory":{"names":["n1"]}}}"#;
+        let op: super::WalOperation = serde_json::from_str(FROZEN).unwrap();
+        let super::WalOperation::NodeInventoryUpdate { inventory } = &op else {
+            panic!("inventory operation");
+        };
+        assert_eq!(
+            inventory.names.clone().unwrap(),
+            ["n1".to_string()].into_iter().collect()
+        );
+        assert_eq!(serde_json::to_string(&op).unwrap(), FROZEN);
+    }
+
     /// A reason's variant name is its wire form in the Raft log, and a controller
     /// on an older binary cannot read a name it does not know. Freeze the newest
     /// one so a rename has to be a deliberate, versioned decision.
@@ -768,6 +864,28 @@ mod job_state_change_wal_tests {
     fn grp_wall_reason_has_a_frozen_wire_name() {
         let json = serde_json::to_string(&PendingReason::QosGrpWallLimit).unwrap();
         assert_eq!(json, "\"QosGrpWallLimit\"");
+    }
+
+    #[test]
+    fn job_step_complete_without_oom_killed_still_replays() {
+        let old = r#"{"JobStepComplete":{"job_id":7,"step_id":2,"exit_code":137}}"#;
+        let op: WalOperation = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            op,
+            WalOperation::JobStepComplete {
+                job_id: 7,
+                step_id: 2,
+                exit_code: 137,
+                oom_killed: false,
+                cancelled: false
+            }
+        ));
+    }
+
+    #[test]
+    fn out_of_memory_step_state_has_a_frozen_wire_name() {
+        let json = serde_json::to_string(&crate::step::StepState::OutOfMemory).unwrap();
+        assert_eq!(json, "\"OutOfMemory\"");
     }
 
     #[test]
@@ -1146,6 +1264,7 @@ mod reservation_wal_tests {
                     ..Default::default()
                 },
                 owner: String::new(),
+                partition: None,
             },
         };
         let json = serde_json::to_string(&op).unwrap();
@@ -1154,6 +1273,32 @@ mod reservation_wal_tests {
             WalOperation::ReservationCreate { reservation } => {
                 assert_eq!(reservation.name, "r1");
                 assert!(reservation.flags.maint);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn reservation_create_round_trips_partition() {
+        let now = Utc::now();
+        let op = WalOperation::ReservationCreate {
+            reservation: Reservation {
+                name: "r1".into(),
+                start_time: now,
+                end_time: now + chrono::Duration::hours(1),
+                nodes: vec!["n1".into()],
+                accounts: Vec::new(),
+                users: vec!["alice".into()],
+                flags: ReservationFlags::default(),
+                owner: String::new(),
+                partition: Some("gpu".into()),
+            },
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        let back: WalOperation = serde_json::from_str(&json).unwrap();
+        match back {
+            WalOperation::ReservationCreate { reservation } => {
+                assert_eq!(reservation.partition.as_deref(), Some("gpu"));
             }
             _ => panic!("wrong variant"),
         }
@@ -1193,6 +1338,7 @@ mod tests {
                 assert!(!spec.pty);
                 assert!(!spec.srun_job);
                 assert!(spec.gpus.is_none());
+                assert_eq!(spec.memory_per_gpu_mb, None);
             }
             _ => panic!("wrong variant"),
         }
@@ -1227,6 +1373,7 @@ mod tests {
     #[test]
     fn job_start_idle_fill_stamp_round_trips() {
         let op = WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 8,
             nodes: vec!["n1".into()],
             resources: ResourceAllocations::default(),
@@ -1234,16 +1381,149 @@ mod tests {
             srun_step_dispatch: false,
             run_attempt: 2,
             idle_fill: true,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         };
         let json = serde_json::to_string(&op).unwrap();
         let back: WalOperation = serde_json::from_str(&json).unwrap();
         match back {
             WalOperation::JobStart {
-                job_id, idle_fill, ..
+                preemption_observation: _,
+                job_id,
+                idle_fill,
+                ..
             } => {
                 assert_eq!(job_id, 8);
                 assert!(idle_fill, "the stamp must survive the WAL round-trip");
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn job_start_effective_partition_and_memory_adjustment_round_trip() {
+        let adjustment = MemoryAdjustment {
+            cpus_per_task: 4,
+            memory_per_node_mb: None,
+            memory_per_cpu_mb: Some(1536),
+            memory_per_gpu_mb: None,
+            cpus_per_gpu: None,
+        };
+        let op = WalOperation::JobStart {
+            job_id: 9,
+            nodes: vec!["n1".into()],
+            resources: ResourceAllocations::default(),
+            per_node_alloc: HashMap::new(),
+            srun_step_dispatch: false,
+            run_attempt: 1,
+            idle_fill: false,
+            effective_partition: Some("cpu".into()),
+            memory_adjustment: Some(adjustment),
+            preemption_observation: Some(7),
+            resolved_placement: None,
+            at: None,
+        };
+        let back: WalOperation =
+            serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+        match back {
+            WalOperation::JobStart {
+                effective_partition,
+                memory_adjustment,
+                preemption_observation,
+                ..
+            } => {
+                assert_eq!(effective_partition.as_deref(), Some("cpu"));
+                assert_eq!(memory_adjustment, Some(adjustment));
+                assert_eq!(preemption_observation, Some(7));
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    // Frozen PartitionUpdate entry from before partition resource limits; it
+    // must still replay, leaving the limits untouched.
+    #[test]
+    fn partition_update_pre_resource_limits_payload_still_deserializes() {
+        const PARTITION_UPDATE_PRE_LIMITS: &str = r#"{"PartitionUpdate":{"name":"cpu","nodes":null,"selector":null,"state":"UP","max_time_minutes":null,"default_time_minutes":null,"max_nodes":null,"min_nodes":null,"allow_accounts":null,"allow_groups":null,"deny_accounts":null,"deny_qos":null,"allow_qos":null,"priority_tier":null,"preempt_mode":null,"is_default":null}}"#;
+        let op: WalOperation = serde_json::from_str(PARTITION_UPDATE_PRE_LIMITS)
+            .expect("pre-limits PartitionUpdate must deserialize");
+        match op {
+            WalOperation::PartitionUpdate {
+                name,
+                resource_limits,
+                ..
+            } => {
+                assert_eq!(name, "cpu");
+                assert_eq!(resource_limits, None);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    // Frozen JobStart entry from before script placement was recorded. Never regenerate.
+    #[test]
+    fn job_start_pre_script_placement_payload_still_deserializes() {
+        const JOB_START_PRE_PLACEMENT: &str = r#"{"JobStart":{"job_id":5,"nodes":["n1"],"resources":{"cpus":4,"memory_mb":1024,"devices":{}},"per_node_alloc":{"n1":{"cpus":4,"memory_mb":1024,"devices":{}}},"srun_step_dispatch":false,"run_attempt":1,"idle_fill":false,"effective_partition":null,"memory_adjustment":null,"at":null}}"#;
+        let op: WalOperation = serde_json::from_str(JOB_START_PRE_PLACEMENT)
+            .expect("pre-placement JobStart must deserialize");
+        match op {
+            WalOperation::JobStart {
+                job_id,
+                resolved_placement,
+                ..
+            } => {
+                assert_eq!(job_id, 5);
+                assert_eq!(resolved_placement, None);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn job_start_resolved_placement_round_trips() {
+        let mut op = WalOperation::job_start(
+            9,
+            vec!["n1".into()],
+            ResourceAllocations::default(),
+            HashMap::new(),
+        );
+        if let WalOperation::JobStart {
+            resolved_placement, ..
+        } = &mut op
+        {
+            *resolved_placement = Some(crate::script_placement::ResolvedPlacement::BatchHost);
+        }
+        let back: WalOperation =
+            serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+        match back {
+            WalOperation::JobStart {
+                resolved_placement, ..
+            } => assert_eq!(
+                resolved_placement,
+                Some(crate::script_placement::ResolvedPlacement::BatchHost)
+            ),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    // Frozen JobStart entry from before partition limits. Never regenerate.
+    #[test]
+    fn job_start_pre_partition_limits_payload_still_deserializes() {
+        const JOB_START_PRE_LIMITS: &str = r#"{"JobStart":{"job_id":5,"nodes":["n1"],"resources":{"cpus":4,"memory_mb":1024,"devices":{}},"per_node_alloc":{"n1":{"cpus":4,"memory_mb":1024,"devices":{}}},"srun_step_dispatch":false,"run_attempt":1,"idle_fill":false,"at":null}}"#;
+        let op: WalOperation = serde_json::from_str(JOB_START_PRE_LIMITS)
+            .expect("pre-limits JobStart must deserialize");
+        match op {
+            WalOperation::JobStart {
+                job_id,
+                effective_partition,
+                memory_adjustment,
+                ..
+            } => {
+                assert_eq!(job_id, 5);
+                assert_eq!(effective_partition, None);
+                assert_eq!(memory_adjustment, None);
             }
             _ => panic!("wrong variant"),
         }
@@ -1304,6 +1584,40 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_exit_is_its_own_stamped_entry() {
+        let mut op = WalOperation::JobCopyExited {
+            job_id: 7,
+            node_name: "n2".into(),
+            exit_code: 3,
+            signal: 0,
+            run_attempt: 2,
+            at: None,
+        };
+        let now = chrono::Utc::now();
+        op.stamp_occurred_at(now);
+        assert_eq!(op.occurred_at(), Some(now));
+
+        let json = serde_json::to_value(&op).unwrap();
+        assert!(
+            json.get("JobCopyExited").is_some(),
+            "an older controller must not read it as a JobNodeComplete: {json}"
+        );
+        match serde_json::from_value(json).unwrap() {
+            WalOperation::JobCopyExited {
+                job_id,
+                node_name,
+                exit_code,
+                run_attempt,
+                ..
+            } => assert_eq!(
+                (job_id, node_name.as_str(), exit_code, run_attempt),
+                (7, "n2", 3, 2)
+            ),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
     fn job_start_frozen_payload_still_deserializes() {
         const START: &str = r#"{"JobStart":{"job_id":7,"nodes":["n1"],"resources":{"cpus":2,"memory_mb":1000,"devices":{}}}}"#;
         let op: WalOperation = serde_json::from_str(START)
@@ -1354,6 +1668,7 @@ mod tests {
             unreported_nodes: Vec::new(),
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: None,
         };
         op.stamp_occurred_at(at);
@@ -1388,6 +1703,8 @@ mod deregistration_wal_tests {
             name: "gpu01".into(),
             reason: Some("decommission".into()),
             at: None,
+            agent_instance: String::new(),
+            comm_url: None,
         };
         let json = serde_json::to_string(&op).unwrap();
         let back: WalOperation = serde_json::from_str(&json).unwrap();
@@ -1569,6 +1886,8 @@ mod deregistration_wal_tests {
             is_default: None,
             preempt_exempt_time: None,
             grace_time,
+            resource_limits: None,
+            qos: None,
         }
     }
 
@@ -1702,6 +2021,8 @@ mod deregistration_wal_tests {
             name: "n0".into(),
             reason: None,
             at: None,
+            agent_instance: String::new(),
+            comm_url: None,
         };
         let json = serde_json::to_string(&op).unwrap();
         let back: WalOperation = serde_json::from_str(&json).unwrap();
@@ -1723,7 +2044,7 @@ mod deregistration_wal_tests {
             "frozen EvictTerminalJobs must deserialize; a new field needs #[serde(default)]",
         );
         match op {
-            WalOperation::EvictTerminalJobs { job_ids } => {
+            WalOperation::EvictTerminalJobs { job_ids, .. } => {
                 assert_eq!(job_ids, vec![7, 42]);
             }
             _ => panic!("wrong variant"),
@@ -1738,7 +2059,14 @@ mod deregistration_wal_tests {
         let op: WalOperation = serde_json::from_str(NODE_REGISTER)
             .expect("frozen NodeRegister must deserialize; a new field needs #[serde(default)]");
         match op {
-            WalOperation::NodeRegister { capabilities, .. } => assert!(capabilities.is_empty()),
+            WalOperation::NodeRegister {
+                capabilities,
+                agent_instance,
+                ..
+            } => {
+                assert!(capabilities.is_empty());
+                assert!(agent_instance.is_empty());
+            }
             _ => panic!("wrong variant"),
         }
     }
@@ -1749,7 +2077,32 @@ mod deregistration_wal_tests {
         let op: WalOperation = serde_json::from_str(NODE_UPDATE)
             .expect("frozen NodeUpdate must deserialize; a new field needs #[serde(default)]");
         match op {
-            WalOperation::NodeUpdate { capabilities, .. } => assert!(capabilities.is_empty()),
+            WalOperation::NodeUpdate {
+                capabilities,
+                agent_instance,
+                ..
+            } => {
+                assert!(capabilities.is_empty());
+                assert!(agent_instance.is_empty());
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn node_remove_without_a_keep_out_record_still_deserializes() {
+        let op: WalOperation =
+            serde_json::from_str(r#"{"NodeRemove":{"name":"n1","reason":null}}"#)
+                .expect("frozen NodeRemove must deserialize; a new field needs #[serde(default)]");
+        match op {
+            WalOperation::NodeRemove {
+                agent_instance,
+                comm_url,
+                ..
+            } => {
+                assert!(agent_instance.is_empty());
+                assert_eq!(comm_url, None);
+            }
             _ => panic!("wrong variant"),
         }
     }
@@ -1767,6 +2120,7 @@ mod deregistration_wal_tests {
             labels: HashMap::new(),
             source: NodeSource::NativeHost,
             capabilities: vec![crate::node::CAP_SIGNAL_JOB.to_string()],
+            agent_instance: String::new(),
         };
         let json = serde_json::to_string(&op).expect("serialize");
         let back: WalOperation = serde_json::from_str(&json).expect("deserialize");
@@ -1787,16 +2141,19 @@ mod suspend_wal_tests {
     fn preempt_cancel_op_round_trips() {
         let stamped = chrono::Utc::now();
         let op = WalOperation::JobPreemptCancel {
+            preemption_claim: None,
             job_id: 7,
             preempted_by: Some(3),
             preempt_qos: Some("burst".into()),
             at: Some(stamped),
             run_attempt: Some(4),
         };
+        assert_eq!(op.occurred_at(), Some(stamped));
         let json = serde_json::to_string(&op).unwrap();
         let back: WalOperation = serde_json::from_str(&json).unwrap();
         match back {
             WalOperation::JobPreemptCancel {
+                preemption_claim: _,
                 job_id,
                 preempted_by,
                 preempt_qos,
@@ -1817,6 +2174,7 @@ mod suspend_wal_tests {
         let back: WalOperation = serde_json::from_str(legacy).unwrap();
         match back {
             WalOperation::JobPreemptCancel {
+                preemption_claim: _,
                 job_id,
                 preempted_by,
                 preempt_qos,
@@ -1837,6 +2195,7 @@ mod suspend_wal_tests {
     fn preempt_requeue_op_round_trips() {
         let begin_time = chrono::Utc::now();
         let op = WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: true,
             job_id: 42,
             begin_time,
@@ -2057,6 +2416,7 @@ mod suspend_wal_tests {
             r#""run_attempt":2,"requeue_hold_secs":30}}}"#
         );
         let pending = crate::job::PreemptPending {
+            preemption_claim: None,
             signaled_at: at,
             deadline,
             preempted_by: 21,
@@ -2178,6 +2538,28 @@ mod suspend_wal_tests {
     }
 
     #[test]
+    fn a_job_complete_written_before_its_signal_existed_carries_none() {
+        let old = r#"{"JobComplete":{"job_id":5,"exit_code":1,"state":"FAILED"}}"#;
+        let op: WalOperation = serde_json::from_str(old).unwrap();
+        assert!(matches!(op, WalOperation::JobComplete { signal: None, .. }));
+    }
+
+    #[test]
+    fn a_job_complete_with_a_signal_has_a_frozen_wire_form() {
+        let frozen = r#"{"JobComplete":{"job_id":5,"exit_code":0,"state":"FAILED","signal":9}}"#;
+        let op: WalOperation = serde_json::from_str(frozen).unwrap();
+        assert!(matches!(
+            op,
+            WalOperation::JobComplete {
+                exit_code: 0,
+                signal: Some(9),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&op).unwrap(), frozen);
+    }
+
+    #[test]
     fn an_ordinary_job_complete_serializes_as_before() {
         let op = WalOperation::job_complete(5, 1, JobState::Failed);
         assert_eq!(
@@ -2255,5 +2637,117 @@ mod evict_wal_tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+}
+
+#[cfg(test)]
+mod node_update_wal_compat {
+    use super::*;
+
+    /// A `NodeUpdate` as the last build before the generic device inventory wrote
+    /// it. A new controller replays the log from the start, so this must decode
+    /// into the same GPUs or the node's allocations orphan on upgrade.
+    /// Never regenerate this: its value is that it stays at the old shape.
+    const FROZEN_NODE_UPDATE_JSON: &str = r#"{
+        "NodeUpdate": {
+            "name": "gpu-1",
+            "hostname": "gpu-1",
+            "resources": {
+                "cpus": 64,
+                "memory_mb": 524288,
+                "gpus": [
+                    {
+                        "device_id": 0,
+                        "gpu_type": "mi300x",
+                        "memory_mb": 196608,
+                        "peer_gpus": [1],
+                        "link_type": "XGMI",
+                        "stable_id": 1114112,
+                        "topology": {
+                            "pci_bdf": "0000:11:00.0",
+                            "numa_node": 0,
+                            "pci_root": "pci0000:00",
+                            "vram_bytes": 206158430208,
+                            "fabric": null
+                        },
+                        "numa_node": 0,
+                        "affinity_cpus": [0, 1, 64, 65]
+                    },
+                    {
+                        "device_id": 1,
+                        "gpu_type": "mi300x",
+                        "memory_mb": 196608,
+                        "peer_gpus": [0],
+                        "link_type": "XGMI",
+                        "stable_id": 1179648,
+                        "topology": null,
+                        "numa_node": 1,
+                        "affinity_cpus": [32, 33, 96, 97]
+                    }
+                ],
+                "generic": {
+                    "bandwidth:lustre": 4096
+                },
+                "generation": 5,
+                "fabric_binding_version": 3,
+                "block_file_revision": null,
+                "topology": {
+                    "cores": [
+                        {
+                            "socket": 0,
+                            "numa_node": 0,
+                            "cpus": [0, 64]
+                        },
+                        {
+                            "socket": 0,
+                            "numa_node": 0,
+                            "cpus": [1, 65]
+                        },
+                        {
+                            "socket": 1,
+                            "numa_node": 1,
+                            "cpus": [32, 96]
+                        },
+                        {
+                            "socket": 1,
+                            "numa_node": 1,
+                            "cpus": [33, 97]
+                        }
+                    ]
+                }
+            },
+            "address": "10.0.0.1",
+            "port": 6818,
+            "wg_pubkey": "",
+            "version": "0.16.0",
+            "source": {
+                "type": "NativeHost"
+            },
+            "capabilities": [],
+            "agent_instance": ""
+        }
+    }"#;
+
+    #[test]
+    fn a_node_update_holding_gpus_from_an_older_build_replays() {
+        let op: WalOperation =
+            serde_json::from_str(FROZEN_NODE_UPDATE_JSON).expect("older NodeUpdate entry");
+        let WalOperation::NodeUpdate { resources, .. } = op else {
+            panic!("wrong variant");
+        };
+        let ids: Vec<u64> = resources.gpus().map(|g| g.stable_id).collect();
+        assert_eq!(ids, vec![0x110000, 0x120000]);
+        assert_eq!(resources.devices[0].device_type, "mi300x");
+        assert_eq!(
+            resources.devices[0]
+                .topology
+                .as_ref()
+                .and_then(|t| t.vram_bytes),
+            Some(206158430208)
+        );
+        assert_eq!(resources.generation, 5);
+        assert_eq!(resources.devices[0].numa_node, Some(0));
+        assert_eq!(resources.devices[1].affinity_cpus, vec![32, 33, 96, 97]);
+        assert!(resources.topology.is_some());
     }
 }

@@ -108,10 +108,14 @@ The two daemons are configured with command-line flags. The most common are belo
      - Directory for this agent's own persisted runtime state (job supervisor
        sessions that survive an ``spurd`` restart). Falls back to
        ``[controller] state_dir`` from the config file. Also settable via
-       ``SPUR_STEPD_STATE_DIR``. Sessions live in a ``runtime/`` subdirectory
-       the agent owns, so sharing the controller's directory is safe and is the
-       default. Give each ``spurd`` its own path when co-locating multiple
-       agents on one host (e.g. dev/test setups) — two agents must not share one.
+       ``SPUR_STEPD_STATE_DIR``. A root ``spurd`` reads each session's launch
+       spec from the ``runtime/`` subdirectory here and runs it as root, so this
+       directory must be root-owned and not writable by others — ``spurd`` warns
+       at startup when it is not (see :ref:`spool root ownership
+       <spool-root-ownership>`). Do not point
+       it at a directory a non-root ``spurctld`` owns; give ``spurctld`` its own
+       ``--state-dir`` and keep this one root-owned. Give each ``spurd`` its own
+       path when co-locating multiple agents on one host — two must not share one.
    * - ``--log-level <LEVEL>``
      - ``info``
      - Log verbosity.
@@ -124,18 +128,14 @@ The two daemons are configured with command-line flags. The most common are belo
    status is reported over the reconnect, so a job whose agent restarted
    mid-step still completes with the right exit code.
 
-   Two launches are still unsupervised and do **not** survive a restart: a step
-   given its own ``--container-image``, and an ``srun --pty`` that allocates its
-   own job. A terminal opened *inside* an existing allocation is supervised —
-   see :doc:`../user-guide/interactive`. A container step killed that way also
-   leaks its unpacked rootfs, which nothing reclaims. Containerized *jobs* are
-   supervised and survive a restart normally.
+   One launch is still unsupervised and does **not** survive a restart: an
+   ``srun --pty`` that allocates its own job. A terminal opened *inside* an
+   existing allocation is supervised — see :doc:`../user-guide/interactive`. A
+   step given its own ``--container-image`` is supervised like any other step.
 
    ``--mpi=pmix`` work survives a restart the same way: a job and an inner
    ``srun --mpi=pmix`` step each host their PMIx server inside their own
-   supervisor. A step given its own ``--container-image`` is the exception —
-   its server stays in ``spurd``, so restarting the agent breaks its
-   rendezvous along with the step itself.
+   supervisor.
 
    Before the controller will *fence* a supervisor belonging to a superseded
    run, the reporting node has to prove its identity, and that takes **two**
@@ -316,6 +316,26 @@ Enable and start it:
    systemctl daemon-reload
    systemctl enable --now spurctld
 
+.. _spool-root-ownership:
+
+.. note::
+
+   On a node that also runs a root ``spurd``, ``/var/spool/spur`` holds every job's
+   spool folder and, in its ``runtime/`` subdirectory, each supervisor's launch spec
+   (the uid and script root runs). Keep it owned by root and not writable by group or
+   others: the account that can write it can swap a job's folder or a launch spec and
+   so act as root on that node. ``spurd`` logs a warning at startup when the spool root
+   or its ``--state-dir`` is not. To run ``spurctld`` as an unprivileged user on such a
+   node, give it its own state directory instead of handing it ``/var/spool/spur``:
+
+   .. code-block:: bash
+
+      sudo install -d -o spur -g spur -m 700 /var/lib/spur
+      spurctld -f /etc/spur/spur.conf --state-dir /var/lib/spur
+
+   An existing controller keeps its Raft log in ``<state-dir>/raft``; stop it and move
+   that directory to the new location before restarting with the new ``--state-dir``.
+
 .. _spurctld-fatal-raft-error:
 
 .. important::
@@ -356,7 +376,8 @@ Enable and start it:
    and exits. An ``srun`` step holds its RPC open for the step's whole runtime, so this is
    what keeps ``systemctl restart spurctld`` short while steps are running. Keep the grace
    well below ``heartbeat_timeout_secs``, since the draining controller answers no
-   heartbeats, and avoid ``0``, which removes the bound. Keep ``TimeoutStopSec`` above the
+   heartbeats and would flag every node not-responding (see :ref:`node-liveness`), and
+   avoid ``0``, which removes the bound. Keep ``TimeoutStopSec`` above the
    grace plus those 5 seconds: systemd's default of 90s, which the unit above leaves
    unchanged, covers the default grace. A ``SIGKILL`` at that timeout skips the accounting
    flush.
@@ -382,6 +403,114 @@ to the current leader.
 
 Each controller writes its Raft snapshot atomically, so ``state_dir`` needs free space for
 about two copies of ``raft/snapshot.json`` (the current file plus the new temporary one).
+
+.. _node-liveness:
+
+Node Liveness
+~~~~~~~~~~~~~
+
+Each agent sends a heartbeat every 30 seconds, and only the Raft leader records them. A
+silent node is not always a dead one: in an HA cluster heartbeats often reach the leader
+through a follower, and a broken forward or an overloaded leader looks the same as a dead
+host. So when a node's heartbeats stop reaching the leader for
+``controller.heartbeat_timeout_secs`` (default 90), it is flagged not-responding (shown as
+a ``*`` suffix in ``sinfo`` and ``+NOT_RESPONDING`` in ``scontrol show node``), which stops
+new work landing on it while its running jobs continue, and the leader asks the node's
+agent directly before marking it down. The probe is a gRPC ``Ping``, which is exempt from
+authentication, so it carries no controller credential and works in every auth mode. The
+agent must answer with the node's own name to count as alive:
+
+- **The agent answers.** The node and its jobs are kept and it is not marked ``DOWN``,
+  though it stays not-responding and takes no new work until its heartbeats resume. This
+  lasts as long as the agent keeps answering, with no automatic drain, and an agent whose
+  heartbeats cannot reach the leader often cannot report job completions either, so its
+  finished jobs can stay running. The leader logs a warning naming the node and how long
+  it has been silent (``silent_for``), saying its heartbeats are not reaching the leader
+  but its agent still answers. The warning repeats about every 10 minutes while the
+  condition lasts, and the leader's ``spur_nodes_silent_answering`` gauge counts such
+  nodes; ``spur_nodes_not_responding`` counts every node the leader is not hearing,
+  ``DOWN`` ones included (see :ref:`node-metrics`). Look for ``heartbeat failed`` in the
+  agent's log to find the broken path, and drain the node if it cannot be fixed soon.
+- **The agent does not answer on two consecutive health passes**
+  (``controller.health_tick_secs``, default 30; the second failed probe counts only if it
+  ran at least one pass after the first, and only if no heartbeat arrived between the two).
+  The node is marked ``DOWN`` with reason ``Not responding``, and its jobs end
+  ``NODE_FAIL``, or are requeued if they were submitted with ``--requeue``.
+- **Many nodes go silent at once.** Each pass probes every silent node first, then counts
+  the suspects: nodes that failed their probe, operator-managed nodes past the timeout
+  (they cannot be probed), and nodes not yet past the timeout that have missed a
+  heartbeat. A node has missed a heartbeat once it has been silent for longer than
+  ``heartbeat_timeout_secs`` minus ``health_tick_secs``, kept between 35 and 45 seconds
+  (45 at the defaults). When that comes to under 45, such a node goes past the timeout
+  within about one pass; at the 45-second cap it can take longer. With
+  ``heartbeat_timeout_secs`` of 35 or less, no node counts this way, because it is past the
+  timeout first. Those nodes count
+  only in a pass where a probe failed or an operator-managed node is past the timeout, so
+  an outage in which every agent answers does not trip the limit. A node whose agent
+  answered is never a suspect. One dead node beside healthy nodes that have only missed a
+  heartbeat can still trip the limit for a pass; a trip discards failed probes, so that node
+  goes ``DOWN`` about a pass later. When the suspects exceed
+  ``controller.max_stale_node_fraction`` (default half) of the watched nodes, rounded down
+  but never below one, the leader assumes the fault is on its side, marks none of them
+  ``DOWN``, logs ``suspecting the control plane`` at error level (on the trip, then about
+  every 10 minutes while it lasts), and sets the ``spur_nodes_liveness_breaker_tripped``
+  gauge to ``1`` until a pass that does not trip, which logs ``the silent-node limit is no
+  longer exceeded``. A leadership change while the limit is tripped resets this log, so
+  that trip gets no such line; the gauge stays accurate. Watched nodes are those not
+  ``DOWN``, drained (``drain``), or suspended; draining (``drng``) and operator-managed
+  nodes are watched. Draining part of the cluster to ``drain`` lowers the number of suspects
+  it takes. Silent nodes are still
+  probed every pass, so once the fault clears a node that is really gone goes ``DOWN`` by
+  the two-probe rule above. To mark nodes down sooner, use
+  ``scontrol update nodename=<node> state=down``.
+
+Nodes managed by the Kubernetes operator are not probed; they are marked ``DOWN`` on the
+heartbeat timeout alone. They count toward the limit above, and while it is tripped they
+are held up like every other node.
+
+The not-responding flag is the current leader's view: each leader builds it from the
+heartbeats it receives, and a controller that loses leadership drops its flags. After a
+leadership change the flag stays blank for a grace window of
+``controller.heartbeat_timeout_secs`` (at least one health pass), while the new leader
+waits to hear from the agents, so a silent node can still take new work in that window;
+nodes are not marked ``DOWN`` in it either. Once it ends, a ``DOWN`` node the leader has
+not heard from shows as ``down*``.
+
+A node marked ``DOWN`` for not responding returns to service on the next health pass after
+its heartbeats resume and it reports a clean job list. If it still runs work the controller
+no longer assigns to it, such as a job that ended or the old run of a job that was
+requeued, for example because it was unreachable at the time, the controller cancels that
+work again and keeps the node ``DOWN`` until it reports clean, so no new job lands beside
+it. A heartbeat that cannot enumerate the node's jobs (a momentarily contended agent lock)
+does not count as clean, and neither does a registration before its first heartbeat. After a
+leadership change, a ``DOWN`` node stays down until its first heartbeat to the new leader
+reports a clean job list.
+
+The hold gives the node time to finish killing and cleaning up: it lasts the longer of
+``controller.heartbeat_timeout_secs`` and the node's kill, cleanup, and epilog budget plus
+one 30-second heartbeat interval for the clean report to arrive. That budget is the larger of
+``scheduler.kill_wait_secs`` and ``scheduler.timeout_kill_wait_secs``, plus
+``cgroup.cleanup_timeout_secs``, plus the ``hooks.epilog_timeout_secs`` bound, so the hold
+lasts about four minutes at defaults. The cap is checked when each health pass applies,
+after it probes any silent nodes, so a hold can run past it by up to one
+``controller.health_tick_secs`` plus the time a pass spends probing. If that work still
+has not cleared by then, usually a process that will not die, the node is drained rather
+than returned (it shows as ``DRAINED``), with reason ``Kill task failed (JobId=...)``
+naming up to five jobs and a count of the rest, or with ``Agent job list unavailable``
+when it cannot report its jobs at all. The node takes no new work until an operator
+clears it with ``scontrol update nodename=<node> state=resume`` once it is sound; reclaim
+cancels keep running in the meantime.
+
+While held, the node shows as ``down`` (or ``error``, for a node held in that state) with no
+``*``, since its heartbeats arrive, and keeps the reason it went down with, usually ``Not
+responding``. The leader logs ``holding node recovery until it reports a clean job list``
+once when the hold starts, with the jobs it is waiting on (``StaleJobs``) or ``Unknown``
+when the node has not yet sent this leader a complete job list: at registration, after a
+leadership change, or when it could not list its jobs.
+
+The hold's clock runs only while the node keeps sending heartbeats and stays held. A node that
+goes silent again, is resumed by an operator, or is removed starts a fresh hold if it later
+returns still reporting such work.
 
 Joining Worker Nodes
 --------------------
@@ -555,8 +684,8 @@ Out of the box the job's cgroup gets:
   misses in ``extra_device_paths``, or turn the filter off with
   ``constrain_devices``.
 
-A job submitted without ``--mem`` has no memory budget, so the memory ceilings are
-left unset.
+A job submitted without ``--mem`` has no memory budget of its own, so its memory
+ceilings are capped at the node's schedulable memory instead.
 
 Job termination waits for all processes in the owned cgroup, including
 children that outlive the batch shell. The ``[cgroup] cleanup_timeout_secs``
@@ -580,6 +709,19 @@ established for the job. Upgrade controllers before node agents and supervisors
 so completion and timeout handling both enforce quarantine. A running job
 keeps the cleanup timeout captured at launch; changing the configuration applies
 to new jobs after the agent restarts.
+
+The node ``epilog`` is part of that teardown. While a job's supervisor is
+waiting for its cgroup to empty or running the epilog, it holds a lease that
+stops the agent from force-killing it, so a cancelled job's node is not handed
+back mid-epilog. The exception is a supervisor re-adopted after a ``spurd``
+restart: its job can be reported complete before its epilog runs, so its node
+can be released mid-epilog. The epilog is bounded by
+``[hooks] epilog_timeout_secs`` (default 120 seconds): its process group is
+terminated at the limit and the node is drained.
+A supervisor lost after the job exits but before its epilog finishes has any
+orphaned epilog killed and its node drained. See
+:ref:`the epilog timeout <epilog-timeout>` for the drain reasons and how this
+interacts with ``complete_wait_secs``.
 
 Inspect what a running job actually got:
 
@@ -625,9 +767,11 @@ a granularity gap *inside* the job rather than a hole between jobs:
    * - What is missing
      - Where it stands
    * - Per-step **limits**
-     - Each step gets its own ``step_<n>`` cgroup, but that leaf carries no
-       budget of its own: it inherits the job's limits and device filter, so
-       every step in a job still draws on one shared budget. Where the host lets
+     - Each step gets its own ``step_<n>`` cgroup. A step that types
+       ``--cpus-per-task``, ``--mem`` or a GPU count gets those as limits of
+       its own on that leaf (:ref:`step-own-share`); any other step's leaf
+       carries no budget of its own: it inherits the job's limits and device
+       filter, so those steps still draw on one shared budget. Where the host lets
        the job delegate its controllers, per-step CPU and memory *readings* show
        up in the leaf's ``cpu.stat`` and ``memory.current``; Spur does not yet
        collect them into step accounting.
@@ -636,11 +780,10 @@ a granularity gap *inside* the job rather than a hole between jobs:
        step process that leaves that tree (``setsid``) is missed even though the
        step now has a cgroup that would catch it. Cancelling the whole *job* is
        exact, because that is a cgroup operation.
-   * - ``task_prolog`` / ``task_epilog`` for a containerized step
-     - A supervised step runs its task hooks as the job user inside its own
-       ``step_<n>`` cgroup. A containerized ``srun`` step still takes the legacy
-       launch path, where the hooks — like the container workload — run in the
-       parent job's leaf rather than a per-step ``step_<n>`` leaf.
+
+A step's ``task_prolog`` and ``task_epilog`` run as the job user inside the
+step's own ``step_<n>`` cgroup under its ``spurstepd``, whether or not the step
+gives its own ``--container-image``.
 
 Node-level ``prolog`` and ``epilog`` run uncontained, and that is by design:
 they run before the job's cgroup exists and after it is gone, and their purpose is
@@ -1062,7 +1205,8 @@ Operational notes
   across all agents when not passing explicit values.
 - Multi-rank ``--mpi=pmix`` steps use the same per-rank fork + ``setup_fork``
   path as batch jobs. Spur CPU bind (``--cpu-bind``) and per-rank GPU
-  partitioning (``SPUR_JOB_GPUS``) apply through the fork wrapper.
+  partitioning (of ``SPUR_LOCAL_GPUS`` in a step with GPUs of its own, else
+  ``SPUR_JOB_GPUS``) apply through the fork wrapper.
 - Batch stdout (``spur-<jobid>.out``) is often written on an **allocated agent**,
   not the submission host, when those filesystems are not shared.
 - A job may sit in ``COMPLETING`` after ranks have already printed and
@@ -1139,6 +1283,7 @@ Submitting Jobs
    #SBATCH --ntasks-per-node=8
    #SBATCH --gres=gpu:mi300x:8
    #SBATCH --time=4:00:00
+   #SBATCH --script-placement=all-nodes
 
    torchrun \
        --nnodes=$SPUR_NNODES \
@@ -1151,10 +1296,15 @@ Submitting Jobs
 
    spur submit train.sh
 
+The script starts one ``torchrun`` per node, so it asks to run on every node.
+Without ``--script-placement=all-nodes`` a cluster whose default is
+``batch-host`` would run it on the first node only, and ``torchrun`` would wait
+forever for the other ranks. See :ref:`submit-script-placement`.
+
 Environment Variables
 ---------------------
 
-Each node in a multi-node job receives:
+Each node that runs the script in a multi-node job receives:
 
 .. list-table::
    :header-rows: 1

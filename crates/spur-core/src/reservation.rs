@@ -72,6 +72,9 @@ pub struct Reservation {
     /// an operator may manage any reservation. Empty for reservations predating the field.
     #[serde(default)]
     pub owner: String,
+    /// Partition jobs naming this reservation run in when they request none.
+    #[serde(default)]
+    pub partition: Option<String>,
 }
 
 impl Reservation {
@@ -241,24 +244,14 @@ pub fn running_jobs_overlap_start(
                 continue;
             }
         }
-        let overlaps_node = job
-            .allocated_nodes
-            .iter()
-            .any(|n| node_set.contains(n.as_str()));
-        if !overlaps_node {
+        let Some(node) = job.held_node_names().find(|n| node_set.contains(n)) else {
             continue;
-        }
-        let node = job
-            .allocated_nodes
-            .iter()
-            .find(|n| node_set.contains(n.as_str()))
-            .cloned()
-            .unwrap_or_default();
+        };
         let Some(end) = running_job_end(job, Utc::now()) else {
-            return Some((job.job_id, node));
+            return Some((job.job_id, node.to_string()));
         };
         if end > start_time {
-            return Some((job.job_id, node));
+            return Some((job.job_id, node.to_string()));
         }
     }
     None
@@ -312,7 +305,17 @@ mod tests {
             users: vec!["alice".into()],
             flags: ReservationFlags::default(),
             owner: String::new(),
+            partition: None,
         }
+    }
+
+    #[test]
+    fn reservation_without_partition_deserializes_to_none() {
+        let old = r#"{"name":"r1","start_time":"2026-01-01T00:00:00Z","end_time":"2026-01-01T01:00:00Z",
+            "nodes":["n1"],"accounts":[],"users":[],"flags":{"maint":false,"ignore_jobs":false,
+            "no_hold_jobs":false,"overlap":false},"owner":""}"#;
+        let res: Reservation = serde_json::from_str(old).unwrap();
+        assert_eq!(res.partition, None);
     }
 
     #[test]
@@ -371,6 +374,7 @@ mod tests {
             users: Vec::new(),
             flags: ReservationFlags::default(),
             owner: String::new(),
+            partition: None,
         };
         assert!(res.allows_user("anyone", None));
     }
@@ -404,6 +408,7 @@ mod tests {
             users: Vec::new(),
             flags: ReservationFlags::default(),
             owner: String::new(),
+            partition: None,
         };
         let b = Reservation {
             name: "b".into(),
@@ -414,6 +419,7 @@ mod tests {
             users: Vec::new(),
             flags: ReservationFlags::default(),
             owner: String::new(),
+            partition: None,
         };
         assert!(reservations_overlap(&a, &b));
     }
@@ -433,6 +439,7 @@ mod tests {
                 ..Default::default()
             },
             owner: String::new(),
+            partition: None,
         };
         let b = Reservation {
             name: "b".into(),
@@ -443,6 +450,7 @@ mod tests {
             users: Vec::new(),
             flags: ReservationFlags::default(),
             owner: String::new(),
+            partition: None,
         };
         assert!(overlap_allowed(&a, &b));
         a.flags.overlap = false;
@@ -461,6 +469,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: ReservationFlags::default(),
             owner: String::new(),
+            partition: None,
         };
         let job = Job::new(1, JobSpec::default());
         assert!(prospective_overlap(
@@ -485,6 +494,25 @@ mod tests {
     }
 
     #[test]
+    fn a_node_the_job_already_released_is_not_busy() {
+        let start_time = Utc::now() + Duration::hours(1);
+        let mut job = Job::new(1, JobSpec::default());
+        job.state = JobState::Completing;
+        job.allocated_nodes = vec!["node001".into(), "node002".into()];
+        job.node_completions.insert(
+            "node001".into(),
+            crate::job::NodeCompletion { code: 0, signal: 0 },
+        );
+        let jobs = std::collections::HashMap::from([(1, job)]);
+
+        let released = running_jobs_overlap_start(&jobs, &["node001".into()], start_time, None);
+        let held = running_jobs_overlap_start(&jobs, &["node002".into()], start_time, None);
+
+        assert_eq!(released, None);
+        assert_eq!(held, Some((1, "node002".into())));
+    }
+
+    #[test]
     fn prospective_overlap_blocks_long_job_before_reservation() {
         let now = Utc::now();
         let res = Reservation {
@@ -496,6 +524,7 @@ mod tests {
             users: vec!["alice".into()],
             flags: ReservationFlags::default(),
             owner: String::new(),
+            partition: None,
         };
         let job = Job::new(1, JobSpec::default());
         assert!(prospective_overlap(

@@ -22,6 +22,9 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+    sqlx::raw_sql(super::preemption::SCHEMA)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -168,11 +171,15 @@ ALTER TABLE qos ADD COLUMN IF NOT EXISTS grp_submit_jobs INTEGER;
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS flags TEXT NOT NULL DEFAULT '';
 ALTER TABLE associations ADD COLUMN IF NOT EXISTS grp_submit_jobs INTEGER;
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS grp_tres TEXT;
+-- NULL means unset, so a user with no allow-list can inherit it. An explicit
+-- clear is also NULL: the account list is the fallback, not a second "off" state.
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS allowed_qos TEXT;
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS preempt TEXT NOT NULL DEFAULT '';
 ALTER TABLE qos ALTER COLUMN preempt_mode SET DEFAULT '';
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS preempt_exempt_time INTEGER;
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS grace_time INTEGER;
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS idle_fill_preemptable BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS preemption_usage JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS preempted_by BIGINT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS preempt_mode TEXT NOT NULL DEFAULT '';
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS preempt_qos TEXT NOT NULL DEFAULT '';
@@ -190,6 +197,7 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reason_detail TEXT NOT NULL DEFAULT ''
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS ended_by TEXT NOT NULL DEFAULT '';
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS ended_by_uid BIGINT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS time_limit_secs BIGINT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS alloc_cpus BIGINT;
 
 -- job_id is u32 but these columns were INTEGER, so ids above i32::MAX wrapped negative onto
 -- unrelated rows. Guarded: ALTER TYPE rewrites the table under ACCESS EXCLUSIVE.
@@ -333,6 +341,17 @@ pub struct JobStartRecord {
     pub idle_fill: bool,
     /// Wall-clock time limit the user requested, in seconds. `None` when unlimited.
     pub time_limit_secs: Option<i64>,
+    /// CPUs allocated across all nodes, which CPU-seconds bill. `None` from
+    /// callers that do not know it; usage then falls back to tasks x -c.
+    pub alloc_cpus: Option<u64>,
+}
+
+/// CPUs a run holds across its nodes; `None` before it is placed.
+pub fn allocated_cpus(
+    per_node_alloc: &std::collections::HashMap<String, spur_core::resource::ResourceAllocations>,
+) -> Option<u64> {
+    let total: u64 = per_node_alloc.values().map(|a| u64::from(a.cpus)).sum();
+    (total > 0).then_some(total)
 }
 
 /// Record a job start in the database.
@@ -346,8 +365,8 @@ pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> 
     // job_id reuse after a Raft wipe means a conflict is a new, unrelated job.
     sqlx::query(
         r#"
-        INSERT INTO jobs (job_id, name, user_name, account, partition_name, qos, num_nodes, num_tasks, cpus_per_task, total_gpus, memory_mb, submit_time, start_time, state, reservation, idle_fill, nodelist, time_limit_secs)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'RUNNING', $14, $15, $16, $17)
+        INSERT INTO jobs (job_id, name, user_name, account, partition_name, qos, num_nodes, num_tasks, cpus_per_task, total_gpus, memory_mb, submit_time, start_time, state, reservation, idle_fill, nodelist, time_limit_secs, alloc_cpus)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'RUNNING', $14, $15, $16, $17, $18)
         ON CONFLICT (job_id) DO UPDATE SET
             name = EXCLUDED.name,
             user_name = EXCLUDED.user_name,
@@ -357,6 +376,7 @@ pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> 
             num_nodes = EXCLUDED.num_nodes,
             num_tasks = EXCLUDED.num_tasks,
             cpus_per_task = EXCLUDED.cpus_per_task,
+            alloc_cpus = EXCLUDED.alloc_cpus,
             total_gpus = EXCLUDED.total_gpus,
             memory_mb = EXCLUDED.memory_mb,
             submit_time = EXCLUDED.submit_time,
@@ -376,6 +396,8 @@ pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> 
             preempted_by = NULL,
             preempt_mode = '',
             preempt_qos = '',
+            preemption_usage = CASE WHEN jobs.submit_time = EXCLUDED.submit_time
+                THEN jobs.preemption_usage ELSE '{}'::jsonb END,
             usage_recorded = FALSE,
             reason = '',
             reason_detail = '',
@@ -400,13 +422,14 @@ pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> 
     .bind(rec.idle_fill)
     .bind(&rec.nodelist)
     .bind(rec.time_limit_secs)
+    .bind(rec.alloc_cpus.map(|c| i64::try_from(c).unwrap_or(i64::MAX)))
     .execute(&mut *conn)
     .await?;
 
     // If end_time is already set, the end notification arrived first and skipped
     // usage computation (start_time was NULL at that point). Compute it now.
     let row = sqlx::query(
-        "SELECT user_name, account, start_time, num_tasks, cpus_per_task, total_gpus, qos, end_time, state, idle_fill FROM jobs WHERE job_id = $1",
+        "SELECT user_name, account, start_time, num_tasks, cpus_per_task, alloc_cpus, total_gpus, qos, end_time, state, idle_fill FROM jobs WHERE job_id = $1",
     )
     .bind(rec.job_id as i64)
     .fetch_one(&mut *conn)
@@ -424,6 +447,7 @@ pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> 
 /// reason as `JobStartRecord`.
 #[derive(Debug, Clone)]
 pub struct JobEndRecord {
+    pub preemption_usage: Option<spur_core::preemption_usage::PreemptionUsage>,
     pub job_id: JobId,
     /// Accounting state string; the legacy `RecordJobEnd` RPC maps its own
     /// proto values (including `UNKNOWN`), so this is not a `JobState`.
@@ -442,6 +466,9 @@ pub struct JobEndRecord {
     /// Who cancelled the run; empty unless `reason` is a cancel code.
     pub ended_by: String,
     pub ended_by_uid: Option<u32>,
+    /// Compressed hostlist of the nodes the run held, empty when unknown. An
+    /// empty list keeps the stored one, so this end never erases the start's.
+    pub nodelist: String,
     /// Written only when this end creates the row, as for a job that never started.
     /// `None` only for the external `RecordJobEnd` RPC.
     pub submission: Option<JobSubmission>,
@@ -490,6 +517,11 @@ impl JobSubmission {
 /// this takes a `&mut PgConnection` rather than a `&PgPool`.
 pub async fn record_job_end(conn: &mut PgConnection, rec: &JobEndRecord) -> anyhow::Result<()> {
     let sub = rec.submission.as_ref();
+    let preemption_usage = rec
+        .preemption_usage
+        .as_ref()
+        .map(preemption_usage_json)
+        .transpose()?;
     // RETURNING closes the record_job_start job_id-reuse race by reading in the same statement.
     let row = sqlx::query(
         r#"
@@ -497,11 +529,12 @@ pub async fn record_job_end(conn: &mut PgConnection, rec: &JobEndRecord) -> anyh
                           preempted_by, preempt_mode, preempt_qos, reason, reason_detail,
                           ended_by, ended_by_uid, name, user_name, account, partition_name, qos,
                           num_nodes, num_tasks, cpus_per_task, total_gpus, memory_mb,
-                          submit_time, reservation, time_limit_secs)
+                          submit_time, reservation, time_limit_secs, preemption_usage, nodelist)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                 COALESCE($14, ''), COALESCE($15, ''), COALESCE($16, ''), COALESCE($17, ''),
                 COALESCE($18, ''), COALESCE($19, 1), COALESCE($20, 1), COALESCE($21, 1),
-                COALESCE($22, 0), COALESCE($23, 0), COALESCE($24, NOW()), COALESCE($25, ''), $26)
+                COALESCE($22, 0), COALESCE($23, 0), COALESCE($24, NOW()), COALESCE($25, ''), $26, COALESCE($27, '{}'::jsonb),
+                $28)
         ON CONFLICT (job_id) DO UPDATE SET
             state = $2,
             exit_code = $3,
@@ -514,8 +547,13 @@ pub async fn record_job_end(conn: &mut PgConnection, rec: &JobEndRecord) -> anyh
             reason = $10,
             reason_detail = $11,
             ended_by = $12,
-            ended_by_uid = $13
-        RETURNING user_name, account, start_time, num_tasks, cpus_per_task, total_gpus, qos, state, idle_fill
+            ended_by_uid = $13,
+            preemption_usage = CASE
+                WHEN COALESCE((jobs.preemption_usage->>'revision')::numeric, 0)
+                    <= COALESCE(($27->>'revision')::numeric, 0)
+                THEN COALESCE($27, jobs.preemption_usage) ELSE jobs.preemption_usage END,
+            nodelist = COALESCE(NULLIF($28, ''), jobs.nodelist)
+        RETURNING user_name, account, start_time, num_tasks, cpus_per_task, alloc_cpus, total_gpus, qos, state, idle_fill
         "#,
     )
     .bind(rec.job_id as i64)
@@ -544,6 +582,8 @@ pub async fn record_job_end(conn: &mut PgConnection, rec: &JobEndRecord) -> anyh
     .bind(sub.map(|s| s.submit_time))
     .bind(sub.map(|s| &s.reservation))
     .bind(sub.and_then(|s| s.time_limit_secs))
+    .bind(preemption_usage)
+    .bind(&rec.nodelist)
     .fetch_one(&mut *conn)
     .await?;
 
@@ -552,8 +592,31 @@ pub async fn record_job_end(conn: &mut PgConnection, rec: &JobEndRecord) -> anyh
     Ok(())
 }
 
+fn decode_preemption_usage(
+    row: &sqlx::postgres::PgRow,
+) -> spur_core::preemption_usage::PreemptionUsage {
+    match row.try_get::<sqlx::types::Json<spur_core::preemption_usage::PreemptionUsage>, _>(
+        "preemption_usage",
+    ) {
+        Ok(usage) => usage.0,
+        Err(error) => {
+            tracing::warn!(job_id = row.get::<i64, _>("job_id"), %error, "invalid preemption history; returning empty job counts");
+            Default::default()
+        }
+    }
+}
+
+fn preemption_usage_json(
+    usage: &spur_core::preemption_usage::PreemptionUsage,
+) -> anyhow::Result<sqlx::types::Json<serde_json::Value>> {
+    let mut value = serde_json::to_value(usage)?;
+    value["revision"] = usage.revision().to_string().into();
+    Ok(sqlx::types::Json(value))
+}
+
 /// A job row's accounting state, as seen by the reconciliation pass.
 pub struct AccountingRowState {
+    pub preemption_usage: spur_core::preemption_usage::PreemptionUsage,
     pub state: String,
     /// True when the row is missing metadata that a proper `record_job_start`
     /// would have populated (e.g. `record_job_end` created a bare row from
@@ -576,7 +639,7 @@ pub async fn job_accounting_states(
     }
     let stored: Vec<i64> = job_ids.iter().map(|&id| id as i64).collect();
     let rows = sqlx::query(
-        "SELECT job_id, state, user_name, start_time, total_gpus FROM jobs WHERE job_id = ANY($1)",
+        "SELECT job_id, state, user_name, start_time, total_gpus, preemption_usage FROM jobs WHERE job_id = ANY($1)",
     )
     .bind(&stored)
     .fetch_all(pool)
@@ -590,6 +653,7 @@ pub async fn job_accounting_states(
             let start_time: Option<DateTime<Utc>> = r.get("start_time");
             let total_gpus = r.get::<i32, _>("total_gpus").max(0) as u32;
             let row = AccountingRowState {
+                preemption_usage: decode_preemption_usage(&r),
                 state: r.get("state"),
                 needs_start_backfill: user_name.is_empty() || start_time.is_none(),
                 total_gpus,
@@ -597,6 +661,20 @@ pub async fn job_accounting_states(
             (job_id, row)
         })
         .collect())
+}
+
+/// CPU-seconds a run bills: its allocated CPUs, as Slurm does, so an exclusive
+/// job bills its whole nodes. Rows from before `alloc_cpus` use tasks x -c.
+fn job_cpu_seconds(
+    duration_secs: i64,
+    num_tasks: i32,
+    cpus_per_task: i32,
+    alloc_cpus: Option<i64>,
+) -> i64 {
+    let cpus = alloc_cpus
+        .filter(|c| *c > 0)
+        .unwrap_or(i64::from(num_tasks) * i64::from(cpus_per_task));
+    duration_secs.saturating_mul(cpus)
 }
 
 /// Update usage accounting for a completed job. Idempotent: the charge is
@@ -632,13 +710,14 @@ async fn update_usage(
         return Ok(());
     }
 
+    let alloc_cpus: Option<i64> = row.get("alloc_cpus");
     let num_tasks: i32 = row.get("num_tasks");
     let cpus_per_task: i32 = row.get("cpus_per_task");
     let total_gpus: i32 = row.get("total_gpus");
     let qos_name: String = row.get("qos");
 
     let duration_secs = (end_time - start_time).num_seconds().max(0);
-    let cpu_seconds = duration_secs * (num_tasks as i64) * (cpus_per_task as i64);
+    let cpu_seconds = job_cpu_seconds(duration_secs, num_tasks, cpus_per_task, alloc_cpus);
     let gpu_seconds = duration_secs * (total_gpus as i64);
 
     let usage_factor: f64 = if !qos_name.is_empty() {
@@ -687,17 +766,22 @@ async fn update_usage(
 /// Job record returned from history queries.
 #[derive(Debug)]
 pub struct JobRecord {
+    pub preemption_usage: spur_core::preemption_usage::PreemptionUsage,
     pub job_id: JobId,
     pub name: String,
     pub user_name: String,
     pub account: String,
     pub partition: String,
+    pub qos: String,
     pub state: String,
     pub exit_code: i32,
     pub exit_signal: i32,
     pub derived_exit_code: i32,
     pub num_nodes: i32,
     pub num_tasks: i32,
+    pub cpus_per_task: u32,
+    /// CPUs the run held across its nodes; `None` on rows recorded before it was kept.
+    pub alloc_cpus: Option<u64>,
     pub nodelist: String,
     pub submit_time: DateTime<Utc>,
     pub start_time: Option<DateTime<Utc>>,
@@ -765,11 +849,12 @@ fn push_coordinated(
 /// and the row limit. Split out so a test can check that order without a database.
 fn job_history_query(query: &JobHistoryQuery<'_>) -> QueryBuilder<sqlx::Postgres> {
     let mut qb = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT job_id, name, user_name, account, partition_name, state, exit_code, \
-         exit_signal, derived_exit_code, num_nodes, num_tasks, nodelist, \
+        "SELECT job_id, name, user_name, account, partition_name, qos, state, exit_code, \
+         exit_signal, derived_exit_code, num_nodes, num_tasks, cpus_per_task, alloc_cpus, \
+         nodelist, \
          submit_time, start_time, end_time, reservation, \
          preempted_by, preempt_mode, preempt_qos, idle_fill, total_gpus, time_limit_secs, \
-         reason, reason_detail, ended_by, ended_by_uid \
+         reason, reason_detail, ended_by, ended_by_uid, preemption_usage \
          FROM jobs WHERE 1=1",
     );
 
@@ -804,7 +889,7 @@ fn job_history_query(query: &JobHistoryQuery<'_>) -> QueryBuilder<sqlx::Postgres
     push_coordinated(&mut qb, "user_name", "account", query.coordinated);
 
     qb.push(" ORDER BY submit_time DESC LIMIT ")
-        .push_bind(effective_query_limit(query.limit));
+        .push_bind(history_query_limit(query.limit));
     qb
 }
 
@@ -818,17 +903,23 @@ pub async fn get_job_history(
     let records = rows
         .iter()
         .map(|row| JobRecord {
+            preemption_usage: decode_preemption_usage(row),
             job_id: row.get::<i64, _>("job_id") as JobId,
             name: row.get("name"),
             user_name: row.get("user_name"),
             account: row.get("account"),
             partition: row.get("partition_name"),
+            qos: row.get("qos"),
             state: row.get("state"),
             exit_code: row.get("exit_code"),
             exit_signal: row.get("exit_signal"),
             derived_exit_code: row.get("derived_exit_code"),
             num_nodes: row.get("num_nodes"),
             num_tasks: row.get("num_tasks"),
+            cpus_per_task: u32::try_from(row.get::<i32, _>("cpus_per_task")).unwrap_or(1),
+            alloc_cpus: row
+                .get::<Option<i64>, _>("alloc_cpus")
+                .and_then(|cpus| u64::try_from(cpus).ok()),
             nodelist: row.get("nodelist"),
             submit_time: row.get("submit_time"),
             start_time: row.get("start_time"),
@@ -913,18 +1004,29 @@ pub async fn record_txn(
     Ok(())
 }
 
-/// Default and hard cap on rows a single history/audit query returns, bounding
-/// DB load and response size; a larger request is clamped, not rejected.
+/// Rows returned when a caller asks for 0.
 const DEFAULT_QUERY_LIMIT: u32 = 1_000;
+/// Audit-log cap. Separate from the sacct history cap, so changing that page
+/// size does not change `sacctmgr show txn`.
 const MAX_QUERY_LIMIT: u32 = 10_000;
 
-fn effective_query_limit(requested: u32) -> i64 {
+/// A request of 0 means [`DEFAULT_QUERY_LIMIT`]. Anything larger is clamped, not rejected.
+fn clamp_query_limit(requested: u32, max: u32) -> i64 {
     let n = if requested == 0 {
         DEFAULT_QUERY_LIMIT
     } else {
-        requested.min(MAX_QUERY_LIMIT)
+        requested.min(max)
     };
     i64::from(n)
+}
+
+fn effective_query_limit(requested: u32) -> i64 {
+    clamp_query_limit(requested, MAX_QUERY_LIMIT)
+}
+
+/// One row past the print cap, so `sacct` can tell a full page from a cut one.
+fn history_query_limit(requested: u32) -> i64 {
+    clamp_query_limit(requested, spur_core::accounting::MAX_JOB_HISTORY_FETCH)
 }
 
 /// Query the `txn` audit log, newest first.
@@ -1261,6 +1363,30 @@ mod history_query_tests {
     use super::*;
 
     #[test]
+    fn cpu_seconds_bill_the_allocated_cpus_when_recorded() {
+        assert_eq!(
+            job_cpu_seconds(100, 1, 1, Some(64)),
+            6400,
+            "an exclusive node"
+        );
+        assert_eq!(
+            job_cpu_seconds(100, 1, 1, Some(16)),
+            1600,
+            "--cpus-per-gpu=8 x 2 GPUs"
+        );
+        assert_eq!(
+            job_cpu_seconds(100, 4, 2, None),
+            800,
+            "rows from before the column"
+        );
+        assert_eq!(
+            job_cpu_seconds(100, 4, 2, Some(0)),
+            800,
+            "an empty value falls back too"
+        );
+    }
+
+    #[test]
     fn a_coordinator_filter_is_applied_before_the_row_limit() {
         let accounts = vec!["physics".to_string()];
         let query = JobHistoryQuery {
@@ -1279,6 +1405,35 @@ mod history_query_tests {
         );
         assert!(pred < limit, "{sql}");
         assert!(sql.contains("account = ANY"), "{sql}");
+    }
+
+    #[test]
+    fn the_history_statement_reads_the_qos_column() {
+        let sql = job_history_query(&JobHistoryQuery::default()).sql();
+        let sql = sql.as_str();
+        let (select_list, _) = sql.split_once(" FROM jobs").expect("a SELECT FROM jobs");
+        assert!(select_list.split(',').any(|c| c.trim() == "qos"), "{sql}");
+    }
+
+    #[test]
+    fn history_query_limit_keeps_one_probe_row_past_the_cap() {
+        assert_eq!(history_query_limit(0), i64::from(DEFAULT_QUERY_LIMIT));
+        assert_eq!(history_query_limit(101), 101);
+        assert_eq!(
+            history_query_limit(spur_core::accounting::MAX_JOB_HISTORY_FETCH),
+            i64::from(spur_core::accounting::MAX_JOB_HISTORY_FETCH)
+        );
+        assert_eq!(
+            history_query_limit(1_000_000),
+            i64::from(spur_core::accounting::MAX_JOB_HISTORY_FETCH)
+        );
+    }
+
+    #[test]
+    fn job_history_reads_the_recorded_cpus() {
+        let sql = job_history_query(&JobHistoryQuery::default()).sql();
+        let sql = sql.as_str();
+        assert!(sql.contains(" cpus_per_task, alloc_cpus,"), "{sql}");
     }
 }
 
@@ -1554,6 +1709,7 @@ pub struct AccountUpdate<'a> {
     pub fairshare: Option<i32>,
     pub max_running_jobs: Option<Option<i32>>,
     pub grp_tres: Option<Option<&'a str>>,
+    pub allowed_qos: Option<Option<&'a str>>,
 }
 
 /// Create or update an account, writing only the fields set in `u`. `modify`
@@ -1583,6 +1739,9 @@ pub async fn upsert_account<'a>(
     }
     if let Some(v) = u.grp_tres {
         updates.push(("grp_tres", SqlVal::NullText(v)));
+    }
+    if let Some(v) = u.allowed_qos {
+        updates.push(("allowed_qos", SqlVal::NullText(v)));
     }
     upsert_row(conn, UpsertTable::Accounts, &keys, &updates).await
 }
@@ -1645,7 +1804,7 @@ pub async fn list_coordinators(pool: &PgPool) -> anyhow::Result<Vec<(String, Str
 /// List all accounts.
 pub async fn list_accounts(pool: &PgPool) -> anyhow::Result<Vec<AccountRecord>> {
     let rows = sqlx::query(
-        "SELECT name, description, organization, parent_account, fairshare_weight, max_running_jobs, grp_tres FROM accounts ORDER BY name"
+        "SELECT name, description, organization, parent_account, fairshare_weight, max_running_jobs, grp_tres, allowed_qos FROM accounts ORDER BY name"
     ).fetch_all(pool).await?;
 
     Ok(rows
@@ -1658,6 +1817,7 @@ pub async fn list_accounts(pool: &PgPool) -> anyhow::Result<Vec<AccountRecord>> 
             fairshare_weight: r.get("fairshare_weight"),
             max_running_jobs: r.get("max_running_jobs"),
             grp_tres: r.get("grp_tres"),
+            allowed_qos: r.get("allowed_qos"),
         })
         .collect())
 }
@@ -1672,6 +1832,8 @@ pub struct AccountRecord {
     pub max_running_jobs: Option<i32>,
     /// Account resource allocation as a TRES string; None = unlimited.
     pub grp_tres: Option<String>,
+    /// QOS allow-list for the account. None means unset.
+    pub allowed_qos: Option<String>,
 }
 
 /// Update the partition-less association's columns, inserting the row if none
@@ -1861,9 +2023,10 @@ pub async fn remove_user(
 }
 
 /// List users, joining each one's own association row for `default_qos`/
-/// `allowed_qos`. `DISTINCT ON ... a.id DESC` picks the newest row if legacy
-/// duplicates exist (pre-dating the add_user upsert fix); it never touches
-/// the others.
+/// `allowed_qos`. A user with no allow-list inherits the account's
+/// (`COALESCE`); an explicit user list wins. `DISTINCT ON ... a.id DESC` picks
+/// the newest row if legacy duplicates exist (pre-dating the add_user upsert
+/// fix); it never touches the others.
 pub async fn list_users(
     pool: &PgPool,
     account: Option<&str>,
@@ -1883,11 +2046,13 @@ pub async fn list_users_visible(
         r#"
         SELECT DISTINCT ON (u.name, u.account)
             u.name, u.account, u.admin_level, u.default_account,
-            a.default_qos, a.allowed_qos,
+            a.default_qos,
+            COALESCE(a.allowed_qos, acct.allowed_qos) AS allowed_qos,
             a.max_running_jobs, a.max_submit_jobs, a.grp_submit_jobs,
             a.max_wall_min, a.max_tres_per_job, a.grp_tres,
             a.partition_name, a.fairshare_weight
         FROM users u
+        LEFT JOIN accounts acct ON acct.name = u.account
         LEFT JOIN associations a
             ON a.user_name = u.name AND a.account = u.account
                 AND (a.partition_name IS NULL OR a.partition_name = '')
@@ -1932,6 +2097,9 @@ pub struct UserRecord {
     pub admin_level: String,
     pub default_account: Option<String>,
     pub default_qos: Option<String>,
+    /// Effective allow-list: the user's own list, or the direct account's when
+    /// the user has none. Not the stored association cell, so writing it back
+    /// would pin an inherited list as the user's own.
     pub allowed_qos: Option<String>,
     pub max_running_jobs: Option<i32>,
     pub max_submit_jobs: Option<i32>,
@@ -2293,6 +2461,7 @@ mod job_history_tests {
                 nodelist: String::new(),
                 idle_fill: false,
                 time_limit_secs: None,
+                alloc_cpus: None,
             },
         )
         .await
@@ -2320,8 +2489,61 @@ mod job_history_tests {
         .await
     }
 
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn usage_bills_the_allocated_cpus() {
+        let pool = test_pool().await.unwrap();
+        let job_id = test_job_id(97);
+        let user = format!("alloc-billing-{job_id}");
+        let start_time = Utc::now() - Duration::seconds(100);
+        let mut conn = pool.acquire().await.unwrap();
+        record_job_start(
+            &mut conn,
+            &JobStartRecord {
+                job_id,
+                name: "exclusive".into(),
+                user: user.clone(),
+                account: "acct".into(),
+                partition: "gpu".into(),
+                qos: String::new(),
+                num_nodes: 1,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                total_gpus: 0,
+                memory_mb: 0,
+                submit_time: start_time,
+                start_time,
+                reservation: None,
+                nodelist: String::new(),
+                idle_fill: false,
+                time_limit_secs: None,
+                alloc_cpus: Some(64),
+            },
+        )
+        .await
+        .unwrap();
+        record_job_end(
+            &mut conn,
+            &end_record(job_id, "COMPLETED", start_time + Duration::seconds(100)),
+        )
+        .await
+        .unwrap();
+        let billed: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(cpu_seconds), 0)::BIGINT FROM usage WHERE user_name = $1",
+        )
+        .bind(&user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            billed, 6400,
+            "64 allocated CPUs x 100 s, not 1 task x 1 CPU"
+        );
+    }
+
     fn end_record(job_id: JobId, state: &str, end_time: DateTime<Utc>) -> JobEndRecord {
         JobEndRecord {
+            preemption_usage: None,
             job_id,
             state: state.to_string(),
             exit_code: 0,
@@ -2335,6 +2557,7 @@ mod job_history_tests {
             reason_detail: String::new(),
             ended_by: String::new(),
             ended_by_uid: None,
+            nodelist: String::new(),
             submission: None,
         }
     }
@@ -2369,6 +2592,7 @@ mod job_history_tests {
                 nodelist: String::new(),
                 idle_fill: false,
                 time_limit_secs: None,
+                alloc_cpus: None,
             },
         )
         .await?;
@@ -2403,6 +2627,42 @@ mod job_history_tests {
             submission: Some(JobSubmission::for_job(job)),
             ..end_record(job.job_id, "CANCELLED", Utc::now())
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn preemption_usage_accounting_preserves_newer_outcomes_against_delayed_end_writes(
+    ) -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let mut tx = pool.begin().await?;
+        let job = submitted_job(9_800_530);
+        let mut open = spur_core::preemption_usage::PreemptionUsage::default();
+        open.open_one();
+        let mut record = cancel_record(&job);
+        record.preemption_usage = Some(open.clone());
+        record_job_end(&mut tx, &record).await?;
+        let mut settled = open.clone();
+        settled.settle(Some((
+            spur_core::preemption_usage::UnusedReason::Cancelled,
+            spur_core::preemption_usage::PreemptionInitiator::User,
+        )));
+        record.preemption_usage = Some(settled.clone());
+        record_job_end(&mut tx, &record).await?;
+        record.preemption_usage = Some(open);
+        record_job_end(&mut tx, &record).await?;
+        record.preemption_usage = None;
+        record_job_end(&mut tx, &record).await?;
+        let stored = sqlx::query("SELECT preemption_usage FROM jobs WHERE job_id = $1")
+            .bind(i64::from(job.job_id))
+            .fetch_one(&mut *tx)
+            .await?
+            .get::<sqlx::types::Json<spur_core::preemption_usage::PreemptionUsage>, _>(
+                "preemption_usage",
+            )
+            .0;
+        assert_eq!(stored, settled);
+        tx.rollback().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -2462,6 +2722,89 @@ mod job_history_tests {
         assert!(row.get::<Option<DateTime<Utc>>, _>("start_time").is_some());
         assert_eq!(row.get::<String, _>("state"), "CANCELLED");
         tx.rollback().await?;
+        Ok(())
+    }
+
+    async fn stored_nodelist(conn: &mut PgConnection, job_id: JobId) -> anyhow::Result<String> {
+        Ok(
+            sqlx::query_scalar("SELECT nodelist FROM jobs WHERE job_id = $1")
+                .bind(i64::from(job_id))
+                .fetch_one(conn)
+                .await?,
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn an_end_that_creates_the_row_records_the_runs_nodes() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let mut tx = pool.begin().await?;
+        let job = submitted_job(9_800_503);
+        let record = JobEndRecord {
+            nodelist: "node[01-02]".into(),
+            ..cancel_record(&job)
+        };
+        record_job_end(&mut tx, &record).await?;
+
+        assert_eq!(stored_nodelist(&mut tx, job.job_id).await?, "node[01-02]");
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn an_end_fills_a_missing_nodelist_and_never_erases_one() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let mut tx = pool.begin().await?;
+        let job_id = 9_800_504;
+        let started = Utc::now() - Duration::minutes(5);
+        seed_job(&mut tx, job_id, "", started, None).await?;
+        let ended = |nodelist: &str| JobEndRecord {
+            nodelist: nodelist.into(),
+            ..end_record(job_id, "COMPLETED", Utc::now())
+        };
+
+        record_job_end(&mut tx, &ended("node07")).await?;
+        assert_eq!(stored_nodelist(&mut tx, job_id).await?, "node07");
+
+        record_job_end(&mut tx, &ended("")).await?;
+        assert_eq!(stored_nodelist(&mut tx, job_id).await?, "node07");
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn history_reports_the_qos_the_job_ran_under() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let id = test_job_id(92);
+        let user = format!("spur_hist_qos_{}", std::process::id());
+        delete_jobs(&pool, &[id]).await.ok();
+        let t0 = Utc::now() - Duration::hours(1);
+        start_with_qos(
+            &pool, id, "qos", &user, "", "", "high", 1, 1, 1, 0, t0, t0, "",
+        )
+        .await?;
+        end(&pool, id, "COMPLETED", 0, t0 + Duration::minutes(1), 0, 0).await?;
+
+        let history = get_job_history(
+            &pool,
+            &JobHistoryQuery {
+                job_ids: &[id],
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await;
+        delete_jobs(&pool, &[id]).await.ok();
+        sqlx::query("DELETE FROM usage WHERE user_name = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await?;
+
+        let history = history?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].qos, "high");
         Ok(())
     }
 
@@ -2758,6 +3101,7 @@ mod job_history_tests {
             nodelist: nodelist.to_string(),
             idle_fill: false,
             time_limit_secs: None,
+            alloc_cpus: None,
         };
         let history = |pool: PgPool| async move {
             get_job_history(
@@ -4494,6 +4838,95 @@ mod job_history_tests {
 
     #[tokio::test]
     #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn list_users_inherits_account_qos_unless_the_user_sets_one() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let pid = std::process::id();
+        let user = format!("spur_qosinherit_user_{pid}");
+        let account = format!("spur_qosinherit_acct_{pid}");
+
+        sqlx::query("DELETE FROM associations WHERE user_name = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM accounts WHERE name = $1")
+            .bind(&account)
+            .execute(&pool)
+            .await?;
+
+        upsert_account(
+            &mut *pool.acquire().await?,
+            &account,
+            AccountUpdate {
+                description: Some("d"),
+                organization: Some("o"),
+                allowed_qos: Some(Some("acct-qos")),
+                ..Default::default()
+            },
+        )
+        .await?;
+        add_user(
+            &mut *pool.acquire().await?,
+            &user,
+            &account,
+            UserUpdate {
+                admin_level: Some("none"),
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let inherited = list_users(&pool, Some(&account), Some(&user)).await?;
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].allowed_qos.as_deref(), Some("acct-qos"));
+
+        add_user(
+            &mut *pool.acquire().await?,
+            &user,
+            &account,
+            UserUpdate {
+                allowed_qos: Some(Some("user-qos")),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let own = list_users(&pool, Some(&account), Some(&user)).await?;
+        assert_eq!(own[0].allowed_qos.as_deref(), Some("user-qos"));
+
+        add_user(
+            &mut *pool.acquire().await?,
+            &user,
+            &account,
+            UserUpdate {
+                allowed_qos: Some(None),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let cleared = list_users(&pool, Some(&account), Some(&user)).await?;
+        assert_eq!(cleared[0].allowed_qos.as_deref(), Some("acct-qos"));
+
+        sqlx::query("DELETE FROM associations WHERE user_name = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE name = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM accounts WHERE name = $1")
+            .bind(&account)
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
     async fn add_user_never_creates_a_duplicate_association_row() -> anyhow::Result<()> {
         // Repeated add_user calls (what `sacctmgr modify user` now does)
         // must converge on one row, not accumulate duplicates.
@@ -4890,6 +5323,7 @@ mod job_history_tests {
                 nodelist: String::new(),
                 total_gpus: 4,
                 time_limit_secs: Some(1800),
+                alloc_cpus: None,
             },
         )
         .await?;
@@ -4916,6 +5350,7 @@ mod job_history_tests {
                 nodelist: String::new(),
                 total_gpus: 0,
                 time_limit_secs: None,
+                alloc_cpus: None,
             },
         )
         .await?;
@@ -4958,6 +5393,7 @@ mod txn_tests {
         );
         assert_eq!(effective_query_limit(1_000_000), i64::from(MAX_QUERY_LIMIT));
         assert_eq!(effective_query_limit(u32::MAX), i64::from(MAX_QUERY_LIMIT));
+        assert_eq!(effective_query_limit(u32::MAX), 10_000);
     }
 
     async fn test_pool() -> anyhow::Result<PgPool> {

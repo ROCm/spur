@@ -23,7 +23,7 @@ beautifulsoup4==4.15.0
     # via
     #   pydata-sphinx-theme
     #   pyspelling
-bracex==3.0.1
+bracex==3.2.4
     # via wcmatch
 breathe==4.36.0
     # via rocm-docs-core
@@ -217,7 +217,7 @@ smmap==5.0.3
     # via gitdb
 snowballstemmer==3.1.1
     # via sphinx
-soupsieve==2.9.1
+soupsieve==4.0
     # via
     #   beautifulsoup4
     #   pyspelling
@@ -264,7 +264,7 @@ stack-data==0.6.3
     # via ipython
 tabulate==0.10.0
     # via jupyter-cache
-tornado==6.6
+tornado==6.6.1
     # via
     #   ipykernel
     #   jupyter-client
@@ -290,7 +290,7 @@ urllib3==2.8.0
     # via
     #   pygithub
     #   requests
-wcmatch==11.0
+wcmatch==11.2
     # via pyspelling
 wcwidth==0.8.2
     # via prompt-toolkit

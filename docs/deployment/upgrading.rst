@@ -13,6 +13,50 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+Preemption accounting compatibility
+-----------------------------------
+
+The preemption-outcome feature adds a ``preemption_usage`` column to accounting
+job history and PostgreSQL checkpoint, aggregate, and cause tables.
+The accounting service creates these automatically; its database role needs the
+same schema-update permissions as for other migrations. Back up the database
+and controller state before upgrading. Counting starts with the upgrade:
+earlier preemptions are not counted.
+
+Upgrade every controller before relying on preemption totals. Older controllers
+can read the new log and snapshot entries but do not update the counts or hold
+finished jobs for export. While an older controller leads, it can evict a
+finished job whose latest counts were never exported; those counts are lost
+from the ``sreport preemptions`` totals for good, and any of its observations
+still open there are closed as ``ended_other`` / ``unknown``.
+
+**Rollback.** An older controller drops the preemption counts from its next
+snapshot: live totals, open observations, and per-job counts reset, and finished
+jobs held for export can be evicted before their counts reach PostgreSQL. The
+PostgreSQL tables and rollups already written stay in place and are ignored by
+the older controller; upgrading again resumes counting from zero in Raft while
+keeping the existing rollups. A job that lives across the rollback and the
+re-upgrade restarts its counts from zero, and its new counts reach the rollups
+only once they exceed what was already exported for it.
+
+Rollups survive job-history cleanup and fairshare resets. Accounting outages
+keep affected finished jobs in the controller, up to 24 hours past
+``terminal_job_retention_secs``, which can increase controller memory and
+snapshot size. See :ref:`preemption-outcome-export`.
+
+Account QOS allow-list compatibility
+------------------------------------
+
+Account QOS allow-lists (``sacctmgr add/modify account ... qos=``) add an
+``allowed_qos`` column to the ``accounts`` table, created automatically at
+startup. Upgrade every controller before setting one. An older controller
+ignores the field: ``sacctmgr`` reports the account as added or modified, but no
+list is stored.
+
+**Rollback.** An older controller leaves the column in place but does not read
+it. Users who have no ``qos=`` of their own stop inheriting the account's list
+and may again use any QOS. Lists set directly on users are unaffected.
+
 Single-Host: ``spur self-update``
 ---------------------------------
 
@@ -29,7 +73,7 @@ Check whether an update is available:
 
 .. code-block:: text
 
-   update available: 0.3.0 → v0.3.1
+   update available: 0.14.0 → v0.15.0
    Run `spur self-update` to install.
 
 Install the update:
@@ -45,6 +89,11 @@ nightly channel instead of the latest stable release:
 
    spur self-update --nightly
 
+Both aliases accept ``--help`` (or ``-h``) without checking for updates or changing
+files. Unknown options and positional arguments are rejected before an update
+starts. ``spur update`` always means a binary upgrade; use ``spur control update``
+to change a job or node.
+
 The updater downloads the release tarball, verifies it against its published SHA256
 checksum, then replaces each binary atomically: the current binary is renamed to
 ``<name>.spur-old`` as a backup, the new binary is copied into place, and the backups are
@@ -55,7 +104,7 @@ After a successful update the CLI prints:
 
 .. code-block:: text
 
-   Updated spur to v0.3.1
+   Updated spur to v0.15.0
    Note: Restart running daemons (spurctld, spurd, spurauthd) to use the new version.
 
 .. warning::
@@ -120,7 +169,7 @@ Pass ``nightly`` or a pinned ``vX.Y.Z`` to select a specific release, or set
 .. code-block:: bash
 
    curl -fsSL https://raw.githubusercontent.com/ROCm/spur/main/install.sh | bash -s -- nightly
-   curl -fsSL https://raw.githubusercontent.com/ROCm/spur/main/install.sh | bash -s -- v0.3.1
+   curl -fsSL https://raw.githubusercontent.com/ROCm/spur/main/install.sh | bash -s -- v0.15.0
 
 Like ``spur self-update``, ``install.sh`` does not manage systemd units or restart
 daemons. Restart ``spurctld`` and ``spurd`` yourself after re-installing.
@@ -138,7 +187,7 @@ unable to parse a log written by a differently-versioned peer:
 
 .. code-block:: bash
 
-   cargo build --release -p spur-cli -p spurctld -p spurd -p spur-stepd
+   cargo build --release -p spur-cli -p spurctld -p spurd -p spur-stepd -p spurauthd
 
 Binaries roll out by content, not version string: Ansible compares checksums, so an
 unchanged re-run is a near no-op.
@@ -158,7 +207,7 @@ or when a short blip is acceptable:
 
 .. note::
 
-   Spur 0.3.0 has no online Raft membership change. Adding, removing, or reordering a
+   Spur has no online Raft membership change. Adding, removing, or reordering a
    **controller** fails early unless you also pass ``-e spur_wipe_state=true`` (a Raft
    reinit that wipes state). Compute agents are not Raft members, so they can be added or
    removed freely without a wipe.
@@ -193,6 +242,9 @@ The playbook proceeds in order:
    ``spur_in_place_upgrade=true`` changes this step: the node is **never drained and never
    resumed**, so it stays schedulable for the whole swap. See :ref:`upgrading-in-place`.
 4. **Verify.** Submit a real test job to confirm the upgraded cluster schedules work.
+
+Until every controller is upgraded, a node removed with ``spur node remove`` or
+``scontrol delete NodeName=`` may register again; see :ref:`keeping a removed node out <removed-node-keep-out>`.
 
 The rolling upgrade is controlled with these ``-e`` flags:
 
@@ -271,8 +323,9 @@ Two further consequences of not draining:
 - An agent unreachable over SSH is left schedulable and not upgraded. Every other mode still
   drains it, because the drain is a controller-side call that works on a host Ansible cannot
   reach. That is usually desirable — a node whose ``spurd`` is healthy but whose SSH is down
-  should keep taking work — but a genuinely dead node stays schedulable until it crosses its
-  own heartbeat timeout and is marked ``DOWN``.
+  should keep taking work — but a genuinely dead node is flagged not-responding (taking no
+  new work) once its heartbeats go stale, then marked ``DOWN`` once the leader confirms it
+  is unreachable (see :ref:`node-liveness`).
 
 .. note::
 
@@ -305,6 +358,13 @@ appends carrying that variant and **stops replicating** until it is itself upgra
 three-controller cluster that costs quorum. While the leader is still on the old build it
 cannot emit a new variant at all, which is what closes the window.
 
+``Ping``'s advertised ``capabilities`` are the leader's: a follower queries the leader
+before answering, narrowing its own list to whatever the leader also supports, so a
+typed step's capability check reflects whichever controller is actually in charge, not
+whichever one ``srun`` happens to reach. A follower that cannot reach a leader
+advertises none, rather than guessing. Until every controller in the cluster is
+upgraded, avoid the per-GPU options and typed steps these capabilities gate.
+
 Detection is a read-only ``GET`` to each controller's own loopback metrics listener
 (``http://127.0.0.1:6822/metrics/nodes``), which answers ``200`` on the leader and ``503``
 on a follower. It never blocks the upgrade: if no controller answers as leader, or more than
@@ -335,7 +395,7 @@ Follow this order for any cluster upgrade:
    ``spurstepd`` to carry running jobs across instead (see :ref:`upgrading-in-place`).
 4. **Never wipe state during an upgrade.** Keep the default ``spur_wipe_state=false``.
    Wiping resets the Raft job-id counter and destroys accounting history.
-5. **HA membership is fixed at init** in Spur 0.3.0. You can roll new binaries onto the
+5. **HA membership is fixed at init.** You can roll new binaries onto the
    existing controller set freely, but changing *which* hosts are controllers requires
    ``deploy.yml -e spur_wipe_state=true``.
 6. **Only roll forward across an accounting schema migration.** The first upgraded
@@ -389,6 +449,119 @@ Behavior Changes Between Releases
 
 Some releases change how an existing ``spur.conf`` behaves without that file being
 edited. Review these before rolling binaries out.
+
+.. _gpu-cores-upgrade-notes:
+
+Reserved cores per GPU, per-step shares and CPU billing
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **Upgrade every controller and agent before setting** ``restricted_cores_per_gpu``
+  or ``def_cpu_per_gpu``. An older controller ignores them; an older agent does
+  not report which cores sit near each GPU, so the node drains with a
+  ``core-layout:`` reason.
+- **Steps that ask for their own CPU, memory or GPU share** (``srun`` with
+  ``--cpus-per-task``, ``--mem``, ``--gpus`` and the per-GPU forms inside an
+  allocation) are refused on a node whose ``spurd`` predates this release, with
+  "upgrade spurd on <node>". Plain steps still run there. Inside a job, ``srun``
+  resolves to the node agent's own installation first, so on a node whose
+  ``spurd`` is not yet upgraded a job's ``srun`` is the older one: its ``-c``,
+  ``--mem`` and ``--gpus`` steps are refused the same way, and it rejects the
+  per-GPU options and ``--mem-per-cpu`` as unknown. Upgrade the agents before
+  relying on per-step limits. The previous controller forwarded these steps,
+  so the refusal itself is new while versions are mixed.
+- A node whose ``[[nodes]]`` entry sets only ``restricted_cores_per_gpu`` (no
+  spec cores) now has its ``spur`` cgroup root managed too: without a
+  ``cpus =`` cap, ``spurd`` resets any ``cpuset.cpus``/``memory.*`` limits an
+  operator had set on that root by hand, back to unconfined; with a cap that
+  trims CPUs, ``cpuset.cpus`` instead excludes the trimmed CPUs, so a job
+  cannot land on them even with ``[cgroup] required = false``. ``memory.*``
+  stays unconfined either way: ``reserved_memory_mb`` is scheduling-only on a
+  node with no spec cores — it is never written as a root cgroup limit; a job
+  with no memory request of its own is capped per job instead, at the node's
+  schedulable memory (see :ref:`cgroup-upgrade-notes` below).
+- **A job with no memory request of its own is now capped at the node's
+  schedulable memory** instead of running unbounded, matching Slurm. The
+  controller sends the ceiling (``node_memory_ceiling_mb``) on every launch;
+  an older controller sends 0, and the agent falls back to its own detected
+  total memory, so the job is still capped against a controller that
+  predates the field. Set ``constrain_ram_space = false`` to opt back out, as
+  for a job that does set ``--mem``.
+- **A step killed for running out of memory ends** ``OUT_OF_MEMORY``, also when
+  its whole job runs out of memory. An older controller cannot read that state,
+  either from the log or from a snapshot, so follow the leader-last order in
+  :ref:`upgrading-leader-last`. Once an upgraded leader has recorded one, roll
+  forward rather than back.
+- **A step that gives up waiting on ends** ``CANCELLED``, and ``srun``
+  reports it to the controller as exit code ``0`` with ``cancelled`` set. A
+  controller from before this release ignores the new ``cancelled`` field and
+  shows the step ``COMPLETED`` instead (not ``FAILED`` — the reported exit code
+  really is ``0``). This is not only a rollback concern: it also applies to an
+  old controller that has not yet been upgraded, paired with a new ``spur-cli``.
+- **An older** ``sbatch``/``salloc``/``srun`` **always sends** ``-c 1``, so a
+  partition's (or ``[scheduler]``'s) ``def_cpu_per_gpu`` only takes effect for
+  jobs submitted with an upgraded ``spur-cli`` — upgrade ``spur-cli`` on login
+  nodes before relying on it.
+- **An older** ``srun``'s **typed step that hits a busy share fails** instead of
+  waiting and retrying; only an upgraded ``srun`` backs off and retries as
+  described above. An upgraded controller also records that busy step
+  ``CANCELLED`` right away, since it has no way to tell an older client will
+  retry, so the step never sits ``RUNNING`` for a client that already gave up.
+- **A new** ``srun`` **refuses typed steps** (``-c``, ``--mem*``, ``--gpus*``, the
+  per-GPU forms) until the controllers are upgraded; plain steps still run.
+- **A client's** ``CompleteJobStep`` **now only cancels a step or closes a**
+  ``PTY`` **step**; ``srun`` never reports anything else this way. A custom
+  client that reported the exit code of any other step now gets
+  ``InvalidArgument`` instead.
+- **Upgrade the controllers before** ``spur-cli``. An older controller has no
+  per-GPU job fields: it would drop ``--cpus-per-gpu``/``--mem-per-gpu`` and
+  run the job with 1 CPU per task, so an upgraded ``sbatch``/``salloc``/``srun``
+  refuses those options against it.
+- **Combining** ``--mem`` **with** ``--mem-per-cpu`` **or** ``--mem-per-gpu``
+  **is now rejected**, by ``spur-cli`` and, as a backstop, the controller. An
+  older ``sbatch`` that sets both (for example ``#SBATCH --mem`` in the script
+  plus ``--mem-per-cpu`` on the command line) now fails the submission; it
+  previously ran with the per-node value winning.
+- **Inside a step that holds its own GPUs,** ``SPUR_JOB_GPUS`` **keeps the
+  node's GPU ids, and the local, zero-based numbering moved to**
+  ``SPUR_LOCAL_GPUS``. A script that set ``HIP_VISIBLE_DEVICES=$SPUR_JOB_GPUS``
+  to match what such a step's own GPU runtime sees now breaks there; point it
+  at ``SPUR_LOCAL_GPUS`` instead.
+- **CPU-seconds bill allocated CPUs.** Fair-share and ``sreport`` usage for jobs
+  started after the upgrade count the CPUs each job was allocated, so an
+  ``--exclusive`` job bills its whole nodes. The accounting database gains an
+  ``alloc_cpus`` column automatically; jobs recorded before it keep their old
+  ``tasks x cpus-per-task`` charge.
+- ``SPUR_CPUS_ON_NODE``/``SLURM_CPUS_ON_NODE`` **now report the CPUs allocated
+  on the node**, not ``cpus_per_task``. An ``--exclusive -n 4`` job now sees
+  its whole node's CPU count there instead of ``4``.
+- **Controller hooks report allocated CPUs.** ``PrologSlurmctld`` and
+  ``EpilogSlurmctld`` now see ``SLURM_CPUS_ON_NODE`` as the job's allocated CPUs
+  on its fullest node, not ``cpus_per_task`` alone. A plain ``-n4 -c2`` job placed
+  on one node previously reported ``2`` to both hooks; it now reports ``8``
+  (four tasks' worth of CPUs) to both.
+- **Queued GPU jobs wait out a core-layout change only once agents are
+  upgraded.** After a restart that changes spec cores, ``restricted_cores_per_gpu``
+  or a node's GPUs, an upgraded ``spurd`` reports which GPUs' new reserved CPUs
+  are still held by older jobs, and the controller keeps GPU jobs off those GPUs
+  until they free. An older ``spurd`` reports nothing, so such a job can still be
+  refused at launch and requeued, counting toward ``max_batch_requeue``; an
+  older controller ignores the report. Do not change GPUs or layout settings
+  while controllers run mixed versions: replicas agree on each GPU's reserved
+  cores only while those inputs stay unchanged. Rolling controllers back
+  removes per-GPU reservations; see the ``OUT_OF_MEMORY`` note above.
+- **Running jobs keep their CPUs and memory limits across a core-layout change
+  only on upgraded agents.** An older ``spurd`` shrinks the ``spur`` root to the
+  new layout at once, so a running job can lose CPUs it was bound to (it keeps
+  only those still in the new layout) and is throttled under a lowered
+  ``memory.high``. Upgrade every ``spurd`` before changing spec cores,
+  ``reserved_memory_mb``, ``restricted_cores_per_gpu`` or a node's GPUs while
+  jobs run.
+- ``[[devices.gres]]`` ``type`` and ``cores`` **now override what discovery
+  reports** for the devices an entry names, so an existing entry can
+  change a GPU's type on upgrade. Device nodes of an entry that belong to none
+  of the devices it names are dropped with a warning in the ``spurd`` log, and
+  an entry that shares a device node with a discovered or CDI device is
+  dropped.
 
 .. _cgroup-upgrade-notes:
 
@@ -500,6 +673,37 @@ a cgroup-device program is a net-admin program type, so ``CAP_BPF`` alone is not
 An agent without them logs ``device filter not installed`` and runs the job with no
 device isolation, so an unprivileged ``spurd`` behaves as before — unless ``required = true``, which
 turns that degradation into a refused launch.
+
+Job spool folders (``/var/spool/spur/job<id>``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``spurd`` keeps each job's generated scripts and step output in a per-job spool
+folder. When ``spurd`` runs as root, that folder is now owned by root with the job's
+group and mode ``0750``, as Slurm's batch directory is, instead of belonging to the
+job's user. ``spurd`` creates every file in it through an open directory handle and
+replaces an existing file rather than rewriting it in place.
+
+**Effect on jobs:**
+
+* A job can still read its own scripts in the folder, but can no longer create,
+  rename or remove entries there. A script that wrote files next to itself
+  (``$(dirname "$0")``) must write to its work dir or ``$TMPDIR`` instead.
+* ``srun`` steps that ``spurd`` wraps in generated scripts (several tasks per node,
+  ``--label``, ``--mpi=pmix``) keep those scripts in the spool folder, not in a
+  ``.spur_step_<id>`` folder in the work dir. Such steps now also run when root cannot
+  write the work dir, for example on an NFS export with ``root_squash``. A job's
+  containers, its batch job's and any a step builds, see the spool folder mounted
+  read-only at the same path, which is how a step inside one reaches its scripts.
+* A root ``spurd`` no longer falls back to ``$TMPDIR/spur`` when it cannot create the
+  spool folder. The failure drains the node, like any other fault in the spool tree.
+
+A folder created by an older ``spurd`` for a job still running across the upgrade is
+taken over by root the next time the new agent writes to it, so no drain is needed.
+
+**Spool root ownership.** With a root ``spurd``, ``/var/spool/spur`` should be owned by
+root and not writable by group or others; ``spurd`` logs a warning at startup when it is
+not. If ``spurctld`` runs as an unprivileged user on the same node and shares that
+directory, move its state out first; see :ref:`spool root ownership <spool-root-ownership>`.
 
 Reserved step IDs aligned to Slurm
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -745,6 +949,46 @@ change them while that file exists.
    :ref:`gpu-partition-mode-change` for the separate, still-destructive case
    of actually switching a GPU's partition mode.
 
+GPU card nodes in the auto-detected CDI spec
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Discovery now grants a GPU its ``/dev/dri/card<N>`` node only when sysfs links
+that card to the GPU's render node. Older builds guessed ``card<index>`` when no
+link was found, which could name another device's card.
+
+* On upgrade, ``spurd`` rewrites a Spur-owned ``/etc/cdi/amd.json`` (one carrying
+  Spur's ``auto-detected`` annotation) that grants other device nodes than live
+  discovery finds. A spec without that annotation is left alone; regenerate it
+  yourself. Manual edits to a Spur-owned spec are reverted the same way.
+* Jobs running at upgrade keep the device access they started with.
+* With ``[devices] auto_detect = false``, the spec is never rewritten.
+* Rolling ``spurd`` back to an older build brings the guessed card node back.
+
+GPU auto-detection per device kind
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``[devices] auto_detect`` on (the default), ``spurd`` now discovers each
+device kind live unless an on-disk CDI spec supplies devices of that kind, under
+any CDI kind name. Before, any on-disk spec turned live GPU discovery off, so an
+on-disk spec of another device kind no longer hides the node's GPUs. Discovered
+GPUs win over GPUs you configured another way:
+
+* **GRES GPUs on nodes with discovered GPUs.** A ``[[devices.gres]]`` GPU whose
+  ``file`` names a discovered GPU is merged into it instead of being reported
+  as a second GPU. Its ``type`` and ``cores``, where set, replace the
+  discovered ones, so jobs that request the configured type keep matching. The
+  GPU uses the discovered device nodes.
+* **GPU ids on nodes with GRES GPUs and a CDI spec of a non-GPU kind.** Such a node
+  used to keep positional GPU ids; it now discovers its GPUs live and reports
+  PCI-encoded ids. **Drain these nodes before upgrading ``spurd``**, so no
+  running job holds a positional id.
+* **GPU specs under another CDI kind.** A site spec supplying GPUs under a
+  kind other than ``amd.com/gpu`` (for example ``hpc.example.org/gpu``) keeps
+  GPU discovery off, as before: the node reports only the spec's GPUs. ``spurd``
+  now logs a warning that ``auto_detect`` is on but on-disk specs supply that
+  kind. If you describe all of a node's devices yourself, set
+  ``auto_detect = false``.
+
 Bounded controller shutdown (``shutdown_grace_secs``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -764,32 +1008,91 @@ after the flush is lost.
 
 The default suits most sites. Keep it well below ``heartbeat_timeout_secs``: the controller
 answers no heartbeats while it drains, so a grace within about 35 seconds of that timeout
-lets a full drain mark nodes DOWN and fail their jobs. ``0`` restores the unbounded wait,
+lets a full drain flag nodes not-responding and mark operator-managed nodes, which it cannot
+probe, ``DOWN``. ``0`` restores the unbounded wait,
 which can run past that timeout too, and which a repeated ``SIGTERM`` or ``SIGINT`` does not
 end; only ``SIGKILL`` does. ``spurctld`` warns at startup in either case. Keep the grace,
 plus up to 5 seconds for the accounting flush, below ``TimeoutStopSec``. A step that
 finishes during the drain does not end it, so raising the value mostly lengthens the
 restart. A new value takes effect at the next start.
 
+.. _node-liveness-upgrade-notes:
+
+Confirmed node ``DOWN`` and the not-responding flag
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The leader no longer marks a node ``DOWN`` as soon as its heartbeats pass
+``controller.heartbeat_timeout_secs``. It flags the node not-responding (``*`` in ``sinfo``),
+which keeps new work off it, and asks the node's agent directly. See :ref:`node-liveness`.
+
+- **A dead node goes** ``DOWN`` **one pass later.** Its agent must fail to answer on two
+  health passes at least ``controller.health_tick_secs`` apart, so ``NODE_FAIL`` and the
+  requeue of a ``--requeue`` job come about one pass later than before. Nodes managed by the
+  Kubernetes operator are not probed and keep the timeout rule.
+- **A node whose heartbeats cannot reach a controller is no longer marked** ``DOWN``. If its
+  agent answers, it stays up and flagged, keeping its running jobs, until its heartbeats
+  resume. Such an agent often cannot report job completions either, so its finished jobs can
+  stay running. The leader warns about the node every 10 minutes and the new
+  ``spur_nodes_silent_answering`` gauge counts it. ``spur_nodes_not_responding`` counts
+  every node the leader is not hearing, ``DOWN`` ones included, so alert on the new gauge.
+- **A mass silence marks no node** ``DOWN``. The suspects in a pass are the nodes that fail
+  their probe, operator-managed nodes past the heartbeat timeout, and, in a pass with
+  either of those, nodes that have missed a heartbeat. When they exceed
+  ``controller.max_stale_node_fraction`` (default ``0.5``) of the watched nodes, rounded
+  down but never below one node (so a single silent node never trips it), the leader
+  assumes the fault is its own and marks none of them ``DOWN``. A real mass failure then
+  needs ``scontrol update nodename=<nodes> state=down``. Alert on
+  ``spur_nodes_liveness_breaker_tripped``, or set the fraction to ``1`` to turn the check
+  off.
+- **Node state strings can carry the flag.** ``sinfo`` ``%t`` and ``%T`` add a trailing
+  ``*`` (``idle*``, ``down*``), ``scontrol show node`` adds ``+NOT_RESPONDING`` to
+  ``State=``, and ``spur health`` stars the node. A ``DOWN`` node the leader has not heard
+  from since shows as ``down*``, which covers every node marked ``DOWN`` for not responding.
+  Scripts that compare ``sinfo -h -o %t`` to ``down`` or ``idle`` must strip a trailing
+  ``*``.
+- **Mixed versions do not show the flag.** It is a new field in the node reply, so an
+  ``sinfo`` or ``scontrol`` from an earlier release shows no ``*`` or ``+NOT_RESPONDING`` and
+  lacks ``-d``, ``-r``, and ``-t no_respond``. A new client against an older controller
+  shows no ``*`` either, and ``sinfo -d`` and ``-t no_respond`` match no node, because an
+  older controller never sets the flag.
+
+No configuration change is needed. The flag lives only in the leader's memory, so no Raft
+entry is added and rolling back is safe; an older controller ignores
+``max_stale_node_fraction``.
+
 .. _requeued-run-upgrade-notes:
 
 Stopping a requeued job's run on a recovered node
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When a node misses heartbeats, its jobs end ``NODE_FAIL`` and a job submitted
-with ``--requeue`` goes back to the queue, but the job's nodes are not told to
-stop when they go Down. From this release, the controller stops that run when a
+When a node is marked Down after missing heartbeats, its jobs end ``NODE_FAIL``
+and a job submitted with ``--requeue`` goes back to the queue, but the job's
+nodes are not told to stop when they go Down. From this release, the controller stops that run when a
 node heartbeats again, even while the job is still waiting in the queue. Before,
 a node kept the run and its GPUs until the job ended or ran again, and refused
 every job placed on those GPUs in the meantime.
 
 Stopping the run on heartbeat needs both an upgraded controller and an upgraded
 agent on that node, which reports the run it holds; with either side from an
-earlier release, the old behavior stays. An upgraded agent also stops the old
-run's processes, including its ``srun`` steps, when the job is placed back on
-the same node, which an earlier agent could miss for a run without a cgroup
-(``[cgroup] enabled = false``, or ``spurd`` cannot create cgroups, for example
-when not running as root).
+earlier release, the old behavior stays. The recovery hold that keeps a returning
+node ``DOWN`` until it reports a clean job list applies to earlier agents too: one
+that still reports a job the controller ended is held, and drained at the cap if
+that job does not stop. A node drained at the cap is admin-locked, with reason
+``Kill task failed (JobId=...)`` or ``Agent job list unavailable``, and takes no work
+until an operator runs ``scontrol update nodename=<node> state=resume``, so scripts that
+watch ``sinfo -R`` or resume nodes automatically should expect these reasons. Only
+upgraded agents report ``running_jobs_incomplete`` when they cannot list their jobs
+in full, though. An earlier agent sends an empty list when its job map is busy,
+which reads as clean, so its hold can end while an ended run is still going. A job
+entry with run attempt ``0`` (an agent too old to report the run sends ``0`` for every
+job) is judged like any other: it holds the node if the controller ended the job or
+placed it on other nodes. The exception is a job back in the queue: its entry is
+neither stopped (a cancel without an attempt could hit the job's next launch) nor held
+for, so it reads as clean. An upgraded agent also stops the old run's
+processes, including its ``srun`` steps, when the job is placed back on the same node,
+which an earlier agent could miss for a run without a cgroup
+(``[cgroup] enabled = false``, or ``spurd`` cannot create cgroups, for example when not
+running as root).
 
 Before accepting a replacement attempt, the agent fences every older attempt
 it can discover in its tracked sessions, persisted session descriptors, and
@@ -952,6 +1255,254 @@ During a rolling upgrade a controller that predates this release does not hold
 the nodes, so the protection applies only once the leader runs the new build.
 Victim selection also counts nodes that a draining job has already released,
 which changes ordinary preemption as well.
+
+.. _upgrading-partition-resource-limits:
+
+Partition resource limits
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This release adds per-partition resource caps and memory limits (see
+:doc:`/admin-guide/partition-resource-limits`). Existing ``spur.conf`` files
+behave as before: with no limit set, nothing changes, and
+``enforce_part_limits`` keeps its meaning for wall time.
+
+Jobs already running when you upgrade have no recorded partition. Once a cap
+is set, each one is charged to the highest-``priority_tier`` partition it
+requested, which is the partition it ran in unless it listed several.
+
+.. warning::
+
+   **Upgrade every controller replica before you configure any cap or memory
+   knob**, whether in ``spur.conf``, with ``scontrol``, or through the API.
+   An older replica ignores the new fields, so it diverges from the leader:
+
+   - It schedules without the caps if it becomes leader.
+   - It ignores the adjusted request a ``def_mem_*`` or ``max_mem_*`` knob
+     records when a job starts, so its copy of the job keeps the original
+     CPU and memory request.
+   - It cannot load a Raft snapshot holding a job blocked by a cap, whose
+     ``PartitionTresLimit`` pending reason it does not know, either on
+     restart or when the leader sends one to catch it up.
+
+**Rolling back.** Once a cap has blocked a job, a controller from an earlier
+release cannot load the snapshot. To downgrade:
+
+#. Remove every cap and memory knob (``spur.conf`` plus ``scontrol
+   reconfigure``, or ``scontrol update``).
+#. Wait until no job carries the ``PartitionTresLimit`` reason. A job keeps
+   its last pending reason after it ends, so this includes finished jobs:
+   wait until no pending job shows the reason, then at least
+   ``controller.terminal_job_retention_secs`` (default one hour) more, so
+   finished jobs that had it are evicted.
+#. Wait for a new Raft snapshot: on every controller,
+   ``<state_dir>/raft/snapshot.json`` must be newer than the end of the
+   previous step. A snapshot is taken every 5000 Raft log entries, so on a
+   quiet cluster this can take a while; job submissions and completions
+   move it along.
+#. Downgrade the controllers.
+
+.. _upgrading-node-names:
+
+Configured node list (``admission.node_names``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This release adds the optional ``[admission] node_names`` list (see
+:ref:`configured-node-list`). Only ``scontrol reconfigure`` writes its new Raft
+log entry, ``NodeInventoryUpdate``, and only when the list in the edited file
+differs from the saved one, or when no list is saved yet and the file the
+controller started with has one. A removed field counts as no list. Every
+``scontrol reconfigure`` first waits for earlier Raft writes to apply, so on a
+heavily loaded controller it can fail with a timeout; rerun it.
+
+**Upgrade every controller before running scontrol reconfigure with a list.** A
+controller that predates ``NodeInventoryUpdate`` cannot parse it and stops
+replicating until it is upgraded, and it ignores the list in a snapshot. If the
+controllers that predate it are a majority, the entry cannot commit and every
+later write stalls. Adding ``node_names`` to the file during a rolling upgrade is
+safe only until the next ``scontrol reconfigure``, even one made for a partition
+change, so add the field after every controller is upgraded. Restarts and agent
+registrations never write it. A rollback after the entry has been written is not
+supported because older controllers cannot replay it: roll forward.
+
+.. _upgrading-script-placement:
+
+Batch script placement (``script_placement``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This release adds ``sbatch --script-placement`` and the ``[controller]
+script_placement`` default (see :ref:`submit-script-placement`). Until a job asks for
+a placement or a default is set, every job runs its script where it did before,
+whatever release each controller, agent, and client runs. Placement itself adds no
+new Raft entry type: the entries it touches only gain optional fields. The same
+release does add one for batch scripts that run on every node, which ordinary
+multi-node jobs write with no placement configured, so its upgrade order applies to
+every cluster (see :ref:`upgrading-per-node-runs`).
+
+**Upgrade every controller before using a placement**: before setting the
+``[controller]`` default, and before users get an ``sbatch`` that accepts
+``--script-placement``. A controller that predates this release ignores the new
+fields in requests, Raft log entries, and snapshots, and places the script by the
+text scan that ``auto`` uses:
+
+- A job submitted through it loses its placement, even when it only forwards the
+  request to an upgraded leader.
+- If it becomes leader before such a job starts, the script runs where the scan
+  says, so a script whose launcher is hidden in another script runs on every node.
+- If it becomes leader while a ``batch-host`` job runs, it stops the job's other
+  nodes when the script exits only if the script itself calls ``srun``,
+  ``mpirun``, or ``mpiexec``. Otherwise the job stays ``COMPLETING`` for
+  ``scheduler.complete_wait_secs`` (default 300 seconds), then ends ``FAILED``,
+  and those nodes are drained until an administrator resumes them. An
+  ``all-nodes`` job whose script calls ``srun`` has the reverse problem: the first
+  copy to finish stops the others.
+
+Jobs that used a placement during the upgrade can stay affected after it: a
+controller upgraded partway through restarts from the snapshot it wrote before its
+upgrade, which lacks their placement.
+
+**Upgrade agents before relying on a placement.** A node whose ``spurd`` predates
+this release places the script by the text scan. The scheduler keeps a job off such
+nodes when the scan would launch it differently, which only happens for a
+multi-node or ``--mpi=pmix`` job. Such a job waits until enough upgraded nodes are
+free, including any node it names with ``--nodelist``. Every other job still runs
+on any node.
+
+.. _upgrading-k8s-batch-jobs:
+
+Batch jobs and Kubernetes operator nodes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Nodes managed by the Kubernetes operator launch only SpurJobs, so a batch job
+placed on one was refused at launch. The scheduler no longer offers them to batch
+jobs: in a partition that mixes them with native nodes, a batch job runs on the
+native nodes, or waits with a reason when there are too few. ``sbatch`` now
+rejects a ``--nodelist`` that leaves too few native nodes, so scripts that pin
+batch jobs to operator nodes fail at submit; submit that work as a SpurJob instead.
+SpurJobs are unaffected.
+
+.. _upgrading-reservation-partition:
+
+Reservation partitions (``PartitionName=``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``scontrol create ReservationName=... PartitionName=...`` now binds the
+reservation to the partition instead of failing with
+``specify only one of PartitionName= or ReservationName=``
+(see :doc:`/admin-guide/reservations`).
+Existing reservations replay unchanged with no partition.
+
+The CLI refuses a reservation partition unless the controller advertises the
+``reservation-partition`` capability, so an older controller never silently
+creates an unbound reservation. Upgrade every controller replica before
+creating partition-bound reservations: an older replica that applies the create
+drops the partition from its copy.
+
+.. _upgrading-per-node-runs:
+
+Batch scripts that run on every node
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+This release changes how a job ends when its script runs on every node, which
+includes an ``auto`` job whose script does not call ``srun``, ``mpirun``, or
+``mpiexec`` (see :ref:`submit-script-placement`). A copy that exits cleanly now
+leaves the job running, its node still allocated to the job until the job ends,
+and the first copy that fails ends the job with its exit code. When the job ends,
+a step still running on a finished copy's node is stopped, and the job stays
+``COMPLETING`` until it exits. No configuration change is needed.
+
+**Upgrade the leader last.** When a job's script runs on more than one node, each
+copy that exits while the job is still running writes a new Raft log entry,
+``JobCopyExited``. A controller that predates it
+cannot parse the entry and stops replicating until it is upgraded, so the order
+in :ref:`upgrading-leader-last` applies, and a rollback after the entry has been
+written is not supported: roll forward. A Raft snapshot taken while such a job
+has a finished copy's node still allocated, or has had a copy fail, is refused by
+an older controller in the same way, so a follower that needs a snapshot to catch
+up also stays stalled until it is upgraded.
+
+Until the leader runs this release, such a job still ends when its first copy
+exits: it moves to ``COMPLETING``, then after ``scheduler.complete_wait_secs``
+fails and drains the nodes still running a copy. Its outcome is taken from the
+first node alone. Every controller applies these older entries the same way, so
+controllers on different releases never disagree about a job.
+
+Generic device inventory
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Node inventory now lists every allocatable device, of every kind, in
+``ResourceSet.devices`` (``gres_name``, ``device_type``, ``stable_id``,
+``index``, ``topology``, ``numa_node``, ``affinity_cpus``). GPUs are entries with ``gres_name = "gpu"``.
+
+* **Deprecated: ``ResourceSet.gpus``, ``GpuResource`` and ``GpuLinkType``.** The gRPC API still
+  fills the GPU-only ``gpus`` list for this release, so existing clients keep
+  working, but it will be removed in a future release. Read ``devices``.
+  ``GpuResource.peer_gpus`` is now always empty and ``link_type`` always PCIe,
+  whatever the GPUs' real links: an ``XGMI`` node reports PCIe, so treat both as
+  unknown. ``memory_mb`` is derived from the device's VRAM
+  (``topology.vram_bytes``).
+* **Raft log and snapshots.** A controller reads node inventories written by
+  earlier releases, and keeps writing the old ``gpus`` list next to
+  ``devices``, so you can roll back to the previous release.
+* **Agent state files.** An upgraded ``spurd`` reads the
+  ``inventory-baseline.json`` and ``inventory-fences.json`` an earlier release
+  wrote, and writes both in a shape an older ``spurd`` reads, so a rollback
+  keeps withholding repartitioned GPUs.
+* **Node GRES output is aggregated.** ``Gres=`` in ``scontrol show node`` and
+  ``%G`` in ``sinfo`` print one ``name[:type]:count`` entry per name and type:
+  GPUs first in inventory order, then other device kinds by name, then
+  countable pools. ``gpu:mi300x:8`` replaces eight ``gpu:mi300x:1`` entries,
+  and a node with only countable pools no longer shows ``(null)``. Scripts that
+  count entries must read the count.
+* **Exclusive jobs take every device.** An ``--exclusive`` job is allocated
+  every device of every kind on its node, not only the GPUs. A node holding a
+  device id its inventory no longer reports offers no exclusive placement until
+  the job holding it ends.
+* **Kubernetes GPU lines.** On a Kubernetes node with
+  ``spur.amd.com/gpu-memory-mb`` set, ``scontrol show node`` prints one
+  ``GPUDevice=`` line per GPU, with only its type and VRAM known.
+* **Per-GPU CPU placement is carried by every device.** A device's NUMA node
+  and its ``cores=`` CPUs are reported on the generic ``Device`` (gRPC fields
+  ``numa_node`` and ``affinity_cpus``) and still written to the legacy
+  ``GpuResource``, so reserved cores per GPU keep working while controllers and
+  agents of both versions run. Only GPUs reserve cores; NIC-only jobs use the
+  general pool. Set ``restricted_cores_per_gpu`` or ``def_cpu_per_gpu`` only
+  after every controller and agent is upgraded; see
+  :ref:`gpu-cores-upgrade-notes`.
+* **No longer used.** The ``spur.amd.com/gpu-link`` Kubernetes node label and
+  the ``links`` field of ``[[devices.gres]]`` are accepted but have no effect;
+  both only fed ``peer_gpus`` and ``link_type``. The
+  ``spur.amd.com/memory-mb``, ``spur.amd.com/links`` and
+  ``spur.amd.com/link-type`` CDI annotations are still written, so an older
+  agent reads them, but are not read.
+
+Node epilog after a failed launch
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The node ``epilog`` now also runs when a launch fails after the node
+``prolog`` ran but before the job's supervisor started, before the agent
+reports the failure. Before, nothing undid the prolog for such a job, so
+whatever it wrote, such as the exporter label files in
+:doc:`/admin-guide/dme-integration`, stayed on the node. An epilog that
+assumes the job ran, for example one that reads the job's output, now also
+sees jobs that never started. It gets the same environment as the prolog.
+The job's resources on the node stay held until it exits, even if the job is
+cancelled meanwhile; if it fails, they stay held until the controller has
+drained the node, and the node refuses new work until then.
+
+When an ``epilog`` is configured, the agent keeps this obligation in
+``launch-holds/`` under its state directory, from the moment the ``prolog``
+starts. If ``spurd`` restarts before the job's supervisor started or the
+``epilog`` finished, the new agent holds the job's resources again before it
+serves, kills a ``prolog`` or ``epilog`` the old agent left running, and runs
+the ``epilog``, again if it had already started. An interrupted ``epilog``
+therefore can run twice for one job, so it must be safe to repeat. If the
+``epilog`` had already failed, or the job's resources cannot be held again, the
+new agent asks the controller to drain the node instead, and refuses new work
+until it does. The node ``prolog`` now runs in its
+own process group, and sees ``SPUR_HOOK_GROUP_TOKEN`` as the ``epilog`` does.
+
+A launch that fails after the supervisor started, and a supervisor the agent
+loses, still do not run the node ``epilog``.
 
 See Also
 --------

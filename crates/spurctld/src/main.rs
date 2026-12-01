@@ -16,6 +16,7 @@ mod limits_cache;
 mod metrics_proto;
 mod metrics_server;
 mod native_keys;
+mod node_liveness;
 mod pmix_dispatch;
 mod raft;
 mod raft_server;
@@ -24,7 +25,10 @@ mod rpc_middleware;
 mod rpc_stats;
 mod sched_stats;
 mod scheduler_loop;
+mod script_placement;
 mod server;
+mod step_claims;
+mod victim_order;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -240,28 +244,45 @@ async fn main() -> anyhow::Result<()> {
     // Start node health checker (only on leader).
     let health_tick_secs = config.controller.health_tick_secs;
     let hb_timeout = config.controller.effective_heartbeat_timeout_secs();
+    let max_stale_fraction = config.controller.max_stale_node_fraction;
     let health_cluster = cluster.clone();
     let health_raft = raft_handle.clone();
     let leader_since_rx = raft_handle.spawn_leadership_watcher();
     tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(tokio::time::Duration::from_secs(health_tick_secs));
+        // Delay (not Burst) avoids a catch-up burst after a long sweep. It does not
+        // space a node's probes: the strike tracker does, by when each probe ran.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Floored at one tick: health still runs once per tick, so a shorter
         // grace could elapse before the first post-election check runs.
         let grace = cluster::LeadershipGrace::new(std::time::Duration::from_secs(
             hb_timeout.max(health_tick_secs),
         ));
+        let mut liveness = node_liveness::NodeLiveness::new(
+            max_stale_fraction,
+            std::time::Duration::from_secs(health_tick_secs),
+        );
         loop {
             interval.tick().await;
             // Two snapshots: the watcher can lag a just-won election, so the
             // term equality inside `policy` skips the pass rather than trust it.
             let leader_since = *leader_since_rx.borrow();
             let live_term = health_raft.current_term();
-            let Some(mark_down) = grace.policy(leader_since, live_term, std::time::Instant::now())
-            else {
+            let policy = grace.policy(leader_since, live_term, std::time::Instant::now());
+            liveness.observe_term(&health_cluster, policy.as_ref().map(|_| live_term));
+            let Some(mark_down) = policy else {
                 continue;
             };
-            let evicted = health_cluster.check_node_health(hb_timeout, mark_down);
+            let evicted = liveness
+                .sweep(
+                    &health_cluster,
+                    hb_timeout,
+                    mark_down,
+                    &node_liveness::AgentProbe,
+                    || health_raft.leads_term(live_term),
+                )
+                .await;
             for fin in &evicted {
                 if let Some(job) = health_cluster.get_job(fin.job_id) {
                     let c = health_cluster.clone();
@@ -270,7 +291,6 @@ async fn main() -> anyhow::Result<()> {
                     });
                 }
             }
-            health_cluster.complete_evicted_steps(&evicted);
         }
     });
 
@@ -319,7 +339,7 @@ async fn main() -> anyhow::Result<()> {
         raft_handle.clone(),
         rpc_stats.clone(),
         sched_stats.clone(),
-        config.cluster.control_plane_replicas,
+        &config.cluster,
         jwt_key,
         &bearer,
     );
@@ -456,11 +476,20 @@ fn default_config() -> spur_core::config::SlurmConfig {
             allow_groups: Vec::new(),
             deny_accounts: Vec::new(),
             deny_qos: Vec::new(),
+            qos: None,
             allow_qos: Vec::new(),
             priority_tier: 1,
             preempt_mode: String::new(),
             preempt_exempt_time: None,
             grace_time: None,
+            max_tres_per_node: Default::default(),
+            max_cpus_per_node: None,
+            max_mem_per_node: None,
+            max_mem_per_cpu: None,
+            def_mem_per_node: None,
+            def_mem_per_cpu: None,
+            def_mem_per_gpu: None,
+            def_cpu_per_gpu: None,
         }],
         nodes: Vec::new(),
         network: Default::default(),
@@ -485,5 +514,6 @@ fn default_config() -> spur_core::config::SlurmConfig {
         mpi: Default::default(),
         health: Default::default(),
         spurd: Default::default(),
+        salloc: Default::default(),
     }
 }

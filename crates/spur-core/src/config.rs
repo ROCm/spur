@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::partition::{Partition, PartitionState, PreemptType};
+use crate::partition::{Partition, PartitionState, PreemptType, TRES_CPU};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -127,6 +127,19 @@ pub struct SlurmConfig {
     /// direction of `[controller] agent_*`.
     #[serde(default)]
     pub spurd: SpurdConfig,
+
+    /// `salloc` behavior, read by the CLI from the submit host's `spur.conf`.
+    #[serde(default)]
+    pub salloc: SallocConfig,
+}
+
+/// Client-side `salloc` settings.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SallocConfig {
+    /// Start the allocation's shell as an interactive step on its first node
+    /// instead of on the submit host (Slurm `LaunchParameters=use_interactive_step`).
+    #[serde(default)]
+    pub use_interactive_step: bool,
 }
 
 /// Configuration for auto-update checking and self-update.
@@ -252,12 +265,17 @@ pub struct RestApiConfig {
 /// All fields are optional — `None` means no hook is configured for that point.
 /// Paths must be fully qualified; no search path is set for security reasons.
 /// Hook lifecycle and failure semantics match Slurm.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HooksConfig {
     /// Script run on compute nodes before job launch (Slurm `Prolog`).
     pub prolog: Option<String>,
     /// Script run on compute nodes at job termination (Slurm `Epilog`).
     pub epilog: Option<String>,
+    /// Seconds the compute-node `epilog` may run before its process group is
+    /// killed and the node drained. Bounded, unlike Slurm's `PrologEpilogTimeout`,
+    /// because the node is held for the job until the epilog ends.
+    #[serde(default = "default_epilog_timeout_secs")]
+    pub epilog_timeout_secs: u32,
     /// Script run on the controller at job allocation (Slurm `PrologSlurmctld`).
     pub prolog_slurmctld: Option<String>,
     /// Script run on the controller at job termination (Slurm `EpilogSlurmctld`).
@@ -276,6 +294,40 @@ pub struct HooksConfig {
     /// Lua script defining `slurm_job_submit(job_desc, submit_uid)`, run in a
     /// sandbox at submission. Slurm `job_submit/lua` parity. Runs after `job_submit`.
     pub job_submit_lua: Option<String>,
+}
+
+/// Leaves the default `scheduler.complete_wait_secs` above
+/// [`SlurmConfig::complete_wait_floor_secs`] with the other defaults.
+pub fn default_epilog_timeout_secs() -> u32 {
+    120
+}
+
+/// Upper bound for `epilog_timeout_secs`. A node held for longer than a day
+/// for one job's epilog is a hang, not a slow epilog.
+pub const MAX_EPILOG_TIMEOUT_SECS: u32 = 86_400;
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            prolog: None,
+            epilog: None,
+            epilog_timeout_secs: default_epilog_timeout_secs(),
+            prolog_slurmctld: None,
+            epilog_slurmctld: None,
+            task_prolog: None,
+            task_epilog: None,
+            srun_prolog: None,
+            srun_epilog: None,
+            job_submit: None,
+            job_submit_lua: None,
+        }
+    }
+}
+
+impl HooksConfig {
+    pub fn epilog_timeout(&self) -> Duration {
+        Duration::from_secs(u64::from(self.epilog_timeout_secs))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,8 +368,10 @@ pub struct ControllerConfig {
     #[serde(default = "default_raft_listen_addr")]
     pub raft_listen_addr: String,
 
-    /// Seconds without a heartbeat before a node is marked Down.
-    /// Defaults to 90 when absent.
+    /// Seconds without a heartbeat before the leader checks on a node. A node
+    /// whose agent still answers is kept; one that fails two checks a health
+    /// pass apart is marked Down. Defaults to 90 when absent. Also the
+    /// shortest recovery hold before a node still reporting ended jobs is drained.
     #[serde(default)]
     pub heartbeat_timeout_secs: Option<u64>,
 
@@ -325,6 +379,14 @@ pub struct ControllerConfig {
     /// `[controller] health_tick_secs` (default: 30).
     #[serde(default = "default_health_tick_secs")]
     pub health_tick_secs: u64,
+
+    /// Largest fraction of watched nodes that may be suspect in one health pass
+    /// before the leader suspects its own connectivity and marks none Down
+    /// (default: 0.5; 1.0 disables the check). Suspects fail a liveness probe or
+    /// are operator-managed past the timeout; nodes that only missed a heartbeat
+    /// count only in a pass with one of those.
+    #[serde(default = "default_max_stale_node_fraction")]
+    pub max_stale_node_fraction: f64,
 
     /// Maximum automatic requeues (excluding preemption) before a job is held
     /// with `JobHoldMaxRequeue`. Configured in TOML as `[controller] max_batch_requeue` (default: 5).
@@ -361,7 +423,7 @@ pub struct ControllerConfig {
     pub dispatch_reject_cooldown_secs: u64,
 
     /// Ceiling on a single launch or allocation-register RPC to an agent (default 300, 0 disables).
-    /// Must exceed the slowest node prolog, which runs inside the launch call.
+    /// Must exceed the slowest node prolog plus the epilog bound; both can run in the launch call.
     #[serde(default = "default_dispatch_timeout_secs")]
     pub dispatch_timeout_secs: u64,
 
@@ -383,6 +445,11 @@ pub struct ControllerConfig {
     /// waits indefinitely). An `srun` step holds its RPC open for the step's whole runtime.
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
+
+    /// Where a batch script runs when its job does not say (default `auto`). Read at
+    /// dispatch, so a reconfigure applies to every job that has not started yet.
+    #[serde(default)]
+    pub script_placement: crate::script_placement::ScriptPlacement,
 }
 
 fn default_max_batch_requeue() -> u32 {
@@ -391,6 +458,10 @@ fn default_max_batch_requeue() -> u32 {
 
 fn default_health_tick_secs() -> u64 {
     30
+}
+
+fn default_max_stale_node_fraction() -> f64 {
+    0.5
 }
 
 fn default_terminal_job_retention_secs() -> u64 {
@@ -495,6 +566,7 @@ impl Default for ControllerConfig {
             raft_listen_addr: "[::]:6821".into(),
             heartbeat_timeout_secs: None,
             health_tick_secs: default_health_tick_secs(),
+            max_stale_node_fraction: default_max_stale_node_fraction(),
             max_batch_requeue: default_max_batch_requeue(),
             max_launch_backoff_secs: default_max_launch_backoff_secs(),
             hold_on_prolog_fail: default_hold_on_prolog_fail(),
@@ -505,6 +577,7 @@ impl Default for ControllerConfig {
             agent_keepalive_interval_secs: default_agent_keepalive_interval_secs(),
             agent_keepalive_timeout_secs: default_agent_keepalive_timeout_secs(),
             shutdown_grace_secs: default_shutdown_grace_secs(),
+            script_placement: Default::default(),
         }
     }
 }
@@ -516,14 +589,16 @@ impl ControllerConfig {
     }
 
     /// A warning when a shutdown drain can outlast agent heartbeats: the draining controller
-    /// answers none, yet keeps checking node health, so it marks nodes DOWN and fails their jobs.
+    /// answers none, yet keeps checking node health, so it flags nodes not responding and can
+    /// mark operator-managed nodes, which it cannot probe, DOWN.
     pub fn shutdown_grace_warning(&self) -> Option<String> {
         let timeout = self.effective_heartbeat_timeout_secs();
         if self.shutdown_grace_secs == 0 {
             return Some(format!(
                 "[controller] shutdown_grace_secs = 0 lets a shutdown drain outlast \
                  heartbeat_timeout_secs ({timeout}s); the draining controller answers no \
-                 heartbeats, so it would mark nodes DOWN and fail their jobs"
+                 heartbeats, so it would flag nodes not responding and could mark \
+                 operator-managed nodes DOWN"
             ));
         }
         // A node's last heartbeat can be one interval old at the signal, and the flush follows.
@@ -534,7 +609,7 @@ impl ControllerConfig {
         Some(format!(
             "[controller] shutdown_grace_secs ({}s) is within {margin}s of heartbeat_timeout_secs \
              ({timeout}s); the draining controller answers no heartbeats, so a full drain would \
-             mark nodes DOWN and fail their jobs",
+             flag nodes not responding and could mark operator-managed nodes DOWN",
             self.shutdown_grace_secs
         ))
     }
@@ -623,8 +698,8 @@ impl Default for AccountingConfig {
     }
 }
 
-/// Submit-time enforcement of partition wall-time (Slurm `EnforcePartLimits`):
-/// `No` admits over-limit jobs to pend, `All` needs all fit, `Any` needs one.
+/// Slurm `EnforcePartLimits` for limits a partition could never meet: `No` lets such jobs
+/// pend, `All`/`Any` need all/one requested partition to fit. Load alone never rejects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum EnforcePartLimits {
@@ -716,6 +791,9 @@ pub struct SchedulerConfig {
     /// `PreemptExemptTime`.
     #[serde(default)]
     pub preempt_exempt_time: u32,
+    /// Keys ranking equal-QOS-priority victims, in precedence order; `[]` leaves node-name order.
+    #[serde(default = "default_preempt_victim_order")]
+    pub preempt_victim_order: Vec<crate::partition::VictimOrderKey>,
     /// Master switch for idle-fill scheduling. `false` (default) means no
     /// behavior change anywhere: an over-quota job never borrows spare capacity.
     #[serde(default)]
@@ -746,6 +824,10 @@ pub struct SchedulerConfig {
     /// Valid: "none" (default), "daily", "weekly", "monthly", "quarterly", "yearly".
     #[serde(default)]
     pub usage_reset_period: UsageResetPeriod,
+    /// CPUs per GPU for GPU jobs that set neither `-c` nor `--cpus-per-gpu`,
+    /// when their partition sets none.
+    #[serde(default)]
+    pub def_cpu_per_gpu: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -915,6 +997,9 @@ fn default_max_user_priority() -> u32 {
 fn default_idle_fill_exempt_secs() -> u32 {
     60
 }
+fn default_preempt_victim_order() -> Vec<crate::partition::VictimOrderKey> {
+    crate::partition::DEFAULT_VICTIM_ORDER.to_vec()
+}
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -933,12 +1018,14 @@ impl Default for SchedulerConfig {
             max_user_priority: default_max_user_priority(),
             preempt_type: PreemptType::None,
             preempt_exempt_time: 0,
+            preempt_victim_order: default_preempt_victim_order(),
             idle_fill_enabled: false,
             idle_fill_exempt_secs: default_idle_fill_exempt_secs(),
             idle_fill_max_borrow_factor: 0.0,
             idle_fill_max_cluster_fraction: 0.0,
             tres_billing_weights: String::new(),
             usage_reset_period: UsageResetPeriod::None,
+            def_cpu_per_gpu: None,
         }
     }
 }
@@ -1231,6 +1318,10 @@ pub struct PartitionConfig {
     pub deny_qos: Vec<String>,
     #[serde(default)]
     pub allow_qos: Vec<String>,
+    /// Partition QOS: its limits (e.g. `MaxTRESPU`) bound every job in the
+    /// partition, whatever its account or job QOS.
+    #[serde(default)]
+    pub qos: Option<String>,
     #[serde(default)]
     pub priority_tier: u32,
     #[serde(default)]
@@ -1245,6 +1336,84 @@ pub struct PartitionConfig {
     /// partitions the job runs in applies. `None` means unset.
     #[serde(default)]
     pub grace_time: Option<u32>,
+    /// Cumulative per-node cap on this partition's jobs, keyed by TRES
+    /// (`cpu`, `mem` in MiB, `gres/gpu`, `gres/gpu:<type>`).
+    #[serde(default)]
+    pub max_tres_per_node: BTreeMap<String, u64>,
+    /// Slurm `MaxCPUsPerNode`: shorthand for `max_tres_per_node.cpu`.
+    #[serde(default)]
+    pub max_cpus_per_node: Option<u32>,
+    /// Per-job memory policy (MiB), Slurm `MaxMemPerNode`/`MaxMemPerCPU`/
+    /// `DefMemPer*`. At most one `max_mem_*` and one `def_mem_*` may be set.
+    #[serde(default)]
+    pub max_mem_per_node: Option<u64>,
+    #[serde(default)]
+    pub max_mem_per_cpu: Option<u64>,
+    #[serde(default)]
+    pub def_mem_per_node: Option<u64>,
+    #[serde(default)]
+    pub def_mem_per_cpu: Option<u64>,
+    #[serde(default)]
+    pub def_mem_per_gpu: Option<u64>,
+    /// CPUs per GPU for GPU jobs that set neither `-c` nor `--cpus-per-gpu`.
+    #[serde(default)]
+    pub def_cpu_per_gpu: Option<u32>,
+}
+
+impl PartitionConfig {
+    /// The partition QOS change a reconfigure applies: an absent key keeps the
+    /// runtime value, so a QOS set with `scontrol update` is not silently lifted,
+    /// and `qos = ""` clears it.
+    pub fn qos_update(&self) -> Option<Option<String>> {
+        self.qos
+            .as_ref()
+            .map(|q| Some(q.clone()).filter(|q| !q.is_empty()))
+    }
+
+    /// The per-node cap map with the `max_cpus_per_node` alias folded into
+    /// the `cpu` key. [`SlurmConfig::validate`] rejects setting both.
+    pub fn effective_max_tres_per_node(&self) -> BTreeMap<String, u64> {
+        let mut caps = self.max_tres_per_node.clone();
+        if let Some(cpus) = self.max_cpus_per_node {
+            caps.entry(TRES_CPU.to_string()).or_insert(u64::from(cpus));
+        }
+        caps
+    }
+
+    fn validate_cpu_cap_alias(&self) -> Result<(), ConfigError> {
+        // Two spellings of one cap would leave the effective value to a
+        // precedence rule an operator cannot see, so require exactly one.
+        let (Some(alias), Some(cpu)) =
+            (self.max_cpus_per_node, self.max_tres_per_node.get(TRES_CPU))
+        else {
+            return Ok(());
+        };
+        Err(ConfigError::InvalidValue {
+            field: format!("partitions.{}.max_cpus_per_node", self.name),
+            value: format!("{alias} conflicts with max_tres_per_node.cpu = {cpu} (set only one)"),
+        })
+    }
+
+    /// `scontrol` and the API read 0 as "unset", so a 0 here would mean
+    /// something else once fed back through them.
+    fn validate_nonzero_limit_knobs(&self) -> Result<(), ConfigError> {
+        let knobs = [
+            ("max_cpus_per_node", self.max_cpus_per_node.map(u64::from)),
+            ("max_mem_per_node", self.max_mem_per_node),
+            ("max_mem_per_cpu", self.max_mem_per_cpu),
+            ("def_mem_per_node", self.def_mem_per_node),
+            ("def_mem_per_cpu", self.def_mem_per_cpu),
+            ("def_mem_per_gpu", self.def_mem_per_gpu),
+            ("def_cpu_per_gpu", self.def_cpu_per_gpu.map(u64::from)),
+        ];
+        let Some((knob, _)) = knobs.into_iter().find(|(_, value)| *value == Some(0)) else {
+            return Ok(());
+        };
+        Err(ConfigError::InvalidValue {
+            field: format!("partitions.{}.{knob}", self.name),
+            value: "0 (omit the key for no limit; to forbid a resource, set it to 0 in max_tres_per_node)".into(),
+        })
+    }
 }
 
 fn default_partition_state() -> String {
@@ -1289,6 +1458,10 @@ pub struct NodeConfig {
     /// Unlike Slurm's `CpuSpecList`, these are OS IDs, not abstract IDs.
     #[serde(default)]
     pub cpu_spec_list: Option<String>,
+    /// Cores reserved next to each GPU for jobs holding that GPU (Slurm
+    /// `RestrictedCoresPerGPU`). Restart-only, like the spec settings.
+    #[serde(default)]
+    pub restricted_cores_per_gpu: Option<u32>,
     /// Keep spurd's threads off the spec CPUs (Slurm `SlurmdOffSpec`, inverted
     /// default). Supervisors inherit the mask in effect when they are started.
     #[serde(default = "default_true_fn")]
@@ -1779,12 +1952,72 @@ pub struct DevicesGresEntry {
 pub struct AdmissionConfig {
     #[serde(default)]
     pub mode: AdmissionMode,
+    /// The nodes allowed in the cluster; once saved, only `scontrol reconfigure` changes or clears it.
+    #[serde(default)]
+    pub node_names: Option<Vec<String>>,
+}
+
+/// Expanded `admission.node_names`; once saved through Raft it outlives controller restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NodeInventory {
+    #[serde(default)]
+    pub names: Option<BTreeSet<String>>,
+}
+
+impl NodeInventory {
+    pub fn excludes(&self, name: &str) -> bool {
+        self.names
+            .as_ref()
+            .is_some_and(|names| !names.contains(name))
+    }
+}
+
+impl AdmissionConfig {
+    pub fn node_inventory(&self) -> Result<NodeInventory, ConfigError> {
+        let Some(patterns) = &self.node_names else {
+            return Ok(NodeInventory::default());
+        };
+        let invalid = |value: String| ConfigError::InvalidValue {
+            field: "admission.node_names".into(),
+            value,
+        };
+        let mut names = BTreeSet::new();
+        let mut expanded_total = 0usize;
+        for pattern in patterns {
+            let expanded = crate::hostlist::expand_bounded(pattern, 100_000, 255)
+                .map_err(|error| invalid(error.to_string()))?;
+            // Repeated wide patterns stay under the distinct-name cap but would still cost time.
+            expanded_total += expanded.len();
+            if expanded_total > 1_000_000 {
+                return Err(invalid("more than 1000000 expanded node names".into()));
+            }
+            if expanded.is_empty() {
+                return Err(invalid(
+                    "empty entries are not node names; use [] to allow no nodes".into(),
+                ));
+            }
+            for name in expanded {
+                if !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    return Err(invalid(format!("invalid node name: {name}")));
+                }
+                names.insert(name);
+                if names.len() > 100_000 {
+                    return Err(invalid("more than 100000 node names".into()));
+                }
+            }
+        }
+        Ok(NodeInventory { names: Some(names) })
+    }
 }
 
 impl Default for AdmissionConfig {
     fn default() -> Self {
         Self {
             mode: AdmissionMode::Open,
+            node_names: None,
         }
     }
 }
@@ -2195,6 +2428,16 @@ pub const DEFAULT_CONTROLLER_RPC_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_CONTROLLER_FAILOVER_COOLDOWN_SECS: u64 = 60;
 pub const DEFAULT_NATIVE_MINT_TIMEOUT_SECS: u64 = 5;
 
+/// Bounds spur-cli's `Ping` used only to check a capability before refusing a request — not
+/// worth the user's full patience if the controller is wedged.
+pub const CAPABILITY_PING_TIMEOUT_SECS: u64 = 5;
+
+/// Bounds a follower controller's internal `Ping` to the leader for a capability lookup only.
+pub const LEADER_CAPABILITY_PROBE_TIMEOUT_SECS: u64 = 2;
+
+// The follower must answer (even with an empty list) before the CLI's own ping above gives up.
+const _: () = assert!(LEADER_CAPABILITY_PROBE_TIMEOUT_SECS < CAPABILITY_PING_TIMEOUT_SECS);
+
 /// A fast local Unix-socket round trip, not a network RPC — tighter than
 /// `MAX_LAUNCH_BACKOFF_SECS` on purpose so a misconfigured value can't reopen the
 /// worker-thread-starvation hang this timeout exists to close.
@@ -2280,14 +2523,46 @@ pub struct CgroupLimits {
 impl CgroupConfig {
     /// `(memory.max, memory.high, memory.swap.max)` as Slurm's cgroup/v2 plugin
     /// computes them. Swap-without-RAM: the RAM ceiling becomes the RAM+swap total.
-    fn memory_limits(&self, memory_mb: u64) -> (Option<u64>, Option<u64>, Option<u64>) {
-        // A job with no memory budget gets no ceiling at all. Bounding swap on
-        // its own here would forbid swap while RAM stayed unlimited.
-        if memory_mb == 0 || !(self.constrain_ram_space || self.constrain_swap) {
+    ///
+    /// A job with no budget of its own (`memory_mb == 0`) but a known node
+    /// ceiling (`ceiling_mb > 0`) is capped at the ceiling instead: `memory.max`
+    /// and `memory.high` both land on it, with no `AllowedRAMSpace%` scaling —
+    /// matching Slurm's `task_cgroup_memory.c` for a job with no `--mem`. Swap
+    /// is still sized from it like an explicit budget.
+    fn memory_limits(
+        &self,
+        memory_mb: u64,
+        ceiling_mb: u64,
+    ) -> (Option<u64>, Option<u64>, Option<u64>) {
+        if !(self.constrain_ram_space || self.constrain_swap) {
             return (None, None, None);
         }
-        let memory_bytes = memory_mb.saturating_mul(1024 * 1024);
         let min_ram_bytes = self.min_ram_mb.saturating_mul(1024 * 1024);
+
+        if memory_mb == 0 {
+            // No budget and no known ceiling: leave the job unbounded, as today.
+            if ceiling_mb == 0 {
+                return (None, None, None);
+            }
+            let ceiling_bytes = ceiling_mb.saturating_mul(1024 * 1024);
+            let hard = ceiling_bytes.max(min_ram_bytes);
+            let combined = hard.saturating_add(
+                ceiling_bytes.saturating_mul(self.allowed_swap_percent as u64) / 100,
+            );
+            let memory_max = if self.constrain_ram_space {
+                hard
+            } else {
+                combined
+            };
+            let swap_max = if self.constrain_swap {
+                Some(combined.saturating_sub(memory_max))
+            } else {
+                None
+            };
+            return (Some(memory_max), Some(hard), swap_max);
+        }
+
+        let memory_bytes = memory_mb.saturating_mul(1024 * 1024);
 
         // The percentage only exists to build the ceilings from, so it reverts
         // to 100% when RAM itself is unconstrained.
@@ -2317,14 +2592,23 @@ impl CgroupConfig {
         (Some(memory_max), Some(soft), swap_max)
     }
 
-    /// Limits for a job budgeted `cpus`/`memory_mb` on `cpu_ids`. `None` when
-    /// disabled — the only place `enabled` is read, so it cannot be half-applied.
-    pub fn limits_for(&self, cpus: u32, memory_mb: u64, cpu_ids: &[u32]) -> Option<CgroupLimits> {
+    /// Limits for a job budgeted `cpus`/`memory_mb` on `cpu_ids`. `ceiling_mb` is
+    /// the node's schedulable memory, applied only when `memory_mb` is 0 (no
+    /// request of its own); 0 means no ceiling is known. `None` when disabled —
+    /// the only place `enabled` is read, so it cannot be half-applied.
+    pub fn limits_for(
+        &self,
+        cpus: u32,
+        memory_mb: u64,
+        ceiling_mb: u64,
+        cpu_ids: &[u32],
+    ) -> Option<CgroupLimits> {
         if !self.enabled {
             return None;
         }
         let cpus = cpus.max(1);
-        let (memory_max_bytes, memory_high_bytes, swap_max_bytes) = self.memory_limits(memory_mb);
+        let (memory_max_bytes, memory_high_bytes, swap_max_bytes) =
+            self.memory_limits(memory_mb, ceiling_mb);
         let cpu_quota_us = if self.cpu_quota {
             Some(cpus as u64 * CPU_PERIOD_US)
         } else {
@@ -2364,15 +2648,17 @@ impl SlurmConfig {
         Ok(config)
     }
 
-    /// Seconds a node can need after SIGTERM before it reports completion:
-    /// the longer kill wait, then the cgroup cleanup spurd waits out first.
+    /// Seconds a node can need after SIGTERM before it reports completion: the
+    /// longer kill wait, the cgroup cleanup, then the bounded node epilog.
     /// `scheduler.complete_wait_secs` should exceed this.
     pub fn complete_wait_floor_secs(&self) -> u32 {
-        // Counted even when `cgroup.enabled` is false: nodes read their own
-        // config, so the controller's flag says nothing about theirs.
+        // Counted even when cgroups are disabled or no epilog is set here:
+        // nodes read their own config, so the controller's says nothing about theirs.
+        let epilog_ceiling = crate::hooks::bounded_hook_ceiling(self.hooks.epilog_timeout());
         self.scheduler
             .longest_effective_kill_wait_secs()
             .saturating_add(self.cgroup.cleanup_timeout_secs)
+            .saturating_add(u32::try_from(epilog_ceiling.as_secs()).unwrap_or(u32::MAX))
     }
 
     /// Whether `scheduler.complete_wait_secs` would drain healthy nodes that
@@ -2423,12 +2709,22 @@ impl SlurmConfig {
                 value: "0 (must be at least 1)".into(),
             });
         }
-        // Zero makes every heartbeat instantly stale, so the first health pass
-        // past the grace window marks every registered node Down.
+        // Zero makes every heartbeat instantly stale, so every node would be
+        // flagged not responding and take no new work.
         if self.controller.heartbeat_timeout_secs == Some(0) {
             return Err(ConfigError::InvalidValue {
                 field: "controller.heartbeat_timeout_secs".into(),
                 value: "0 (must be at least 1)".into(),
+            });
+        }
+        // Phrased as a positive range test so NaN, which fails every
+        // comparison, is rejected along with values outside (0, 1].
+        let fraction = self.controller.max_stale_node_fraction;
+        let fraction_in_range = fraction > 0.0 && fraction <= 1.0;
+        if !fraction_in_range {
+            return Err(ConfigError::InvalidValue {
+                field: "controller.max_stale_node_fraction".into(),
+                value: format!("{fraction} (must be greater than 0 and at most 1)"),
             });
         }
         // Zero would clamp every launch-failure hold to zero, restoring the tight
@@ -2466,6 +2762,18 @@ impl SlurmConfig {
                 ),
             });
         }
+        // Zero would kill the epilog the instant it starts, draining every node
+        // after every job. Past a day the node is stuck, not waiting out a
+        // slow epilog.
+        if !(1..=MAX_EPILOG_TIMEOUT_SECS).contains(&self.hooks.epilog_timeout_secs) {
+            return Err(ConfigError::InvalidValue {
+                field: "hooks.epilog_timeout_secs".into(),
+                value: format!(
+                    "{} (must be between 1 and {})",
+                    self.hooks.epilog_timeout_secs, MAX_EPILOG_TIMEOUT_SECS
+                ),
+            });
+        }
         for pc in &self.partitions {
             crate::partition::parse_preempt_mode(&pc.preempt_mode).map_err(|value| {
                 ConfigError::InvalidValue {
@@ -2473,6 +2781,22 @@ impl SlurmConfig {
                     value,
                 }
             })?;
+            pc.validate_cpu_cap_alias()?;
+            pc.validate_nonzero_limit_knobs()?;
+        }
+        if self.scheduler.def_cpu_per_gpu == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "scheduler.def_cpu_per_gpu".into(),
+                value: "0 (omit the key for no default)".into(),
+            });
+        }
+        for partition in self.build_partitions() {
+            partition
+                .validate_resource_limits()
+                .map_err(|value| ConfigError::InvalidValue {
+                    field: format!("partitions.{}", partition.name),
+                    value,
+                })?;
         }
         // Keepalive detection is interval + timeout, so an hour-long interval silently disables
         // the liveness this exists to provide.
@@ -2652,6 +2976,18 @@ impl SlurmConfig {
                     "{inactive} (0 disables reaping; otherwise must be >= {})",
                     2 * KEEPALIVE_INTERVAL_SECS
                 ),
+            });
+        }
+        // A repeated key would be silently redundant in a precedence list.
+        let order = &self.scheduler.preempt_victim_order;
+        if let Some(dup) = order
+            .iter()
+            .enumerate()
+            .find_map(|(i, key)| order[..i].contains(key).then_some(key))
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "scheduler.preempt_victim_order".into(),
+                value: format!("{} listed more than once", dup.name()),
             });
         }
         // `plugin` used to be parsed and never read, so an operator could set "munge" (or a typo)
@@ -2928,6 +3264,16 @@ impl SlurmConfig {
                         .into(),
                 });
             }
+            // A job's own cpuset is what keeps it off other GPUs' reserved
+            // cores; without it the reservation would be accounting only.
+            if nc.restricted_cores_per_gpu.is_some_and(|r| r > 0)
+                && !(self.cgroup.enabled && self.cgroup.constrain_cores)
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("nodes.{}.restricted_cores_per_gpu", nc.names),
+                    value: "requires [cgroup] enabled = true and constrain_cores = true".into(),
+                });
+            }
             if let Some(list) = &nc.cpu_spec_list {
                 if let Err(e) = crate::cpu_topology::parse_cpu_list(list) {
                     return Err(ConfigError::InvalidValue {
@@ -2966,11 +3312,19 @@ impl SlurmConfig {
                 deny_accounts: pc.deny_accounts.clone(),
                 deny_qos: pc.deny_qos.clone(),
                 allow_qos: pc.allow_qos.clone(),
+                qos: pc.qos.clone().filter(|q| !q.is_empty()),
                 priority_tier: pc.priority_tier,
                 preempt_mode: crate::partition::parse_preempt_mode(&pc.preempt_mode)
                     .unwrap_or(None),
                 preempt_exempt_time: pc.preempt_exempt_time,
                 grace_time: pc.grace_time,
+                max_tres_per_node: pc.effective_max_tres_per_node(),
+                max_mem_per_node: pc.max_mem_per_node,
+                max_mem_per_cpu: pc.max_mem_per_cpu,
+                def_mem_per_node: pc.def_mem_per_node,
+                def_mem_per_cpu: pc.def_mem_per_cpu,
+                def_mem_per_gpu: pc.def_mem_per_gpu,
+                def_cpu_per_gpu: pc.def_cpu_per_gpu,
                 ..Default::default()
             })
             .collect()
@@ -3192,6 +3546,63 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn node_inventory_is_opt_in_and_expands_hostlists() {
+        let old: super::AdmissionConfig = serde_json::from_str(r#"{"mode":"open"}"#).unwrap();
+        assert_eq!(old.node_inventory().unwrap().names, None);
+        let config = super::SlurmConfig::load_from_str(
+            r#"
+cluster_name = "test"
+[admission]
+node_names = ["n[01-02]", "n01", "service-a"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.admission.node_inventory().unwrap().names.unwrap(),
+            ["n01", "n02", "service-a"]
+                .map(String::from)
+                .into_iter()
+                .collect()
+        );
+        let empty = super::SlurmConfig::load_from_str(
+            "cluster_name = 'test'\n[admission]\nnode_names = []",
+        )
+        .unwrap();
+        assert_eq!(
+            empty.admission.node_inventory().unwrap().names,
+            Some(Default::default())
+        );
+    }
+
+    #[test]
+    fn node_inventory_rejects_invalid_and_unbounded_names() {
+        for names in [
+            r#"["n[2-1]"]"#,
+            r#"[""]"#,
+            r#"["node*"]"#,
+            r#"["n[1-100001]"]"#,
+            r#"["a[1-60000]", "b[1-60000]"]"#,
+            format!("[{}]", ["'n[1-90000]'"; 12].join(",")).as_str(),
+        ] {
+            let input = format!("cluster_name = 'test'\n[admission]\nnode_names = {names}");
+            // Only the controller expands the list, so other readers of a shared file still load it.
+            let config = super::SlurmConfig::load_from_str(&input).unwrap();
+            assert!(config.admission.node_inventory().is_err(), "{names}");
+        }
+        let error = super::SlurmConfig::load_from_str(
+            "cluster_name = 'test'\n[admission]\nnode_names = ['a[1-60000]', 'b[1-60000]']",
+        )
+        .unwrap()
+        .admission
+        .node_inventory()
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("more than 100000 node names"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn cgroup_cleanup_timeout_preserves_old_configs_and_accepts_overrides() {
         let old: CgroupConfig = toml::from_str("enabled = true\nrequired = false\n").unwrap();
         assert_eq!(old.cleanup_timeout_secs, 60);
@@ -3200,6 +3611,42 @@ mod tests {
                 toml::from_str(&format!("cleanup_timeout_secs = {seconds}\n")).unwrap();
             assert_eq!(config.cleanup_timeout_secs, seconds);
         }
+    }
+
+    #[test]
+    fn epilog_timeout_defaults_for_old_configs_and_accepts_overrides() {
+        let old: HooksConfig = toml::from_str("epilog = \"/etc/spur/epilog.sh\"\n").unwrap();
+        assert_eq!(old.epilog_timeout_secs, default_epilog_timeout_secs());
+        assert_eq!(
+            HooksConfig::default().epilog_timeout(),
+            Duration::from_secs(120)
+        );
+        let configured: HooksConfig = toml::from_str("epilog_timeout_secs = 45\n").unwrap();
+        assert_eq!(configured.epilog_timeout(), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn hooks_config_rejects_an_unusable_epilog_timeout() {
+        for seconds in [0, MAX_EPILOG_TIMEOUT_SECS + 1] {
+            let toml =
+                format!("cluster_name = \"test\"\n[hooks]\nepilog_timeout_secs = {seconds}\n");
+            let err = SlurmConfig::load_from_str(&toml).unwrap_err();
+            assert!(
+                err.to_string().contains("hooks.epilog_timeout_secs"),
+                "unexpected error for {seconds}: {err}"
+            );
+        }
+        let toml = format!(
+            "cluster_name = \"test\"\n[hooks]\nepilog_timeout_secs = {MAX_EPILOG_TIMEOUT_SECS}\n"
+        );
+        assert_eq!(
+            SlurmConfig::load_from_str(&toml)
+                .unwrap()
+                .hooks
+                .epilog_timeout_secs,
+            MAX_EPILOG_TIMEOUT_SECS,
+            "the bound itself must be accepted"
+        );
     }
 
     #[test]
@@ -3267,6 +3714,30 @@ mod tests {
         .unwrap_err();
         let msg = error.to_string();
         assert!(msg.contains("cgroup"), "{msg}");
+    }
+
+    #[test]
+    fn restricted_cores_per_gpu_requires_constrained_cgroups() {
+        let node = "[[nodes]]\nnames = \"n1\"\nrestricted_cores_per_gpu = 16\n";
+        for cgroup in ["constrain_cores = false", "enabled = false"] {
+            let error = SlurmConfig::load_from_str(&format!(
+                "cluster_name = \"test\"\n[cgroup]\n{cgroup}\n{node}"
+            ))
+            .unwrap_err();
+            let msg = error.to_string();
+            assert!(msg.contains("restricted_cores_per_gpu"), "{cgroup}: {msg}");
+        }
+        let config =
+            SlurmConfig::load_from_str(&format!("cluster_name = \"test\"\n{node}")).unwrap();
+        assert_eq!(config.nodes[0].restricted_cores_per_gpu, Some(16));
+    }
+
+    #[test]
+    fn spec_only_node_accepts_unconstrained_cores() {
+        SlurmConfig::load_from_str(
+            "cluster_name = \"test\"\n[cgroup]\nconstrain_cores = false\n[[nodes]]\nnames = \"n1\"\ncore_spec_count = 1\n",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3406,7 +3877,7 @@ mod tests {
         // AllowedRAMSpace=100: Slurm clamps the soft limit to the hard one, so
         // both land on the allocation.
         let l = CgroupConfig::default()
-            .limits_for(4, 1024, &[])
+            .limits_for(4, 1024, 0, &[])
             .expect("enabled");
         assert_eq!(l.memory_max_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(l.memory_high_bytes, l.memory_max_bytes);
@@ -3419,7 +3890,7 @@ mod tests {
             allowed_ram_percent: 150,
             ..CgroupConfig::default()
         };
-        let l = c.limits_for(4, 1024, &[]).expect("enabled");
+        let l = c.limits_for(4, 1024, 0, &[]).expect("enabled");
         assert_eq!(l.memory_high_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(l.memory_max_bytes, Some(1536 * 1024 * 1024));
     }
@@ -3432,7 +3903,7 @@ mod tests {
             allowed_ram_percent: 50,
             ..CgroupConfig::default()
         };
-        let l = c.limits_for(4, 1024, &[]).expect("enabled");
+        let l = c.limits_for(4, 1024, 0, &[]).expect("enabled");
         assert_eq!(l.memory_max_bytes, Some(512 * 1024 * 1024));
         assert_eq!(l.memory_high_bytes, l.memory_max_bytes);
     }
@@ -3445,7 +3916,10 @@ mod tests {
             constrain_swap: true,
             ..CgroupConfig::default()
         };
-        assert_eq!(c.limits_for(4, 1024, &[]).unwrap().swap_max_bytes, Some(0));
+        assert_eq!(
+            c.limits_for(4, 1024, 0, &[]).unwrap().swap_max_bytes,
+            Some(0)
+        );
 
         let c50 = CgroupConfig {
             constrain_swap: true,
@@ -3453,7 +3927,7 @@ mod tests {
             ..CgroupConfig::default()
         };
         assert_eq!(
-            c50.limits_for(4, 1024, &[]).unwrap().swap_max_bytes,
+            c50.limits_for(4, 1024, 0, &[]).unwrap().swap_max_bytes,
             Some(512 * 1024 * 1024)
         );
 
@@ -3461,7 +3935,10 @@ mod tests {
             constrain_swap: false,
             ..CgroupConfig::default()
         };
-        assert_eq!(off.limits_for(4, 1024, &[]).unwrap().swap_max_bytes, None);
+        assert_eq!(
+            off.limits_for(4, 1024, 0, &[]).unwrap().swap_max_bytes,
+            None
+        );
     }
 
     #[test]
@@ -3474,7 +3951,7 @@ mod tests {
             ..CgroupConfig::default()
         };
         assert_eq!(
-            c.limits_for(4, 1024, &[]).unwrap().swap_max_bytes,
+            c.limits_for(4, 1024, 0, &[]).unwrap().swap_max_bytes,
             Some(256 * 1024 * 1024)
         );
     }
@@ -3503,7 +3980,7 @@ mod tests {
                 allowed_swap_percent: 25,
                 ..CgroupConfig::default()
             };
-            let l = c.limits_for(1, 1024, &[]).expect("enabled");
+            let l = c.limits_for(1, 1024, 0, &[]).expect("enabled");
             assert_eq!(
                 (l.memory_max_bytes, l.memory_high_bytes, l.swap_max_bytes),
                 (want_max, want_high, want_swap),
@@ -3523,18 +4000,18 @@ mod tests {
             allowed_swap_percent: 50,
             ..CgroupConfig::default()
         };
-        let l = c.limits_for(1, 1024, &[]).expect("enabled");
+        let l = c.limits_for(1, 1024, 0, &[]).expect("enabled");
         assert_eq!(l.memory_max_bytes, Some(1536 * 1024 * 1024));
         assert_eq!(l.memory_high_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(l.swap_max_bytes, Some(0));
     }
 
     #[test]
-    fn unbounded_memory_leaves_swap_unbounded() {
+    fn unbounded_memory_leaves_swap_unbounded_with_no_ceiling() {
         // Writing memory.swap.max = 0 for a job with no memory limit would
         // forbid swap while RAM stays unlimited — a pair Slurm never emits.
         let l = CgroupConfig::default()
-            .limits_for(4, 0, &[])
+            .limits_for(4, 0, 0, &[])
             .expect("enabled");
         assert_eq!(l.memory_max_bytes, None);
         assert_eq!(l.memory_high_bytes, None);
@@ -3542,9 +4019,71 @@ mod tests {
     }
 
     #[test]
+    fn a_job_with_no_budget_is_capped_at_the_node_ceiling() {
+        // No AllowedRAMSpace% scaling: memory.max and memory.high both land on
+        // the ceiling itself, unlike an explicit budget's hard/soft split.
+        let l = CgroupConfig {
+            allowed_ram_percent: 50,
+            ..CgroupConfig::default()
+        }
+        .limits_for(4, 0, 8192, &[])
+        .expect("enabled");
+        let ceiling_bytes = 8192 * 1024 * 1024;
+        assert_eq!(l.memory_max_bytes, Some(ceiling_bytes));
+        assert_eq!(l.memory_high_bytes, Some(ceiling_bytes));
+        assert_eq!(l.swap_max_bytes, None);
+    }
+
+    #[test]
+    fn a_job_with_no_budget_sizes_swap_from_the_ceiling() {
+        let c = CgroupConfig {
+            constrain_swap: true,
+            allowed_swap_percent: 25,
+            ..CgroupConfig::default()
+        };
+        let l = c.limits_for(4, 0, 8192, &[]).expect("enabled");
+        let ceiling_bytes = 8192 * 1024 * 1024;
+        assert_eq!(l.memory_max_bytes, Some(ceiling_bytes));
+        assert_eq!(l.swap_max_bytes, Some(ceiling_bytes / 4));
+    }
+
+    #[test]
+    fn a_ceiling_floors_at_min_ram_mb_like_an_explicit_budget() {
+        let l = CgroupConfig::default()
+            .limits_for(1, 0, 8, &[])
+            .expect("enabled");
+        assert_eq!(l.memory_max_bytes, Some(30 * 1024 * 1024));
+        assert_eq!(l.memory_high_bytes, Some(30 * 1024 * 1024));
+    }
+
+    #[test]
+    fn a_ceiling_is_ignored_when_neither_ram_nor_swap_is_constrained() {
+        let off = CgroupConfig {
+            constrain_ram_space: false,
+            constrain_swap: false,
+            ..CgroupConfig::default()
+        };
+        let l = off.limits_for(4, 0, 8192, &[]).expect("enabled");
+        assert_eq!(l.memory_max_bytes, None);
+        assert_eq!(l.memory_high_bytes, None);
+        assert_eq!(l.swap_max_bytes, None);
+    }
+
+    #[test]
+    fn an_explicit_budget_ignores_the_ceiling() {
+        let with_ceiling = CgroupConfig::default()
+            .limits_for(4, 1024, 8192, &[])
+            .expect("enabled");
+        let without_ceiling = CgroupConfig::default()
+            .limits_for(4, 1024, 0, &[])
+            .expect("enabled");
+        assert_eq!(with_ceiling, without_ceiling);
+    }
+
+    #[test]
     fn memory_limits_floor_at_min_ram_mb() {
         let l = CgroupConfig::default()
-            .limits_for(1, 8, &[])
+            .limits_for(1, 8, 0, &[])
             .expect("enabled");
         assert_eq!(l.memory_max_bytes, Some(30 * 1024 * 1024));
         assert_eq!(l.memory_high_bytes, Some(30 * 1024 * 1024));
@@ -3554,7 +4093,7 @@ mod tests {
     fn cpu_quota_is_opt_in() {
         assert_eq!(
             CgroupConfig::default()
-                .limits_for(4, 0, &[])
+                .limits_for(4, 0, 0, &[])
                 .unwrap()
                 .cpu_quota_us,
             None
@@ -3563,13 +4102,16 @@ mod tests {
             cpu_quota: true,
             ..CgroupConfig::default()
         };
-        assert_eq!(q.limits_for(4, 0, &[]).unwrap().cpu_quota_us, Some(400_000));
+        assert_eq!(
+            q.limits_for(4, 0, 0, &[]).unwrap().cpu_quota_us,
+            Some(400_000)
+        );
     }
 
     #[test]
     fn core_pinning_can_be_turned_off() {
         let on = CgroupConfig::default()
-            .limits_for(2, 0, &[0, 1])
+            .limits_for(2, 0, 0, &[0, 1])
             .expect("enabled");
         assert_eq!(on.cpuset_cpus, vec![0, 1]);
 
@@ -3578,7 +4120,7 @@ mod tests {
             ..CgroupConfig::default()
         };
         assert!(off
-            .limits_for(2, 0, &[0, 1])
+            .limits_for(2, 0, 0, &[0, 1])
             .unwrap()
             .cpuset_cpus
             .is_empty());
@@ -3590,7 +4132,7 @@ mod tests {
             enabled: false,
             ..CgroupConfig::default()
         };
-        assert!(off.limits_for(4, 1024, &[0, 1]).is_none());
+        assert!(off.limits_for(4, 1024, 0, &[0, 1]).is_none());
     }
 
     #[test]
@@ -3684,7 +4226,7 @@ mod tests {
         assert_eq!(cfg.cgroup.allowed_swap_percent, 200);
 
         // 200% of a 1 GiB grant is 2 GiB of swap on top of the RAM ceiling.
-        let l = cfg.cgroup.limits_for(1, 1024, &[]).expect("enabled");
+        let l = cfg.cgroup.limits_for(1, 1024, 0, &[]).expect("enabled");
         assert_eq!(l.memory_max_bytes, Some(1024 * 1024 * 1024));
         assert_eq!(l.swap_max_bytes, Some(2048 * 1024 * 1024));
     }
@@ -4710,6 +5252,18 @@ max_batch_requeue = 7
     }
 
     #[test]
+    fn salloc_interactive_step_defaults_off_and_parses_when_set() {
+        let unset = SlurmConfig::load_from_str("cluster_name = \"test\"\n").expect("parse");
+        assert!(!unset.salloc.use_interactive_step);
+
+        let set = SlurmConfig::load_from_str(
+            "cluster_name = \"test\"\n[salloc]\nuse_interactive_step = true\n",
+        )
+        .expect("parse");
+        assert!(set.salloc.use_interactive_step);
+    }
+
+    #[test]
     fn scheduler_config_rejects_inactive_limit_below_floor() {
         let toml = r#"
 cluster_name = "test"
@@ -4737,6 +5291,48 @@ inactive_limit_secs = 20
             "cluster_name = \"test\"\n[scheduler]\ninactive_limit_secs = 60\n",
         )
         .expect("a value at the floor must be accepted");
+    }
+
+    #[test]
+    fn preempt_victim_order_has_a_default_and_parses_a_key_list() {
+        use crate::partition::VictimOrderKey::*;
+        let unset = SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap();
+        assert_eq!(
+            unset.scheduler.preempt_victim_order,
+            [LeastWork, FewestJobs, Hash]
+        );
+        assert_eq!(
+            SchedulerConfig::default().preempt_victim_order,
+            unset.scheduler.preempt_victim_order
+        );
+
+        let parse = |value: &str| {
+            SlurmConfig::load_from_str(&format!(
+                "cluster_name = \"test\"\n[scheduler]\npreempt_victim_order = {value}\n"
+            ))
+            .unwrap()
+            .scheduler
+            .preempt_victim_order
+        };
+        assert_eq!(parse("[\"hash\", \"least_work\"]"), [Hash, LeastWork]);
+        assert!(parse("[]").is_empty(), "an empty list is node-name order");
+    }
+
+    #[test]
+    fn preempt_victim_order_rejects_unknown_and_repeated_keys() {
+        for (value, needle) in [
+            ("[\"fewest_job\"]", "fewest_job"),
+            (
+                "[\"hash\", \"least_work\", \"hash\"]",
+                "preempt_victim_order",
+            ),
+        ] {
+            let err = SlurmConfig::load_from_str(&format!(
+                "cluster_name = \"test\"\n[scheduler]\npreempt_victim_order = {value}\n"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains(needle), "unexpected error: {err}");
+        }
     }
 
     #[test]
@@ -4827,6 +5423,10 @@ inactive_limit_secs = 20
         SlurmConfig::load_from_str(&at_max).expect("the maximum must be accepted");
     }
 
+    /// What a [`config_with_waits`] fixture's 1 s epilog timeout adds to the
+    /// floor: the timeout, two 5 s kill graces, and the 1 s stderr drain.
+    const FIXTURE_EPILOG_SECS: u32 = 12;
+
     fn config_with_waits(
         kill_wait_secs: u32,
         timeout_kill_wait_secs: u32,
@@ -4840,29 +5440,31 @@ inactive_limit_secs = 20
              timeout_kill_wait_secs = {timeout_kill_wait_secs}\n\
              complete_wait_secs = {complete_wait_secs}\n\
              [cgroup]\n\
-             cleanup_timeout_secs = {cleanup_timeout_secs}\n"
+             cleanup_timeout_secs = {cleanup_timeout_secs}\n\
+             [hooks]\n\
+             epilog_timeout_secs = 1\n"
         ))
         .expect("fixture config must load")
     }
 
     #[test]
     fn complete_wait_too_short_flags_a_wait_not_above_kill_wait_plus_cleanup() {
-        let defaults = SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap();
-        assert!(!defaults.complete_wait_too_short());
-        assert!(config_with_waits(30, 0, 0, 30).complete_wait_too_short());
-        assert!(!config_with_waits(30, 0, 0, 31).complete_wait_too_short());
-        assert!(config_with_waits(30, 0, 60, 90).complete_wait_too_short());
-        assert!(!config_with_waits(30, 0, 60, 91).complete_wait_too_short());
+        let epilog = FIXTURE_EPILOG_SECS;
+        assert!(config_with_waits(30, 0, 0, 30 + epilog).complete_wait_too_short());
+        assert!(!config_with_waits(30, 0, 0, 31 + epilog).complete_wait_too_short());
+        assert!(config_with_waits(30, 0, 60, 90 + epilog).complete_wait_too_short());
+        assert!(!config_with_waits(30, 0, 60, 91 + epilog).complete_wait_too_short());
         // The effective floor of 5 applies, so a configured 0 still counts as 5.
-        assert!(config_with_waits(0, 0, 0, 5).complete_wait_too_short());
-        assert!(!config_with_waits(0, 0, 0, 6).complete_wait_too_short());
+        assert!(config_with_waits(0, 0, 0, 5 + epilog).complete_wait_too_short());
+        assert!(!config_with_waits(0, 0, 0, 6 + epilog).complete_wait_too_short());
     }
 
     #[test]
     fn complete_wait_too_short_uses_the_larger_kill_wait() {
-        assert!(config_with_waits(5, 40, 0, 35).complete_wait_too_short());
-        assert!(!config_with_waits(5, 40, 0, 41).complete_wait_too_short());
-        assert!(config_with_waits(40, 5, 0, 35).complete_wait_too_short());
+        let epilog = FIXTURE_EPILOG_SECS;
+        assert!(config_with_waits(5, 40, 0, 35 + epilog).complete_wait_too_short());
+        assert!(!config_with_waits(5, 40, 0, 41 + epilog).complete_wait_too_short());
+        assert!(config_with_waits(40, 5, 0, 35 + epilog).complete_wait_too_short());
     }
 
     #[test]
@@ -4870,17 +5472,42 @@ inactive_limit_secs = 20
         // A kill wait of 270 alone fits under 300, but a SIGKILLed job with a
         // 35 s teardown does not.
         assert!(config_with_waits(5, 270, 35, 300).complete_wait_too_short());
-        assert!(!config_with_waits(5, 270, 29, 300).complete_wait_too_short());
+        assert!(!config_with_waits(5, 270, 17, 300).complete_wait_too_short());
         assert!(!config_with_waits(5, 270, 0, 300).complete_wait_too_short());
+    }
+
+    #[test]
+    fn the_fixture_epilog_term_matches_the_hook_ceiling() {
+        let ceiling = crate::hooks::bounded_hook_ceiling(Duration::from_secs(1));
+        assert_eq!(ceiling, Duration::from_secs(FIXTURE_EPILOG_SECS.into()));
+    }
+
+    #[test]
+    fn the_default_complete_wait_covers_the_default_kill_cleanup_and_epilog() {
+        let defaults = SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap();
+        // 30 s timeout kill wait, 60 s cleanup, 120 s epilog plus its 11 s kill sequence.
+        assert_eq!(defaults.complete_wait_floor_secs(), 221);
+        assert_eq!(defaults.scheduler.complete_wait_secs, 300);
+        assert!(!defaults.complete_wait_too_short());
+    }
+
+    #[test]
+    fn complete_wait_floor_counts_the_epilog_timeout() {
+        let toml = "cluster_name = \"test\"\n\
+                    [hooks]\nepilog_timeout_secs = 250\n";
+        let config = SlurmConfig::load_from_str(toml).unwrap();
+        assert_eq!(config.complete_wait_floor_secs(), 30 + 60 + 261);
+        assert!(config.complete_wait_too_short());
     }
 
     #[test]
     fn complete_wait_floor_counts_cleanup_even_with_cgroups_disabled() {
         let toml = "cluster_name = \"test\"\n\
                     [scheduler]\nkill_wait_secs = 30\ncomplete_wait_secs = 90\n\
-                    [cgroup]\nenabled = false\ncleanup_timeout_secs = 60\n";
+                    [cgroup]\nenabled = false\ncleanup_timeout_secs = 60\n\
+                    [hooks]\nepilog_timeout_secs = 1\n";
         let config = SlurmConfig::load_from_str(toml).unwrap();
-        assert_eq!(config.complete_wait_floor_secs(), 90);
+        assert_eq!(config.complete_wait_floor_secs(), 90 + FIXTURE_EPILOG_SECS);
         assert!(config.complete_wait_too_short());
     }
 
@@ -5551,6 +6178,33 @@ heartbeat_timeout_secs = 120
     }
 
     #[test]
+    fn controller_config_max_stale_node_fraction_defaults_and_parses() {
+        let config = SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap();
+        assert_eq!(config.controller.max_stale_node_fraction, 0.5);
+
+        let config = SlurmConfig::load_from_str(
+            "cluster_name = \"test\"\n[controller]\nmax_stale_node_fraction = 1.0\n",
+        )
+        .unwrap();
+        assert_eq!(config.controller.max_stale_node_fraction, 1.0);
+    }
+
+    #[test]
+    fn controller_config_rejects_an_out_of_range_max_stale_node_fraction() {
+        for bad in ["0.0", "-0.5", "1.5", "nan"] {
+            let err = SlurmConfig::load_from_str(&format!(
+                "cluster_name = \"test\"\n[controller]\nmax_stale_node_fraction = {bad}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("controller.max_stale_node_fraction"),
+                "{bad}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn controller_config_rejects_a_zero_health_tick() {
         let err = SlurmConfig::load_from_str(
             "cluster_name = \"test\"\n[controller]\nhealth_tick_secs = 0\n",
@@ -5598,6 +6252,7 @@ max_batch_requeue = 5
         .expect("a pre-upgrade config must still validate");
         assert_eq!(config.controller.health_tick_secs, 30);
         assert_eq!(config.controller.heartbeat_timeout_secs, None);
+        assert_eq!(config.controller.max_stale_node_fraction, 0.5);
     }
 
     #[test]
@@ -5905,5 +6560,210 @@ cluster_name = "test"
 usage_reset_period = "biweekly"
 "#;
         assert!(SlurmConfig::load_from_str(toml).is_err());
+    }
+
+    fn load_partition(body: &str) -> Result<SlurmConfig, ConfigError> {
+        SlurmConfig::load_from_str(&format!(
+            "cluster_name = \"test\"\n\n[[partitions]]\nname = \"cpu\"\nnodes = \"n1\"\n{body}"
+        ))
+    }
+
+    fn rejected(body: &str) -> String {
+        match load_partition(body) {
+            Ok(_) => panic!("expected config load to fail for:\n{body}"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn partition_resource_caps_default_to_unlimited() {
+        let parts = load_partition("").unwrap().build_partitions();
+        let p = &parts[0];
+        assert!(p.max_tres_per_node.is_empty());
+        assert_eq!(p.max_mem_per_node, None);
+        assert_eq!(p.max_mem_per_cpu, None);
+        assert_eq!(p.def_mem_per_node, None);
+        assert_eq!(p.def_mem_per_cpu, None);
+        assert_eq!(p.def_mem_per_gpu, None);
+    }
+
+    #[test]
+    fn scalar_alias_alone_folds_into_cpu_tres_key() {
+        let parts = load_partition("max_cpus_per_node = 16\n")
+            .unwrap()
+            .build_partitions();
+        assert_eq!(
+            parts[0].max_tres_per_node,
+            BTreeMap::from([("cpu".to_string(), 16)])
+        );
+
+        let direct = load_partition("[partitions.max_tres_per_node]\ncpu = 16\n")
+            .unwrap()
+            .build_partitions();
+        assert_eq!(parts[0].max_tres_per_node, direct[0].max_tres_per_node);
+    }
+
+    #[test]
+    fn scalar_alias_merges_with_other_tres_keys() {
+        let parts = load_partition(
+            "max_cpus_per_node = 8\n[partitions.max_tres_per_node]\nmem = 131072\n\"gres/gpu:a100\" = 2\n\"gres/gpu\" = 0\n",
+        )
+        .unwrap()
+        .build_partitions();
+        assert_eq!(
+            parts[0].max_tres_per_node,
+            BTreeMap::from([
+                ("cpu".to_string(), 8),
+                ("gres/gpu".to_string(), 0),
+                ("gres/gpu:a100".to_string(), 2),
+                ("mem".to_string(), 131072),
+            ])
+        );
+    }
+
+    #[test]
+    fn partition_memory_knobs_are_carried_to_the_runtime_partition() {
+        let parts = load_partition("max_mem_per_cpu = 2048\ndef_mem_per_gpu = 8192\n")
+            .unwrap()
+            .build_partitions();
+        assert_eq!(parts[0].max_mem_per_cpu, Some(2048));
+        assert_eq!(parts[0].def_mem_per_gpu, Some(8192));
+        assert_eq!(parts[0].max_mem_per_node, None);
+    }
+
+    #[test]
+    fn def_cpu_per_gpu_is_carried_to_the_runtime_partition() {
+        let parts = load_partition("def_cpu_per_gpu = 16\ndef_mem_per_gpu = 8192\n")
+            .unwrap()
+            .build_partitions();
+        assert_eq!(parts[0].def_cpu_per_gpu, Some(16));
+        assert_eq!(
+            parts[0].def_mem_per_gpu,
+            Some(8192),
+            "not in the def_mem group"
+        );
+        let err = rejected("def_cpu_per_gpu = 0\n");
+        assert!(err.contains("def_cpu_per_gpu"), "{err}");
+    }
+
+    #[test]
+    fn scheduler_def_cpu_per_gpu_loads_and_rejects_zero() {
+        let config = SlurmConfig::load_from_str(
+            "cluster_name = \"test\"\n[scheduler]\ndef_cpu_per_gpu = 8\n",
+        )
+        .unwrap();
+        assert_eq!(config.scheduler.def_cpu_per_gpu, Some(8));
+        let err = SlurmConfig::load_from_str(
+            "cluster_name = \"test\"\n[scheduler]\ndef_cpu_per_gpu = 0\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("def_cpu_per_gpu"), "{err}");
+    }
+
+    #[test]
+    fn build_partitions_rejects_max_mem_per_node_and_max_mem_per_cpu_both_set() {
+        let err = rejected("max_mem_per_node = 65536\nmax_mem_per_cpu = 2048\n");
+        for needle in ["partitions.cpu", "max_mem_per_node", "max_mem_per_cpu"] {
+            assert!(err.contains(needle), "missing {needle:?} in: {err}");
+        }
+
+        let per_node = load_partition("max_mem_per_node = 65536\n").unwrap();
+        assert_eq!(per_node.build_partitions()[0].max_mem_per_node, Some(65536));
+        let per_cpu = load_partition("max_mem_per_cpu = 2048\n").unwrap();
+        assert_eq!(per_cpu.build_partitions()[0].max_mem_per_cpu, Some(2048));
+    }
+
+    #[test]
+    fn a_zero_limit_knob_is_rejected_but_a_zero_tres_cap_is_kept() {
+        let knobs = [
+            "max_cpus_per_node",
+            "max_mem_per_node",
+            "max_mem_per_cpu",
+            "def_mem_per_node",
+            "def_mem_per_cpu",
+            "def_mem_per_gpu",
+        ];
+        for knob in knobs {
+            let err = rejected(&format!("{knob} = 0\n"));
+            for needle in [format!("partitions.cpu.{knob}"), "max_tres_per_node".into()] {
+                assert!(err.contains(&needle), "missing {needle:?} in: {err}");
+            }
+        }
+
+        let parts = load_partition("[partitions.max_tres_per_node]\ncpu = 0\n")
+            .unwrap()
+            .build_partitions();
+        assert_eq!(
+            parts[0].max_tres_per_node,
+            BTreeMap::from([("cpu".into(), 0)])
+        );
+    }
+
+    #[test]
+    fn build_partitions_rejects_conflicting_max_cpus_per_node_and_tres_cpu() {
+        let err = rejected("max_cpus_per_node = 64\n[partitions.max_tres_per_node]\ncpu = 32\n");
+        for needle in ["partitions.cpu", "max_cpus_per_node", "64", "cpu = 32"] {
+            assert!(err.contains(needle), "missing {needle:?} in: {err}");
+        }
+
+        // Both spellings of the same cap are rejected even when they agree.
+        let err = rejected("max_cpus_per_node = 64\n[partitions.max_tres_per_node]\ncpu = 64\n");
+        assert!(err.contains("max_cpus_per_node"), "{err}");
+    }
+
+    #[test]
+    fn build_partitions_rejects_multiple_def_mem_set() {
+        let knobs = ["def_mem_per_node", "def_mem_per_cpu", "def_mem_per_gpu"];
+        for (i, a) in knobs.iter().enumerate() {
+            for b in &knobs[i + 1..] {
+                let err = rejected(&format!("{a} = 4096\n{b} = 1024\n"));
+                for needle in ["partitions.cpu", a, b] {
+                    assert!(err.contains(needle), "missing {needle:?} in: {err}");
+                }
+            }
+        }
+        let err = rejected("def_mem_per_node = 1\ndef_mem_per_cpu = 2\ndef_mem_per_gpu = 3\n");
+        assert!(err.contains("def_mem_per_gpu = 3"), "{err}");
+
+        for knob in knobs {
+            assert!(
+                load_partition(&format!("{knob} = 1024\n")).is_ok(),
+                "{knob} alone must load"
+            );
+        }
+    }
+
+    #[test]
+    fn build_partitions_rejects_malformed_max_tres_per_node_key() {
+        for key in ["cpus", "gres", "gres/gpu:", "disk", "CPU", "gres/gpu:a 100"] {
+            let err = rejected(&format!("[partitions.max_tres_per_node]\n\"{key}\" = 32\n"));
+            assert!(err.contains("partitions.cpu"), "{err}");
+            assert!(err.contains(&format!("{key:?}")), "missing key in: {err}");
+        }
+        for key in ["cpu", "mem", "gres/gpu", "gres/gpu:a100"] {
+            assert!(
+                load_partition(&format!("[partitions.max_tres_per_node]\n\"{key}\" = 32\n"))
+                    .is_ok(),
+                "{key} must load"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_partition_cap_fails_to_parse() {
+        let err = rejected("max_cpus_per_node = -1\n");
+        assert!(err.contains("max_cpus_per_node"), "{err}");
+        let err = rejected("[partitions.max_tres_per_node]\ncpu = -1\n");
+        assert!(err.to_lowercase().contains("invalid value"), "{err}");
+    }
+
+    #[test]
+    fn enforce_part_limits_keeps_its_meaning_with_caps_configured() {
+        let cfg = SlurmConfig::load_from_str(
+            "cluster_name = \"test\"\n[scheduler]\nenforce_part_limits = \"any\"\n\n[[partitions]]\nname = \"cpu\"\nmax_cpus_per_node = 8\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.scheduler.enforce_part_limits, EnforcePartLimits::Any);
     }
 }

@@ -16,11 +16,25 @@ import "google/protobuf/empty.proto";
 message ResourceSet {
   uint32 cpus = 1;
   uint64 memory_mb = 2;
-  repeated GpuResource gpus = 3;
+  // Deprecated: the GPUs of `devices`, still filled for older readers. Removed
+  // in a future release; read `devices`.
+  repeated GpuResource gpus = 3 [deprecated = true];
   map<string, uint64> generic = 4;  // licenses, etc.
   uint64 generation = 5;  // bumped by the agent on each topology rebuild
   uint32 fabric_binding_version = 6; // shared capability level: native fabric=1, file=2, GPU properties=3
   optional string block_file_revision = 7;
+  repeated Device devices = 8;  // every allocatable device, of every kind
+}
+
+// One allocatable device: a GPU, a NIC, or any other kind a node reports.
+message Device {
+  string gres_name = 1;    // "gpu", "nic", ...
+  string device_type = 2;  // "mi300x", "pollara400"; empty when untyped
+  uint64 stable_id = 3;    // allocation identity, unique per gres_name on a node
+  uint32 index = 4;        // positional index the vendor runtime numbers it by
+  DeviceTopology topology = 5;
+  optional uint32 numa_node = 6;
+  repeated uint32 affinity_cpus = 7;  // CPU IDs from `[[devices.gres]] cores=`; empty = its NUMA node's
 }
 
 message AllocatedDevice {
@@ -39,9 +53,12 @@ message ResourceAllocations {
   uint64 generation = 4;  // node inventory generation this allocation was made under
   FabricBinding fabric_binding = 5;
   GpuPropertyBinding gpu_binding = 6;
+  uint32 reserved_cpus = 7;  // of `cpus`, how many come from the GPUs' reserved cores
 }
 
+// Deprecated with ResourceSet.gpus: superseded by Device.
 message GpuResource {
+  option deprecated = true;
   uint32 device_id = 1;
   string gpu_type = 2;       // "mi300x", "h100"
   uint64 memory_mb = 3;
@@ -49,6 +66,8 @@ message GpuResource {
   GpuLinkType link_type = 5;
   uint64 stable_id = 6;   // BDF(domain:bus:dev.func) + partition rank; stable per-logical-device identity
   DeviceTopology topology = 7;
+  optional uint32 numa_node = 8;
+  repeated uint32 affinity_cpus = 9;  // CPU IDs from `[[devices.gres]] cores=`; empty = its NUMA node's
 }
 
 // Optional observations; none of these fields assert authoritative fabric health.
@@ -173,6 +192,7 @@ message BlockFileNotice {
 }
 
 enum GpuLinkType {
+  option deprecated = true;
   GPU_LINK_PCIE = 0;
   GPU_LINK_XGMI = 1;
   GPU_LINK_NVLINK = 2;
@@ -203,6 +223,7 @@ message CoreLayout {
   repeated GpuReservedCpus gpu_reserved = 3;
   repeated uint32 general_cpus = 4;
   bool daemons_off_spec = 5;
+  repeated uint32 trimmed_cpus = 6;  // general CPUs a [[nodes]] cpus cap keeps from jobs
 }
 
 // Orders layout deliveries so the agent never adopts a stale one. Compared as
@@ -266,7 +287,7 @@ message JobSpec {
   // matching Slurm, rather than collapsing a multi-node request onto one node.
   uint32 num_tasks = 11;
   uint32 tasks_per_node = 12;
-  uint32 cpus_per_task = 13;
+  uint32 cpus_per_task = 13;  // 0 = `-c` not given, so a `def_cpu_per_gpu` may apply
   uint64 memory_per_node_mb = 14;
   uint64 memory_per_cpu_mb = 15;
   repeated string gres = 16;  // "gpu:mi300x:4"
@@ -364,6 +385,16 @@ message JobSpec {
   // srun/salloc set it; the K8s operator, third-party API clients, and CLIs
   // older than v0.9 leave it false and stay exempt.
   bool client_keepalive = 86;
+
+  // Mount the node's credential mint socket into the job's container so a nested
+  // srun there can authenticate. Off by default.
+  bool container_auth_socket = 87;
+  optional uint32 cpus_per_gpu = 88;  // `--cpus-per-gpu`
+  uint64 memory_per_gpu_mb = 89;  // `--mem-per-gpu`; 0 = not given
+
+  // Where the batch script runs: "auto", "batch-host", or "all-nodes".
+  // Empty leaves it to the cluster's [controller] script_placement.
+  string script_placement = 90;
 }
 
 message JobInfo {
@@ -494,6 +525,40 @@ message JobInfo {
   // When the job was signaled to start its preemption grace. Set only while
   // the grace runs; `end_time` then carries the grace deadline.
   google.protobuf.Timestamp preempt_time = 90;
+  // Partition the run is charged to for partition caps, chosen among the
+  // requested ones at start. Empty while pending.
+  string effective_partition = 91;
+  // Memory per allocated GPU ("gpu:8192", MiB), as a partition's
+  // def_mem_per_gpu set it. Empty when memory is not sized per GPU.
+  string mem_per_tres = 92;
+  PreemptionUsage preemption_usage = 93;
+  // `--cpus-per-gpu` as resolved at submit; unset when not sized per GPU.
+  optional uint32 cpus_per_gpu = 94;
+  // CPUs a finished run held across its nodes, from accounting history; unset
+  // on live jobs and on history rows recorded before it was kept.
+  optional uint64 alloc_cpus = 95;
+
+  // The job's first allocated node (Slurm's BatchHost); empty until the run starts.
+  string batch_host = 96;
+  // Batch script placement as requested ("" when left to the cluster default)
+  // and as resolved for the current run ("" until the run starts).
+  string script_placement = 97;
+  string resolved_script_placement = 98;
+}
+
+// Slurm's Sockets/CoresPerSocket/ThreadsPerCore, from the agent's CPU topology
+// by integer division as slurmd does.
+message SocketCoreThread {
+  uint32 sockets = 1;
+  uint32 cores_per_socket = 2;
+  uint32 threads_per_core = 3;
+}
+
+// One GPU's CPUs as the controller sees them; an empty list is none or unknown.
+message GpuCpus {
+  uint64 stable_id = 1;
+  string reserved_cpus = 2;   // its restricted_cores_per_gpu picks, e.g. "0-3,128-131"
+  string affinity_cpus = 3;   // CPUs those picks come from: its cores=, else its NUMA node's
 }
 
 message NodeInfo {
@@ -544,6 +609,17 @@ message NodeInfo {
   // An active reservation covers the node. Set even when `active_reservation`
   // is blank because `[auth] private_data = ["reservations"]` hides its name.
   bool in_reservation = 63;
+
+  // Slurm's NOT_RESPONDING (`*`): the leader's heartbeats from this node are
+  // stale, so it takes no new work. Reflects the leader's view only.
+  bool not_responding = 64;
+  uint32 restricted_cores_per_gpu = 65;
+  string reserved_cpus = 66;         // GPU-reserved CPU list, e.g. "0-7,64-71"; empty when none
+
+  // Absent when the agent reported no CPU topology.
+  SocketCoreThread socket_core_thread = 67;
+  repeated GpuCpus gpu_cpus = 68;      // GPUs with neither list known are left out
+  repeated string capabilities = 69;   // the agent's registration capabilities
 }
 
 message PartitionInfo {
@@ -572,6 +648,19 @@ message PartitionInfo {
   uint32 priority_tier = 41;
   optional uint32 preempt_exempt_time = 44;   // absent = unset (inherits global default); 0 = no exemption
   optional uint32 grace_time = 45;            // absent = unset; 0 = explicitly no grace
+  // Per-node cumulative cap on this partition's jobs. max_cpus_per_node
+  // mirrors max_tres_per_node["cpu"]; absent / no key = unlimited.
+  optional uint32 max_cpus_per_node = 46;
+  map<string, uint64> max_tres_per_node = 47;  // keys: cpu, mem (MiB), gres/gpu, gres/gpu:<type>
+  // Per-job memory policy (MiB); absent = unset.
+  optional uint64 max_mem_per_node = 48;
+  optional uint64 max_mem_per_cpu = 49;
+  optional uint64 def_mem_per_node = 50;
+  optional uint64 def_mem_per_cpu = 51;
+  optional uint64 def_mem_per_gpu = 52;
+  // Partition QOS whose limits bound every job in the partition; empty = none.
+  string qos = 53;
+  optional uint32 def_cpu_per_gpu = 54;
 }
 
 // ============================================================
@@ -708,6 +797,9 @@ service SlurmAgent {
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
   // Stop an in-flight srun step on this node without cancelling the allocation job.
   rpc CancelStep(CancelStepRequest) returns (google.protobuf.Empty);
+  // Take a typed step's share of this node ahead of RunCommand, which consumes
+  // it, or drop it with `release`. Starts nothing.
+  rpc ClaimStep(ClaimStepRequest) returns (google.protobuf.Empty);
   // Record an allocation on this node without launching a batch process.
   rpc RegisterJobAllocation(RegisterJobAllocationRequest) returns (RegisterJobAllocationResponse);
   // Re-park on a step this agent is already running, after a client lost its
@@ -749,6 +841,7 @@ service SlurmAccounting {
   rpc RecordJobEnd(RecordJobEndRequest) returns (google.protobuf.Empty);
   rpc GetJobHistory(GetJobHistoryRequest) returns (GetJobHistoryResponse);
   rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+  rpc GetPreemptionUsage(GetPreemptionUsageRequest) returns (GetPreemptionUsageResponse);
 
   // Account management (sacctmgr)
   rpc CreateAccount(CreateAccountRequest) returns (google.protobuf.Empty);
@@ -948,6 +1041,9 @@ message PingResponse {
   // controller predating the fields.
   optional uint32 kill_wait_secs = 11;
   optional uint32 timeout_kill_wait_secs = 12;
+  // Optional behaviours the controller supports (e.g. "step-resources"), so a
+  // client can refuse a request an older controller would silently weaken.
+  repeated string capabilities = 13;
 }
 
 message JobStateCount {
@@ -1004,6 +1100,19 @@ message RpcStats {
   repeated RpcOperationStats by_operation = 1;
 }
 
+message UnusedPreemptionCount {
+  string reason = 1;
+  string initiator = 2;
+  uint64 count = 3;
+}
+
+message PreemptionUsage {
+  uint64 used = 1;
+  uint64 unused = 2;
+  uint64 open = 3;
+  repeated UnusedPreemptionCount unused_by_cause = 4;
+}
+
 message SchedStats {
   string plugin = 1;
   uint64 cycles = 2;
@@ -1020,6 +1129,9 @@ message SchedStats {
   uint64 exit_end = 13;
   uint64 exit_max_depth = 14;
   uint64 jobs_preempted = 15;
+  PreemptionUsage preemption_usage = 16;
+  uint64 preemption_exports_pending = 17;
+  uint64 preemption_export_oldest_secs = 18;
 }
 
 // What one user holds under a scope, beside the caps governing that user. Counts
@@ -1115,6 +1227,7 @@ message RegisterAgentRequest {
   // Optional agent features (e.g. "signal-job"), so the controller can avoid
   // calling RPCs an older agent does not implement.
   repeated string capabilities = 10;
+  string agent_instance = 11;  // random per spurd process; empty from older agents and spur-k8s
 }
 
 message RegisterAgentResponse {
@@ -1142,6 +1255,17 @@ message HeartbeatRequest {
   optional K0sNodeStatus k0s_status = 7;
   uint64 core_layout_fingerprint = 8; // fingerprint of the layout spurd holds; 0 = none
   string spec_enforcement_error = 9;  // why the held layout is not enforced; empty = enforced
+  bool running_jobs_incomplete = 10;  // running_jobs is partial (contended agent lock); older agents never set it
+  string agent_instance = 11;         // same value the agent registered with; empty from older agents and spur-k8s
+  // Per GPU, reserved CPUs held by non-holders under core_layout_fingerprint.
+  // Empty = none blocked, which is also what an older agent sends.
+  repeated GpuBlockedCpus layout_blocked_cpus = 12;
+}
+
+// Reserved CPUs of one GPU held by a job that does not hold that GPU.
+message GpuBlockedCpus {
+  uint64 stable_id = 1;
+  uint32 cpus = 2;
 }
 
 // Per-node k0s supervision status, reported on the heartbeat for spur_k8s_node_* metrics.
@@ -1166,7 +1290,7 @@ message RunningJobStatus {
 }
 
 message HeartbeatResponse {
-  bool reregister = 1;               // held layout differs from the node's current one: register again
+  bool reregister = 1;               // register again: held layout differs, or the agent's instance is unrecorded
 }
 
 message StepdRecoveryRequest {
@@ -1245,6 +1369,13 @@ message LaunchJobRequest {
   string execution_credential = 13;
   CoreLayout core_layout = 14;       // node's current layout; absent leaves the held one
   LayoutRevision layout_revision = 15;
+  // The node's schedulable memory: the ceiling a job with no memory budget of
+  // its own gets, Slurm-parity. 0 = unknown (older controller); the agent
+  // falls back to its own detected total.
+  uint64 node_memory_ceiling_mb = 16;
+  // Where the batch script runs, as the controller resolved it: "batch-host" (task_offset 0
+  // only) or "all-nodes". Empty from older controllers; the agent then reads it off the script.
+  string script_placement = 17;
 }
 
 // Why a launch was rejected, when the controller's response depends on it.
@@ -1369,6 +1500,29 @@ message RunStepRequest {
   ContainerSpec container = 11;
   // Controller-signed step credential from CreateJobStep. Empty when plugin is jwt.
   string execution_credential = 12;
+  // Resources the step takes for itself on each node. Absent = it shares the job's.
+  StepResources resources = 13;
+  // Share every resource with every other step and hold none (srun --overlap).
+  bool overlap = 14;
+  // Set by a client that retries a busy step itself; otherwise a busy step is recorded CANCELLED
+  bool wait_if_busy = 15;
+}
+
+// Resources a step inside an allocation takes for itself on each of its nodes,
+// carved from the job's share there and enforced on the step's own cgroup.
+// An unset field leaves that resource shared with the rest of the job.
+message StepResources {
+  optional uint32 cpus_per_task = 1;  // CPU-time cap: cpus_per_task x the node's tasks
+  optional uint64 memory_mb = 2;      // Memory cap per node
+  // Dedicated GPUs, not shared with other steps that also ask for GPUs. At most
+  // one form may be set; 0 means the step gets no GPU at all.
+  optional uint32 gpus = 3;           // Across the step, split evenly over its nodes
+  optional uint32 gpus_per_node = 4;
+  optional uint32 gpus_per_task = 5;
+  optional uint32 cpus_per_gpu = 6;       // CPUs per GPU the step holds on the node
+  optional uint64 memory_per_gpu_mb = 7;  // Memory cap per GPU the step holds on the node
+  optional uint64 memory_per_cpu_mb = 8;  // Memory cap per CPU the step holds on the node
+  string gpu_type = 9;                    // Only GPUs of this type; empty = any
 }
 
 // Container settings carried on a step RPC, mirroring the JobSpec container
@@ -1383,6 +1537,7 @@ message ContainerSpec {
   map<string, string> env = 7;      // Extra env vars inside the container
   string entrypoint = 8;            // Override the container entrypoint
   bool remap_root = 9;              // Remap the user to root inside the container
+  bool auth_socket = 10;            // Mount the node's credential mint socket into the container; off by default
 }
 
 message RunStepResponse {
@@ -1392,6 +1547,7 @@ message RunStepResponse {
   string node = 4;       // Comma-separated hostnames that ran tasks
   // Separate diagnostics so live output streaming cannot suppress them.
   repeated string warnings = 5;
+  bool oom_killed = 6; // A task of the step was killed for running out of memory
 }
 
 // -- Native cluster (k0s) lifecycle messages --
@@ -1619,6 +1775,11 @@ message RunCommandRequest {
   string nodelist = 16;
   // Controller-signed step credential. Required when [auth] plugin = "spur".
   string execution_credential = 17;
+  // The step's own share of this node, as in RunStepRequest.
+  StepResources resources = 18;
+  bool overlap = 19;  // As in RunStepRequest
+  // Set when a ClaimStep holds this node's share; a missing claim refuses rather than reserving anew.
+  bool claimed = 20;
 }
 
 // Register a srun-only allocation on an agent without starting a batch process.
@@ -1636,6 +1797,10 @@ message RegisterJobAllocationRequest {
   string work_dir = 11;
   string user = 12;  // Job owner; the agent gates exec/attach on it
   uint32 run_attempt = 13;
+  // The node's schedulable memory: the ceiling a job with no memory budget of
+  // its own gets, Slurm-parity. 0 = unknown (older controller); the agent
+  // falls back to its own detected total.
+  uint64 node_memory_ceiling_mb = 14;
 }
 
 message RegisterJobAllocationResponse {
@@ -1651,6 +1816,7 @@ message RunCommandResponse {
   int32 exit_code = 1;
   string stdout = 2;
   string stderr = 3;
+  bool oom_killed = 4;  // Killed for running out of memory, by its own limit or by the job's
 }
 
 message CancelStepRequest {
@@ -1658,6 +1824,18 @@ message CancelStepRequest {
   uint32 step_id = 2;
   int32 signal = 3;  // 0 = SIGTERM, 9 = SIGKILL, etc.
   uint32 run_attempt = 4;  // Step ids restart each attempt; 0 names any attempt
+}
+
+message ClaimStepRequest {
+  uint32 job_id = 1;
+  uint32 step_id = 2;
+  uint32 run_attempt = 3;
+  uint32 num_tasks = 4;              // Tasks on this node, as in RunCommandRequest
+  string nodelist = 5;               // The step's nodes, as in RunCommandRequest
+  StepResources resources = 6;
+  string execution_credential = 7;   // As in RunCommandRequest; checked, not recorded
+  bool release = 8;                  // Drop this step's claim instead of taking one
+  uint32 ttl_secs = 9;               // How long the claim waits for RunCommand; 0 = agent default
 }
 
 message AwaitStepRequest {
@@ -1829,6 +2007,9 @@ message GetUsageResponse {
   // it is not visible, and a client that printed 0 would be claiming the
   // account went unused. Empty unless `partial` is set.
   repeated string visible_accounts = 7;
+  // The coordinator this partial reply was built for. Their own rows are real
+  // in every account, including ones outside `visible_accounts`.
+  optional string partial_caller = 8;
 }
 
 message ModifyUsageRequest {
@@ -1919,6 +2100,10 @@ message CreateAccountRequest {
   // to no-limit; any other value (including a literal 0) is stored as-is.
   optional uint32 max_running_jobs = 6;
   optional string grp_tres = 7;
+  // Comma-separated QOS names this account may use. Unset preserves the stored
+  // list; explicit empty clears it. A user with no allow-list of their own
+  // inherits this one.
+  optional string allowed_qos = 8;
 }
 
 message DeleteAccountRequest {
@@ -1948,6 +2133,8 @@ message AccountInfo {
   double fairshare_weight = 5;
   uint32 max_running_jobs = 6;
   string grp_tres = 7;
+  // Comma-separated QOS names this account may use. Empty when none is set.
+  string allowed_qos = 8;
 }
 
 // Add or modify a user-account association (proto3 presence: unset = leave
@@ -1973,8 +2160,9 @@ message AddUserRequest {
   optional string grp_tres = 9;
   optional uint32 max_wall_minutes = 10;
   // Comma-separated QOS names this association may use. Unset preserves the
-  // stored allow-list; explicit empty clears it back to unrestricted.
-  // default_qos must be a member when both are set in the same request.
+  // stored allow-list; explicit empty clears it. With no list stored, the user
+  // inherits the account's allow-list. default_qos must be a member when both
+  // are set in the same request.
   optional string allowed_qos = 11;
   // Max submitted (pending + running) jobs across all users in the account.
   optional uint32 grp_submit_jobs = 12;
@@ -2033,6 +2221,9 @@ message UserInfo {
   string admin_level = 3;
   string default_account = 4;
   string default_qos = 5;
+  // Effective allow-list: the user's own list, or the direct account's when
+  // the user has none. Empty when neither is set. Writing this back as
+  // AddUserRequest.allowed_qos would store an inherited list as the user's own.
   string allowed_qos = 6;
   // Per-association limits (read-back of what `sacctmgr add/modify user` set).
   // Numeric fields use the INFINITE sentinel (4294967295) for "no limit"; a
@@ -2194,6 +2385,9 @@ message CompleteJobStepRequest {
   int32 exit_code = 3;
   string user = 4;            // Requesting user; verified identity must own the job; the controller/admin credential overrides
   uint32 uid = 5;             // Caller Unix uid for Munge-like ownership when unauthenticated; 0 = absent
+  bool cancelled = 6;         // The client gave up on a step that never ran; ends CANCELLED.
+                              // A non-PTY step's real result comes from RunStep, so it accepts
+                              // only cancelled = true; a PTY step may also report cancelled = false.
 }
 
 // ============================================================
@@ -2223,6 +2417,18 @@ message CreatePartitionRequest {
   // Seconds a preempted job gets to wind down before it is killed. Used when the
   // victim's QOS leaves its grace_time unset. 0 = no grace. Absent = unset.
   optional uint32 grace_time = 18;
+  // Shorthand for max_tres_per_node["cpu"]; absent or 0 = unset (a "cpu"
+  // map entry of 0 forbids CPUs). Setting both is rejected.
+  optional uint32 max_cpus_per_node = 19;
+  map<string, uint64> max_tres_per_node = 20;  // keys: cpu, mem (MiB), gres/gpu, gres/gpu:<type>
+  // Per-job memory policy (MiB); absent or 0 = unset.
+  optional uint64 max_mem_per_node = 21;
+  optional uint64 max_mem_per_cpu = 22;
+  optional uint64 def_mem_per_node = 23;
+  optional uint64 def_mem_per_cpu = 24;
+  optional uint64 def_mem_per_gpu = 25;
+  string qos = 26;  // partition QOS; empty = none
+  optional uint32 def_cpu_per_gpu = 27;  // absent or 0 = unset
 }
 
 message UpdatePartitionRequest {
@@ -2262,6 +2468,19 @@ message UpdatePartitionRequest {
   // Set to true to clear grace_time back to unset. Setting it together with
   // grace_time is rejected as INVALID_ARGUMENT.
   bool clear_grace_time = 27;
+  // Sets max_tres_per_node["cpu"]; 0 = clear that key. Conflicts with a "cpu"
+  // key in max_tres_per_node when that map is applied.
+  optional uint32 max_cpus_per_node = 28;
+  map<string, uint64> max_tres_per_node = 29;  // replaces the whole map when non-empty or set_max_tres_per_node
+  bool set_max_tres_per_node = 30;             // true = apply max_tres_per_node (even if empty, to clear)
+  // Per-job memory policy (MiB). Absent = no change; 0 = clear.
+  optional uint64 max_mem_per_node = 31;
+  optional uint64 max_mem_per_cpu = 32;
+  optional uint64 def_mem_per_node = 33;
+  optional uint64 def_mem_per_cpu = 34;
+  optional uint64 def_mem_per_gpu = 35;
+  optional string qos = 36;  // partition QOS; absent = no change, empty = clear
+  optional uint32 def_cpu_per_gpu = 37;  // absent = no change; 0 = clear
 }
 
 message DeletePartitionRequest {
@@ -2285,6 +2504,7 @@ message CreateReservationRequest {
   repeated string users = 6;
   repeated string flags = 7;
   string user = 8;            // requesting user; must be an operator, and is recorded as the owner
+  string partition = 9;       // partition bound to the reservation; empty = none
 }
 
 message UpdateReservationRequest {
@@ -2322,6 +2542,7 @@ message ReservationInfo {
   string flags = 7;
   string state = 8;
   string owner = 9;
+  string partition = 10;  // empty = none
 }
 
 // ============================================================
@@ -2355,3 +2576,30 @@ message RevokeTokenRequest {
 }
 
 message RevokeTokenResponse {}
+
+// Lifetime totals per requesting user/account. No event-time filtering.
+message GetPreemptionUsageRequest {
+  string user = 1;
+  string account = 2;
+  uint32 limit = 3; // 0 = 100; maximum 1000
+  string page_token = 4;
+  bool by_cause = 5;
+}
+
+message PreemptionUsageEntry {
+  string user = 1;
+  string account = 2;
+  uint64 used = 3;
+  uint64 unused = 4;
+  uint64 open = 5;
+  repeated UnusedPreemptionCount unused_by_cause = 6;
+  reserved 7;
+}
+
+message GetPreemptionUsageResponse {
+  repeated PreemptionUsageEntry entries = 1;
+  string next_page_token = 2;
+  optional string scoped_to_user = 3;
+  bool partial = 4;
+  reserved 5;
+}

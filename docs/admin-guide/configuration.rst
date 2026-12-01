@@ -110,14 +110,15 @@ and the plugin set also require a daemon restart.
 **Leader-only, in an HA cluster.** ``reconfigure`` is handled by the Raft leader and
 swaps only that controller's in-memory config; no Raft log entry carries the new
 file, so followers keep the config they loaded at startup until they restart (in
-Kubernetes they re-read the same Secret). ``[[partitions]]`` is the exception —
-partition changes replicate through the write-ahead log — but a follower re-derives
-node features, weight, and resource caps (``cpus`` / ``memory_mb`` /
-``reserved_memory_mb``) from its own pre-reconfigure ``[[nodes]]`` blocks.
+Kubernetes they re-read the same Secret). ``[[partitions]]`` and the optional
+``admission.node_names`` list are exceptions: once saved, their changes replicate
+through the write-ahead log. A follower still re-derives node features, weight, and
+resource caps (``cpus`` / ``memory_mb`` / ``reserved_memory_mb``) from its own
+pre-reconfigure ``[[nodes]]`` blocks.
 Allocation-derived node states also reflect each controller's resource caps. In
 particular, a cap you *lower* via ``reconfigure`` is not enforced by a follower that
 has not restarted, so after an immediate failover the new leader may briefly admit
-against the old (higher) cap. Do not rely on reconfigured non-partition state
+against the old (higher) cap. Do not rely on other reconfigured state
 surviving an immediate failover; roll the controllers to converge them.
 
 Resource caps are applied by the controller when it stores a node's inventory, so a
@@ -130,7 +131,9 @@ on caps for oversubscription/OOM protection.
 .. warning::
 
    A partition removed from ``spur.conf`` is skipped rather than deleted when it
-   still has active jobs. ``scontrol reconfigure`` reports success either way, and
+   still has active jobs, or when a reservation bound to it is used by a running
+   job. Otherwise its bound reservations are deleted with it (see
+   :doc:`reservations`). ``scontrol reconfigure`` reports success either way, and
    the skip is recorded only in the controller log. Drain a partition before
    removing it from the file.
 
@@ -202,7 +205,9 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - ``"/var/spool/spur"``
      - Restart
      - Ignored by ``spurctld``, which always uses its ``--state-dir`` flag
-       (itself defaulting to ``/var/spool/spur``). Read by ``spurd`` as the
+       (itself defaulting to ``/var/spool/spur``). A root ``spurd`` keeps job spool
+       folders in ``/var/spool/spur``, so it must stay root-owned; see
+       :ref:`spool root ownership <spool-root-ownership>`. Read by ``spurd`` as the
        fallback root for the supervisor session spool that lets running jobs
        survive an agent restart, used when neither the agent's ``--state-dir``
        flag nor ``SPUR_STEPD_STATE_DIR`` is set. Changing it relocates that
@@ -244,21 +249,45 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - none
      - Restart
-     - Seconds without a heartbeat before a node is marked Down. Unset by
-       default; the controller applies a 90-second fallback when absent.
-       Jobs on a Down node end as ``NODE_FAIL`` (``CANCELLED`` if already
-       being cancelled); a job submitted with
-       ``--requeue`` goes back to the queue, and is held there after
+     - Seconds without a heartbeat before the leader flags a node not-responding
+       (no new work, running jobs untouched) and checks on it. Unset by default;
+       the controller applies a 90-second fallback when absent. A ``spurd`` node
+       whose agent still answers is kept; one that fails the check on two
+       consecutive health passes is marked Down. Jobs on a Down node end as
+       ``NODE_FAIL`` (``CANCELLED`` if already being cancelled); a job submitted
+       with ``--requeue`` goes back to the queue, and is held there after
        ``max_batch_requeue`` requeues. Any run the job's nodes kept going is
        stopped when they heartbeat again, or when the job is relaunched there
-       (see :ref:`requeued-run-upgrade-notes` for older agents).
+       (see :ref:`requeued-run-upgrade-notes` for older agents). Also bounds how
+       long a returning node's recovery is held while it still reports runs the
+       controller ended or requeued, after which it is drained for an operator:
+       the hold lasts this long, or the node's kill, cleanup, and epilog budget
+       plus one heartbeat interval if that is longer. See :ref:`node-liveness`.
    * - ``health_tick_secs``
      - integer
      - ``30``
      - Restart
      - Seconds between node-health passes. After winning a Raft election the
        controller withholds DOWN marking for ``max(heartbeat_timeout_secs,
-       health_tick_secs)`` so heartbeats can refresh. Must be ``>= 1``.
+       health_tick_secs)`` so heartbeats can refresh. No node is flagged
+       not-responding in that window, so a silent node can still take new work.
+       Must be ``>= 1``.
+   * - ``max_stale_node_fraction``
+     - float
+     - ``0.5``
+     - Restart
+     - Largest fraction of watched nodes that may be suspect in one health
+       pass: nodes that fail their liveness probe, operator-managed nodes past
+       the heartbeat timeout, and, when either of those is present, nodes that
+       have missed a heartbeat (silent for ``heartbeat_timeout_secs`` minus
+       ``health_tick_secs``, kept between 35 and 45 seconds). Nodes whose agent
+       answers do not count. Watched nodes exclude ``DOWN``, drained
+       (``drain``), and suspended ones; draining (``drng``) and operator-managed
+       nodes are watched. Above the limit (rounded down, never below one node,
+       so a single silent node never trips it), the leader assumes the fault is
+       on its side, marks none of them Down, operator-managed ones included,
+       and logs an error. Must be greater than ``0`` and at most ``1``; ``1``
+       turns the check off. See :ref:`node-liveness`.
    * - ``max_batch_requeue``
      - integer
      - ``5``
@@ -285,7 +314,9 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - ``3600``
      - Live
      - How long a completed job stays in controller memory before eviction.
-       Accounting rows in PostgreSQL are unaffected.
+       Accounting rows in PostgreSQL are unaffected. With accounting enabled, a
+       job whose preemption counts are not yet exported can stay up to 24 hours
+       longer (see :ref:`preemption-outcome-export`).
    * - ``dispatch_reject_cooldown_secs``
      - integer
      - ``30``
@@ -324,8 +355,9 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - Live
      - Ceiling on a single launch, allocation-register, or multi-node PMIx
        prepare RPC to an agent. The agent runs the node prolog and any
-       container image unpack before it answers, so this must exceed your
-       slowest prolog. Range 0-86400;
+       container image unpack before it answers, and the node epilog too when
+       the launch then fails, so this must exceed your slowest prolog plus
+       ``[hooks] epilog_timeout_secs`` and 11 seconds. Range 0-86400;
        ``0`` disables it. A node that has died or become unreachable is
        detected sooner by channel keepalive, when keepalive is enabled; an
        agent that is still running but whose launch never completes is
@@ -354,14 +386,30 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
        ``heartbeat_timeout_secs``: the draining controller answers no
        heartbeats but still checks node health, so a grace within 35 seconds of
        that timeout (one heartbeat interval plus the flush) lets a full drain
-       mark nodes DOWN and fail their jobs, and so can ``0``, whose drain has no
-       bound. ``spurctld`` warns at startup in either case. Also keep the grace,
+       flag nodes not-responding and mark operator-managed nodes, which it
+       cannot probe, ``DOWN``. So can ``0``, whose drain has no bound.
+       ``spurctld`` warns at startup in either case. Also keep the grace,
        plus up to 5 seconds for the accounting flush that follows, below your
        service manager's stop timeout (systemd ``TimeoutStopSec``, Kubernetes
        ``terminationGracePeriodSeconds``): a ``SIGKILL`` from that timeout skips
        the flush. Requests still running when the grace period ends are only cut
        off at exit, so the flush is best-effort for accounting rows they write
        late.
+   * - ``script_placement``
+     - string
+     - ``"auto"``
+     - Live
+     - Where a batch script runs when its job does not say: ``"auto"`` (on the
+       first allocated node when the script itself calls ``srun``, ``mpirun``, or
+       ``mpiexec``, otherwise on every node), ``"batch-host"`` (on the first
+       allocated node only, as in Slurm), or ``"all-nodes"``. Users override it
+       per job with ``sbatch --script-placement`` or ``SBATCH_SCRIPT_PLACEMENT``.
+       Applied when a job is dispatched, so a reconfigure reaches every job that
+       has not started yet. Batch jobs never run on Kubernetes operator nodes.
+       ``"batch-host"`` and ``"all-nodes"`` need every node's ``spurd`` to be this
+       release or newer: until a node is upgraded, a job it would launch
+       differently waits for upgraded nodes instead of running there. See
+       :ref:`submit-script-placement` and :ref:`upgrading-script-placement`.
 
 ``[spurd]``
 -----------
@@ -540,6 +588,13 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - ``14``
      - Restart
      - Fairshare usage decay half-life, in days.
+   * - ``def_cpu_per_gpu``
+     - integer
+     - unset
+     - Live
+     - Cluster-wide default CPUs per allocated GPU for a GPU job that sets neither
+       ``-c`` nor ``--cpus-per-gpu`` and whose partition sets no
+       ``def_cpu_per_gpu``. Must be greater than ``0``.
    * - ``default_time_limit_minutes``
      - integer
      - ``0``
@@ -560,10 +615,14 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - string
      - ``NO``
      - Live
-     - Whether partition wall-time limits are enforced at submit. ``NO`` admits
-       over-limit jobs and lets them pend with a ``PartitionTimeLimit`` reason.
-       ``ALL`` rejects unless the job fits every requested partition; ``ANY``
-       rejects only when it fits none. Mirrors Slurm's ``EnforcePartLimits``.
+     - Whether partition limits are enforced at submit: wall time,
+       ``max_mem_per_node``, and requests a partition's per-node resource cap
+       could never hold (see :doc:`partition-resource-limits`). ``NO`` admits
+       over-limit jobs and lets them pend (``PartitionTimeLimit``,
+       ``PartitionConfig``, or ``PartitionTresLimit``). ``ALL`` rejects unless
+       the job fits every requested partition; ``ANY`` rejects only when it fits
+       none. A job over a cap only because of current load always pends,
+       whatever the setting. Mirrors Slurm's ``EnforcePartLimits``.
    * - ``complete_wait_secs``
      - integer
      - ``300``
@@ -572,10 +631,12 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        Nodes that have not confirmed completion are drained before their
        resources are released. If that drain cannot be committed, the job
        retains its allocation and the controller retries. A node reports only
-       after the job is killed and its cgroup cleanup finishes, so this should
-       exceed the larger kill wait (``kill_wait_secs`` or
-       ``timeout_kill_wait_secs``) plus ``[cgroup] cleanup_timeout_secs``; the
-       controller logs a warning when it does not.
+       after the job is killed, its cgroup cleanup finishes, and its node
+       epilog ends, so this should exceed the larger kill wait
+       (``kill_wait_secs`` or ``timeout_kill_wait_secs``) plus
+       ``[cgroup] cleanup_timeout_secs`` plus ``[hooks] epilog_timeout_secs``
+       and its 11 second kill sequence; the controller logs a warning when it
+       does not. See :ref:`the epilog timeout <epilog-timeout>`.
    * - ``kill_wait_secs``
      - integer
      - ``5``
@@ -587,12 +648,13 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        Ends early once the job's processes exit. Valid ``0``-``65533``; values
        below 5 act as 5. ``complete_wait_secs`` should exceed the larger kill
        wait (this or ``timeout_kill_wait_secs``) plus
-       ``[cgroup] cleanup_timeout_secs``, or a healthy node still being killed
-       or cleaned up is drained when the job is force-finished; the controller
-       logs a warning when it does not. Known issue: a requeued job
-       (requeue-mode preemption, ``scontrol requeue``)
-       frees its nodes at once, while the old run is still in its kill wait, so
-       another job can be dispatched onto them during that window. The window
+       ``[cgroup] cleanup_timeout_secs`` and the epilog bound, or a healthy
+       node still being killed, cleaned up, or in its epilog is drained when the
+       job is force-finished; the controller logs a warning when it does not.
+       Known issue: a requeued job (requeue-mode preemption,
+       ``scontrol requeue``) frees its nodes at once, while the old run is
+       still in its kill wait, so another job can be dispatched onto them
+       during that window. The window
        can last up to ``kill_wait_secs``, so keep it low if that matters with
        requeue-mode preemption. A requeued job itself is held out of the queue
        for the larger of ``2 x interval_secs + 3`` and ``kill_wait_secs``
@@ -610,7 +672,8 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        time-limited batch job moves to COMPLETING straight away and spends this
        wait there before ending ``TIMEOUT``. Valid ``0``-``65533``; values below
        5 act as 5. ``complete_wait_secs`` should exceed the larger kill wait
-       (this or ``kill_wait_secs``) plus ``[cgroup] cleanup_timeout_secs``. In
+       (this or ``kill_wait_secs``) plus ``[cgroup] cleanup_timeout_secs`` and
+       the epilog bound. In
        Slurm, ``KillWait`` also covers time limits; here that part is this
        setting. Does not yet reach ``srun`` steps
        (:ref:`kill wait note <kill-wait-steps-caveat>`). ``scontrol show config``
@@ -673,6 +736,17 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        ``sacctmgr``); the most specific value wins (QOS > partition > global).
        Mirrors Slurm's ``PreemptExemptTime``. Does not apply to idle-fill reclaim,
        which uses ``idle_fill_exempt_secs`` instead.
+   * - ``preempt_victim_order``
+     - list of strings
+     - ``["least_work", "fewest_jobs", "hash"]``
+     - Live
+     - Order among preemption victims of equal QOS priority, as keys in precedence
+       order: ``"least_work"`` (lose the least work per node freed: run time,
+       less time suspended, times nodes), ``"fewest_jobs"`` (evict the fewest jobs
+       per node freed) and ``"hash"`` (a stable hash of the preempting job and the
+       node). Node name breaks any remaining tie, and ``[]`` ranks by node name alone. The keys only
+       rank jobs that are already eligible. A key may be listed once. Also applies to
+       idle-fill reclaim. See :doc:`accounting`.
    * - ``idle_fill_enabled``
      - boolean
      - ``false``
@@ -772,6 +846,10 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
    the preemptor is over its QOS group node quota or no longer fits the node. A
    node in an active reservation is handed off only to a preemptor allowed to
    use that reservation, and idle-fill reclaim creates no handoff.
+
+   While its victims run out their grace or drain, and for the post-release
+   passes, the preemptor also keeps its share of its QOS and account
+   ``grptres`` caps, so another job under the same cap can't take that room.
 
    A handoff whose victims are still running out a grace, or draining after
    cancel preemption, survives a controller restart. Once a requeue takes effect, its
@@ -1396,7 +1474,8 @@ Slurm's ``PrivateData`` and narrows what a User sees.
        ``sstat``, ``sacct``/``spur history``, ``scontrol show job``/``step``,
        the jobs that ``scancel -p``, ``-A``, or ``-n`` selects, and REST
        ``/jobs`` and ``/job/{id}``. ``sreport job`` sizes follow the same rule
-       and total the jobs the caller can see. A coordinator also sees jobs in
+       and total the jobs the caller can see. ``sreport preemptions`` is scoped
+       when either ``"jobs"`` or ``"usage"`` is private. A coordinator also sees jobs in
        ``sacct`` and those reports for the accounts they coordinate. ``squeue``
        stays the caller's own jobs. ``squeue -u other``, ``squeue -j``,
        ``sacct -u other``, ``sacct -j`` for another user's job, and
@@ -1406,12 +1485,18 @@ Slurm's ``PrivateData`` and narrows what a User sees.
      - ``scontrol show assoc_mgr`` lists only the QOS and accounts the User takes
        part in, and only their own ``User=`` lines. A ``users=`` selector is
        replaced with their own name. ``Grp*`` totals still include every user's
-       jobs. ``sshare`` omits other users' rows. Account rows stay, and their
-       raw usage, account and cluster totals, ``NormUsage``, and ``% of Tot``
-       are left blank rather than computed from the User's rows alone.
+       jobs. ``sshare`` omits other users' rows and keeps the User's own,
+       showing zero usage in an account they have not used. Account rows stay,
+       and their raw usage, account and cluster totals, ``NormUsage``, and
+       ``% of Tot`` are left blank rather than computed from the User's rows
+       alone.
        ``sreport`` utilization leaves those same cells blank.
        A coordinator also sees usage for the accounts they coordinate; those
-       rows are filled in, and cluster totals stay blank.
+       rows are filled in, and cluster totals stay blank. A coordinator keeps
+       their own rows in other accounts too.
+       ``sreport preemptions`` shows only the caller's rows and coordinated
+       accounts. Preemption totals in ``sdiag`` and ``/metrics/scheduler`` are
+       cluster-wide aggregates and are not scoped.
        ``sprio`` and ``sreport job`` sizes follow ``"jobs"``, not ``"usage"``.
        ``"users"`` also drops other users from ``sshare``.
    * - ``"users"``
@@ -1496,7 +1581,7 @@ These control-plane mutations define cluster tenancy and require
 
 * partitions;
 * node state and labels — ``scontrol update NodeName=``, ``spur node drain``,
-  ``spur node remove``;
+  ``spur node remove``, ``scontrol delete NodeName=``;
 * ``scontrol reconfigure``;
 * admission tokens;
 * the k0s cluster manager.
@@ -1654,6 +1739,16 @@ two minutes, and ``2-0:0:90`` is two days and two minutes.
      - [string]
      - ``[]``
      - Accounts denied submission to this partition (deny-list).
+   * - ``qos``
+     - string or null
+     - ``null`` (none)
+     - Partition QOS. Its limits apply to every job in the partition on top of the
+       job's own QOS, and its usage is counted across all accounts and job QOSes,
+       so ``MaxTRESPU`` on it caps what one user holds in the partition however
+       many accounts they submit from. See :ref:`partition-qos`. Set at runtime
+       with ``scontrol update PartitionName=<name> QOS=<qos>``; ``QOS=`` clears it.
+       ``scontrol reconfigure`` leaves a runtime QOS in place when this key is
+       absent; ``qos = ""`` clears it.
    * - ``priority_tier``
      - integer
      - ``0``
@@ -1742,6 +1837,48 @@ two minutes, and ``2-0:0:90`` is two days and two minutes.
        ``scontrol update PartitionName=<name> GraceTime=<secs>`` and revert it with
        ``scontrol update PartitionName=<name> ClearGraceTime=yes``. See
        :ref:`preemption grace time <qos-preempt-grace>`.
+   * - ``max_tres_per_node``
+     - table<string, integer>
+     - ``{}`` (unlimited)
+     - Cumulative cap on what all of this partition's jobs together may hold on
+       one node. Keys: ``cpu``, ``mem`` (MiB), ``"gres/gpu"``,
+       ``"gres/gpu:<type>"``; any other key is a load error. A missing key is
+       unlimited; ``0`` forbids that resource. Binds even on an idle node. See
+       :doc:`partition-resource-limits`.
+   * - ``max_cpus_per_node``
+     - integer
+     - unset (unlimited)
+     - Shorthand for ``max_tres_per_node.cpu`` (Slurm ``MaxCPUsPerNode``).
+       Setting both is a load error, even when the values agree.
+   * - ``max_mem_per_node``
+     - integer (MiB)
+     - unset
+     - Largest memory one job may use on one node (per job, not cumulative).
+       Mutually exclusive with ``max_mem_per_cpu``.
+   * - ``max_mem_per_cpu``
+     - integer (MiB)
+     - unset
+     - Largest memory per allocated CPU. A job asking for more is given more
+       CPUs rather than rejected. Mutually exclusive with ``max_mem_per_node``.
+   * - ``def_mem_per_node`` / ``def_mem_per_cpu`` / ``def_mem_per_gpu``
+     - integer (MiB)
+     - unset
+     - Memory a job gets in this partition when it requests none. At most one
+       of the three may be set.
+   * - ``def_cpu_per_gpu``
+     - integer
+     - unset
+     - CPUs per allocated GPU for a GPU job that sets neither ``-c`` nor
+       ``--cpus-per-gpu`` — Slurm's ``DefCpuPerGPU``. Resolved when the job is
+       submitted; a job listing several partitions uses it only if they all
+       agree. Falls back to ``[scheduler] def_cpu_per_gpu``. Must be greater
+       than ``0``.
+
+``max_cpus_per_node`` and the five memory knobs above must be greater than
+``0``; a ``0`` is a load error. Omit the key for no limit. ``scontrol`` and the
+API read ``0`` as "unset", so a ``0`` here would change meaning once shown and
+set again through them. To forbid a resource, set its key to ``0`` in
+``max_tres_per_node``.
 
 ``[[nodes]]``
 -------------
@@ -1773,7 +1910,7 @@ matches, and the first matching entry wins.
    * - ``cpus``
      - integer
      - ``0``
-     - Live
+     - Live; Restart on an entry that sets ``restricted_cores_per_gpu``
      - Cap on schedulable CPUs. The agent autodetects the host; a configured value
        below the detected count wins, a value above it is ignored (config cannot
        invent hardware). ``0`` means unset (use detected). Set this to the core
@@ -1789,7 +1926,7 @@ matches, and the first matching entry wins.
    * - ``reserved_memory_mb``
      - integer
      - ``0``
-     - Live; Restart on an entry that sets spec cores
+     - Live; Restart on an entry that sets spec cores or ``restricted_cores_per_gpu``
      - Memory in MB held back from the detected total for the OS and runtime
        (e.g. ROCm), so jobs cannot be packed into headroom the host needs. Applied
        together with ``memory_mb``; the smaller resulting value wins. Must be less
@@ -1827,6 +1964,33 @@ matches, and the first matching entry wins.
        *on* the specialized cores unless ``SlurmdOffSpec`` is set: Spur defaults
        to keeping them off, since the service that owns the cores (e.g. a WEKA
        client) expects them to itself.
+   * - ``restricted_cores_per_gpu``
+     - integer
+     - ``0``
+     - Restart
+     - Cores reserved next to each GPU for jobs that hold that GPU — Slurm's
+       ``RestrictedCoresPerGPU``. Each GPU, in stable-id order, takes the
+       lowest cores of its affinity that are not spec cores or another GPU's:
+       the ``cores`` of its ``[[devices.gres]]`` entry if set (see
+       ``[devices]`` below), else the cores of its NUMA node. Jobs without GPUs
+       never get these cores. Requires ``[cgroup] enabled = true`` and
+       ``constrain_cores = true`` (a load error otherwise). A node whose GPUs
+       have no affinity, or too few free cores near them, is excluded from
+       scheduling with a ``core-layout:`` reason. ``0`` means unset. Unlike
+       Slurm, GPUs are taken in stable-id order rather than gres.conf order,
+       and a node with the setting but no GPUs keeps all its cores for jobs
+       instead of being marked down. With it, a ``cpus`` cap shrinks the CPUs
+       jobs may use to whole cores and, as with Slurm's configured core count,
+       keeps the lowest cores in socket-major order (the last socket's highest
+       cores go first; spec cores are set aside before counting). Reserved
+       cores per GPU are chosen inside what remains; a cap too small to leave
+       each GPU its reserved cores is a ``core-layout:`` error, and changing
+       ``cpus`` on such an entry needs a restart. Once picked, a GPU keeps its
+       reserved cores when the layout is recomputed (a GPU added, removed or
+       repartitioned, a spec or cap change) when possible: only new GPUs, or
+       GPUs whose cores are no longer near them or usable, take the lowest
+       free cores near them. If keeping every GPU's cores would leave some
+       GPU too few, every GPU is re-picked lowest-first, as before.
    * - ``gres``
      - [string]
      - ``[]``
@@ -1854,16 +2018,19 @@ matches, and the first matching entry wins.
 
 .. note::
 
-   ``[[nodes]]`` is not a node roster. A node joins the cluster when ``spurd``
-   registers with the controller, so adding a block here does not create a node,
-   and removing one does not remove a node — it only clears that node's features,
-   weight, and resource caps (reverting to the agent-detected inventory). Remove a
-   node with ``spur node remove <node>``, which takes a
-   :ref:`cluster admin <privileged-operations>`. When ``spurd`` stops, the node
-   stays in the inventory as ``down`` with the reason ``agent shutdown``. It
-   returns to service when the agent registers and sends heartbeats again. An
-   operator drain is kept through the restart. This differs from Slurm, where
-   ``NodeName=`` lines in ``slurm.conf`` define the roster.
+   ``[[nodes]]`` does not list the nodes in the cluster. A node joins the
+   cluster when ``spurd`` registers with the controller, so adding a block here
+   does not create a node, and removing one does not remove a node — it only
+   clears that node's features, weight, and resource caps (reverting to the
+   agent-detected inventory). Remove a node with ``spur node remove <node>``,
+   which takes a :ref:`cluster admin <privileged-operations>`. When ``spurd``
+   stops, the node stays in the inventory as ``down`` with the reason
+   ``agent shutdown``. It returns to service when the agent registers and sends
+   heartbeats again. An operator drain is kept through the restart. A removed
+   node stays out while its ``spurd`` keeps running and returns when ``spurd``
+   restarts (older agents return at once); see :ref:`keeping a removed node out <removed-node-keep-out>`. This differs
+   from Slurm, where ``NodeName=`` lines in ``slurm.conf`` define the node set.
+   For configuration-driven removal in Spur, see :ref:`configured-node-list`.
 
 Resuming a node with ``scontrol update NodeName=<node> State=RESUME`` (or
 ``State=IDLE``) clears its administrative hold. The displayed state reflects
@@ -1889,12 +2056,15 @@ root, which every job runs under:
 
 * ``cpuset.cpus`` excludes the spec CPUs, so no job can land on them.
 * ``memory.high`` is set to the node's memory minus ``reserved_memory_mb``. It
-  only throttles jobs. ``memory.max`` is lowered to the same value only at a
-  moment when no job runs on the node, because lowering a hard limit below a
-  running job's usage can OOM-kill it. Until then the reservation is pending
-  (throttled, not hard-capped); drain the node once to make it hard right away.
-  A restarted ``spurd`` keeps a ``memory.max`` its predecessor set. Without
-  ``reserved_memory_mb`` the root's memory limits stay at ``max``.
+  only throttles jobs. ``memory.max`` is lowered to the same value once no job
+  that was running when ``spurd`` took up the current layout (or started) is
+  still running, because lowering a hard limit below a running job's usage can
+  OOM-kill it. Until then the reservation is pending (throttled, not
+  hard-capped). For jobs running at a layout change, ``memory.high`` and
+  ``memory.max`` are held at their previous values until those jobs end; a
+  change that leaves jobs more memory applies at once. A restarted ``spurd``
+  keeps a ``memory.max`` its predecessor set. Without ``reserved_memory_mb`` the
+  root's memory limits stay at ``max``.
 
 The service itself still has to pin to the reserved CPUs (e.g. WEKA's own
 ``isolate_cpusets`` / frontend core setting); Spur guarantees only that jobs stay
@@ -1907,14 +2077,35 @@ until its layout is written to the root.
 
 **Showing it.** ``scontrol show node`` reports ``CPUTot`` (all CPUs),
 ``CPUEfctv`` (CPUs left for jobs), ``CoreSpecCount``, ``CPUSpecList`` (the source
-of truth for which CPUs are reserved) and ``MemSpecLimit``.
+of truth for which CPUs are reserved), ``MemSpecLimit`` and, when
+``restricted_cores_per_gpu`` is set, ``RestrictedCoresPerGPU=<cores>(CPUs:<list>)``
+(the ``(CPUs:...)`` part, the union over all GPUs, is omitted when the node has no
+GPUs to reserve cores for). Each GPU's own picks are on its ``GPUDevice=`` line as
+``ReservedCPUs=<list>``, next to ``AffinityCPUs=<list>``, the CPUs they are
+drawn from (its ``[[devices.gres]] cores=``, else its NUMA node's). The
+``CPUTot=`` line carries ``Sockets=``, ``CoresPerSocket=`` and ``ThreadsPerCore=``
+from the node's reported topology.
 
-**Changing it.** ``core_spec_count``, ``cpu_spec_list`` and ``daemons_off_spec``
-are restart-only, and so is ``reserved_memory_mb`` on an entry that sets spec
-cores, because the layout is part of the inventory agent and controller agree on.
+**Changing it.** ``core_spec_count``, ``cpu_spec_list``, ``daemons_off_spec`` and
+``restricted_cores_per_gpu`` are restart-only, and so are ``reserved_memory_mb``
+on an entry that sets spec cores or ``restricted_cores_per_gpu`` and ``cpus`` on
+an entry that sets ``restricted_cores_per_gpu``, because the layout is part of
+the inventory agent and controller agree on.
 ``scontrol reconfigure`` with such a change is rejected as a whole and applies
 nothing, including unrelated live edits in the same file. Change the settings and
 restart the controllers; agents pick up the new layout when they re-register.
+
+A GPU whose new reserved CPUs are still held by jobs that started before the
+change is not used until those jobs end: queued jobs that need it wait with
+pending reason ``Resources``; that wait does not count toward
+``max_batch_requeue``. A launch refused because those CPUs are still held is
+spared up to 5 times before it counts. CPU-only jobs are not affected.
+
+Running jobs keep their CPUs and memory limits until they end: ``spurd`` never
+removes a CPU a running job is bound to from the ``spur`` root, and holds the
+root's ``memory.high`` and ``memory.max`` at their previous values while jobs
+from before the change run. The root narrows to the new layout as those jobs
+end.
 
 **When it cannot be enforced.** A node is excluded from scheduling and shown as
 ``DRAIN`` with a ``core-layout:`` reason (in ``sinfo -R``, ``scontrol show node``
@@ -1931,10 +2122,14 @@ and the REST API) when:
 This is derived state, not an operator drain, and clears once the cause is fixed.
 A restarted ``spurd`` leaves the root exactly as it found it until it has
 received the node's policy; if the controller cannot compute it, ``spurd`` keeps
-the existing limits and refuses new jobs. ``spurd`` resets only root limits it
-wrote itself (a marker in its state directory records them, and is removed if
-the root is gone after a reboot); limits an operator set on the ``spur`` root on
-a node without specialization are left alone.
+the existing limits and refuses new jobs. ``spurd`` resets root limits it wrote
+itself (a marker in its state directory records them, and is removed if the root
+is gone after a reboot), and also resets a root it finds already narrower than
+its current layout allows, even without that marker, as long as the node holds
+a core layout. Limits an operator set on the ``spur`` root on a node without
+specialization — neither spec cores nor ``restricted_cores_per_gpu`` configured —
+are left alone; on a node with either, ``spurd`` owns the root and resets limits
+it did not set itself.
 
 ``[network]``
 -------------
@@ -2036,6 +2231,21 @@ WireGuard mesh networking and the agent port.
        so changing it needs a restart rather than ``scontrol reconfigure``. See
        :doc:`accounting`.
 
+.. note::
+
+   **Diagnosing a message that failed to decode.** If a controller cannot decode
+   a request, it logs a warning naming the message type, its length, its SHA-256,
+   and the underlying decode error. For an invalid-UTF-8 field such as a corrupted
+   job script it adds a *candidate* location — the field path, the byte offset of
+   the first non-UTF-8 byte, and a short hex window — flagged as a heuristic,
+   because a non-UTF-8 byte can fall in a legitimate binary field rather than at
+   the real fault. The surrounding bytes may belong to another caller, so they
+   stay in the log and never go back to the client; the client's error carries the
+   message type, the decode error, the length, and the candidate offset — never
+   the bytes. That same warning records the method, the peer, and whether the
+   request was ``forwarded``, so it alone tells a corrupted direct request from a
+   corrupted forwarded one (the ``audit_rpcs`` log does not carry that flag).
+
 ``[rlimits]``
 -------------
 
@@ -2063,6 +2273,37 @@ POSIX ``RLIMIT_*`` values ``spurd`` applies to job steps at launch.
 
    ``memlock = "unlimited"`` lets RDMA and NCCL workloads pin memory out of the box.
    Lower it only when a hard cap is required.
+
+.. _salloc-config:
+
+``[salloc]``
+------------
+
+How ``salloc`` (``spur alloc``) behaves once its allocation is granted. ``salloc``
+reads this from ``spur.conf`` on the host it runs on, so set it on every login
+node.
+
+**Reload: none.** Each ``salloc`` invocation reads the file.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 10 10 56
+
+   * - Field
+     - Type
+     - Default
+     - Description
+   * - ``use_interactive_step``
+     - bool
+     - ``false``
+     - Start the shell as an interactive step on the allocation's first node
+       instead of on the submit host, so the work typed at the prompt runs on
+       the allocated hardware and inside the job's cgroup. Slurm
+       ``LaunchParameters=use_interactive_step``. Applies only when
+       ``salloc``'s stdin is a terminal, so scripted ``salloc`` runs keep a
+       local shell. Users override it per invocation with
+       ``--interactive-step`` / ``--no-interactive-step``. See
+       :ref:`salloc-interactive-step`.
 
 ``[mpi]``
 ---------
@@ -2192,7 +2433,7 @@ Controls which nodes may register with the controller.
    * - ``mode``
      - string
      - ``"open"``
-     - Node admission mode. ``open`` lets any node register; ``token`` requires a
+     - Node admission mode. ``open`` requires no join token; ``token`` requires a
        registering ``spurd`` to present a valid admission token. Job completion
        reports are not node-authenticated: in either mode, any caller that
        passes RPC authentication can report a job finished by naming one of its
@@ -2202,7 +2443,121 @@ Controls which nodes may register with the controller.
        token. Every other completion report, including one for the same
        ``srun --pty`` job, is taken on trust.
 
+   * - ``node_names``
+     - string[]
+     - unset
+     - Optional list of the nodes allowed in the cluster, expressed as node
+       names or Slurm hostlist expressions. Applies in both admission modes.
+       Unset (and no list saved) means no name filter: any node that passes
+       the admission mode registers. An explicit empty list permits no nodes.
+       See :ref:`configured-node-list`.
+
 See :doc:`accounting` for managing admission tokens with ``spur token``.
+
+.. _configured-node-list:
+
+Configuration-driven node removal
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default ``node_names`` is unset, so registration is not filtered by name:
+any node that passes the admission mode registers, and registered nodes remain
+in the inventory until explicitly removed with ``spur node remove <node>``. ``[[nodes]]`` entries describe resource limits
+and scheduling policy; deleting one does not delete a registered node.
+
+To manage the inventory through ``spur.conf``, list the allowed nodes:
+
+.. code-block:: toml
+
+   [admission]
+   mode = "open"  # or "token"; node_names is enforced in either mode
+   node_names = ["compute[01-04]", "service-a"]
+
+``node_names`` takes effect through ``scontrol reconfigure``, which saves the list
+in Raft and is the only operation that deletes nodes for it; a restart never
+saves the list or deletes a node. List each node under the name it registers
+with: ``spurd --hostname``, or the host's own hostname, which may be a fully
+qualified name. ``sinfo`` shows the registered names.
+
+On ``scontrol reconfigure``, registered nodes absent from the new list are
+deleted, including DOWN nodes whose agent or container is already gone. The
+controller refuses the whole reconfigure, every section included, if any node to
+be deleted still holds job allocations, has allocated resources, belongs to a
+reservation, or belongs to the managed Kubernetes cluster. Drain those nodes, wait
+for their allocations to finish, and remove reservation and Kubernetes membership
+first. ``spur k8s remove-nodes`` removes workers from a cluster brought up with
+``spur k8s up --nodes``, ``--partition``, or ``--selector`` while it is up. A
+control-plane node, the last members, a degraded cluster, or a cluster brought up
+without a scope (which spans every node) needs ``spur k8s down``. Node roles clear
+once the teardown finishes, so retry the reconfigure if it reports that the
+teardown has not finished. In the same change, remove a deleted node from any
+partition ``nodes`` list and external block file that names it, and cancel
+pending jobs that request it by name; such jobs otherwise stay pending, and a
+block file that still names it makes every later ``scontrol reconfigure`` fail.
+
+On each deleted host, stop and disable ``spurd``. A still-running agent keeps
+retrying registration and logging the refusal, and a restarted one exits, so a
+service manager that restarts it loops. Remove the host's mesh peer as described
+in :ref:`wireguard-remove-node`.
+
+The list and its deletions commit together, before any partition change in the
+same reconfigure, so a refusal leaves the list, the nodes, and the partitions
+unchanged. A reconfigure that fails or times out after submitting the list may
+still save it and delete nodes, and some partition changes and the rest of the new
+configuration may be unapplied. Fix the cause and rerun ``scontrol reconfigure``,
+which is safe to repeat, to reach a known state.
+
+Once saved, the list rejects later registration of an excluded name, so a
+still-running or recreated agent cannot recreate a deleted record. To admit it
+again, restore its name and reconfigure. ``spur node remove`` of a node that is
+still listed does not keep it out: its agent registers again on its next
+heartbeat. Adding names does not create node records: each permitted agent must
+register. While a saved list is in force (not a cleared one), reservations,
+Kubernetes membership, and job placement also refuse nodes that are excluded or
+not yet registered. A token is
+still required when ``mode = "token"``. The list applies to all node sources;
+there is no mode that mixes listed and unlisted nodes. Names match exactly,
+including case. ``spurctld`` refuses to start, and ``scontrol reconfigure``
+fails, if the list is invalid; other programs that read the same file ignore it.
+Before a rolling restart, run ``scontrol reconfigure`` on the edited file so a
+typo is caught while the controllers are still running; a valid list is then
+saved and applied, deleting unlisted nodes as described above.
+
+``node_names = []`` deliberately deletes every registered node, subject to the
+same refusals, and rejects every new registration. Removing the field and running
+``scontrol reconfigure`` saves a cleared list: dynamic registration resumes and
+nothing is refused for being unregistered. Deleted records are not restored, but
+any agent still running on a deleted host registers again on its next heartbeat.
+Removing the field without running ``scontrol reconfigure`` keeps a saved list in
+force. Names support letters, digits, dots, underscores, and hyphens; the list is
+bounded to 100,000 distinct names of at most 255 bytes each, and to 1,000,000
+names counted before duplicates are removed. Wildcards and label selectors belong
+in ``[[nodes]]`` and ``[[partitions]]``, not here.
+
+Before the first ``scontrol reconfigure`` saves a list, the current leader refuses
+names that are neither in the list it loaded at startup nor already registered.
+On the first registration it accepts, it logs once per controller process that
+the list is not saved yet. Registered nodes missing from the list are kept, and
+job placement, reservations, and Kubernetes membership are not checked against
+it. A failover can change which list applies, so give every controller the same
+file. Once any list has been saved or cleared, it is restored from Raft and
+snapshots and remains authoritative across leader changes and controller
+restarts. A different list in the file is logged the same way and ignored until
+``scontrol reconfigure``, which reads the leader's file; a file without
+``node_names`` logs nothing. A refused agent logs ``is not allowed by
+admission.node_names`` when it starts; a running agent only logs that its
+re-registration failed.
+
+In Slurm, the ``NodeName=`` lines in ``slurm.conf`` define the node set; there is
+no separate deletion-enabling knob. In Slurm 24.11 and later, a node is removed by
+draining it, removing it from ``slurm.conf`` on every host, and running
+``scontrol reconfigure``. Slurm 24.05 and earlier require stopping ``slurmctld``,
+updating ``slurm.conf`` everywhere, restarting every ``slurmd``, and then starting
+``slurmctld``. See the `Slurm node-removal FAQ
+<https://slurm.schedmd.com/faq.html#rem_nodes>`_. Slurm `dynamic nodes
+<https://slurm.schedmd.com/dynamic_nodes.html>`_ are not defined in
+``slurm.conf`` and are removed with ``scontrol delete nodename``. Spur makes this
+list explicit to preserve existing deployments that discover nodes dynamically.
+Upgrade every controller before setting it; see :ref:`upgrading-node-names`.
 
 ``[devices]``
 -------------
@@ -2228,9 +2583,13 @@ converges to hardware changes without an agent restart — see
    * - ``auto_detect``
      - bool
      - ``true``
-     - Discover GPUs from AMD KFD sysfs when the CDI cache is empty (AMD only).
-       Also refresh topology for matching AMD devices in on-disk CDI specs;
-       see :doc:`fabric-observation`.
+     - Discover devices from sysfs (AMD GPUs via KFD) for every device kind
+       (``gpu``) that no on-disk CDI spec supplies. An on-disk spec supplying a
+       kind, under any CDI kind name (``amd.com/gpu`` or ``hpc.example.org/gpu``
+       both supply ``gpu``), turns off discovery of that kind only, and
+       ``spurd`` logs a warning saying so. For an on-disk ``amd.com/gpu`` spec,
+       only refresh topology for its matching AMD devices; see
+       :doc:`fabric-observation`.
    * - ``cdi_spec_dirs``
      - [string]
      - ``[]``
@@ -2242,8 +2601,9 @@ converges to hardware changes without an agent restart — see
      - File-based or countable GRES pools; see below.
 
 Each ``[[devices.gres]]`` entry uses Slurm GRES syntax with fields ``name``
-(required), ``type``, ``file``, ``multiple_files``, ``count``, ``cores``, ``links``,
-and ``flags`` ([string]). Examples:
+(required), ``type``, ``file``, ``multiple_files``, ``count``, ``cores`` and
+``flags`` ([string]). ``links`` is accepted for Slurm compatibility but has no
+effect. Examples:
 
 .. code-block:: toml
 
@@ -2257,6 +2617,33 @@ and ``flags`` ([string]). Examples:
    type = "lustre"
    count = 4096
    flags = ["count_only"]
+
+``cores`` lists the cores near a device, by core index as in Slurm's
+``gres.conf Cores=`` (for example ``"0-63"``). Only GPUs use it, to place their
+reserved cores; on other kinds it is accepted and has no effect. To set
+``type`` or ``cores`` on a device Spur already knows from CDI (auto-detected,
+or from a CDI spec), give an entry of the same ``name`` that names one of its
+device nodes, for example a GPU's render node or the ``uverbs`` node of a NIC. The
+entry is merged into the devices it names instead of adding a device: its
+``type`` and ``cores``, where set, replace what discovery or the CDI annotations
+reported, and each device keeps its discovered device nodes.
+``/dev/kfd`` and other nodes every device of a kind shares do not name a
+device. A node several devices share, such as the ``/dev/dri/cardN`` of a
+partitioned GPU, names all of them unless the entry also names a node of only
+one. Device nodes of the entry outside the devices it names are dropped, with
+a warning in the ``spurd`` log. An entry that names no known device is a device
+of its own, unless it shares a device node with a discovered or CDI device;
+then it is dropped with a warning. Entries may share nodes with each other,
+such as a partitioned GPU's card node or a vendor control node. A GPU with no ``cores`` uses the CPUs of its NUMA
+node. Each partition of a partitioned GPU has its own render node, so give one
+entry per partition to set them apart.
+
+.. code-block:: toml
+
+   [[devices.gres]]
+   name = "gpu"
+   file = "/dev/dri/renderD128"
+   cores = "0-15"
 
 Node inventory convergence
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2400,8 +2787,16 @@ the device filter; each step runs in its own ``step_<n>`` leaf underneath it and
 inherits both, because cgroup v2 will not hold processes in a node whose
 children have controllers enabled. The limits are derived from the **per-node
 budget the controller allocated** — not from the ``--cpus-per-task`` / ``--mem``
-the user requested. Kubernetes jobs are unaffected: there the kubelet owns the
-cgroups.
+the user requested. A step that asks for a share of its own adds a CPU cap,
+memory cap or device filter to its leaf on top of the job's
+(:ref:`step-own-share`); that needs root, ``enabled``, and the matching
+``constrain_*`` setting, or the step is refused. Kubernetes jobs are unaffected:
+there the kubelet owns the cgroups.
+
+``spurd`` also enables the ``io`` controller for job directories, so each
+``job_<id>_<attempt>`` has an ``io.stat`` with the job's block-device I/O.
+No I/O limits are set; a kernel without the controller only loses those
+statistics.
 
 .. warning::
 
@@ -2410,8 +2805,8 @@ cgroups.
    ``CAP_NET_ADMIN`` for the device filter, say — logs a warning and runs the work
    unconstrained. Set ``required = true`` to make that case fail closed instead.
    See :ref:`cgroup-containment-gaps` for what remains even then: a step leaf
-   carries no budget of its own, and the site-supplied task hooks run outside
-   the job cgroup.
+   carries no budget of its own unless the step asks for one, and the
+   site-supplied task hooks run outside the job cgroup.
 
 .. note::
 
@@ -2501,7 +2896,8 @@ cgroups.
        continues after the deadline; it does not authorize resource reuse.
        Raise it on nodes where teardown is slow (large-memory jobs, GPU reset,
        network filesystem unmounts), but keep ``[scheduler] complete_wait_secs``
-       above the larger kill wait plus this value so the agent, not a
+       above the larger kill wait plus this value plus the epilog bound
+       (``[hooks] epilog_timeout_secs`` and 11 seconds) so the agent, not a
        force-finish, drains the node. The controller's warning checks its own
        ``[cgroup] cleanup_timeout_secs``, while each agent uses the value in its
        node's ``spur.conf`` (read at agent start, so ``scontrol reconfigure``
@@ -2534,9 +2930,16 @@ cgroups.
        not a device node is ignored, so an entry for hardware this node lacks is
        harmless. Read once at agent startup, like the rest of ``[cgroup]``.
 
-A job submitted without ``--mem`` has no memory budget, so ``memory.max``,
-``memory.high``, and ``memory.swap.max`` are all left at the kernel default.
-Constraining swap to zero while memory stayed unlimited would be incoherent.
+A job submitted without ``--mem``, ``--mem-per-cpu``, or ``--mem-per-gpu``
+(and whose partition sets no ``def_mem_per_*`` either) has no memory budget
+of its own, but is not left unbounded: ``memory.max`` and ``memory.high`` are
+both capped at the node's schedulable memory instead, with no
+``allowed_ram_percent`` scaling — matching Slurm's ``task/cgroup`` for a job
+with no ``--mem``. Swap is sized from that ceiling the same way as for an
+explicit budget. Only when the node's own schedulable memory cannot be
+determined either are ``memory.max``, ``memory.high``, and
+``memory.swap.max`` left at the kernel default; constraining swap to zero
+while memory stayed unlimited would be incoherent.
 
 The two ``constrain_*`` memory switches interact, matching Slurm. Constraining
 swap on its own does **not** leave RAM unlimited: the RAM ceiling becomes the
@@ -2690,7 +3093,8 @@ them, so a site's existing percentages carry over directly.
      -
    * - ``OOMKillStep``
      - ``oom_kill_job``
-     - Applies to the whole job; Spur has no per-step cgroups yet.
+     - Applies to the whole job, and to just the step when a step that set its
+       own ``--mem`` goes over it.
 
 Deliberate differences from Slurm:
 
@@ -2708,8 +3112,6 @@ Deliberate differences from Slurm:
   the step keep running; set ``oom_kill_job = false`` for that behaviour.
 - **No CFS quota.** Slurm never writes ``cpu.max``; neither does Spur by default.
   ``cpu_quota`` exists for sites that want one.
-- **No ``--mem`` means unbounded.** Slurm substitutes the node's configured
-  ``RealMemory``; Spur has no such per-node figure and leaves the ceilings unset.
 - **No plugin selectors.** ``CgroupPlugin``, ``TaskPlugin``, and ``ProctrackType``
   have no Spur equivalent — the mechanism is not pluggable.
 - **Raising ``allowed_ram_percent`` above 100 over-commits the node** and can
@@ -2821,7 +3223,7 @@ submitting host on each invocation.
      - Agent restart
    * - ``epilog``
      - ``Epilog``
-     - compute node, at job termination
+     - compute node, at job termination — and when a launch fails after the ``prolog`` ran but before the job's supervisor started, before the failure is reported
      - Agent restart
    * - ``prolog_slurmctld``
      - ``PrologSlurmctld``
@@ -2861,6 +3263,99 @@ submitting host on each invocation.
    ``reconfigure`` validates ``job_submit`` and ``job_submit_lua`` before swapping
    the config, so a broken submit hook is rejected rather than applied — the
    previous configuration stays in place and the command reports an error.
+
+.. _epilog-timeout:
+
+Epilog timeout
+~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 16 10 10 14 30
+
+   * - Field
+     - Slurm equivalent
+     - Type
+     - Default
+     - Reload
+     - Description
+   * - ``epilog_timeout_secs``
+     - ``PrologEpilogTimeout``
+     - integer
+     - ``120``
+     - Agent restart (new jobs)
+     - Seconds the compute-node ``epilog`` may run, from 1 to 86400. At the
+       limit its whole process group gets ``SIGTERM``, and whatever remains of
+       the group 5 seconds later gets ``SIGKILL``. A timed-out epilog counts
+       as a failed one. A running job keeps the value captured at launch.
+
+Slurm leaves ``PrologEpilogTimeout`` unset, so its epilog may run forever.
+Spur bounds it because a job's node stays held until its epilog ends. The
+epilog is finished when the script's own process exits. Anything it leaves
+running in the background does not hold the node, and its ``stderr`` is logged
+for one more second.
+
+A cancelled or finished job's node is not released while its teardown is
+still running, with one exception after a ``spurd`` restart: a supervisor the
+restarted agent re-adopts has its job reported complete once the workload
+exits, possibly before its epilog runs. That node can be released mid-epilog,
+and an epilog failure may not drain it.
+
+The node agent normally force-reclaims a job's supervisor 30 seconds after a
+cancel. A supervisor waiting for its cgroup to empty, or running the node
+epilog, holds a lease that defers that reclaim:
+
+- The cleanup lease lasts what remains of ``[cgroup] cleanup_timeout_secs``,
+  plus 30 seconds for rootfs and spool removal.
+- The epilog lease lasts ``epilog_timeout_secs`` plus 11 seconds for the kill
+  sequence and output drain, plus 30 seconds for the SPANK exit hooks and the
+  completion report. A node with SPANK plugins but no epilog script gets the
+  30 seconds alone.
+
+When a supervisor drops a lease the reclaim was waiting on, the agent gives it
+another 30 seconds to report before reclaiming it. However long a supervisor's
+leases claim, the agent stops deferring after a full cleanup timeout plus the
+longest allowed epilog.
+
+The node is drained when its teardown does not confirm it is ready for
+another job. The drain reason is one of:
+
+``epilog script failed``
+   The epilog exited non-zero or hit ``epilog_timeout_secs``. The ``spurd`` log
+   says which.
+
+``job teardown did not complete before its supervisor was lost``
+   The supervisor that runs the node epilog (the batch or allocation step's)
+   recorded the job's exit, then was lost (crashed, or force-reclaimed) before
+   recording the epilog result. This covers every stage of teardown, including
+   ``task_epilog``, the cgroup wait, and the epilog itself. If the epilog was
+   running, its orphaned process group is killed first. The node also drains
+   with this reason when the agent cannot read or update the lost
+   supervisor's teardown record; the ``spurd`` log has the error.
+
+The agent recognizes the process group of an orphaned epilog by the random
+``SPUR_HOOK_GROUP_TOKEN`` each epilog run receives in its environment. A
+group none of whose processes still carry it is left running, since the agent
+cannot tell it from an unrelated group that reused the ID.
+
+``task_epilog`` has no timeout, as in Slurm. If a batch step's
+``task_epilog`` is still running when its supervisor is force-reclaimed after a
+cancel, the node is drained with the second reason.
+
+.. note::
+
+   Keep ``[scheduler] complete_wait_secs`` above the larger kill wait plus
+   ``[cgroup] cleanup_timeout_secs`` plus ``epilog_timeout_secs`` plus 11
+   seconds. The defaults satisfy this: 30 + 60 + 120 + 11 = 221, under 300.
+   Otherwise the controller force-finishes the job and drains the node before
+   a slow but healthy epilog has finished. The controller's warning checks its
+   own ``epilog_timeout_secs``, so set it to the largest any node uses.
+
+.. warning::
+
+   Upgrading from a release without this setting bounds every node epilog at
+   120 seconds. Before upgrading, raise ``epilog_timeout_secs`` on nodes
+   whose epilog can take longer, and ``complete_wait_secs`` with it.
 
 ``[notifications]``
 -------------------
@@ -2997,7 +3492,9 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - ``false``
      - Restart
      - Enable the Spur-managed k0s cluster. Requires restarting the controller
-       **and** every agent.
+       **and** every agent. A controller started with it off refuses
+       ``spur k8s up`` and ``add-nodes``, and ``down`` while any node holds a
+       k0s role.
    * - ``distro``
      - string
      - ``"k0s"``
@@ -3127,6 +3624,7 @@ The controller validates ``spur.conf`` on load and refuses to start on error:
 
 - ``cluster_name`` must be non-empty.
 - ``controller.max_batch_requeue`` must be ``>= 1``.
+- ``controller.max_stale_node_fraction`` must be greater than ``0`` and at most ``1``.
 - When ``[cluster]`` is enabled:
 
   - ``distro`` must be ``"k0s"``.

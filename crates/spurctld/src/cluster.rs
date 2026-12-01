@@ -1,15 +1,18 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "preemption_usage.rs"]
+mod preemption_usage;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use spur_core::account_limits::{
     check_account_limits_with_grp_node_charge, check_account_standalone_limits,
@@ -19,7 +22,7 @@ use spur_core::accounting::{
     AccountLimits, PerUserCaps, Qos, ScopeLimitUsage, TresRecord, TresType, UserLimitUsage,
 };
 use spur_core::burst_buffer::BbStageState;
-use spur_core::config::{EnforcePartLimits, HealthCheck, SlurmConfig};
+use spur_core::config::{EnforcePartLimits, HealthCheck, NodeInventory, SlurmConfig};
 use spur_core::core_layout::{CoreLayout, NodeCoreSettings};
 use spur_core::end_reason::{Actor, CancelProvenance, LastRequeue, NodeFailure};
 use spur_core::job::{
@@ -28,6 +31,9 @@ use spur_core::job::{
 };
 use spur_core::node::{Node, NodeEvent, NodeSource, NodeState};
 use spur_core::partition::{requested_partition_names, Partition, PreemptMode};
+use spur_core::partition_limits::{
+    candidate_requests, PartitionLimitsUpdate, PartitionResourceLimits,
+};
 use spur_core::qos::{
     check_qos_limits_with_grp_node_charge, check_qos_standalone_limits, check_qos_submit_limits,
     QosCheckResult,
@@ -51,6 +57,12 @@ use crate::limits_cache::{consumed_minutes, GrpWallCache, QosCache};
 use crate::pmix_dispatch;
 use crate::raft::{ClientResponse, JobFinalized, SpurRaft, StateMachineApply};
 use crate::sched_stats::SchedStatsCollector;
+
+mod limit_admission;
+pub(crate) use limit_admission::LimitAdmission;
+use limit_admission::{Eviction, PassUsage};
+mod quota_ledger;
+use quota_ledger::{QuotaLedger, QuotaView};
 
 /// Description shown for a job parked after a launch failure it would carry to
 /// the next node. Byte-exact with the `state_desc` Slurm sets in the same case,
@@ -87,7 +99,8 @@ pub(crate) fn warn_if_complete_wait_too_short(config: &spur_core::config::SlurmC
             kill_wait_secs = config.scheduler.effective_kill_wait_secs(),
             timeout_kill_wait_secs = config.scheduler.effective_timeout_kill_wait_secs(),
             cgroup_cleanup_timeout_secs = config.cgroup.cleanup_timeout_secs,
-            "scheduler.complete_wait_secs should exceed complete_wait_floor_secs (the larger kill wait plus cgroup.cleanup_timeout_secs), or a job still being killed or cleaned up is force-finished and its unreported nodes are drained"
+            epilog_timeout_secs = config.hooks.epilog_timeout_secs,
+            "scheduler.complete_wait_secs should exceed complete_wait_floor_secs (the larger kill wait plus cgroup.cleanup_timeout_secs plus hooks.epilog_timeout_secs and its kill sequence), or a job still being killed, cleaned up, or in its epilog is force-finished and its unreported nodes are drained"
         );
     }
 }
@@ -100,6 +113,9 @@ pub enum NodeCompleteResult {
     /// Node recorded and freed, but the job is a preemption victim still inside
     /// its grace: it keeps running on the other nodes, which must be left alone.
     InGrace,
+    /// Node recorded and freed; its copy of a per-node script ended cleanly, so
+    /// the job keeps running on the other nodes, which must be left alone.
+    StillRunning,
     /// All allocated nodes have reported; job is now terminal.
     AllDone { state: JobState, exit_code: i32 },
     /// Job was already in a terminal state (duplicate or race with cancel/timeout).
@@ -145,13 +161,32 @@ pub enum SubmitError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterNodeError {
     PermissionDenied(String),
+    Deleted(String),
     Internal(String),
+}
+
+/// The spurd a removed node is kept out from, and where to reach it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeletedAgent {
+    pub agent_instance: String,
+    #[serde(default)]
+    pub comm_url: Option<String>,
+}
+
+pub(crate) fn deleted_agent_error(name: &str) -> RegisterNodeError {
+    RegisterNodeError::Deleted(format!(
+        "node {name} was deleted; restart its spurd to add it back"
+    ))
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 impl std::fmt::Display for RegisterNodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PermissionDenied(m) | Self::Internal(m) => f.write_str(m),
+            Self::PermissionDenied(m) | Self::Deleted(m) | Self::Internal(m) => f.write_str(m),
         }
     }
 }
@@ -268,17 +303,35 @@ impl From<anyhow::Error> for CancelError {
 pub enum JobUpdateRefusal {
     InvalidArgument(String),
     FailedPrecondition(String),
+    PermissionDenied(String),
 }
 
 impl std::fmt::Display for JobUpdateRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidArgument(m) | Self::FailedPrecondition(m) => f.write_str(m),
+            Self::InvalidArgument(m) | Self::FailedPrecondition(m) | Self::PermissionDenied(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
 
 impl std::error::Error for JobUpdateRefusal {}
+
+/// A job's owner may shorten its time limit, but only an operator may lengthen it. Otherwise
+/// an owner could run past the QOS `MaxWall` their limit was capped to at submit.
+pub(crate) fn raises_time_limit(
+    current: Option<chrono::Duration>,
+    requested: Option<chrono::Duration>,
+) -> bool {
+    matches!((current, requested), (Some(current), Some(requested)) if requested > current)
+}
+
+fn time_limit_raise_refused(job_id: JobId) -> JobUpdateRefusal {
+    JobUpdateRefusal::PermissionDenied(format!(
+        "only an operator can raise the time limit of job {job_id}"
+    ))
+}
 
 fn exclude_after_placement(job_id: JobId) -> JobUpdateRefusal {
     JobUpdateRefusal::FailedPrecondition(format!(
@@ -594,11 +647,28 @@ pub struct ClusterManager {
     /// None when running without a config file (e.g. in tests).
     config_path: Option<PathBuf>,
     jobs: RwLock<HashMap<JobId, Job>>,
+    preemption_usage: RwLock<preemption_usage::UsageLedger>,
+    preemption_confirmations:
+        RwLock<BTreeMap<(JobId, u64), spur_core::preemption_usage::PreemptionRelease>>,
+    preemption_accounted: RwLock<HashMap<JobId, (DateTime<Utc>, u128)>>,
     nodes: RwLock<HashMap<String, Node>>,
+    node_inventory: RwLock<Option<NodeInventory>>,
+    startup_node_inventory: NodeInventory,
+    node_names_unsaved_warned: std::sync::atomic::AtomicBool,
+    node_names_mismatch_warned: std::sync::atomic::AtomicBool,
+    reconfigure_lock: parking_lot::Mutex<()>,
     partitions: RwLock<Vec<Partition>>,
     /// Names of partitions that were runtime-deleted. Used to suppress config-file
     /// partitions with the same name from re-appearing on restart.
     deleted_partition_names: RwLock<HashSet<String>>,
+    /// Deleted node name -> the spurd process it was deleted under. That process
+    /// stays out; a restarted spurd (new instance) registers it again.
+    deleted_nodes: RwLock<HashMap<String, DeletedAgent>>,
+    /// Removed nodes whose refused heartbeat this process already logged. Leader-local.
+    deleted_heartbeats_logged: parking_lot::Mutex<HashSet<String>>,
+    /// Steps, by job, run attempt, and step id, whose nodes this leader is waiting
+    /// on to confirm them gone before recording their end. Leader-local.
+    step_end_confirmations: parking_lot::Mutex<HashSet<(JobId, u32, u32)>>,
     /// Partition names seeded from config before WAL replay. A replayed
     /// `PartitionCreate` for one overwrites the seed (WAL is authoritative);
     /// once overridden the name is removed, so later duplicates stay
@@ -635,6 +705,12 @@ pub struct ClusterManager {
     /// Nodes `k8s remove-nodes` is taking out right now, counted so overlapping calls for one
     /// node keep it marked until the last finishes. Leader-local, like the handler that sets it.
     k0s_removals: parking_lot::Mutex<HashMap<String, usize>>,
+    /// Whether the leader's last health pass withheld every Down because too many
+    /// nodes went silent at once. Leader-local, like the not-responding flags.
+    liveness_breaker_tripped: AtomicBool,
+    /// Silent nodes the leader keeps up because their agent answered its last
+    /// probe. Leader-local, like the breaker.
+    silent_answering_nodes: AtomicU64,
     raft: RwLock<Option<SpurRaft>>,
     /// This controller's durable start counter; orders layout deliveries when a
     /// restarted leader keeps its Raft term.
@@ -668,6 +744,14 @@ pub struct ClusterManager {
     /// flag is unset (a keepalive-sending client predating the flag). Reset on
     /// leadership regain, like `interactive_last_seen`.
     pinged_this_term: RwLock<HashSet<JobId>>,
+    /// Nodes whose latest heartbeat was not a clean report: still running jobs
+    /// the controller ended, or unable to enumerate its jobs. Absent means
+    /// clean. Leader-local soft state, like `Node::last_heartbeat`.
+    stale_reporting_nodes: RwLock<HashMap<String, NodeReport>>,
+    /// When the health pass began withholding each node's recovery. Only the
+    /// health pass starts a hold, so a leadership change can reset it without
+    /// racing heartbeats.
+    recovery_holds: RwLock<HashMap<String, std::time::Instant>>,
     /// Nodes skipped for new dispatch until the given instant after a
     /// resources-unavailable reject. Leader-local and transient, never persisted.
     node_dispatch_cooldowns: RwLock<HashMap<String, std::time::Instant>>,
@@ -685,7 +769,13 @@ pub struct ClusterManager {
     /// sweep can tell an abandoned reservation from one still being dispatched.
     /// Leader-local, never persisted: a new leader has issued no launches yet.
     dispatch_tracker: Arc<crate::dispatch_tracker::DispatchTracker>,
+    /// Spared retries per job for refusals that are not its fault (held-reserved CPUs, an
+    /// old agent). Leader-local; a failover reset is harmless.
+    spared_dispatches: parking_lot::Mutex<HashMap<JobId, u32>>,
 }
+
+/// Cap on spared retries, so a refusal that keeps recurring still reaches `max_batch_requeue`.
+pub(crate) const MAX_SPARED_DISPATCHES: u32 = 5;
 
 /// Reserved job-name prefix marking a controller-submitted health-check job, so
 /// its finalization can be recognized and users can't spoof one. The full name
@@ -754,18 +844,208 @@ fn remap_node_gpu_allocations(
     node.update_state_from_alloc();
 }
 
-pub(crate) struct PendingJobClassification {
+/// Per-node memory (MiB) a controller hook reports: the per-node request, or the most any
+/// node was allocated when memory is sized per CPU/GPU and so differs per node.
+pub(crate) fn hook_memory_mb(
+    spec: &JobSpec,
+    per_node_alloc: &HashMap<String, ResourceAllocations>,
+) -> u64 {
+    spec.memory_per_node_mb.unwrap_or_else(|| {
+        per_node_alloc
+            .values()
+            .map(|alloc| alloc.memory_mb)
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// CPUs on the job's fullest node, the CPU count PrologSlurmctld reports.
+pub(crate) fn hook_cpus(
+    spec: &JobSpec,
+    per_node_alloc: &HashMap<String, ResourceAllocations>,
+) -> u32 {
+    per_node_alloc
+        .values()
+        .map(|alloc| alloc.cpus)
+        .max()
+        .unwrap_or(spec.cpus_per_task)
+}
+
+/// The HookContext for a job's EpilogSlurmctld run.
+fn epilog_hook_context(job_id: JobId, job: Option<&Job>) -> spur_core::hooks::HookContext {
+    spur_core::hooks::HookContext {
+        job_id,
+        work_dir: job
+            .map(|j| j.spec.work_dir.clone())
+            .unwrap_or_else(|| "/tmp".into()),
+        uid: job.map(|j| j.spec.uid).unwrap_or(0),
+        gid: job.map(|j| j.spec.gid).unwrap_or(0),
+        partition: job
+            .and_then(|j| j.spec.partition.clone())
+            .unwrap_or_default(),
+        nodelist: job.map(|j| j.allocated_nodes.join(",")).unwrap_or_default(),
+        script_context: "epilog_slurmctld".into(),
+        gpu_devices: Vec::new(),
+        // Same value PrologSlurmctld reports, so a script can't see them disagree.
+        cpus: job
+            .map(|j| hook_cpus(&j.spec, &j.per_node_alloc))
+            .unwrap_or(1),
+        memory_mb: job
+            .map(|j| hook_memory_mb(&j.spec, &j.per_node_alloc))
+            .unwrap_or(0),
+    }
+}
+
+/// Whether each node runs its own copy of the run's script, whose exit stands on
+/// its own: a clean one leaves the others running and the first failure ends the
+/// run. salloc and native srun allocations run no script of their own.
+fn runs_per_node(job: &Job) -> bool {
+    job.script_placement() == spur_core::script_placement::ResolvedPlacement::AllNodes
+        && !job.srun_step_dispatch
+        && !job.spec.interactive
+}
+
+/// A node's exit that ends only its own copy, reported as `JobCopyExited`. A
+/// lone copy ends the run either way, so it keeps the entry older controllers read.
+fn ends_copy_by_copy(job: &Job) -> bool {
+    job.allocated_nodes.len() > 1
+        && job.state == JobState::Running
+        && job.preempt_grace().is_none()
+        && runs_per_node(job)
+}
+
+/// A run that can keep a node past its copy's exit, freeing it when the job's
+/// steps there end, so only the node can vouch that one has ended.
+pub(crate) fn keeps_nodes_for_steps(job: &Job) -> bool {
+    job.allocated_nodes.len() > 1 && runs_per_node(job)
+}
+
+/// A run past its end or inside a preemption grace, so a node its copy left
+/// goes back once none of the job's steps run there.
+fn run_is_ending(job: &Job) -> bool {
+    job.state == JobState::Completing || job.preempt_grace().is_some()
+}
+
+/// The nodes a live step of `job_id` runs on. A node's report covers only its
+/// copy; `spurd` keeps the job's allocation there until these end too.
+fn nodes_running_steps(steps: &HashMap<(JobId, u32), JobStep>, job_id: JobId) -> BTreeSet<String> {
+    steps
+        .iter()
+        .filter(|((id, step_id), step)| {
+            *id == job_id && spur_core::step::is_user_step(*step_id) && !step.state.is_terminal()
+        })
+        .flat_map(|(_, step)| step.nodes.iter().cloned())
+        .collect()
+}
+
+/// The preemptor a victim's freed nodes are earmarked for, if any.
+fn preemptor_of(job: &Job, grace: Option<&PreemptPending>) -> Option<JobId> {
+    match grace {
+        Some(pending) => Some(pending.preempted_by),
+        None if job.preempt_mode.as_deref() == Some("Cancel") => job.preempted_by,
+        None => None,
+    }
+}
+
+/// One node's completion report, as `JobNodeComplete` or `JobCopyExited` carries it.
+struct NodeExit<'a> {
+    node: &'a str,
+    exit_code: i32,
+    signal: i32,
+    run_attempt: u32,
+    /// Sent as `JobCopyExited`, the only report that ends a per-node run copy by copy.
+    copy_exit: bool,
+}
+
+/// What applying a [`NodeExit`] did beyond its job: the slices it returned, the
+/// preemptor they go to, and the run it ended.
+#[derive(Default)]
+struct NodeExitEffect {
+    released: Vec<String>,
+    preemptor: Option<JobId>,
+    finalized: Option<JobFinalized>,
+}
+
+/// The accounting end record for a finalized run. Fields fixed at apply come
+/// from `finalized`, since the apply that finalized the run, or a later one,
+/// may already have reset the live job.
+fn job_end_record(
+    finalized: &JobFinalized,
+    job: Option<&Job>,
+    end_time: DateTime<Utc>,
+) -> JobEndRecord {
+    JobEndRecord {
+        job_id: finalized.job_id,
+        state: finalized.state.display().to_owned(),
+        exit_code: finalized.exit_code,
+        end_time,
+        exit_signal: job.map_or(0, |j| j.exit_signal),
+        derived_exit_code: job.map_or(0, |j| j.derived_exit_code),
+        preempted_by: job.and_then(|j| j.preempted_by),
+        preempt_mode: job.and_then(|j| j.preempt_mode.clone()).unwrap_or_default(),
+        preempt_qos: job.and_then(|j| j.preempt_qos.clone()).unwrap_or_default(),
+        preemption_usage: job.map(|j| j.preemption_usage.clone()),
+        reason: Some(finalized.reason),
+        reason_detail: finalized.reason_detail.clone().unwrap_or_default(),
+        ended_by: finalized
+            .ended_by
+            .as_ref()
+            .map(|c| c.user.clone())
+            .unwrap_or_default(),
+        ended_by_uid: finalized.ended_by.as_ref().and_then(|c| c.uid),
+        nodelist: finalized.nodelist.clone(),
+        submission: job.map(JobSubmission::for_job),
+    }
+}
+
+/// What a run is charged to and how it runs, recorded with its placement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunAttribution {
+    /// Started on spare capacity outside the QOS group node quota.
+    pub idle_fill: bool,
+    /// Partition its usage counts against for partition caps.
+    pub effective_partition: Option<String>,
+    /// The request as that partition's memory policy reshaped it.
+    pub memory_adjustment: Option<spur_core::partition_limits::MemoryAdjustment>,
+    /// Where its batch script runs.
+    pub resolved_placement: Option<spur_core::script_placement::ResolvedPlacement>,
+}
+
+impl RunAttribution {
+    /// Attribution for a run started from the scheduler's `assignment`.
+    pub fn for_assignment(assignment: &spur_sched::traits::Assignment, idle_fill: bool) -> Self {
+        Self {
+            idle_fill,
+            effective_partition: assignment.partition.clone(),
+            memory_adjustment: assignment.memory_adjustment,
+            resolved_placement: None,
+        }
+    }
+}
+
+pub(crate) struct PendingJobClassification<'a> {
     pub(crate) jobs: Vec<Job>,
-    reason_updates: Vec<(JobId, PendingReason)>,
-    bb_stage_candidates: Vec<JobId>,
+    reason_updates: Vec<ReasonUpdate>,
+    bb_stage_candidates: Vec<Job>,
     /// Jobs refused solely by their QOS group node cap that may run on capacity
     /// nobody with a claim wants. They are *not* in `jobs`: they keep reporting
     /// their real reason and are appended below every in-quota job at placement
     /// time (§5.1).
     pub(crate) idle_fill_candidates: Vec<Job>,
-    /// A QOS or account limit refused a job while earlier candidates held claims on
-    /// it, so a claim that never turns into a start may be what blocked it.
-    pub(crate) claims_blocked: bool,
+    /// Charges this pass's starts against QOS, account and partition QOS limits,
+    /// holding the room in-flight evictions free for their preemptors.
+    pub(crate) limits: LimitAdmission<'a>,
+}
+
+/// A classification with its reasons applied: what one pass places and lends, and
+/// what it stages once its starts are charged.
+pub(crate) struct ClassifiedPass<'a> {
+    pub(crate) jobs: Vec<Job>,
+    pub(crate) idle_fill_candidates: Vec<Job>,
+    pub(crate) limits: LimitAdmission<'a>,
+    /// Burst-buffer jobs to stage if they are still within their limits after this
+    /// pass's starts: staging holds capacity for a job that can't start yet.
+    pub(crate) stage_in: Vec<Job>,
 }
 
 /// Whether a QOS is holding more nodes than its group node cap allows, counting its
@@ -856,6 +1136,8 @@ struct PendingJobCandidate {
 pub struct JobEndFacts {
     pub unreported_nodes: Vec<String>,
     pub cancel: Option<CancelProvenance>,
+    /// The exit signal the deciding node reported; `None` keeps the job's.
+    pub signal: Option<i32>,
 }
 
 /// Who is asking to cancel a job, before the owner is known.
@@ -962,6 +1244,7 @@ impl ClusterManager {
         if let Some(external) = config.topology.as_mut().and_then(|t| t.external.as_mut()) {
             external.load_block_file().map_err(anyhow::Error::msg)?;
         }
+        let startup_node_inventory = config.admission.node_inventory()?;
         let partitions = config.build_partitions();
         let config_seeded_partitions: HashSet<String> =
             partitions.iter().map(|p| p.name.clone()).collect();
@@ -979,9 +1262,20 @@ impl ClusterManager {
             scheduler_interval_secs,
             config_path,
             jobs: RwLock::new(HashMap::new()),
+            preemption_usage: RwLock::new(Default::default()),
+            preemption_confirmations: RwLock::new(BTreeMap::new()),
+            preemption_accounted: RwLock::new(HashMap::new()),
             nodes: RwLock::new(HashMap::new()),
+            node_inventory: RwLock::new(None),
+            startup_node_inventory,
+            node_names_unsaved_warned: std::sync::atomic::AtomicBool::new(false),
+            node_names_mismatch_warned: std::sync::atomic::AtomicBool::new(false),
+            reconfigure_lock: parking_lot::Mutex::new(()),
             partitions: RwLock::new(partitions),
             deleted_partition_names: RwLock::new(HashSet::new()),
+            deleted_nodes: RwLock::new(HashMap::new()),
+            deleted_heartbeats_logged: parking_lot::Mutex::new(HashSet::new()),
+            step_end_confirmations: parking_lot::Mutex::new(HashSet::new()),
             config_seeded_partitions: RwLock::new(config_seeded_partitions),
             reservations: RwLock::new(Vec::new()),
             steps: RwLock::new(HashMap::new()),
@@ -996,6 +1290,8 @@ impl ClusterManager {
             k0s_phase_accounting: parking_lot::Mutex::new(()),
             node_registration_locks: parking_lot::Mutex::new(HashMap::new()),
             k0s_removals: parking_lot::Mutex::new(HashMap::new()),
+            liveness_breaker_tripped: AtomicBool::new(false),
+            silent_answering_nodes: AtomicU64::new(0),
             raft: RwLock::new(None),
             boot_epoch: AtomicU64::new(0),
             layout_reregister_asked: parking_lot::Mutex::new(HashMap::new()),
@@ -1013,10 +1309,13 @@ impl ClusterManager {
             planned_job_starts: RwLock::new(HashMap::new()),
             interactive_last_seen: RwLock::new(HashMap::new()),
             pinged_this_term: RwLock::new(HashSet::new()),
+            stale_reporting_nodes: RwLock::new(HashMap::new()),
+            recovery_holds: RwLock::new(HashMap::new()),
             node_dispatch_cooldowns: RwLock::new(HashMap::new()),
             preempt_freed_nodes: RwLock::new(HashMap::new()),
             health_last_check: parking_lot::Mutex::new(HashMap::new()),
             dispatch_tracker: Arc::new(crate::dispatch_tracker::DispatchTracker::default()),
+            spared_dispatches: parking_lot::Mutex::new(HashMap::new()),
         };
 
         info!("cluster manager initialized (state will be recovered via Raft)");
@@ -1216,7 +1515,7 @@ impl ClusterManager {
                 .filter(|n| claimed.contains(n.name.as_str()))
                 .filter(|n| {
                     placement.matches_for_reservation(n, reservations, now)
-                        && n.total_resources.can_satisfy(&required)
+                        && n.can_ever_satisfy(&required)
                 })
                 .map(|n| n.name.as_str())
                 .collect();
@@ -1258,6 +1557,8 @@ impl ClusterManager {
         let config = self.config();
         let partitions = self.partitions.read().clone();
 
+        apply_default_account(&mut spec, &self.association_cache);
+        apply_reservation_partition(&mut spec, &self.reservations.read());
         apply_default_partition(&mut spec, &partitions);
 
         // EnforcePartLimits mirrors Slurm: only a wall-time the user actually
@@ -1271,7 +1572,6 @@ impl ClusterManager {
             }
         }
 
-        apply_default_account(&mut spec, &self.association_cache);
         validate_user_account(&spec, &self.association_cache, &config.accounting)?;
         // Default QoS must resolve before the partition ACL, or `allow_qos` sees
         // an empty QoS and wrongly rejects a user's inherited default.
@@ -1315,14 +1615,16 @@ impl ClusterManager {
         // Slurm, instead of accepting a job that would pend forever.
         self.validate_partition_node_bounds(&spec, &partitions)?;
 
-        // Reject an over-MaxTime wall-time at submit when EnforcePartLimits is on
-        // (default off keeps Slurm's admit-and-pend behavior). Only a
-        // user-requested `-t` is enforced; an auto-filled default never rejects.
-        if user_requested_time {
-            validate_partition_time_limit(
+        // Under EnforcePartLimits (default off keeps Slurm's admit-and-pend), only a
+        // user-requested `-t` counts toward MaxTime; an auto-filled default never rejects.
+        if config.scheduler.enforce_part_limits != EnforcePartLimits::No {
+            validate_partition_limits(
                 &spec,
                 config.scheduler.enforce_part_limits,
                 &partitions,
+                user_requested_time,
+                &self.nodes.read(),
+                &self.get_reservations(),
             )?;
         }
 
@@ -1334,6 +1636,10 @@ impl ClusterManager {
             |name| self.nodes.read().get(name).map(|node| node.source.clone()),
         )
         .map_err(SubmitError::invalid)?;
+        crate::script_placement::validate_batch_nodelist(&spec, |name| {
+            self.nodes.read().get(name).map(|node| node.source.clone())
+        })
+        .map_err(SubmitError::invalid)?;
 
         // Bound the spec before the hook forks/parses it; the hook only edits
         // bounded whitelist fields, so this still measures what gets persisted.
@@ -1342,11 +1648,27 @@ impl ClusterManager {
         self.run_job_submit_hook(&mut spec, &partitions)?;
         // The hook may rewrite constraint and GPU fields that were validated above.
         spur_core::constraints::validate(&spec).map_err(SubmitError::invalid)?;
+        // After the hook: it may drop the GPU request the per-GPU options need.
+        validate_per_gpu_options(&spec)?;
 
+        // Re-validate partition limits when this filled a value: EnforcePartLimits
+        // would otherwise only catch a breach at schedule time.
+        let cpu_per_gpu_filled =
+            apply_default_cpu_per_gpu(&mut spec, &partitions, config.scheduler.def_cpu_per_gpu);
+        if cpu_per_gpu_filled && config.scheduler.enforce_part_limits != EnforcePartLimits::No {
+            validate_partition_limits(
+                &spec,
+                config.scheduler.enforce_part_limits,
+                &partitions,
+                user_requested_time,
+                &self.nodes.read(),
+                &self.get_reservations(),
+            )?;
+        }
         // Every input to wall-time defaulting — partition, account, QOS — is a field
         // the hook may rewrite, so defaulting follows the hook and reads the scope
         // that actually governs the job. A limit the hook set is left alone.
-        let wall_caps = self.wall_caps(&spec);
+        let wall_caps = self.wall_caps(&spec, &partitions);
         apply_default_time_limit(
             &mut spec,
             &partitions,
@@ -1377,13 +1699,14 @@ impl ClusterManager {
             }
             None => 1,
         };
-        self.enforce_submit_limits(&spec, incoming_tasks)?;
+        self.enforce_submit_limits(&spec, &partitions, incoming_tasks)?;
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let specs =
             expand_job_specs(spec, job_id).map_err(|e| SubmitError::invalid(e.to_string()))?;
 
         for mut task_spec in specs {
+            task_spec.submitted_at = None;
             let task_id = if task_spec.array_job_id.is_some() {
                 self.next_job_id.fetch_add(1, Ordering::SeqCst)
             } else {
@@ -1773,7 +2096,11 @@ impl ClusterManager {
     /// this scans it on each call.
     pub fn node_metrics(&self) -> NodeMetricsSnapshot {
         let nodes = self.nodes.read();
-        NodeMetricsSnapshot::collect(nodes.values())
+        NodeMetricsSnapshot {
+            liveness_breaker_tripped: self.liveness_breaker_tripped.load(Ordering::Relaxed),
+            silent_answering: self.silent_answering_nodes.load(Ordering::Relaxed),
+            ..NodeMetricsSnapshot::collect(nodes.values())
+        }
     }
 
     /// Aggregated per-partition metrics from the current job, node, and partition maps.
@@ -1821,6 +2148,11 @@ impl ClusterManager {
             })
             .cloned()
             .collect()
+    }
+
+    /// Read the job map in place, for a pass that keeps few of its jobs.
+    pub(crate) fn with_jobs<R>(&self, read: impl FnOnce(&HashMap<JobId, Job>) -> R) -> R {
+        read(&self.jobs.read())
     }
 
     /// Get jobs matching filters.
@@ -2309,7 +2641,7 @@ impl ClusterManager {
         // Close the step as the client's own CompleteJobStep would, so its exit
         // reaches DerivedExitCode whichever report lands first.
         if target.step_open {
-            self.record_step_complete(exit.job_id, exit.step_id, effective_exit)?;
+            self.record_step_complete(exit.job_id, exit.step_id, effective_exit, oom, false)?;
         }
         if !target.ends_job {
             return Ok(PtyExitOutcome::StepClosed);
@@ -2611,8 +2943,7 @@ impl ClusterManager {
                 for id in allocation.device_ids("gpu") {
                     let gpu = node
                         .total_resources
-                        .gpus
-                        .iter()
+                        .gpus()
                         .find(|g| g.stable_id == id)
                         .ok_or_else(|| anyhow::anyhow!("GPU disappeared"))?;
                     anyhow::ensure!(
@@ -2761,16 +3092,64 @@ impl ClusterManager {
         Ok(())
     }
 
-    /// Charge a placement in Raft before dispatching, so a leader change
-    /// mid-dispatch finds it charged rather than free. Returns the run epoch.
+    /// [`Self::reserve_attributed_placement`] for a run charged to no partition.
+    #[cfg(test)]
     pub fn reserve_placement(
         &self,
         job_id: JobId,
         node_names: Vec<String>,
         resources: ResourceAllocations,
-        per_node_alloc: std::collections::HashMap<String, ResourceAllocations>,
+        per_node_alloc: HashMap<String, ResourceAllocations>,
         srun_step_dispatch: bool,
         idle_fill: bool,
+    ) -> anyhow::Result<u32> {
+        self.reserve_attributed_placement(
+            job_id,
+            node_names,
+            resources,
+            per_node_alloc,
+            srun_step_dispatch,
+            RunAttribution {
+                idle_fill,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub fn reserve_attributed_placement(
+        &self,
+        job_id: JobId,
+        node_names: Vec<String>,
+        resources: ResourceAllocations,
+        per_node_alloc: HashMap<String, ResourceAllocations>,
+        srun_step_dispatch: bool,
+        attribution: RunAttribution,
+    ) -> anyhow::Result<u32> {
+        let observation = self.preemption_observation(job_id);
+        self.reserve_placement_for_observation(
+            job_id,
+            node_names,
+            resources,
+            per_node_alloc,
+            srun_step_dispatch,
+            attribution,
+            observation,
+        )
+    }
+
+    /// Charge a placement in Raft before dispatching, so a leader change mid-dispatch finds
+    /// it charged; partition and preemption attribution ride the same entry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_placement_for_observation(
+        &self,
+        job_id: JobId,
+        node_names: Vec<String>,
+        resources: ResourceAllocations,
+        per_node_alloc: HashMap<String, ResourceAllocations>,
+        srun_step_dispatch: bool,
+        attribution: RunAttribution,
+        preemption_observation: Option<u64>,
     ) -> anyhow::Result<u32> {
         for name in &node_names {
             if !per_node_alloc.contains_key(name) {
@@ -2809,20 +3188,24 @@ impl ClusterManager {
         // the job is still Pending; the transition to Running follows once the
         // dispatch is confirmed (see `activate_job`).
         let resp = self.propose(WalOperation::JobStart {
+            preemption_observation,
             job_id,
             nodes: node_names,
             resources,
             per_node_alloc,
             srun_step_dispatch,
             run_attempt,
-            idle_fill,
+            idle_fill: attribution.idle_fill,
+            effective_partition: attribution.effective_partition,
+            memory_adjustment: attribution.memory_adjustment,
+            resolved_placement: attribution.resolved_placement,
             at: None,
         })?;
         // The read-then-propose above is not atomic: a second reservation or a new
         // exclusion can apply first, so the apply's refusal is the answer that counts.
         if !resp.job_started {
             anyhow::bail!(
-                "job {} lost a concurrent reservation race or now excludes a chosen node",
+                "job {} lost a concurrent reservation race or a chosen node is no longer eligible",
                 job_id
             );
         }
@@ -2908,6 +3291,8 @@ impl ClusterManager {
                 job_id
             );
         }
+        // A successful dispatch resets the spared retries: whatever earned them is gone.
+        self.spared_dispatches.lock().remove(&job_id);
 
         let nodelist = spur_core::hostlist::compress(&node_names);
         let node_count = node_names.len().max(1) as u32;
@@ -2972,6 +3357,7 @@ impl ClusterManager {
                 idle_fill,
                 // Seconds granularity preserves sub-minute limits like --time=0:00:30.
                 time_limit_secs: spec_for_notify.time_limit.map(|d| d.num_seconds()),
+                alloc_cpus: crate::accounting::db::allocated_cpus(&per_node_alloc),
             });
         }
 
@@ -3031,6 +3417,18 @@ impl ClusterManager {
         &self.dispatch_tracker
     }
 
+    /// Grants one more spared retry, up to [`MAX_SPARED_DISPATCHES`]; past the cap a
+    /// refusal counts against `max_batch_requeue` like any other.
+    pub(crate) fn take_spared_dispatch(&self, job_id: JobId) -> bool {
+        let mut spared = self.spared_dispatches.lock();
+        let used = spared.entry(job_id).or_insert(0);
+        if *used >= MAX_SPARED_DISPATCHES {
+            return false;
+        }
+        *used += 1;
+        true
+    }
+
     /// Record completion from one allocated node (multi-node COMPLETING flow).
     pub fn node_complete(
         &self,
@@ -3040,7 +3438,7 @@ impl ClusterManager {
         signal: i32,
         run_attempt: u32,
     ) -> Result<NodeCompleteResult, NodeCompleteError> {
-        {
+        let copy_exit = {
             let jobs = self.jobs.read();
             let job = jobs
                 .get(&job_id)
@@ -3070,17 +3468,47 @@ impl ClusterManager {
                     node: node_name.to_string(),
                 });
             }
-        }
+            // A node's first report is its exit. A repeat is still answered, since
+            // it may be retrying what the first set off, such as stopping the rest.
+            if let Some(first) = job.node_completions.get(node_name) {
+                if (first.code, first.signal) != (exit_code, signal) {
+                    warn!(
+                        job_id,
+                        node = %node_name,
+                        exit_code,
+                        signal,
+                        first_exit_code = first.code,
+                        first_signal = first.signal,
+                        "ignoring a repeat completion report that contradicts the node's first"
+                    );
+                }
+                return Ok(Self::report_outcome(job));
+            }
+            ends_copy_by_copy(job)
+        };
 
-        let resp = self
-            .propose(WalOperation::JobNodeComplete {
+        let node_name = node_name.to_string();
+        let report = if copy_exit {
+            WalOperation::JobCopyExited {
                 job_id,
-                node_name: node_name.to_string(),
+                node_name,
                 exit_code,
                 signal,
                 run_attempt,
                 at: None,
-            })
+            }
+        } else {
+            WalOperation::JobNodeComplete {
+                job_id,
+                node_name,
+                exit_code,
+                signal,
+                run_attempt,
+                at: None,
+            }
+        };
+        let resp = self
+            .propose(report)
             .map_err(|source| NodeCompleteError::RaftPropose { source })?;
 
         self.run_all_finalized_side_effects(&resp);
@@ -3092,17 +3520,22 @@ impl ClusterManager {
         }
 
         let jobs = self.jobs.read();
-        let Some(job) = jobs.get(&job_id) else {
-            return Ok(NodeCompleteResult::Completing);
-        };
-        if job.state.is_terminal() {
-            return Ok(NodeCompleteResult::AlreadyTerminal);
-        }
-        if job.state == JobState::Running && job.preempt_grace().is_some() {
-            return Ok(NodeCompleteResult::InGrace);
-        }
+        Ok(jobs
+            .get(&job_id)
+            .map_or(NodeCompleteResult::Completing, Self::report_outcome))
+    }
 
-        Ok(NodeCompleteResult::Completing)
+    /// Where a run stands once a node has reported, for the reporter's follow-up.
+    fn report_outcome(job: &Job) -> NodeCompleteResult {
+        if job.state.is_terminal() {
+            NodeCompleteResult::AlreadyTerminal
+        } else if job.state == JobState::Running && job.preempt_grace().is_some() {
+            NodeCompleteResult::InGrace
+        } else if job.state == JobState::Running {
+            NodeCompleteResult::StillRunning
+        } else {
+            NodeCompleteResult::Completing
+        }
     }
 
     /// Complete a job (controller-initiated or force-finish from COMPLETING timeout).
@@ -3161,6 +3594,7 @@ impl ClusterManager {
             unreported_nodes: facts.unreported_nodes,
             cancel: facts.cancel,
             controller_initiated: false,
+            signal: facts.signal,
             at: None,
         })?;
         self.run_all_finalized_side_effects(&resp);
@@ -3264,6 +3698,27 @@ impl ClusterManager {
             preempted_by,
             preempt_qos,
             true,
+            None,
+        )
+    }
+
+    pub(crate) fn preempt_job_for_observation(
+        &self,
+        job_id: JobId,
+        expected_run_attempt: u32,
+        mode: PreemptMode,
+        preemptor: JobId,
+        preempt_qos: Option<String>,
+        observation_id: Option<u64>,
+    ) -> anyhow::Result<PreemptOutcome> {
+        self.preempt_job_inner(
+            job_id,
+            expected_run_attempt,
+            mode,
+            Some(preemptor),
+            preempt_qos,
+            true,
+            observation_id,
         )
     }
 
@@ -3287,9 +3742,11 @@ impl ClusterManager {
             reclaimed_by,
             preempt_qos,
             false,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preempt_job_inner(
         &self,
         job_id: JobId,
@@ -3298,8 +3755,9 @@ impl ClusterManager {
         preempted_by: Option<JobId>,
         preempt_qos: Option<String>,
         earmark_freed: bool,
+        observation_id: Option<u64>,
     ) -> anyhow::Result<PreemptOutcome> {
-        {
+        let preemption_claim = {
             let jobs = self.jobs.read();
             let job = jobs
                 .get(&job_id)
@@ -3315,7 +3773,12 @@ impl ClusterManager {
                     expected_run_attempt
                 );
             }
-        }
+            preempted_by.filter(|_| earmark_freed).map(|owner| {
+                let observation =
+                    observation_id.unwrap_or_else(|| self.next_preemption_observation(owner));
+                self.preemption_claim(job, observation)
+            })
+        };
 
         match mode {
             PreemptMode::Off => anyhow::bail!("preemption disabled for job {}", job_id),
@@ -3341,6 +3804,7 @@ impl ClusterManager {
             }
             PreemptMode::Cancel => {
                 let resp = self.propose(WalOperation::JobPreemptCancel {
+                    preemption_claim,
                     job_id,
                     preempted_by,
                     preempt_qos,
@@ -3376,6 +3840,7 @@ impl ClusterManager {
                         .map_or(hold, |user_begin| user_begin.max(hold))
                 };
                 let resp = self.propose(WalOperation::JobPreemptRequeue {
+                    preemption_claim,
                     handoff: earmark_freed && preempted_by.is_some(),
                     job_id,
                     begin_time,
@@ -3572,12 +4037,15 @@ impl ClusterManager {
     /// Whether the health system must leave `node` untouched: only a node that
     /// is up and schedulable (idle/allocated/mixed) is probed. A down node, or
     /// one already drained (by an operator or a failed check), is off-limits —
-    /// a failed check's drain is sticky until an operator resumes the node.
+    /// a failed check's drain is sticky until an operator resumes the node. So
+    /// is a not-responding one: its check could not be placed, and a pending one
+    /// would only age into a force-drain of a node the leader cannot hear.
     fn node_off_limits_for_health(&self, node: &Node) -> bool {
-        !matches!(
-            node.state,
-            NodeState::Idle | NodeState::Allocated | NodeState::Mixed
-        )
+        node.not_responding
+            || !matches!(
+                node.state,
+                NodeState::Idle | NodeState::Allocated | NodeState::Mixed
+            )
     }
 
     /// Submit one check as an exclusive whole-node job pinned to `node`. It runs
@@ -3685,30 +4153,7 @@ impl ClusterManager {
             return;
         };
         let job = self.get_job(job_id);
-        let ctx = spur_core::hooks::HookContext {
-            job_id,
-            work_dir: job
-                .as_ref()
-                .map(|j| j.spec.work_dir.clone())
-                .unwrap_or_else(|| "/tmp".into()),
-            uid: job.as_ref().map(|j| j.spec.uid).unwrap_or(0),
-            gid: job.as_ref().map(|j| j.spec.gid).unwrap_or(0),
-            partition: job
-                .as_ref()
-                .and_then(|j| j.spec.partition.clone())
-                .unwrap_or_default(),
-            nodelist: job
-                .as_ref()
-                .map(|j| j.allocated_nodes.join(","))
-                .unwrap_or_default(),
-            script_context: "epilog_slurmctld".into(),
-            gpu_devices: Vec::new(),
-            cpus: job.as_ref().map(|j| j.spec.cpus_per_task).unwrap_or(1),
-            memory_mb: job
-                .as_ref()
-                .and_then(|j| j.spec.memory_per_node_mb)
-                .unwrap_or(0),
-        };
+        let ctx = epilog_hook_context(job_id, job.as_ref());
         tokio::spawn(async move {
             if let Err(e) = spur_core::hooks::run_hook(&epilog_ctld, &ctx).await {
                 warn!(job_id, error = %e, "EpilogSlurmctld failed");
@@ -3734,48 +4179,8 @@ impl ClusterManager {
         }
 
         if let Some(ref notifier) = *self.accounting.read() {
-            let (
-                exit_signal,
-                derived_exit_code,
-                preempted_by,
-                preempt_mode,
-                preempt_qos,
-                submission,
-            ) = self
-                .jobs
-                .read()
-                .get(&job_id)
-                .map(|j| {
-                    (
-                        j.exit_signal,
-                        j.derived_exit_code,
-                        j.preempted_by,
-                        j.preempt_mode.clone(),
-                        j.preempt_qos.clone(),
-                        Some(JobSubmission::for_job(j)),
-                    )
-                })
-                .unwrap_or((0, 0, None, None, None, None));
-            notifier.notify_job_end(JobEndRecord {
-                job_id,
-                state: state.display().to_owned(),
-                exit_code: finalized.exit_code,
-                end_time: Utc::now(),
-                exit_signal,
-                derived_exit_code,
-                preempted_by,
-                preempt_mode: preempt_mode.unwrap_or_default(),
-                preempt_qos: preempt_qos.unwrap_or_default(),
-                reason: Some(finalized.reason),
-                reason_detail: finalized.reason_detail.clone().unwrap_or_default(),
-                ended_by: finalized
-                    .ended_by
-                    .as_ref()
-                    .map(|c| c.user.clone())
-                    .unwrap_or_default(),
-                ended_by_uid: finalized.ended_by.as_ref().and_then(|c| c.uid),
-                submission,
-            });
+            let record = job_end_record(finalized, self.jobs.read().get(&job_id), Utc::now());
+            notifier.notify_job_end(record);
         }
 
         // Preempted excluded: preempt_job owns its requeue (with hold).
@@ -3915,10 +4320,12 @@ impl ClusterManager {
     /// Pending. `requeue_after_launch_failure` can't be reused: its `requeue_count`
     /// bookkeeping is gated on a real transition out of Running, so without this a
     /// flaky node's job would be reassigned to it every tick, forever unbounded.
+    /// `spare_requeue_budget` holds it without charging `max_batch_requeue`.
     pub(crate) fn backoff_pending_job_after_dispatch_failure(
         &self,
         job_id: JobId,
         run_attempt: u32,
+        spare_requeue_budget: bool,
     ) -> anyhow::Result<()> {
         let (begin_time, at_max_requeue) = {
             let jobs = self.jobs.read();
@@ -3930,14 +4337,15 @@ impl ClusterManager {
                 // failed confirmation and this call — nothing to back off.
                 return Ok(());
             }
-            let at_max_requeue = job.requeue_count >= self.config().controller.max_batch_requeue;
+            let at_max_requeue = !spare_requeue_budget
+                && job.requeue_count >= self.config().controller.max_batch_requeue;
             (self.launch_backoff_until(job), at_max_requeue)
         };
 
         self.propose(WalOperation::JobDispatchBackoff {
             job_id,
             begin_time,
-            spare_requeue_budget: false,
+            spare_requeue_budget,
             run_attempt,
             at_max_requeue,
         })?;
@@ -3998,6 +4406,64 @@ impl ClusterManager {
         Ok(())
     }
 
+    /// Whether a registered node's spurd reports an instance its record lacks,
+    /// as when it registered through a controller that predates the field.
+    pub(crate) fn agent_instance_unrecorded(&self, name: &str, agent_instance: &str) -> bool {
+        !agent_instance.is_empty()
+            && self
+                .nodes
+                .read()
+                .get(name)
+                .is_some_and(|node| node.agent_instance.is_none())
+    }
+
+    /// The delete record if `agent_instance` is the spurd process `name` was deleted under.
+    pub(crate) fn deleted_agent(&self, name: &str, agent_instance: &str) -> Option<DeletedAgent> {
+        if agent_instance.is_empty() {
+            return None;
+        }
+        self.deleted_nodes
+            .read()
+            .get(name)
+            .filter(|deleted| deleted.agent_instance == agent_instance)
+            .cloned()
+    }
+
+    /// True the first time this process refuses `name`'s heartbeat since it was removed.
+    pub(crate) fn first_refused_heartbeat(&self, name: &str) -> bool {
+        let mut logged = self.deleted_heartbeats_logged.lock();
+        !logged.contains(name) && logged.insert(name.to_string())
+    }
+
+    pub(crate) fn is_deleted_agent(&self, name: &str, agent_instance: &str) -> bool {
+        self.deleted_agent(name, agent_instance).is_some()
+    }
+
+    /// Start waiting on a step's nodes to confirm it gone; false if a wait already runs.
+    pub(crate) fn begin_step_end_confirmation(
+        &self,
+        job_id: JobId,
+        run_attempt: u32,
+        step_id: u32,
+    ) -> bool {
+        self.step_end_confirmations
+            .lock()
+            .insert((job_id, run_attempt, step_id))
+    }
+
+    pub(crate) fn end_step_end_confirmation(&self, job_id: JobId, run_attempt: u32, step_id: u32) {
+        self.step_end_confirmations
+            .lock()
+            .remove(&(job_id, run_attempt, step_id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_agent_start_time(&self, node: &str, at: DateTime<Utc>) {
+        if let Some(node) = self.nodes.write().get_mut(node) {
+            node.agent_start_time = Some(at);
+        }
+    }
+
     /// Gets (creating if absent) the per-node lock `register_node` serializes on.
     fn node_registration_lock(&self, name: &str) -> Arc<parking_lot::Mutex<()>> {
         self.node_registration_locks
@@ -4007,8 +4473,8 @@ impl ClusterManager {
             .clone()
     }
 
-    /// Register a node agent. `caller_privileged` gates a labels change on an already-registered
-    /// node (see `sync_node_labels`); first registration never needs it.
+    /// Register an agent that reports no process instance, as older agents do.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn register_node(
         &self,
@@ -4024,6 +4490,42 @@ impl ClusterManager {
         capabilities: Vec<String>,
         caller_privileged: bool,
     ) -> Result<(), RegisterNodeError> {
+        self.register_agent_node(
+            String::new(),
+            name,
+            hostname,
+            resources,
+            address,
+            port,
+            wg_pubkey,
+            version,
+            source,
+            labels,
+            capabilities,
+            caller_privileged,
+        )
+    }
+
+    /// Register a node agent. `caller_privileged` gates a labels change on an already-registered
+    /// node (see `sync_node_labels`); first registration never needs it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_agent_node(
+        &self,
+        agent_instance: String,
+        name: String,
+        hostname: String,
+        resources: ResourceSet,
+        address: String,
+        port: u16,
+        wg_pubkey: String,
+        version: String,
+        source: NodeSource,
+        labels: HashMap<String, String>,
+        capabilities: Vec<String>,
+        caller_privileged: bool,
+    ) -> Result<(), RegisterNodeError> {
+        self.check_node_inventory(&name)?;
+        self.warn_node_names_not_applied();
         let hostname = if hostname.is_empty() {
             name.clone()
         } else {
@@ -4035,15 +4537,25 @@ impl ClusterManager {
         let node_lock = self.node_registration_lock(&name);
         let _registration = node_lock.lock();
 
+        if self.is_deleted_agent(&name, &agent_instance) {
+            return Err(deleted_agent_error(&name));
+        }
+
         let action = {
             let nodes = self.nodes.read();
             evaluate_registration(nodes.get(&name), &resources)
         };
+        // A node removed after the pre-check must not come back as a fresh record before the list is saved.
+        if matches!(action, RegistrationAction::Register)
+            && self.node_inventory.read().is_none()
+            && self.startup_node_inventory.excludes(&name)
+        {
+            return Err(excluded_by_node_names(&name));
+        }
 
         match action {
             RegistrationAction::Skip => {
                 debug!(node = %name, "node unchanged, skipping");
-                self.sync_node_labels(&name, labels, caller_privileged)?;
                 if let Some(existing) = self.get_node(&name) {
                     let needs_update = existing.address.as_deref() != Some(address.as_str())
                         || existing.hostname != hostname
@@ -4052,23 +4564,27 @@ impl ClusterManager {
                             && existing.wg_pubkey.as_deref() != Some(wg_pubkey.as_str()))
                         || (!version.is_empty()
                             && existing.version.as_deref() != Some(version.as_str()))
-                        || existing.capabilities != capabilities;
+                        || existing.capabilities != capabilities
+                        || existing.agent_instance.as_deref().unwrap_or_default() != agent_instance;
                     if needs_update {
-                        self.propose(WalOperation::NodeUpdate {
-                            name: name.clone(),
-                            hostname: hostname.clone(),
-                            // Resend the raw detected report: NodeUpdate apply stores
-                            // this into detected_resources, so sending the clamped
-                            // total here would corrupt the raw inventory.
-                            resources: existing.detected_resources.clone(),
-                            address,
-                            port,
-                            wg_pubkey,
-                            version,
-                            source: source.clone(),
-                            capabilities,
-                        })
-                        .map_err(|e| RegisterNodeError::Internal(e.to_string()))?;
+                        let response = self
+                            .propose(WalOperation::NodeUpdate {
+                                name: name.clone(),
+                                hostname: hostname.clone(),
+                                // Resend the raw detected report: NodeUpdate apply stores
+                                // this into detected_resources, so sending the clamped
+                                // total here would corrupt the raw inventory.
+                                resources: existing.detected_resources.clone(),
+                                address,
+                                port,
+                                wg_pubkey,
+                                version,
+                                source: source.clone(),
+                                capabilities,
+                                agent_instance,
+                            })
+                            .map_err(|e| RegisterNodeError::Internal(e.to_string()))?;
+                        reject_excluded_registration(&response, &name)?;
                         info!(node = %name, "node comm address or metadata updated");
                     }
                     if existing.source != source {
@@ -4077,48 +4593,196 @@ impl ClusterManager {
                         }
                     }
                 }
+                // After the update, so a refused relabel cannot keep the new instance unrecorded.
+                self.sync_node_labels(&name, labels, caller_privileged)?;
             }
             RegistrationAction::Update => {
-                self.propose(WalOperation::NodeUpdate {
-                    name: name.clone(),
-                    hostname: hostname.clone(),
-                    resources,
-                    address,
-                    port,
-                    wg_pubkey,
-                    version,
-                    source: source.clone(),
-                    capabilities,
-                })
-                .map_err(|e| RegisterNodeError::Internal(e.to_string()))?;
+                let response = self
+                    .propose(WalOperation::NodeUpdate {
+                        name: name.clone(),
+                        hostname: hostname.clone(),
+                        resources,
+                        address,
+                        port,
+                        wg_pubkey,
+                        version,
+                        source: source.clone(),
+                        capabilities,
+                        agent_instance,
+                    })
+                    .map_err(|e| RegisterNodeError::Internal(e.to_string()))?;
+                reject_excluded_registration(&response, &name)?;
                 self.sync_node_labels(&name, labels, caller_privileged)?;
                 if let Some(node) = self.nodes.write().get_mut(&name) {
                     node.source = source;
                 }
                 info!(node = %name, "node updated (resources changed)");
+                self.warn_partition_cap_overcommit(&name);
             }
             RegistrationAction::Register => {
-                self.propose(WalOperation::NodeRegister {
-                    name: name.clone(),
-                    hostname: hostname.clone(),
-                    resources,
-                    address,
-                    port,
-                    wg_pubkey,
-                    version,
-                    labels,
-                    source: source.clone(),
-                    capabilities,
-                })
-                .map_err(|e| RegisterNodeError::Internal(e.to_string()))?;
-                if let Some(node) = self.nodes.write().get_mut(&name) {
+                let response = self
+                    .propose(WalOperation::NodeRegister {
+                        name: name.clone(),
+                        hostname: hostname.clone(),
+                        resources,
+                        address,
+                        port,
+                        wg_pubkey,
+                        version,
+                        labels,
+                        source: source.clone(),
+                        capabilities,
+                        agent_instance: agent_instance.clone(),
+                    })
+                    .map_err(|e| RegisterNodeError::Internal(e.to_string()))?;
+                reject_excluded_registration(&response, &name)?;
+                {
+                    let mut nodes = self.nodes.write();
+                    // Removal takes the same lock, so absence here is only a sanity check.
+                    let Some(node) = nodes.get_mut(&name) else {
+                        drop(nodes);
+                        if self.is_deleted_agent(&name, &agent_instance) {
+                            return Err(deleted_agent_error(&name));
+                        }
+                        return Ok(());
+                    };
                     node.source = source;
                     node.agent_start_time = Some(Utc::now());
                 }
                 info!(node = %name, "node registered");
+                self.warn_partition_cap_overcommit(&name);
             }
         }
+        self.check_node_inventory(&name)
+    }
+
+    /// Only `scontrol reconfigure` saves node_names, so a rolling upgrade never writes
+    /// the new log entry on its own; until then this leader filters by its startup list.
+    fn warn_node_names_not_applied(&self) {
+        let Some(listed) = &self.startup_node_inventory.names else {
+            return;
+        };
+        let matches_saved = self
+            .node_inventory
+            .read()
+            .as_ref()
+            .map(|saved| saved.names.as_ref() == Some(listed));
+        let (flag, message) = match matches_saved {
+            Some(true) => return,
+            Some(false) => (
+                &self.node_names_mismatch_warned,
+                "admission.node_names loaded at startup differs from the saved list; \
+                 the saved list applies until `scontrol reconfigure`",
+            ),
+            None => (
+                &self.node_names_unsaved_warned,
+                "admission.node_names is not saved yet; run `scontrol reconfigure` to apply it",
+            ),
+        };
+        warn_once(flag, message);
+    }
+
+    fn committed_inventory_excludes(&self, name: &str) -> bool {
+        self.node_inventory
+            .read()
+            .as_ref()
+            .is_some_and(|inventory| inventory.excludes(name))
+    }
+
+    /// With a saved node_names list, registered nodes are all listed, so an unregistered name
+    /// is either excluded or not yet registered; earlier log entries stay unfenced on replay.
+    fn references_unregistered(&self, nodes: &HashMap<String, Node>, name: &str) -> bool {
+        !nodes.contains_key(name)
+            && self
+                .node_inventory
+                .read()
+                .as_ref()
+                .is_some_and(|inventory| inventory.names.is_some())
+    }
+
+    fn k0s_inventory_error<'a>(
+        &self,
+        nodes: &HashMap<String, Node>,
+        references: impl IntoIterator<Item = &'a String>,
+    ) -> Option<String> {
+        references
+            .into_iter()
+            .find(|name| self.references_unregistered(nodes, name))
+            .map(|name| format!("Kubernetes membership references node '{name}', which is not registered or not in admission.node_names"))
+    }
+
+    fn reservation_inventory_error(
+        &self,
+        nodes: &HashMap<String, Node>,
+        names: &[String],
+    ) -> Option<String> {
+        names
+            .iter()
+            .find(|name| self.references_unregistered(nodes, name))
+            .map(|name| format!("reservation names node '{name}', which is not registered or not in admission.node_names"))
+    }
+
+    pub(crate) fn check_node_inventory(&self, name: &str) -> Result<(), RegisterNodeError> {
+        let registered = self.nodes.read().contains_key(name);
+        let inventory = self.node_inventory.read();
+        let excluded = match inventory.as_ref() {
+            Some(saved) => saved.excludes(name),
+            // Until the list is saved it only gates new names; registered nodes leave via reconfigure.
+            None => !registered && self.startup_node_inventory.excludes(name),
+        };
+        if excluded {
+            return Err(excluded_by_node_names(name));
+        }
         Ok(())
+    }
+
+    /// Overcommitted partition caps on the nodes `on_node` selects, as
+    /// `(node, overcommit)` sorted by node name.
+    pub(crate) fn node_cap_overcommits(
+        &self,
+        on_node: impl Fn(&Node) -> bool,
+    ) -> Vec<(String, CapOvercommit)> {
+        let partitions = self.partitions.read().clone();
+        let mut overcommits: Vec<(String, CapOvercommit)> = self
+            .nodes
+            .read()
+            .values()
+            .filter(|node| on_node(node))
+            .flat_map(|node| {
+                partition_cap_overcommits(node, &partitions)
+                    .into_iter()
+                    .map(|overcommit| (node.name.clone(), overcommit))
+            })
+            .collect();
+        overcommits.sort_by(|a, b| a.0.cmp(&b.0));
+        overcommits
+    }
+
+    /// Warn when the caps of the partitions sharing a node add up to more
+    /// than the node has. Valid by design, but they then contend for it.
+    fn warn_node_cap_overcommits(&self, on_node: impl Fn(&Node) -> bool) {
+        for (node, overcommit) in self.node_cap_overcommits(on_node) {
+            warn!(
+                node = %node,
+                resource = %overcommit.key,
+                total = overcommit.total,
+                capacity = overcommit.capacity,
+                partitions = %overcommit.partitions.join(","),
+                "partition caps on this node add up to more than it has; those partitions can contend for it"
+            );
+        }
+    }
+
+    pub fn warn_partition_cap_overcommit(&self, node_name: &str) {
+        self.warn_node_cap_overcommits(|node| node.name == node_name);
+    }
+
+    pub fn warn_partition_cap_overcommits(&self) {
+        self.warn_node_cap_overcommits(|_| true);
+    }
+
+    fn warn_partition_cap_overcommits_in(&self, partition: &str) {
+        self.warn_node_cap_overcommits(|node| node.partitions.iter().any(|p| p == partition));
     }
 
     /// Syncs node labels if they differ, rejecting the diff from an unprivileged caller instead of
@@ -4165,6 +4829,8 @@ impl ClusterManager {
             node.cpu_load = cpu_load;
             node.free_memory_mb = free_memory_mb;
             node.last_heartbeat = Some(Utc::now());
+            // The leader is hearing this node again, so it may take work.
+            node.not_responding = false;
             true
         } else {
             false
@@ -4194,6 +4860,69 @@ impl ClusterManager {
     #[cfg(test)]
     pub(crate) fn keepalive_last_seen(&self, job_id: JobId) -> Option<DateTime<Utc>> {
         self.interactive_last_seen.read().get(&job_id).copied()
+    }
+
+    /// Record `node`'s latest report: `None` is clean and clears any hold. A
+    /// `Some` for an unknown node is ignored so it cannot resurrect a dropped one.
+    pub(crate) fn record_node_report(&self, node: &str, report: Option<NodeReport>) {
+        match report {
+            None => {
+                self.stale_reporting_nodes.write().remove(node);
+            }
+            Some(report) => {
+                if self.nodes.read().contains_key(node) {
+                    self.stale_reporting_nodes
+                        .write()
+                        .insert(node.to_string(), report);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reports_stale_jobs(&self, node: &str) -> bool {
+        self.stale_reporting_nodes.read().contains_key(node)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_report(&self, node: &str) -> Option<NodeReport> {
+        self.stale_reporting_nodes.read().get(node).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_recovery_held(&self, node: &str) -> bool {
+        self.recovery_holds.read().contains_key(node)
+    }
+
+    /// Clear node reports and recovery holds on a leadership change: both were
+    /// built from another leadership's heartbeats and health passes.
+    pub(crate) fn reset_node_reports_and_holds(&self) {
+        self.stale_reporting_nodes.write().clear();
+        self.recovery_holds.write().clear();
+    }
+
+    /// On leadership gain, hold every Down or Error node until it reports to
+    /// this leader: a replicated heartbeat stamp says nothing about its jobs.
+    pub(crate) fn hold_down_nodes_until_reported(&self) {
+        let nodes = self.nodes.read();
+        let mut reports = self.stale_reporting_nodes.write();
+        let down = nodes
+            .values()
+            .filter(|n| matches!(n.state, NodeState::Down | NodeState::Error));
+        for node in down {
+            reports
+                .entry(node.name.clone())
+                .or_insert(NodeReport::Unknown);
+        }
+    }
+
+    fn end_recovery_hold(&self, node: &str) {
+        self.recovery_holds.write().remove(node);
+    }
+
+    fn forget_node_report(&self, node: &str) {
+        self.stale_reporting_nodes.write().remove(node);
+        self.end_recovery_hold(node);
     }
 
     /// Prune the keepalive map to the given live interactive allocations and
@@ -4261,7 +4990,7 @@ impl ClusterManager {
     /// live stable_id, so availability matching reads the held GPUs as free and
     /// churns dispatches for the job's lifetime. Correcting the per-job slice
     /// (not the aggregate blindly) keeps `alloc_resources` the exact sum of the
-    /// jobs' slices, so a later JobNodeComplete still balances.
+    /// jobs' slices, so a later node report still balances.
     ///
     /// Live-view convergence only: the WAL keeps the legacy ids, but every
     /// heartbeat re-applies the reported set, so it self-heals with no persisted
@@ -4315,7 +5044,7 @@ impl ClusterManager {
                 node.alloc_resources
                     .add(&ResourceAllocations::from_device_ids("gpu", &to_add));
             }
-            // Rewrite the job's slice so a later JobNodeComplete subtracts the
+            // Rewrite the job's slice so a later node report subtracts the
             // ids the job actually held, keeping the aggregate balanced.
             slice.devices.insert(
                 "gpu".to_string(),
@@ -4445,11 +5174,13 @@ impl ClusterManager {
     /// layouts differ — an enforcement error alone does not help, but a corrected
     /// policy must still reach a failing node — and at most once per interval for
     /// the same layout; a node whose layout cannot be computed is never asked.
+    /// Blocked reserved CPUs are kept only when the agent holds the expected layout.
     pub fn record_layout_heartbeat(
         &self,
         name: &str,
         held_fingerprint: u64,
         enforcement_error: &str,
+        blocked: &[spur_proto::proto::GpuBlockedCpus],
     ) -> bool {
         let mut nodes = self.nodes.write();
         let Some(node) = nodes.get_mut(name) else {
@@ -4458,6 +5189,11 @@ impl ClusterManager {
         node.layout_enforce_error =
             (!enforcement_error.is_empty()).then(|| enforcement_error.to_string());
         let expected = node.core_layout.as_ref().map_or(0, CoreLayout::fingerprint);
+        node.layout_blocked_cpus = if held_fingerprint == expected {
+            reported_blocked_cpus(node, blocked)
+        } else {
+            BTreeMap::new()
+        };
         if node.layout_error.is_some() {
             return false;
         }
@@ -4664,6 +5400,7 @@ impl ClusterManager {
         account: Option<String>,
         qos: Option<String>,
         exclude: Option<String>,
+        may_raise_time_limit: bool,
     ) -> anyhow::Result<()> {
         let exclude = exclude.map(parse_exclude_update).transpose()?;
         let (job_user, job_account, job_state, placed) = {
@@ -4671,6 +5408,9 @@ impl ClusterManager {
             let job = jobs
                 .get(&job_id)
                 .ok_or_else(|| anyhow::anyhow!("job {} not found", job_id))?;
+            if !may_raise_time_limit && raises_time_limit(job.spec.time_limit, time_limit) {
+                return Err(time_limit_raise_refused(job_id).into());
+            }
             (
                 job.spec.user.clone(),
                 job.spec.account.clone(),
@@ -4814,9 +5554,10 @@ impl ClusterManager {
                 comment,
                 account,
                 qos,
+                may_raise_time_limit,
             };
-            if self.all_members_support(crate::raft::CAP_JOB_SPEC_UPDATE) {
-                self.propose(op)?;
+            let resp = if self.all_members_support(crate::raft::CAP_JOB_SPEC_UPDATE) {
+                self.propose(op)?
             } else {
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 WARNED.call_once(|| {
@@ -4826,7 +5567,13 @@ impl ClusterManager {
                          upgraded (ROCm/spur#1056)"
                     )
                 });
-                self.apply_operation(&op);
+                self.apply_operation(&op)
+            };
+            // The raise rule is checked again by the apply, in log order: the check at the
+            // top ran before the proposals above, and an operator may have shortened the
+            // limit since.
+            if resp.spec_update_refused {
+                return Err(time_limit_raise_refused(job_id).into());
             }
         }
         info!(job_id, "job updated");
@@ -4903,6 +5650,8 @@ impl ClusterManager {
             reason_time,
             at: None,
         })?;
+        // The operator's call supersedes the hold; a later one starts its own clock.
+        self.end_recovery_hold(name);
         info!(node = %name, old = ?old_state, new = ?effective_state, "node state updated");
         Ok(())
     }
@@ -5002,13 +5751,16 @@ impl ClusterManager {
         // both observe the same prior phase and double-count the transition.
         let _accounting = self.k0s_phase_accounting.lock();
         let from = self.k0s.read().phase;
-        self.propose(WalOperation::K0sSetPhase {
+        let response = self.propose(WalOperation::K0sSetPhase {
             phase,
             control_plane_node,
             control_plane_nodes,
             member_nodes,
             reset_requested,
         })?;
+        if let Some(error) = response.node_inventory_error {
+            anyhow::bail!(error);
+        }
         if from != phase {
             let cluster = self.config().cluster_name.clone();
             self.k8s_metrics
@@ -5031,7 +5783,10 @@ impl ClusterManager {
     /// cluster is scoped (non-empty `member_nodes`) — adding to a whole-inventory cluster would
     /// narrow it (see the `cluster_add_nodes` handler guard).
     pub fn add_k0s_member_nodes(&self, nodes: Vec<String>) -> anyhow::Result<()> {
-        self.propose(WalOperation::K0sMemberNodesAdd { nodes })?;
+        let response = self.propose(WalOperation::K0sMemberNodesAdd { nodes })?;
+        if let Some(error) = response.node_inventory_error {
+            anyhow::bail!(error);
+        }
         Ok(())
     }
 
@@ -5088,30 +5843,107 @@ impl ClusterManager {
         )
     }
 
-    /// Marks stale nodes Down unless `mark_down` is `Suppressed`, and recovers
-    /// nodes whose heartbeat resumed. Returns finalized jobs for cancel RPCs.
-    pub fn check_node_health(
+    #[cfg(test)]
+    pub(crate) fn check_node_health(
         &self,
         timeout_secs: u64,
         mark_down: MarkDownPolicy,
     ) -> Vec<JobFinalized> {
+        self.check_node_health_at(
+            timeout_secs,
+            mark_down,
+            Utc::now(),
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Recovery waits while [`withhold_recoveries`] holds a node, timed by the
+    /// monotonic `hold_clock` so a wall-clock step cannot cut a hold short. Staleness
+    /// is re-judged here, so a node confirmed gone that has heartbeated since is kept.
+    pub(crate) fn check_node_health_at(
+        &self,
+        timeout_secs: u64,
+        mark_down: MarkDownPolicy,
+        now: DateTime<Utc>,
+        hold_clock: std::time::Instant,
+    ) -> Vec<JobFinalized> {
         let mut actions = {
             let nodes = self.nodes.read();
             let refs: Vec<&Node> = nodes.values().collect();
-            evaluate_node_health(&refs, Utc::now(), timeout_secs)
+            evaluate_node_health(&refs, now, timeout_secs)
         };
-        if mark_down == MarkDownPolicy::Suppressed {
-            let before = actions.len();
-            actions.retain(|a| !matches!(a, HealthAction::MarkDown { .. }));
-            let deferred = before - actions.len();
-            if deferred > 0 {
-                info!(
-                    nodes = deferred,
-                    "deferring node DOWN during leadership grace period"
-                );
+        match &mark_down {
+            MarkDownPolicy::Allowed => {}
+            MarkDownPolicy::Suppressed => {
+                let before = actions.len();
+                actions.retain(|a| !matches!(a, HealthAction::MarkDown { .. }));
+                let deferred = before - actions.len();
+                if deferred > 0 {
+                    info!(
+                        nodes = deferred,
+                        "deferring node DOWN during leadership grace period"
+                    );
+                }
             }
+            MarkDownPolicy::Only(confirmed) => actions.retain(|a| match a {
+                HealthAction::MarkDown { name, .. } => confirmed.contains(name),
+                HealthAction::Recover { .. } | HealthAction::Drain { .. } => true,
+            }),
         }
+        // Outside the grace window, flag silent nodes NOT_RESPONDING so they take
+        // no new work while the leader cannot hear them, DOWN or not.
+        if !matches!(mark_down, MarkDownPolicy::Suppressed) {
+            self.refresh_not_responding(timeout_secs, now);
+        }
+        withhold_recoveries(
+            &mut actions,
+            &self.stale_reporting_nodes.read(),
+            &mut self.recovery_holds.write(),
+            recovery_hold_cap(timeout_secs, &self.config()),
+            hold_clock,
+        );
         self.apply_health_actions(actions)
+    }
+
+    /// A node with no heartbeat on record counts as not responding, so a Down
+    /// node keeps its `*` on a leader that has not heard it since.
+    fn refresh_not_responding(&self, timeout_secs: u64, now: DateTime<Utc>) {
+        let threshold = chrono::Duration::seconds(timeout_secs as i64);
+        let mut nodes = self.nodes.write();
+        for node in nodes.values_mut() {
+            node.not_responding = node.last_heartbeat.is_none_or(|hb| now - hb > threshold);
+        }
+    }
+
+    /// Clear NOT_RESPONDING on every node when leadership changes hands: only
+    /// the current leader can judge it, from the heartbeats it itself sees.
+    pub(crate) fn clear_not_responding(&self) {
+        for node in self.nodes.write().values_mut() {
+            node.not_responding = false;
+        }
+    }
+
+    pub(crate) fn set_liveness_breaker_tripped(&self, tripped: bool) {
+        self.liveness_breaker_tripped
+            .store(tripped, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_silent_answering_nodes(&self, count: usize) {
+        self.silent_answering_nodes
+            .store(count as u64, Ordering::Relaxed);
+    }
+
+    /// The stale nodes a health pass would mark Down, read before anything is
+    /// applied so they can be confirmed first.
+    pub(crate) fn stale_nodes(
+        &self,
+        timeout_secs: u64,
+        health_tick: std::time::Duration,
+        now: DateTime<Utc>,
+    ) -> StaleNodes {
+        let nodes = self.nodes.read();
+        let refs: Vec<&Node> = nodes.values().collect();
+        stale_nodes_at(&refs, now, timeout_secs, health_tick)
     }
 
     fn apply_health_actions(&self, actions: Vec<HealthAction>) -> Vec<JobFinalized> {
@@ -5177,6 +6009,36 @@ impl ClusterManager {
                         warn!(error = %e, "failed to propose node recovery");
                     }
                 }
+                HealthAction::Drain {
+                    name,
+                    old_state,
+                    reason,
+                } => {
+                    // The NodeStateChange apply does not check old_state, so an
+                    // operator who acted since the pass would be overwritten.
+                    let unchanged = self
+                        .get_node(&name)
+                        .is_some_and(|n| !n.admin_locked && n.state == old_state);
+                    if !unchanged {
+                        info!(node = %name, "skipping hold-cap drain: node changed since the health pass");
+                        continue;
+                    }
+                    warn!(node = %name, reason = %reason, "node drained: no clean job report within the recovery hold cap");
+                    // Admin-locked so it will not auto-recover; an operator clears
+                    // it with `scontrol update state=resume` once the node is sound.
+                    if let Err(e) = self.propose(WalOperation::NodeStateChange {
+                        name,
+                        old_state,
+                        new_state: NodeState::Drain,
+                        reason: Some(reason),
+                        admin_locked: true,
+                        reason_uid: Some(0),
+                        reason_time: Some(Utc::now()),
+                        at: None,
+                    }) {
+                        warn!(error = %e, "failed to propose node drain");
+                    }
+                }
             }
         }
         evicted
@@ -5208,7 +6070,7 @@ impl ClusterManager {
                     matches!(
                         j.state,
                         JobState::Running | JobState::Completing | JobState::Suspended
-                    ) && j.allocated_nodes.iter().any(|n| n == name)
+                    ) && j.is_held_on(name)
                 })
                 .count() as u32;
             (node.state, count)
@@ -5233,18 +6095,27 @@ impl ClusterManager {
         Ok((target_state, running_count))
     }
 
-    /// Whether `name` has any job still charged to it (Running/Completing/Suspended); a node that
-    /// already reported its part of a run is free. Shared by
+    /// Whether `name` has any job still charged to it (Running/Completing/Suspended); a node whose
+    /// slice already went back is free. Shared by
     /// `remove_node` (inventory) and `cluster_remove_nodes` (k0s membership) so both refuse to yank a
     /// busy node without `--force` using the same rule.
     pub fn node_has_running_jobs(&self, name: &str) -> bool {
-        let jobs = self.jobs.read();
-        jobs.values().any(|j| {
-            matches!(
-                j.state,
-                JobState::Running | JobState::Completing | JobState::Suspended
-            ) && j.is_held_on(name)
-        })
+        !self.runs_on_node(name).is_empty()
+    }
+
+    /// `(job_id, run_attempt)` of each run that may have processes on `name`.
+    pub fn runs_on_node(&self, name: &str) -> Vec<(JobId, u32)> {
+        self.jobs
+            .read()
+            .values()
+            .filter(|j| {
+                matches!(
+                    j.state,
+                    JobState::Running | JobState::Completing | JobState::Suspended
+                ) && j.is_held_on(name)
+            })
+            .map(|j| (j.job_id, j.run_attempt))
+            .collect()
     }
 
     /// Mark a node Down because its agent is stopping (reboot, service restart).
@@ -5301,12 +6172,12 @@ impl ClusterManager {
         force: bool,
         reason: Option<String>,
     ) -> anyhow::Result<Vec<JobFinalized>> {
-        {
-            let nodes = self.nodes.read();
-            if !nodes.contains_key(name) {
-                anyhow::bail!("node '{}' not found", name);
-            }
-        }
+        // Serialized with registration, so a register's pre-check never races this removal.
+        let node_lock = self.node_registration_lock(name);
+        let _registration = node_lock.lock();
+        let Some(node) = self.get_node(name) else {
+            anyhow::bail!("node '{}' not found", name);
+        };
         if !force && self.node_has_running_jobs(name) {
             anyhow::bail!(
                 "node '{}' has running jobs; use --force to evict them",
@@ -5318,7 +6189,10 @@ impl ClusterManager {
             name: name.to_string(),
             reason,
             at: None,
+            agent_instance: node.agent_instance.clone().unwrap_or_default(),
+            comm_url: crate::scheduler_loop::node_comm_http_url(&node),
         })?;
+        self.forget_node_report(name);
         self.k8s_metrics
             .remove_node(&self.config().cluster_name, name);
         self.run_all_finalized_side_effects(&resp);
@@ -5367,12 +6241,17 @@ impl ClusterManager {
         job_id: JobId,
         step_id: u32,
         exit_code: i32,
+        oom_killed: bool,
+        cancelled: bool,
     ) -> anyhow::Result<()> {
-        self.propose(WalOperation::JobStepComplete {
+        let resp = self.propose(WalOperation::JobStepComplete {
             job_id,
             step_id,
             exit_code,
+            oom_killed,
+            cancelled,
         })?;
+        self.run_all_finalized_side_effects(&resp);
         Ok(())
     }
 
@@ -5413,33 +6292,47 @@ impl ClusterManager {
     /// alone (§5.3, D16).
     #[cfg(test)]
     pub fn pending_jobs_with_idle_fill_candidates(&self) -> (Vec<Job>, Vec<Job>) {
-        let mut trial = spur_sched::backfill::BackfillScheduler::new(
-            self.config().scheduler.max_jobs_per_cycle as usize,
-        );
-        let (classification, _) =
-            crate::scheduler_loop::classify_without_phantom_claims(self, |c| {
-                crate::scheduler_loop::trial_placement(self, &mut trial, c)
-            });
-        self.apply_classification(classification)
+        let mut pass = self.apply_classification(self.classify_pending_jobs());
+        self.stage_in_and_report_refusals(&pass.stage_in, &mut pass.limits);
+        (pass.jobs, pass.idle_fill_candidates)
     }
 
-    /// Apply a classification's reasons, stage-in and evaluation stamps, and return
-    /// its in-quota jobs and borrow candidates.
-    pub(crate) fn apply_classification(
+    /// Apply a classification's reasons and evaluation stamps.
+    pub(crate) fn apply_classification<'a>(
         &self,
-        classification: PendingJobClassification,
-    ) -> (Vec<Job>, Vec<Job>) {
+        classification: PendingJobClassification<'a>,
+    ) -> ClassifiedPass<'a> {
         let evaluated: Vec<JobId> = classification
             .jobs
             .iter()
             .map(|job| job.job_id)
             .chain(classification.idle_fill_candidates.iter().map(|j| j.job_id))
-            .chain(classification.reason_updates.iter().map(|(id, _)| *id))
+            .chain(classification.reason_updates.iter().map(|(id, _, _)| *id))
             .collect();
         self.apply_pending_reason_updates(classification.reason_updates);
-        self.advance_bb_staging_for(&classification.bb_stage_candidates);
         self.mark_scheduler_evaluated(&evaluated);
-        (classification.jobs, classification.idle_fill_candidates)
+        ClassifiedPass {
+            jobs: classification.jobs,
+            idle_fill_candidates: classification.idle_fill_candidates,
+            limits: classification.limits,
+            stage_in: classification.bb_stage_candidates,
+        }
+    }
+
+    /// Starts stage-in for the candidates still within their limits after this
+    /// pass's starts, then reports the limit each job refused this pass is over.
+    pub(crate) fn stage_in_and_report_refusals(
+        &self,
+        candidates: &[Job],
+        limits: &mut LimitAdmission<'_>,
+    ) {
+        let within: Vec<JobId> = candidates
+            .iter()
+            .filter(|job| limits.may_stage_in(job))
+            .map(|job| job.job_id)
+            .collect();
+        self.advance_bb_staging_for(&within);
+        self.apply_pending_reason_updates(limits.refusals());
     }
 
     /// Record that this cycle considered these jobs, for `LastSchedEval`. Keyed
@@ -5459,16 +6352,8 @@ impl ClusterManager {
         }
     }
 
-    fn classify_pending_jobs(&self) -> PendingJobClassification {
-        self.classify_pending_jobs_with(&HashSet::new())
-    }
-
-    /// Side-effect free. Jobs in `unclaimed` stay candidates but take no QOS or
-    /// account headroom.
-    pub(crate) fn classify_pending_jobs_with(
-        &self,
-        unclaimed: &HashSet<JobId>,
-    ) -> PendingJobClassification {
+    /// Side-effect free.
+    pub(crate) fn classify_pending_jobs(&self) -> PendingJobClassification<'_> {
         let jobs = self.jobs.read();
         let now = Utc::now();
         let running_array_counts = running_array_counts(&jobs);
@@ -5556,6 +6441,7 @@ impl ClusterManager {
 
         // Queue precedence offers a preemptor placement before ordinary bystanders;
         // node handoffs keep every other job, bar co-owners, off its released capacity.
+        // A hoisted preemptor also holds, against the limits, the room it evicted for.
         let hoisted: HashSet<JobId> = {
             let mut draining_by_owner: HashMap<JobId, Vec<&Job>> = HashMap::new();
             for job in jobs.values() {
@@ -5658,26 +6544,51 @@ impl ClusterManager {
             .map(|candidate| (candidate.job.job_id, self.resolve_qos(&candidate.job)))
             .collect();
 
-        let mut claims_blocked = false;
-        {
-            let mut reserved = PassReservations::default();
-            let mut claimed_any = false;
+        let limits = {
+            let mut held = EvictionHolds::default();
+            let mut hints = PackingHints::default();
+            let mut evicting = Vec::new();
+            let mut over_limit_het: HashMap<JobId, PendingReason> = HashMap::new();
             let grp_wall_usage = self.grp_wall_cache.usage();
             let nodes = self.nodes.read();
-            // An unplaceable job must not reserve grp-node quota it never uses.
+            let partitions = self.partitions.read().clone();
+            let partition_qos = PartitionQosView::build(
+                &partitions,
+                &self.qos_cache,
+                self.config().accounting.enabled(),
+            );
+            // An unplaceable job pends with its structural reason, not a limit's.
             retain_eligible(&mut candidates, &mut reason_updates, |job| {
-                match structural_unplaceable_reason(job, &nodes, &reservations) {
-                    Some(reason) => GateOutcome::Block(reason),
+                if let Some(reason) = structural_unplaceable_reason(job, &nodes, &reservations) {
+                    return GateOutcome::Block(reason);
+                }
+                match partition_cap_never_runs(job, &nodes, &reservations, &partitions) {
+                    Some(desc) => {
+                        GateOutcome::BlockDescribed(PendingReason::PartitionTresLimit, desc)
+                    }
                     None => GateOutcome::Keep,
                 }
             });
-            let (idle_fill_on, borrow_factor, borrow_fraction) = {
+            let (idle_fill_on, borrow_factor, borrow_fraction, cap_usage) = {
                 let cfg = self.config.read();
                 (
                     cfg.scheduler.idle_fill_enabled,
                     cfg.scheduler.idle_fill_max_borrow_factor,
                     cfg.scheduler.idle_fill_max_cluster_fraction,
+                    crate::scheduler_loop::partition_usage_at(
+                        jobs.values(),
+                        &partitions,
+                        &cfg.scheduler,
+                        now,
+                    ),
                 )
+            };
+            let no_starts_yet = HashSet::new();
+            let reuse = ReuseView {
+                nodes: &nodes,
+                partitions: &partitions,
+                cap_usage: &cap_usage,
+                filled: &no_starts_yet,
             };
             let cluster_nodes = nodes.len() as u64;
             // The borrowed-node counter, per QOS and deliberately separate from the
@@ -5691,100 +6602,155 @@ impl ClusterManager {
                 }
                 if let Some(qos) = job.spec.qos.as_deref() {
                     *borrowed_by_qos.entry(qos.to_string()).or_insert(0) +=
-                        job.allocated_nodes.len() as u64;
+                        job.held_node_names().count() as u64;
                 }
             }
-            retain_eligible(&mut candidates, &mut reason_updates, |job| {
-                let admitted = match account_block_with(
-                    job,
-                    &self.association_cache,
-                    &jobs,
-                    &nodes,
-                    &reserved,
-                ) {
-                    Ok(admitted) => admitted,
-                    Err(reason) => {
-                        claims_blocked |= claimed_any;
-                        return GateOutcome::Block(reason);
-                    }
-                };
+            let mut ledger = QuotaLedger::from_jobs(jobs.values());
+            ledger.add_partition_qos(jobs.values(), |job| {
+                partition_qos.charged_qos(job, &partitions)
+            });
+            // The gates judge each request shape its partitions give the job, and
+            // charge nothing: a job's limits are charged when it starts. Only a
+            // preemptor whose eviction is in flight holds room, so it is gated first.
+            let mut gate = |job: &mut Job| {
+                let qos = &qos_by_job[&job.job_id];
                 let consumed_wall = job
                     .spec
                     .qos
                     .as_deref()
                     .and_then(|name| consumed_minutes(&grp_wall_usage, name));
-                let qos_charge = match qos_block_with(
-                    job,
-                    &qos_by_job[&job.job_id],
-                    &jobs,
-                    &nodes,
-                    &reserved,
-                    consumed_wall,
-                ) {
-                    Ok(charge) => charge,
-                    Err(blocked) => {
-                        claims_blocked |= claimed_any;
-                        // The ceiling is consulted here, at the moment a new borrow
-                        // would be admitted, which is what keeps it one-directional:
-                        // lowering it denies the next loan without disturbing runs
-                        // that are already borrowing.
-                        let qos_name = job.spec.qos.as_deref().unwrap_or_default();
-                        let ceiling = borrow_ceiling(
-                            qos_by_job[&job.job_id]
-                                .limits
-                                .grp_tres
-                                .as_ref()
-                                .map(|grp| grp.get(TresType::Node))
-                                .unwrap_or(0),
-                            cluster_nodes,
-                            borrow_factor,
-                            borrow_fraction,
+                let outcomes: Vec<(Job, QuotaVerdict)> = quota_probes(job, &partitions)
+                    .into_iter()
+                    .map(|probe| {
+                        let verdict = quota_gate(
+                            &probe,
+                            qos,
+                            &partition_qos,
+                            &self.association_cache,
+                            &ledger,
+                            Placement::Packing(&reuse),
+                            &held,
+                            consumed_wall,
                         );
-                        let within_ceiling = !borrow_would_exceed_ceiling(
-                            ceiling,
-                            borrowed_by_qos.get(qos_name).copied().unwrap_or(0),
-                            job.spec.num_nodes as u64,
+                        (probe, verdict)
+                    })
+                    .collect();
+                let refusal = outcomes
+                    .iter()
+                    .find_map(|(_, verdict)| verdict.block_reason());
+                let claim = QuotaClaim::of_admitted(&outcomes);
+                let Some(reason) = refusal.filter(|_| claim.is_none()) else {
+                    let claim = claim.unwrap_or_default();
+                    claim.narrow(job);
+                    hints.hint(
+                        job,
+                        claim.qos_credit,
+                        claim.account_credit,
+                        claim.partition_qos_credit,
+                    );
+                    if hoisted.contains(&job.job_id) {
+                        let eviction = Eviction::new(
+                            job,
+                            claim.tres,
+                            claim.qos_charge,
+                            claim.account_charge,
+                            claim.partition_qos_charges,
                         );
-                        if idle_fill_on
-                            && within_ceiling
-                            && blocked.grp_node_sole_blocker
-                            && admitted.admits_without_credit
-                            && idle_fill_collectible(job)
-                        {
-                            // The hint names nodes the account already occupies; a
-                            // borrowed job must land on spare capacity instead, and
-                            // `admits_without_credit` above is what makes dropping it
-                            // sound (D4).
-                            job.preferred_nodes.clear();
-                            // D8: charge the account in full and the QOS in every
-                            // dimension but Node, so later jobs in this pass see the
-                            // cpu/mem/gpu this candidate would consume. The Node
-                            // dimension is deliberately 0 — that is the one aggregate
-                            // a borrowed job is outside of (D1).
-                            reserved.reserve(job, 0, job.spec.num_nodes as u64);
-                            *borrowed_by_qos.entry(qos_name.to_string()).or_insert(0) +=
-                                job.spec.num_nodes as u64;
-                            idle_fill_candidates.push(job.clone());
-                        }
-                        // Blocked either way: the job is over quota and that stays its
-                        // reported reason whether or not it gets lent a node (§5.4).
-                        return GateOutcome::Block(blocked.reason);
+                        held.hold(&eviction);
+                        evicting.push(eviction);
                     }
+                    return GateOutcome::Keep;
                 };
-                if !unclaimed.contains(&job.job_id) {
-                    reserved.reserve(job, qos_charge, admitted.charge);
-                    claimed_any = true;
+                if let Some(het) = job.het_key() {
+                    over_limit_het.entry(het).or_insert_with(|| reason.clone());
                 }
-                GateOutcome::Keep
-            });
-
+                // The ceiling is consulted here, at the moment a new borrow would
+                // be admitted, which is what keeps it one-directional: lowering it
+                // denies the next loan without disturbing runs already borrowing.
+                let qos_name = job.spec.qos.as_deref().unwrap_or_default();
+                let ceiling = borrow_ceiling(
+                    qos.limits
+                        .grp_tres
+                        .as_ref()
+                        .map(|grp| grp.get(TresType::Node))
+                        .unwrap_or(0),
+                    cluster_nodes,
+                    borrow_factor,
+                    borrow_fraction,
+                );
+                let within_ceiling = !borrow_would_exceed_ceiling(
+                    ceiling,
+                    borrowed_by_qos.get(qos_name).copied().unwrap_or(0),
+                    job.spec.num_nodes as u64,
+                );
+                let lendable = outcomes.iter().find_map(|(probe, verdict)| match verdict {
+                    QuotaVerdict::QosBlocked { partition_qos, .. }
+                        if verdict.only_grp_node_blocked() =>
+                    {
+                        Some(partition_qos.partition_of(probe))
+                    }
+                    _ => None,
+                });
+                if let Some(partition) = lendable
+                    .filter(|_| idle_fill_on && within_ceiling && idle_fill_collectible(job))
+                {
+                    // A borrowed job gets no packing hint: it must land on spare
+                    // capacity, which `admits_without_credit` makes sound (D4).
+                    let mut lent = job.clone();
+                    lent.spec.partition = partition;
+                    lent.preferred_nodes.clear();
+                    *borrowed_by_qos.entry(qos_name.to_string()).or_insert(0) +=
+                        job.spec.num_nodes as u64;
+                    idle_fill_candidates.push(lent);
+                }
+                // Blocked either way: the job is over quota and that stays its
+                // reported reason whether or not it gets lent a node (§5.4).
+                GateOutcome::Block(reason)
+            };
+            for evictions_first in [true, false] {
+                retain_eligible(&mut candidates, &mut reason_updates, |job| {
+                    if hoisted.contains(&job.job_id) == evictions_first {
+                        gate(job)
+                    } else {
+                        GateOutcome::Keep
+                    }
+                });
+            }
+            // One component over its limit keeps the whole heterogeneous job waiting:
+            // placement would otherwise start the others without it.
             retain_eligible(&mut candidates, &mut reason_updates, |job| {
-                match resource_impossible_reason(job, &nodes, &reservations) {
-                    Some(reason) => GateOutcome::Block(reason),
+                match job.het_key().and_then(|het| over_limit_het.get(&het)) {
+                    Some(reason) => GateOutcome::Block(reason.clone()),
                     None => GateOutcome::Keep,
                 }
             });
-        }
+
+            retain_eligible(&mut candidates, &mut reason_updates, |job| {
+                let Some(reason) = resource_impossible_reason(job, &nodes, &reservations) else {
+                    return GateOutcome::Keep;
+                };
+                match general_pool_shortfall(job, &nodes, &reservations) {
+                    Some(desc) => GateOutcome::BlockDescribed(reason, desc),
+                    None => GateOutcome::Block(reason),
+                }
+            });
+            drop(nodes);
+            let mut limits = LimitAdmission::new(
+                self,
+                PassUsage {
+                    ledger,
+                    qos: qos_by_job,
+                    partition_qos,
+                    partitions,
+                    cap_usage,
+                    grp_wall: grp_wall_usage,
+                },
+            );
+            for eviction in evicting {
+                limits.hold(eviction);
+            }
+            limits
+        };
 
         {
             let available = self.available_licenses_with(&jobs);
@@ -5835,7 +6801,7 @@ impl ClusterManager {
                 // Capacity reserved and stage-in scheduled, so the job leaves the
                 // schedulable set and shows BurstBufferStageIn next cycle.
                 remaining = remaining.saturating_sub(req);
-                bb_stage_candidates.push(job.job_id);
+                bb_stage_candidates.push(job.clone());
                 GateOutcome::DropUntagged
             });
         }
@@ -5865,7 +6831,7 @@ impl ClusterManager {
             reason_updates,
             bb_stage_candidates,
             idle_fill_candidates,
-            claims_blocked,
+            limits,
         }
     }
 
@@ -5988,7 +6954,12 @@ impl ClusterManager {
 
     #[cfg(test)]
     fn advance_bb_staging(&self) -> Vec<JobId> {
-        let candidates = self.classify_pending_jobs().bb_stage_candidates;
+        let candidates: Vec<JobId> = self
+            .classify_pending_jobs()
+            .bb_stage_candidates
+            .iter()
+            .map(|job| job.job_id)
+            .collect();
         self.advance_bb_staging_for(&candidates)
     }
 
@@ -6130,14 +7101,14 @@ impl ClusterManager {
         self.apply_pending_reason_updates(reason_updates);
     }
 
-    fn apply_pending_reason_updates(&self, reason_updates: Vec<(JobId, PendingReason)>) {
+    fn apply_pending_reason_updates(&self, reason_updates: Vec<ReasonUpdate>) {
         if reason_updates.is_empty() {
             return;
         }
 
         let mut jobs = self.jobs.write();
         let now = Utc::now();
-        for (id, reason) in reason_updates {
+        for (id, reason, desc) in reason_updates {
             if let Some(j) = jobs.get_mut(&id) {
                 // Re-check under the write lock: the read snapshot was released,
                 // so the job may have started or been held/deadlined since.
@@ -6153,7 +7124,10 @@ impl ClusterManager {
                     {
                         continue;
                     }
-                    j.set_pending_reason(reason);
+                    match desc {
+                        Some(desc) => j.set_pending_reason_desc(reason, desc),
+                        None => j.set_pending_reason(reason),
+                    }
                 }
             }
         }
@@ -6163,6 +7137,9 @@ impl ClusterManager {
         if partition.name.is_empty() {
             return Err(PartitionError::invalid("partition name must not be empty"));
         }
+        partition
+            .validate_resource_limits()
+            .map_err(PartitionError::invalid)?;
         if self
             .partitions
             .read()
@@ -6174,6 +7151,7 @@ impl ClusterManager {
                 partition.name
             )));
         }
+        let name = partition.name.clone();
         let resp = self
             .propose(WalOperation::PartitionCreate { partition })
             .map_err(|e| PartitionError::raft(e.to_string()))?;
@@ -6182,6 +7160,7 @@ impl ClusterManager {
                 "partition already exists".to_string(),
             ));
         }
+        self.warn_partition_cap_overcommits_in(&name);
         Ok(())
     }
 
@@ -6208,6 +7187,8 @@ impl ClusterManager {
         preempt_mode: Option<String>,
         preempt_exempt_time: Option<Option<u32>>,
         grace_time: Option<Option<u32>>,
+        limits: PartitionLimitsUpdate,
+        qos: Option<Option<String>>,
     ) -> Result<(), PartitionError> {
         if !self.partitions.read().iter().any(|p| p.name == name) {
             return Err(PartitionError::not_found(format!(
@@ -6215,6 +7196,8 @@ impl ClusterManager {
                 name
             )));
         }
+        limits.validate().map_err(PartitionError::invalid)?;
+        let resource_limits = (limits != PartitionLimitsUpdate::default()).then_some(limits);
 
         let max_time_minutes = if let Some(ref t) = max_time {
             if t.eq_ignore_ascii_case("INFINITE") || t.eq_ignore_ascii_case("UNLIMITED") {
@@ -6266,14 +7249,18 @@ impl ClusterManager {
             is_default,
             preempt_exempt_time,
             grace_time,
+            resource_limits,
+            qos,
         })
         .map_err(|e| PartitionError::raft(e.to_string()))?;
+        self.warn_partition_cap_overcommits_in(name);
         Ok(())
     }
 
     /// Delete a partition by name (persisted via Raft).
     ///
-    /// Refuses if any running jobs are using the partition.
+    /// Refuses if any running jobs are using the partition or any reservation is
+    /// bound to it.
     pub fn delete_partition(&self, name: &str) -> Result<(), PartitionError> {
         if !self.partitions.read().iter().any(|p| p.name == name) {
             return Err(PartitionError::not_found(format!(
@@ -6295,18 +7282,25 @@ impl ClusterManager {
                 )));
             }
         }
-        self.propose(WalOperation::PartitionDelete {
-            name: name.to_string(),
-        })
-        .map_err(|e| PartitionError::raft(e.to_string()))?;
+        let bound = reservation_bound_to(&self.reservations.read(), name);
+        if let Some(reservation) = bound {
+            return Err(partition_in_use_by_reservation(name, &reservation));
+        }
+        let resp = self
+            .propose(WalOperation::PartitionDelete {
+                name: name.to_string(),
+            })
+            .map_err(|e| PartitionError::raft(e.to_string()))?;
+        if let Some(reservation) = resp.partition_delete_blocked_by {
+            return Err(partition_in_use_by_reservation(name, &reservation));
+        }
         Ok(())
     }
 
-    /// Re-read spur.conf and apply it to the running controller. Leader-only, and
-    /// the swap is in-memory here — no WAL entry carries it, so followers keep
-    /// their startup config. Per-field scope: docs/admin-guide/configuration.rst,
-    /// "Applying configuration changes" section.
+    /// Leader-only: node_names and partitions replicate through Raft; other sections swap
+    /// in memory here. Per-field scope: configuration.rst, "Applying configuration changes".
     pub fn reconfigure(&self) -> Result<(), anyhow::Error> {
+        let _reconfigure = self.reconfigure_lock.lock();
         let Some(ref path) = self.config_path else {
             anyhow::bail!("reconfigure requires a config file path, but none is configured");
         };
@@ -6382,6 +7376,29 @@ impl ClusterManager {
                 restart_only.join(", ")
             );
         }
+        let inventory = new_config
+            .admission
+            .node_inventory()
+            .map_err(|error| NodeInventoryError::Invalid(error.to_string()))?;
+        self.validate_node_inventory(&inventory)
+            .map_err(|error| NodeInventoryError::Refused(error.to_string()))?;
+        // A timed-out earlier write can still apply, so compare only after it has.
+        self.wait_for_node_inventory_writes()?;
+        // Writing only on a change keeps the new WAL op out of unrelated reloads during upgrades.
+        let unchanged = match &*self.node_inventory.read() {
+            Some(saved) => *saved == inventory,
+            None => inventory.names.is_none() && self.startup_node_inventory.names.is_none(),
+        };
+        // Saved before partitions so an apply-time refusal leaves nothing half-applied.
+        if !unchanged {
+            let response = self.propose(WalOperation::NodeInventoryUpdate { inventory })?;
+            if let Some(error) = response.node_inventory_error {
+                return Err(NodeInventoryError::Refused(error).into());
+            }
+        }
+        // The saved list now matches this leader's file, so a startup-list mismatch is stale.
+        self.node_names_mismatch_warned
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let conf_partitions = new_config.build_partitions();
 
         let conf_names: std::collections::HashSet<String> =
@@ -6410,8 +7427,25 @@ impl ClusterManager {
                 );
                 continue;
             }
-            self.propose(WalOperation::PartitionDelete { name: name.clone() })
+            // Config wins over a reservation's binding, as in Slurm, which purges
+            // reservations whose partition disappears on reconfigure.
+            if !self.purge_reservations_bound_to(name) {
+                warn!(
+                    partition = %name,
+                    "reconfigure: partition removed from conf but a bound reservation could not be purged; skipping deletion"
+                );
+                continue;
+            }
+            let response = self
+                .propose(WalOperation::PartitionDelete { name: name.clone() })
                 .map_err(|e| anyhow::anyhow!("reconfigure: delete {name}: {e}"))?;
+            if let Some(reservation) = response.partition_delete_blocked_by {
+                warn!(
+                    partition = %name,
+                    reservation = %reservation,
+                    "reconfigure: partition removed from conf but a reservation was bound to it meanwhile; skipping deletion"
+                );
+            }
         }
 
         // Create partitions present in conf but absent from current WAL state.
@@ -6454,6 +7488,14 @@ impl ClusterManager {
                 // absent means "leave whatever the runtime WAL already has".
                 preempt_exempt_time: part.preempt_exempt_time.map(Some),
                 grace_time: part.grace_time.map(Some),
+                resource_limits: Some(PartitionLimitsUpdate::replacing(
+                    &PartitionResourceLimits::of(part),
+                )),
+                qos: new_config
+                    .partitions
+                    .iter()
+                    .find(|pc| pc.name == part.name)
+                    .and_then(spur_core::config::PartitionConfig::qos_update),
             })
             .map_err(|e| anyhow::anyhow!("reconfigure: update {}: {e}", part.name))?;
         }
@@ -6486,8 +7528,65 @@ impl ClusterManager {
             let mut nodes = self.nodes.write();
             self.reconcile_partitions(&mut nodes);
         }
+        self.warn_partition_cap_overcommits();
 
         info!("reconfigure: applied spur.conf on the leader (followers converge on restart; see docs/admin-guide/configuration.rst, \"Applying configuration changes\", for per-field reload scope)");
+        Ok(())
+    }
+
+    fn wait_for_node_inventory_writes(&self) -> anyhow::Result<()> {
+        let raft = self
+            .raft
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Raft is not initialized"))?;
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(self.propose_timeout, async {
+                    // Relies on OpenRaft 0.9 sending metrics on every core-loop pass (guarded by
+                    // tests); a read index would miss an appended but uncommitted earlier write.
+                    let mut metrics = raft.metrics();
+                    let mut metrics = raft
+                        .with_raft_state(move |_| {
+                            metrics.mark_unchanged();
+                            metrics
+                        })
+                        .await?;
+                    metrics.changed().await?;
+                    let last = metrics.borrow().last_log_index;
+                    raft.wait(None)
+                        .applied_index_at_least(last, "node inventory reload")
+                        .await?;
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("reconfigure: waiting for prior Raft writes timed out")
+                })?
+            })
+        })
+    }
+
+    fn validate_node_inventory(&self, inventory: &NodeInventory) -> anyhow::Result<()> {
+        let jobs = self.jobs.read();
+        let nodes = self.nodes.read();
+        let reservations = self.reservations.read();
+        let removed =
+            inventory_removals(inventory, &nodes, &jobs, &reservations, &self.k0s.read())?;
+        // Heartbeat GPU reconcile edits these counters outside Raft, so they can disagree with job
+        // holds; apply can't check them deterministically, so the leader refuses here.
+        for name in removed {
+            let node = &nodes[&name];
+            if node.alloc_resources.cpus > 0
+                || node.alloc_resources.memory_mb > 0
+                || node.alloc_resources.has_devices()
+            {
+                anyhow::bail!(
+                    "node '{name}' still has allocated resources; wait for them to be released, \
+                     or remove it with `spur node remove`"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -6504,6 +7603,13 @@ impl ClusterManager {
                 res.name
             )));
         }
+        if let Some(partition) = &res.partition {
+            if !self.partitions.read().iter().any(|p| &p.name == partition) {
+                return Err(ReservationError::invalid(format!(
+                    "unknown partition '{partition}'"
+                )));
+            }
+        }
         let known: std::collections::HashSet<String> = self.nodes.read().keys().cloned().collect();
         res.nodes = normalize_node_list(&res.nodes, &known).map_err(ReservationError::invalid)?;
         self.validate_reservation_job_overlap(&res, None)
@@ -6514,6 +7620,12 @@ impl ClusterManager {
         let resp = self
             .propose(WalOperation::ReservationCreate { reservation: res })
             .map_err(|e| ReservationError::raft(e.to_string()))?;
+        if let Some(error) = resp.node_inventory_error {
+            return Err(ReservationError::invalid(error));
+        }
+        if let Some(error) = resp.reservation_rejected {
+            return Err(ReservationError::invalid(error));
+        }
         if !resp.reservation_created {
             return Err(ReservationError::already_exists(format!(
                 "reservation '{}' already exists",
@@ -6591,17 +7703,21 @@ impl ClusterManager {
         self.validate_reservation_storage_overlap(&preview, Some(name))
             .map_err(|e| ReservationError::invalid(e.to_string()))?;
 
-        self.propose(WalOperation::ReservationUpdate {
-            name: name.to_string(),
-            duration_minutes,
-            add_nodes: add_expanded,
-            remove_nodes: remove_nodes.to_vec(),
-            add_users: add_users.to_vec(),
-            remove_users: remove_users.to_vec(),
-            add_accounts: add_accounts.to_vec(),
-            remove_accounts: remove_accounts.to_vec(),
-        })
-        .map_err(|e| ReservationError::raft(e.to_string()))?;
+        let response = self
+            .propose(WalOperation::ReservationUpdate {
+                name: name.to_string(),
+                duration_minutes,
+                add_nodes: add_expanded,
+                remove_nodes: remove_nodes.to_vec(),
+                add_users: add_users.to_vec(),
+                remove_users: remove_users.to_vec(),
+                add_accounts: add_accounts.to_vec(),
+                remove_accounts: remove_accounts.to_vec(),
+            })
+            .map_err(|e| ReservationError::raft(e.to_string()))?;
+        if let Some(error) = response.node_inventory_error {
+            return Err(ReservationError::invalid(error));
+        }
         Ok(())
     }
 
@@ -6656,52 +7772,168 @@ impl ClusterManager {
             .map(|r| r.name.clone())
             .collect();
         for name in expired {
-            let in_use = self.jobs.read().values().any(|job| {
-                matches!(
-                    job.state,
-                    JobState::Running | JobState::Completing | JobState::Suspended
-                ) && job.spec.reservation.as_deref() == Some(name.as_str())
-            });
-            if in_use {
-                continue;
-            }
-            let error = match self.propose(WalOperation::ReservationDelete { name: name.clone() }) {
-                Ok(_) => None,
-                Err(e) => {
-                    warn!(name = %name, error = %e, "failed to purge expired reservation");
-                    Some(e.to_string())
-                }
-            };
-            // Audit both outcomes (like the RPC handlers) so a repeatedly-failing
-            // system purge leaves a trail, not just an ephemeral warn.
-            let outcome = if error.is_none() {
-                TxnOutcome::Success
-            } else {
-                TxnOutcome::Error
-            };
-            self.record_txn(TxnRecord {
-                ts: Utc::now(),
-                actor: "system".to_string(),
-                actor_uid: None,
-                verified: false,
-                // No request, so no peer; `source` already says it was internal.
-                peer_addr: String::new(),
-                source: TxnSource::System,
-                action: TxnAction::Delete,
-                entity_type: TxnEntity::Reservation,
-                entity_name: name.clone(),
-                outcome,
-                details: txn::finalize_details(
-                    txn::delete_details(Some("expired")),
-                    error.as_deref(),
-                ),
-            });
+            self.purge_reservation(&name, "expired");
         }
+    }
+
+    /// Remove reservations whose bound partition no longer exists, e.g. after a
+    /// restart where the partition was dropped from spur.conf. Slurm purges such
+    /// reservations on reconfigure/restart rather than keep a dead binding.
+    pub fn purge_invalid_reservations(&self) {
+        let invalid =
+            reservations_with_missing_partition(&self.reservations.read(), &self.partitions.read());
+        for name in invalid {
+            if self.purge_reservation(&name, "partition removed") {
+                error!(name = %name, "purged reservation bound to a partition that no longer exists");
+            }
+        }
+    }
+
+    /// Purge every reservation bound to `partition`. Returns false if any is left,
+    /// e.g. because a running job still uses it.
+    fn purge_reservations_bound_to(&self, partition: &str) -> bool {
+        let bound: Vec<String> = self
+            .reservations
+            .read()
+            .iter()
+            .filter(|r| r.partition.as_deref() == Some(partition))
+            .map(|r| r.name.clone())
+            .collect();
+        let mut all_purged = true;
+        for name in bound {
+            all_purged &= self.purge_reservation(&name, "partition removed");
+        }
+        all_purged
+    }
+
+    fn reservation_in_use_by_running_job(&self, name: &str) -> bool {
+        self.jobs.read().values().any(|job| {
+            matches!(
+                job.state,
+                JobState::Running | JobState::Completing | JobState::Suspended
+            ) && job.spec.reservation.as_deref() == Some(name)
+        })
+    }
+
+    /// System-initiated, audited reservation delete. Returns true when the
+    /// reservation was deleted; one still used by a running job is left alone.
+    fn purge_reservation(&self, name: &str, reason: &str) -> bool {
+        if self.reservation_in_use_by_running_job(name) {
+            return false;
+        }
+        let error = match self.propose(WalOperation::ReservationDelete {
+            name: name.to_string(),
+        }) {
+            Ok(_) => None,
+            Err(e) => {
+                warn!(name = %name, reason, error = %e, "failed to purge reservation");
+                Some(e.to_string())
+            }
+        };
+        // Audit both outcomes (like the RPC handlers) so a repeatedly-failing
+        // system purge leaves a trail, not just an ephemeral warn.
+        let outcome = if error.is_none() {
+            TxnOutcome::Success
+        } else {
+            TxnOutcome::Error
+        };
+        self.record_txn(TxnRecord {
+            ts: Utc::now(),
+            actor: "system".to_string(),
+            actor_uid: None,
+            verified: false,
+            // No request, so no peer; `source` already says it was internal.
+            peer_addr: String::new(),
+            source: TxnSource::System,
+            action: TxnAction::Delete,
+            entity_type: TxnEntity::Reservation,
+            entity_name: name.to_string(),
+            outcome,
+            details: txn::finalize_details(txn::delete_details(Some(reason)), error.as_deref()),
+        });
+        error.is_none()
+    }
+
+    pub(crate) fn pending_preemption_checkpoints(
+        &self,
+        limit: usize,
+        after: Option<JobId>,
+    ) -> Vec<crate::accounting::preemption::Checkpoint> {
+        let jobs = self.jobs.read();
+        let accounted = self.preemption_accounted.read();
+        let mut pending: Vec<_> = jobs
+            .values()
+            .filter(|job| {
+                after.is_none_or(|id| job.job_id > id)
+                    && !preemption_checkpoint_saved(&accounted, job)
+            })
+            .collect();
+        pending.sort_unstable_by_key(|job| job.job_id);
+        pending
+            .into_iter()
+            .take(limit)
+            .map(crate::accounting::preemption::Checkpoint::from)
+            .collect()
+    }
+
+    pub(crate) fn holds_preemption_checkpoint(&self, job_id: JobId, incarnation: &str) -> bool {
+        self.jobs
+            .read()
+            .get(&job_id)
+            .is_some_and(|job| crate::accounting::preemption::incarnation(job) == incarnation)
+    }
+
+    pub(crate) fn acknowledge_preemption_checkpoint(
+        &self,
+        checkpoint: &crate::accounting::preemption::Checkpoint,
+    ) {
+        let jobs = self.jobs.read();
+        let Some(job) = jobs.get(&checkpoint.job_id) else {
+            return;
+        };
+        if job.submit_time == checkpoint.submit_time && job.preemption_usage == checkpoint.usage {
+            self.preemption_accounted.write().insert(
+                job.job_id,
+                (job.submit_time, job.preemption_usage.revision()),
+            );
+        }
+    }
+
+    /// Finished jobs past retention that stay only until their preemption counts
+    /// reach accounting, with the oldest one's end time.
+    pub(crate) fn preemption_export_backlog(
+        &self,
+        now: DateTime<Utc>,
+    ) -> (u64, Option<DateTime<Utc>>) {
+        let held = self.scan_terminal_retention(now).held;
+        (held.len() as u64, held.into_iter().min())
     }
 
     /// Evict finished jobs whose end_time is older than the retention window,
     /// bounding controller memory. No-op when nothing has aged out.
     pub fn evict_expired_terminal_jobs(&self) {
+        let scan = self.scan_terminal_retention(Utc::now());
+        if scan.evictable.is_empty() {
+            return;
+        }
+        if let Err(e) = self.propose(WalOperation::EvictTerminalJobs {
+            preemption_release: None,
+            job_ids: scan.evictable,
+            before: Some(scan.before),
+            at: None,
+        }) {
+            warn!(error = %e, "failed to evict expired terminal jobs");
+            return;
+        }
+        if scan.unexported > 0 {
+            warn!(
+                jobs = scan.unexported,
+                "evicted finished jobs whose preemption counts never reached accounting"
+            );
+        }
+    }
+
+    fn scan_terminal_retention(&self, now: DateTime<Utc>) -> RetentionScan {
         // Floor above the reconcile interval so a job survives at least one
         // accounting reconcile pass before it can be evicted (retention 0 included).
         let retention = self
@@ -6709,7 +7941,10 @@ impl ClusterManager {
             .controller
             .terminal_job_retention_secs
             .max(crate::accounting::RECONCILE_INTERVAL_SECS);
-        let before = Utc::now() - chrono::Duration::seconds(retention as i64);
+        let before = now - chrono::Duration::seconds(retention as i64);
+        let export_deadline = self
+            .accounting_enabled()
+            .then(|| before - chrono::Duration::seconds(PREEMPTION_EXPORT_HOLD_SECS));
         let jobs = self.jobs.read();
         // Spare a target still referenced by a live job's dependency: dropping it
         // makes resolve_target_state return None, which cancels/early-releases dependents.
@@ -6723,23 +7958,34 @@ impl ClusterManager {
         }
         // is_finalized is load-bearing, not redundant: end_time survives a
         // requeue, so a re-dispatched job's stale end_time alone would reap it.
-        let job_ids: Vec<JobId> = jobs
-            .iter()
-            .filter(|(id, j)| {
-                j.state.is_finalized()
-                    && j.end_time.is_some_and(|t| t < before)
-                    && !referenced.contains(id)
-                    && j.spec.array_job_id.is_none_or(|p| !referenced.contains(&p))
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        drop(jobs);
-        if job_ids.is_empty() {
-            return;
+        let usage = self.preemption_usage.read();
+        let accounted = self.preemption_accounted.read();
+        let mut scan = RetentionScan {
+            before,
+            ..Default::default()
+        };
+        for (&id, j) in jobs.iter() {
+            let expired = j.state.is_finalized()
+                && j.end_time.is_some_and(|t| t < before)
+                && j.preemption_usage_updated_at.is_none_or(|t| t < before)
+                && !usage.tracks_request(id)
+                && !referenced.contains(&id)
+                && j.spec.array_job_id.is_none_or(|p| !referenced.contains(&p));
+            if !expired {
+                continue;
+            }
+            match (export_deadline, j.end_time) {
+                (Some(_), _) if preemption_checkpoint_saved(&accounted, j) => {}
+                (Some(deadline), Some(end)) if end < deadline => scan.unexported += 1,
+                (Some(_), Some(end)) => {
+                    scan.held.push(end);
+                    continue;
+                }
+                _ => {}
+            }
+            scan.evictable.push(id);
         }
-        if let Err(e) = self.propose(WalOperation::EvictTerminalJobs { job_ids }) {
-            warn!(error = %e, "failed to evict expired terminal jobs");
-        }
+        scan
     }
 
     /// Cancel running jobs whose reservation window has ended (after optional grace).
@@ -6919,6 +8165,38 @@ impl ClusterManager {
         }
     }
 
+    /// Name the partition cap that keeps these jobs from starting now, with
+    /// the numbers on the node closest to fitting.
+    pub fn annotate_partition_cap_pending(
+        &self,
+        unscheduled: &[&Job],
+        blocks: &HashMap<JobId, spur_sched::backfill::PartitionCapBlock>,
+    ) {
+        let now = Utc::now();
+        let mut jobs = self.jobs.write();
+        for job in unscheduled {
+            let Some(block) = blocks.get(&job.job_id) else {
+                continue;
+            };
+            let Some(desc) =
+                spur_core::job::partition_tres_limit_desc(&block.partition, &block.overshoots)
+            else {
+                continue;
+            };
+            let Some(entry) = jobs.get_mut(&job.job_id) else {
+                continue;
+            };
+            if entry.state != JobState::Pending
+                || entry.pending_reason.is_scheduling_hold()
+                || entry.pending_reason == PendingReason::DeadLine
+                || entry.reason_explains_begin_hold(now)
+            {
+                continue;
+            }
+            entry.set_pending_reason_desc(PendingReason::PartitionTresLimit, desc);
+        }
+    }
+
     /// Update pending_reason for jobs the scheduler couldn't schedule.
     ///
     /// Called after each scheduling cycle so that `squeue` shows a meaningful
@@ -6998,6 +8276,18 @@ impl ClusterManager {
                     .iter()
                     .filter(|n| placement.in_partition(n))
                     .count();
+                let k8s_would_fit = job.spec.needs_native_nodes()
+                    && cluster_state.nodes.iter().any(|n| {
+                        n.is_kubernetes()
+                            && placement.eligible_on_any_agent(n, cluster_state.reservations, now)
+                    });
+                if needed <= partition_size && k8s_would_fit {
+                    job_entry.set_pending_reason_desc(
+                        PendingReason::BadConstraints,
+                        crate::script_placement::BATCH_SCRIPT_K8S_UNSUPPORTED,
+                    );
+                    continue;
+                }
 
                 job_entry.set_pending_reason(if needed > partition_size {
                     PendingReason::PartitionNodeLimit
@@ -7013,10 +8303,9 @@ impl ClusterManager {
                 continue;
             }
 
-            // Eligible nodes exist but none are up. is_up() keeps a busy
-            // `Allocated` cluster out of NodeDown; a nodelist pin to down nodes
-            // is ReqNodeNotAvail (Slurm parity).
-            if eligible.iter().all(|n| !n.state.is_up()) {
+            // is_up_for_work keeps a busy `Allocated` cluster out of NodeDown; a
+            // nodelist pin to unavailable nodes is ReqNodeNotAvail (Slurm parity).
+            if eligible.iter().all(|n| !n.is_up_for_work()) {
                 job_entry.set_pending_reason(
                     if job.spec.nodelist.as_deref().is_some_and(|s| !s.is_empty()) {
                         PendingReason::ReqNodeNotAvail
@@ -7369,10 +8658,33 @@ impl ClusterManager {
         }
     }
 
+    pub(crate) fn with_allocation_records<T>(
+        &self,
+        read: impl FnOnce(&HashMap<JobId, Job>, &HashMap<String, Node>) -> T,
+    ) -> T {
+        // Placement apply holds jobs before nodes; readers need the same coherent pair.
+        let jobs = self.jobs.read();
+        let nodes = self.nodes.read();
+        read(&jobs, &nodes)
+    }
+
     /// The wall-clock ceilings that already govern this submission, for defaulting.
     /// An unloaded cache reports nothing rather than holding the job, matching how
     /// `enforce_submit_limits` treats limits it cannot read yet.
-    fn wall_caps(&self, spec: &JobSpec) -> WallCaps {
+    fn wall_caps(&self, spec: &JobSpec, partitions: &[Partition]) -> WallCaps {
+        let loaded_qos = |name: &str| {
+            self.qos_cache
+                .is_loaded()
+                .then(|| self.qos_cache.get(name))
+                .flatten()
+        };
+        let partition_qos_minutes = partitions_for_defaulting(spec, partitions)
+            .into_iter()
+            .filter_map(|p| p.qos.as_deref().filter(|q| !q.is_empty()))
+            .filter_map(|name| loaded_qos(name)?.limits.max_wall_minutes)
+            .filter(|m| *m > 0)
+            .min();
+
         let qos_minutes = spec
             .qos
             .as_deref()
@@ -7393,6 +8705,7 @@ impl ClusterManager {
         WallCaps {
             qos_minutes,
             account_minutes,
+            partition_qos_minutes,
         }
     }
 
@@ -7404,6 +8717,13 @@ impl ClusterManager {
     /// accounting-disabled case (no caps) and a split cache (one cache warm).
     pub(crate) fn qos_limits_readable(&self) -> bool {
         !self.config().accounting.enabled() || self.qos_cache.is_loaded()
+    }
+
+    fn runs_under_a_partition_qos(&self, job: &Job) -> bool {
+        let partitions = self.partitions.read();
+        spur_sched::partition_cap::candidate_partitions(job, &partitions)
+            .iter()
+            .any(|p| p.qos.as_deref().is_some_and(|q| !q.is_empty()))
     }
 
     /// Whether association limits can be read right now; the association-cache
@@ -7432,6 +8752,10 @@ impl ClusterManager {
             }
         }
 
+        if !self.qos_limits_readable() && self.runs_under_a_partition_qos(job) {
+            return Some(PendingReason::AccountingUnavailable);
+        }
+
         let has_account = job.spec.account.as_deref().is_some_and(|a| !a.is_empty());
         if has_account && !self.association_limits_readable() {
             return Some(PendingReason::AccountingUnavailable);
@@ -7443,8 +8767,14 @@ impl ClusterManager {
     /// Submit-time limit gate (Slurm's `acct_policy_validate`). Submit-count
     /// limits and the association per-job wall deny unconditionally; stand-alone
     /// TRES/wall breaches deny only under the governing QOS's `DenyOnLimit`
-    /// (treated as on when the job has no QOS). `incoming` is the task count added.
-    fn enforce_submit_limits(&self, spec: &JobSpec, incoming: u32) -> Result<(), SubmitError> {
+    /// (treated as on when the job has no QOS), and only if the request breaches under
+    /// every candidate partition's memory policy. `incoming` is the task count added.
+    fn enforce_submit_limits(
+        &self,
+        spec: &JobSpec,
+        partitions: &[Partition],
+        incoming: u32,
+    ) -> Result<(), SubmitError> {
         let jobs = self.jobs.read();
         let user = spec.user.as_str();
         let account = spec.account.as_deref().filter(|a| !a.is_empty());
@@ -7500,6 +8830,7 @@ impl ClusterManager {
         // A job with no QOS is treated as DenyOnLimit-on so an unsatisfiable
         // association request is rejected rather than pending forever.
         let mut deny_on_limit = true;
+        let mut governing_qos = None;
         if self.qos_cache.is_loaded() {
             if let Some(qos_name) = qos_name {
                 if let Some(qos) = self.qos_cache.get(qos_name) {
@@ -7543,39 +8874,53 @@ impl ClusterManager {
                     ) {
                         return Err(deny(reason));
                     }
-                    if deny_on_limit {
-                        if let Some(reason) = check_qos_standalone_limits(spec, &qos) {
-                            return Err(deny(reason));
-                        }
-                    }
+                    governing_qos = Some(qos);
                 }
             }
         }
 
-        // Association stand-alone TRES breach, gated the same way as QOS.
-        if deny_on_limit && assoc_loaded {
-            if let Some(account) = account {
-                let limits = self.association_cache.limits(user, account);
-                if let Some(reason) = check_account_standalone_limits(spec, &limits) {
-                    return Err(deny(reason));
+        if !deny_on_limit {
+            return Ok(());
+        }
+        let account_limits = account
+            .filter(|_| assoc_loaded)
+            .map(|account| self.association_cache.limits(user, account));
+        let breach = |request: &JobSpec| {
+            governing_qos
+                .as_ref()
+                .and_then(|qos| check_qos_standalone_limits(request, qos))
+                .or_else(|| {
+                    account_limits
+                        .as_ref()
+                        .and_then(|limits| check_account_standalone_limits(request, limits))
+                })
+        };
+        let mut first_breach = None;
+        for request in candidate_requests(spec, submit_candidates(spec, partitions)) {
+            match breach(&request.spec) {
+                None => return Ok(()),
+                Some(reason) => {
+                    first_breach.get_or_insert(reason);
                 }
             }
         }
-
-        Ok(())
+        first_breach.map_or(Ok(()), |reason| Err(deny(reason)))
     }
 
     /// Persist a mutation via Raft consensus. The apply callback
     /// (`StateMachineApply`) handles in-memory state on all nodes.
-    fn complete_job_steps(&self, job_id: &JobId, exit_code: i32, timestamp: DateTime<Utc>) {
+    /// `job_oom`: the job ended out of memory, which took its live steps with it.
+    fn complete_job_steps(
+        &self,
+        job_id: &JobId,
+        exit_code: i32,
+        job_oom: bool,
+        timestamp: DateTime<Utc>,
+    ) {
         let mut steps = self.steps.write();
         for step in steps.values_mut() {
             if step.job_id == *job_id && !step.state.is_terminal() {
-                step.state = if exit_code == 0 {
-                    StepState::Completed
-                } else {
-                    StepState::Failed
-                };
+                step.state = step_end_state(exit_code, job_oom, false);
                 step.exit_code = Some(exit_code);
                 step.end_time = Some(timestamp);
             }
@@ -7585,15 +8930,6 @@ impl ClusterManager {
         // job leaving the running set frees its licenses automatically.
     }
 
-    /// Finalize steps for all evicted jobs returned by remove_node / health check.
-    pub fn complete_evicted_steps(&self, evicted: &[JobFinalized]) {
-        let now = Utc::now();
-        for fin in evicted {
-            self.complete_job_steps(&fin.job_id, fin.exit_code, now);
-        }
-    }
-
-    #[allow(clippy::result_large_err)]
     /// Whether every other Raft member can apply the log-entry kind named by `cap`.
     fn all_members_support(&self, cap: &str) -> bool {
         let Some(raft) = self.raft.read().clone() else {
@@ -7604,6 +8940,7 @@ impl ClusterManager {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     fn propose(&self, mut op: WalOperation) -> anyhow::Result<ClientResponse> {
         // Stamped at the one chokepoint into the log rather than at each call
         // site, so no operation can reach it undated and be re-dated on replay.
@@ -7633,6 +8970,72 @@ impl ClusterManager {
         }
     }
 
+    /// Return one node's slice of a running job to that node.
+    fn release_node_slice(job: &Job, nodes: &mut HashMap<String, Node>, node_name: &str) {
+        if let Some(total) = job.allocated_resources.as_ref() {
+            Self::release_slice(
+                nodes,
+                node_name,
+                job.per_node_alloc.get(node_name),
+                total,
+                job.allocated_nodes.len(),
+                job.job_id,
+            );
+        }
+    }
+
+    /// Give back the kept nodes of an ending run that no live step of it runs on
+    /// any more, and end the run once nothing it kept remains.
+    fn release_after_step_end(
+        &self,
+        jobs: &mut HashMap<JobId, Job>,
+        nodes: &mut HashMap<String, Node>,
+        job_id: JobId,
+        at: DateTime<Utc>,
+    ) -> Option<JobFinalized> {
+        let job = jobs.get_mut(&job_id)?;
+        if job.retained_nodes.is_empty() || !run_is_ending(job) {
+            return None;
+        }
+        let busy = nodes_running_steps(&self.steps.read(), job_id);
+        let released = Self::release_settled_nodes(job, nodes, &busy);
+        let preemptor = preemptor_of(job, Self::running_grace(job));
+        let finalized = Self::finish_settled_run(job, at);
+        if let Some(preemptor) = preemptor {
+            self.record_preempt_freed_nodes(jobs, &released, preemptor);
+        }
+        finalized
+    }
+
+    /// The preemption grace a victim is still running inside.
+    fn running_grace(job: &Job) -> Option<&PreemptPending> {
+        job.preempt_grace()
+            .filter(|_| job.state == JobState::Running)
+    }
+
+    /// End an ending run once every copy has reported and nothing it kept remains.
+    fn finish_settled_run(job: &mut Job, at: DateTime<Utc>) -> Option<JobFinalized> {
+        if !run_is_ending(job) || !job.all_nodes_completed() || !job.retained_nodes.is_empty() {
+            return None;
+        }
+        let grace = Self::running_grace(job).cloned();
+        Self::advance_after_node_report(job, grace.as_ref(), at)
+    }
+
+    /// Return the slices of the kept nodes no node in `busy` names, and stop keeping them.
+    fn release_settled_nodes(
+        job: &mut Job,
+        nodes: &mut HashMap<String, Node>,
+        busy: &BTreeSet<String>,
+    ) -> Vec<String> {
+        let settled: Vec<String> = job.retained_nodes.difference(busy).cloned().collect();
+        for node in &settled {
+            job.retained_nodes.remove(node);
+            Self::release_node_slice(job, nodes, node);
+        }
+        settled
+    }
+
     /// Return a finished job's per-node slice to each node it held, skipping any
     /// in `already_deallocated`; pass `allocated_resources = None` if freed already.
     fn deallocate_job_slices(
@@ -7646,24 +9049,34 @@ impl ClusterManager {
         let Some(total) = allocated_resources else {
             return;
         };
-        let node_count = freed_nodes.len().max(1) as u32;
         for name in freed_nodes {
-            if already_deallocated.iter().any(|n| n == name) {
-                continue;
+            if !already_deallocated.iter().any(|n| n == name) {
+                let slice = per_node_alloc.get(name);
+                Self::release_slice(nodes, name, slice, total, freed_nodes.len(), job_id);
             }
-            let Some(node) = nodes.get_mut(name) else {
-                continue;
-            };
-            let slice = per_node_alloc.get(name).cloned().unwrap_or_else(|| {
-                warn!(job_id, node = %name, "per_node_alloc missing at deallocation, using scalar fallback");
-                ResourceAllocations::with_scalar(
-                    total.cpus / node_count,
-                    total.memory_mb / node_count as u64,
-                )
-            });
-            node.alloc_resources.subtract(&slice);
-            node.update_state_from_alloc();
         }
+    }
+
+    /// The one place a job's slice goes back to a node. A slice missing from
+    /// `per_node_alloc` falls back to `total` split evenly across the allocation.
+    fn release_slice(
+        nodes: &mut HashMap<String, Node>,
+        name: &str,
+        slice: Option<&ResourceAllocations>,
+        total: &ResourceAllocations,
+        allocation_nodes: usize,
+        job_id: JobId,
+    ) {
+        let Some(node) = nodes.get_mut(name) else {
+            return;
+        };
+        let node_count = allocation_nodes.max(1) as u32;
+        let slice = slice.cloned().unwrap_or_else(|| {
+            warn!(job_id, node = %name, "per_node_alloc missing at deallocation, using scalar fallback");
+            ResourceAllocations::with_scalar(total.cpus / node_count, total.memory_mb / node_count as u64)
+        });
+        node.release(&slice);
+        node.update_state_from_alloc();
     }
 
     /// Suspend a run, unless it is inside its preemption grace: the deadline
@@ -7756,11 +9169,13 @@ impl ClusterManager {
         at: DateTime<Utc>,
     ) -> Option<JobFinalized> {
         let all_reported = job.all_nodes_completed();
+        // Its steps on a node it kept still hold that node, so the run waits for them.
+        let settled = all_reported && job.retained_nodes.is_empty();
         // An OOM kill is not the checkpoint-and-exit the warning asked for: the
         // run ends as the failure it was.
         let grace = grace.filter(|_| !(all_reported && job.reported_oom()));
         if let Some(pending) = grace {
-            if !all_reported {
+            if !settled {
                 return None;
             }
             if pending.mode == PreemptMode::Requeue {
@@ -7784,10 +9199,95 @@ impl ClusterManager {
             job.end_suspension(at);
             job.end_time = Some(at);
         }
-        if !all_reported {
+        if !settled {
             return None;
         }
         Self::finalize_reported_run(job, at)
+    }
+
+    /// Apply one node's exit to its job: record it, keep or return node slices,
+    /// and end the run once nothing it waits on remains. A report for an earlier
+    /// run or an ended one, or a repeat `JobCopyExited`, changes nothing.
+    fn apply_node_exit(
+        job: &mut Job,
+        nodes: &mut HashMap<String, Node>,
+        steps: &HashMap<(JobId, u32), JobStep>,
+        exit: &NodeExit<'_>,
+        at: DateTime<Utc>,
+    ) -> NodeExitEffect {
+        // Re-checked here, not just where this was proposed: a requeue
+        // can commit in between, and a stale report must not discharge
+        // the run that replaced the one it was sent for. 0 is legacy
+        // (pre-upgrade entries, and either side never having run this
+        // job more than once), and disables the check.
+        if exit.run_attempt != 0 && job.run_attempt != 0 && exit.run_attempt < job.run_attempt {
+            return NodeExitEffect::default();
+        }
+        // A completion for a non-active job is stale/replayed; skip
+        // it rather than forcing an illegal finalize transition.
+        if !job.state.is_active() {
+            return NodeExitEffect::default();
+        }
+
+        let grace = Self::running_grace(job);
+        let in_grace = grace.is_some();
+        let already_reported = job.node_completions.contains_key(exit.node);
+        // A repeat proposed before the first report applied. Only JobCopyExited
+        // may drop it: an older controller still lets a JobNodeComplete overwrite.
+        if already_reported && exit.copy_exit {
+            return NodeExitEffect::default();
+        }
+        let preemptor = preemptor_of(job, grace);
+        // Only JobCopyExited ends a per-node run node by node: an older
+        // controller applies JobNodeComplete the old way, so this must too.
+        let per_node = exit.copy_exit && ends_copy_by_copy(job);
+        if per_node && (exit.exit_code != 0 || exit.signal != 0) {
+            job.first_failed_node
+                .get_or_insert_with(|| exit.node.to_string());
+        }
+        job.node_completions.insert(
+            exit.node.to_string(),
+            spur_core::job::NodeCompletion {
+                code: exit.exit_code,
+                signal: exit.signal,
+            },
+        );
+
+        let others_run_on = in_grace || (per_node && job.first_failed_node.is_none());
+        let released = if per_node && others_run_on && !job.all_nodes_completed() {
+            // spurd keeps the slice while any of the job's steps run there,
+            // so the node stays charged until the run ends.
+            job.retained_nodes.insert(exit.node.to_string());
+            Vec::new()
+        } else {
+            // The run is ending, so a node goes back once no step of the job
+            // runs there; until then it is stopped with the rest.
+            let busy = if job.retained_nodes.is_empty() && !per_node {
+                BTreeSet::new()
+            } else {
+                nodes_running_steps(steps, job.job_id)
+            };
+            let mut released = Self::release_settled_nodes(job, nodes, &busy);
+            if per_node && busy.contains(exit.node) {
+                job.retained_nodes.insert(exit.node.to_string());
+            } else if !already_reported {
+                Self::release_node_slice(job, nodes, exit.node);
+                released.push(exit.node.to_string());
+            }
+            released
+        };
+        // A claim carries every node's allocation; only the final report needs a copy.
+        let finalized = if others_run_on && !job.all_nodes_completed() {
+            None
+        } else {
+            let grace = job.preempt_grace().filter(|_| in_grace).cloned();
+            Self::advance_after_node_report(job, grace.as_ref(), at)
+        };
+        NodeExitEffect {
+            released,
+            preemptor,
+            finalized,
+        }
     }
 
     /// When a victim re-pended after its grace may run again: the hold recorded
@@ -7820,14 +9320,12 @@ impl ClusterManager {
         job.exit_code = Some(-1);
         job.end_time = Some(at);
         job.end_suspension(at);
-        job.node_completions.clear();
-
-        // Capture run_time before reset clears start_time.
-        // run_time() excludes suspended intervals.
-        let elapsed = job
-            .run_time()
-            .map(|d| d.num_seconds().max(0) as u64)
-            .unwrap_or(0);
+        job.clear_node_reports();
+        job.preempted_by = preempted_by;
+        job.preempt_mode = Some("Requeue".to_string());
+        job.preempt_qos = preempt_qos.clone();
+        // Built before the reset clears the run's start time and nodes.
+        let finalized = JobFinalized::for_job(job, JobState::Preempted, -1);
 
         if let Err(e) = job.transition(JobState::Pending) {
             warn!(job_id = job.job_id, error = %e, "invalid requeue transition in WAL apply");
@@ -7835,12 +9333,6 @@ impl ClusterManager {
         }
         Self::reset_job_for_preempt_requeue(job);
         job.spec.begin_time = Some(begin_time);
-        // Provenance fields are set after reset_job_for_preempt_requeue
-        // clears run state so they survive into the pending phase.
-        job.preempted_by = preempted_by;
-        job.preempt_mode = Some("Requeue".to_string());
-        job.preempt_qos = preempt_qos.clone();
-        let finalized = JobFinalized::for_job_with_elapsed(job, JobState::Preempted, -1, elapsed);
         let desc = spur_core::end_reason::preemption_summary(preempted_by, preempt_qos.as_deref());
         job.set_pending_reason_desc(PendingReason::Preempted, desc);
         Some(finalized)
@@ -7849,35 +9341,24 @@ impl ClusterManager {
     /// Finalize a Completing run whose nodes have all reported, from the
     /// verdict their completions imply. `None` when the state machine refuses.
     fn finalize_reported_run(job: &mut Job, at: DateTime<Utc>) -> Option<JobFinalized> {
-        // Primary = batch node (allocated_nodes[0]); empty when none allocated,
-        // where derived_completion falls back to the worst completion.
-        let primary = job.allocated_nodes.first().cloned().unwrap_or_default();
-        // spurd flags an OOM kill via a sentinel bit in the signal; detect it,
-        // then strip the bit so the stored signal is the real SIGKILL and the
-        // job reports OUT_OF_MEMORY.
-        let oom = job.reported_oom();
-        let (derived_state, final_exit, raw_signal) =
-            Job::derived_completion(&job.node_completions, &primary);
-        let final_signal = raw_signal & !spur_core::job::OOM_SIGNAL_FLAG;
-        let (final_state, final_reason) =
-            job.completion_verdict(derived_state, final_exit, final_signal, oom);
-        if let Err(e) = job.transition(final_state) {
+        let outcome = job.reported_outcome();
+        if let Err(e) = job.transition(outcome.state) {
             warn!(job_id = job.job_id, error = %e, "invalid final completion transition");
             return None;
         }
-        job.exit_code = Some(final_exit);
-        job.exit_signal = final_signal;
+        job.exit_code = Some(outcome.exit_code);
+        job.exit_signal = outcome.signal;
         // DerivedExitCode is the running max over srun steps, accumulated live
         // by JobStepComplete; a job with no srun steps keeps 0 (Slurm parity),
         // not the batch exit. Left as-is here.
-        job.set_pending_reason(final_reason);
+        job.set_pending_reason(outcome.reason);
         job.end_time = Some(at);
         job.preempt_pending = None;
-        job.node_completions.clear();
+        job.clear_node_reports();
         Some(JobFinalized::for_job(
             job,
-            job.end_of_run_state(final_state),
-            final_exit,
+            job.end_of_run_state(outcome.state),
+            outcome.exit_code,
         ))
     }
 
@@ -7886,10 +9367,9 @@ impl ClusterManager {
     fn clear_run_state_for_requeue(job: &mut Job) {
         job.start_time = None;
         job.exit_code = None;
-        job.allocated_nodes.clear();
-        job.allocated_resources = None;
-        job.per_node_alloc.clear();
-        job.node_completions.clear();
+        job.clear_placement();
+        job.first_failed_node = None;
+        job.clear_node_reports();
         job.unreported_nodes.clear();
         job.time_limit_signaled_at = None;
         job.cancel_signaled_at = None;
@@ -7950,8 +9430,7 @@ impl ClusterManager {
     /// Evict a single job by ID: transition to NodeFail, then free its
     /// allocations on every node it spans. Transition is validated first
     /// so allocations are never freed for a job that can't be evicted.
-    /// Nodes that already reported completion via `JobNodeComplete` (which
-    /// frees a node's slice as it arrives, ahead of the whole job finishing)
+    /// Nodes whose slice already went back at their report (`Job::released_nodes`)
     /// are skipped so their resources aren't subtracted twice.
     fn evict_job_locked(
         job_id: JobId,
@@ -7994,14 +9473,14 @@ impl ClusterManager {
             JobState::Timeout => job.set_pending_reason(PendingReason::TimeLimit),
             _ => {}
         }
-        let already_deallocated: Vec<String> = job.node_completions.keys().cloned().collect();
-        job.node_completions.clear();
+        let already_deallocated = job.released_nodes();
+        job.clear_node_reports();
 
         // A preempt victim finalized here (a node failed mid-drain or mid-grace)
         // frees its remaining healthy nodes without passing through
         // JobNodeComplete/JobComplete, so the earmark that keeps those nodes for
-        // the preemptor must be collected on this path too. Only the not-yet-
-        // reported nodes are freed now, so only those are claimable.
+        // the preemptor must be collected on this path too. Only the nodes
+        // still charged are freed now, so only those are claimable.
         let cancel_preemptor = (job.preempt_mode.as_deref() == Some("Cancel"))
             .then_some(job.preempted_by)
             .flatten();
@@ -8054,7 +9533,7 @@ impl ClusterManager {
                 matches!(
                     j.state,
                     JobState::Running | JobState::Completing | JobState::Suspended
-                ) && j.is_held_on(node_name)
+                ) && j.still_runs_on(node_name)
             })
             .map(|(&id, _)| id)
             .collect();
@@ -8070,6 +9549,17 @@ impl ClusterManager {
                 freed_for_preemptor,
             ) {
                 response.jobs_finalized.push(fin);
+            }
+        }
+
+        // The node's steps went with it, so a run that kept the node for them stops
+        // waiting; its slice goes back before a replacement can register under the name.
+        for job in jobs.values_mut() {
+            if job.retained_nodes.remove(node_name) {
+                Self::release_node_slice(job, nodes, node_name);
+                response
+                    .jobs_finalized
+                    .extend(Self::finish_settled_run(job, timestamp));
             }
         }
 
@@ -8101,7 +9591,7 @@ impl ClusterManager {
 
     /// Apply a WalOperation to in-memory state.
     /// Called by Raft's `apply_to_state_machine` on commit.
-    fn apply_operation(&self, op: &WalOperation) -> ClientResponse {
+    fn apply_job_operation(&self, op: &WalOperation) -> ClientResponse {
         let mut response = ClientResponse::default();
         let mut jobs = self.jobs.write();
         let mut nodes = self.nodes.write();
@@ -8275,7 +9765,7 @@ impl ClusterManager {
                     allocated_resources = job.allocated_resources.clone();
                     per_node_map = job.per_node_alloc.clone();
                     // Nodes that reported during a grace were freed at their report.
-                    already_deallocated = job.node_completions.keys().cloned().collect::<Vec<_>>();
+                    already_deallocated = job.released_nodes();
                     let Some(done) = Self::repend_after_preemption(
                         job,
                         *begin_time,
@@ -8306,7 +9796,7 @@ impl ClusterManager {
                 drop(nodes);
                 // Fire accounting for the terminated run as PREEMPTED, even
                 // though the job itself is now Pending-with-hold.
-                self.complete_job_steps(job_id, -1, timestamp);
+                self.complete_job_steps(job_id, -1, false, timestamp);
                 self.next_job_id.store(next_id, Ordering::Relaxed);
                 return ClientResponse {
                     jobs_finalized: vec![finalized],
@@ -8340,24 +9830,14 @@ impl ClusterManager {
                             // gives elapsed excluding suspended intervals.
                             job.end_time = Some(timestamp);
                             job.end_suspension(timestamp);
-                            let elapsed = job
-                                .run_time()
-                                .map(|d| d.num_seconds().max(0) as u64)
-                                .unwrap_or(0);
-                            finalized = Some(JobFinalized::for_job_with_elapsed(
-                                job,
-                                JobState::Requeued,
-                                -1,
-                                elapsed,
-                            ));
+                            finalized = Some(JobFinalized::for_job(job, JobState::Requeued, -1));
                             // The live run still holds its allocation; capture it
                             // to free below (reset clears node_completions).
                             freed_nodes = job.allocated_nodes.clone();
                             allocated_resources = job.allocated_resources.clone();
                             per_node_map = job.per_node_alloc.clone();
                             // Nodes that reported during a grace were freed at their report.
-                            already_deallocated =
-                                job.node_completions.keys().cloned().collect::<Vec<_>>();
+                            already_deallocated = job.released_nodes();
                         }
                         s if s.is_terminal() => {
                             // The slice was already freed at completion; freeing
@@ -8410,7 +9890,7 @@ impl ClusterManager {
                     // Complete steps and fire accounting-end for the terminated
                     // run as REQUEUED; the terminal path already did this at its
                     // real completion, so it emits nothing here (no double-count).
-                    self.complete_job_steps(job_id, -1, timestamp);
+                    self.complete_job_steps(job_id, -1, false, timestamp);
                     return ClientResponse {
                         jobs_finalized: vec![finalized],
                         ..Default::default()
@@ -8424,6 +9904,7 @@ impl ClusterManager {
                 preempt_qos,
                 at,
                 run_attempt,
+                ..
             } => {
                 let at = at.unwrap_or(timestamp);
                 let freed_nodes;
@@ -8469,7 +9950,7 @@ impl ClusterManager {
                     freed_nodes = job.allocated_nodes.clone();
                     allocated_resources = job.allocated_resources.clone();
                     per_node_map = job.per_node_alloc.clone();
-                    job.node_completions.clear();
+                    job.clear_node_reports();
                     // Cancelled is terminal (dependents/arrays unblock); Preempted
                     // is reported to accounting via jobs_finalized.
                     if let Err(e) = job.transition(JobState::Cancelled) {
@@ -8477,29 +9958,17 @@ impl ClusterManager {
                         return ClientResponse::default();
                     }
                 }
-                if let Some(ref total) = allocated_resources {
-                    let node_count = freed_nodes.len().max(1) as u32;
-                    for name in &freed_nodes {
-                        if let Some(node) = nodes.get_mut(name) {
-                            let slice = per_node_map.get(name).cloned().unwrap_or_else(|| {
-                                warn!(
-                                    job_id = *job_id,
-                                    node = %name,
-                                    "per_node_alloc missing at preempt-cancel deallocation, using scalar fallback"
-                                );
-                                ResourceAllocations::with_scalar(
-                                    total.cpus / node_count,
-                                    total.memory_mb / node_count as u64,
-                                )
-                            });
-                            node.alloc_resources.subtract(&slice);
-                            node.update_state_from_alloc();
-                        }
-                    }
-                }
+                Self::deallocate_job_slices(
+                    &mut nodes,
+                    &freed_nodes,
+                    allocated_resources.as_ref(),
+                    &per_node_map,
+                    &[],
+                    *job_id,
+                );
                 drop(jobs);
                 drop(nodes);
-                self.complete_job_steps(job_id, -1, timestamp);
+                self.complete_job_steps(job_id, -1, false, timestamp);
                 self.next_job_id.store(next_id, Ordering::Relaxed);
                 return ClientResponse {
                     jobs_finalized: vec![finalized],
@@ -8572,6 +10041,7 @@ impl ClusterManager {
                 }
             }
             WalOperation::JobStart {
+                preemption_observation: _,
                 job_id,
                 nodes: node_names,
                 resources,
@@ -8579,8 +10049,20 @@ impl ClusterManager {
                 srun_step_dispatch,
                 run_attempt,
                 idle_fill,
+                effective_partition,
+                memory_adjustment,
+                resolved_placement,
                 at: _,
             } => {
+                // Only a saved node_names list fences placement; earlier log entries keep
+                // their original placement behavior on replay.
+                if let Some(name) = node_names
+                    .iter()
+                    .find(|name| self.references_unregistered(&nodes, name))
+                {
+                    warn!(job_id = *job_id, node = %name, "refusing a JobStart onto an unregistered node");
+                    return ClientResponse::default();
+                }
                 // Durable backstop for `reserve_placement`'s own pre-check: a racing
                 // second propose for the same job must not double-charge nodes.
                 // Not gated on job state — a legitimate JobStart can apply against
@@ -8608,8 +10090,10 @@ impl ClusterManager {
                     job.per_node_alloc = per_node_alloc.clone();
                     job.set_pending_reason(PendingReason::None);
                     job.srun_step_dispatch = *srun_step_dispatch;
+                    job.resolved_placement = *resolved_placement;
                     job.run_attempt = (*run_attempt).max(job.run_attempt);
                     job.idle_fill = *idle_fill;
+                    job.start_in_partition(effective_partition.clone(), *memory_adjustment);
                     job.launch_failure_detail = None;
                     // A new run supersedes any prior preemption provenance; clear so
                     // this run's accounting record does not inherit the previous one's.
@@ -8638,7 +10122,7 @@ impl ClusterManager {
                                 resources.memory_mb / node_count as u64,
                             )
                         });
-                        node.alloc_resources.add(&slice);
+                        node.hold(&slice);
                         node.update_state_from_alloc();
                     }
                 }
@@ -8653,84 +10137,40 @@ impl ClusterManager {
                 signal,
                 run_attempt,
                 ..
+            }
+            | WalOperation::JobCopyExited {
+                job_id,
+                node_name,
+                exit_code,
+                signal,
+                run_attempt,
+                ..
             } => {
+                let Some(job) = jobs.get_mut(job_id) else {
+                    return ClientResponse::default();
+                };
+                let exit = NodeExit {
+                    node: node_name,
+                    exit_code: *exit_code,
+                    signal: *signal,
+                    run_attempt: *run_attempt,
+                    copy_exit: matches!(op, WalOperation::JobCopyExited { .. }),
+                };
+                let effect =
+                    Self::apply_node_exit(job, &mut nodes, &self.steps.read(), &exit, timestamp);
                 // A node a preempting victim frees here is claimed for its
                 // preemptor in the same critical section that releases it, so no
                 // scheduling pass can slip a bystander onto it before the hoist
                 // predicate or the earmark is visible.
-                let freed_for_preemptor;
-                let finalized = {
-                    let Some(job) = jobs.get_mut(job_id) else {
-                        return ClientResponse::default();
-                    };
-                    // Re-checked here, not just where this was proposed: a requeue
-                    // can commit in between, and a stale report must not discharge
-                    // the run that replaced the one it was sent for. 0 is legacy
-                    // (pre-upgrade entries, and either side never having run this
-                    // job more than once), and disables the check.
-                    if *run_attempt != 0 && job.run_attempt != 0 && *run_attempt < job.run_attempt {
-                        return ClientResponse::default();
-                    }
-                    // A completion for a non-active job is stale/replayed; skip
-                    // it rather than forcing an illegal finalize transition.
-                    if !job.state.is_active() {
-                        return ClientResponse::default();
-                    }
-
-                    let grace = job
-                        .preempt_grace()
-                        .filter(|_| job.state == JobState::Running)
-                        .cloned();
-                    let already_reported = job.node_completions.contains_key(node_name);
-                    freed_for_preemptor = if already_reported {
-                        None
-                    } else if let Some(pending) = &grace {
-                        Some(pending.preempted_by)
-                    } else if job.preempt_mode.as_deref() == Some("Cancel") {
-                        job.preempted_by
-                    } else {
-                        None
-                    };
-                    job.node_completions.insert(
-                        node_name.clone(),
-                        spur_core::job::NodeCompletion {
-                            code: *exit_code,
-                            signal: *signal,
-                        },
-                    );
-
-                    if let Some(ref total) = job.allocated_resources {
-                        if !already_reported {
-                            let node_count = job.allocated_nodes.len().max(1) as u32;
-                            if let Some(node) = nodes.get_mut(node_name) {
-                                let slice = job.per_node_alloc.get(node_name).cloned().unwrap_or_else(|| {
-                                    warn!(job_id = *job_id, node = %node_name, "per_node_alloc missing at node deallocation, using scalar fallback");
-                                    ResourceAllocations::with_scalar(
-                                        total.cpus / node_count,
-                                        total.memory_mb / node_count as u64,
-                                    )
-                                });
-                                node.alloc_resources.subtract(&slice);
-                                node.update_state_from_alloc();
-                            }
-                        }
-                    }
-
-                    Self::advance_after_node_report(job, grace.as_ref(), timestamp)
-                };
-
-                if let Some(preemptor) = freed_for_preemptor {
-                    self.record_preempt_freed_nodes(
-                        &jobs,
-                        std::slice::from_ref(node_name),
-                        preemptor,
-                    );
+                if let Some(preemptor) = effect.preemptor {
+                    self.record_preempt_freed_nodes(&jobs, &effect.released, preemptor);
                 }
 
-                if let Some(finalized) = finalized {
+                if let Some(finalized) = effect.finalized {
                     drop(jobs);
                     drop(nodes);
-                    self.complete_job_steps(job_id, finalized.exit_code, timestamp);
+                    let oom = finalized.state == JobState::OutOfMemory;
+                    self.complete_job_steps(job_id, finalized.exit_code, oom, timestamp);
                     self.next_job_id.store(next_id, Ordering::Relaxed);
                     return ClientResponse {
                         jobs_finalized: vec![finalized],
@@ -8813,6 +10253,7 @@ impl ClusterManager {
                 unreported_nodes,
                 cancel,
                 controller_initiated,
+                signal,
                 ..
             } => {
                 let freed_nodes;
@@ -8861,7 +10302,7 @@ impl ClusterManager {
                     });
                     freed_nodes = job.allocated_nodes.clone();
                     allocated_resources = job.allocated_resources.clone();
-                    already_deallocated = job.node_completions.keys().cloned().collect::<Vec<_>>();
+                    already_deallocated = job.released_nodes();
                     per_node_map = job.per_node_alloc.clone();
 
                     if let Some(pending) = grace.filter(|p| p.mode == PreemptMode::Requeue) {
@@ -8892,6 +10333,9 @@ impl ClusterManager {
                             job.cancelled_by = cancel.clone();
                         }
                         job.exit_code = Some(*exit_code);
+                        if let Some(signal) = signal {
+                            job.exit_signal = *signal;
+                        }
                         job.end_time = Some(timestamp);
                         // Derived from the replicated entry, so every replica reports
                         // the same reason for a job the watchdog had to force-kill or
@@ -8913,7 +10357,7 @@ impl ClusterManager {
                         // Suspended -> terminal: fold the final suspended interval in
                         // and clear suspended_at so it never lingers on a terminal job.
                         job.end_suspension(timestamp);
-                        job.node_completions.clear();
+                        job.clear_node_reports();
                     }
                 } else {
                     return ClientResponse::default();
@@ -8938,30 +10382,32 @@ impl ClusterManager {
                 drop(jobs);
                 drop(nodes);
                 // A re-pended victim's run ended as preempted (-1), not as reported.
-                let steps_exit_code = response
-                    .jobs_finalized
-                    .first()
-                    .map_or(*exit_code, |finalized| finalized.exit_code);
-                self.complete_job_steps(job_id, steps_exit_code, timestamp);
+                let finalized = response.jobs_finalized.first();
+                let steps_exit_code = finalized.map_or(*exit_code, |f| f.exit_code);
+                let oom = finalized.is_some_and(|f| f.state == JobState::OutOfMemory);
+                self.complete_job_steps(job_id, steps_exit_code, oom, timestamp);
             }
             WalOperation::JobStepComplete {
                 job_id,
                 step_id,
                 exit_code,
+                oom_killed,
+                cancelled,
             } => {
-                // Keyed on job state, not step state: the eviction sweep
-                // (complete_evicted_steps) runs leader-only, so steps can diverge.
+                // A step of a job that ended stays closed with the job's own result.
                 let job_over = jobs.get(job_id).is_some_and(|j| j.state.is_terminal());
-                if !job_over {
+                // First end wins: a late completion must not rewrite a step already closed.
+                let already_ended = self
+                    .steps
+                    .read()
+                    .get(&(*job_id, *step_id))
+                    .is_some_and(|s| s.state.is_terminal());
+                if !job_over && !already_ended {
                     // Record the step's own exit code/state.
                     {
                         let mut steps = self.steps.write();
                         if let Some(step) = steps.get_mut(&(*job_id, *step_id)) {
-                            step.state = if *exit_code == 0 {
-                                StepState::Completed
-                            } else {
-                                StepState::Failed
-                            };
+                            step.state = step_end_state(*exit_code, *oom_killed, *cancelled);
                             step.exit_code = Some(*exit_code);
                             step.end_time = Some(timestamp);
                         }
@@ -8969,11 +10415,22 @@ impl ClusterManager {
                     // DerivedExitCode is the running max over srun steps (the batch
                     // step is excluded — it carries the job's own exit, not a step
                     // result). Maintained live so `scontrol show job` reflects it
-                    // mid-run, matching Slurm.
-                    if spur_core::step::is_user_step(*step_id) {
+                    // mid-run, matching Slurm. A cancelled step never ran, so it
+                    // must not move the derived exit code.
+                    if spur_core::step::is_user_step(*step_id) && !*cancelled {
                         if let Some(job) = jobs.get_mut(job_id) {
                             job.derived_exit_code = job.derived_exit_code.max(*exit_code);
                         }
+                    }
+                    if let Some(finalized) =
+                        self.release_after_step_end(&mut jobs, &mut nodes, *job_id, timestamp)
+                    {
+                        let oom = finalized.state == JobState::OutOfMemory;
+                        let exit_code = finalized.exit_code;
+                        response.jobs_finalized.push(finalized);
+                        drop(jobs);
+                        drop(nodes);
+                        self.complete_job_steps(job_id, exit_code, oom, timestamp);
                     }
                 }
             }
@@ -9026,10 +10483,17 @@ impl ClusterManager {
                 comment,
                 account,
                 qos,
+                may_raise_time_limit,
             } => {
                 if let Some(job) = jobs.get_mut(job_id) {
-                    if let Some(secs) = time_limit_secs {
-                        job.spec.time_limit = Some(chrono::Duration::seconds(*secs));
+                    let time_limit = time_limit_secs.map(chrono::Duration::seconds);
+                    if !*may_raise_time_limit && raises_time_limit(job.spec.time_limit, time_limit)
+                    {
+                        response.spec_update_refused = true;
+                        return response;
+                    }
+                    if time_limit.is_some() {
+                        job.spec.time_limit = time_limit;
                     }
                     if let Some(p) = partition {
                         job.spec.partition = Some(p.clone());
@@ -9074,9 +10538,7 @@ impl ClusterManager {
                             let freed_nodes = job.allocated_nodes.clone();
                             let allocated_resources = job.allocated_resources.clone();
                             let per_node_map = job.per_node_alloc.clone();
-                            job.allocated_nodes.clear();
-                            job.allocated_resources = None;
-                            job.per_node_alloc.clear();
+                            job.clear_placement();
                             Self::deallocate_job_slices(
                                 &mut nodes,
                                 &freed_nodes,
@@ -9113,11 +10575,20 @@ impl ClusterManager {
                 labels,
                 source,
                 capabilities,
+                agent_instance,
             } => {
+                if self.committed_inventory_excludes(name) {
+                    response.node_registration_rejected = true;
+                    return response;
+                }
+                // Unconditional: replicas' keep-out records can differ after a mixed-version upgrade.
+                self.deleted_nodes.write().remove(name);
+                self.deleted_heartbeats_logged.lock().remove(name);
                 // Normalize legacy Raft entries so replay can't collide on stable_id==0.
                 let mut resources = resources.clone();
                 resources.backfill_stable_ids();
                 let mut node = Node::new(name.clone(), resources);
+                node.agent_instance = non_empty(agent_instance);
                 node.hostname = if hostname.is_empty() {
                     name.clone()
                 } else {
@@ -9177,18 +10648,23 @@ impl ClusterManager {
                 version,
                 source,
                 capabilities,
+                agent_instance,
             } => {
+                if self.committed_inventory_excludes(name) {
+                    response.node_registration_rejected = true;
+                    return response;
+                }
                 if let Some(node) = nodes.get_mut(name) {
+                    node.agent_instance = non_empty(agent_instance);
                     // Normalize legacy Raft entries so replay can't collide on stable_id==0.
                     let mut resources = resources.clone();
                     resources.backfill_stable_ids();
                     let old: Vec<u64> = node
                         .detected_resources
-                        .gpus
-                        .iter()
+                        .gpus()
                         .map(|g| g.stable_id)
                         .collect();
-                    let new: Vec<u64> = resources.gpus.iter().map(|g| g.stable_id).collect();
+                    let new: Vec<u64> = resources.gpus().map(|g| g.stable_id).collect();
                     // Jobs on a repartitioned GPU keep their ids; the orphan
                     // guard withholds it.
                     let renamed = spur_core::gpu_identity::diff_layout(&old, &new).safe_renames();
@@ -9223,7 +10699,11 @@ impl ClusterManager {
                     node.source =
                         spur_core::node::resolve_wal_node_source(source, version, &node.labels);
                     node.capabilities = capabilities.clone();
-                    node.last_heartbeat = Some(Utc::now());
+                    // A stamp would recover a Down or Error node at the next pass, on any
+                    // leader or after replay, before a heartbeat reports its jobs.
+                    if !matches!(node.state, NodeState::Down | NodeState::Error) {
+                        node.last_heartbeat = Some(Utc::now());
+                    }
                     // Re-clamp against config: NodeUpdate carries a fresh detected
                     // report and must honor caps just like NodeRegister does.
                     self.apply_node_config_policy(node);
@@ -9275,6 +10755,15 @@ impl ClusterManager {
                     for (preemptor, freed) in freed_for_preemptor {
                         self.record_preempt_freed_nodes(&jobs, &freed, preemptor);
                     }
+                    drop(jobs);
+                    drop(nodes);
+                    // Closed in the apply, not by a leader-side sweep, so every replica agrees.
+                    for fin in &response.jobs_finalized {
+                        let oom = fin.state == JobState::OutOfMemory;
+                        self.complete_job_steps(&fin.job_id, fin.exit_code, oom, timestamp);
+                    }
+                    self.next_job_id.store(next_id, Ordering::Relaxed);
+                    return response;
                 }
             }
             WalOperation::NodeLabelsUpdate { name, set, remove } => {
@@ -9305,7 +10794,13 @@ impl ClusterManager {
                     self.apply_node_config_policy(node);
                 }
             }
-            WalOperation::NodeRemove { name, reason, .. } => {
+            WalOperation::NodeRemove {
+                name,
+                reason,
+                agent_instance,
+                comm_url,
+                ..
+            } => {
                 let failure = NodeFailure {
                     node: name.clone(),
                     reason: reason.clone().unwrap_or_default(),
@@ -9339,11 +10834,50 @@ impl ClusterManager {
                     }
                 }
                 nodes.remove(name);
+                if !agent_instance.is_empty() {
+                    let deleted = DeletedAgent {
+                        agent_instance: agent_instance.clone(),
+                        comm_url: comm_url.clone(),
+                    };
+                    self.deleted_nodes.write().insert(name.clone(), deleted);
+                }
                 info!(
                     node = %name,
                     reason = reason.as_deref().unwrap_or(""),
                     "node removed from cluster"
                 );
+                drop(jobs);
+                drop(nodes);
+                // Closed in the apply, not by a leader-side sweep, so every replica agrees.
+                for fin in &response.jobs_finalized {
+                    let oom = fin.state == JobState::OutOfMemory;
+                    self.complete_job_steps(&fin.job_id, fin.exit_code, oom, timestamp);
+                }
+                self.next_job_id.store(next_id, Ordering::Relaxed);
+                return response;
+            }
+            WalOperation::NodeInventoryUpdate { inventory } => {
+                let reservations = self.reservations.read();
+                let removed = match inventory_removals(
+                    inventory,
+                    &nodes,
+                    &jobs,
+                    &reservations,
+                    &self.k0s.read(),
+                ) {
+                    Ok(removed) => removed,
+                    Err(error) => {
+                        response.node_inventory_error = Some(error.to_string());
+                        return response;
+                    }
+                };
+                for name in removed {
+                    nodes.remove(&name);
+                    info!(node = %name, "node removed: absent from admission.node_names");
+                    self.k8s_metrics
+                        .remove_node(&self.config().cluster_name, &name);
+                }
+                *self.node_inventory.write() = Some(inventory.clone());
             }
             WalOperation::TokenCreate { token } => {
                 self.tokens.write().insert(token.id.clone(), token.clone());
@@ -9421,6 +10955,8 @@ impl ClusterManager {
                 is_default,
                 preempt_exempt_time,
                 grace_time,
+                resource_limits,
+                qos,
             } => {
                 {
                     let mut partitions = self.partitions.write();
@@ -9485,6 +11021,13 @@ impl ClusterManager {
                         if let Some(gt) = grace_time {
                             part.grace_time = *gt;
                         }
+                        if let Some(q) = qos {
+                            part.qos.clone_from(q);
+                        }
+                        if let Some(limits) = resource_limits.as_ref().and_then(|u| u.merged(part))
+                        {
+                            limits.apply_to(part);
+                        }
                         info!(name, "partition updated");
                     } else {
                         warn!(name, "partition update for unknown partition, ignoring");
@@ -9502,6 +11045,18 @@ impl ClusterManager {
                 self.reconcile_partitions(&mut nodes);
             }
             WalOperation::PartitionDelete { name } => {
+                // Re-checked here because a ReservationCreate can commit between
+                // the leader's pre-check and this entry.
+                let bound = reservation_bound_to(&self.reservations.read(), name);
+                if let Some(reservation) = bound {
+                    warn!(
+                        name,
+                        reservation = %reservation,
+                        "partition delete refused: a reservation is bound to it"
+                    );
+                    response.partition_delete_blocked_by = Some(reservation);
+                    return response;
+                }
                 {
                     let mut partitions = self.partitions.write();
                     let len_before = partitions.len();
@@ -9518,6 +11073,28 @@ impl ClusterManager {
                 self.reconcile_partitions(&mut nodes);
             }
             WalOperation::ReservationCreate { reservation } => {
+                if let Some(error) = self.reservation_inventory_error(&nodes, &reservation.nodes) {
+                    response.node_inventory_error = Some(error);
+                    return response;
+                }
+                // Re-checked here because a PartitionDelete can commit between the
+                // leader's pre-check and this entry. Keyed on the log's tombstone, not
+                // mere absence, so replay never depends on what spur.conf still
+                // defines; an unloaded partition is left to purge_invalid_reservations.
+                if let Some(partition) = &reservation.partition {
+                    let deleted = self.deleted_partition_names.read().contains(partition)
+                        && !self.partitions.read().iter().any(|p| &p.name == partition);
+                    if deleted {
+                        warn!(
+                            name = %reservation.name,
+                            partition = %partition,
+                            "reservation create names a deleted partition, ignoring"
+                        );
+                        response.reservation_rejected =
+                            Some(format!("unknown partition '{partition}'"));
+                        return response;
+                    }
+                }
                 let mut reservations = self.reservations.write();
                 if reservations.iter().any(|r| r.name == reservation.name) {
                     warn!(
@@ -9540,6 +11117,10 @@ impl ClusterManager {
                 add_accounts,
                 remove_accounts,
             } => {
+                if let Some(error) = self.reservation_inventory_error(&nodes, add_nodes) {
+                    response.node_inventory_error = Some(error);
+                    return response;
+                }
                 let mut reservations = self.reservations.write();
                 Self::apply_reservation_update_locked(
                     reservations.as_mut(),
@@ -9611,6 +11192,10 @@ impl ClusterManager {
                 }
             }
             WalOperation::K0sMemberNodesAdd { nodes: add } => {
+                if let Some(error) = self.k0s_inventory_error(&nodes, add.iter()) {
+                    response.node_inventory_error = Some(error);
+                    return response;
+                }
                 let mut k0s = self.k0s.write();
                 k0s.member_nodes = crate::cluster_k8s::merge_member_nodes(&k0s.member_nodes, add);
             }
@@ -9626,6 +11211,16 @@ impl ClusterManager {
                 member_nodes,
                 reset_requested,
             } => {
+                if *phase != spur_core::k0s::K0sPhase::Down {
+                    let references = control_plane_node
+                        .iter()
+                        .chain(control_plane_nodes)
+                        .chain(member_nodes);
+                    if let Some(error) = self.k0s_inventory_error(&nodes, references) {
+                        response.node_inventory_error = Some(error);
+                        return response;
+                    }
+                }
                 let mut k0s = self.k0s.write();
                 k0s.phase = *phase;
                 k0s.reset_requested = *reset_requested;
@@ -9648,21 +11243,41 @@ impl ClusterManager {
                     }
                 }
             }
-            WalOperation::EvictTerminalJobs { job_ids } => {
+            WalOperation::EvictTerminalJobs {
+                job_ids, before, ..
+            } => {
                 // Re-check finalized: spare an id requeued between propose and
                 // apply. Deterministic — every replica applies in the same order.
+                let usage = self.preemption_usage.read();
                 let evicted: HashSet<JobId> = job_ids
                     .iter()
-                    .filter(|id| jobs.get(id).is_some_and(|j| j.state.is_finalized()))
+                    .filter(|id| {
+                        jobs.get(id).is_some_and(|j| {
+                            j.state.is_finalized()
+                                && before.is_none_or(|cutoff| {
+                                    !usage.tracks_request(**id)
+                                        && j.end_time.is_some_and(|end| end < cutoff)
+                                        && j.preemption_usage_updated_at
+                                            .is_none_or(|updated| updated < cutoff)
+                                })
+                        })
+                    })
                     .copied()
                     .collect();
+                drop(usage);
                 if !evicted.is_empty() {
                     jobs.retain(|id, _| !evicted.contains(id));
+                    self.preemption_accounted
+                        .write()
+                        .retain(|id, _| !evicted.contains(id));
                     self.steps
                         .write()
                         .retain(|_, s| !evicted.contains(&s.job_id));
                     self.next_step_id
                         .write()
+                        .retain(|id, _| !evicted.contains(id));
+                    self.spared_dispatches
+                        .lock()
                         .retain(|id, _| !evicted.contains(id));
                 }
             }
@@ -9680,13 +11295,150 @@ pub struct LayoutDelivery {
     pub error: String,
 }
 
+fn excluded_by_node_names(name: &str) -> RegisterNodeError {
+    RegisterNodeError::PermissionDenied(format!(
+        "node {name} is not allowed by admission.node_names"
+    ))
+}
+
+/// A user-fixable node_names failure in reconfigure: an invalid list or a refused removal.
+#[derive(Debug)]
+pub(crate) enum NodeInventoryError {
+    Invalid(String),
+    Refused(String),
+}
+
+impl std::fmt::Display for NodeInventoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Invalid(message) | Self::Refused(message)) = self;
+        write!(f, "reconfigure: {message}")
+    }
+}
+
+impl std::error::Error for NodeInventoryError {}
+
+fn reject_excluded_registration(
+    response: &ClientResponse,
+    name: &str,
+) -> Result<(), RegisterNodeError> {
+    if response.node_registration_rejected {
+        return Err(excluded_by_node_names(name));
+    }
+    Ok(())
+}
+
+fn inventory_removals(
+    inventory: &NodeInventory,
+    nodes: &HashMap<String, Node>,
+    jobs: &HashMap<JobId, Job>,
+    reservations: &[Reservation],
+    k0s: &spur_core::k0s::K0sClusterState,
+) -> anyhow::Result<Vec<String>> {
+    let Some(names) = &inventory.names else {
+        return Ok(Vec::new());
+    };
+    let removed = unlisted_node_names(names, nodes);
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+    let held: HashSet<_> = jobs
+        .values()
+        .filter(|job| !job.state.is_finalized())
+        .flat_map(Job::held_nodes)
+        .collect();
+    let reserved: HashMap<_, _> = reservations
+        .iter()
+        .flat_map(|reservation| {
+            reservation
+                .nodes
+                .iter()
+                .map(move |name| (name, &reservation.name))
+        })
+        .collect();
+    for name in &removed {
+        if held.contains(name) {
+            anyhow::bail!(
+                "node '{name}' still has job allocations; drain it and wait for completion"
+            );
+        }
+        let node = &nodes[name];
+        if let Some(reservation) = reserved.get(name) {
+            anyhow::bail!(
+                "node '{name}' belongs to reservation '{reservation}'; remove that reference first"
+            );
+        }
+        let k0s_up = k0s.phase != spur_core::k0s::K0sPhase::Down;
+        if node.k0s_role.is_some() || (k0s_up && k0s.is_member(name)) {
+            use spur_core::k0s::K0sRole;
+            if !k0s_up {
+                anyhow::bail!(
+                    "node '{name}' still has a Kubernetes role; retry once the teardown finishes"
+                );
+            }
+            if k0s.member_nodes.is_empty() {
+                anyhow::bail!(
+                    "node '{name}' belongs to the managed Kubernetes cluster, which spans every \
+                     node; run `spur k8s down` first"
+                );
+            }
+            if matches!(node.k0s_role, Some(K0sRole::Controller | K0sRole::Single)) {
+                anyhow::bail!(
+                    "node '{name}' is a Kubernetes control-plane node; run `spur k8s down` first"
+                );
+            }
+            if k0s.phase == spur_core::k0s::K0sPhase::Degraded {
+                anyhow::bail!(
+                    "node '{name}' belongs to the degraded Kubernetes cluster; run `spur k8s down` first"
+                );
+            }
+            anyhow::bail!(
+                "node '{name}' belongs to the managed Kubernetes cluster; remove that membership \
+                 first with `spur k8s remove-nodes`"
+            );
+        }
+    }
+    Ok(removed)
+}
+
+fn warn_once(latch: &std::sync::atomic::AtomicBool, message: &str) {
+    if !latch.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!("{message}");
+    }
+}
+
+fn unlisted_node_names(listed: &BTreeSet<String>, nodes: &HashMap<String, Node>) -> Vec<String> {
+    let mut unlisted: Vec<_> = nodes
+        .keys()
+        .filter(|name| !listed.contains(*name))
+        .cloned()
+        .collect();
+    unlisted.sort();
+    unlisted
+}
+
 const LAYOUT_REREGISTER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A run in a state only a `JobCopyExited` reaches. A controller that predates that
+/// entry ignores the fields recording it, so it would misapply the run.
+fn holds_per_node_run_state(job: &Job) -> bool {
+    job.state.is_active() && (job.first_failed_node.is_some() || !job.retained_nodes.is_empty())
+}
 
 /// Snapshot data for Raft serialization.
 /// Must include all durable cluster state so a follower can fully restore from it.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ClusterSnapshot {
-    jobs: Vec<Job>,
+    #[serde(default)]
+    preemption_usage: preemption_usage::UsageLedger,
+    #[serde(default)]
+    node_inventory: Option<NodeInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jobs: Option<Vec<Job>>,
+    /// The jobs, written here instead of `jobs` while a run holds state only a
+    /// `JobCopyExited` produces. An older controller requires `jobs`, so it refuses
+    /// this snapshot and stays stalled, as on the log entry, rather than misread it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fenced_jobs: Vec<Job>,
     nodes: Vec<Node>,
     reservations: Vec<Reservation>,
     /// The leader's authoritative partition table. `None` = pre-partition-support
@@ -9699,6 +11451,8 @@ struct ClusterSnapshot {
     /// partitions with the same name from re-seeding on restart.
     #[serde(default)]
     deleted_partition_names: HashSet<String>,
+    #[serde(default)]
+    deleted_nodes: HashMap<String, DeletedAgent>,
     steps: Vec<JobStep>,
     license_pool: HashMap<String, u64>,
     #[serde(default)]
@@ -9737,17 +11491,18 @@ impl ClusterManager {
             node.weight = nc.weight;
             // Compute the layout before clamping so spec cores are excluded from
             // the schedulable CPU count (and CPUEfctv), not left over-advertised.
+            // CPUs a cap trims are excluded too: the cap may round down to whole cores.
             self.recompute_core_layout(node, Some(nc));
-            let spec_cpus = node
+            let excluded_cpus = node
                 .core_layout
                 .as_ref()
-                .map(|l| l.spec_cpus.len() as u32)
+                .map(|l| (l.spec_cpus.len() + l.trimmed_cpus.len()) as u32)
                 .unwrap_or(0);
             node.total_resources = node.detected_resources.clamped(
                 nc.cpus,
                 nc.memory_mb,
                 nc.reserved_memory_mb,
-                spec_cpus,
+                excluded_cpus,
             );
             // An unset memory cap prevents config validation from detecting this
             // scheduling stall until the agent reports its inventory.
@@ -9781,12 +11536,16 @@ impl ClusterManager {
         self.derive_core_layout(node, nc);
         if node.core_layout.as_ref().map(CoreLayout::fingerprint) != before {
             node.layout_seq += 1;
+            // The agent's counts were taken against the old reserved CPUs.
+            node.layout_blocked_cpus.clear();
         }
+        node.sync_reserved_tag();
     }
 
     fn derive_core_layout(&self, node: &mut Node, nc: Option<&spur_core::config::NodeConfig>) {
         let Some(nc) = nc else {
             node.core_layout = None;
+            node.reserved_picks.clear();
             node.layout_error = None;
             node.spec_memory_mb = 0;
             return;
@@ -9797,6 +11556,7 @@ impl ClusterManager {
         // shared `names="ALL"` spec policy does not make them unschedulable.
         if matches!(node.source, NodeSource::Kubernetes { .. }) {
             node.core_layout = None;
+            node.reserved_picks.clear();
             node.layout_error = None;
             return;
         }
@@ -9804,14 +11564,20 @@ impl ClusterManager {
         match CoreLayout::compute(
             node.detected_resources.topology.as_ref(),
             &settings,
+            &node.detected_resources.devices,
             node.detected_resources.memory_mb,
+            &node.reserved_picks,
         ) {
             Ok(layout) => {
+                node.reserved_picks = layout
+                    .as_ref()
+                    .map(|l| l.gpu_reserved.clone())
+                    .unwrap_or_default();
                 node.core_layout = layout;
                 node.layout_error = None;
             }
-            // Keep the last good layout: dropping it would reach the agent as a
-            // clear and free the reserved cores under running jobs.
+            // Keep the last good layout and its picks: dropping it would reach
+            // the agent as a clear and free the reserved cores under running jobs.
             Err(e) => node.layout_error = Some(e.to_string()),
         }
     }
@@ -9852,12 +11618,24 @@ impl StateMachineApply for ClusterManager {
         // `read()` temporaries would otherwise hold `steps` while this waits.
         let next_step_id = self.next_step_id.read().clone();
         let steps: Vec<_> = self.steps.read().values().cloned().collect();
+        let preemption_usage = self.preemption_usage.read().clone();
+        let node_inventory = self.node_inventory.read().clone();
+        let jobs: Vec<Job> = self.jobs.read().values().cloned().collect();
+        let (jobs, fenced_jobs) = if jobs.iter().any(holds_per_node_run_state) {
+            (None, jobs)
+        } else {
+            (Some(jobs), Vec::new())
+        };
         let snap = ClusterSnapshot {
-            jobs: self.jobs.read().values().cloned().collect(),
+            preemption_usage,
+            node_inventory,
+            jobs,
+            fenced_jobs,
             nodes: self.nodes.read().values().cloned().collect(),
             reservations: self.reservations.read().clone(),
             partitions: Some(self.partitions.read().clone()),
             deleted_partition_names: self.deleted_partition_names.read().clone(),
+            deleted_nodes: self.deleted_nodes.read().clone(),
             steps,
             license_pool: self.license_pool.read().clone(),
             tokens: self.tokens.read().values().cloned().collect(),
@@ -9871,13 +11649,17 @@ impl StateMachineApply for ClusterManager {
 
     fn restore_from_snapshot(&self, data: &[u8]) -> Result<(), anyhow::Error> {
         let snap = serde_json::from_slice::<ClusterSnapshot>(data)?;
+        *self.node_inventory.write() = snap.node_inventory;
 
         // Fold in the persisted high-water mark so evicting the high-id tail
         // can't lower next_job_id and reissue used ids (absent → 0, harmless).
         let mut next_id = self.config().controller.first_job_id.max(snap.next_job_id);
         let mut jobs = self.jobs.write();
+        self.preemption_confirmations.write().clear();
+        *self.preemption_usage.write() = snap.preemption_usage;
+        self.preemption_accounted.write().clear();
         jobs.clear();
-        for job in snap.jobs {
+        for job in snap.jobs.unwrap_or(snap.fenced_jobs) {
             next_id = next_id.max(job.job_id + 1);
             jobs.insert(job.job_id, job);
         }
@@ -9900,6 +11682,7 @@ impl StateMachineApply for ClusterManager {
 
         // Restore tombstone set first — used below to filter the config baseline.
         *self.deleted_partition_names.write() = snap.deleted_partition_names.clone();
+        *self.deleted_nodes.write() = snap.deleted_nodes;
 
         // `snap.partitions` is the leader's authoritative set, installed
         // wholesale. Only a pre-partition snapshot (`None`) falls back to the
@@ -9986,7 +11769,7 @@ fn job_candidate_node_names(job: &Job, nodes: &[spur_core::node::Node]) -> Vec<S
             placement.allows_name(&node.name)
                 && placement.in_partition(node)
                 && placement.has_features(node)
-                && node.total_resources.can_satisfy(&required)
+                && node.can_ever_satisfy(&required)
         })
         .map(|n| n.name.clone())
         .collect()
@@ -10043,7 +11826,7 @@ fn reservation_fence_reason(
 
 fn retain_unblocked(
     candidates: &mut Vec<PendingJobCandidate>,
-    reason_updates: &mut Vec<(JobId, PendingReason)>,
+    reason_updates: &mut Vec<ReasonUpdate>,
     mut block: impl FnMut(&Job) -> Option<PendingReason>,
 ) {
     candidates.retain(|candidate| {
@@ -10062,6 +11845,8 @@ enum GateOutcome {
     Keep,
     /// Drop and queue `reason` when the candidate permits reason updates.
     Block(PendingReason),
+    /// [`GateOutcome::Block`] with a `pending_reason_desc` naming the detail.
+    BlockDescribed(PendingReason, String),
     /// Drop without recording a reason. Only the burst-buffer stage-in handoff
     /// uses this: the gate reserved capacity and enqueued the job for staging,
     /// so it is tagged `BurstBufferStageIn` on the next cycle. Do not use this
@@ -10092,7 +11877,7 @@ fn job_requests_node(job: &Job, node: &str, nodes: &[Node]) -> bool {
 /// [`GateOutcome::DropUntagged`] drops without a reason.
 fn retain_eligible(
     candidates: &mut Vec<PendingJobCandidate>,
-    reason_updates: &mut Vec<(JobId, PendingReason)>,
+    reason_updates: &mut Vec<ReasonUpdate>,
     mut gate: impl FnMut(&mut Job) -> GateOutcome,
 ) {
     candidates.retain_mut(|candidate| {
@@ -10105,20 +11890,30 @@ fn retain_eligible(
                 record_pending_reason_update(reason_updates, candidate, reason);
                 false
             }
+            GateOutcome::BlockDescribed(reason, desc) => {
+                if candidate.tag_reason {
+                    reason_updates.push((candidate.job.job_id, reason, Some(desc)));
+                }
+                false
+            }
             GateOutcome::DropUntagged => false,
         }
     });
 }
 
 fn record_pending_reason_update(
-    reason_updates: &mut Vec<(JobId, PendingReason)>,
+    reason_updates: &mut Vec<ReasonUpdate>,
     candidate: &PendingJobCandidate,
     reason: PendingReason,
 ) {
     if candidate.tag_reason {
-        reason_updates.push((candidate.job.job_id, reason));
+        reason_updates.push((candidate.job.job_id, reason, None));
     }
 }
+
+/// A pending reason a classification pass assigns, with its optional
+/// `pending_reason_desc`.
+type ReasonUpdate = (JobId, PendingReason, Option<String>);
 
 /// `Reservation` if the job's `--reservation` is absent/inactive/expired or
 /// denies it, else `None`.
@@ -10187,10 +11982,207 @@ fn resource_impossible_reason(
     let unknown_inventory = |n: &&Node| n.total_resources.cpus == 0 && n.state.is_up();
     let impossible = !eligible.is_empty()
         && !eligible.iter().any(unknown_inventory)
-        && !eligible
-            .iter()
-            .any(|n| n.total_resources.can_satisfy(&required));
+        && !eligible.iter().any(|n| n.can_ever_satisfy(&required));
     impossible.then_some(PendingReason::NodeConfigUnavailable)
+}
+
+/// Why a job no eligible node can ever hold would fit if the GPUs' reserved
+/// cores were general; `None` when some node is simply too small.
+fn general_pool_shortfall(
+    job: &Job,
+    nodes: &HashMap<String, Node>,
+    reservations: &[Reservation],
+) -> Option<String> {
+    let placement = spur_sched::node_match::NodePlacement::new(job);
+    let now = chrono::Utc::now();
+    let required = spur_sched::backfill::job_resource_request(job);
+    let gpus = required.device_count("gpu");
+    let (general, need) = nodes
+        .values()
+        .filter(|n| placement.eligible(n, reservations, now))
+        .filter(|n| n.total_resources.can_satisfy(&required))
+        .filter_map(|n| {
+            let pools = n.cpu_pools()?;
+            let share = spur_core::core_layout::reserved_share(
+                required.cpus,
+                gpus.saturating_mul(pools.reserved_per_gpu),
+            );
+            Some((pools.general, required.cpus - share))
+        })
+        .max_by_key(|(general, _)| *general)?;
+    let available =
+        format!("at most {general} per node are available outside GPU-reserved and spec cores");
+    Some(if gpus == 0 {
+        format!("CPU-only job needs {need} CPUs; {available}")
+    } else {
+        format!("GPU job needs {need} CPUs beyond its GPUs' reserved cores; {available}")
+    })
+}
+
+/// One capped resource whose limits, summed over the partitions sharing a
+/// node, exceed what that node has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapOvercommit {
+    pub key: String,
+    pub total: u64,
+    pub capacity: u64,
+    pub partitions: Vec<String>,
+}
+
+/// Overcommitted caps on `node`. A key only one partition caps is skipped: a
+/// single cap above capacity binds nothing and contends with no one.
+pub(crate) fn partition_cap_overcommits(
+    node: &Node,
+    partitions: &[Partition],
+) -> Vec<CapOvercommit> {
+    // Inventory not reported yet: nothing to compare against.
+    if node.total_resources.cpus == 0 {
+        return Vec::new();
+    }
+    let mut by_key: BTreeMap<&str, (u64, Vec<String>)> = BTreeMap::new();
+    for partition in partitions
+        .iter()
+        .filter(|p| node.partitions.contains(&p.name))
+    {
+        for (key, limit) in &partition.max_tres_per_node {
+            let (total, names) = by_key.entry(key).or_default();
+            *total = total.saturating_add(*limit);
+            names.push(partition.name.clone());
+        }
+    }
+    by_key
+        .into_iter()
+        .filter(|(_, (_, names))| names.len() > 1)
+        .filter_map(|(key, (total, partitions))| {
+            let capacity = node_tres_capacity(&node.total_resources, key);
+            (total > capacity).then(|| CapOvercommit {
+                key: key.to_string(),
+                total,
+                capacity,
+                partitions,
+            })
+        })
+        .collect()
+}
+
+/// What a node has of one partition-cap TRES key.
+fn node_tres_capacity(resources: &ResourceSet, key: &str) -> u64 {
+    use spur_core::partition::{tres_key_gpu_type, TRES_CPU, TRES_GPU, TRES_MEM};
+    match key {
+        TRES_CPU => u64::from(resources.cpus),
+        TRES_MEM => resources.memory_mb,
+        TRES_GPU => resources.gpus().count() as u64,
+        _ => {
+            let ty = tres_key_gpu_type(key);
+            resources
+                .gpus()
+                .filter(|gpu| Some(gpu.device_type.as_str()) == ty)
+                .count() as u64
+        }
+    }
+}
+
+/// Over-limit keys that keep `partition`'s cap from ever holding the job, even with every
+/// eligible node idle; `None` if uncapped, enough nodes admit it, or too few are known yet.
+fn partition_cap_never_fits(
+    job: &Job,
+    partition: &Partition,
+    nodes: &HashMap<String, Node>,
+    reservations: &[Reservation],
+) -> Option<Vec<spur_core::job::PartitionTresOvershoot>> {
+    use spur_sched::partition_cap::{
+        is_capped, job_in_partition, job_typed_gpu, partition_cap_ok, TresCharge,
+    };
+    if !is_capped(partition) {
+        return None;
+    }
+    let job = job_in_partition(job, partition);
+    let placement = spur_sched::node_match::NodePlacement::new(&job);
+    let required = spur_sched::backfill::job_resource_request(&job);
+    let typed_gpu = job_typed_gpu(&job);
+    let now = chrono::Utc::now();
+    let needed = (job.spec.num_nodes as usize).max(1);
+    let eligible: Vec<&Node> = nodes
+        .values()
+        .filter(|n| n.partitions.contains(&partition.name))
+        .filter(|n| placement.eligible(n, reservations, now))
+        .collect();
+    if eligible.len() < needed {
+        return None;
+    }
+    let overshoots: Vec<_> = eligible
+        .iter()
+        .filter_map(|node| {
+            let charge = spur_sched::backfill::least_fullest_node_charge(
+                &job,
+                &required,
+                node,
+                typed_gpu.as_deref(),
+            );
+            partition_cap_ok(partition, &node.name, &TresCharge::default(), &charge).err()
+        })
+        .collect();
+    (eligible.len() - overshoots.len() < needed).then_some(overshoots)
+}
+
+/// `pending_reason_desc` when every partition the job may run in has a cap
+/// that could never hold it, so it must not take quota other jobs could use.
+fn partition_cap_never_runs(
+    job: &Job,
+    nodes: &HashMap<String, Node>,
+    reservations: &[Reservation],
+    partitions: &[Partition],
+) -> Option<String> {
+    let candidates = spur_sched::partition_cap::candidate_partitions(job, partitions);
+    let mut blocked = Vec::with_capacity(candidates.len());
+    for partition in candidates {
+        let overshoots = partition_cap_never_fits(job, partition, nodes, reservations)?;
+        blocked.push((partition, overshoots));
+    }
+    let (partition, overshoots) = blocked.first()?;
+    Some(cap_never_runs_desc(job, partition, overshoots))
+}
+
+/// Names the map key, since the `max_cpus_per_node` alias is folded into it, e.g.
+/// "... exclusive job needs 128 CPUs, max_tres_per_node.cpu is 64 on every eligible node".
+fn cap_never_runs_desc(
+    job: &Job,
+    partition: &Partition,
+    overshoots: &[spur_core::job::PartitionTresOvershoot],
+) -> String {
+    let prefix = format!(
+        "Partition {} can never run this job as configured",
+        partition.name
+    );
+    let Some(closest) = overshoots.iter().min_by_key(|o| {
+        (
+            spur_core::partition::tres_key_report_rank(&o.resource),
+            o.requested.saturating_sub(o.limit),
+            o.node.as_str(),
+        )
+    }) else {
+        return prefix;
+    };
+    let who = if job.spec.exclusive {
+        "exclusive job"
+    } else {
+        "job"
+    };
+    let amount = match closest.resource.as_str() {
+        spur_core::partition::TRES_CPU => format!("{} CPUs", closest.requested),
+        spur_core::partition::TRES_MEM => format!("{}M mem", closest.requested),
+        resource => format!("{} {resource}", closest.requested),
+    };
+    let knob = format!("max_tres_per_node.{}", closest.resource);
+    let unit = if closest.resource == spur_core::partition::TRES_MEM {
+        "M"
+    } else {
+        ""
+    };
+    format!(
+        "{prefix}: {who} needs {amount}, {knob} is {}{unit} on every eligible node",
+        closest.limit
+    )
 }
 
 /// `Some(reason)` when no eligible node is one real placement would ever use.
@@ -10219,7 +12211,7 @@ fn structural_unplaceable_reason(
     let k0s_recoverable = |n: &&Node| {
         n.is_k0s_reserved()
             && placement.matches_ignoring_k0s(n, reservations, now)
-            && n.total_resources.can_satisfy(&required)
+            && n.can_ever_satisfy(&required)
     };
 
     if placement.additive_listed_node_unavailable(
@@ -10236,7 +12228,7 @@ fn structural_unplaceable_reason(
             .iter()
             .filter(|n| {
                 placement.is_listed(&n.name)
-                    && n.total_resources.can_satisfy(&required)
+                    && n.can_ever_satisfy(&required)
                     && !placement.matches_for_reservation(n, reservations, now)
             })
             .collect();
@@ -10271,12 +12263,57 @@ fn structural_unplaceable_reason(
     )
 }
 
-/// `Err(reason)` if the job would exceed a QOS group/per-user cap. `reserved`
-/// folds in headroom claimed earlier this pass so it can't over-subscribe. On
-/// success, extends `job.preferred_nodes` with any nodes credited toward the
-/// grp-node cap so placement actually lands on one of them, and returns the
-/// node count actually charged against `grp_tres` so the caller can record it
-/// (rather than the job's raw `num_nodes`) in `reserved`.
+/// Where a limit gate places a job when it charges the group node cap.
+#[derive(Clone, Copy)]
+enum Placement<'a> {
+    /// Before placement: the job is credited for packing onto nodes its scope
+    /// already occupies, where `reuse` says it could run now.
+    Packing(&'a ReuseView<'a>),
+    /// On the exact nodes the job got, in the partition its run is charged to.
+    On {
+        nodes: &'a [String],
+        partition: Option<&'a str>,
+    },
+}
+
+/// What a job costs a scope's group node cap: `nodes` new distinct nodes, plus
+/// the occupied nodes it was `credited` for packing onto (always empty for
+/// `Placement::On`, where nothing is left to steer).
+#[derive(Debug, Default)]
+struct NodeCharge {
+    nodes: u64,
+    credited: HashSet<String>,
+}
+
+/// The charge of `job` against the group node cap in `grp`, in `usage`'s scope, with no
+/// credit on the `claimed` nodes an eviction's preemptor will pack onto. Without a node
+/// cap nothing is credited, so placement may pick any node or partition.
+fn grp_node_charge(
+    job: &Job,
+    grp: Option<&TresRecord>,
+    usage: &QuotaView<'_>,
+    claimed: Option<&HashSet<String>>,
+    placement: Placement<'_>,
+) -> NodeCharge {
+    match placement {
+        Placement::Packing(_) if grp.is_none_or(|grp| grp.get(TresType::Node) == 0) => NodeCharge {
+            nodes: job.spec.num_nodes as u64,
+            credited: HashSet::new(),
+        },
+        Placement::Packing(reuse) => {
+            let occupied = usage
+                .occupied()
+                .filter(|n| !claimed.is_some_and(|claimed| claimed.contains(*n)));
+            let (nodes, credited) = new_distinct_nodes_needed(job, occupied, reuse);
+            NodeCharge { nodes, credited }
+        }
+        Placement::On { nodes, .. } => NodeCharge {
+            nodes: nodes.iter().filter(|n| !usage.occupies(n)).count() as u64,
+            credited: HashSet::new(),
+        },
+    }
+}
+
 /// A QOS gate refusal. `reason` is what the job reports; `grp_node_sole_blocker`
 /// says the group node cap was the *only* limit in the way, which is what makes
 /// the job eligible to borrow idle capacity (§6.2). Every other QOS limit —
@@ -10287,88 +12324,68 @@ struct QosBlocked {
     grp_node_sole_blocker: bool,
 }
 
+/// `Err(reason)` if the job would exceed a QOS group/per-user cap, counting the
+/// room `held` for evictions in flight. On success, returns the job's group node
+/// charge, whose `credited` nodes the caller hints to placement.
 fn qos_block_with(
-    job: &mut Job,
+    job: &Job,
     qos: &Qos,
-    jobs: &HashMap<JobId, Job>,
-    nodes: &HashMap<String, Node>,
-    reserved: &PassReservations,
+    ledger: &QuotaLedger,
+    placement: Placement<'_>,
+    held: &EvictionHolds,
     consumed_wall_minutes: Option<u64>,
-) -> Result<u64, QosBlocked> {
+) -> Result<GateAdmitted, QosBlocked> {
     let Some(qos_name) = job.spec.qos.as_ref() else {
-        return Ok(0);
+        return Ok(GateAdmitted {
+            charge: NodeCharge::default(),
+            admits_without_credit: true,
+        });
     };
     let user = &job.spec.user;
-    // Idle-fill borrowed jobs (`idle_fill` stamped) are held outside every QOS
-    // quota aggregate: a borrowed job runs on capacity outside the quota, so it
-    // must not count toward the quota that gates its team's legitimate jobs —
-    // otherwise a legitimate sibling is blocked at this gate and dropped from
-    // the pending list before reclaim can ever see it (§7, D1). The exclusion
-    // keys on the stamp alone; a job reclaimable only via `idle_fill_preemptable`
-    // is inside its quota and keeps counting in full (§4.1).
-    let mut running_count = jobs
-        .values()
-        .filter(|j| {
-            j.occupies_resources()
-                && !j.idle_fill
-                && j.spec.user == *user
-                && j.spec.qos.as_deref() == Some(qos_name.as_str())
-        })
-        .count() as u32;
-    // Count only earlier-submitted jobs (lower job_id) so a later job never
-    // makes an earlier, within-limit job retroactively blocked.
-    let submitted_count = jobs
-        .values()
-        .filter(|j| {
-            j.job_id < job.job_id
-                && !j.idle_fill
-                && (j.state == JobState::Pending || j.state == JobState::Running)
-                && j.spec.user == *user
-                && j.spec.qos.as_deref() == Some(qos_name.as_str())
-        })
-        .count() as u32;
-    let mut user_running_tres = sum_running_tres(jobs, |j| {
-        !j.idle_fill && j.spec.user == *user && j.spec.qos.as_deref() == Some(qos_name.as_str())
-    });
-    let mut qos_running_tres = sum_running_tres(jobs, |j| {
-        !j.idle_fill && j.spec.qos.as_deref() == Some(qos_name.as_str())
-    });
+    let usage = ledger.qos(qos_name, user);
+    let mut running_count = usage.user_running_jobs();
+    let submitted_count = usage.user_submitted_before(job.job_id);
+    let mut user_running_tres = usage.user_running_tres();
+    let mut qos_running_tres = usage.scope_running_tres();
 
     let user_key = (user.clone(), qos_name.clone());
-    running_count += reserved.qos_user_count.get(&user_key).copied().unwrap_or(0);
-    if let Some(t) = reserved.qos_user_tres.get(&user_key) {
+    running_count += held.qos_user_count.get(&user_key).copied().unwrap_or(0);
+    if let Some(t) = held.qos_user_tres.get(&user_key) {
         user_running_tres.add(t);
     }
-    if let Some(t) = reserved.qos_grp.get(qos_name) {
+    if let Some(t) = held.qos_grp.get(qos_name) {
         qos_running_tres.add(t);
     }
 
-    let already_claimed = reserved.qos_claimed_nodes.get(qos_name);
-    let qos_occupied: HashSet<String> = occupied_nodes(jobs, |j| {
-        !j.idle_fill && j.spec.qos.as_deref() == Some(qos_name.as_str())
-    })
-    .into_iter()
-    .filter(|n| !already_claimed.is_some_and(|claimed| claimed.contains(n)))
-    .collect();
-    let (grp_node_charge, reusable_nodes) = new_distinct_nodes_needed(job, &qos_occupied, nodes);
-
-    match check_qos_limits_with_grp_node_charge(
+    let charge = grp_node_charge(
         job,
-        qos,
-        running_count,
-        submitted_count,
-        &user_running_tres,
-        &qos_running_tres,
-        consumed_wall_minutes,
-        grp_node_charge,
-    ) {
-        QosCheckResult::Allowed => {
-            job.preferred_nodes.extend(reusable_nodes);
-            Ok(grp_node_charge)
-        }
+        qos.limits.grp_tres.as_ref(),
+        &usage,
+        held.qos_claimed_nodes.get(qos_name),
+        placement,
+    );
+
+    let check = |grp_node_charge| {
+        check_qos_limits_with_grp_node_charge(
+            job,
+            qos,
+            running_count,
+            submitted_count,
+            &user_running_tres,
+            &qos_running_tres,
+            consumed_wall_minutes,
+            grp_node_charge,
+        )
+    };
+    match check(charge.nodes) {
+        QosCheckResult::Allowed => Ok(GateAdmitted {
+            admits_without_credit: charge.credited.is_empty()
+                || matches!(check(job.spec.num_nodes as u64), QosCheckResult::Allowed),
+            charge,
+        }),
         // The sole-blocker test is answered here, not by the caller, because only
-        // here are the gate's own aggregates in scope — including this pass's
-        // `PassReservations` adjustments. Re-deriving them elsewhere would judge a
+        // here are the gate's own aggregates in scope — including the room held
+        // for evictions in flight. Re-deriving them elsewhere would judge a
         // different cluster state than the one that produced this refusal (§6.3).
         QosCheckResult::Blocked(reason) => Err(QosBlocked {
             reason,
@@ -10380,94 +12397,64 @@ fn qos_block_with(
                 &user_running_tres,
                 &qos_running_tres,
                 consumed_wall_minutes,
-                grp_node_charge,
+                charge.nodes,
             ),
         }),
     }
 }
 
-/// `Err(reason)` if the job would exceed its (user, account) association cap (no
-/// account means unconstrained). `reserved` folds in this pass's claimed headroom.
-/// On success, extends `job.preferred_nodes` with any nodes credited toward the
-/// grp-node cap so placement actually lands on one of them, and returns the node
-/// count actually charged against `grp_tres` so the caller can record it (rather
-/// than the job's raw `num_nodes`) in `reserved`.
-/// A successful account-gate admission.
-struct AccountAdmitted {
-    /// grp-node count actually charged, which is less than the raw request when
-    /// the job packed onto nodes the account already occupies.
-    charge: u64,
+/// A successful QOS, account or partition QOS gate admission.
+#[derive(Debug)]
+struct GateAdmitted {
+    /// The group node charge, less than the raw request when the job packs onto
+    /// (or was placed on) nodes the scope already occupies.
+    charge: NodeCharge,
     /// Whether the job would still have been admitted with no packing credit at
-    /// all. Only idle-fill reads this (D4).
+    /// all. Idle-fill reads the account's and each partition QOS's (D4); packing
+    /// hints read every scope's.
     admits_without_credit: bool,
 }
 
+/// `Err(reason)` if the job would exceed its (user, account) association cap (no account
+/// means unconstrained), counting the room `held` for evictions in flight. On success,
+/// returns the job's group node charge, whose `credited` nodes the caller hints to placement.
 fn account_block_with(
-    job: &mut Job,
+    job: &Job,
     assoc_cache: &AssociationCache,
-    jobs: &HashMap<JobId, Job>,
-    nodes: &HashMap<String, Node>,
-    reserved: &PassReservations,
-) -> Result<AccountAdmitted, spur_core::job::PendingReason> {
+    ledger: &QuotaLedger,
+    placement: Placement<'_>,
+    held: &EvictionHolds,
+) -> Result<GateAdmitted, spur_core::job::PendingReason> {
     let Some(account) = job.spec.account.as_deref().filter(|a| !a.is_empty()) else {
-        return Ok(AccountAdmitted {
-            charge: 0,
+        return Ok(GateAdmitted {
+            charge: NodeCharge::default(),
             admits_without_credit: true,
         });
     };
     let user = &job.spec.user;
     let limits = assoc_cache.limits(user, account);
 
-    // Idle-fill borrowed jobs (`idle_fill` stamped) sit outside every quota
-    // aggregate, the association's included. The account gate runs first and
-    // returns early, so a borrowed job counted here blocks its team's legitimate
-    // job before it ever reaches the QOS gate — dropping it from the pending
-    // list where reclaim can never see it (§7, D1). The exclusion keys on the
-    // stamp alone; a job reclaimable only via `idle_fill_preemptable` is inside
-    // its quota and keeps counting in full (§4.1).
-    let mut running_count = jobs
-        .values()
-        .filter(|j| {
-            j.occupies_resources()
-                && !j.idle_fill
-                && j.spec.user == *user
-                && j.spec.account.as_deref() == Some(account)
-        })
-        .count() as u32;
-    // Count only earlier-submitted jobs (lower job_id) so a later job never
-    // makes an earlier, within-limit job retroactively blocked.
-    let submitted_count = jobs
-        .values()
-        .filter(|j| {
-            j.job_id < job.job_id
-                && !j.idle_fill
-                && (j.state == JobState::Pending || j.state == JobState::Running)
-                && j.spec.user == *user
-                && j.spec.account.as_deref() == Some(account)
-        })
-        .count() as u32;
-    let mut account_running_tres = sum_running_tres(jobs, |j| {
-        !j.idle_fill && j.spec.account.as_deref() == Some(account)
-    });
+    let usage = ledger.account(account, user);
+    let mut running_count = usage.user_running_jobs();
+    let submitted_count = usage.user_submitted_before(job.job_id);
+    let mut account_running_tres = usage.scope_running_tres();
 
-    running_count += reserved
+    running_count += held
         .account_user_count
         .get(&(user.clone(), account.to_string()))
         .copied()
         .unwrap_or(0);
-    if let Some(t) = reserved.account_grp.get(account) {
+    if let Some(t) = held.account_grp.get(account) {
         account_running_tres.add(t);
     }
 
-    let already_claimed = reserved.account_claimed_nodes.get(account);
-    let account_occupied: HashSet<String> = occupied_nodes(jobs, |j| {
-        !j.idle_fill && j.spec.account.as_deref() == Some(account)
-    })
-    .into_iter()
-    .filter(|n| !already_claimed.is_some_and(|claimed| claimed.contains(n)))
-    .collect();
-    let (grp_node_charge, reusable_nodes) =
-        new_distinct_nodes_needed(job, &account_occupied, nodes);
+    let charge = grp_node_charge(
+        job,
+        limits.grp_tres.as_ref(),
+        &usage,
+        held.account_claimed_nodes.get(account),
+        placement,
+    );
 
     match check_account_limits_with_grp_node_charge(
         job,
@@ -10475,32 +12462,512 @@ fn account_block_with(
         running_count,
         submitted_count,
         &account_running_tres,
-        grp_node_charge,
+        charge.nodes,
     ) {
-        AccountCheckResult::Allowed => {
-            job.preferred_nodes.extend(reusable_nodes);
-            Ok(AccountAdmitted {
-                charge: grp_node_charge,
-                // Asked here, where the gate's own aggregates are in scope, for the
-                // same reason as the QOS sole-blocker test. A borrowed job's
-                // `preferred_nodes` hint gets cleared so it lands on spare capacity
-                // rather than packing onto a node the account already holds, and
-                // clearing it is only sound if admission never leaned on the credit
-                // (D4).
-                admits_without_credit: matches!(
-                    check_account_limits_with_grp_node_charge(
-                        job,
-                        &limits,
-                        running_count,
-                        submitted_count,
-                        &account_running_tres,
-                        job.spec.num_nodes as u64,
-                    ),
-                    AccountCheckResult::Allowed
+        AccountCheckResult::Allowed => Ok(GateAdmitted {
+            // Asked here, where the gate's own aggregates are in scope. A borrowed job
+            // gets no packing hint, so lending to it is sound only if admission never
+            // leaned on the credit (D4).
+            admits_without_credit: matches!(
+                check_account_limits_with_grp_node_charge(
+                    job,
+                    &limits,
+                    running_count,
+                    submitted_count,
+                    &account_running_tres,
+                    job.spec.num_nodes as u64,
                 ),
-            })
-        }
+                AccountCheckResult::Allowed
+            ),
+            charge,
+        }),
         AccountCheckResult::Blocked(reason) => Err(reason),
+    }
+}
+
+/// The job reshaped per request it could run with, in order, each limited to the requested
+/// partitions admitting it with that request. A job that names no partition is limited to
+/// the defaults it would be placed in; one that no requested partition admits keeps its list.
+fn quota_probes(job: &Job, partitions: &[Partition]) -> Vec<Job> {
+    let requested =
+        spur_core::partition::matched_partitions(job.spec.partition.as_deref(), partitions);
+    let unnamed = requested_partition_names(job.spec.partition.as_deref())
+        .next()
+        .is_none();
+    let admitting: Vec<&Partition> = requested
+        .into_iter()
+        .filter(|p| p.admits(&job.spec))
+        .collect();
+    let narrows = !admitting.is_empty();
+    let candidates = if narrows {
+        admitting
+    } else {
+        spur_sched::partition_cap::candidate_partitions(job, partitions)
+    };
+    candidate_requests(&job.spec, candidates)
+        .into_iter()
+        .map(|request| {
+            let mut probe = job.clone();
+            probe.spec = request.spec;
+            if narrows || (unnamed && !request.partitions.is_empty()) {
+                probe.spec.partition = Some(request.partitions.join(","));
+            }
+            probe
+        })
+        .collect()
+}
+
+/// The association and QOS gates' verdict on one request a job could run with.
+enum QuotaVerdict {
+    Admitted {
+        account: GateAdmitted,
+        partition_qos: PartitionQosAdmitted,
+        qos: GateAdmitted,
+    },
+    AccountBlocked(spur_core::job::PendingReason),
+    PartitionQosBlocked(spur_core::job::PendingReason),
+    QosBlocked {
+        account: GateAdmitted,
+        partition_qos: PartitionQosAdmitted,
+        blocked: QosBlocked,
+    },
+}
+
+impl QuotaVerdict {
+    fn block_reason(&self) -> Option<spur_core::job::PendingReason> {
+        match self {
+            Self::Admitted { .. } => None,
+            Self::AccountBlocked(reason) | Self::PartitionQosBlocked(reason) => {
+                Some(reason.clone())
+            }
+            Self::QosBlocked { blocked, .. } => Some(blocked.reason.clone()),
+        }
+    }
+
+    /// Over its QOS group node cap and nothing else, with no packing credit
+    /// needed from the account or a partition QOS, so it may borrow idle capacity.
+    fn only_grp_node_blocked(&self) -> bool {
+        matches!(
+            self,
+            Self::QosBlocked { account, partition_qos, blocked }
+                if blocked.grp_node_sole_blocker
+                    && account.admits_without_credit
+                    && partition_qos.admits_without_credit()
+        )
+    }
+}
+
+/// A successful partition-QOS admission.
+#[derive(Debug, Default)]
+struct PartitionQosAdmitted {
+    /// The candidate partitions whose QOS admits the job; `None` when all of them do.
+    partitions: Option<Vec<String>>,
+    /// Each admitting partition QOS's admission, by QOS name.
+    by_qos: HashMap<String, GateAdmitted>,
+}
+
+impl PartitionQosAdmitted {
+    /// Whether every partition QOS would admit the job with no packing credit.
+    /// Only idle-fill reads this, as it does for the account.
+    fn admits_without_credit(&self) -> bool {
+        self.by_qos
+            .values()
+            .all(|admitted| admitted.admits_without_credit)
+    }
+
+    /// `job`'s partitions, less those whose QOS refused it.
+    fn partition_of(&self, job: &Job) -> Option<String> {
+        match &self.partitions {
+            Some(admitted) => Some(admitted.join(",")),
+            None => job.spec.partition.clone(),
+        }
+    }
+}
+
+/// A pass's partition QOSes. Their usage, in the [`QuotaLedger`], is counted over
+/// every job charged to a partition carrying the QOS, whatever its account or job
+/// QOS, so one user's footprint adds up across accounts.
+#[derive(Default)]
+struct PartitionQosView {
+    /// Partition name to its QOS name and record; `None` when no such QOS is defined.
+    by_partition: HashMap<String, (String, Option<Qos>)>,
+    /// Where a job that names no partition is placed, so it is gated there too.
+    defaults: Vec<String>,
+    /// An undefined partition QOS holds the partition's jobs rather than lifting the cap.
+    unknown_blocks: bool,
+}
+
+impl PartitionQosView {
+    fn build(partitions: &[Partition], qos_cache: &QosCache, unknown_blocks: bool) -> Self {
+        let by_partition: HashMap<String, (String, Option<Qos>)> = partitions
+            .iter()
+            .filter_map(|p| {
+                let name = p.qos.as_deref().filter(|q| !q.is_empty())?;
+                Some((p.name.clone(), (name.to_string(), qos_cache.get(name))))
+            })
+            .collect();
+        if by_partition.is_empty() {
+            return Self::default();
+        }
+        Self {
+            by_partition,
+            defaults: partitions
+                .iter()
+                .filter(|p| p.is_default)
+                .map(|p| p.name.clone())
+                .collect(),
+            unknown_blocks,
+        }
+    }
+
+    /// The partitions `job` may be placed in: the ones it requested, or the
+    /// defaults when it requested none, as the placer resolves them.
+    fn candidate_names(&self, job: &Job) -> Vec<String> {
+        let requested: Vec<String> = requested_partition_names(job.spec.partition.as_deref())
+            .map(str::to_string)
+            .collect();
+        if requested.is_empty() {
+            return self.defaults.clone();
+        }
+        requested
+    }
+
+    /// The partitions whose QOS admits `job`, with what each QOS charges it, counting
+    /// the room `held` for evictions in flight; `Err` with the first refusal when none
+    /// admits it. A job placed `On` its nodes is checked in the partition it got, and
+    /// in none if it got none, as it is charged.
+    fn admit(
+        &self,
+        job: &Job,
+        ledger: &QuotaLedger,
+        placement: Placement<'_>,
+        held: &EvictionHolds,
+    ) -> Result<PartitionQosAdmitted, spur_core::job::PendingReason> {
+        let mut admission = PartitionQosAdmitted::default();
+        if self.by_partition.is_empty() {
+            return Ok(admission);
+        }
+        let candidates = match placement {
+            Placement::On {
+                partition: Some(partition),
+                ..
+            } => vec![partition.to_string()],
+            Placement::On {
+                partition: None, ..
+            } => return Ok(admission),
+            Placement::Packing(_) => self.candidate_names(job),
+        };
+        let mut admitted = Vec::new();
+        let mut refusal = None;
+        for name in candidates {
+            match self.check(job, &name, ledger, placement, held) {
+                Ok(charge) => {
+                    if let Some((qos, charge)) = charge {
+                        admission.by_qos.entry(qos).or_insert(charge);
+                    }
+                    admitted.push(name);
+                }
+                Err(reason) => {
+                    refusal.get_or_insert(reason);
+                }
+            }
+        }
+        if let Some(reason) = refusal {
+            if admitted.is_empty() {
+                return Err(reason);
+            }
+            admission.partitions = Some(admitted);
+        }
+        Ok(admission)
+    }
+
+    /// `Ok(None)` when `partition` carries no QOS to charge.
+    fn check(
+        &self,
+        job: &Job,
+        partition: &str,
+        ledger: &QuotaLedger,
+        placement: Placement<'_>,
+        held: &EvictionHolds,
+    ) -> Result<Option<(String, GateAdmitted)>, spur_core::job::PendingReason> {
+        let Some((name, qos)) = self.by_partition.get(partition) else {
+            return Ok(None);
+        };
+        let Some(qos) = qos else {
+            if self.unknown_blocks {
+                return Err(spur_core::job::PendingReason::InvalidQOS);
+            }
+            return Ok(None);
+        };
+        let user = &job.spec.user;
+        let usage = ledger.partition_qos(name, user);
+        let key = (user.clone(), name.clone());
+        let mut user_tres = usage.user_running_tres();
+        let mut grp = usage.scope_running_tres();
+        let user_jobs = usage.user_running_jobs()
+            + held
+                .partition_qos_user_count
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+        if let Some(t) = held.partition_qos_user_tres.get(&key) {
+            user_tres.add(t);
+        }
+        if let Some(t) = held.partition_qos_grp.get(name) {
+            grp.add(t);
+        }
+        // Submit counts are not tracked per partition, so MaxSubmitJobsPU is not applied here.
+        let mut enforced = qos.clone();
+        enforced.limits.max_submit_jobs_per_user = None;
+
+        let charge = grp_node_charge(
+            job,
+            enforced.limits.grp_tres.as_ref(),
+            &usage,
+            held.partition_qos_claimed_nodes.get(name),
+            placement,
+        );
+        let check = |grp_node_charge| {
+            check_qos_limits_with_grp_node_charge(
+                job,
+                &enforced,
+                user_jobs,
+                0,
+                &user_tres,
+                &grp,
+                None,
+                grp_node_charge,
+            )
+        };
+        if let QosCheckResult::Blocked(reason) = check(charge.nodes) {
+            return Err(reason);
+        }
+        let admits_without_credit = charge.credited.is_empty()
+            || matches!(check(job.spec.num_nodes as u64), QosCheckResult::Allowed);
+        Ok(Some((
+            name.clone(),
+            GateAdmitted {
+                charge,
+                admits_without_credit,
+            },
+        )))
+    }
+
+    /// The distinct partition QOSes `job` is charged against if it runs.
+    fn qos_names(&self, job: &Job) -> BTreeSet<String> {
+        self.candidate_names(job)
+            .iter()
+            .filter_map(|p| self.qos_of(p).map(str::to_string))
+            .collect()
+    }
+
+    /// The QOS a job running in `partition` is charged to.
+    fn qos_of(&self, partition: &str) -> Option<&str> {
+        self.by_partition
+            .get(partition)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The QOS a run of `job` is charged to: that of the partition
+    /// [`charged_partition`](crate::scheduler_loop::charged_partition) gives it.
+    fn charged_qos(&self, job: &Job, partitions: &[Partition]) -> Option<&str> {
+        self.qos_of(&crate::scheduler_loop::charged_partition(job, partitions)?.name)
+    }
+}
+
+/// Run the association gate, the partition QOS gate, then the job QOS gate, on
+/// `job` as it stands. The partition QOS goes before the job QOS so a job lent idle
+/// capacity has already cleared it.
+#[allow(clippy::too_many_arguments)]
+fn quota_gate(
+    job: &Job,
+    qos: &Qos,
+    partition_qos: &PartitionQosView,
+    assoc_cache: &AssociationCache,
+    ledger: &QuotaLedger,
+    placement: Placement<'_>,
+    held: &EvictionHolds,
+    consumed_wall_minutes: Option<u64>,
+) -> QuotaVerdict {
+    let account = match account_block_with(job, assoc_cache, ledger, placement, held) {
+        Ok(account) => account,
+        Err(reason) => return QuotaVerdict::AccountBlocked(reason),
+    };
+    let partition_qos = match partition_qos.admit(job, ledger, placement, held) {
+        Ok(admitted) => admitted,
+        Err(reason) => return QuotaVerdict::PartitionQosBlocked(reason),
+    };
+    // The job QOS sees only the partitions the job may still run in.
+    let narrowed = partition_qos.partitions.is_some().then(|| {
+        let mut narrowed = job.clone();
+        narrowed.spec.partition = partition_qos.partition_of(job);
+        narrowed
+    });
+    let job = narrowed.as_ref().unwrap_or(job);
+    match qos_block_with(job, qos, ledger, placement, held, consumed_wall_minutes) {
+        Ok(qos) => QuotaVerdict::Admitted {
+            account,
+            partition_qos,
+            qos,
+        },
+        Err(blocked) => QuotaVerdict::QosBlocked {
+            account,
+            partition_qos,
+            blocked,
+        },
+    }
+}
+
+/// What the gates admitted of a job's requests: the max of each TRES and grp-node charge
+/// among them, covering whichever partition placement picks. Nothing is charged until
+/// the job starts.
+#[derive(Default)]
+struct QuotaClaim {
+    tres: TresRecord,
+    qos_charge: u64,
+    account_charge: u64,
+    /// Group node charge per partition QOS.
+    partition_qos_charges: HashMap<String, u64>,
+    partitions: Vec<String>,
+    qos_credit: PackingCredit,
+    account_credit: PackingCredit,
+    partition_qos_credit: HashMap<String, PackingCredit>,
+}
+
+/// The occupied nodes a scope credited a job for packing onto, and whether some
+/// admitted request of the job fits the scope's limits only with that credit.
+#[derive(Default)]
+struct PackingCredit {
+    nodes: HashSet<String>,
+    needed: bool,
+}
+
+impl PackingCredit {
+    fn add(&mut self, admitted: &GateAdmitted) {
+        self.nodes.extend(admitted.charge.credited.iter().cloned());
+        self.needed |= !admitted.admits_without_credit;
+    }
+}
+
+impl QuotaClaim {
+    /// `None` when the gates refused every request.
+    fn of_admitted(outcomes: &[(Job, QuotaVerdict)]) -> Option<Self> {
+        let mut claim: Option<Self> = None;
+        for (probe, verdict) in outcomes {
+            let QuotaVerdict::Admitted {
+                account,
+                partition_qos,
+                qos,
+            } = verdict
+            else {
+                continue;
+            };
+            claim
+                .get_or_insert_with(Self::default)
+                .add(probe, qos, account, partition_qos);
+        }
+        claim
+    }
+
+    fn add(
+        &mut self,
+        probe: &Job,
+        qos: &GateAdmitted,
+        account: &GateAdmitted,
+        partition_qos: &PartitionQosAdmitted,
+    ) {
+        let tres = job_tres(probe);
+        for kind in tres.types() {
+            self.tres.set(kind, self.tres.get(kind).max(tres.get(kind)));
+        }
+        self.qos_charge = self.qos_charge.max(qos.charge.nodes);
+        self.account_charge = self.account_charge.max(account.charge.nodes);
+        for (name, admitted) in &partition_qos.by_qos {
+            let charge = self.partition_qos_charges.entry(name.clone()).or_insert(0);
+            *charge = (*charge).max(admitted.charge.nodes);
+            self.partition_qos_credit
+                .entry(name.clone())
+                .or_default()
+                .add(admitted);
+        }
+        match &partition_qos.partitions {
+            Some(admitted) => self.partitions.extend(admitted.iter().cloned()),
+            None => self.partitions.extend(
+                requested_partition_names(probe.spec.partition.as_deref()).map(str::to_string),
+            ),
+        }
+        self.qos_credit.add(qos);
+        self.account_credit.add(account);
+    }
+
+    /// Restrict the job to the partitions whose request was admitted.
+    fn narrow(&self, job: &mut Job) {
+        if !self.partitions.is_empty() {
+            job.spec.partition = Some(self.partitions.join(","));
+        }
+    }
+}
+
+/// Occupied nodes already hinted to a job in a pass, per QOS, account and partition QOS.
+/// A node's spare room may fit only one more job, and a hint covering all of a job's nodes
+/// pins it there, so a later job in the scope gets that node only if it needs the credit.
+#[derive(Default)]
+struct PackingHints {
+    qos: HashMap<String, HashSet<String>>,
+    accounts: HashMap<String, HashSet<String>>,
+    partition_qos: HashMap<String, HashSet<String>>,
+}
+
+impl PackingHints {
+    /// Adds to `job.preferred_nodes` each scope's credited nodes: all of them if the
+    /// job needs that scope's credit, else those no earlier job in the scope was
+    /// hinted to. Then records all of the job's hints in each of its scopes.
+    fn hint(
+        &mut self,
+        job: &mut Job,
+        qos_credit: PackingCredit,
+        account_credit: PackingCredit,
+        partition_qos_credit: HashMap<String, PackingCredit>,
+    ) {
+        let qos = job.spec.qos.clone().filter(|q| !q.is_empty());
+        let account = account_of(job).map(str::to_owned);
+        let credited = [
+            (&self.qos, qos.as_deref(), &qos_credit),
+            (&self.accounts, account.as_deref(), &account_credit),
+        ]
+        .into_iter()
+        .chain(
+            partition_qos_credit
+                .iter()
+                .map(|(name, credit)| (&self.partition_qos, Some(name.as_str()), credit)),
+        );
+        let mut hinted = Vec::new();
+        for (scopes, scope, credit) in credited {
+            let taken = scope.and_then(|s| scopes.get(s));
+            hinted.extend(
+                credit
+                    .nodes
+                    .iter()
+                    .filter(|n| credit.needed || !taken.is_some_and(|t| t.contains(*n)))
+                    .cloned(),
+            );
+        }
+        job.preferred_nodes.extend(hinted);
+        let hold = |scopes: &mut HashMap<String, HashSet<String>>, scope: String| {
+            scopes
+                .entry(scope)
+                .or_default()
+                .extend(job.preferred_nodes.iter().cloned());
+        };
+        if let Some(qos) = qos {
+            hold(&mut self.qos, qos);
+        }
+        if let Some(account) = account {
+            hold(&mut self.accounts, account);
+        }
+        for name in partition_qos_credit.into_keys() {
+            hold(&mut self.partition_qos, name);
+        }
     }
 }
 
@@ -10535,7 +13002,7 @@ fn partition_block(job: &Job, partitions: &[Partition]) -> Option<spur_core::job
             continue;
         }
         has_up_partition = true;
-        match partition_limit_block(job, part) {
+        match part.limit_block(&job.spec) {
             None => return None,
             Some(reason) => {
                 block_reason.get_or_insert(reason);
@@ -10550,119 +13017,166 @@ fn partition_block(job: &Job, partitions: &[Partition]) -> Option<spur_core::job
     })
 }
 
-/// Reject a user-requested wall-time exceeding a requested partition's `MaxTime`,
-/// per `EnforcePartLimits` (`All` = all must fit, `Any` = at least one).
+/// Reject an over-`MaxTime` request per `EnforcePartLimits`, the only limit a job update
+/// can newly break. Every requested partition counts regardless of state (Slurm parity).
 fn validate_partition_time_limit(
     spec: &JobSpec,
     mode: EnforcePartLimits,
     partitions: &[Partition],
 ) -> Result<(), SubmitError> {
+    enforce_per_partition(spec, mode, partitions, |p| {
+        partition_time_violation(spec, p)
+    })
+}
+
+/// Reject at submit per `EnforcePartLimits` (`All`: any requested partition violated, `Any`:
+/// every one), weighing each partition's wall time and resource limits together. Load
+/// alone never rejects; it waits.
+fn validate_partition_limits(
+    spec: &JobSpec,
+    mode: EnforcePartLimits,
+    partitions: &[Partition],
+    check_time: bool,
+    nodes: &HashMap<String, Node>,
+    reservations: &[Reservation],
+) -> Result<(), SubmitError> {
+    let job = Job::new(0, spec.clone());
+    enforce_per_partition(spec, mode, partitions, |p| {
+        check_time
+            .then(|| partition_time_violation(spec, p))
+            .flatten()
+            .or_else(|| partition_resource_violation(&job, p, nodes, reservations))
+    })
+}
+
+fn enforce_per_partition(
+    spec: &JobSpec,
+    mode: EnforcePartLimits,
+    partitions: &[Partition],
+    violation: impl Fn(&Partition) -> Option<String>,
+) -> Result<(), SubmitError> {
     if mode == EnforcePartLimits::No {
         return Ok(());
     }
-    let Some(time_limit) = spec.time_limit.as_ref() else {
-        return Ok(());
-    };
-    let Some(partition_spec) = spec.partition.as_deref().filter(|p| !p.is_empty()) else {
-        return Ok(());
-    };
-
-    // Check every requested partition regardless of state (Slurm parity), so the
-    // outcome doesn't depend on transient Down/Drain. Existence checked upstream.
-    let requested = spur_core::partition::matched_partitions(Some(partition_spec), partitions);
+    let requested = spur_core::partition::matched_partitions(spec.partition.as_deref(), partitions);
     if requested.is_empty() {
         return Ok(());
     }
-
-    let allows = |part: &&Partition| partition_time_allows(part, Some(time_limit));
-    let satisfied = if mode == EnforcePartLimits::All {
-        requested.iter().all(allows)
-    } else {
-        requested.iter().any(allows)
+    let violations: Vec<String> = requested.iter().filter_map(|p| violation(p)).collect();
+    let rejected = match mode {
+        EnforcePartLimits::All => !violations.is_empty(),
+        _ => violations.len() == requested.len(),
     };
-    if satisfied {
-        return Ok(());
+    match violations.into_iter().next() {
+        Some(violation) if rejected => Err(SubmitError::invalid(violation)),
+        _ => Ok(()),
     }
+}
 
-    let offending = requested
-        .iter()
-        .find(|p| !allows(p))
-        .unwrap_or(&requested[0]);
-    let requested_str =
-        spur_core::config::format_time_seconds(Some(time_limit.num_seconds().max(0)));
-    let max_str = spur_core::config::format_time_seconds(
-        offending.max_time_minutes.map(|m| i64::from(m) * 60),
+/// Why the requested wall time exceeds `partition`'s `MaxTime`, if it does.
+fn partition_time_violation(spec: &JobSpec, partition: &Partition) -> Option<String> {
+    let time_limit = spec.time_limit.as_ref()?;
+    if partition.time_allows(Some(time_limit)) {
+        return None;
+    }
+    let requested = spur_core::config::format_time_seconds(Some(time_limit.num_seconds().max(0)));
+    let max = spur_core::config::format_time_seconds(
+        partition.max_time_minutes.map(|m| i64::from(m) * 60),
     );
-    Err(SubmitError::invalid(format!(
+    Some(format!(
         "Requested time limit is invalid (missing or exceeds some limit): \
-         {requested_str} exceeds MaxTime {max_str} of partition '{}'",
-        offending.name
-    )))
+         {requested} exceeds MaxTime {max} of partition '{}'",
+        partition.name
+    ))
 }
 
-/// True when a job's wall-time fits the partition's `MaxTime`. `None` `MaxTime`
-/// (UNLIMITED) or `None` time limit always fits. Compared at second precision so
-/// a request just over the cap is not truncated down to an allowed minute.
-fn partition_time_allows(part: &Partition, time_limit: Option<&chrono::Duration>) -> bool {
-    match (part.max_time_minutes, time_limit) {
-        (Some(max_mins), Some(tl)) => tl.num_seconds() <= i64::from(max_mins) * 60,
-        _ => true,
+/// Why `partition` could never run the job, regardless of current load.
+fn partition_resource_violation(
+    job: &Job,
+    partition: &Partition,
+    nodes: &HashMap<String, Node>,
+    reservations: &[Reservation],
+) -> Option<String> {
+    if let Some((requested, limit)) = partition.max_mem_per_node_exceeded(&job.spec) {
+        return Some(format!(
+            "Memory specification can not be satisfied: {requested}M per node exceeds \
+             max_mem_per_node {limit}M of partition '{}'",
+            partition.name
+        ));
+    }
+    let overshoots = partition_cap_never_fits(job, partition, nodes, reservations)?;
+    Some(cap_never_runs_desc(job, partition, &overshoots))
+}
+
+/// Partitions whose memory policy a submitted job may run under: requested ones its static
+/// limits fit, or all requested if none (so it pends on the partition limit, not a quota).
+fn submit_candidates<'a>(spec: &JobSpec, partitions: &'a [Partition]) -> Vec<&'a Partition> {
+    let requested = spur_core::partition::matched_partitions(spec.partition.as_deref(), partitions);
+    let fitting: Vec<&Partition> = requested
+        .iter()
+        .copied()
+        .filter(|p| p.limit_block(spec).is_none())
+        .collect();
+    if fitting.is_empty() {
+        requested
+    } else {
+        fitting
     }
 }
 
-/// The reason a partition cannot ever schedule this job (static limits), or
-/// `None` if it can. Node-count violations report `PartitionConfig`; wall-time
-/// violations report the more specific `PartitionTimeLimit` (Slurm parity).
-fn partition_limit_block(job: &Job, part: &Partition) -> Option<spur_core::job::PendingReason> {
-    use spur_core::job::PendingReason;
-    if let Some(max) = part.max_nodes {
-        if job.spec.num_nodes > max {
-            return Some(PendingReason::PartitionConfig);
-        }
-    }
-    if part.min_nodes > 0 && job.spec.num_nodes < part.min_nodes {
-        return Some(PendingReason::PartitionConfig);
-    }
-    if !partition_time_allows(part, job.spec.time_limit.as_ref()) {
-        return Some(PendingReason::PartitionTimeLimit);
-    }
-    None
-}
-
-/// Running-TRES accumulation with the distinct-node rule applied once at the
-/// end. Node TRES is the count of distinct nodes occupied (union of
-/// `allocated_nodes`), not summed `num_nodes` — a node packed by two jobs counts
+/// Running-TRES accumulation with the distinct-node rule applied when read.
+/// Node TRES is the count of distinct nodes occupied (union of the nodes each job
+/// still holds), not summed `num_nodes` — a node packed by two jobs counts
 /// once; CPU/Memory/GPU stay additive. A running job without recorded placement
 /// falls back to its requested `num_nodes` so the limit is never under-counted.
 ///
-/// Shared by `sum_running_tres` and the per-scope/per-user aggregation in
-/// `scope_usage` so a running job's footprint is counted identically whether it
-/// feeds a group total or a single user's, and the distinct-node union is taken
-/// per aggregate rather than summed across jobs.
-#[derive(Default)]
-struct RunningTresAccumulator<'a> {
+/// Shared by the `QuotaLedger` the admission gates read and the per-scope/per-user
+/// aggregation in `scope_usage` so a running job's footprint is counted identically
+/// whether it feeds a group total or a single user's, and the distinct-node union is
+/// taken per aggregate rather than summed across jobs. It owns its node names, so
+/// a ledger built from it outlives the read of the job table and can take starts.
+#[derive(Clone, Default)]
+struct RunningTresAccumulator {
     tres: TresRecord,
-    distinct_nodes: HashSet<&'a str>,
+    distinct_nodes: HashSet<String>,
     unplaced_nodes: u64,
 }
 
-impl<'a> RunningTresAccumulator<'a> {
-    fn add(&mut self, job: &'a Job) {
-        self.tres.add(&job_tres(job));
+impl RunningTresAccumulator {
+    fn add(&mut self, job: &Job) {
         if job.allocated_nodes.is_empty() {
             self.unplaced_nodes += job.spec.num_nodes as u64;
-        } else {
-            self.distinct_nodes
-                .extend(job.allocated_nodes.iter().map(String::as_str));
+        }
+        self.add_on(job, job.held_node_names());
+    }
+
+    /// Adds `job` as running on `nodes`. An empty `nodes` counts its TRES but no
+    /// node, as for a borrowed start in the QOS whose node cap it runs outside of.
+    fn add_on<N: AsRef<str>>(&mut self, job: &Job, nodes: impl IntoIterator<Item = N>) {
+        self.tres.add(&job_tres(job));
+        for node in nodes {
+            let node = node.as_ref();
+            if !self.distinct_nodes.contains(node) {
+                self.distinct_nodes.insert(node.to_owned());
+            }
         }
     }
 
-    fn finish(mut self) -> TresRecord {
-        self.tres.set(
+    fn nodes(&self) -> impl Iterator<Item = &str> {
+        self.distinct_nodes.iter().map(String::as_str)
+    }
+
+    fn occupies(&self, node: &str) -> bool {
+        self.distinct_nodes.contains(node)
+    }
+
+    fn tres(&self) -> TresRecord {
+        let mut tres = self.tres.clone();
+        tres.set(
             TresType::Node,
             self.distinct_nodes.len() as u64 + self.unplaced_nodes,
         );
-        self.tres
+        tres
     }
 }
 
@@ -10683,6 +13197,7 @@ fn running_array_counts(jobs: &HashMap<JobId, Job>) -> HashMap<JobId, u32> {
         })
 }
 
+#[cfg(test)]
 fn sum_running_tres(jobs: &HashMap<JobId, Job>, pred: impl Fn(&Job) -> bool) -> TresRecord {
     let mut acc = RunningTresAccumulator::default();
     for j in jobs.values() {
@@ -10690,7 +13205,7 @@ fn sum_running_tres(jobs: &HashMap<JobId, Job>, pred: impl Fn(&Job) -> bool) -> 
             acc.add(j);
         }
     }
-    acc.finish()
+    acc.tres()
 }
 
 /// The limits-versus-usage snapshot behind `scontrol show assoc_mgr`. Usage is
@@ -10747,10 +13262,10 @@ fn queued_scopes(
 /// `running_tres` is deduped per user, so a node two of this user's jobs share
 /// counts once — the same distinct-node rule the group total uses.
 #[derive(Default)]
-struct UserAgg<'a> {
+struct UserAgg {
     running_jobs: u32,
     submitted_jobs: u32,
-    running_tres: RunningTresAccumulator<'a>,
+    running_tres: RunningTresAccumulator,
 }
 
 /// One scope's consumption from the job table, with an entry per user holding
@@ -10813,14 +13328,14 @@ fn scope_usage(
         scope: scope.to_owned(),
         grp_running_jobs,
         grp_submitted_jobs,
-        grp_running_tres: grp_tres.finish(),
+        grp_running_tres: grp_tres.tres(),
         users: per_user
             .into_iter()
             .map(|(user, agg)| UserLimitUsage {
                 user: user.to_owned(),
                 running_jobs: agg.running_jobs,
                 submitted_jobs: agg.submitted_jobs,
-                running_tres: agg.running_tres.finish(),
+                running_tres: agg.running_tres.tres(),
                 caps: caps_for(user),
             })
             .collect(),
@@ -10834,7 +13349,7 @@ fn scope_usage(
 fn occupied_nodes(jobs: &HashMap<JobId, Job>, pred: impl Fn(&Job) -> bool) -> HashSet<String> {
     jobs.values()
         .filter(|j| j.occupies_resources() && pred(j))
-        .flat_map(|j| j.allocated_nodes.iter().cloned())
+        .flat_map(|j| j.held_node_names().map(str::to_string))
         .collect()
 }
 
@@ -10846,14 +13361,10 @@ fn occupied_nodes(jobs: &HashMap<JobId, Job>, pred: impl Fn(&Job) -> bool) -> Ha
 /// already-occupied nodes needs 0 new nodes.
 ///
 /// Uses `NodePlacement::new_ignoring_preferred_nodes`, not `NodePlacement::new`:
-/// this is called once for the account gate and once for the QOS gate on the
-/// SAME job, and the first gate to run may already have written its own
-/// credited nodes into `job.preferred_nodes` before the second one runs. If
-/// this function's own placement view honored that field, the first gate's
-/// credit would leak in as a spurious nodelist restriction on the second
-/// gate's independent reuse computation — incorrectly narrowing (or, if the
-/// first gate's credit alone already covered `num_nodes`, entirely excluding)
-/// nodes the second gate's own dimension legitimately occupies.
+/// the account gate and the QOS gate each credit the SAME job independently, and
+/// a hint the job already carries would otherwise act as a nodelist restriction
+/// on that computation — narrowing (or, if the hint alone covered `num_nodes`,
+/// entirely excluding) nodes the gate's own scope legitimately occupies.
 ///
 /// A candidate must also be genuinely schedulable (`Node::is_schedulable`)
 /// and not claimed by the managed k0s cluster (`Node::is_k0s_reserved`) to be
@@ -10873,20 +13384,16 @@ fn occupied_nodes(jobs: &HashMap<JobId, Job>, pred: impl Fn(&Job) -> bool) -> Ha
 /// again, so this can't wedge a job indefinitely). Exclusive jobs never reuse
 /// an already-occupied node, since they require the whole node to themselves.
 ///
-/// Known soft-cap limitation: when a job only partially reuses (charge > 0),
-/// its `preferred_nodes` bias is additive, not restrictive (see
-/// `NodePlacement`), so backfill is free to place its remaining new node(s)
-/// anywhere. If the specific occupied node credited here becomes unavailable
-/// between this admission check and actual placement — e.g. claimed by a job
-/// admitted in a later pass — the job can end up needing one more genuinely
-/// new distinct node than it was charged for. `qos_claimed_nodes`/
-/// `account_claimed_nodes` on `PassReservations` close this gap within a
-/// single pass; across passes it remains a best-effort accounting, bounded
-/// in practice by real placement being the final authority on node choice.
-fn new_distinct_nodes_needed(
+/// The credit is an estimate for classification and the packing hint. A job is
+/// charged at start on the nodes it actually got, so if it lands on a fresh node
+/// instead, a wrong credit can delay it but never take its scope over the cap.
+///
+/// Only nodes with cap room in one of the job's partitions are credited: a credit covering
+/// `num_nodes` becomes a hard nodelist and would strand the job on a full-cap node.
+fn new_distinct_nodes_needed<'o>(
     job: &Job,
-    occupied: &HashSet<String>,
-    nodes: &HashMap<String, Node>,
+    occupied: impl IntoIterator<Item = &'o str>,
+    reuse: &ReuseView<'_>,
 ) -> (u64, HashSet<String>) {
     if job.spec.exclusive {
         return (job.spec.num_nodes as u64, HashSet::new());
@@ -10894,18 +13401,20 @@ fn new_distinct_nodes_needed(
     let placement = spur_sched::node_match::NodePlacement::new_ignoring_preferred_nodes(job);
     let required = spur_sched::backfill::job_resource_request(job);
     let reusable: HashSet<String> = occupied
-        .iter()
+        .into_iter()
         .filter(|name| {
-            nodes.get(*name).is_some_and(|node| {
+            reuse.nodes.get(*name).is_some_and(|node| {
                 placement.allows_name(&node.name)
                     && placement.in_partition(node)
                     && placement.has_features(node)
                     && node.is_schedulable()
                     && !node.is_k0s_reserved()
+                    && !reuse.filled.contains(&node.name)
                     && node.can_satisfy_request(&required)
+                    && reuse.cap_has_room(job, node)
             })
         })
-        .cloned()
+        .map(str::to_owned)
         .collect();
     let reusable_count = reusable.len() as u32;
     let charge = job
@@ -10915,15 +13424,51 @@ fn new_distinct_nodes_needed(
     (charge, reusable)
 }
 
+/// What the grp-node gates consult to decide whether a node a group already
+/// occupies could take a pending job right now.
+struct ReuseView<'a> {
+    nodes: &'a HashMap<String, Node>,
+    partitions: &'a [Partition],
+    cap_usage: &'a CapUsage,
+    /// Nodes a start landed on earlier in the pass. `nodes` doesn't show what
+    /// that start took, so none of their room is credited.
+    filled: &'a HashSet<String>,
+}
+
+/// Partition -> node -> what its jobs hold there now, as backfill sees it.
+type CapUsage = HashMap<String, HashMap<String, spur_sched::partition_cap::TresCharge>>;
+
+impl<'a> ReuseView<'a> {
+    #[cfg(test)]
+    fn uncapped(nodes: &'a HashMap<String, Node>) -> Self {
+        static NONE: std::sync::LazyLock<CapUsage> = std::sync::LazyLock::new(HashMap::new);
+        static UNFILLED: std::sync::LazyLock<HashSet<String>> =
+            std::sync::LazyLock::new(HashSet::new);
+        Self {
+            nodes,
+            partitions: &[],
+            cap_usage: &NONE,
+            filled: &UNFILLED,
+        }
+    }
+
+    fn cap_has_room(&self, job: &Job, node: &Node) -> bool {
+        spur_sched::partition_cap::cap_admits_on(job, self.partitions, node, |partition| {
+            self.cap_usage
+                .get(&partition.name)
+                .and_then(|by_node| by_node.get(&node.name))
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+}
+
 /// The TRES a single job occupies (its scheduling footprint). Shared by the
 /// running-usage sum and the same-pass reservation accounting so both count a
 /// job's CPU/node/mem/GPU footprint identically.
 fn job_tres(job: &Job) -> TresRecord {
     let mut tres = TresRecord::new();
-    tres.set(
-        TresType::Cpu,
-        (job.spec.num_tasks * job.spec.cpus_per_task) as u64,
-    );
+    tres.set(TresType::Cpu, job.spec.total_cpus());
     tres.set(TresType::Node, job.spec.num_nodes as u64);
     tres.set(
         TresType::Memory,
@@ -10933,21 +13478,14 @@ fn job_tres(job: &Job) -> TresRecord {
     tres
 }
 
-/// Headroom claimed by jobs already kept earlier in a single `pending_jobs()`
-/// pass, folded into the running aggregates so aggregate QOS/account caps
-/// (`grp_tres`, per-user TRES, per-user running-job counts) can't be
-/// over-subscribed within one pass — the same guarantee licenses and
-/// burst-buffer capacity already get via priority-ordered reservation.
+/// The room held for preemptors whose evictions are in flight, added to the running
+/// aggregates the QOS, account and partition QOS gates check, so no other job takes
+/// what an eviction frees before its preemptor starts.
 ///
-/// `{qos,account}_claimed_nodes` track which already-occupied nodes were
-/// credited toward a kept job's grp-node charge this pass, so a later
-/// candidate can't independently claim the same node's spare capacity too —
-/// only one job can actually land on it. Without this, two same-pass
-/// candidates can both compute a reuse credit for one node, both get
-/// admitted, and the grp-node cap is exceeded once real placement resolves
-/// which of them actually gets it.
-#[derive(Default)]
-struct PassReservations {
+/// `*_claimed_nodes` hold the occupied nodes each preemptor was hinted to pack onto:
+/// only one job can land on a node's spare capacity.
+#[derive(Clone, Default)]
+struct EvictionHolds {
     qos_grp: HashMap<String, TresRecord>,
     qos_user_tres: HashMap<(String, String), TresRecord>,
     qos_user_count: HashMap<(String, String), u32>,
@@ -10955,36 +13493,21 @@ struct PassReservations {
     account_grp: HashMap<String, TresRecord>,
     account_user_count: HashMap<(String, String), u32>,
     account_claimed_nodes: HashMap<String, HashSet<String>>,
+    partition_qos_grp: HashMap<String, TresRecord>,
+    partition_qos_user_tres: HashMap<(String, String), TresRecord>,
+    partition_qos_user_count: HashMap<(String, String), u32>,
+    partition_qos_claimed_nodes: HashMap<String, HashSet<String>>,
 }
 
-impl PassReservations {
-    /// Record that `job` (kept this pass) now occupies its footprint against the
-    /// QOS and account aggregates, so lower-priority jobs later in the pass see
-    /// the reduced headroom. `qos_node_charge`/`account_node_charge` are the
-    /// grp-node counts `qos_block_with`/`account_block_with` actually charged
-    /// this job (which may be less than its raw `num_nodes` when it packed onto
-    /// already-occupied nodes) — the grp aggregates' Node dimension reflects
-    /// that charge, not the raw request, so it stays consistent with what
-    /// admission actually granted. Per-user TRES keeps the raw node count,
-    /// since per-job/per-user caps always bound a job's own footprint.
-    ///
-    /// `qos_claimed_nodes`/`account_claimed_nodes` are both populated from the
-    /// job's full (possibly QOS-and-account-merged) `preferred_nodes`, not
-    /// just the calling dimension's own credited subset. This is
-    /// intentionally conservative: the node's spare capacity is a single
-    /// physical resource this job may consume regardless of which dimension
-    /// motivated crediting it, so ANY later same-pass candidate — QOS or
-    /// account — must treat it as spoken for. Splitting this per dimension
-    /// would let two same-pass candidates of different QOS/account both
-    /// claim the same shared node's same spare capacity as long as they
-    /// approached it from different dimensions, reopening the double-credit
-    /// gap this whole mechanism exists to close.
-    fn reserve(&mut self, job: &Job, qos_node_charge: u64, account_node_charge: u64) {
-        let tres = job_tres(job);
-        let user = job.spec.user.clone();
-        if let Some(qos) = job.spec.qos.as_ref().filter(|q| !q.is_empty()) {
-            let mut qos_grp_tres = tres.clone();
-            qos_grp_tres.set(TresType::Node, qos_node_charge);
+impl EvictionHolds {
+    /// Holds `eviction`'s footprint: group caps take its group node charges, per-user
+    /// TRES its raw node count. Every scope claims all its hinted nodes, since a node's
+    /// spare capacity is one resource whichever scope credited it.
+    fn hold(&mut self, eviction: &Eviction) {
+        let user = &eviction.user;
+        if let Some(qos) = &eviction.qos {
+            let mut qos_grp_tres = eviction.tres.clone();
+            qos_grp_tres.set(TresType::Node, eviction.qos_nodes);
             self.qos_grp
                 .entry(qos.clone())
                 .or_default()
@@ -10993,29 +13516,46 @@ impl PassReservations {
             self.qos_user_tres
                 .entry(key.clone())
                 .or_default()
-                .add(&tres);
+                .add(&eviction.tres);
             *self.qos_user_count.entry(key).or_insert(0) += 1;
             self.qos_claimed_nodes
                 .entry(qos.clone())
                 .or_default()
-                .extend(job.preferred_nodes.iter().cloned());
+                .extend(eviction.hinted.iter().cloned());
         }
-        if let Some(account) = job.spec.account.as_deref().filter(|a| !a.is_empty()) {
-            let account = account.to_string();
-            let mut account_grp_tres = tres.clone();
-            account_grp_tres.set(TresType::Node, account_node_charge);
+        if let Some(account) = &eviction.account {
+            let mut account_grp_tres = eviction.tres.clone();
+            account_grp_tres.set(TresType::Node, eviction.account_nodes);
             self.account_grp
                 .entry(account.clone())
                 .or_default()
                 .add(&account_grp_tres);
             *self
                 .account_user_count
-                .entry((user, account.clone()))
+                .entry((user.clone(), account.clone()))
                 .or_insert(0) += 1;
             self.account_claimed_nodes
-                .entry(account)
+                .entry(account.clone())
                 .or_default()
-                .extend(job.preferred_nodes.iter().cloned());
+                .extend(eviction.hinted.iter().cloned());
+        }
+        for (qos, nodes) in &eviction.partition_qos_nodes {
+            let mut grp_tres = eviction.tres.clone();
+            grp_tres.set(TresType::Node, *nodes);
+            self.partition_qos_grp
+                .entry(qos.clone())
+                .or_default()
+                .add(&grp_tres);
+            let key = (user.clone(), qos.clone());
+            self.partition_qos_user_tres
+                .entry(key.clone())
+                .or_default()
+                .add(&eviction.tres);
+            *self.partition_qos_user_count.entry(key).or_insert(0) += 1;
+            self.partition_qos_claimed_nodes
+                .entry(qos.clone())
+                .or_default()
+                .extend(eviction.hinted.iter().cloned());
         }
     }
 }
@@ -11082,6 +13622,25 @@ pub(crate) fn evaluate_registration(
     }
 }
 
+/// The heartbeat's blocked counts, for GPUs this node has: an unknown id
+/// would otherwise sit in the map until the next layout change.
+fn reported_blocked_cpus(
+    node: &Node,
+    blocked: &[spur_proto::proto::GpuBlockedCpus],
+) -> BTreeMap<u64, u32> {
+    blocked
+        .iter()
+        .filter(|b| {
+            b.cpus > 0
+                && node
+                    .total_resources
+                    .gpus()
+                    .any(|g| g.stable_id == b.stable_id)
+        })
+        .map(|b| (b.stable_id, b.cpus))
+        .collect()
+}
+
 /// Returns true if a node matches a partition's membership criteria.
 /// Match occurs if the node satisfies EITHER the hostlist OR the label selector.
 pub(crate) fn partition_matches_node(
@@ -11131,10 +13690,25 @@ pub(crate) fn node_config_matches(
     matches_names || matches_selector
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkDownPolicy {
     Allowed,
     Suppressed,
+    /// Only these stale nodes may be marked Down this pass.
+    Only(HashSet<String>),
+}
+
+/// The nodes one health pass would mark Down, and what the silent-node limit
+/// judges them against.
+#[derive(Debug)]
+pub(crate) struct StaleNodes {
+    pub(crate) names: Vec<String>,
+    /// Stale nodes that are Suspended, which the limit leaves out of its counts.
+    pub(crate) suspended: HashSet<String>,
+    /// Nodes a heartbeat timeout could move to Down, Suspended ones excluded.
+    pub(crate) watched: usize,
+    /// Watched nodes not yet stale that have already missed a heartbeat.
+    pub(crate) recently_silent: usize,
 }
 
 /// Withholds DOWN marking for `grace` after leadership is won: a non-leader
@@ -11175,6 +13749,13 @@ pub(crate) enum HealthAction {
     Recover {
         name: String,
         old_state: NodeState,
+    },
+    /// A returning node with no clean job report within the hold cap: drained
+    /// (admin-locked) with `reason` for an operator to resume, not recovered.
+    Drain {
+        name: String,
+        old_state: NodeState,
+        reason: String,
     },
 }
 
@@ -11227,6 +13808,168 @@ pub(crate) fn recovered_node_state(node: Option<&Node>) -> NodeState {
     recovered.state
 }
 
+/// Bounds on the silence past one heartbeat interval that counts as a missed
+/// beat. The floor is a compromise: a healthy beat can be later still (its RPC
+/// bound plus a retry), but a higher floor starts counting later at short
+/// timeouts. Past the ceiling a beat is plainly missed, however long the timeout.
+const MISSED_HEARTBEAT_MIN_SLACK_SECS: u64 = 5;
+const MISSED_HEARTBEAT_MAX_SLACK_SECS: u64 = 15;
+
+/// Seconds of silence after which a watched node that is not yet stale counts
+/// as having missed a heartbeat. Unless the ceiling applies, such a node goes
+/// stale within a tick, so a staggered mass failure trips the limit before an
+/// early node's second strike. With a timeout at or under the floor it never fires.
+pub(crate) fn missed_heartbeat_secs(timeout_secs: u64, health_tick: std::time::Duration) -> u64 {
+    let interval = spur_core::config::HEARTBEAT_INTERVAL_SECS;
+    timeout_secs.saturating_sub(health_tick.as_secs()).clamp(
+        interval + MISSED_HEARTBEAT_MIN_SLACK_SECS,
+        interval + MISSED_HEARTBEAT_MAX_SLACK_SECS,
+    )
+}
+
+/// Whether the silent-node limit watches this node: a heartbeat timeout could
+/// still move it to Down (a heartbeat is on record and it is not already Down
+/// or held in Drain), and it is not Suspended.
+fn is_watched(node: &Node) -> bool {
+    node.last_heartbeat.is_some()
+        && node.state != NodeState::Suspended
+        && node
+            .state
+            .transition(&NodeEvent::HeartbeatTimeout, node.admin_locked)
+            .is_some()
+}
+
+fn missed_a_heartbeat(node: &Node, now: DateTime<Utc>, after_secs: u64) -> bool {
+    let limit = chrono::Duration::seconds(after_secs as i64);
+    node.last_heartbeat.is_some_and(|hb| now - hb > limit)
+}
+
+pub(crate) fn stale_nodes_at(
+    nodes: &[&Node],
+    now: DateTime<Utc>,
+    timeout_secs: u64,
+    health_tick: std::time::Duration,
+) -> StaleNodes {
+    let names: Vec<String> = evaluate_node_health(nodes, now, timeout_secs)
+        .into_iter()
+        .filter_map(|action| match action {
+            HealthAction::MarkDown { name, .. } => Some(name),
+            // Only the hold pass adds Drain, after this.
+            HealthAction::Recover { .. } | HealthAction::Drain { .. } => None,
+        })
+        .collect();
+    let stale: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let is_stale = |node: &Node| stale.contains(node.name.as_str());
+    let suspended = nodes
+        .iter()
+        .filter(|node| node.state == NodeState::Suspended && is_stale(node))
+        .map(|node| node.name.clone())
+        .collect();
+    let watched: Vec<&Node> = nodes.iter().copied().filter(|n| is_watched(n)).collect();
+    let missed_after = missed_heartbeat_secs(timeout_secs, health_tick);
+    let recently_silent = watched
+        .iter()
+        .filter(|node| !is_stale(node) && missed_a_heartbeat(node, now, missed_after))
+        .count();
+    StaleNodes {
+        names,
+        suspended,
+        watched: watched.len(),
+        recently_silent,
+    }
+}
+
+const HOLD_CAP_SLACK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a node may report ended jobs before it is drained. A node still
+/// killing, cleaning up, or running an epilog gets that whole budget plus one
+/// heartbeat to carry its clean report.
+pub(crate) fn recovery_hold_cap(
+    heartbeat_timeout_secs: u64,
+    config: &spur_core::config::SlurmConfig,
+) -> std::time::Duration {
+    let budget = u64::from(config.complete_wait_floor_secs())
+        .saturating_add(spur_core::config::HEARTBEAT_INTERVAL_SECS);
+    std::time::Duration::from_secs(heartbeat_timeout_secs.max(budget))
+}
+
+/// What a node's latest heartbeat said about jobs the controller has ended. A
+/// node absent from the stale-report map reported clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NodeReport {
+    /// Still running jobs the controller ended or moved; these ids are reclaimed
+    /// and its recovery is held until it reports clean.
+    StaleJobs(Vec<u32>),
+    /// The heartbeat could not enumerate the node's jobs (a contended running-job
+    /// lock, or a registration before the first complete report), so a clean
+    /// recovery cannot be confirmed and recovery is held, same as stale jobs.
+    Unknown,
+}
+
+/// Withholds recovery from nodes that did not report clean, so nothing new lands
+/// beside jobs the reclaim cancel has not stopped. Past `cap` the node is drained
+/// instead, so a job that will not die does not keep it Down forever.
+pub(crate) fn withhold_recoveries(
+    actions: &mut Vec<HealthAction>,
+    reporting_stale: &HashMap<String, NodeReport>,
+    holds: &mut HashMap<String, std::time::Instant>,
+    cap: std::time::Duration,
+    now: std::time::Instant,
+) {
+    // A hold spans only consecutive passes that withhold a recovery; one that
+    // lapsed (silent, resumed, removed) starts afresh, not from its old start.
+    let previous = std::mem::take(holds);
+    for action in std::mem::take(actions) {
+        let HealthAction::Recover { name, old_state } = action else {
+            actions.push(action);
+            continue;
+        };
+        let Some(report) = reporting_stale.get(&name) else {
+            actions.push(HealthAction::Recover { name, old_state });
+            continue;
+        };
+        let started = previous.get(&name).copied();
+        let since = started.unwrap_or(now);
+        holds.insert(name.clone(), since);
+        let held_for = now.saturating_duration_since(since);
+        // Passes land on a fixed tick, so the one due exactly at the cap can run a
+        // hair early; the slack keeps the decision from slipping a whole pass.
+        if held_for + HOLD_CAP_SLACK < cap {
+            if started.is_none() {
+                info!(node = %name, report = ?report, cap_secs = cap.as_secs(), "holding node recovery until it reports a clean job list");
+            } else {
+                debug!(node = %name, report = ?report, "node recovery still held");
+            }
+            continue;
+        }
+        actions.push(HealthAction::Drain {
+            name,
+            old_state,
+            reason: drain_reason(report),
+        });
+    }
+}
+
+/// Job ids named in a `Kill task failed` reason, so `scontrol show node` stays readable.
+const DRAIN_REASON_MAX_JOB_IDS: usize = 5;
+
+pub(crate) fn drain_reason(report: &NodeReport) -> String {
+    let ids = match report {
+        NodeReport::StaleJobs(ids) => ids,
+        NodeReport::Unknown => return "Agent job list unavailable".to_string(),
+    };
+    let mut listed: Vec<String> = ids
+        .iter()
+        .take(DRAIN_REASON_MAX_JOB_IDS)
+        .map(u32::to_string)
+        .collect();
+    let more = ids.len().saturating_sub(DRAIN_REASON_MAX_JOB_IDS);
+    if more > 0 {
+        listed.push(format!("+{more} more"));
+    }
+    format!("Kill task failed (JobId={})", listed.join(","))
+}
+
 pub(crate) fn evaluate_node_health(
     nodes: &[&Node],
     now: DateTime<Utc>,
@@ -11265,6 +14008,55 @@ pub(crate) fn evaluate_node_health(
         }
     }
     actions
+}
+
+// Slurm runs a job that names a reservation but no partition in the
+// reservation's partition, but only for submitters the reservation admits.
+// Admission can be by account, so the default account must be applied first.
+fn apply_reservation_partition(spec: &mut JobSpec, reservations: &[Reservation]) {
+    if spec.partition.as_deref().is_some_and(|p| !p.is_empty()) {
+        return;
+    }
+    let Some(name) = spec.reservation.as_deref() else {
+        return;
+    };
+    if let Some(partition) = reservations
+        .iter()
+        .find(|r| r.name == name && r.allows_user(&spec.user, spec.account.as_deref()))
+        .and_then(|r| r.partition.clone())
+    {
+        spec.partition = Some(partition);
+    }
+}
+
+fn partition_in_use_by_reservation(partition: &str, reservation: &str) -> PartitionError {
+    PartitionError::invalid(format!(
+        "partition '{partition}' in use by reservation '{reservation}'"
+    ))
+}
+
+/// First reservation bound to `partition`, if any.
+fn reservation_bound_to(reservations: &[Reservation], partition: &str) -> Option<String> {
+    reservations
+        .iter()
+        .find(|r| r.partition.as_deref() == Some(partition))
+        .map(|r| r.name.clone())
+}
+
+/// Names of reservations bound to a partition that is not in `partitions`.
+fn reservations_with_missing_partition(
+    reservations: &[Reservation],
+    partitions: &[Partition],
+) -> Vec<String> {
+    reservations
+        .iter()
+        .filter(|r| {
+            r.partition
+                .as_deref()
+                .is_some_and(|bound| !partitions.iter().any(|p| p.name == bound))
+        })
+        .map(|r| r.name.clone())
+        .collect()
 }
 
 fn apply_default_partition(spec: &mut JobSpec, partitions: &[Partition]) {
@@ -11312,6 +14104,8 @@ fn partitions_for_defaulting<'a>(
 pub(crate) struct WallCaps {
     qos_minutes: Option<u32>,
     account_minutes: Option<u32>,
+    /// The smallest partition QOS `MaxWall` among the partitions the job may run in.
+    partition_qos_minutes: Option<u32>,
 }
 
 impl WallCaps {
@@ -11320,11 +14114,70 @@ impl WallCaps {
     }
 }
 
+/// Fills `--cpus-per-gpu` for a GPU job that set neither it nor `-c`, from the
+/// partition's default (if all agree) else the scheduler's; returns whether it filled a value.
+fn apply_default_cpu_per_gpu(
+    spec: &mut JobSpec,
+    partitions: &[Partition],
+    scheduler_default: Option<u32>,
+) -> bool {
+    if spec.cpus_per_gpu.is_some() || !spec.cpus_per_task_unset {
+        return false;
+    }
+    if matches!(
+        spur_core::gpu_request::resolve_gpu_demand(spec),
+        Ok(spur_core::gpu_request::GpuDemand::None) | Err(_)
+    ) {
+        return false;
+    }
+    let requested = partitions_for_defaulting(spec, partitions);
+    let first = requested.first().and_then(|p| p.def_cpu_per_gpu);
+    let agreed = first.filter(|_| requested.iter().all(|p| p.def_cpu_per_gpu == first));
+    spec.cpus_per_gpu = agreed.or(scheduler_default);
+    spec.cpus_per_gpu.is_some()
+}
+
+/// The CLI resolves option sources, so these fire only for a genuine double
+/// request or a REST/gRPC client that sets both.
+fn validate_per_gpu_options(spec: &JobSpec) -> Result<(), SubmitError> {
+    let memory_options = [
+        spec.memory_per_node_mb.is_some(),
+        spec.memory_per_cpu_mb.is_some(),
+        spec.memory_per_gpu_mb.is_some(),
+    ];
+    if memory_options.iter().filter(|set| **set).count() > 1 {
+        return Err(SubmitError::invalid(
+            "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive",
+        ));
+    }
+    if spec.cpus_per_gpu == Some(0) {
+        return Err(SubmitError::invalid("--cpus-per-gpu must be at least 1"));
+    }
+    if spec.cpus_per_gpu.is_some() && !spec.cpus_per_task_unset {
+        return Err(SubmitError::invalid(
+            "--cpus-per-gpu cannot be combined with --cpus-per-task (-c)",
+        ));
+    }
+    let has_gpus = !matches!(
+        spur_core::gpu_request::resolve_gpu_demand(spec),
+        Ok(spur_core::gpu_request::GpuDemand::None)
+    );
+    if spec.cpus_per_gpu.is_some() && !has_gpus {
+        return Err(SubmitError::invalid(
+            "--cpus-per-gpu requires a GPU request",
+        ));
+    }
+    if spec.memory_per_gpu_mb.is_some() && !has_gpus {
+        return Err(SubmitError::invalid("--mem-per-gpu requires a GPU request"));
+    }
+    Ok(())
+}
+
 /// Fill in a job's wall-time when none was requested. Each requested partition
 /// resolves to `DefaultTime`, else (only when `cluster_default_minutes > 0`) its
 /// `MaxTime`, else the cluster fallback. The smallest resulting limit is chosen
 /// so the default fits every requested partition; if any requested partition
-/// resolves to no bound the governing QOS's or account's `MaxWall` supplies the
+/// resolves to no bound the governing QOS's, account's or partition QOS's `MaxWall` supplies the
 /// limit instead, and a job with neither stays unbounded (unchanged upgrade
 /// behavior).
 fn apply_default_time_limit(
@@ -11370,15 +14223,16 @@ fn apply_default_time_limit(
     }
 }
 
-/// The per-job wall ceiling as a default. A job has to satisfy the QOS's and the
-/// account's `MaxWall` both, so the smaller of the two is the limit it is really
-/// held to. That value is then kept under the requested partitions' `MaxTime`,
+/// The per-job wall ceiling as a default. A job has to satisfy the QOS's, the
+/// account's and the partition QOS's `MaxWall` all, so the smallest is the limit it
+/// is really held to. That value is then kept under the requested partitions' `MaxTime`,
 /// above which the job would pend forever on a limit it never asked for — where
 /// today it simply runs unbounded.
 fn wall_cap_default(requested: &[&Partition], caps: WallCaps) -> Option<u32> {
     let cap = [
         WallCaps::usable(caps.qos_minutes),
         WallCaps::usable(caps.account_minutes),
+        WallCaps::usable(caps.partition_qos_minutes),
     ]
     .into_iter()
     .flatten()
@@ -11476,6 +14330,20 @@ fn validate_user_account(
             spec.user,
             valid_accounts.join(", ")
         ))),
+    }
+}
+
+/// A step's end state from its exit code, whether memory ran out under it,
+/// and whether the client gave up on it before it ran.
+fn step_end_state(exit_code: i32, oom_killed: bool, cancelled: bool) -> StepState {
+    if cancelled {
+        StepState::Cancelled
+    } else if oom_killed {
+        StepState::OutOfMemory
+    } else if exit_code == 0 {
+        StepState::Completed
+    } else {
+        StepState::Failed
     }
 }
 
@@ -11646,7 +14514,15 @@ pub(crate) mod gated {
         dir: &TempDir,
         config: SlurmConfig,
     ) -> (Arc<ClusterManager>, Arc<ApplyGate>) {
-        let mut cm = ClusterManager::new(config, dir.path()).unwrap();
+        cluster_with_config_path(dir, config, None).await
+    }
+
+    pub(crate) async fn cluster_with_config_path(
+        dir: &TempDir,
+        config: SlurmConfig,
+        path: Option<std::path::PathBuf>,
+    ) -> (Arc<ClusterManager>, Arc<ApplyGate>) {
+        let mut cm = ClusterManager::new_with_config_path(config, dir.path(), path).unwrap();
         cm.propose_timeout = std::time::Duration::from_millis(200);
         let cm = Arc::new(cm);
         let gate = Arc::new(ApplyGate::default());
@@ -11672,8 +14548,28 @@ pub(crate) mod gated {
     }
 }
 
+/// How long past retention a finished job waits for its preemption counts to reach accounting.
+const PREEMPTION_EXPORT_HOLD_SECS: i64 = 24 * 3600;
+
+#[derive(Default)]
+struct RetentionScan {
+    before: DateTime<Utc>,
+    evictable: Vec<JobId>,
+    unexported: usize,
+    held: Vec<DateTime<Utc>>,
+}
+
+fn preemption_checkpoint_saved(
+    accounted: &HashMap<JobId, (DateTime<Utc>, u128)>,
+    job: &Job,
+) -> bool {
+    let revision = job.preemption_usage.revision();
+    revision == 0 || accounted.get(&job.job_id) == Some(&(job.submit_time, revision))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use spur_core::device::Device;
     use std::sync::Arc;
 
     use super::*;
@@ -11682,6 +14578,11 @@ mod tests {
     use spur_core::resource::{ResourceAllocations, ResourceSet};
     use spur_metrics::job::JobMetricsSnapshot;
     use tempfile::TempDir;
+
+    mod limits_at_start;
+    mod node_inventory;
+    mod partition_limits;
+    mod partition_qos;
 
     #[test]
     fn submission_size_accepts_normal_script() {
@@ -11742,11 +14643,20 @@ mod tests {
                 allow_groups: Vec::new(),
                 deny_accounts: Vec::new(),
                 deny_qos: Vec::new(),
+                qos: None,
                 allow_qos: Vec::new(),
                 priority_tier: 1,
                 preempt_mode: String::new(),
                 preempt_exempt_time: None,
                 grace_time: None,
+                max_tres_per_node: Default::default(),
+                max_cpus_per_node: None,
+                max_mem_per_node: None,
+                max_mem_per_cpu: None,
+                def_mem_per_node: None,
+                def_mem_per_cpu: None,
+                def_mem_per_gpu: None,
+                def_cpu_per_gpu: None,
             }],
             nodes: Vec::new(),
             network: Default::default(),
@@ -11771,10 +14681,11 @@ mod tests {
             mpi: Default::default(),
             health: Default::default(),
             spurd: Default::default(),
+            salloc: Default::default(),
         }
     }
 
-    async fn test_cluster(dir: &TempDir) -> Arc<ClusterManager> {
+    pub(crate) async fn test_cluster(dir: &TempDir) -> Arc<ClusterManager> {
         test_cluster_with_config(dir, test_config()).await
     }
 
@@ -12182,6 +15093,55 @@ mod tests {
         assert_eq!(gpu(&cm), Some(0));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_keeps_a_runtime_partition_qos_unless_the_conf_sets_one() {
+        let dir = TempDir::new().unwrap();
+        let base = "cluster_name = \"test\"\n\n[[partitions]]\nname = \"gpu\"\nnodes = \"ALL\"\n";
+        let (cm, conf_path) = test_cluster_with_conf_file(&dir, base).await;
+        let gpu_qos = |cm: &Arc<ClusterManager>| {
+            cm.get_partitions()
+                .into_iter()
+                .find(|p| p.name == "gpu")
+                .unwrap()
+                .qos
+        };
+        cm.update_partition(
+            "gpu",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            PartitionLimitsUpdate::default(),
+            Some(Some("usercap".into())),
+        )
+        .unwrap();
+
+        cm.reconfigure().unwrap();
+        assert_eq!(gpu_qos(&cm).as_deref(), Some("usercap"));
+
+        std::fs::write(&conf_path, format!("{base}qos = \"teamcap\"\n")).unwrap();
+        cm.reconfigure().unwrap();
+        assert_eq!(gpu_qos(&cm).as_deref(), Some("teamcap"));
+
+        std::fs::write(&conf_path, format!("{base}qos = \"\"\n")).unwrap();
+        cm.reconfigure().unwrap();
+        assert_eq!(gpu_qos(&cm), None);
+    }
+
     #[tokio::test]
     async fn invalid_block_reload_preserves_config_and_partitions() {
         let dir = TempDir::new().unwrap();
@@ -12274,7 +15234,7 @@ nodes = "ALL"
                     memory_mb: 16000,
                     generation: 7,
                     fabric_binding_version: 1,
-                    gpus: vec![gpu],
+                    devices: vec![gpu],
                     ..Default::default()
                 },
                 "127.0.0.1".into(),
@@ -12328,7 +15288,7 @@ nodes = "ALL"
             let mut nodes = cm.nodes.write();
             let inventory = &mut nodes.get_mut("n0").unwrap().total_resources;
             inventory.generation = generation;
-            inventory.gpus[0].topology = Some(topology);
+            inventory.devices[0].topology = Some(topology);
         };
         set_own(observed("1", &["1"]), 9);
         assert!(placement().is_err());
@@ -12380,7 +15340,7 @@ state = "UP"
                     generation: 7,
                     fabric_binding_version: 2,
                     block_file_revision: Some(revision.clone()),
-                    gpus: vec![gpu_resource(0, 42)],
+                    devices: vec![gpu_resource(0, 42)],
                     ..Default::default()
                 },
                 "127.0.0.1".into(),
@@ -12424,16 +15384,27 @@ state = "UP"
         }
         cm.validate_step_bindings(&job, &job.allocated_nodes)
             .unwrap();
-        cm.nodes.write().get_mut("n1").unwrap().total_resources.gpus[0].topology =
-            Some(spur_core::resource::DeviceTopology {
-                fabric: Some(spur_core::fabric::FabricObservation::default()),
-                ..Default::default()
-            });
+        cm.nodes
+            .write()
+            .get_mut("n1")
+            .unwrap()
+            .total_resources
+            .devices[0]
+            .topology = Some(spur_core::resource::DeviceTopology {
+            fabric: Some(spur_core::fabric::FabricObservation::default()),
+            ..Default::default()
+        });
         cm.validate_step_bindings(&job, &["n0".into()]).unwrap();
         assert!(cm
             .validate_step_bindings(&job, &job.allocated_nodes)
             .is_err());
-        cm.nodes.write().get_mut("n1").unwrap().total_resources.gpus[0].topology = None;
+        cm.nodes
+            .write()
+            .get_mut("n1")
+            .unwrap()
+            .total_resources
+            .devices[0]
+            .topology = None;
         std::fs::write(&block_path, "BlockName=a Nodes=n0,n1\nBlockName=c Nodes=n2").unwrap();
         cm.reconfigure().unwrap();
         cm.validate_step_bindings(&job, &job.allocated_nodes)
@@ -12471,7 +15442,7 @@ nodes = "ALL"
                     memory_mb: 16000,
                     generation: 7,
                     fabric_binding_version: 2,
-                    gpus: vec![gpu_resource(0, 42)],
+                    devices: vec![gpu_resource(0, 42)],
                     ..Default::default()
                 },
                 "127.0.0.1".into(),
@@ -12536,13 +15507,11 @@ state = "UP"
                 memory_mb: 1024,
                 generation: 7,
                 fabric_binding_version: 1,
-                gpus: vec![spur_core::resource::GpuResource {
-                    device_id: 0,
+                devices: vec![Device {
+                    gres_name: "gpu".into(),
+                    device_type: "test".into(),
                     stable_id: 42,
-                    gpu_type: "test".into(),
-                    memory_mb: 100,
-                    peer_gpus: vec![],
-                    link_type: spur_core::resource::GpuLinkType::PCIe,
+                    index: 0,
                     topology: Some(spur_core::resource::DeviceTopology {
                         pci_bdf: Some("0001:04:00.0".into()),
                         fabric: Some(spur_core::fabric::FabricObservation {
@@ -12561,6 +15530,8 @@ state = "UP"
                         }),
                         ..Default::default()
                     }),
+                    numa_node: None,
+                    affinity_cpus: Vec::new(),
                 }],
                 ..Default::default()
             },
@@ -12582,26 +15553,23 @@ state = "UP"
             .unwrap();
         };
         register(&native);
-        let assert_trial = |node: &str, placed: bool| {
+        let assert_placed = |node: &str, placed: bool| {
             let spec = JobSpec {
                 partition: Some("default".into()),
                 gres: vec!["gpu:1".into()],
                 nodelist: Some(node.into()),
                 constraint: Some("same(gpu.fabric_domain_id)".into()),
-                ..basic_spec("trial-fabric")
+                ..basic_spec("placed-fabric")
             };
-            let classification = PendingJobClassification {
-                jobs: vec![Job::new(1, spec)],
-                reason_updates: vec![],
-                bb_stage_candidates: vec![],
-                idle_fill_candidates: vec![],
-                claims_blocked: false,
-            };
-            let mut trial = spur_sched::backfill::BackfillScheduler::new(10).for_trial();
-            let actual = crate::scheduler_loop::trial_placement(&cm, &mut trial, &classification);
-            assert_eq!(actual.contains(&1), placed, "{node}");
+            let assignments = crate::scheduler_loop::place(
+                &cm,
+                &mut spur_sched::backfill::BackfillScheduler::new(10),
+                &[Job::new(1, spec)],
+                &mut spur_sched::traits::AdmitAll,
+            );
+            assert_eq!(assignments.iter().any(|a| a.job_id == 1), placed, "{node}");
         };
-        assert_trial("n0", true);
+        assert_placed("n0", true);
         for (text, warning) in [
             ("BlockName=a Nodes=n0", false),
             ("BlockName=a Nodes=n0,missing", true),
@@ -12618,8 +15586,8 @@ state = "UP"
         let mut declared = native.clone();
         declared.name = "n1".into();
         declared.total_resources.fabric_binding_version = 2;
-        declared.total_resources.gpus[0].topology = None;
-        native.total_resources.gpus[0]
+        declared.total_resources.devices[0].topology = None;
+        native.total_resources.devices[0]
             .topology
             .as_mut()
             .unwrap()
@@ -12651,8 +15619,8 @@ state = "UP"
             .unwrap()
             .issues
             .is_empty());
-        assert_trial("n0", false);
-        assert_trial("n1", true);
+        assert_placed("n0", false);
+        assert_placed("n1", true);
     }
 
     #[tokio::test]
@@ -12670,11 +15638,63 @@ state = "UP"
             "cluster_name = \"test\"\n[scheduler]\nresv_overrun_minutes = 45\ncomplete_wait_secs = 90\n",
         )
         .unwrap();
-        cm.reconfigure().unwrap();
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
 
         let cfg = cm.config();
         assert_eq!(cfg.scheduler.resv_overrun_minutes, 45);
         assert_eq!(cfg.scheduler.complete_wait_secs, 90);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_reloads_the_preempt_victim_order_live() {
+        use spur_core::partition::VictimOrderKey::*;
+        let dir = TempDir::new().unwrap();
+        let (cm, conf_path) = test_cluster_with_conf_file(&dir, "cluster_name = \"test\"\n").await;
+        assert_eq!(
+            cm.config().scheduler.preempt_victim_order,
+            [LeastWork, FewestJobs, Hash]
+        );
+
+        let write = |value: &str| {
+            std::fs::write(
+                &conf_path,
+                format!("cluster_name = \"test\"\n[scheduler]\npreempt_victim_order = {value}\n"),
+            )
+            .unwrap();
+        };
+        write("[\"hash\", \"fewest_jobs\"]");
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cm.config().scheduler.preempt_victim_order,
+            [Hash, FewestJobs]
+        );
+
+        write("[]");
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cm.config().scheduler.preempt_victim_order.is_empty());
+
+        write("[\"hash\", \"hash\"]");
+        let reloading = cm.clone();
+        assert!(tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .is_err());
+        assert!(
+            cm.config().scheduler.preempt_victim_order.is_empty(),
+            "a rejected file leaves the running list alone"
+        );
     }
 
     #[tokio::test]
@@ -12688,7 +15708,11 @@ state = "UP"
             "cluster_name = \"test\"\n[auth]\nplugin = \"jwt\"\nprivate_data = [\"jobs\"]\n",
         )
         .unwrap();
-        cm.reconfigure().unwrap();
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(cm.config().auth.jobs_private());
 
         std::fs::write(
@@ -12697,7 +15721,11 @@ state = "UP"
              private_data = [\"users\", \"accounts\", \"reservations\"]\n",
         )
         .unwrap();
-        cm.reconfigure().unwrap();
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(cm.config().auth.users_private());
         assert!(cm.config().auth.accounts_private());
         assert!(cm.config().auth.reservations_private());
@@ -12711,7 +15739,10 @@ state = "UP"
             "cluster_name = \"test\"\n[auth]\nplugin = \"jwt\"\nprivate_data = [\"nodes\"]\n",
         )
         .unwrap();
-        cm.reconfigure()
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
             .expect_err("an unsupported category must not go live");
         assert!(
             cm.config().auth.accounts_private(),
@@ -12731,7 +15762,11 @@ state = "UP"
             "cluster_name = \"test\"\n[hooks]\nepilog_slurmctld = \"/usr/bin/epi\"\n[notifications]\nwebhook_url = \"http://hook/\"\n",
         )
         .unwrap();
-        cm.reconfigure().unwrap();
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
 
         let cfg = cm.config();
         assert_eq!(cfg.hooks.epilog_slurmctld.as_deref(), Some("/usr/bin/epi"));
@@ -12755,7 +15790,11 @@ state = "UP"
             "cluster_name = \"test\"\n[licenses]\nfluent = 20\ncomsol = 2\n",
         )
         .unwrap();
-        cm.reconfigure().unwrap();
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
 
         let avail = cm.available_licenses();
         assert_eq!(
@@ -12785,7 +15824,7 @@ state = "UP"
     /// has finished its initial self-election, causing `client_write` to
     /// fail silently. This helper retries until the election completes
     /// and the mutation is applied.
-    fn wait_for<F: Fn() -> bool>(label: &str, f: F) {
+    pub(crate) fn wait_for<F: Fn() -> bool>(label: &str, f: F) {
         for _ in 0..200 {
             if f() {
                 return;
@@ -12891,7 +15930,19 @@ state = "UP"
         assert!(cm.get_node("n1").unwrap().supports(CAP_SIGNAL_JOB));
     }
 
-    fn register_node(cm: &ClusterManager, name: &str, cpus: u32, mem: u64) {
+    pub(crate) fn set_last_heartbeat(cm: &ClusterManager, name: &str, at: Option<DateTime<Utc>>) {
+        if let Some(node) = cm.nodes.write().get_mut(name) {
+            node.last_heartbeat = at;
+        }
+    }
+
+    pub(crate) fn set_node_state(cm: &ClusterManager, name: &str, state: NodeState) {
+        if let Some(node) = cm.nodes.write().get_mut(name) {
+            node.state = state;
+        }
+    }
+
+    pub(crate) fn register_node(cm: &ClusterManager, name: &str, cpus: u32, mem: u64) {
         try_register_node(cm, name, cpus, mem).unwrap();
         let n = name.to_string();
         wait_for(&format!("node '{n}' registered"), || {
@@ -13048,6 +16099,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }
     }
 
@@ -13230,6 +16282,39 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_leaves_a_not_responding_node_alone() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_config(
+            &dir,
+            config_with_checks(vec![health_check("/bin/true", 300)]),
+        )
+        .await;
+        register_node(&cm, "n1", 8, 16000);
+        register_node(&cm, "n2", 8, 16000);
+        set_last_heartbeat(&cm, "n1", Some(Utc::now() - chrono::Duration::seconds(200)));
+        cm.check_node_health(90, MarkDownPolicy::Only(HashSet::new()));
+        let n1 = cm.get_node("n1").unwrap();
+        assert!(n1.not_responding);
+        assert_eq!(n1.state, NodeState::Idle, "kept up, only flagged");
+
+        assert!(cm.node_off_limits_for_health(&n1));
+        cm.run_node_health_pass();
+        wait_for("health job submitted", || {
+            !cm.get_jobs(&JobFilter::default()).is_empty()
+        });
+        let targets: Vec<Option<String>> = cm
+            .get_jobs(&JobFilter::default())
+            .iter()
+            .map(|j| j.spec.nodelist.clone())
+            .collect();
+        assert_eq!(
+            targets,
+            vec![Some("n2".to_string())],
+            "a node the leader cannot hear must not be sent a check"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn health_force_drain_resumes_when_node_empties() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster_with_config(
@@ -13301,6 +16386,95 @@ state = "UP"
         .expect("activate");
         settle(&cm, id, JobState::Running);
         assert_eq!(cm.get_node("n1").unwrap().alloc_resources.cpus, 4);
+    }
+
+    /// Spared retries for a held-reserved refusal are capped, so a stuck
+    /// leftover cannot re-dispatch a job forever without ever charging its
+    /// requeue budget; a successful dispatch resets the count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spared_dispatches_stop_after_the_cap() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let id = submit_and_wait(&cm, basic_spec("spared"));
+
+        for _ in 0..5 {
+            assert!(cm.take_spared_dispatch(id));
+        }
+        assert!(
+            !cm.take_spared_dispatch(id),
+            "the cap must stop spared retries"
+        );
+
+        let res = scalar_alloc(4, 8000);
+        let attempt = cm
+            .reserve_placement(
+                id,
+                vec!["n1".into()],
+                res.clone(),
+                per_node_for(&["n1"], res.clone()),
+                false,
+                false,
+            )
+            .expect("reserve");
+        cm.activate_job(
+            id,
+            attempt,
+            vec!["n1".into()],
+            res.clone(),
+            per_node_for(&["n1"], res),
+            false,
+            false,
+        )
+        .expect("activate");
+        settle(&cm, id, JobState::Running);
+
+        assert!(
+            cm.take_spared_dispatch(id),
+            "a successful dispatch resets the spared-retries count"
+        );
+    }
+
+    /// Drives the same two calls `confirm_dispatch_on_nodes` makes when every
+    /// failed node refused on held-reserved CPUs (`reserved_held == failures`):
+    /// `take_spared_dispatch` gates `spare_requeue_budget` into
+    /// `backoff_pending_job_after_dispatch_failure`. The requeue count must
+    /// stay flat while spared retries remain, then grow once the cap is hit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserved_cpus_held_refusals_charge_the_budget_after_the_cap() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = submit_and_wait(&cm, basic_spec("reserved-held-cap"));
+
+        for attempt in 1..=MAX_SPARED_DISPATCHES {
+            let spare_requeue_budget = cm.take_spared_dispatch(id);
+            assert!(
+                spare_requeue_budget,
+                "attempt {attempt} must still be spared"
+            );
+            cm.backoff_pending_job_after_dispatch_failure(id, attempt, spare_requeue_budget)
+                .unwrap();
+            wait_for("spared backoff applied", || {
+                cm.get_job(id).is_some_and(|j| j.run_attempt == attempt)
+            });
+            assert_eq!(
+                cm.get_job(id).unwrap().requeue_count,
+                0,
+                "a spared retry must never charge the budget (attempt {attempt})"
+            );
+        }
+
+        let final_attempt = MAX_SPARED_DISPATCHES + 1;
+        let spare_requeue_budget = cm.take_spared_dispatch(id);
+        assert!(!spare_requeue_budget, "the cap must stop spared retries");
+        cm.backoff_pending_job_after_dispatch_failure(id, final_attempt, spare_requeue_budget)
+            .unwrap();
+        wait_for("budget charged past the cap", || {
+            cm.get_job(id).is_some_and(|j| j.requeue_count == 1)
+        });
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.state, JobState::Pending);
+        assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13410,6 +16584,7 @@ state = "UP"
         let id = submit_and_wait(&cm, basic_spec("a"));
         let res = scalar_alloc(4, 8000);
         let start = |run_attempt| WalOperation::JobStart {
+            preemption_observation: None,
             job_id: id,
             nodes: vec!["n1".into()],
             resources: res.clone(),
@@ -13417,6 +16592,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         };
 
@@ -13693,6 +16871,125 @@ state = "UP"
             cm.get_node("n1").unwrap().alloc_resources.cpus,
             4,
             "a Running job's charge must survive a hold whose precheck raced activation"
+        );
+    }
+
+    fn reserve_a_batch_host_run(cm: &ClusterManager, id: JobId) -> u32 {
+        use spur_core::script_placement::ResolvedPlacement;
+
+        let res = scalar_alloc(4, 8000);
+        let attempt = cm
+            .reserve_attributed_placement(
+                id,
+                vec!["n1".into()],
+                res.clone(),
+                per_node_for(&["n1"], res),
+                false,
+                RunAttribution {
+                    resolved_placement: Some(ResolvedPlacement::BatchHost),
+                    ..Default::default()
+                },
+            )
+            .expect("reserve");
+        assert_eq!(
+            cm.get_job(id).unwrap().resolved_placement,
+            Some(ResolvedPlacement::BatchHost)
+        );
+        attempt
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reservation_records_where_the_script_runs_until_the_run_ends() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let id = submit_and_wait(&cm, basic_spec("placed"));
+        let attempt = reserve_a_batch_host_run(&cm, id);
+
+        cm.abort_placement(id, attempt, false).expect("abort");
+        wait_for("placement released", || {
+            cm.get_job(id).is_some_and(|j| !j.holds_a_placement())
+        });
+        assert_eq!(
+            cm.get_job(id).unwrap().resolved_placement,
+            None,
+            "the next run resolves its own placement"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hold_that_frees_a_reservation_drops_where_the_script_runs() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let id = submit_and_wait(&cm, basic_spec("held"));
+        let attempt = reserve_a_batch_host_run(&cm, id);
+
+        cm.apply_operation(&WalOperation::JobPriorityChange {
+            job_id: id,
+            old_priority: 0,
+            new_priority: 0,
+            pending_reason: Some(PendingReason::Held),
+            pending_reason_desc: None,
+            reset_requeue_count: false,
+            clear_reservation: false,
+            run_attempt: Some(attempt),
+        });
+
+        let job = cm.get_job(id).unwrap();
+        assert!(!job.holds_a_placement(), "the hold freed the reservation");
+        assert_eq!(
+            job.resolved_placement, None,
+            "the next run resolves its own placement"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_keeps_where_its_script_runs_across_replay_and_snapshot_restore() {
+        use spur_core::script_placement::ResolvedPlacement;
+
+        let dir = TempDir::new().unwrap();
+        let (id, snapshot) = {
+            let cm = test_cluster(&dir).await;
+            register_node(&cm, "n1", 8, 16000);
+            let spec = JobSpec {
+                script: Some("#!/bin/bash\n./runner.sh\n".into()),
+                ..basic_spec("placed")
+            };
+            let id = submit_and_wait(&cm, spec);
+            let attempt = reserve_a_batch_host_run(&cm, id);
+            let res = scalar_alloc(4, 8000);
+            cm.activate_job(
+                id,
+                attempt,
+                vec!["n1".into()],
+                res.clone(),
+                per_node_for(&["n1"], res),
+                false,
+                false,
+            )
+            .expect("activate");
+            settle(&cm, id, JobState::Running);
+            (id, cm.snapshot_state().unwrap())
+        };
+        let keeps_batch_host = |cm: &ClusterManager| {
+            cm.get_job(id).is_some_and(|job| {
+                job.resolved_placement == Some(ResolvedPlacement::BatchHost)
+                    && job.script_placement() == ResolvedPlacement::BatchHost
+            })
+        };
+
+        let replayed = test_cluster(&dir).await;
+        wait_for("the JobStart replays with its placement", || {
+            keeps_batch_host(&replayed)
+        });
+
+        let restored_dir = TempDir::new().unwrap();
+        let restored = test_cluster(&restored_dir).await;
+        restored.restore_from_snapshot(&snapshot).unwrap();
+        assert!(
+            keeps_batch_host(&restored),
+            "the snapshot carries the run's placement, not the script's all-nodes scan"
         );
     }
 
@@ -14349,11 +17646,20 @@ state = "UP"
             allow_groups: Vec::new(),
             deny_accounts: Vec::new(),
             deny_qos: Vec::new(),
+            qos: None,
             allow_qos: Vec::new(),
             priority_tier: 1,
             preempt_mode: String::new(),
             preempt_exempt_time: None,
             grace_time: None,
+            max_tres_per_node: Default::default(),
+            max_cpus_per_node: None,
+            max_mem_per_node: None,
+            max_mem_per_cpu: None,
+            def_mem_per_node: None,
+            def_mem_per_cpu: None,
+            def_mem_per_gpu: None,
+            def_cpu_per_gpu: None,
         });
         config.hooks.job_submit = Some(write_hook_script(&dir, r#"echo '{"partition":"small"}'"#));
         let cm = test_cluster_with_config(&dir, config).await;
@@ -14503,6 +17809,98 @@ state = "UP"
         assert_eq!(err, SubmitError::invalid("partition 'nope' not found"));
     }
 
+    fn invalid_message(err: SubmitError) -> String {
+        match err {
+            SubmitError::InvalidArgument(message) => message,
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn per_gpu_options_need_a_gpu_request() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let mut cpus = basic_spec("cpus");
+        cpus.cpus_per_gpu = Some(8);
+        cpus.cpus_per_task_unset = true;
+        let err = invalid_message(cm.submit_job(cpus).unwrap_err());
+        assert_eq!(err, "--cpus-per-gpu requires a GPU request");
+
+        let mut mem = basic_spec("mem");
+        mem.memory_per_gpu_mb = Some(1024);
+        let err = invalid_message(cm.submit_job(mem).unwrap_err());
+        assert_eq!(err, "--mem-per-gpu requires a GPU request");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cpus_per_gpu_zero_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let mut spec = basic_spec("zero");
+        spec.gres = vec!["gpu:1".into()];
+        spec.cpus_per_gpu = Some(0);
+        spec.cpus_per_task_unset = true;
+        let err = invalid_message(cm.submit_job(spec).unwrap_err());
+        assert_eq!(err, "--cpus-per-gpu must be at least 1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cpus_per_gpu_cannot_be_combined_with_c() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let mut spec = basic_spec("both");
+        spec.gres = vec!["gpu:2".into()];
+        spec.cpus_per_gpu = Some(8);
+        spec.cpus_per_task = 1;
+        let err = invalid_message(cm.submit_job(spec).unwrap_err());
+        assert_eq!(
+            err,
+            "--cpus-per-gpu cannot be combined with --cpus-per-task (-c)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn memory_options_are_mutually_exclusive() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let mut spec = basic_spec("mem");
+        spec.gres = vec!["gpu:1".into()];
+        spec.memory_per_gpu_mb = Some(1024);
+        spec.memory_per_cpu_mb = Some(512);
+        let err = invalid_message(cm.submit_job(spec).unwrap_err());
+        assert_eq!(
+            err,
+            "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_dropping_the_gpus_of_a_per_gpu_job_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let mut config = test_config();
+        config.hooks.job_submit = Some(write_hook_script(&dir, r#"echo '{"gres":[]}'"#));
+        let cm = test_cluster_with_config(&dir, config).await;
+        let mut spec = basic_spec("hooked");
+        spec.gres = vec!["gpu:2".into()];
+        spec.cpus_per_gpu = Some(8);
+        spec.cpus_per_task_unset = true;
+        let err = invalid_message(cm.submit_job(spec).unwrap_err());
+        assert_eq!(err, "--cpus-per-gpu requires a GPU request");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_per_gpu_job_with_gpus_is_accepted() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let mut spec = basic_spec("ok");
+        spec.gres = vec!["gpu:2".into()];
+        spec.cpus_per_gpu = Some(8);
+        spec.cpus_per_task_unset = true;
+        spec.memory_per_gpu_mb = Some(1024);
+        cm.submit_job(spec)
+            .expect("a GPU job may size CPUs and memory per GPU");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_job_hook_constraint_rewrite_is_revalidated() {
         for constraint in ["GPU.vram>=1GiB", "gpu.vram>=1GiB"] {
@@ -14624,11 +18022,20 @@ state = "UP"
             allow_groups: Vec::new(),
             deny_accounts: Vec::new(),
             deny_qos: Vec::new(),
+            qos: None,
             allow_qos: Vec::new(),
             priority_tier: 1,
             preempt_mode: String::new(),
             preempt_exempt_time: None,
             grace_time: None,
+            max_tres_per_node: Default::default(),
+            max_cpus_per_node: None,
+            max_mem_per_node: None,
+            max_mem_per_cpu: None,
+            def_mem_per_node: None,
+            def_mem_per_cpu: None,
+            def_mem_per_gpu: None,
+            def_cpu_per_gpu: None,
         });
         config.hooks.job_submit_lua = Some(write_lua_script(
             &dir,
@@ -14752,6 +18159,7 @@ state = "UP"
 
         let resources = scalar_alloc(4, 8000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["node1".into()],
             resources: resources.clone(),
@@ -14759,6 +18167,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -14811,7 +18222,7 @@ state = "UP"
         let inventory = ResourceSet {
             generation: 7,
             fabric_binding_version: 3,
-            gpus: vec![gpu],
+            devices: vec![gpu],
             ..Default::default()
         };
         let mut allocations = HashMap::new();
@@ -14885,30 +18296,26 @@ state = "UP"
         assert!(!cm.get_job(1).unwrap().holds_a_placement());
     }
 
-    fn gpu_resource(device_id: u32, stable_id: u64) -> spur_core::resource::GpuResource {
-        spur_core::resource::GpuResource {
-            device_id,
-            gpu_type: "mi300x".into(),
-            memory_mb: 0,
-            peer_gpus: vec![],
-            link_type: spur_core::resource::GpuLinkType::XGMI,
-            topology: None,
+    fn gpu_resource(device_id: u32, stable_id: u64) -> Device {
+        Device {
+            numa_node: None,
+            affinity_cpus: Vec::new(),
+            gres_name: "gpu".into(),
+            device_type: "mi300x".into(),
             stable_id,
+            index: device_id,
+            topology: None,
         }
     }
 
-    fn register_gpu_node(
-        cm: &ClusterManager,
-        name: &str,
-        gpus: Vec<spur_core::resource::GpuResource>,
-    ) {
+    fn register_gpu_node(cm: &ClusterManager, name: &str, gpus: Vec<Device>) {
         cm.register_node(
             name.into(),
             name.into(),
             ResourceSet {
                 cpus: 8,
                 memory_mb: 16000,
-                gpus,
+                devices: gpus,
                 ..Default::default()
             },
             "127.0.0.1".into(),
@@ -14953,6 +18360,7 @@ state = "UP"
         });
         let stale_slice = ResourceAllocations::from_device_ids("gpu", &[0, 1]);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: stale_slice.clone(),
@@ -14960,21 +18368,16 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
         // The stale positional ids match no live stable_id; the real GPUs must
         // not read free.
-        let want_two_gpus = ResourceSet {
-            fabric_binding_version: 0,
-            block_file_revision: None,
-            cpus: 0,
-            memory_mb: 0,
-            gpus: vec![gpu_resource(0, 0), gpu_resource(1, 0)],
-            generic: Default::default(),
-            generation: 0,
-            topology: None,
-        };
+        let mut want_two_gpus = spur_core::resource::ResourceRequest::default();
+        want_two_gpus.add_devices("gpu", Some("mi300x"), 2);
         {
             let node = cm.get_node("n1").unwrap();
             assert!(
@@ -15034,7 +18437,7 @@ state = "UP"
         ResourceSet {
             cpus: 8,
             memory_mb: 16000,
-            gpus: ids
+            devices: ids
                 .iter()
                 .enumerate()
                 .map(|(i, &sid)| gpu_resource(i as u32, sid))
@@ -15058,6 +18461,7 @@ state = "UP"
                 version: String::new(),
                 labels: HashMap::new(),
                 capabilities: Vec::new(),
+                agent_instance: String::new(),
                 source: spur_core::node::NodeSource::NativeHost,
             },
             WalOperation::JobSubmit {
@@ -15072,6 +18476,10 @@ state = "UP"
                 srun_step_dispatch: false,
                 run_attempt: 0,
                 idle_fill: false,
+                effective_partition: None,
+                memory_adjustment: None,
+                preemption_observation: None,
+                resolved_placement: None,
                 at: None,
             },
             WalOperation::NodeUpdate {
@@ -15083,6 +18491,7 @@ state = "UP"
                 wg_pubkey: String::new(),
                 version: String::new(),
                 capabilities: Vec::new(),
+                agent_instance: String::new(),
                 source: spur_core::node::NodeSource::NativeHost,
             },
         ]
@@ -15355,6 +18764,7 @@ state = "UP"
         });
         let stale_slice = ResourceAllocations::from_device_ids("gpu", &[0]);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: stale_slice.clone(),
@@ -15362,6 +18772,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -15387,6 +18800,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(4, 8000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["node1".into()],
             resources: alloc.clone(),
@@ -15394,6 +18808,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -15475,6 +18892,9 @@ state = "UP"
         // Apply removes only ids still finalized; live ids 2 and 3 are no-ops
         // even when named (a job requeued between propose and apply).
         cm.apply_operation(&WalOperation::EvictTerminalJobs {
+            preemption_release: None,
+            before: None,
+            at: None,
             job_ids: vec![1, 2, 3, 4],
         });
         assert!(
@@ -15520,7 +18940,12 @@ state = "UP"
         cm_b.jobs.write().get_mut(&1).unwrap().end_time =
             Some(chrono::Utc::now() + chrono::Duration::hours(2));
 
-        let entry = WalOperation::EvictTerminalJobs { job_ids: vec![1] };
+        let entry = WalOperation::EvictTerminalJobs {
+            preemption_release: None,
+            before: None,
+            at: None,
+            job_ids: vec![1],
+        };
         cm_a.apply_operation(&entry);
         cm_b.apply_operation(&entry);
         assert!(cm_a.get_job(1).is_none(), "finalized id is evicted");
@@ -15682,7 +19107,12 @@ state = "UP"
         });
         cm.apply_operation(&WalOperation::job_complete(id2, 0, JobState::Cancelled));
         let next_before = cm.next_job_id.load(Ordering::Relaxed);
-        cm.apply_operation(&WalOperation::EvictTerminalJobs { job_ids: vec![id2] });
+        cm.apply_operation(&WalOperation::EvictTerminalJobs {
+            preemption_release: None,
+            before: None,
+            at: None,
+            job_ids: vec![id2],
+        });
         assert!(cm.get_job(id2).is_none(), "high-id job evicted");
 
         // Snapshot AFTER eviction: id2's JobSubmit is compacted away, so the map
@@ -16008,6 +19438,7 @@ state = "UP"
             labels: HashMap::new(),
             source: NodeSource::default(),
             capabilities: Vec::new(),
+            agent_instance: String::new(),
         });
 
         let node = cm.get_node("gpu-node").unwrap();
@@ -16429,6 +19860,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -16436,6 +19868,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -16453,6 +19888,662 @@ state = "UP"
         assert_eq!(job.exit_code, Some(0));
         assert!(job.node_completions.is_empty());
         assert_eq!(cm.get_node("worker1").unwrap().alloc_resources.cpus, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn steps_killed_by_memory_end_out_of_memory() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 1,
+            spec: Box::new(basic_spec("oom-steps")),
+        });
+        cm.apply_operation(&WalOperation::job_state_change(
+            1,
+            JobState::Pending,
+            JobState::Running,
+        ));
+        let alloc = scalar_alloc(2, 4000);
+        cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: 1,
+            nodes: vec!["worker1".into()],
+            resources: alloc.clone(),
+            per_node_alloc: per_node_for(&["worker1"], alloc),
+            srun_step_dispatch: false,
+            run_attempt: 0,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        });
+        for step_id in [0, 1, 2] {
+            cm.apply_operation(&WalOperation::JobStepCreate {
+                step: Box::new(spur_core::step::JobStep {
+                    job_id: 1,
+                    step_id,
+                    name: "step".into(),
+                    state: StepState::Running,
+                    num_tasks: 1,
+                    cpus_per_task: 1,
+                    resources: spur_core::resource::ResourceAllocations::default(),
+                    nodes: vec!["worker1".into()],
+                    distribution: spur_core::step::TaskDistribution::Block,
+                    start_time: Some(Utc::now()),
+                    end_time: None,
+                    exit_code: None,
+                    pty: false,
+                    job_shell: false,
+                }),
+            });
+        }
+
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 0,
+            exit_code: 137,
+            oom_killed: true,
+            cancelled: false,
+        });
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 1,
+            exit_code: 137,
+            oom_killed: false,
+            cancelled: false,
+        });
+        assert_eq!(cm.get_step(1, 0).unwrap().state, StepState::OutOfMemory);
+        assert_eq!(cm.get_step(1, 1).unwrap().state, StepState::Failed);
+
+        cm.apply_operation(&WalOperation::JobNodeComplete {
+            job_id: 1,
+            node_name: "worker1".into(),
+            exit_code: 0,
+            signal: spur_core::job::OOM_SIGNAL_FLAG | 9,
+            at: None,
+            run_attempt: 0,
+        });
+        assert_eq!(cm.get_job(1).unwrap().state, JobState::OutOfMemory);
+        assert_eq!(
+            cm.get_step(1, 2).unwrap().state,
+            StepState::OutOfMemory,
+            "a step still running when the job ran out of memory is not COMPLETED"
+        );
+        assert_eq!(cm.get_step(1, 1).unwrap().state, StepState::Failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_step_ends_cancelled_and_leaves_the_derived_exit_code() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 1,
+            spec: Box::new(basic_spec("cancelled-step")),
+        });
+        cm.apply_operation(&WalOperation::job_state_change(
+            1,
+            JobState::Pending,
+            JobState::Running,
+        ));
+        let alloc = scalar_alloc(2, 4000);
+        cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: 1,
+            nodes: vec!["worker1".into()],
+            resources: alloc.clone(),
+            per_node_alloc: per_node_for(&["worker1"], alloc),
+            srun_step_dispatch: false,
+            run_attempt: 0,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        });
+        for step_id in [1, 2] {
+            cm.apply_operation(&WalOperation::JobStepCreate {
+                step: Box::new(spur_core::step::JobStep {
+                    job_id: 1,
+                    step_id,
+                    name: "step".into(),
+                    state: StepState::Running,
+                    num_tasks: 1,
+                    cpus_per_task: 1,
+                    resources: spur_core::resource::ResourceAllocations::default(),
+                    nodes: vec!["worker1".into()],
+                    distribution: spur_core::step::TaskDistribution::Block,
+                    start_time: Some(Utc::now()),
+                    end_time: None,
+                    exit_code: None,
+                    pty: false,
+                    job_shell: false,
+                }),
+            });
+        }
+
+        // Prime DerivedExitCode with a real step exit first, so the cancelled
+        // step's own (nonzero) exit_code has a chance to wrongly overwrite it
+        // if the `!cancelled` guard were ever lost.
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 1,
+            exit_code: 3,
+            oom_killed: false,
+            cancelled: false,
+        });
+        assert_eq!(cm.get_job(1).unwrap().derived_exit_code, 3);
+
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 2,
+            exit_code: 7,
+            oom_killed: false,
+            cancelled: true,
+        });
+        assert_eq!(cm.get_step(1, 2).unwrap().state, StepState::Cancelled);
+        assert_eq!(
+            cm.get_job(1).unwrap().derived_exit_code,
+            3,
+            "a cancelled step's exit_code must not reach DerivedExitCode"
+        );
+    }
+
+    /// First end wins: a late `cancelled` completion must not rewrite a step
+    /// already recorded COMPLETED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_completion_does_not_overwrite_a_completed_step() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 1,
+            spec: Box::new(basic_spec("first-end-wins")),
+        });
+        cm.apply_operation(&WalOperation::job_state_change(
+            1,
+            JobState::Pending,
+            JobState::Running,
+        ));
+        let alloc = scalar_alloc(2, 4000);
+        cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: 1,
+            nodes: vec!["worker1".into()],
+            resources: alloc.clone(),
+            per_node_alloc: per_node_for(&["worker1"], alloc),
+            srun_step_dispatch: false,
+            run_attempt: 0,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        });
+        cm.apply_operation(&WalOperation::JobStepCreate {
+            step: Box::new(spur_core::step::JobStep {
+                job_id: 1,
+                step_id: 1,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["worker1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            }),
+        });
+
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 1,
+            exit_code: 0,
+            oom_killed: false,
+            cancelled: false,
+        });
+        assert_eq!(cm.get_step(1, 1).unwrap().state, StepState::Completed);
+
+        // A retry srun gave up on arrives after the step already completed.
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 1,
+            exit_code: 1,
+            oom_killed: false,
+            cancelled: true,
+        });
+        let step = cm.get_step(1, 1).unwrap();
+        assert_eq!(
+            step.state,
+            StepState::Completed,
+            "the first end (COMPLETED) must stand"
+        );
+        assert_eq!(step.exit_code, Some(0));
+    }
+
+    /// A node-loss eviction must close the evicted job's steps in the apply
+    /// itself, not via a leader-only sweep: otherwise a replica that never ran
+    /// the sweep (a follower) applies a late completion the leader already
+    /// dropped as a stale duplicate, and the two diverge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evicted_steps_close_identically_on_every_replica() {
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+        let cm_a = test_cluster(&dir_a).await;
+        let cm_b = test_cluster(&dir_b).await;
+
+        let register = WalOperation::NodeRegister {
+            name: "n1".into(),
+            hostname: String::new(),
+            resources: ResourceSet {
+                cpus: 8,
+                memory_mb: 16000,
+                ..Default::default()
+            },
+            address: "10.0.0.1".into(),
+            port: 6818,
+            wg_pubkey: String::new(),
+            version: "1.0".into(),
+            labels: HashMap::new(),
+            source: NodeSource::default(),
+            capabilities: Vec::new(),
+            agent_instance: String::new(),
+        };
+        let mut spec = basic_spec("evicted-steps");
+        spec.requeue = true;
+        let submit = WalOperation::JobSubmit {
+            job_id: 1,
+            spec: Box::new(spec),
+        };
+        let alloc = scalar_alloc(2, 4000);
+        let start = WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: 1,
+            nodes: vec!["n1".into()],
+            resources: alloc.clone(),
+            per_node_alloc: per_node_for(&["n1"], alloc),
+            srun_step_dispatch: false,
+            run_attempt: 0,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        };
+        let step_create = WalOperation::JobStepCreate {
+            step: Box::new(spur_core::step::JobStep {
+                job_id: 1,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            }),
+        };
+        // Stamped like a real proposal: every replica must apply the same
+        // instant, not each read its own clock.
+        let evicted_at = Utc::now();
+        let down = WalOperation::NodeStateChange {
+            name: "n1".into(),
+            old_state: NodeState::Idle,
+            new_state: NodeState::Down,
+            reason: Some("health check failed".into()),
+            admin_locked: false,
+            reason_uid: None,
+            reason_time: None,
+            at: Some(evicted_at),
+        };
+        let requeue = WalOperation::job_state_change(1, JobState::NodeFail, JobState::Pending);
+        let complete = WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 0,
+            exit_code: 1,
+            oom_killed: false,
+            cancelled: false,
+        };
+
+        for cm in [&cm_a, &cm_b] {
+            cm.apply_operation(&register);
+            cm.apply_operation(&submit);
+            cm.apply_operation(&WalOperation::job_state_change(
+                1,
+                JobState::Pending,
+                JobState::Running,
+            ));
+            cm.apply_operation(&start);
+            cm.apply_operation(&step_create);
+        }
+
+        cm_a.apply_operation(&down);
+        cm_b.apply_operation(&down);
+
+        // The close happens in the apply itself, before any requeue or stale
+        // completion has a chance to race it.
+        for cm in [&cm_a, &cm_b] {
+            let step = cm.get_step(1, 0).unwrap();
+            assert!(
+                step.state.is_terminal(),
+                "node-loss eviction must close the step immediately"
+            );
+            assert_eq!(step.exit_code, Some(-1));
+            assert_eq!(step.end_time, Some(evicted_at));
+        }
+
+        cm_a.apply_operation(&requeue);
+        cm_b.apply_operation(&requeue);
+
+        cm_a.apply_operation(&complete);
+        cm_b.apply_operation(&complete);
+
+        // A stale completion arriving after requeue must not reopen the
+        // already-closed step.
+        for cm in [&cm_a, &cm_b] {
+            assert_eq!(
+                cm.get_step(1, 0).unwrap().exit_code,
+                Some(-1),
+                "a late completion must not overwrite the eviction's close"
+            );
+        }
+
+        let step_a = cm_a.get_step(1, 0).unwrap();
+        let step_b = cm_b.get_step(1, 0).unwrap();
+        assert_eq!(step_a.exit_code, step_b.exit_code);
+        assert_eq!(step_a.state, step_b.state);
+        assert_eq!(step_a.end_time, step_b.end_time);
+        assert_eq!(
+            cm_a.get_job(1).unwrap().derived_exit_code,
+            cm_b.get_job(1).unwrap().derived_exit_code
+        );
+    }
+
+    /// Same guarantee as above, via node removal rather than a health-check
+    /// Down transition: `NodeRemove`'s apply arm has its own
+    /// `complete_job_steps()` call, and a replica that skipped it would
+    /// diverge here too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evicted_steps_close_identically_via_node_remove() {
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+        let cm_a = test_cluster(&dir_a).await;
+        let cm_b = test_cluster(&dir_b).await;
+
+        let register = WalOperation::NodeRegister {
+            name: "n1".into(),
+            hostname: String::new(),
+            resources: ResourceSet {
+                cpus: 8,
+                memory_mb: 16000,
+                ..Default::default()
+            },
+            address: "10.0.0.1".into(),
+            port: 6818,
+            wg_pubkey: String::new(),
+            version: "1.0".into(),
+            labels: HashMap::new(),
+            source: NodeSource::default(),
+            capabilities: Vec::new(),
+            agent_instance: String::new(),
+        };
+        let submit = WalOperation::JobSubmit {
+            job_id: 1,
+            spec: Box::new(basic_spec("evicted-steps-remove")),
+        };
+        let alloc = scalar_alloc(2, 4000);
+        let start = WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: 1,
+            nodes: vec!["n1".into()],
+            resources: alloc.clone(),
+            per_node_alloc: per_node_for(&["n1"], alloc),
+            srun_step_dispatch: false,
+            run_attempt: 0,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        };
+        let step_create = WalOperation::JobStepCreate {
+            step: Box::new(spur_core::step::JobStep {
+                job_id: 1,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            }),
+        };
+        let removed_at = Utc::now();
+        let remove = WalOperation::NodeRemove {
+            name: "n1".into(),
+            reason: Some("force removed".into()),
+            at: Some(removed_at),
+            agent_instance: String::new(),
+            comm_url: None,
+        };
+
+        for cm in [&cm_a, &cm_b] {
+            cm.apply_operation(&register);
+            cm.apply_operation(&submit);
+            cm.apply_operation(&WalOperation::job_state_change(
+                1,
+                JobState::Pending,
+                JobState::Running,
+            ));
+            cm.apply_operation(&start);
+            cm.apply_operation(&step_create);
+        }
+
+        cm_a.apply_operation(&remove);
+        cm_b.apply_operation(&remove);
+
+        for cm in [&cm_a, &cm_b] {
+            let step = cm.get_step(1, 0).unwrap();
+            assert!(
+                step.state.is_terminal(),
+                "node removal must close the step immediately"
+            );
+            assert_eq!(step.exit_code, Some(-1));
+            assert_eq!(step.end_time, Some(removed_at));
+        }
+
+        let step_a = cm_a.get_step(1, 0).unwrap();
+        let step_b = cm_b.get_step(1, 0).unwrap();
+        assert_eq!(step_a.exit_code, step_b.exit_code);
+        assert_eq!(step_a.state, step_b.state);
+        assert_eq!(step_a.end_time, step_b.end_time);
+    }
+
+    /// A job without `spec.requeue` stays in its terminal NodeFail state:
+    /// nothing proposes the Pending transition, so the step's eviction close
+    /// must not depend on one happening.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evicted_steps_close_without_requeue_stay_terminal() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+
+        cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 1,
+            spec: Box::new(basic_spec("evicted-steps-no-requeue")),
+        });
+        cm.apply_operation(&WalOperation::job_state_change(
+            1,
+            JobState::Pending,
+            JobState::Running,
+        ));
+        let alloc = scalar_alloc(2, 4000);
+        cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: 1,
+            nodes: vec!["n1".into()],
+            resources: alloc.clone(),
+            per_node_alloc: per_node_for(&["n1"], alloc),
+            srun_step_dispatch: false,
+            run_attempt: 0,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        });
+        cm.apply_operation(&WalOperation::JobStepCreate {
+            step: Box::new(spur_core::step::JobStep {
+                job_id: 1,
+                step_id: 0,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["n1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            }),
+        });
+
+        let evicted_at = Utc::now();
+        cm.apply_operation(&WalOperation::NodeStateChange {
+            name: "n1".into(),
+            old_state: NodeState::Idle,
+            new_state: NodeState::Down,
+            reason: Some("health check failed".into()),
+            admin_locked: false,
+            reason_uid: None,
+            reason_time: None,
+            at: Some(evicted_at),
+        });
+
+        assert_eq!(
+            cm.get_job(1).unwrap().state,
+            JobState::NodeFail,
+            "spec.requeue is false, so nothing requeues this job"
+        );
+        let step = cm.get_step(1, 0).unwrap();
+        assert!(step.state.is_terminal());
+        assert_eq!(step.exit_code, Some(-1));
+        assert_eq!(step.end_time, Some(evicted_at));
+    }
+
+    /// The reverse order: a real completion arriving after a step was
+    /// already recorded CANCELLED must not overwrite it either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_completion_does_not_overwrite_a_cancelled_step() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 1,
+            spec: Box::new(basic_spec("first-end-wins-reverse")),
+        });
+        cm.apply_operation(&WalOperation::job_state_change(
+            1,
+            JobState::Pending,
+            JobState::Running,
+        ));
+        let alloc = scalar_alloc(2, 4000);
+        cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: 1,
+            nodes: vec!["worker1".into()],
+            resources: alloc.clone(),
+            per_node_alloc: per_node_for(&["worker1"], alloc),
+            srun_step_dispatch: false,
+            run_attempt: 0,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        });
+        cm.apply_operation(&WalOperation::JobStepCreate {
+            step: Box::new(spur_core::step::JobStep {
+                job_id: 1,
+                step_id: 1,
+                name: "step".into(),
+                state: StepState::Running,
+                num_tasks: 1,
+                cpus_per_task: 1,
+                resources: spur_core::resource::ResourceAllocations::default(),
+                nodes: vec!["worker1".into()],
+                distribution: spur_core::step::TaskDistribution::Block,
+                start_time: Some(Utc::now()),
+                end_time: None,
+                exit_code: None,
+                pty: false,
+                job_shell: false,
+            }),
+        });
+
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 1,
+            exit_code: 0,
+            oom_killed: false,
+            cancelled: true,
+        });
+        assert_eq!(cm.get_step(1, 1).unwrap().state, StepState::Cancelled);
+        let before = cm.get_job(1).unwrap().derived_exit_code;
+
+        // A real completion for the step the controller already closed.
+        cm.apply_operation(&WalOperation::JobStepComplete {
+            job_id: 1,
+            step_id: 1,
+            exit_code: 3,
+            oom_killed: false,
+            cancelled: false,
+        });
+        let step = cm.get_step(1, 1).unwrap();
+        assert_eq!(
+            step.state,
+            StepState::Cancelled,
+            "the first end (CANCELLED) must stand"
+        );
+        assert_eq!(step.exit_code, Some(0));
+        assert_eq!(
+            cm.get_job(1).unwrap().derived_exit_code,
+            before,
+            "the derived exit code must not move either"
+        );
+    }
+
+    #[test]
+    fn a_job_step_complete_entry_without_cancelled_still_replays() {
+        let json = r#"{"JobStepComplete":{"job_id":1,"step_id":1,"exit_code":3}}"#;
+        let op: WalOperation = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            op,
+            WalOperation::JobStepComplete {
+                cancelled: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16474,6 +20565,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -16481,6 +20573,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -16520,6 +20615,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into(), "n2".into(), "n3".into()],
             resources: scalar_alloc(6, 12000),
@@ -16527,6 +20623,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: Some(spur_core::script_placement::ResolvedPlacement::BatchHost),
             at: None,
         });
 
@@ -16593,6 +20692,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(4, 8000),
@@ -16600,6 +20700,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -16609,12 +20712,16 @@ state = "UP"
             job_id: 1,
             step_id: 0,
             exit_code: 7,
+            oom_killed: false,
+            cancelled: false,
         });
         assert_eq!(cm.get_job(1).unwrap().derived_exit_code, 7);
         cm.apply_operation(&WalOperation::JobStepComplete {
             job_id: 1,
             step_id: 1,
             exit_code: 3,
+            oom_killed: false,
+            cancelled: false,
         });
         // 3 < 7, running max stays 7.
         assert_eq!(cm.get_job(1).unwrap().derived_exit_code, 7);
@@ -16622,6 +20729,8 @@ state = "UP"
             job_id: 1,
             step_id: 2,
             exit_code: 2,
+            oom_killed: false,
+            cancelled: false,
         });
         assert_eq!(cm.get_job(1).unwrap().derived_exit_code, 7);
 
@@ -16658,6 +20767,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(4, 8000),
@@ -16665,6 +20775,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
         cm.apply_operation(&WalOperation::JobStepCreate {
@@ -16689,6 +20802,8 @@ state = "UP"
             job_id: 1,
             step_id: 0,
             exit_code: 3,
+            oom_killed: false,
+            cancelled: false,
         });
         cm.apply_operation(&WalOperation::JobNodeComplete {
             job_id: 1,
@@ -16707,6 +20822,8 @@ state = "UP"
             job_id: 1,
             step_id: 0,
             exit_code: 9,
+            oom_killed: false,
+            cancelled: false,
         });
 
         let after = cm.get_step(1, 0).expect("step still present");
@@ -16728,6 +20845,7 @@ state = "UP"
         register_node(&cm, "n1", 8, 16000);
 
         let start = || WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(4, 8000),
@@ -16735,6 +20853,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         };
 
@@ -16752,6 +20873,8 @@ state = "UP"
             job_id: 1,
             step_id: 0,
             exit_code: 5,
+            oom_killed: false,
+            cancelled: false,
         });
         cm.apply_operation(&WalOperation::JobNodeComplete {
             job_id: 1,
@@ -16815,6 +20938,8 @@ state = "UP"
             job_id: 1,
             step_id: STEP_BATCH,
             exit_code: 9,
+            oom_killed: false,
+            cancelled: false,
         });
         // Reserved step id -> derived untouched.
         assert_eq!(cm.get_job(1).unwrap().derived_exit_code, 0);
@@ -16840,6 +20965,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into(), "n2".into()],
             resources: scalar_alloc(4, 8000),
@@ -16847,6 +20973,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: Some(spur_core::script_placement::ResolvedPlacement::BatchHost),
             at: None,
         });
 
@@ -16896,6 +21025,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -16903,6 +21033,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -16933,6 +21066,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -16940,6 +21074,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -16984,6 +21121,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into(), "n2".into(), "n3".into()],
             resources: scalar_alloc(6, 12000),
@@ -16991,6 +21129,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: Some(spur_core::script_placement::ResolvedPlacement::BatchHost),
             at: None,
         });
         cm.apply_operation(&WalOperation::JobNodeComplete {
@@ -17029,6 +21170,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(4, 8000),
@@ -17036,9 +21178,13 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: true,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
         cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: false,
             job_id: 1,
             begin_time: Utc::now() + chrono::Duration::seconds(5),
@@ -17088,6 +21234,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(4, 8000),
@@ -17095,6 +21242,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -17122,6 +21272,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(6, 12000),
@@ -17129,6 +21280,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -17555,6 +21709,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(6, 12000),
@@ -17562,6 +21717,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -17592,6 +21750,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(6, 12000),
@@ -17599,6 +21758,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -17632,6 +21794,7 @@ state = "UP"
         ));
         // Re-dispatched run: current epoch is 2.
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into()],
             resources: scalar_alloc(6, 12000),
@@ -17639,6 +21802,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 2,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
 
@@ -17673,6 +21839,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into(), "n2".into(), "n3".into()],
             resources: scalar_alloc(6, 12000),
@@ -17680,6 +21847,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: Some(spur_core::script_placement::ResolvedPlacement::BatchHost),
             at: None,
         });
 
@@ -17753,6 +21923,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["n1".into(), "n2".into(), "n3".into()],
             resources: scalar_alloc(6, 12000),
@@ -17760,6 +21931,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
         cm.apply_operation(&WalOperation::JobNodeComplete {
@@ -18172,6 +22346,7 @@ state = "UP"
         let job_id = run_job_on(&cm, "preempt-kind", "worker1");
 
         cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: false,
             job_id,
             begin_time: Utc::now(),
@@ -18354,6 +22529,8 @@ state = "UP"
             name: "worker1".into(),
             reason: Some("decommissioned".into()),
             at: None,
+            agent_instance: String::new(),
+            comm_url: None,
         });
 
         let fin = &resp.jobs_finalized[0];
@@ -18397,6 +22574,7 @@ state = "UP"
         let job_id = run_job_on(&cm, "preempt-requeue", "worker1");
 
         let resp = cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: false,
             job_id,
             begin_time: Utc::now(),
@@ -18433,6 +22611,92 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preempt_requeue_records_the_nodes_its_reset_cleared() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        let job_id = run_job_on(&cm, "preempt-requeue-nodes", "worker1");
+
+        let resp = cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
+            handoff: false,
+            job_id,
+            begin_time: Utc::now(),
+            preempted_by: Some(job_id + 1),
+            preempt_qos: None,
+            at: None,
+            run_attempt: None,
+        });
+
+        let job = cm.get_job(job_id).unwrap();
+        assert!(job.allocated_nodes.is_empty());
+        let record = job_end_record(&resp.jobs_finalized[0], Some(&job), Utc::now());
+        assert_eq!(record.nodelist, "worker1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_requeue_records_the_nodes_its_reset_cleared() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        let job_id = run_job_on(&cm, "user-requeue-nodes", "worker1");
+
+        let resp = cm.apply_operation(&WalOperation::JobUserRequeue {
+            job_id,
+            hold: false,
+            begin_time: None,
+            by: None,
+            at: None,
+        });
+
+        let job = cm.get_job(job_id).unwrap();
+        assert!(job.allocated_nodes.is_empty());
+        let record = job_end_record(&resp.jobs_finalized[0], Some(&job), Utc::now());
+        assert_eq!(record.nodelist, "worker1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_cancelled_mid_dispatch_records_the_nodes_it_was_given() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        let job_id = submit_and_wait(&cm, basic_spec("cancel-mid-dispatch"));
+        let resources = scalar_alloc(2, 4000);
+        cm.reserve_placement(
+            job_id,
+            vec!["worker1".into()],
+            resources.clone(),
+            per_node_for(&["worker1"], resources),
+            false,
+            false,
+        )
+        .unwrap();
+
+        let resp = cm.apply_operation(&WalOperation::job_cancelled(
+            job_id,
+            CancelProvenance::system(),
+        ));
+
+        let job = cm.get_job(job_id).unwrap();
+        assert!(job.start_time.is_none());
+        let record = job_end_record(&resp.jobs_finalized[0], Some(&job), Utc::now());
+        assert_eq!(record.nodelist, "worker1");
+    }
+
+    #[test]
+    fn the_end_record_carries_the_runs_compressed_nodes_and_submission() {
+        let mut job = Job::new(42, basic_spec("end-record"));
+        job.allocated_nodes = vec!["node01".into(), "node02".into()];
+        let finalized = JobFinalized::for_job(&job, JobState::Completed, 0);
+
+        let record = job_end_record(&finalized, Some(&job), Utc::now());
+
+        assert_eq!(record.nodelist, "node[01-02]");
+        assert_eq!(record.state, JobState::Completed.display());
+        assert!(record.submission.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_missed_deadline_reports_deadline() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
@@ -18444,13 +22708,14 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_primary_node_decides_a_multi_node_outcome() {
+    async fn the_batch_host_decides_a_batch_host_outcome() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "worker1", 8, 16000);
         register_node(&cm, "worker2", 8, 16000);
         let mut spec = basic_spec("two-node");
         spec.num_nodes = 2;
+        spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
         let job_id = submit_and_wait(&cm, spec);
         let resources = scalar_alloc(2, 4000);
         cm.start_job(
@@ -18484,6 +22749,831 @@ state = "UP"
         assert_eq!(fin.reason, EndReason::None);
     }
 
+    fn running_per_node_job(cm: &ClusterManager, nodes: &[&str]) -> JobId {
+        for node in nodes {
+            register_node(cm, node, 8, 16000);
+        }
+        let mut spec = basic_spec("per-node");
+        spec.num_nodes = nodes.len() as u32;
+        spec.script = Some("#!/bin/bash\n./train\n".into());
+        let job_id = submit_and_wait(cm, spec);
+        let resources = scalar_alloc(2, 4000);
+        cm.start_job(
+            job_id,
+            nodes.iter().map(|n| n.to_string()).collect(),
+            resources.clone(),
+            per_node_for(nodes, resources),
+        )
+        .unwrap();
+        settle(cm, job_id, JobState::Running);
+        job_id
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_per_node_job_keeps_running_while_its_copies_finish_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+
+        let early = cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+        assert_eq!(early, NodeCompleteResult::StillRunning);
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.state, JobState::Running);
+        assert!(
+            job.end_time.is_none(),
+            "nothing starts the completing clock"
+        );
+        assert_eq!(job.running_nodes(), ["n1".to_string(), "n3".to_string()]);
+        assert_eq!(
+            cpus_in_use(&cm, "n2"),
+            2,
+            "its steps may still run there, so the node stays the job's"
+        );
+
+        let next = cm.node_complete(job_id, "n3", 0, 0, 0).unwrap();
+        assert_eq!(next, NodeCompleteResult::StillRunning);
+        let last = cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        assert_eq!(
+            last,
+            NodeCompleteResult::AllDone {
+                state: JobState::Completed,
+                exit_code: 0
+            }
+        );
+        for node in ["n1", "n2", "n3"] {
+            assert_eq!(cpus_in_use(&cm, node), 0, "{node}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_failed_copy_ends_a_per_node_job_with_its_exit() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+
+        let failed = cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+        assert_eq!(failed, NodeCompleteResult::Completing);
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.state, JobState::Completing);
+        assert_eq!(job.first_failed_node.as_deref(), Some("n2"));
+
+        // The copies stopped after it end by signal; the run keeps the first failure.
+        cm.node_complete(job_id, "n1", 0, 15, 0).unwrap();
+        let done = cm.node_complete(job_id, "n3", 0, 15, 0).unwrap();
+        assert_eq!(
+            done,
+            NodeCompleteResult::AllDone {
+                state: JobState::Failed,
+                exit_code: 3
+            }
+        );
+        assert_eq!(cm.get_job(job_id).unwrap().exit_signal, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_leaders_node_report_ends_a_per_node_run_as_it_did_there() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+
+        cm.apply_operation(&WalOperation::JobNodeComplete {
+            job_id,
+            node_name: "n2".into(),
+            exit_code: 3,
+            signal: 0,
+            run_attempt: 0,
+            at: None,
+        });
+
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(
+            job.state,
+            JobState::Completing,
+            "every replica must apply the same entry the same way"
+        );
+        assert_eq!(job.first_failed_node, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_copy_returns_the_finished_copies_nodes_with_its_own() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+
+        assert_eq!(cpus_in_use(&cm, "n1"), 0);
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+        assert_eq!(cpus_in_use(&cm, "n3"), 2, "its copy is still being stopped");
+        let job = cm.get_job(job_id).unwrap();
+        assert!(job.retained_nodes.is_empty());
+        assert_eq!(job.running_nodes(), ["n3".to_string()]);
+    }
+
+    /// A one-cpu job shares `n1` with each run below, so a slice freed twice
+    /// would take that job's cpu with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_report_from_a_finished_copy_frees_its_node_once() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        take_over_node(&cm, "n1");
+        cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        assert_eq!(cpus_in_use(&cm, "n1"), 1);
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeat_report_cannot_erase_the_first_failure() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+
+        let repeat = cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+        assert_eq!(
+            repeat,
+            NodeCompleteResult::Completing,
+            "the reporter still stops the other copies"
+        );
+
+        cm.node_complete(job_id, "n1", 0, 15, 0).unwrap();
+        let done = cm.node_complete(job_id, "n3", 0, 15, 0).unwrap();
+        assert_eq!(
+            done,
+            NodeCompleteResult::AllDone {
+                state: JobState::Failed,
+                exit_code: 3
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn draining_a_node_its_run_already_released_waits_for_nothing() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+
+        assert_eq!(
+            cm.drain_node("n2", None, None).unwrap(),
+            (NodeState::Drain, 0)
+        );
+        assert_eq!(
+            cm.drain_node("n3", None, None).unwrap(),
+            (NodeState::Draining, 1),
+            "its copy is still being stopped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn draining_a_finished_copys_node_waits_for_the_run_to_end() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        assert_eq!(
+            cm.drain_node("n1", None, None).unwrap(),
+            (NodeState::Draining, 1)
+        );
+        cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+
+        assert_eq!(cm.get_node("n1").unwrap().state, NodeState::Drain);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oom_kill_of_a_stopped_copy_cannot_override_the_first_failure() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+        cm.node_complete(job_id, "n3", 0, 9 | spur_core::job::OOM_SIGNAL_FLAG, 0)
+            .unwrap();
+
+        let done = cm.node_complete(job_id, "n1", 0, 15, 0).unwrap();
+
+        assert_eq!(
+            done,
+            NodeCompleteResult::AllDone {
+                state: JobState::Failed,
+                exit_code: 3
+            }
+        );
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Failed);
+    }
+
+    /// Both were proposed while the run was still Running, before either applied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeat_copy_exit_cannot_erase_the_first_failure() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        let copy_exit = |exit_code| WalOperation::JobCopyExited {
+            job_id,
+            node_name: "n2".into(),
+            exit_code,
+            signal: 0,
+            run_attempt: 0,
+            at: None,
+        };
+
+        cm.apply_operation(&copy_exit(3));
+        cm.apply_operation(&copy_exit(0));
+
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.node_completions["n2"].code, 3);
+        assert_eq!(job.first_failed_node.as_deref(), Some("n2"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeat_failure_from_a_finished_copy_does_not_end_the_run() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        let repeat = cm.node_complete(job_id, "n1", 3, 0, 0).unwrap();
+
+        assert_eq!(repeat, NodeCompleteResult::StillRunning);
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.state, JobState::Running);
+        assert_eq!(job.first_failed_node, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeat_report_cannot_rewrite_the_batch_hosts_exit() {
+        use spur_core::script_placement::ResolvedPlacement;
+
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.jobs.write().get_mut(&job_id).unwrap().resolved_placement =
+            Some(ResolvedPlacement::BatchHost);
+        cm.node_complete(job_id, "n1", 3, 0, 0).unwrap();
+
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        let done = cm.node_complete(job_id, "n2", 0, 15, 0).unwrap();
+        assert_eq!(
+            done,
+            NodeCompleteResult::AllDone {
+                state: JobState::Failed,
+                exit_code: 3
+            }
+        );
+    }
+
+    /// The leader drops repeats now, but an older one wrote them, and every
+    /// replica must replay a JobNodeComplete as it applied there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_leaders_repeat_report_replays_as_it_did_there() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        let node_report = |exit_code| WalOperation::JobNodeComplete {
+            job_id,
+            node_name: "n1".into(),
+            exit_code,
+            signal: 0,
+            run_attempt: 0,
+            at: None,
+        };
+
+        cm.apply_operation(&node_report(3));
+        take_over_node(&cm, "n1");
+        cm.apply_operation(&node_report(0));
+
+        assert_eq!(cm.get_job(job_id).unwrap().node_completions["n1"].code, 0);
+        assert_eq!(cpus_in_use(&cm, "n1"), 1, "its slice went back once");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_per_node_run_frees_a_finished_copys_node_once() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        take_over_node(&cm, "n1");
+
+        cm.cancel_job(job_id, "testuser").unwrap();
+        assert_eq!(
+            cm.get_job(job_id).unwrap().running_nodes(),
+            ["n2".to_string()],
+            "a finished copy is not waited for"
+        );
+        cm.node_complete(job_id, "n2", 0, 15, 0).unwrap();
+
+        assert!(cm.get_job(job_id).unwrap().state.is_terminal());
+        assert_eq!(cpus_in_use(&cm, "n1"), 1);
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_requeued_per_node_run_frees_a_finished_copys_node_once() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        take_over_node(&cm, "n1");
+
+        cm.apply_operation(&WalOperation::JobUserRequeue {
+            job_id,
+            hold: false,
+            begin_time: None,
+            by: None,
+            at: None,
+        });
+
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.state, JobState::Pending);
+        assert!(job.retained_nodes.is_empty());
+        assert_eq!(cpus_in_use(&cm, "n1"), 1);
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn losing_a_running_copys_node_frees_a_finished_copys_node_once() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        take_over_node(&cm, "n1");
+
+        lose_node(&cm, "n2");
+
+        let job = cm.get_job(job_id).unwrap();
+        assert!(!job.state.is_active(), "{:?}", job.state);
+        assert!(job.retained_nodes.is_empty());
+        assert_eq!(cpus_in_use(&cm, "n1"), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn losing_a_finished_copys_node_does_not_end_the_run() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        lose_node(&cm, "n1");
+
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Running);
+        assert_eq!(
+            cpus_in_use(&cm, "n1"),
+            0,
+            "its steps went down with it, so nothing holds the slice"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grace_hands_a_finished_copys_node_to_the_preemptor() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        signal_grace(&cm, job_id, PreemptMode::Cancel);
+
+        cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+
+        assert_eq!(cpus_in_use(&cm, "n1"), 0);
+        assert_eq!(earmark_owner(&cm, "n1"), Some(99));
+        assert_eq!(earmark_owner(&cm, "n2"), Some(99));
+        assert_eq!(
+            cm.get_job(job_id).unwrap().state,
+            JobState::Running,
+            "n3 is still inside its grace"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forced_finish_frees_a_finished_copys_node_once() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        take_over_node(&cm, "n1");
+
+        cm.apply_operation(&WalOperation::JobComplete {
+            job_id,
+            exit_code: 1,
+            state: JobState::Failed,
+            unreported_nodes: vec!["n2".into()],
+            cancel: None,
+            controller_initiated: true,
+            signal: None,
+            at: None,
+        });
+
+        assert!(cm.get_job(job_id).unwrap().retained_nodes.is_empty());
+        assert_eq!(cpus_in_use(&cm, "n1"), 1);
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_complete_records_the_signal_it_carries() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let with_signal = running_per_node_job(&cm, &["n1"]);
+        let without = running_per_node_job(&cm, &["n2"]);
+        cm.jobs.write().get_mut(&without).unwrap().exit_signal = 7;
+        let complete = |job_id, signal| WalOperation::JobComplete {
+            job_id,
+            exit_code: 0,
+            state: JobState::Failed,
+            unreported_nodes: Vec::new(),
+            cancel: None,
+            controller_initiated: false,
+            signal,
+            at: None,
+        };
+
+        cm.apply_operation(&complete(with_signal, Some(9)));
+        cm.apply_operation(&complete(without, None));
+
+        assert_eq!(cm.get_job(with_signal).unwrap().exit_signal, 9);
+        assert_eq!(
+            cm.get_job(without).unwrap().exit_signal,
+            7,
+            "an older leader's entry leaves the signal as it was"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preemption_requeue_frees_a_finished_copys_node_once() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        take_over_node(&cm, "n1");
+
+        cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
+            handoff: false,
+            job_id,
+            begin_time: Utc::now() + chrono::Duration::seconds(5),
+            preempted_by: Some(99),
+            preempt_qos: None,
+            at: None,
+            run_attempt: None,
+        });
+
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.state, JobState::Pending);
+        assert!(job.retained_nodes.is_empty());
+        assert_eq!(cpus_in_use(&cm, "n1"), 1);
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_a_finished_copys_node_leaves_its_replacement_charged_once() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        cm.remove_node("n1", true, None).unwrap();
+        register_node(&cm, "n1", 8, 16000);
+        take_over_node(&cm, "n1");
+        cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+
+        assert!(cm.get_job(job_id).unwrap().state.is_terminal());
+        assert_eq!(cpus_in_use(&cm, "n1"), 1);
+    }
+
+    /// Whether a controller that requires `jobs` in a snapshot, as older ones do,
+    /// would install it.
+    fn an_older_controller_installs(snapshot: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        struct OlderSnapshot {
+            #[allow(dead_code)]
+            jobs: Vec<serde_json::Value>,
+        }
+        serde_json::from_slice::<OlderSnapshot>(snapshot).is_ok()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_controller_refuses_a_snapshot_it_would_misread() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        assert!(an_older_controller_installs(&cm.snapshot_state().unwrap()));
+
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        assert!(
+            !an_older_controller_installs(&cm.snapshot_state().unwrap()),
+            "it would free the node the finished copy kept"
+        );
+        cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+        assert!(
+            !an_older_controller_installs(&cm.snapshot_state().unwrap()),
+            "it would lose the first failure"
+        );
+        cm.node_complete(job_id, "n3", 0, 15, 0).unwrap();
+        assert!(an_older_controller_installs(&cm.snapshot_state().unwrap()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fenced_snapshot_restores_the_per_node_run() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        let snapshot = cm.snapshot_state().unwrap();
+
+        let other = TempDir::new().unwrap();
+        let restored = test_cluster(&other).await;
+        restored.restore_from_snapshot(&snapshot).unwrap();
+
+        let job = restored.get_job(job_id).unwrap();
+        assert_eq!(job.state, JobState::Running);
+        assert!(job.retained_nodes.contains("n1"));
+        assert_eq!(cpus_in_use(&restored, "n1"), 2);
+    }
+
+    fn start_step_on(cm: &ClusterManager, job_id: JobId, step_id: u32, nodes: &[&str]) {
+        let mut step = user_step(job_id, step_id);
+        step.nodes = nodes.iter().map(|n| n.to_string()).collect();
+        cm.apply_operation(&WalOperation::JobStepCreate {
+            step: Box::new(step),
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_ends_only_once_the_steps_on_its_finished_copies_nodes_end() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2", "n3"]);
+        start_step_on(&cm, job_id, 0, &["n1"]);
+        start_step_on(&cm, job_id, 1, &["n3"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+
+        let last = cm.node_complete(job_id, "n3", 0, 0, 0).unwrap();
+        assert_eq!(last, NodeCompleteResult::Completing);
+        assert_eq!(cpus_in_use(&cm, "n1"), 2, "step 0 still runs there");
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+        assert_eq!(cpus_in_use(&cm, "n3"), 2, "step 1 still runs there");
+
+        cm.record_step_complete(job_id, 0, 0, false, false).unwrap();
+        assert_eq!(cpus_in_use(&cm, "n1"), 0);
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Completing);
+
+        cm.record_step_complete(job_id, 1, 0, false, false).unwrap();
+        assert_eq!(cpus_in_use(&cm, "n3"), 0);
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Completed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_failure_keeps_a_finished_copys_node_while_its_step_runs() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        start_step_on(&cm, job_id, 0, &["n1"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+
+        cm.node_complete(job_id, "n2", 3, 0, 0).unwrap();
+        assert_eq!(cpus_in_use(&cm, "n1"), 2);
+        assert_eq!(cpus_in_use(&cm, "n2"), 0);
+
+        cm.record_step_complete(job_id, 0, 0, false, false).unwrap();
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!((job.state, job.exit_code), (JobState::Failed, Some(3)));
+        assert_eq!(cpus_in_use(&cm, "n1"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grace_requeues_only_once_the_steps_on_its_finished_copies_nodes_end() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        start_step_on(&cm, job_id, 0, &["n1"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        signal_grace(&cm, job_id, PreemptMode::Requeue);
+
+        let last = cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+        assert_eq!(last, NodeCompleteResult::InGrace);
+        assert_eq!(cpus_in_use(&cm, "n1"), 2);
+        assert_eq!(earmark_owner(&cm, "n1"), None);
+
+        cm.record_step_complete(job_id, 0, 0, false, false).unwrap();
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Pending);
+        assert_eq!(cpus_in_use(&cm, "n1"), 0);
+        assert_eq!(earmark_owner(&cm, "n1"), Some(99));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_the_node_a_run_waits_on_ends_the_run() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        start_step_on(&cm, job_id, 0, &["n1"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+
+        let finalized = cm.remove_node("n1", true, None).unwrap();
+
+        assert_eq!(finalized.len(), 1);
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Completed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn losing_the_node_a_run_waits_on_ends_the_run() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+        start_step_on(&cm, job_id, 0, &["n1"]);
+        cm.node_complete(job_id, "n1", 0, 0, 0).unwrap();
+        cm.node_complete(job_id, "n2", 0, 0, 0).unwrap();
+
+        lose_node(&cm, "n1");
+
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Completed);
+        assert_eq!(cpus_in_use(&cm, "n1"), 0);
+    }
+
+    /// `apply_node_exit` on its own, with no WAL or cluster around it.
+    mod node_exit {
+        use super::*;
+        use spur_core::script_placement::ResolvedPlacement;
+
+        type Steps = HashMap<(JobId, u32), JobStep>;
+
+        /// A Running per-node job on `names`, each node holding its two-cpu slice.
+        fn per_node_run(names: &[&str]) -> (Job, HashMap<String, Node>) {
+            let slice = scalar_alloc(2, 4000);
+            let mut job = Job::new(1, basic_spec("per-node"));
+            job.transition(JobState::Running).unwrap();
+            job.resolved_placement = Some(ResolvedPlacement::AllNodes);
+            job.allocated_nodes = names.iter().map(|n| n.to_string()).collect();
+            let count = names.len() as u32;
+            job.allocated_resources = Some(scalar_alloc(2 * count, 4000 * u64::from(count)));
+            job.per_node_alloc = per_node_for(names, slice.clone());
+            let nodes = names
+                .iter()
+                .map(|name| {
+                    let resources = ResourceSet {
+                        cpus: 8,
+                        memory_mb: 16000,
+                        ..Default::default()
+                    };
+                    let mut node = Node::new(name.to_string(), resources);
+                    node.hold(&slice);
+                    (name.to_string(), node)
+                })
+                .collect();
+            (job, nodes)
+        }
+
+        fn steps_on(job_id: JobId, placed: &[(u32, &str)]) -> Steps {
+            placed
+                .iter()
+                .map(|&(step_id, node)| {
+                    let mut step = user_step(job_id, step_id);
+                    step.nodes = vec![node.into()];
+                    ((job_id, step_id), step)
+                })
+                .collect()
+        }
+
+        fn exit(node: &str, exit_code: i32, copy_exit: bool) -> NodeExit<'_> {
+            NodeExit {
+                node,
+                exit_code,
+                signal: 0,
+                run_attempt: 0,
+                copy_exit,
+            }
+        }
+
+        fn apply(
+            job: &mut Job,
+            nodes: &mut HashMap<String, Node>,
+            steps: &Steps,
+            exit: NodeExit<'_>,
+        ) -> NodeExitEffect {
+            ClusterManager::apply_node_exit(job, nodes, steps, &exit, Utc::now())
+        }
+
+        fn charged(nodes: &HashMap<String, Node>, name: &str) -> u32 {
+            nodes[name].alloc_resources.cpus
+        }
+
+        #[test]
+        fn a_clean_copy_mid_run_keeps_its_node() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2", "n3"]);
+
+            let effect = apply(&mut job, &mut nodes, &Steps::new(), exit("n1", 0, true));
+
+            assert!(effect.released.is_empty() && effect.finalized.is_none());
+            assert_eq!(job.state, JobState::Running);
+            assert!(job.retained_nodes.contains("n1"));
+            assert_eq!(charged(&nodes, "n1"), 2);
+        }
+
+        #[test]
+        fn the_last_clean_copy_frees_every_node_and_ends_the_run() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2"]);
+            apply(&mut job, &mut nodes, &Steps::new(), exit("n1", 0, true));
+
+            let effect = apply(&mut job, &mut nodes, &Steps::new(), exit("n2", 0, true));
+
+            assert_eq!(effect.released, ["n1", "n2"]);
+            assert_eq!(effect.finalized.map(|f| f.state), Some(JobState::Completed));
+            assert_eq!((charged(&nodes, "n1"), charged(&nodes, "n2")), (0, 0));
+        }
+
+        #[test]
+        fn a_first_failure_frees_the_kept_nodes_and_waits_for_the_rest() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2", "n3"]);
+            apply(&mut job, &mut nodes, &Steps::new(), exit("n1", 0, true));
+
+            let effect = apply(&mut job, &mut nodes, &Steps::new(), exit("n2", 3, true));
+
+            assert_eq!(effect.released, ["n1", "n2"]);
+            assert!(effect.finalized.is_none(), "n3 is still being stopped");
+            assert_eq!(job.state, JobState::Completing);
+            assert_eq!(job.first_failed_node.as_deref(), Some("n2"));
+        }
+
+        #[test]
+        fn a_live_step_keeps_its_node_and_the_run_past_the_last_copy() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2"]);
+            let steps = steps_on(job.job_id, &[(0, "n1"), (1, "n2")]);
+            apply(&mut job, &mut nodes, &steps, exit("n1", 0, true));
+
+            let effect = apply(&mut job, &mut nodes, &steps, exit("n2", 0, true));
+
+            assert!(effect.released.is_empty() && effect.finalized.is_none());
+            assert_eq!(job.state, JobState::Completing);
+            assert_eq!(
+                job.retained_nodes,
+                BTreeSet::from(["n1".to_string(), "n2".to_string()])
+            );
+        }
+
+        #[test]
+        fn only_a_repeat_node_complete_rewrites_a_reported_exit() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2", "n3"]);
+            apply(&mut job, &mut nodes, &Steps::new(), exit("n2", 3, true));
+
+            apply(&mut job, &mut nodes, &Steps::new(), exit("n2", 0, true));
+            assert_eq!(job.node_completions["n2"].code, 3);
+
+            let effect = apply(&mut job, &mut nodes, &Steps::new(), exit("n2", 0, false));
+            assert_eq!(
+                job.node_completions["n2"].code, 0,
+                "as older controllers apply it"
+            );
+            assert!(effect.released.is_empty(), "its slice already went back");
+            assert_eq!(job.first_failed_node.as_deref(), Some("n2"));
+        }
+
+        #[test]
+        fn a_report_from_an_earlier_run_changes_nothing() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2"]);
+            job.run_attempt = 2;
+            let stale = NodeExit {
+                run_attempt: 1,
+                ..exit("n1", 0, true)
+            };
+
+            let effect = apply(&mut job, &mut nodes, &Steps::new(), stale);
+
+            assert!(effect.released.is_empty() && effect.finalized.is_none());
+            assert!(job.node_completions.is_empty());
+        }
+
+        #[test]
+        fn a_grace_report_frees_its_node_for_the_preemptor() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2", "n3"]);
+            job.preempt_pending = Some(preempt_pending_for(job.run_attempt, 90));
+
+            let effect = apply(&mut job, &mut nodes, &Steps::new(), exit("n1", 0, true));
+
+            assert_eq!(effect.released, ["n1"]);
+            assert_eq!(effect.preemptor, Some(99));
+            assert!(effect.finalized.is_none());
+            assert_eq!(job.state, JobState::Running);
+        }
+
+        #[test]
+        fn an_older_leaders_report_ends_a_per_node_run_at_once() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2", "n3"]);
+
+            let effect = apply(&mut job, &mut nodes, &Steps::new(), exit("n1", 0, false));
+
+            assert_eq!(effect.released, ["n1"]);
+            assert_eq!(job.state, JobState::Completing);
+            assert!(job.retained_nodes.is_empty());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_srun_step_under_a_clean_script_is_no_reason() {
         let dir = TempDir::new().unwrap();
@@ -18495,6 +23585,8 @@ state = "UP"
             job_id,
             step_id: 0,
             exit_code: 3,
+            oom_killed: false,
+            cancelled: false,
         });
         let resp = cm.apply_operation(&WalOperation::JobNodeComplete {
             job_id,
@@ -20129,10 +25221,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &[],
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
         cm.update_pending_reasons(&[&snapshot], &empty_state);
@@ -20169,10 +25263,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &[],
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
         cm.update_pending_reasons(&[&snapshot], &empty_state);
@@ -20318,6 +25414,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -20325,12 +25422,16 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
         assert_eq!(cm.get_node("worker1").unwrap().alloc_resources.cpus, 2);
 
         // Apply with explicit provenance to verify field propagation.
         let resp = cm.apply_operation(&WalOperation::JobPreemptCancel {
+            preemption_claim: None,
             job_id: 1,
             preempted_by: Some(42),
             preempt_qos: Some("highprio".into()),
@@ -20371,6 +25472,7 @@ state = "UP"
 
         // Replay: job is already Cancelled (not Running) → NoOp.
         let replay = cm.apply_operation(&WalOperation::JobPreemptCancel {
+            preemption_claim: None,
             job_id: 1,
             preempted_by: Some(42),
             preempt_qos: Some("highprio".into()),
@@ -20402,6 +25504,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -20409,6 +25512,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
     }
@@ -20421,6 +25527,7 @@ state = "UP"
 
     fn preempt_cancel_for_run(run_attempt: Option<u32>) -> WalOperation {
         WalOperation::JobPreemptCancel {
+            preemption_claim: None,
             job_id: 1,
             preempted_by: Some(42),
             preempt_qos: None,
@@ -20431,6 +25538,7 @@ state = "UP"
 
     fn preempt_requeue_for_run(run_attempt: Option<u32>) -> WalOperation {
         WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: false,
             job_id: 1,
             begin_time: Utc::now() + chrono::Duration::seconds(5),
@@ -20976,6 +26084,7 @@ state = "UP"
 
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -20983,6 +26092,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
         cm.apply_operation(&WalOperation::job_complete(1, 0, JobState::Completed));
@@ -21053,6 +26165,7 @@ state = "UP"
         ));
         let alloc = scalar_alloc(2, 4000);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: 1,
             nodes: vec!["worker1".into()],
             resources: alloc.clone(),
@@ -21060,6 +26173,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
         assert_eq!(cm.get_node("worker1").unwrap().alloc_resources.cpus, 2);
@@ -21068,6 +26184,7 @@ state = "UP"
         // Apply without provenance fields — simulates a WAL entry written by an
         // older controller; new fields default to None and must not panic.
         let resp = cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: false,
             job_id: 1,
             begin_time,
@@ -21093,6 +26210,7 @@ state = "UP"
 
         // Replay the identical entry: job is already Pending -> NoOp.
         let replay = cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: false,
             job_id: 1,
             begin_time,
@@ -21285,10 +26403,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &[],
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
         cm.update_pending_reasons(&[&snapshot], &empty_state);
@@ -21318,10 +26438,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21337,10 +26459,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21368,10 +26492,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21390,10 +26516,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let mut excl_spec = basic_spec("excl");
         excl_spec.exclusive = true;
@@ -21430,10 +26558,46 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
+        };
+        cm.update_pending_reasons(&[&snapshot], &state);
+        assert_eq!(
+            cm.get_job(job_id).unwrap().pending_reason,
+            PendingReason::ReqNodeNotAvail
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_pinned_to_a_not_responding_node_reports_req_node_not_avail() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+
+        let mut spec = basic_spec("pinned");
+        spec.nodelist = Some("n1".into());
+        let job_id = submit_and_wait(&cm, spec);
+        let snapshot = cm.get_job(job_id).unwrap();
+
+        // n1 stays Idle but is not responding, so it takes no new work and a
+        // job pinned to it waits with ReqNodeNotAvail, not Resources.
+        let mut n1 = cm.get_node("n1").unwrap();
+        n1.not_responding = true;
+        let nodes = vec![n1];
+        let state = spur_sched::traits::ClusterState {
+            fabric: None,
+            preemption_handoffs: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
+            busy_until: &std::collections::HashMap::new(),
+            nodes: &nodes,
+            partitions: &[],
+            reservations: &[],
+            topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21467,10 +26631,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21508,10 +26674,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21555,15 +26723,18 @@ state = "UP"
                 ..Default::default()
             },
             owner: String::new(),
+            partition: None,
         }];
         let state = spur_sched::traits::ClusterState {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21607,15 +26778,18 @@ state = "UP"
                 ..Default::default()
             },
             owner: String::new(),
+            partition: None,
         }];
         let state = spur_sched::traits::ClusterState {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21645,10 +26819,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
@@ -21675,15 +26851,59 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
         assert_eq!(
             cm.get_job(job_id).unwrap().pending_reason,
             PendingReason::BadConstraints
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_job_with_only_k8s_nodes_says_why_it_waits() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "k1", 4, 8000);
+        register_node(&cm, "k2", 4, 8000);
+
+        let mut spec = basic_spec("driver");
+        spec.num_nodes = 2;
+        spec.num_tasks = 2;
+        spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
+        let job_id = submit_and_wait(&cm, spec);
+        let snapshot = cm.get_job(job_id).unwrap();
+
+        let k8s = |name: &str| {
+            let mut node = cm.get_node(name).unwrap();
+            node.source = spur_core::node::NodeSource::Kubernetes {
+                namespace: "spur".into(),
+            };
+            node
+        };
+        let nodes = vec![k8s("k1"), k8s("k2")];
+        let state = spur_sched::traits::ClusterState {
+            fabric: None,
+            preemption_handoffs: &std::collections::HashMap::new(),
+            busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
+            nodes: &nodes,
+            partitions: &[],
+            reservations: &[],
+            topology: None,
+            script_placement_default: Default::default(),
+        };
+        cm.update_pending_reasons(&[&snapshot], &state);
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.pending_reason, PendingReason::BadConstraints);
+        assert_eq!(
+            job.state_reason(),
+            crate::script_placement::BATCH_SCRIPT_K8S_UNSUPPORTED
         );
     }
 
@@ -21854,10 +27074,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &[],
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
         cm.update_pending_reasons(&[&snapshot], &empty_state);
@@ -22257,6 +27479,76 @@ state = "UP"
         assert!(cm.submit_job(spec).is_ok());
     }
 
+    /// `def_cpu_per_gpu` has to follow the submit hook, so a partition CPU cap
+    /// it would breach must be re-checked after it fills a value, not only
+    /// validated against the job's (still-zero) requested CPUs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enforce_part_limits_all_rejects_a_def_cpu_per_gpu_breach_at_submit() {
+        use spur_core::resource::ResourceSet;
+
+        fn gpu_job_spec() -> JobSpec {
+            let mut spec = basic_spec("gpu-job");
+            spec.cpus_per_task_unset = true;
+            spec.gpus = Some(spur_core::gpu_request::GpuRequest::new(2, None));
+            spec
+        }
+
+        async fn register_two_gpu_node(cm: &ClusterManager) {
+            cm.register_node(
+                "n1".into(),
+                "n1".into(),
+                ResourceSet {
+                    cpus: 16,
+                    memory_mb: 32000,
+                    devices: vec![gpu_resource(0, 0x1), gpu_resource(1, 0x2)],
+                    ..Default::default()
+                },
+                "127.0.0.1".into(),
+                6818,
+                String::new(),
+                String::new(),
+                spur_core::node::NodeSource::NativeHost,
+                HashMap::new(),
+                Vec::new(),
+                true,
+            )
+            .unwrap();
+            wait_for("n1 registered", || cm.get_node("n1").is_some());
+        }
+
+        // A 2-GPU job fits an 8-CPU-per-node cap with `-c` unset (0 requested),
+        // but not once def_cpu_per_gpu=8 fills in 16 CPUs across its 2 GPUs.
+        let dir_all = TempDir::new().unwrap();
+        let mut cfg_all = test_config();
+        cfg_all.partitions[0].max_cpus_per_node = Some(8);
+        cfg_all.scheduler.def_cpu_per_gpu = Some(8);
+        cfg_all.scheduler.enforce_part_limits = EnforcePartLimits::All;
+        let cm_all = test_cluster_with_config(&dir_all, cfg_all).await;
+        register_two_gpu_node(&cm_all).await;
+        let err = cm_all.submit_job(gpu_job_spec()).expect_err(
+            "def_cpu_per_gpu filling in 16 CPUs on an 8-CPU-capped partition must be rejected",
+        );
+        let SubmitError::InvalidArgument(msg) = err else {
+            panic!("expected InvalidArgument, got {err:?}");
+        };
+        assert!(
+            msg.contains("max_tres_per_node.cpu"),
+            "expected the CPU cap named, got: {msg}"
+        );
+
+        // EnforcePartLimits=No still admits (and would pend on the cap instead).
+        let dir_no = TempDir::new().unwrap();
+        let mut cfg_no = test_config();
+        cfg_no.partitions[0].max_cpus_per_node = Some(8);
+        cfg_no.scheduler.def_cpu_per_gpu = Some(8);
+        let cm_no = test_cluster_with_config(&dir_no, cfg_no).await;
+        register_two_gpu_node(&cm_no).await;
+        assert!(
+            cm_no.submit_job(gpu_job_spec()).is_ok(),
+            "EnforcePartLimits=No must still admit"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_enforcement_any_rejects_when_no_partition_fits() {
         // ANY rejects only when the request fits none of the requested
@@ -22645,6 +27937,7 @@ state = "UP"
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
         let mut r1 = base.clone();
         r1.name = "r1".into();
@@ -22670,6 +27963,7 @@ state = "UP"
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
         let mut r1 = base.clone();
         r1.name = "r1".into();
@@ -22679,6 +27973,341 @@ state = "UP"
         r2.start_time = now + chrono::Duration::hours(1);
         r2.flags.overlap = true;
         assert!(cm.create_reservation(r2).is_ok());
+    }
+
+    fn partitioned_reservation(partition: &str) -> Reservation {
+        let now = chrono::Utc::now();
+        Reservation {
+            name: "r1".into(),
+            start_time: now,
+            end_time: now + chrono::Duration::hours(1),
+            nodes: vec!["n1".into()],
+            accounts: Vec::new(),
+            users: vec!["alice".into()],
+            flags: Default::default(),
+            owner: String::new(),
+            partition: Some(partition.into()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reservation_with_unknown_partition_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let err = cm
+            .create_reservation(partitioned_reservation("nope"))
+            .unwrap_err();
+        assert!(
+            matches!(&err, ReservationError::InvalidArgument(m) if m.contains("unknown partition 'nope'")),
+            "unexpected error: {err:?}"
+        );
+        assert!(cm.get_reservations().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reservation_with_known_partition_is_stored() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        cm.create_reservation(partitioned_reservation("default"))
+            .unwrap();
+        assert_eq!(
+            cm.get_reservations()[0].partition.as_deref(),
+            Some("default")
+        );
+    }
+
+    async fn cluster_with_gpu_partitioned_reservation(dir: &TempDir) -> Arc<ClusterManager> {
+        let mut res = partitioned_reservation("gpu");
+        res.users = vec!["testuser".into()];
+        cluster_with_gpu_bound_reservation(dir, res).await
+    }
+
+    async fn cluster_with_gpu_bound_reservation(
+        dir: &TempDir,
+        res: Reservation,
+    ) -> Arc<ClusterManager> {
+        let cm = test_cluster(dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        cm.create_partition(Partition {
+            name: "gpu".into(),
+            nodes: "n1".into(),
+            state: spur_core::partition::PartitionState::Up,
+            ..Default::default()
+        })
+        .unwrap();
+        wait_for("gpu partition created", || {
+            cm.get_partitions().iter().any(|p| p.name == "gpu")
+        });
+        cm.create_reservation(res).unwrap();
+        wait_for("reservation created", || {
+            cm.reservations.read().iter().any(|r| r.name == "r1")
+        });
+        cm
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_member_naming_a_partitioned_reservation_keeps_the_default_partition() {
+        let dir = TempDir::new().unwrap();
+        let cm = cluster_with_gpu_bound_reservation(&dir, partitioned_reservation("gpu")).await;
+
+        let mut spec = basic_spec("outsider");
+        spec.reservation = Some("r1".into());
+        spec.partition = None;
+        let id = submit_and_wait(&cm, spec);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.partition.as_deref(),
+            Some("default")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn member_by_default_account_runs_in_the_reservation_partition() {
+        let dir = TempDir::new().unwrap();
+        let mut res = partitioned_reservation("gpu");
+        res.users = Vec::new();
+        res.accounts = vec!["research".into()];
+        let cm = cluster_with_gpu_bound_reservation(&dir, res).await;
+        cm.association_cache
+            .insert_default_account("testuser", "research");
+
+        let mut spec = basic_spec("member");
+        spec.reservation = Some("r1".into());
+        spec.partition = None;
+        let id = submit_and_wait(&cm, spec);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.partition.as_deref(),
+            Some("gpu")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_naming_a_partitioned_reservation_runs_in_its_partition() {
+        let dir = TempDir::new().unwrap();
+        let cm = cluster_with_gpu_partitioned_reservation(&dir).await;
+
+        let mut implicit = basic_spec("implicit");
+        implicit.reservation = Some("r1".into());
+        implicit.partition = None;
+        let implicit_id = submit_and_wait(&cm, implicit);
+        assert_eq!(
+            cm.get_job(implicit_id).unwrap().spec.partition.as_deref(),
+            Some("gpu")
+        );
+
+        let mut explicit = basic_spec("explicit");
+        explicit.reservation = Some("r1".into());
+        explicit.partition = Some("default".into());
+        let explicit_id = submit_and_wait(&cm, explicit);
+        assert_eq!(
+            cm.get_job(explicit_id).unwrap().spec.partition.as_deref(),
+            Some("default")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_defaulting_to_a_deleted_reservation_partition_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let cm = cluster_with_gpu_partitioned_reservation(&dir).await;
+        // delete_partition refuses a bound partition; this is the restart case
+        // where spur.conf dropped it, before the invalid-reservation sweep runs.
+        cm.partitions.write().retain(|p| p.name != "gpu");
+
+        let mut spec = basic_spec("orphaned");
+        spec.reservation = Some("r1".into());
+        spec.partition = None;
+        let err = cm.submit_job(spec).unwrap_err();
+        assert!(
+            matches!(err, SubmitError::InvalidArgument(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    fn start_job_in_reservation(cm: &ClusterManager, partition: &str) -> JobId {
+        let mut spec = basic_spec("resv-running");
+        spec.reservation = Some("r1".into());
+        spec.partition = Some(partition.into());
+        let job_id = submit_and_wait(cm, spec);
+        let alloc = scalar_alloc(1, 1000);
+        cm.start_job(
+            job_id,
+            vec!["n1".into()],
+            alloc.clone(),
+            per_node_for(&["n1"], alloc),
+        )
+        .unwrap();
+        settle(cm, job_id, JobState::Running);
+        job_id
+    }
+
+    fn reservation_names(cm: &ClusterManager) -> Vec<String> {
+        let mut names: Vec<String> = cm.get_reservations().into_iter().map(|r| r.name).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_partition_refuses_while_a_reservation_is_bound() {
+        let dir = TempDir::new().unwrap();
+        let cm = cluster_with_gpu_partitioned_reservation(&dir).await;
+
+        let err = cm.delete_partition("gpu").unwrap_err();
+        assert!(
+            matches!(&err, PartitionError::InvalidArgument(m) if m.contains("in use by reservation 'r1'")),
+            "unexpected error: {err:?}"
+        );
+        assert!(cm.get_partitions().iter().any(|p| p.name == "gpu"));
+
+        cm.delete_reservation("r1").unwrap();
+        cm.delete_partition("gpu").unwrap();
+        assert!(!cm.get_partitions().iter().any(|p| p.name == "gpu"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_partition_ignores_unbound_reservations() {
+        let dir = TempDir::new().unwrap();
+        let mut res = partitioned_reservation("gpu");
+        res.partition = None;
+        let cm = cluster_with_gpu_bound_reservation(&dir, res).await;
+
+        cm.delete_partition("gpu").unwrap();
+        assert!(!cm.get_partitions().iter().any(|p| p.name == "gpu"));
+        assert_eq!(reservation_names(&cm), vec!["r1"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partition_delete_apply_is_refused_while_a_reservation_is_bound() {
+        let dir = TempDir::new().unwrap();
+        let cm = cluster_with_gpu_partitioned_reservation(&dir).await;
+
+        let resp = cm.apply_operation(&WalOperation::PartitionDelete { name: "gpu".into() });
+        assert_eq!(resp.partition_delete_blocked_by.as_deref(), Some("r1"));
+        assert!(cm.get_partitions().iter().any(|p| p.name == "gpu"));
+        assert!(!cm.deleted_partition_names.read().contains("gpu"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reservation_create_apply_is_refused_after_its_partition_was_deleted() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        cm.create_partition(gpu_partition()).unwrap();
+        cm.delete_partition("gpu").unwrap();
+
+        let resp = cm.apply_operation(&WalOperation::ReservationCreate {
+            reservation: partitioned_reservation("gpu"),
+        });
+        assert_eq!(
+            resp.reservation_rejected.as_deref(),
+            Some("unknown partition 'gpu'")
+        );
+        assert!(!resp.reservation_created);
+        assert!(cm.get_reservations().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reservation_create_apply_keeps_one_whose_partition_is_only_unloaded() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+
+        let resp = cm.apply_operation(&WalOperation::ReservationCreate {
+            reservation: partitioned_reservation("ghost"),
+        });
+        assert!(resp.reservation_created);
+        assert_eq!(reservation_names(&cm), vec!["r1"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_reservation_survives_replay_when_the_conf_drops_its_partition() {
+        let dir = TempDir::new().unwrap();
+        {
+            let (cm, _) = conf_cluster_with_gpu_bound_reservation(&dir).await;
+            assert_eq!(reservation_names(&cm), vec!["r1"]);
+        }
+        let (cm, _) = test_cluster_with_conf_file(&dir, CPU_ONLY_CONF).await;
+        wait_for("reservation replayed", || {
+            cm.get_reservations().iter().any(|r| r.name == "r1")
+        });
+        assert!(!cm.get_partitions().iter().any(|p| p.name == "gpu"));
+
+        cm.purge_invalid_reservations();
+        assert!(cm.get_reservations().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_invalid_reservations_removes_only_those_with_a_missing_partition() {
+        let dir = TempDir::new().unwrap();
+        let cm = cluster_with_gpu_partitioned_reservation(&dir).await;
+        let mut unbound = partitioned_reservation("gpu");
+        unbound.name = "r2".into();
+        unbound.partition = None;
+        cm.apply_operation(&WalOperation::ReservationCreate {
+            reservation: unbound,
+        });
+        let mut valid = partitioned_reservation("default");
+        valid.name = "r3".into();
+        cm.apply_operation(&WalOperation::ReservationCreate { reservation: valid });
+
+        cm.purge_invalid_reservations();
+        assert_eq!(reservation_names(&cm), vec!["r1", "r2", "r3"]);
+
+        cm.partitions.write().retain(|p| p.name != "gpu");
+        cm.purge_invalid_reservations();
+        assert_eq!(reservation_names(&cm), vec!["r2", "r3"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_invalid_reservations_keeps_one_with_a_running_job() {
+        let dir = TempDir::new().unwrap();
+        let cm = cluster_with_gpu_partitioned_reservation(&dir).await;
+        start_job_in_reservation(&cm, "gpu");
+
+        cm.partitions.write().retain(|p| p.name != "gpu");
+        cm.purge_invalid_reservations();
+        assert_eq!(reservation_names(&cm), vec!["r1"]);
+    }
+
+    const TWO_PARTITION_CONF: &str = "cluster_name = \"test\"\n\n\
+        [[partitions]]\nname = \"cpu\"\nnodes = \"ALL\"\ndefault = true\n\n\
+        [[partitions]]\nname = \"gpu\"\nnodes = \"ALL\"\n";
+    const CPU_ONLY_CONF: &str = "cluster_name = \"test\"\n\n\
+        [[partitions]]\nname = \"cpu\"\nnodes = \"ALL\"\ndefault = true\n";
+
+    async fn conf_cluster_with_gpu_bound_reservation(
+        dir: &TempDir,
+    ) -> (Arc<ClusterManager>, PathBuf) {
+        let (cm, conf_path) = test_cluster_with_conf_file(dir, TWO_PARTITION_CONF).await;
+        register_node(&cm, "n1", 8, 16000);
+        let mut res = partitioned_reservation("gpu");
+        res.users = vec!["testuser".into()];
+        cm.create_reservation(res).unwrap();
+        (cm, conf_path)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_purges_reservations_bound_to_a_partition_dropped_from_conf() {
+        let dir = TempDir::new().unwrap();
+        let (cm, conf_path) = conf_cluster_with_gpu_bound_reservation(&dir).await;
+
+        std::fs::write(&conf_path, CPU_ONLY_CONF).unwrap();
+        cm.reconfigure().unwrap();
+        assert!(!cm.get_partitions().iter().any(|p| p.name == "gpu"));
+        assert!(cm.get_reservations().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_keeps_a_dropped_partition_whose_reservation_has_a_running_job() {
+        let dir = TempDir::new().unwrap();
+        let (cm, conf_path) = conf_cluster_with_gpu_bound_reservation(&dir).await;
+        // The job runs in cpu, so only the reservation, not a job, pins gpu.
+        start_job_in_reservation(&cm, "cpu");
+
+        std::fs::write(&conf_path, CPU_ONLY_CONF).unwrap();
+        cm.reconfigure().unwrap();
+        assert!(cm.get_partitions().iter().any(|p| p.name == "gpu"));
+        assert_eq!(reservation_names(&cm), vec!["r1"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -22696,6 +28325,7 @@ state = "UP"
             users: vec!["testuser".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
 
@@ -22829,6 +28459,7 @@ state = "UP"
             users: vec!["testuser".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
 
@@ -22864,6 +28495,7 @@ state = "UP"
             users: vec!["testuser".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
         let mut spec = basic_spec("resv-ended");
@@ -22914,6 +28546,75 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_node_preemption_keeps_protected_and_unneeded_tenants() {
+        let dir = TempDir::new().unwrap();
+        let mut config = preempting_config();
+        config.scheduler.preempt_victim_order.clear();
+        config.scheduler.preempt_exempt_time = 0;
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 4, 100);
+        insert_preempting_qos_pair(&cm, "low", "high");
+        let mut tenants = Vec::new();
+        for (name, qos, cpus, mem) in [
+            ("protected", "high", 2, 60),
+            ("eligible-a", "low", 1, 20),
+            ("eligible-b", "low", 1, 20),
+        ] {
+            let mut spec = basic_spec(name);
+            spec.qos = Some(qos.into());
+            spec.cpus_per_task = cpus;
+            spec.memory_per_node_mb = Some(mem);
+            let id = submit_and_wait(&cm, spec);
+            let allocation = scalar_alloc(cpus, mem);
+            cm.start_job(
+                id,
+                vec!["n1".into()],
+                allocation.clone(),
+                per_node_for(&["n1"], allocation),
+            )
+            .unwrap();
+            settle(&cm, id, JobState::Running);
+            tenants.push(cm.get_job(id).unwrap());
+        }
+        let mut spec = basic_spec("preemptor");
+        spec.qos = Some("high".into());
+        spec.memory_per_node_mb = Some(20);
+        let id = submit_and_wait(&cm, spec);
+        let pending = cm.get_job(id).unwrap();
+        assert!(!pending.spec.exclusive);
+        crate::scheduler_loop::try_preempt(
+            &cm,
+            &cm.get_partitions(),
+            &cm.get_nodes(),
+            &[&pending],
+            &cm.config().scheduler,
+        )
+        .await;
+        settle(&cm, tenants[1].job_id, JobState::Completing);
+        assert_eq!(
+            cm.get_job(tenants[1].job_id).unwrap().preempted_by,
+            Some(id)
+        );
+        for before in [&tenants[0], &tenants[2]] {
+            let after = cm.get_job(before.job_id).unwrap();
+            assert_eq!(after.state, JobState::Running);
+            assert_eq!(after.per_node_alloc, before.per_node_alloc);
+            assert_eq!(after.run_attempt, before.run_attempt);
+            assert_eq!(after.preempted_by, None);
+        }
+        report_nodes_released(&cm, tenants[1].job_id);
+        settle(&cm, tenants[1].job_id, JobState::Cancelled);
+        let assignments = run_one_scheduling_pass(&cm);
+        let assignment = assignments
+            .iter()
+            .find(|a| a.job_id == id)
+            .expect("shared placement");
+        assert_eq!(assignment.nodes, ["n1"]);
+        assert_eq!(assignment.per_node_alloc["n1"].cpus, 1);
+        assert_eq!(assignment.per_node_alloc["n1"].memory_mb, 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn preempt_skips_jobs_in_active_reservation_at_same_tier() {
         let dir = TempDir::new().unwrap();
         let config = preempting_config();
@@ -22929,6 +28630,7 @@ state = "UP"
             users: vec!["testuser".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
         insert_preempting_qos_pair(&cm, "low", "high");
@@ -22970,10 +28672,6 @@ state = "UP"
         let config = preempting_config();
         let cm = test_cluster_with_config(&dir, config).await;
         insert_preempting_qos_pair(&cm, "low", "high");
-        // One victim per node: the atomic per-node eviction search vacates a
-        // node only when every occupant on it is evictable, so two victims
-        // sharing one node would both go in the same tick and never exercise
-        // the drain guard this test targets.
         register_node(&cm, "n1", 4, 8000);
         register_node(&cm, "n2", 4, 8000);
 
@@ -23085,6 +28783,7 @@ state = "UP"
 
         let mut high = basic_spec("high");
         high.qos = Some("high".into());
+        high.exclusive = true;
         submit_and_wait(&cm, high);
 
         let pending = cm.pending_jobs();
@@ -23103,37 +28802,9 @@ state = "UP"
         settle(&cm, low_id, JobState::Cancelled);
     }
 
-    /// Exercise both real placement and its quota-classification trial with the same fixture.
+    /// One placement pass over the classified jobs, charging limits as each starts.
     fn run_one_scheduling_pass(cm: &Arc<ClusterManager>) -> Vec<spur_sched::traits::Assignment> {
-        let pending = cm.pending_jobs();
-        let nodes = cm.nodes_off_dispatch_cooldown(&pending);
-        let partitions = cm.get_partitions();
-        let reservations = cm.get_reservations();
-        let busy_until = crate::scheduler_loop::running_jobs_busy_until(cm);
-        let handoffs = cm.preemption_handoffs(&pending, &nodes, &reservations);
-        let state = spur_sched::traits::ClusterState {
-            nodes: &nodes,
-            partitions: &partitions,
-            reservations: &reservations,
-            topology: None,
-            fabric: None,
-            busy_until: &busy_until,
-            preemption_handoffs: &handoffs,
-        };
-        let mut scheduler = spur_sched::backfill::BackfillScheduler::new(
-            cm.config().scheduler.max_jobs_per_cycle as usize,
-        );
-        let assignments = crate::scheduler_loop::claimed_assignments(
-            &mut scheduler,
-            &pending,
-            &state,
-            &HashSet::new(),
-        );
-        let classification = cm.classify_pending_jobs_with(&HashSet::new());
-        let trial =
-            crate::scheduler_loop::trial_placement(cm, &mut scheduler.for_trial(), &classification);
-        assert_eq!(trial, assignments.iter().map(|a| a.job_id).collect());
-        assignments
+        crate::scheduler_loop::test_pass(cm).assignments
     }
 
     /// A pending bystander with a lower QOS base than the hunter (6000 vs 11000)
@@ -23184,6 +28855,7 @@ state = "UP"
 
         let mut hunter = basic_spec("hunter");
         hunter.qos = Some(hunter_qos.into());
+        hunter.exclusive = true;
         hunter.nodelist = Some(node.into());
         let hunter_id = submit_and_wait(cm, hunter);
         (victim_id, hunter_id)
@@ -23225,6 +28897,7 @@ state = "UP"
         let (victim_id, hunter_id) = run_victim_and_submit_hunter(cm, node, victim_qos, hunter_qos);
         let signaled_at = Utc::now();
         let pending = PreemptPending {
+            preemption_claim: None,
             signaled_at,
             deadline: signaled_at + chrono::Duration::seconds(600),
             preempted_by: hunter_id,
@@ -23295,7 +28968,7 @@ state = "UP"
             assert_eq!(outcome.requeued, 1);
             assert!(outcome.killed[0].idle_fill);
             cm.release_job(pinned_id).unwrap();
-            let classification = cm.classify_pending_jobs_with(&HashSet::new());
+            let classification = cm.classify_pending_jobs();
             assert!(cm.get_job(pinned_id).unwrap().idle_fill);
             assert!(classification
                 .jobs
@@ -23545,8 +29218,18 @@ state = "UP"
                     cm.hold_job(owner).unwrap();
                 }
                 _ => {
-                    cm.update_job(owner, None, None, None, None, None, None, Some("n1".into()))
-                        .unwrap();
+                    cm.update_job(
+                        owner,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("n1".into()),
+                        true,
+                    )
+                    .unwrap();
                 }
             }
             let pending = cm.pending_jobs();
@@ -23569,6 +29252,7 @@ state = "UP"
         let victim = run_job_on(cm, "victim", "n1");
         let owner = submit_and_wait(cm, basic_spec("owner"));
         cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             run_attempt: Some(cm.get_job(victim).unwrap().run_attempt),
             job_id: victim,
             begin_time: Utc::now() + chrono::Duration::hours(1),
@@ -23590,6 +29274,7 @@ state = "UP"
         }
         let owner = requeue_into_earmark(&cm);
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: owner,
             nodes: vec!["n2".into()],
             resources: scalar_alloc(2, 4000),
@@ -23597,6 +29282,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 1,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: Some(Utc::now()),
         });
         assert!(cm.preempt_freed_nodes_raw().is_empty());
@@ -23623,6 +29311,7 @@ state = "UP"
         let victim = run_job_on(&cm, "victim", "n1");
         let owner = run_job_on(&cm, "owner", "n2");
         cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             run_attempt: Some(cm.get_job(victim).unwrap().run_attempt),
             job_id: victim,
             begin_time: Utc::now() + chrono::Duration::hours(1),
@@ -23654,6 +29343,7 @@ state = "UP"
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
         assert!(handoffs().is_empty());
@@ -23787,6 +29477,8 @@ state = "UP"
             job_id: short,
             nodes: vec!["n1".into()],
             per_node_alloc: HashMap::new(),
+            partition: None,
+            memory_adjustment: None,
         }];
         let partitions = cm.get_partitions();
         let pending = cm.get_job(wide).unwrap();
@@ -23833,6 +29525,7 @@ state = "UP"
         let blocker = run_with_qos(&cm, "blocker", "low", "n2", 2);
         let mut hunter = basic_spec("hunter");
         hunter.qos = Some("high".into());
+        hunter.exclusive = true;
         hunter.nodelist = Some("n1,n2".into());
         hunter.num_nodes = 2;
         hunter.num_tasks = 2;
@@ -23986,14 +29679,12 @@ state = "UP"
             fabric: None,
             busy_until: &busy_until,
             preemption_handoffs: &handoffs,
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
         };
+        use spur_sched::traits::Scheduler as _;
         let mut scheduler = spur_sched::backfill::BackfillScheduler::new(100);
-        let assignments = crate::scheduler_loop::claimed_assignments(
-            &mut scheduler,
-            &pending,
-            &state,
-            &HashSet::new(),
-        );
+        let assignments = scheduler.schedule(&pending, &state);
         assert_eq!(assignments.len(), 1);
         assert_eq!(assignments[0].job_id, owner);
         let released =
@@ -24033,6 +29724,7 @@ state = "UP"
         cm.jobs.write().get_mut(&victim).unwrap().spec.qos = Some("low".into());
         let mut owner = basic_spec("owner");
         owner.qos = Some("high".into());
+        owner.exclusive = true;
         owner.nodelist = Some("n1".into());
         owner.time_limit = Some(chrono::Duration::minutes(1));
         let owner = submit_and_wait(&cm, owner);
@@ -24467,6 +30159,7 @@ state = "UP"
             users: vec!["testuser".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
         let mut reserved = basic_spec("reserved");
@@ -24776,6 +30469,7 @@ state = "UP"
 
         let mut primus = basic_spec("primus");
         primus.qos = Some("primus".into());
+        primus.exclusive = true;
         submit_and_wait(&cm, primus);
 
         let pending = cm.pending_jobs();
@@ -24827,6 +30521,7 @@ state = "UP"
         let mut primus = basic_spec("primus");
         primus.priority = Some(1000);
         primus.qos = Some("primus".into());
+        primus.exclusive = true;
         submit_and_wait(&cm, primus);
 
         let pending = cm.pending_jobs();
@@ -24945,6 +30640,7 @@ state = "UP"
 
         let mut high = basic_spec("high");
         high.qos = Some("high".into());
+        high.exclusive = true;
         submit_and_wait(&cm, high);
 
         let pending = cm.pending_jobs();
@@ -25205,6 +30901,7 @@ state = "UP"
         let mut unplaceable = basic_spec("unplaceable");
         unplaceable.priority = Some(10_000);
         unplaceable.qos = Some("high".into());
+        unplaceable.exclusive = true;
         unplaceable.gres = vec!["1".into()];
         let unplaceable_id = submit_and_wait(&cm, unplaceable);
         let unplaceable_job = cm.get_job(unplaceable_id).unwrap();
@@ -25231,6 +30928,7 @@ state = "UP"
         let mut placeable = basic_spec("placeable");
         placeable.priority = Some(10_000);
         placeable.qos = Some("high".into());
+        placeable.exclusive = true;
         let placeable_id = submit_and_wait(&cm, placeable);
         let placeable_job = cm.get_job(placeable_id).unwrap();
         crate::scheduler_loop::try_preempt(
@@ -25275,6 +30973,7 @@ state = "UP"
         let mut high = basic_spec("high");
         high.priority = Some(10_000);
         high.qos = Some("high".into());
+        high.exclusive = true;
         high.num_nodes = 2;
         high.num_tasks = 2;
         let high_id = submit_and_wait(&cm, high);
@@ -25294,6 +30993,265 @@ state = "UP"
             report_nodes_released(&cm, id);
             settle(&cm, id, JobState::Cancelled);
         }
+    }
+
+    const H: i64 = 3600;
+
+    /// Starts one 1-cpu job in `qos` per `(node, seconds running)`, on one clock reading,
+    /// and returns their ids in order.
+    fn start_jobs_in_qos(cm: &Arc<ClusterManager>, qos: &str, jobs: &[(&str, i64)]) -> Vec<JobId> {
+        let now = Utc::now();
+        jobs.iter()
+            .enumerate()
+            .map(|(i, (node, secs))| {
+                let mut spec = basic_spec(&format!("{qos}-{i}"));
+                spec.priority = Some(100);
+                spec.qos = Some(qos.into());
+                let id = submit_and_wait(cm, spec);
+                let res = scalar_alloc(1, 1000);
+                cm.start_job(
+                    id,
+                    vec![(*node).into()],
+                    res.clone(),
+                    per_node_for(&[node], res),
+                )
+                .unwrap();
+                settle(cm, id, JobState::Running);
+                let mut all = cm.jobs.write();
+                let job = all.get_mut(&id).unwrap();
+                job.start_time = Some(now - chrono::Duration::seconds(*secs));
+                id
+            })
+            .collect()
+    }
+
+    /// Two nodes, `jobs` running in "low", and one preemption for a single-node
+    /// "high" job. Checks that exactly the jobs at the `expected` indexes start draining.
+    async fn preempt_among(
+        config: spur_core::config::SlurmConfig,
+        jobs: &[(&str, i64)],
+        expected: &[usize],
+    ) {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        register_node(&cm, "n2", 8, 16000);
+        insert_preempting_qos_pair(&cm, "low", "high");
+        let ids = start_jobs_in_qos(&cm, "low", jobs);
+        let mut high = basic_spec("high");
+        high.exclusive = true;
+        preempt_for_high(&cm, high).await;
+        assert_draining(&cm, &ids, expected);
+    }
+
+    /// Submits `spec` in the "high" QOS and runs one preemption pass for it.
+    async fn preempt_for_high(cm: &Arc<ClusterManager>, mut spec: JobSpec) -> Job {
+        spec.priority = Some(10_000);
+        spec.qos = Some("high".into());
+        let high_id = submit_and_wait(cm, spec);
+        let high_job = cm.get_job(high_id).unwrap();
+        let partitions = cm.get_partitions();
+        crate::scheduler_loop::try_preempt(
+            cm,
+            &partitions,
+            &cm.get_nodes(),
+            &[&high_job],
+            &cm.config().scheduler,
+        )
+        .await;
+        high_job
+    }
+
+    fn assert_draining(cm: &ClusterManager, ids: &[JobId], expected: &[usize]) {
+        for (i, id) in ids.iter().enumerate() {
+            if expected.contains(&i) {
+                settle(cm, *id, JobState::Completing);
+            } else {
+                assert_eq!(cm.get_job(*id).unwrap().state, JobState::Running, "job {i}");
+            }
+        }
+    }
+
+    fn config_with_victim_order(
+        keys: Vec<spur_core::partition::VictimOrderKey>,
+    ) -> spur_core::config::SlurmConfig {
+        let mut config = preempting_config();
+        config.scheduler.preempt_victim_order = keys;
+        config
+    }
+
+    // Each case runs twice with the nodes swapped, so neither node name nor the hash
+    // can pass both orientations: only the key under test can.
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_default_order_evicts_the_least_work() {
+        let one_on_n2 = [("n1", H), ("n1", H), ("n2", 5 * H)];
+        let one_on_n1 = [("n1", 5 * H), ("n2", H), ("n2", H)];
+        preempt_among(preempting_config(), &one_on_n2, &[0, 1]).await;
+        preempt_among(preempting_config(), &one_on_n1, &[1, 2]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fewest_jobs_first_evicts_the_node_with_fewest_jobs() {
+        use spur_core::partition::VictimOrderKey::*;
+        let config = || config_with_victim_order(vec![FewestJobs, LeastWork, Hash]);
+        preempt_among(config(), &[("n1", H), ("n1", H), ("n2", 5 * H)], &[2]).await;
+        preempt_among(config(), &[("n1", 5 * H), ("n2", H), ("n2", H)], &[0]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_default_order_evicts_the_least_work_among_equal_job_counts() {
+        preempt_among(preempting_config(), &[("n1", 10 * H), ("n2", H)], &[1]).await;
+        preempt_among(preempting_config(), &[("n1", H), ("n2", 10 * H)], &[0]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_requeued_job_restarts_its_run_clock() {
+        // Job 0 ran five hours on n1, was requeued and started again; job 1 has run one.
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_config(&dir, preempting_config()).await;
+        register_node(&cm, "n1", 8, 16000);
+        register_node(&cm, "n2", 8, 16000);
+        insert_preempting_qos_pair(&cm, "low", "high");
+        let ids = start_jobs_in_qos(&cm, "low", &[("n1", 5 * H), ("n2", H)]);
+        cm.requeue_job_by_user(ids[0], "testuser", true, false)
+            .unwrap();
+        settle(&cm, ids[0], JobState::Pending);
+        let res = scalar_alloc(1, 1000);
+        cm.start_job(
+            ids[0],
+            vec!["n1".into()],
+            res.clone(),
+            per_node_for(&["n1"], res),
+        )
+        .unwrap();
+        settle(&cm, ids[0], JobState::Running);
+
+        let mut high = basic_spec("high");
+        high.exclusive = true;
+        preempt_for_high(&cm, high).await;
+        assert_draining(&cm, &ids, &[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_one_node_gpu_total_evicts_only_a_node_that_can_host_it() {
+        // n1 has 8 GPUs under an hour-old job; n2 has 1 GPU under a minute-old one.
+        // Only n1 can host `--gpus=8`, though n2's job has less work to lose.
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_config(&dir, preempting_config()).await;
+        let gpus = |n: u64, base: u64| (0..n).map(|i| gpu_resource(i as u32, base + i)).collect();
+        register_gpu_node(&cm, "n1", gpus(8, 100));
+        register_gpu_node(&cm, "n2", gpus(1, 200));
+        insert_preempting_qos_pair(&cm, "low", "high");
+        let start = |node: &str, sids: &[u64], secs: i64| {
+            let mut spec = basic_spec(&format!("low-{node}"));
+            spec.priority = Some(100);
+            spec.qos = Some("low".into());
+            let id = submit_and_wait(&cm, spec);
+            let mut res = ResourceAllocations::from_device_ids("gpu", sids);
+            res.cpus = 1;
+            res.memory_mb = 1000;
+            cm.start_job(
+                id,
+                vec![node.into()],
+                res.clone(),
+                per_node_for(&[node], res),
+            )
+            .unwrap();
+            settle(&cm, id, JobState::Running);
+            cm.jobs.write().get_mut(&id).unwrap().start_time =
+                Some(Utc::now() - chrono::Duration::seconds(secs));
+            id
+        };
+        let ids = [
+            start("n1", &(100..108).collect::<Vec<_>>(), H),
+            start("n2", &[200], 60),
+        ];
+
+        let mut spec = basic_spec("high");
+        spec.gpus = Some(spur_core::gpu_request::GpuRequest::new(8, None));
+        let high = preempt_for_high(&cm, spec).await;
+        assert_draining(&cm, &ids, &[0]);
+
+        report_nodes_released(&cm, ids[0]);
+        settle(&cm, ids[0], JobState::Cancelled);
+        let placed = crate::scheduler_loop::place(
+            &cm,
+            &mut spur_sched::backfill::BackfillScheduler::new(10),
+            &[cm.get_job(high.job_id).unwrap()],
+            &mut spur_sched::traits::AdmitAll,
+        );
+        assert!(
+            placed.iter().any(|a| a.job_id == high.job_id),
+            "the freed node hosts the job"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_victim_order_takes_the_lowest_named_node() {
+        let config = || config_with_victim_order(Vec::new());
+        preempt_among(config(), &[("n1", H), ("n1", H), ("n2", 5 * H)], &[0, 1]).await;
+        preempt_among(config(), &[("n1", 5 * H), ("n2", H), ("n2", H)], &[0]).await;
+    }
+
+    /// Two nodes, `jobs` running in an idle-fill preemptable QOS, and one reclaim for
+    /// an in-quota job that needs one node. Returns the nodes it freed.
+    async fn reclaim_among(
+        config: spur_core::config::SlurmConfig,
+        jobs: &[(&str, i64)],
+    ) -> HashSet<String> {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        register_node(&cm, "n2", 8, 16000);
+        cm.qos_cache().insert(Qos {
+            name: "burst".into(),
+            priority: 100,
+            idle_fill_preemptable: true,
+            ..Default::default()
+        });
+        cm.qos_cache().insert(Qos {
+            name: "claim".into(),
+            priority: 10_000,
+            ..Default::default()
+        });
+        start_jobs_in_qos(&cm, "burst", jobs);
+
+        let mut claim = basic_spec("claim");
+        claim.qos = Some("claim".into());
+        claim.exclusive = true;
+        let claim_id = submit_and_wait(&cm, claim);
+        let claimer = cm.get_job(claim_id).unwrap();
+        let freed = crate::scheduler_loop::reclaim_for(&cm, &[&claimer]).await;
+        assert!(!freed.is_empty());
+        freed.into_iter().collect()
+    }
+
+    fn node_set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reclaim_follows_the_default_order() {
+        // Two short borrowed runs lose less work than one long one, so their node goes.
+        let one_on_n2 = [("n1", H), ("n1", H), ("n2", 5 * H)];
+        let one_on_n1 = [("n1", 5 * H), ("n2", H), ("n2", H)];
+        assert_eq!(
+            reclaim_among(test_config(), &one_on_n2).await,
+            node_set(&["n1"])
+        );
+        assert_eq!(
+            reclaim_among(test_config(), &one_on_n1).await,
+            node_set(&["n2"])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reclaim_takes_the_lowest_named_node_when_the_order_is_empty() {
+        let mut config = test_config();
+        config.scheduler.preempt_victim_order = Vec::new();
+        let jobs = [("n1", H), ("n1", H), ("n2", 5 * H)];
+        assert_eq!(reclaim_among(config, &jobs).await, node_set(&["n1"]));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -25637,6 +31595,7 @@ state = "UP"
                 users: vec!["testuser".into()],
                 flags: Default::default(),
                 owner: String::new(),
+                partition: None,
             },
         });
 
@@ -25667,6 +31626,7 @@ state = "UP"
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
         cm.apply_operation(&WalOperation::ReservationCreate {
             reservation: res.clone(),
@@ -25714,6 +31674,7 @@ state = "UP"
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
         cm.apply_operation(&WalOperation::ReservationCreate {
             reservation: res.clone(),
@@ -25738,6 +31699,7 @@ state = "UP"
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
         let cm1 = cm.clone();
         let cm2 = cm.clone();
@@ -25773,6 +31735,7 @@ state = "UP"
                 users: vec!["alice".into()],
                 flags: Default::default(),
                 owner: String::new(),
+                partition: Some("default".into()),
             })
             .unwrap();
             assert_eq!(cm.get_reservations().len(), 1);
@@ -25783,6 +31746,10 @@ state = "UP"
             cm2.get_reservations().iter().any(|r| r.name == "r1")
         });
         assert_eq!(cm2.get_reservations().len(), 1);
+        assert_eq!(
+            cm2.get_reservations()[0].partition.as_deref(),
+            Some("default")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -25803,6 +31770,7 @@ state = "UP"
                 ..Default::default()
             },
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
 
@@ -25841,6 +31809,7 @@ state = "UP"
             users: Vec::new(),
             flags: Default::default(),
             owner: "alice".into(),
+            partition: None,
         })
         .unwrap();
 
@@ -25880,6 +31849,7 @@ state = "UP"
                 users: Vec::new(),
                 flags: Default::default(),
                 owner: "root".into(),
+                partition: None,
             })
             .unwrap_err();
         assert!(
@@ -25911,6 +31881,7 @@ state = "UP"
                     ..Default::default()
                 },
                 owner: String::new(),
+                partition: None,
             },
         });
 
@@ -25945,6 +31916,7 @@ state = "UP"
             users: vec!["alice".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
 
@@ -26057,6 +32029,7 @@ state = "UP"
                 users: vec!["testuser".into()],
                 flags: Default::default(),
                 owner: String::new(),
+                partition: None,
             })
             .unwrap();
 
@@ -26100,6 +32073,7 @@ state = "UP"
                     ..Default::default()
                 },
                 owner: String::new(),
+                partition: None,
             })
             .unwrap();
 
@@ -26135,6 +32109,7 @@ state = "UP"
             users: vec!["testuser".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
 
@@ -26571,6 +32546,299 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_cpus_per_gpu_job_charges_qos_its_per_gpu_cpus() {
+        // A `--cpus-per-gpu` job needs more CPUs than tasks x -c; the group cap
+        // must see them.
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let mut grp = TresRecord::new();
+        grp.set(TresType::Cpu, 4);
+        cm.qos_cache().insert(Qos {
+            name: "grp".into(),
+            limits: spur_core::accounting::QosLimits {
+                grp_tres: Some(grp),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut s1 = basic_spec("g1");
+        s1.qos = Some("grp".into());
+        s1.gres = vec!["gpu:2".into()];
+        s1.cpus_per_gpu = Some(2);
+        s1.cpus_per_task_unset = true;
+        let j1 = submit_and_wait(&cm, s1);
+        let res = scalar_alloc(4, 1000);
+        cm.start_job(
+            j1,
+            vec!["n1".into()],
+            res.clone(),
+            per_node_for(&["n1"], res),
+        )
+        .unwrap();
+        settle(&cm, j1, JobState::Running);
+
+        let mut s2 = basic_spec("g2");
+        s2.qos = Some("grp".into());
+        let j2 = submit_and_wait(&cm, s2);
+
+        cm.refresh_pending_reasons();
+        assert_eq!(
+            cm.get_job(j2).unwrap().pending_reason,
+            PendingReason::QosGrpCpuLimit
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_cpus_per_gpu_job_charges_its_account_its_per_gpu_cpus() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let mut grp = TresRecord::new();
+        grp.set(TresType::Cpu, 4);
+        cm.association_cache().insert_limits(
+            "testuser",
+            "research",
+            spur_core::accounting::AccountLimits {
+                grp_tres: Some(grp),
+                ..Default::default()
+            },
+        );
+
+        let mut s1 = basic_spec("c1");
+        s1.account = Some("research".into());
+        s1.gres = vec!["gpu:2".into()];
+        s1.cpus_per_gpu = Some(2);
+        s1.cpus_per_task_unset = true;
+        let j1 = submit_and_wait(&cm, s1);
+        let res = scalar_alloc(4, 1000);
+        cm.start_job(
+            j1,
+            vec!["n1".into()],
+            res.clone(),
+            per_node_for(&["n1"], res),
+        )
+        .unwrap();
+        settle(&cm, j1, JobState::Running);
+
+        let mut s2 = basic_spec("c2");
+        s2.account = Some("research".into());
+        let j2 = submit_and_wait(&cm, s2);
+
+        cm.refresh_pending_reasons();
+        assert_eq!(
+            cm.get_job(j2).unwrap().pending_reason,
+            PendingReason::AssocGrpCpuLimit
+        );
+    }
+
+    #[test]
+    fn job_tres_charges_the_job_total_including_cpus_per_gpu() {
+        let mut spec = basic_spec("per-gpu");
+        spec.gres = vec!["gpu:2".into()];
+        spec.cpus_per_gpu = Some(8);
+        let job = Job::new(1, spec);
+        assert_eq!(job_tres(&job).get(TresType::Cpu), 16);
+    }
+
+    /// 4 general CPUs and 2 GPUs reserving 4 CPUs each, in partition "default".
+    fn reserved_layout_node() -> Node {
+        use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
+        let gpu = |id: u64| Device::gpu(id, "mi300x", id as u32);
+        let mut node = Node::new(
+            "n1".into(),
+            ResourceSet {
+                cpus: 12,
+                memory_mb: 16000,
+                devices: vec![gpu(1), gpu(2)],
+                ..Default::default()
+            },
+        );
+        node.state = NodeState::Idle;
+        node.partitions = vec!["default".into()];
+        node.core_layout = Some(CoreLayout {
+            spec_cpus: vec![],
+            mem_spec_mb: 0,
+            gpu_reserved: vec![
+                GpuReservedCpus {
+                    stable_id: 1,
+                    cpus: vec![0, 1, 2, 3],
+                },
+                GpuReservedCpus {
+                    stable_id: 2,
+                    cpus: vec![4, 5, 6, 7],
+                },
+            ],
+            general_cpus: vec![8, 9, 10, 11],
+            daemons_off_spec: false,
+            trimmed_cpus: vec![],
+        });
+        node
+    }
+
+    #[test]
+    fn a_cpu_only_job_bigger_than_the_general_pool_is_never_runnable() {
+        let node = reserved_layout_node();
+        let nodes: HashMap<String, Node> = [("n1".to_string(), node.clone())].into();
+        let mut spec = basic_spec("big");
+        spec.partition = Some("default".into());
+        spec.num_tasks = 6;
+        let big = Job::new(1, spec.clone());
+        assert_eq!(
+            resource_impossible_reason(&big, &nodes, &[]),
+            Some(PendingReason::NodeConfigUnavailable)
+        );
+        assert!(job_candidate_node_names(&big, std::slice::from_ref(&node)).is_empty());
+
+        spec.num_tasks = 4;
+        let fits = Job::new(2, spec);
+        assert_eq!(resource_impossible_reason(&fits, &nodes, &[]), None);
+    }
+
+    #[test]
+    fn hook_cpus_reports_the_fullest_node() {
+        let spec = basic_spec("hook");
+        let allocs: HashMap<String, ResourceAllocations> = [
+            ("a".to_string(), ResourceAllocations::with_scalar(16, 0)),
+            ("b".to_string(), ResourceAllocations::with_scalar(8, 0)),
+        ]
+        .into();
+        assert_eq!(hook_cpus(&spec, &allocs), 16);
+        assert_eq!(hook_cpus(&spec, &HashMap::new()), 1);
+    }
+
+    #[test]
+    fn epilog_hook_context_reports_the_same_cpus_as_the_prolog() {
+        let mut spec = basic_spec("epilog-cpus");
+        spec.gres = vec!["gpu:2".into()];
+        spec.cpus_per_gpu = Some(8);
+        let mut job = Job::new(42, spec.clone());
+        job.allocated_nodes = vec!["a".to_string(), "b".to_string()];
+        job.per_node_alloc = [
+            ("a".to_string(), ResourceAllocations::with_scalar(16, 0)),
+            ("b".to_string(), ResourceAllocations::with_scalar(8, 0)),
+        ]
+        .into();
+
+        let ctx = epilog_hook_context(42, Some(&job));
+        assert_eq!(ctx.cpus, hook_cpus(&spec, &job.per_node_alloc));
+        assert_eq!(ctx.cpus, 16);
+    }
+
+    #[test]
+    fn a_general_pool_shortfall_is_described() {
+        let node = reserved_layout_node();
+        let nodes: HashMap<String, Node> = [("n1".to_string(), node)].into();
+        let mut spec = basic_spec("big");
+        spec.partition = Some("default".into());
+        spec.num_tasks = 6;
+        assert_eq!(
+            general_pool_shortfall(&Job::new(1, spec.clone()), &nodes, &[]).as_deref(),
+            Some(
+                "CPU-only job needs 6 CPUs; at most 4 per node are available outside \
+                 GPU-reserved and spec cores"
+            )
+        );
+
+        spec.num_tasks = 1;
+        spec.cpus_per_task = 10;
+        spec.gres = vec!["gpu:1".into()];
+        assert_eq!(
+            general_pool_shortfall(&Job::new(2, spec.clone()), &nodes, &[]).as_deref(),
+            Some(
+                "GPU job needs 6 CPUs beyond its GPUs' reserved cores; at most 4 per node \
+                 are available outside GPU-reserved and spec cores"
+            )
+        );
+
+        spec.cpus_per_task = 13;
+        assert_eq!(
+            general_pool_shortfall(&Job::new(3, spec), &nodes, &[]),
+            None,
+            "too big for the whole node is not a pool shortfall"
+        );
+    }
+
+    fn reserved_layout_node_with_vnics() -> HashMap<String, Node> {
+        let mut node = reserved_layout_node();
+        for (i, id) in [0x900u64, 0x901].into_iter().enumerate() {
+            node.total_resources
+                .devices
+                .push(Device::new("vnic", "ainic", id, i as u32));
+        }
+        [("n1".to_string(), node)].into()
+    }
+
+    #[test]
+    fn a_gpu_and_vnic_shortfall_counts_only_its_gpus_reserved_cores() {
+        let nodes = reserved_layout_node_with_vnics();
+        let mut spec = basic_spec("gpu-vnic");
+        spec.partition = Some("default".into());
+        spec.cpus_per_task = 10;
+        spec.gres = vec!["gpu:1".into(), "vnic:1".into()];
+        assert_eq!(
+            general_pool_shortfall(&Job::new(1, spec), &nodes, &[]).as_deref(),
+            Some(
+                "GPU job needs 6 CPUs beyond its GPUs' reserved cores; at most 4 per node \
+                 are available outside GPU-reserved and spec cores"
+            )
+        );
+    }
+
+    #[test]
+    fn a_nic_only_shortfall_is_described_against_the_general_pool() {
+        let nodes = reserved_layout_node_with_vnics();
+        let mut spec = basic_spec("vnic-only");
+        spec.partition = Some("default".into());
+        spec.cpus_per_task = 6;
+        spec.gres = vec!["vnic:2".into()];
+        assert_eq!(
+            general_pool_shortfall(&Job::new(1, spec), &nodes, &[]).as_deref(),
+            Some(
+                "CPU-only job needs 6 CPUs; at most 4 per node are available outside \
+                 GPU-reserved and spec cores"
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_job_shows_its_general_pool_shortfall() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.nodes.write().insert("n1".into(), reserved_layout_node());
+        let mut spec = basic_spec("big");
+        spec.partition = Some("default".into());
+        spec.num_tasks = 6;
+        let id = submit_and_wait(&cm, spec);
+        cm.refresh_pending_reasons();
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.pending_reason, PendingReason::NodeConfigUnavailable);
+        assert!(
+            job.state_reason_display()
+                .contains("outside GPU-reserved and spec cores"),
+            "{}",
+            job.state_reason_display()
+        );
+    }
+
+    #[test]
+    fn a_gpu_job_covered_by_its_reserved_cores_is_runnable() {
+        let node = reserved_layout_node();
+        let nodes: HashMap<String, Node> = [("n1".to_string(), node.clone())].into();
+        let mut spec = basic_spec("gpu");
+        spec.partition = Some("default".into());
+        spec.gres = vec!["gpu:2".into()];
+        spec.cpus_per_task = 12;
+        let job = Job::new(1, spec);
+        assert_eq!(resource_impossible_reason(&job, &nodes, &[]), None);
+        assert_eq!(
+            job_candidate_node_names(&job, std::slice::from_ref(&node)),
+            vec!["n1".to_string()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn association_default_qos_reaches_real_enforcement() {
         // A default isn't just cosmetic: it's subject to the QOS's limits
         // exactly as if --qos had been passed explicitly.
@@ -26888,39 +33156,6 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn in_pass_qos_grp_node_block_tags_reason_not_none() {
-        // Two 1-node jobs, QOS grp_tres node=1, nothing running: the second is
-        // blocked only by the first's in-pass reservation. Expect QosGrpNodeLimit.
-        let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 8, 16000);
-        let mut grp = TresRecord::new();
-        grp.set(TresType::Node, 1);
-        cm.qos_cache().insert(Qos {
-            name: "capped".into(),
-            limits: spur_core::accounting::QosLimits {
-                grp_tres: Some(grp),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-
-        let mut s1 = basic_spec("q1");
-        s1.qos = Some("capped".into());
-        let j1 = submit_and_wait(&cm, s1);
-        let mut s2 = basic_spec("q2");
-        s2.qos = Some("capped".into());
-        let j2 = submit_and_wait(&cm, s2);
-
-        cm.refresh_pending_reasons();
-        assert_eq!(cm.get_job(j1).unwrap().pending_reason, PendingReason::None);
-        assert_eq!(
-            cm.get_job(j2).unwrap().pending_reason,
-            PendingReason::QosGrpNodeLimit
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn qos_grp_node_admits_job_packable_onto_already_used_nodes() {
         // QOS grp node=4 is fully occupied by two running jobs on disjoint node
         // pairs, each node far below its capacity. A new job needing only 1 more
@@ -27122,10 +33357,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
         use spur_sched::traits::Scheduler as _;
         let mut scheduler = spur_sched::backfill::BackfillScheduler::new(10);
@@ -27207,49 +33444,32 @@ state = "UP"
         spec
     }
 
-    /// What the scheduler loop would dispatch for this classification.
-    fn dispatched(
-        cm: &ClusterManager,
-        classification: &PendingJobClassification,
-        unclaimed: &HashSet<JobId>,
-    ) -> Vec<JobId> {
-        let (nodes, partitions, reservations) =
-            (cm.get_nodes(), cm.get_partitions(), cm.get_reservations());
-        let busy_until = crate::scheduler_loop::running_jobs_busy_until(cm);
-        let state = spur_sched::traits::ClusterState {
-            fabric: None,
-            preemption_handoffs: &std::collections::HashMap::new(),
-            busy_until: &busy_until,
-            nodes: &nodes,
-            partitions: &partitions,
-            reservations: &reservations,
-            topology: None,
-        };
-        let mut scheduler = spur_sched::backfill::BackfillScheduler::new(10);
-        crate::scheduler_loop::claimed_assignments(
-            &mut scheduler,
-            &classification.jobs,
-            &state,
-            unclaimed,
+    /// Submits `spec` and runs it on `node` with the CPUs it asks for.
+    fn run_on(cm: &ClusterManager, spec: JobSpec, node: &str) -> JobId {
+        start_on(cm, submit_and_wait(cm, spec), node)
+    }
+
+    /// Starts the pending job `id` on `node` with the CPUs it asks for.
+    fn start_on(cm: &ClusterManager, id: JobId, node: &str) -> JobId {
+        let spec = cm.get_job(id).expect("job submitted").spec;
+        let res = scalar_alloc(spec.cpus_per_task * spec.num_tasks, 1000);
+        cm.start_job(
+            id,
+            vec![node.into()],
+            res.clone(),
+            per_node_for(&[node], res),
         )
-        .into_iter()
-        .map(|a| a.job_id)
-        .collect()
+        .unwrap();
+        settle(cm, id, JobState::Running);
+        id
     }
 
-    fn classify_with_trials(cm: &ClusterManager) -> (PendingJobClassification, HashSet<JobId>) {
-        let mut trial = spur_sched::backfill::BackfillScheduler::new(10);
-        crate::scheduler_loop::classify_without_phantom_claims(cm, |c| {
-            crate::scheduler_loop::trial_placement(cm, &mut trial, c)
-        })
+    fn one_pass(cm: &ClusterManager) -> crate::scheduler_loop::TestPass<'_> {
+        crate::scheduler_loop::test_pass(cm)
     }
 
-    fn admitted(classification: &PendingJobClassification) -> Vec<JobId> {
-        classification.jobs.iter().map(|j| j.job_id).collect()
-    }
-
-    /// 1 of 3 nodes in use, yet a job that fits would pend on the grp node limit
-    /// because a higher-priority job claimed the rest and cannot be placed.
+    /// 1 of 3 nodes in use, and a job that fits starts while a higher-priority job
+    /// waits for nodes it can't have yet.
     async fn assert_waiting_job_holds_no_grp_node_quota(by: GrpCap) {
         let dir = TempDir::new().unwrap();
         let cm = grp_node_cluster_with(&dir, 3, by, test_config()).await;
@@ -27262,22 +33482,13 @@ state = "UP"
         let waiting = submit_and_wait(&cm, in_group(pool_job("waits-for-n1", 2, Some("n1,n2"))));
         let fits = submit_and_wait(&cm, in_group(pool_job("fits-now", 1, None)));
 
-        let single_pass: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
+        let pass = one_pass(&cm);
         assert!(
-            single_pass.contains(&waiting) && !single_pass.contains(&fits),
-            "one classification still charges the waiting job's claim: {single_pass:?}"
-        );
-
-        let (classification, unclaimed) = classify_with_trials(&cm);
-        let admitted = admitted(&classification);
-        assert!(
-            admitted.contains(&waiting),
+            pass.admitted().contains(&waiting),
             "it keeps its place and future slot"
         );
-        assert!(admitted.contains(&fits), "{admitted:?}");
-        assert_eq!(unclaimed, HashSet::from([waiting]));
-
-        assert_eq!(dispatched(&cm, &classification, &unclaimed), vec![fits]);
+        assert!(pass.admitted().contains(&fits), "{:?}", pass.admitted());
+        assert_eq!(pass.started(), vec![fits]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27290,72 +33501,246 @@ state = "UP"
         assert_waiting_job_holds_no_grp_node_quota(GrpCap::Account).await;
     }
 
+    /// Cap 3 with n1 in use: however many jobs wait for n1, none holds the cap from
+    /// the job behind them that can start.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_dispatch_guard_keeps_a_placeable_job_without_a_claim_from_starting() {
+    async fn a_chain_of_waiting_jobs_holds_no_grp_node_quota() {
         let dir = TempDir::new().unwrap();
         let cm = grp_node_cluster(&dir, 3).await;
-        let waiting = submit_and_wait(&cm, pool_job("waits-for-n1", 2, Some("n1,n2")));
-        let fits = submit_and_wait(&cm, pool_job("fits-now", 1, None));
-
-        let (classification, unclaimed) = classify_with_trials(&cm);
-        assert_eq!(dispatched(&cm, &classification, &unclaimed), vec![fits]);
-        assert!(dispatched(&cm, &classification, &HashSet::from([waiting, fits])).is_empty());
-    }
-
-    /// Cap 3 with n1 in use: each waiting job claims the rest of the cap once the
-    /// ones ahead of it are unclaimed, so each round releases exactly one.
-    async fn chain_of_waiting_jobs(
-        dir: &TempDir,
-        len: usize,
-    ) -> (
-        Arc<ClusterManager>,
-        Vec<JobId>,
-        JobId,
-        PendingJobClassification,
-        HashSet<JobId>,
-    ) {
-        let cm = grp_node_cluster(dir, 3).await;
-        let waiting: Vec<JobId> = (0..len)
+        let waiting: Vec<JobId> = (0..9)
             .map(|i| submit_and_wait(&cm, pool_job(&format!("waits-{i}"), 2, Some("n1,n2"))))
             .collect();
         let fits = submit_and_wait(&cm, pool_job("fits-now", 1, None));
-        let (classification, unclaimed) = classify_with_trials(&cm);
-        (cm, waiting, fits, classification, unclaimed)
+
+        let pass = one_pass(&cm);
+        assert!(waiting.iter().all(|id| pass.admitted().contains(id)));
+        assert_eq!(pass.started(), vec![fits]);
+    }
+
+    /// `grp_node_cluster` with room for one more node, under preemption, where "pool"
+    /// may evict "burst".
+    async fn pool_over_burst_cluster(dir: &TempDir) -> Arc<ClusterManager> {
+        let cm = grp_node_cluster_with(dir, 2, GrpCap::Qos, preempting_config()).await;
+        let mut pool = cm.qos_cache().get("pool").expect("pool QOS inserted");
+        pool.priority = 10_000;
+        pool.preempt = vec!["burst".into()];
+        cm.qos_cache().insert(pool);
+        cm.qos_cache().insert(Qos {
+            name: "burst".into(),
+            priority: 100,
+            ..Default::default()
+        });
+        cm
+    }
+
+    fn run_burst_job(cm: &ClusterManager, node: &str) -> JobId {
+        let mut spec = basic_spec("burst");
+        spec.qos = Some("burst".into());
+        spec.nodelist = Some(node.into());
+        run_on(cm, spec, node)
+    }
+
+    async fn evict_for(cm: &Arc<ClusterManager>, preemptor: JobId, victim: JobId) {
+        let job = cm.get_job(preemptor).expect("preemptor submitted");
+        crate::scheduler_loop::try_preempt(
+            cm,
+            &cm.get_partitions(),
+            &cm.get_nodes(),
+            &[&job],
+            &cm.config().scheduler,
+        )
+        .await;
+        settle(cm, victim, JobState::Completing);
+        assert_eq!(cm.get_job(victim).unwrap().preempted_by, Some(preemptor));
+    }
+
+    /// A preemptor pinned to n2 whose victim there is still stopping, and a sibling in
+    /// its QOS that could start on n3. Returns (cluster, victim, preemptor, sibling).
+    async fn preemptor_with_draining_victim(
+        dir: &TempDir,
+    ) -> (Arc<ClusterManager>, JobId, JobId, JobId) {
+        let cm = pool_over_burst_cluster(dir).await;
+        let victim = run_burst_job(&cm, "n2");
+        let preemptor = submit_and_wait(&cm, pool_job("preemptor", 1, Some("n2")));
+        let sibling = submit_and_wait(&cm, pool_job("sibling", 1, None));
+        evict_for(&cm, preemptor, victim).await;
+        (cm, victim, preemptor, sibling)
+    }
+
+    /// An unpinned preemptor whose victim on n2 has finished, leaving n2 earmarked for
+    /// it, and which still can't start: n2 is on dispatch cooldown, n3 runs a job it
+    /// may not evict and n4 is too small for it. Its sibling fits n4.
+    /// Returns (cluster, preemptor, sibling).
+    async fn preemptor_with_earmarked_node(dir: &TempDir) -> (Arc<ClusterManager>, JobId, JobId) {
+        let cm = pool_over_burst_cluster(dir).await;
+        register_node(&cm, "n4", 4, 128000);
+        let victim = run_burst_job(&cm, "n2");
+        run_job_on(&cm, "not-evictable", "n3");
+        let mut wide = pool_job("preemptor", 1, None);
+        wide.cpus_per_task = 8;
+        let preemptor = submit_and_wait(&cm, wide);
+        let sibling = submit_and_wait(&cm, pool_job("sibling", 1, None));
+        evict_for(&cm, preemptor, victim).await;
+        report_nodes_released(&cm, victim);
+        settle(&cm, victim, JobState::Cancelled);
+        cm.cool_down_node_for("n2", std::time::Duration::from_secs(3600));
+        assert!(cm
+            .preempt_freed_nodes_raw()
+            .get("n2")
+            .is_some_and(|owners| owners.contains_key(&preemptor)));
+        (cm, preemptor, sibling)
+    }
+
+    /// One pass up to its evictions, as the loop runs them. Returns the jobs it admitted.
+    async fn preempt_for_unstarted(cm: &Arc<ClusterManager>) -> Vec<JobId> {
+        cm.tick_preempt_freed_earmarks();
+        let mut pass = one_pass(cm);
+        crate::scheduler_loop::preempt_unstarted(cm, &mut pass).await;
+        pass.admitted()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_chain_of_seven_waiting_jobs_releases_the_cap_within_one_pass() {
+    async fn a_preemptor_keeps_its_grp_node_claim_while_its_victim_drains() {
         let dir = TempDir::new().unwrap();
-        let (cm, waiting, fits, classification, unclaimed) = chain_of_waiting_jobs(&dir, 7).await;
-        assert_eq!(unclaimed, waiting.iter().copied().collect());
-        assert!(!classification.claims_blocked);
-        assert_eq!(dispatched(&cm, &classification, &unclaimed), vec![fits]);
+        let (cm, victim, preemptor, sibling) = preemptor_with_draining_victim(&dir).await;
+
+        let pass = one_pass(&cm);
+        assert_eq!(
+            pass.admitted(),
+            vec![preemptor],
+            "the cap refuses {sibling}"
+        );
+        assert!(
+            pass.started().is_empty(),
+            "the sibling must not take the room while the preemptor's victim drains"
+        );
+
+        report_nodes_released(&cm, victim);
+        settle(&cm, victim, JobState::Cancelled);
+        cm.tick_preempt_freed_earmarks();
+        assert_eq!(one_pass(&cm).started(), vec![preemptor]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_chain_of_eight_waiting_jobs_still_holds_the_cap_after_the_round_bound() {
+    async fn a_preemptor_keeps_its_grp_node_claim_while_its_victim_runs_out_its_grace() {
         let dir = TempDir::new().unwrap();
-        let (_cm, waiting, fits, classification, unclaimed) = chain_of_waiting_jobs(&dir, 8).await;
-        assert_eq!(unclaimed, waiting[..7].iter().copied().collect());
-        assert!(classification.claims_blocked);
-        assert!(admitted(&classification).contains(&waiting[7]));
-        assert!(!admitted(&classification).contains(&fits));
+        let cm = pool_over_burst_cluster(&dir).await;
+        let victim = run_burst_job(&cm, "n2");
+        let preemptor = submit_and_wait(&cm, pool_job("preemptor", 1, Some("n2")));
+        let sibling = submit_and_wait(&cm, pool_job("sibling", 1, None));
+        let signaled_at = Utc::now();
+        let grace = PreemptPending {
+            preemption_claim: None,
+            signaled_at,
+            deadline: signaled_at + chrono::Duration::seconds(600),
+            preempted_by: preemptor,
+            preempt_qos: Some("pool".into()),
+            mode: PreemptMode::Requeue,
+            run_attempt: cm.get_job(victim).unwrap().run_attempt,
+            requeue_hold_secs: 30,
+        };
+        assert!(cm.signal_preemption(grace, victim).unwrap());
+
+        let pass = one_pass(&cm);
+        assert_eq!(
+            pass.admitted(),
+            vec![preemptor],
+            "the cap refuses {sibling}"
+        );
+        assert!(
+            pass.started().is_empty(),
+            "the sibling must not take the room while the preemptor's victim is in its grace"
+        );
+        assert_eq!(cm.get_job(victim).unwrap().state, JobState::Running);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_panicking_trial_placement_keeps_every_quota_claim() {
+    async fn a_preemptor_keeps_its_grp_node_claim_while_its_freed_node_is_earmarked() {
         let dir = TempDir::new().unwrap();
-        let cm = grp_node_cluster(&dir, 3).await;
-        let waiting = submit_and_wait(&cm, pool_job("waits-for-n1", 2, Some("n1,n2")));
-        let fits = submit_and_wait(&cm, pool_job("fits-now", 1, None));
+        let (cm, preemptor, sibling) = preemptor_with_earmarked_node(&dir).await;
+        cm.tick_preempt_freed_earmarks();
 
-        let (classification, unclaimed) =
-            crate::scheduler_loop::classify_without_phantom_claims(&cm, |_| {
-                panic!("trial placement failed")
+        let pass = one_pass(&cm);
+        assert_eq!(
+            pass.admitted(),
+            vec![preemptor],
+            "the cap refuses {sibling}"
+        );
+        assert!(pass.started().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_preemptor_releases_its_grp_node_claim_once_its_earmark_expires() {
+        let dir = TempDir::new().unwrap();
+        let (cm, preemptor, sibling) = preemptor_with_earmarked_node(&dir).await;
+        for _ in 0..ClusterManager::PREEMPT_FREED_EARMARK_PASSES {
+            cm.tick_preempt_freed_earmarks();
+        }
+        assert!(cm.preempt_freed_nodes_raw().is_empty());
+
+        let pass = one_pass(&cm);
+        assert!(pass.admitted().contains(&preemptor));
+        assert_eq!(pass.started(), vec![sibling]);
+    }
+
+    /// Once the preemptor leaves the queue mid-eviction, nothing keeps its claim and
+    /// the sibling takes the room while the victim is still stopping.
+    async fn assert_sibling_gets_the_room_once_the_preemptor_leaves(
+        leave: impl FnOnce(&ClusterManager, JobId),
+    ) {
+        let dir = TempDir::new().unwrap();
+        let (cm, victim, preemptor, sibling) = preemptor_with_draining_victim(&dir).await;
+        leave(&cm, preemptor);
+
+        let pass = one_pass(&cm);
+        assert_eq!(pass.admitted(), vec![sibling]);
+        assert_eq!(pass.started(), vec![sibling]);
+        assert_eq!(cm.get_job(victim).unwrap().state, JobState::Completing);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_preemptor_leaves_its_grp_node_room_to_its_sibling() {
+        assert_sibling_gets_the_room_once_the_preemptor_leaves(|cm, preemptor| {
+            cm.cancel_job_as_system(preemptor).unwrap();
+            settle(cm, preemptor, JobState::Cancelled);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_preemptor_leaves_its_grp_node_room_to_its_sibling() {
+        assert_sibling_gets_the_room_once_the_preemptor_leaves(|cm, preemptor| {
+            cm.hold_job(preemptor).unwrap();
+            wait_for("preemptor held", || {
+                cm.get_job(preemptor)
+                    .is_some_and(|job| job.pending_reason == PendingReason::Held)
             });
-        assert!(unclaimed.is_empty());
-        assert_eq!(admitted(&classification), vec![waiting]);
-        assert!(!admitted(&classification).contains(&fits));
+        })
+        .await;
+    }
+
+    /// Two jobs with room for one, each pinned behind its own burst job. Once one of
+    /// them has evicted, the other is refused by the cap and so is never offered a
+    /// victim of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_node_of_grp_node_room_evicts_one_victim() {
+        let dir = TempDir::new().unwrap();
+        let cm = pool_over_burst_cluster(&dir).await;
+        let victims = [run_burst_job(&cm, "n2"), run_burst_job(&cm, "n3")];
+        let first = submit_and_wait(&cm, pool_job("first", 1, Some("n2")));
+        let second = submit_and_wait(&cm, pool_job("second", 1, Some("n3")));
+
+        preempt_for_unstarted(&cm).await;
+        settle(&cm, victims[0], JobState::Completing);
+        assert_eq!(cm.get_job(victims[0]).unwrap().preempted_by, Some(first));
+
+        let admitted = preempt_for_unstarted(&cm).await;
+        assert_eq!(
+            cm.get_job(victims[1]).unwrap().state,
+            JobState::Running,
+            "one node of room needs one eviction"
+        );
+        assert_eq!(admitted, vec![first], "the cap refuses {second}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27371,9 +33756,13 @@ state = "UP"
         fits.time_limit = Some(chrono::Duration::minutes(5));
         let fits = submit_and_wait(&cm, fits);
 
-        let classification = cm.classify_pending_jobs();
-        assert_eq!(admitted(&classification), vec![fits]);
-        assert!(!classification.claims_blocked);
+        let admitted: Vec<JobId> = cm
+            .classify_pending_jobs()
+            .jobs
+            .iter()
+            .map(|j| j.job_id)
+            .collect();
+        assert_eq!(admitted, vec![fits]);
         cm.refresh_pending_reasons();
         assert_eq!(
             cm.get_job(never).unwrap().pending_reason,
@@ -27388,38 +33777,56 @@ state = "UP"
         let first = submit_and_wait(&cm, pool_job("first", 1, None));
         let second = submit_and_wait(&cm, pool_job("second", 1, None));
 
-        let (classification, unclaimed) = classify_with_trials(&cm);
-        let admitted: Vec<JobId> = classification.jobs.iter().map(|j| j.job_id).collect();
+        let pass = one_pass(&cm);
+        assert_eq!(pass.admitted(), vec![first, second]);
         assert_eq!(
-            admitted,
+            pass.started(),
             vec![first],
             "only one more node fits under node=2"
         );
-        assert!(unclaimed.is_empty());
-        assert!(!admitted.contains(&second));
+        assert!(pass.limits.refused(second));
+        assert_eq!(
+            cm.get_job(second).unwrap().pending_reason,
+            PendingReason::QosGrpNodeLimit
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn qos_grp_node_same_pass_candidates_do_not_double_credit_one_occupied_node() {
+    async fn qos_grp_node_jobs_credited_one_occupied_node_start_within_the_cap() {
         // Two running jobs already occupy n1 and n2 under a QOS capped at
         // grp_tres node=2 -- the cap is already fully claimed by real running
-        // jobs. Only n1 has spare capacity (n2 is modeled at zero total
-        // capacity, per this harness's convention for "no room"). Two pending
-        // 1-node jobs of the same QOS are submitted together and evaluated in
-        // the *same* classify_pending_jobs() pass: only one of them can
-        // actually pack onto n1's spare capacity, so the other must be
-        // charged for a genuinely new (3rd) distinct node and blocked. If
-        // both independently compute a reuse credit for n1 (each unaware the
-        // other already claimed it this pass), both are admitted with
-        // grp_node_charge=0 and the grp cap of 2 is silently exceeded once
-        // real placement resolves the race for n1.
+        // jobs. Both pending jobs need the credit for n1 to fit, so both are
+        // steered there. Once the first fills n1, the second must not start on
+        // idle n3.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 8, 128000);
-        register_node(&cm, "n2", 0, 0);
+        let (id_a, id_b) = two_qos_jobs_credited_one_occupied_node(&cm, 2);
+
+        let pass = pass_starting_the_first_on_n1(&cm, id_a, id_b, true);
+        assert_eq!(pass.started(), vec![id_a]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qos_grp_node_jobs_that_fit_without_the_credit_are_hinted_an_occupied_node_once() {
+        // As above under a cap of 3: each job fits on a fresh node too, so only
+        // the first is steered to n1, and the second takes the third node.
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let (id_a, id_b) = two_qos_jobs_credited_one_occupied_node(&cm, 3);
+
+        let pass = pass_starting_the_first_on_n1(&cm, id_a, id_b, false);
+        assert_eq!(pass.started(), vec![id_a, id_b]);
+        assert_eq!(started_on(&pass, id_b), Some(vec!["n3".to_string()]));
+    }
+
+    /// Two running jobs of QOS "cvs", capped at `cap` nodes, occupy n1 and n2, and
+    /// n3 is idle. Returns two pending 1-node jobs of the same QOS, both credited
+    /// for packing onto n1, which has room for one of them.
+    fn two_qos_jobs_credited_one_occupied_node(cm: &ClusterManager, cap: u64) -> (JobId, JobId) {
+        register_node_pair_and_an_idle_n3(cm);
 
         let mut grp = TresRecord::new();
-        grp.set(TresType::Node, 2);
+        grp.set(TresType::Node, cap);
         cm.qos_cache().insert(Qos {
             name: "cvs".into(),
             limits: spur_core::accounting::QosLimits {
@@ -27441,54 +33848,62 @@ state = "UP"
 
         let mut job_a = basic_spec("pack-a");
         job_a.qos = Some("cvs".into());
-        job_a.num_nodes = 1;
-        let id_a = submit_and_wait(&cm, job_a);
+        job_a.cpus_per_task = 5;
+        let id_a = submit_and_wait(cm, job_a);
 
         let mut job_b = basic_spec("pack-b");
         job_b.qos = Some("cvs".into());
-        job_b.num_nodes = 1;
-        let id_b = submit_and_wait(&cm, job_b);
+        job_b.cpus_per_task = 5;
+        let id_b = submit_and_wait(cm, job_b);
+        (id_a, id_b)
+    }
 
-        let pending = cm.pending_jobs();
-        let a = pending.iter().find(|j| j.job_id == id_a);
-        let b = pending.iter().find(|j| j.job_id == id_b);
+    /// n1 with room for one 5-CPU job, n2 with none and an idle n3. The running
+    /// jobs inserted on n1 and n2 don't take their room in this harness.
+    fn register_node_pair_and_an_idle_n3(cm: &ClusterManager) {
+        register_node(cm, "n1", 8, 128000);
+        register_node(cm, "n2", 0, 0);
+        register_node(cm, "n3", 8, 128000);
+    }
 
-        assert!(
-            a.is_some(),
-            "the higher-priority candidate must be admitted and credited for reusing n1"
-        );
-        assert_eq!(
-            a.unwrap().preferred_nodes,
-            HashSet::from(["n1".to_string()]),
-            "the admitted job must be credited with n1 specifically"
-        );
-        assert!(
-            b.is_none(),
-            "a second same-pass candidate must not ALSO be credited for n1's \
-             already-claimed spare capacity: at most one job can actually \
-             pack onto it, so the second must be charged for a genuinely new \
-             (3rd) node and blocked at the grp cap of 2"
-        );
+    /// One pass in which the first job is hinted to n1 and takes n1's spare room, and
+    /// the second is hinted to n1 only when `second_steered`.
+    fn pass_starting_the_first_on_n1(
+        cm: &ClusterManager,
+        first: JobId,
+        second: JobId,
+        second_steered: bool,
+    ) -> crate::scheduler_loop::TestPass<'_> {
+        let pass = one_pass(cm);
+        let hint = |id: JobId| {
+            pass.pending
+                .iter()
+                .find(|j| j.job_id == id)
+                .map(|j| j.preferred_nodes.clone())
+        };
+        let n1 = HashSet::from(["n1".to_string()]);
+        assert_eq!(hint(first), Some(n1.clone()));
+        let second_hint = if second_steered { n1 } else { HashSet::new() };
+        assert_eq!(hint(second), Some(second_hint));
+        assert_eq!(started_on(&pass, first), Some(vec!["n1".to_string()]));
+        pass
+    }
 
-        cm.refresh_pending_reasons();
-        assert_eq!(
-            cm.get_job(id_b).unwrap().pending_reason,
-            PendingReason::QosGrpNodeLimit,
-            "the second job must block on the grp node cap rather than being \
-             silently admitted on a duplicate reuse credit for n1"
-        );
+    fn started_on(pass: &crate::scheduler_loop::TestPass<'_>, id: JobId) -> Option<Vec<String>> {
+        pass.assignments
+            .iter()
+            .find(|a| a.job_id == id)
+            .map(|a| a.nodes.clone())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn account_grp_node_same_pass_candidates_do_not_double_credit_one_occupied_node() {
-        // Same bug, one layer up: an account association capped at grp_tres
-        // node=2, already fully claimed by two real running jobs (only one
-        // of which has spare capacity), must not let two same-pass pending
-        // jobs both claim reuse credit for that single occupied node.
+    async fn account_grp_node_jobs_credited_one_occupied_node_start_within_the_cap() {
+        // As above for an account capped at grp_tres node=2 and filled by two
+        // running jobs: two pending jobs credited for n1's spare room must not take
+        // the account to a third node.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 8, 128000);
-        register_node(&cm, "n2", 0, 0);
+        register_node_pair_and_an_idle_n3(&cm);
 
         let mut grp = TresRecord::new();
         grp.set(TresType::Node, 2);
@@ -27513,39 +33928,16 @@ state = "UP"
 
         let mut job_a = basic_spec("acct-pack-a");
         job_a.account = Some("research".into());
-        job_a.num_nodes = 1;
+        job_a.cpus_per_task = 5;
         let id_a = submit_and_wait(&cm, job_a);
 
         let mut job_b = basic_spec("acct-pack-b");
         job_b.account = Some("research".into());
-        job_b.num_nodes = 1;
+        job_b.cpus_per_task = 5;
         let id_b = submit_and_wait(&cm, job_b);
 
-        let pending = cm.pending_jobs();
-        let a = pending.iter().find(|j| j.job_id == id_a);
-        let b = pending.iter().find(|j| j.job_id == id_b);
-
-        assert!(
-            a.is_some(),
-            "the higher-priority candidate must be admitted and credited for reusing n1"
-        );
-        assert_eq!(
-            a.unwrap().preferred_nodes,
-            HashSet::from(["n1".to_string()]),
-        );
-        assert!(
-            b.is_none(),
-            "a second same-pass candidate must not also be credited for n1's \
-             already-claimed spare capacity"
-        );
-
-        cm.refresh_pending_reasons();
-        assert_eq!(
-            cm.get_job(id_b).unwrap().pending_reason,
-            PendingReason::AssocGrpNodeLimit,
-            "the second job must block on the grp node cap rather than being \
-             silently admitted on a duplicate reuse credit for n1"
-        );
+        let pass = pass_starting_the_first_on_n1(&cm, id_a, id_b, true);
+        assert_eq!(pass.started(), vec![id_a]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27715,10 +34107,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
         use spur_sched::traits::Scheduler as _;
         let mut scheduler = spur_sched::backfill::BackfillScheduler::new(10);
@@ -27796,10 +34190,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
             topology: None,
+            script_placement_default: Default::default(),
         };
         use spur_sched::traits::Scheduler as _;
         let mut scheduler = spur_sched::backfill::BackfillScheduler::new(10);
@@ -27815,51 +34211,21 @@ state = "UP"
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn in_pass_account_grp_node_block_tags_reason_not_none() {
-        // Account grp_tres node=1: the second job is blocked only by the first's
-        // in-pass reservation. Expect AssocGrpNodeLimit, not None.
-        let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 8, 16000);
-        let mut grp = TresRecord::new();
-        grp.set(TresType::Node, 1);
-        cm.association_cache().insert_limits(
-            "testuser",
-            "research",
-            spur_core::accounting::AccountLimits {
-                grp_tres: Some(grp),
-                ..Default::default()
-            },
-        );
-
-        let mut s1 = basic_spec("a1");
-        s1.account = Some("research".into());
-        let j1 = submit_and_wait(&cm, s1);
-        let mut s2 = basic_spec("a2");
-        s2.account = Some("research".into());
-        let j2 = submit_and_wait(&cm, s2);
-
-        cm.refresh_pending_reasons();
-        assert_eq!(cm.get_job(j1).unwrap().pending_reason, PendingReason::None);
-        assert_eq!(
-            cm.get_job(j2).unwrap().pending_reason,
-            PendingReason::AssocGrpNodeLimit
-        );
-    }
-
     #[test]
-    fn sum_running_tres_counts_distinct_nodes_not_summed_num_nodes() {
+    fn ledger_scope_tres_counts_distinct_nodes_not_summed_num_nodes() {
         // Two running jobs share node n2: summed num_nodes = 4, distinct union = 3.
         let mut a = make_running_job(1, &["n1", "n2"], 1);
         a.spec.num_nodes = 2;
         let mut b = make_running_job(2, &["n2", "n3"], 1);
         b.spec.num_nodes = 2;
-        let mut jobs = HashMap::new();
-        jobs.insert(1, a);
-        jobs.insert(2, b);
+        let jobs = [a, b].map(|mut job| {
+            job.spec.qos = Some("normal".into());
+            job
+        });
 
-        let tres = sum_running_tres(&jobs, |_| true);
+        let tres = QuotaLedger::from_jobs(&jobs)
+            .qos("normal", "testuser")
+            .scope_running_tres();
         assert_eq!(
             tres.get(TresType::Node),
             3,
@@ -27868,7 +34234,7 @@ state = "UP"
     }
 
     #[test]
-    fn sum_running_tres_falls_back_to_num_nodes_when_placement_missing() {
+    fn ledger_scope_tres_falls_back_to_num_nodes_when_placement_missing() {
         // An unplaced job (num_nodes=3, no recorded placement) must not under-count via the
         // distinct-node union, so it still contributes its full requested count; the two placed
         // jobs share n2, so their contribution is deduped to {n1,n2,n3}=3 rather than summed 2+2=4.
@@ -27879,12 +34245,14 @@ state = "UP"
         b.spec.num_nodes = 2;
         let mut c = make_running_job(3, &["n2", "n3"], 1);
         c.spec.num_nodes = 2;
-        let mut jobs = HashMap::new();
-        jobs.insert(1, a);
-        jobs.insert(2, b);
-        jobs.insert(3, c);
+        let jobs = [a, b, c].map(|mut job| {
+            job.spec.qos = Some("normal".into());
+            job
+        });
 
-        let tres = sum_running_tres(&jobs, |_| true);
+        let tres = QuotaLedger::from_jobs(&jobs)
+            .qos("normal", "testuser")
+            .scope_running_tres();
         // Unplaced fallback 3 + placed distinct {n1,n2,n3}=3 = 6, not summed 3+2+2=7.
         assert_eq!(tres.get(TresType::Node), 6);
     }
@@ -29054,13 +35422,16 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_jobs_does_not_oversubscribe_qos_grp_node_within_one_pass() {
-        // Three pending 1-node jobs share a QOS capped at grp_tres node=2. Each
-        // fits against the empty running total, but a single pass must admit at
-        // most 2 or the QOSGrpNodeLimit is over-subscribed.
+    async fn one_pass_does_not_start_past_the_qos_grp_node_cap() {
+        // Three exclusive 1-node jobs share a QOS capped at grp_tres node=2. Each
+        // fits against the empty running total, but a single pass must start at
+        // most 2 or the QOSGrpNodeLimit is over-subscribed. The third is blocked
+        // only by this pass's starts and reports the cap, not None.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 64, 128000);
+        for n in ["n1", "n2", "n3"] {
+            register_node(&cm, n, 64, 128000);
+        }
         let mut grp = TresRecord::new();
         grp.set(TresType::Node, 2);
         cm.qos_cache().insert(Qos {
@@ -29076,27 +35447,33 @@ state = "UP"
             .map(|i| {
                 let mut s = basic_spec(&format!("b{i}"));
                 s.qos = Some("burst".into());
+                s.exclusive = true;
                 submit_and_wait(&cm, s)
             })
             .collect();
 
-        let pending: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
-        let granted = ids.iter().filter(|id| pending.contains(id)).count();
+        let pass = one_pass(&cm);
+        assert_eq!(pass.started(), ids[..2], "grp_tres node=2 allows 2");
+        let reason = PendingReason::QosGrpNodeLimit;
+        assert_eq!(pass.limits.refusals(), vec![(ids[2], reason.clone(), None)]);
         assert_eq!(
-            granted, 2,
-            "pending_jobs() returned {granted} burst jobs but grp_tres node=2 allows 2"
+            cm.get_job(ids[0]).unwrap().pending_reason,
+            PendingReason::None
         );
+        assert_eq!(cm.get_job(ids[2]).unwrap().pending_reason, reason);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_jobs_qos_grp_reserves_highest_priority_first() {
+    async fn qos_grp_cap_starts_the_high_priority_job_and_refuses_the_low_priority_one() {
         // A high-priority 2-node job and a low-priority 1-node job share a QOS
-        // capped at grp_tres node=2. The pass must keep the high-priority job
-        // (which alone fills the cap) and drop the low-priority one, not admit
-        // the small job first and starve the large one.
+        // capped at grp_tres node=2, with room to place both. The pass must start
+        // the high-priority job (which alone fills the cap) and refuse the
+        // low-priority one, not start the small job first and starve the large one.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 64, 128000);
+        for n in ["n1", "n2", "n3"] {
+            register_node(&cm, n, 64, 128000);
+        }
         let mut grp = TresRecord::new();
         grp.set(TresType::Node, 2);
         cm.qos_cache().insert(Qos {
@@ -29113,33 +35490,39 @@ state = "UP"
         big.num_nodes = 2;
         big.num_tasks = 2;
         big.priority = Some(1000);
+        big.exclusive = true;
         let big_id = submit_and_wait(&cm, big);
 
         let mut small = basic_spec("small");
         small.qos = Some("burst".into());
         small.num_nodes = 1;
         small.priority = Some(1);
+        small.exclusive = true;
         let small_id = submit_and_wait(&cm, small);
 
-        let pending: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
-        assert!(
-            pending.contains(&big_id),
-            "the highest-priority job must win the group reservation"
+        let pass = one_pass(&cm);
+        assert_eq!(
+            pass.started(),
+            vec![big_id],
+            "the highest-priority job must start first"
         );
-        assert!(
-            !pending.contains(&small_id),
-            "the low-priority job must not consume headroom the big job needs"
+        assert_eq!(
+            pass.limits.refusals(),
+            vec![(small_id, PendingReason::QosGrpNodeLimit, None)],
+            "the low-priority job must not consume headroom the big job used"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_jobs_does_not_oversubscribe_account_grp_node_within_one_pass() {
+    async fn one_pass_does_not_start_past_the_account_grp_node_cap() {
         // Same one-pass over-subscription guard, one layer up: an account
-        // association capped at grp_tres node=2 must not admit 3 pending 1-node
-        // jobs in a single pass.
+        // association capped at grp_tres node=2 must not start 3 exclusive 1-node
+        // jobs in a single pass, and the third reports the cap, not None.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 64, 128000);
+        for n in ["n1", "n2", "n3"] {
+            register_node(&cm, n, 64, 128000);
+        }
         let mut grp = TresRecord::new();
         grp.set(TresType::Node, 2);
         cm.association_cache().insert_limits(
@@ -29155,22 +35538,26 @@ state = "UP"
             .map(|i| {
                 let mut s = basic_spec(&format!("a{i}"));
                 s.account = Some("research".into());
+                s.exclusive = true;
                 submit_and_wait(&cm, s)
             })
             .collect();
 
-        let pending: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
-        let granted = ids.iter().filter(|id| pending.contains(id)).count();
+        let pass = one_pass(&cm);
+        assert_eq!(pass.started(), ids[..2], "grp_tres node=2 allows 2");
+        let reason = PendingReason::AssocGrpNodeLimit;
+        assert_eq!(pass.limits.refusals(), vec![(ids[2], reason.clone(), None)]);
         assert_eq!(
-            granted, 2,
-            "pending_jobs() returned {granted} account jobs but grp_tres node=2 allows 2"
+            cm.get_job(ids[0]).unwrap().pending_reason,
+            PendingReason::None
         );
+        assert_eq!(cm.get_job(ids[2]).unwrap().pending_reason, reason);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_jobs_does_not_oversubscribe_account_max_running_jobs_within_one_pass() {
+    async fn one_pass_does_not_start_past_the_account_max_running_jobs() {
         // Same guard as the QOS max_jobs_per_user test, one layer up: an account
-        // association capped at max_running_jobs=2 must not admit 3 pending jobs
+        // association capped at max_running_jobs=2 must not start 3 pending jobs
         // from one user in a single pass even though none is running yet.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
@@ -29192,19 +35579,19 @@ state = "UP"
             })
             .collect();
 
-        let pending: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
-        let granted = ids.iter().filter(|id| pending.contains(id)).count();
+        let pass = one_pass(&cm);
+        assert_eq!(pass.started(), ids[..2], "max_running_jobs=2 allows 2");
         assert_eq!(
-            granted, 2,
-            "pending_jobs() returned {granted} account jobs but max_running_jobs=2 allows 2"
+            pass.limits.refusals(),
+            vec![(ids[2], PendingReason::AssocMaxJobsLimit, None)]
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_jobs_does_not_oversubscribe_qos_max_jobs_per_user_within_one_pass() {
-        // The per-user running-job count cap is a same-pass accumulator too: three
+    async fn one_pass_does_not_start_past_the_qos_max_jobs_per_user() {
+        // The per-user running-job count cap counts this pass's starts too: three
         // pending jobs from one user under a QOS capped at max_jobs_per_user=2
-        // must not all be admitted in a single pass even though none is running yet.
+        // must not all start in a single pass even though none is running yet.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 64, 128000);
@@ -29225,11 +35612,11 @@ state = "UP"
             })
             .collect();
 
-        let pending: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
-        let granted = ids.iter().filter(|id| pending.contains(id)).count();
+        let pass = one_pass(&cm);
+        assert_eq!(pass.started(), ids[..2], "max_jobs_per_user=2 allows 2");
         assert_eq!(
-            granted, 2,
-            "pending_jobs() returned {granted} jobs but max_jobs_per_user=2 allows 2"
+            pass.limits.refusals(),
+            vec![(ids[2], PendingReason::QoSMaxJobsPerUser, None)]
         );
     }
 
@@ -29399,7 +35786,7 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_jobs_still_enforces_the_cap_once_the_cache_is_warm() {
+    async fn one_pass_still_enforces_the_cap_once_the_cache_is_warm() {
         // The guard must not swallow the limit it protects: with the cache loaded
         // the cap applies exactly as before.
         let dir = TempDir::new().unwrap();
@@ -29407,7 +35794,12 @@ state = "UP"
         register_node(&cm, "n1", 64, 128000);
         let ids = submit_three_under_capped_qos(&cm);
 
-        assert_eq!(admitted_of(&cm, &ids), 2);
+        let pass = one_pass(&cm);
+        assert_eq!(pass.started(), ids[..2]);
+        assert_eq!(
+            pass.limits.refusals(),
+            vec![(ids[2], PendingReason::QoSMaxJobsPerUser, None)]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -29440,10 +35832,15 @@ state = "UP"
             ..Default::default()
         });
 
+        let warm = one_pass(&cm);
         assert_eq!(
-            admitted_of(&cm, &ids),
-            2,
+            warm.started(),
+            ids[..2],
             "once the cache reloads the hold clears and the cap applies"
+        );
+        assert_eq!(
+            warm.limits.refusals(),
+            vec![(ids[2], PendingReason::QoSMaxJobsPerUser, None)]
         );
     }
 
@@ -29485,10 +35882,10 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_jobs_does_not_oversubscribe_qos_max_tres_per_user_within_one_pass() {
+    async fn one_pass_does_not_start_past_the_qos_max_tres_per_user() {
         // The per-user TRES cap (distinct from the group cap) also accumulates
         // within a pass: two 3-cpu jobs from one user under maxtresperuser cpu=4
-        // must not both be admitted (3+3 > 4), even with an empty running set.
+        // must not both start (3+3 > 4), even with an empty running set.
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 64, 128000);
@@ -29512,11 +35909,15 @@ state = "UP"
             })
             .collect();
 
-        let pending: Vec<JobId> = cm.pending_jobs().iter().map(|j| j.job_id).collect();
-        let granted = ids.iter().filter(|id| pending.contains(id)).count();
+        let pass = one_pass(&cm);
         assert_eq!(
-            granted, 1,
-            "pending_jobs() returned {granted} jobs but maxtresperuser cpu=4 fits only one 3-cpu job"
+            pass.started(),
+            ids[..1],
+            "maxtresperuser cpu=4 fits only one 3-cpu job"
+        );
+        assert_eq!(
+            pass.limits.refusals(),
+            vec![(ids[1], PendingReason::QosMaxCpuPerUserLimit, None)]
         );
     }
 
@@ -30452,10 +36853,12 @@ state = "UP"
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let snap = cm.get_job(job).unwrap();
         cm.update_pending_reasons(&[&snap], &state);
@@ -31619,11 +38022,17 @@ state = "UP"
             unreported_nodes: Vec::new(),
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: None,
         });
         assert_eq!(cm.allocate_step_id(1), 0);
 
-        cm.apply_operation(&WalOperation::EvictTerminalJobs { job_ids: vec![1] });
+        cm.apply_operation(&WalOperation::EvictTerminalJobs {
+            preemption_release: None,
+            before: None,
+            at: None,
+            job_ids: vec![1],
+        });
 
         assert_eq!(
             cm.allocate_step_id(1),
@@ -31948,7 +38357,7 @@ state = "UP"
         let cm = test_cluster(&dir).await;
 
         assert!(cm
-            .backoff_pending_job_after_dispatch_failure(999, 1)
+            .backoff_pending_job_after_dispatch_failure(999, 1, false)
             .is_ok());
     }
 
@@ -31960,7 +38369,9 @@ state = "UP"
         cm.cancel_job(id, "testuser").unwrap();
         settle(&cm, id, JobState::Cancelled);
 
-        assert!(cm.backoff_pending_job_after_dispatch_failure(id, 1).is_ok());
+        assert!(cm
+            .backoff_pending_job_after_dispatch_failure(id, 1, false)
+            .is_ok());
         assert_eq!(cm.get_job(id).unwrap().state, JobState::Cancelled);
     }
 
@@ -31970,7 +38381,7 @@ state = "UP"
         let cm = test_cluster(&dir).await;
         let id = submit_and_wait(&cm, basic_spec("backoff-applies"));
 
-        cm.backoff_pending_job_after_dispatch_failure(id, 1)
+        cm.backoff_pending_job_after_dispatch_failure(id, 1, false)
             .unwrap();
         wait_for("backoff applied", || {
             cm.get_job(id).is_some_and(|j| j.requeue_count == 1)
@@ -31983,20 +38394,53 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn backoff_with_spare_budget_keeps_requeue_count_and_never_holds() {
+        let dir = TempDir::new().unwrap();
+        let mut config = test_config();
+        config.controller.max_batch_requeue = 1;
+        let cm = test_cluster_with_config(&dir, config).await;
+        let id = submit_and_wait(&cm, basic_spec("backoff-spared"));
+        cm.backoff_pending_job_after_dispatch_failure(id, 1, false)
+            .unwrap();
+        wait_for("budget spent", || {
+            cm.get_job(id).is_some_and(|j| j.requeue_count == 1)
+        });
+
+        cm.backoff_pending_job_after_dispatch_failure(id, 2, true)
+            .unwrap();
+        wait_for("spared backoff applied", || {
+            cm.get_job(id).is_some_and(|j| j.run_attempt == 2)
+        });
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.state, JobState::Pending);
+        assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
+        assert_eq!(job.requeue_count, 1, "the budget is not spent");
+        assert!(job.priority > 0, "at the cap, yet not held");
+        assert!(job.spec.begin_time.is_some_and(|t| t > Utc::now()));
+
+        cm.backoff_pending_job_after_dispatch_failure(id, 3, false)
+            .unwrap();
+        wait_for("held at the cap", || {
+            cm.get_job(id)
+                .is_some_and(|j| j.pending_reason == PendingReason::JobHoldMaxRequeue)
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_attempt_strictly_increases_across_consecutive_aborted_dispatches() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         let id = submit_and_wait(&cm, basic_spec("backoff-run-attempt"));
         assert_eq!(cm.get_job(id).unwrap().run_attempt, 0);
 
-        cm.backoff_pending_job_after_dispatch_failure(id, 1)
+        cm.backoff_pending_job_after_dispatch_failure(id, 1, false)
             .unwrap();
         wait_for("first backoff applied", || {
             cm.get_job(id).is_some_and(|j| j.requeue_count == 1)
         });
         assert_eq!(cm.get_job(id).unwrap().run_attempt, 1);
 
-        cm.backoff_pending_job_after_dispatch_failure(id, 2)
+        cm.backoff_pending_job_after_dispatch_failure(id, 2, false)
             .unwrap();
         wait_for("second backoff applied", || {
             cm.get_job(id).is_some_and(|j| j.requeue_count == 2)
@@ -32010,7 +38454,7 @@ state = "UP"
         let cm = test_cluster(&dir).await;
         let id = submit_and_wait(&cm, basic_spec("backoff-monotonic"));
 
-        cm.backoff_pending_job_after_dispatch_failure(id, 5)
+        cm.backoff_pending_job_after_dispatch_failure(id, 5, false)
             .unwrap();
         wait_for("backoff applied", || {
             cm.get_job(id).is_some_and(|j| j.run_attempt == 5)
@@ -32036,7 +38480,7 @@ state = "UP"
         let id = submit_and_wait(&cm, basic_spec("backoff-hold-max-requeue"));
 
         for attempt in 1..=(max + 1) {
-            cm.backoff_pending_job_after_dispatch_failure(id, attempt)
+            cm.backoff_pending_job_after_dispatch_failure(id, attempt, false)
                 .unwrap();
         }
         wait_for("job held at max requeue", || {
@@ -32109,7 +38553,7 @@ state = "UP"
         cm.set_job_launch_failure_detail(id, "PMIx prepare failed: n2: timeout".into())
             .unwrap();
 
-        cm.backoff_pending_job_after_dispatch_failure(id, 1)
+        cm.backoff_pending_job_after_dispatch_failure(id, 1, false)
             .unwrap();
         wait_for("backoff applied", || {
             cm.get_job(id).is_some_and(|j| j.requeue_count == 1)
@@ -32135,7 +38579,7 @@ state = "UP"
 
         cm.set_job_launch_failure_detail(id, "PMIx prepare failed: n1: timeout".into())
             .unwrap();
-        cm.backoff_pending_job_after_dispatch_failure(id, 1)
+        cm.backoff_pending_job_after_dispatch_failure(id, 1, false)
             .unwrap();
         wait_for("first backoff applied", || {
             cm.get_job(id).is_some_and(|j| j.requeue_count == 1)
@@ -32143,7 +38587,7 @@ state = "UP"
 
         cm.set_job_launch_failure_detail(id, "PMIx prepare failed: n2: timeout".into())
             .unwrap();
-        cm.backoff_pending_job_after_dispatch_failure(id, 2)
+        cm.backoff_pending_job_after_dispatch_failure(id, 2, false)
             .unwrap();
         wait_for("second backoff applied", || {
             cm.get_job(id).is_some_and(|j| j.requeue_count == 2)
@@ -32206,12 +38650,140 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_job_refuses_a_longer_time_limit_from_a_caller_who_may_not_raise_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = submit_and_wait(&cm, basic_spec("tl"));
+        cm.update_job(
+            id,
+            Some(chrono::Duration::minutes(60)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let err = cm
+            .update_job(
+                id,
+                Some(chrono::Duration::minutes(120)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .expect_err("a caller who may not raise the limit must be refused");
+
+        assert!(matches!(
+            err.downcast_ref::<JobUpdateRefusal>(),
+            Some(JobUpdateRefusal::PermissionDenied(_))
+        ));
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(60))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_shortened_after_the_first_check_is_not_lengthened_by_the_write() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = submit_and_wait(&cm, basic_spec("tl-race"));
+        let minutes = chrono::Duration::minutes;
+        cm.update_job(
+            id,
+            Some(minutes(60)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        // The request below shortens 60 to 30, so the first check lets it through. An admin
+        // then cuts the limit to 10 before the write, which makes the request a raise.
+        cm.update_job(
+            id,
+            Some(minutes(10)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // The entry is applied in log order after the admin's, so it must see the shorter
+        // limit and leave every field of the update unapplied.
+        let resp = cm.apply_operation(&WalOperation::JobSpecUpdate {
+            job_id: id,
+            time_limit_secs: Some(minutes(30).num_seconds()),
+            partition: None,
+            comment: Some("note".into()),
+            account: None,
+            qos: None,
+            may_raise_time_limit: false,
+        });
+
+        assert!(resp.spec_update_refused);
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(minutes(10)));
+        assert_eq!(job.spec.comment, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_write_applies_a_shorter_limit_and_the_other_fields() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = submit_and_wait(&cm, basic_spec("tl-write"));
+        let minutes = chrono::Duration::minutes;
+        cm.update_job(
+            id,
+            Some(minutes(60)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let resp = cm.apply_operation(&WalOperation::JobSpecUpdate {
+            job_id: id,
+            time_limit_secs: Some(minutes(30).num_seconds()),
+            partition: None,
+            comment: Some("note".into()),
+            account: None,
+            qos: None,
+            may_raise_time_limit: false,
+        });
+        assert!(!resp.spec_update_refused);
+
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(minutes(30)));
+        assert_eq!(job.spec.comment.as_deref(), Some("note"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_job_priority() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         let id = submit_and_wait(&cm, basic_spec("prio"));
 
-        cm.update_job(id, None, Some(5000), None, None, None, None, None)
+        cm.update_job(id, None, Some(5000), None, None, None, None, None, true)
             .unwrap();
         wait_for("priority updated", || {
             cm.get_job(id).is_some_and(|j| j.priority == 5000)
@@ -32237,6 +38809,7 @@ state = "UP"
             None,
             None,
             Some("n[1-2]".into()),
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -32244,8 +38817,18 @@ state = "UP"
             Some("n[1-2]")
         );
 
-        cm.update_job(id, None, None, None, None, None, None, Some("   ".into()))
-            .unwrap();
+        cm.update_job(
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("   ".into()),
+            true,
+        )
+        .unwrap();
         assert_eq!(cm.get_job(id).unwrap().spec.exclude, None);
     }
 
@@ -32265,6 +38848,7 @@ state = "UP"
                 None,
                 None,
                 Some("node[07-08".into()),
+                true,
             )
             .unwrap_err();
         assert!(
@@ -32293,7 +38877,17 @@ state = "UP"
         first.set_raft(handle.raft.clone());
         let id = submit_and_wait(&first, basic_spec("durable"));
         first
-            .update_job(id, None, None, None, None, None, None, Some("n1".into()))
+            .update_job(
+                id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("n1".into()),
+                true,
+            )
             .unwrap();
         handle.raft.shutdown().await.unwrap();
 
@@ -32325,7 +38919,17 @@ state = "UP"
         assert_eq!(cm.get_job(id).unwrap().state, JobState::Pending);
 
         let err = cm
-            .update_job(id, None, None, None, None, None, None, Some("n1".into()))
+            .update_job(
+                id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("n1".into()),
+                true,
+            )
             .unwrap_err();
         assert!(
             err.to_string().contains("already has nodes reserved"),
@@ -32352,6 +38956,7 @@ state = "UP"
             comment: Some("kept".into()),
             account: None,
             qos: None,
+            may_raise_time_limit: true,
         });
         let job = cm.get_job(id).unwrap();
         assert_eq!(job.spec.time_limit, Some(chrono::Duration::days(3)));
@@ -32385,6 +38990,7 @@ state = "UP"
             .expect("fixture instant")
             .with_timezone(&Utc);
         PreemptPending {
+            preemption_claim: None,
             signaled_at,
             deadline: signaled_at + chrono::Duration::seconds(deadline_offset_secs),
             preempted_by: 99,
@@ -32485,7 +39091,10 @@ state = "UP"
                 spec: Box::new(basic_spec("preemptor")),
             });
         }
-        let mut pending = preempt_pending_for(cm.get_job(id).unwrap().run_attempt, 90);
+        let victim = cm.get_job(id).expect("grace victim");
+        let mut pending = preempt_pending_for(victim.run_attempt, 90);
+        pending.preemption_claim =
+            Some(cm.preemption_claim(&victim, cm.next_preemption_observation(99)));
         pending.mode = mode;
         let resp = cm.apply_operation(&WalOperation::JobPreemptSignaled {
             job_id: id,
@@ -32564,7 +39173,8 @@ state = "UP"
         register_node(&cm, "n1", 8, 16000);
         let id = run_job_on(&cm, "victim", "n1");
         let attempt = cm.get_job(id).unwrap().run_attempt;
-        let pending = preempt_pending_for(attempt, 90);
+        let mut pending = preempt_pending_for(attempt, 90);
+        pending.preemption_claim = Some(cm.preemption_claim(&cm.get_job(id).unwrap(), 1));
 
         assert!(cm.signal_preemption(pending.clone(), id).unwrap());
         assert_eq!(cm.get_job(id).unwrap().preempt_pending, Some(pending));
@@ -33079,6 +39689,7 @@ state = "UP"
         let id = run_job_in_grace(&cm, "victim", "n1");
 
         cm.apply_operation(&WalOperation::JobPreemptCancel {
+            preemption_claim: None,
             job_id: id,
             preempted_by: Some(99),
             preempt_qos: None,
@@ -33099,6 +39710,7 @@ state = "UP"
         let id = run_job_in_grace(&cm, "victim", "n1");
 
         cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: false,
             job_id: id,
             begin_time: Utc::now(),
@@ -33127,6 +39739,7 @@ state = "UP"
             unreported_nodes: Vec::new(),
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: None,
         });
 
@@ -33152,6 +39765,7 @@ state = "UP"
             unreported_nodes: vec!["n2".into()],
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: None,
         });
 
@@ -33443,13 +40057,18 @@ state = "UP"
             let dir = TempDir::new().unwrap();
             let cm = test_cluster(&dir).await;
             let id = run_two_node_job_in_grace(&cm, mode);
+            let pending = cm.get_job(id).unwrap().preempt_pending.unwrap();
+            assert_eq!(
+                pending.preemption_claim.as_ref().unwrap().allocations.len(),
+                2
+            );
 
             let resp = report_node(&cm, id, "n1", grace_exit_at());
 
             assert!(resp.jobs_finalized.is_empty(), "{mode:?}");
             let job = cm.get_job(id).unwrap();
             assert_eq!(job.state, JobState::Running, "{mode:?}");
-            assert!(job.preempt_pending.is_some(), "{mode:?}");
+            assert_eq!(job.preempt_pending, Some(pending), "{mode:?}");
             assert_eq!(job.end_time, None, "{mode:?}");
             assert_eq!(job.cancel_signaled_at, None, "{mode:?}");
             assert_eq!(job.preempted_by, None, "not preempted until the deadline");
@@ -33458,6 +40077,21 @@ state = "UP"
             assert_eq!(cpus_in_use(&cm, "n2"), 1, "the other node is still held");
             assert_eq!(earmark_owner(&cm, "n1"), Some(99), "{mode:?}");
             assert_eq!(earmark_owner(&cm, "n2"), None, "{mode:?}");
+
+            let last = report_node(&cm, id, "n2", grace_exit_at());
+            assert_eq!(last.jobs_finalized.len(), 1, "{mode:?}");
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(
+                job.state,
+                if mode == PreemptMode::Cancel {
+                    JobState::Cancelled
+                } else {
+                    JobState::Pending
+                },
+                "{mode:?}"
+            );
+            assert!(job.preempt_pending.is_none(), "{mode:?}");
+            assert_eq!(cm.preemption_usage().open, 1, "one victim run");
         }
     }
 
@@ -33466,12 +40100,19 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         let id = run_two_node_job_in_grace(&cm, PreemptMode::Cancel);
+        let pending = cm.get_job(id).unwrap().preempt_pending;
         report_node(&cm, id, "n1", grace_exit_at());
         take_over_node(&cm, "n1");
 
         report_node(&cm, id, "n1", grace_exit_at());
 
         assert_eq!(cm.get_job(id).unwrap().state, JobState::Running);
+        assert_eq!(cm.get_job(id).unwrap().preempt_pending, pending);
+        assert_eq!(
+            cm.preemption_usage().open,
+            1,
+            "replay does not reopen the claim"
+        );
         assert_eq!(cpus_in_use(&cm, "n1"), 1, "only the job that took n1 over");
     }
 
@@ -33490,17 +40131,31 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_partial_exit_without_a_grace_is_reported_as_completing() {
+    async fn a_partial_exit_without_a_grace_follows_the_script_placement() {
+        use spur_core::script_placement::ResolvedPlacement;
+
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        let id = run_two_node_job_in_grace(&cm, PreemptMode::Cancel);
-        cm.jobs.write().get_mut(&id).unwrap().preempt_pending = None;
-        let attempt = cm.get_job(id).unwrap().run_attempt;
+        let per_node = run_job_in_grace_across(&cm, &["n1", "n2"], PreemptMode::Cancel);
+        let batch_host = run_job_in_grace_across(&cm, &["n3", "n4"], PreemptMode::Cancel);
+        for id in [per_node, batch_host] {
+            cm.jobs.write().get_mut(&id).unwrap().preempt_pending = None;
+        }
+        cm.jobs
+            .write()
+            .get_mut(&batch_host)
+            .unwrap()
+            .resolved_placement = Some(ResolvedPlacement::BatchHost);
 
-        let first = cm.node_complete(id, "n1", 0, 0, attempt).unwrap();
+        let attempt = cm.get_job(per_node).unwrap().run_attempt;
+        let first = cm.node_complete(per_node, "n1", 0, 0, attempt).unwrap();
+        assert_eq!(first, NodeCompleteResult::StillRunning);
+        assert_eq!(cm.get_job(per_node).unwrap().state, JobState::Running);
 
+        let attempt = cm.get_job(batch_host).unwrap().run_attempt;
+        let first = cm.node_complete(batch_host, "n3", 0, 0, attempt).unwrap();
         assert_eq!(first, NodeCompleteResult::Completing);
-        assert_eq!(cm.get_job(id).unwrap().state, JobState::Completing);
+        assert_eq!(cm.get_job(batch_host).unwrap().state, JobState::Completing);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -33512,6 +40167,7 @@ state = "UP"
         take_over_node(&cm, "n1");
 
         let resp = cm.apply_operation(&WalOperation::JobPreemptCancel {
+            preemption_claim: None,
             job_id: id,
             preempted_by: Some(99),
             preempt_qos: Some("high".into()),
@@ -33573,6 +40229,7 @@ state = "UP"
             unreported_nodes: Vec::new(),
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: None,
         });
         assert_eq!(cpus_in_use(&cm, "n1"), 0);
@@ -33592,6 +40249,7 @@ state = "UP"
         let begin_time = grace_exit_at() + chrono::Duration::seconds(40);
 
         let resp = cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
             handoff: true,
             job_id: id,
             begin_time,
@@ -33710,6 +40368,7 @@ state = "UP"
             unreported_nodes: vec!["n2".into()],
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: Some(grace_exit_at() + chrono::Duration::seconds(300)),
         });
 
@@ -33779,6 +40438,7 @@ state = "UP"
             users: vec!["testuser".into()],
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         })
         .unwrap();
         let mut spec = basic_spec("resv-victim");
@@ -33846,6 +40506,7 @@ state = "UP"
             unreported_nodes: Vec::new(),
             cancel: Some(CancelProvenance::system()),
             controller_initiated: false,
+            signal: None,
             at: Some(grace_exit_at()),
         });
 
@@ -33925,6 +40586,7 @@ state = "UP"
                 unreported_nodes: Vec::new(),
                 cancel: None,
                 controller_initiated: false,
+                signal: None,
                 at: Some(grace_exit_at()),
             });
             cm.run_all_finalized_side_effects(&resp);
@@ -34053,6 +40715,7 @@ state = "UP"
             unreported_nodes: vec!["n2".into()],
             cancel: None,
             controller_initiated: false,
+            signal: None,
             at: Some(grace_exit_at() + chrono::Duration::seconds(300)),
         });
         cm.run_all_finalized_side_effects(&resp);
@@ -34110,8 +40773,18 @@ state = "UP"
         register_node(&cm, "n2", 8, 16000);
         let id = submit_and_wait(&cm, basic_spec("raced"));
         let res = scalar_alloc(4, 8000);
-        cm.update_job(id, None, None, None, None, None, None, Some("n1".into()))
-            .unwrap();
+        cm.update_job(
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("n1".into()),
+            true,
+        )
+        .unwrap();
 
         // What a reservation chosen from a pass that predates the exclusion proposes.
         let resp = cm.apply_operation(&WalOperation::job_start(
@@ -34174,6 +40847,7 @@ state = "UP"
                 None,
                 None,
                 Some("n1".into()),
+                true,
             )
             .unwrap_err();
         assert!(
@@ -34208,7 +40882,17 @@ state = "UP"
 
         // Unknown QOS rejected.
         let err = cm
-            .update_job(id, None, None, None, None, None, Some("ghost".into()), None)
+            .update_job(
+                id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("ghost".into()),
+                None,
+                true,
+            )
             .unwrap_err();
         assert!(err.to_string().contains("QOS 'ghost' does not exist"));
         assert!(!err.to_string().contains("accounting may not be enabled"));
@@ -34220,7 +40904,17 @@ state = "UP"
 
         // Empty QOS (clear-to-limitless) rejected.
         let err = cm
-            .update_job(id, None, None, None, None, None, Some(String::new()), None)
+            .update_job(
+                id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(String::new()),
+                None,
+                true,
+            )
             .unwrap_err();
         assert!(err.to_string().contains("cannot clear a job's QOS"));
         assert_eq!(cm.get_job(id).unwrap().spec.qos, None);
@@ -34235,6 +40929,7 @@ state = "UP"
             None,
             Some("highprio".into()),
             None,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -34260,6 +40955,7 @@ state = "UP"
                 None,
                 Some("any-qos".into()),
                 None,
+                true,
             )
             .unwrap_err();
         assert!(err.to_string().contains("QOS 'any-qos' does not exist"));
@@ -34302,6 +40998,7 @@ state = "UP"
                 None,
                 Some("other-teams-qos".into()),
                 None,
+                true,
             )
             .unwrap_err();
         assert!(err
@@ -34327,6 +41024,7 @@ state = "UP"
             None,
             Some("highprio".into()),
             None,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -34364,6 +41062,7 @@ state = "UP"
                 Some("made-up-account".into()),
                 Some("other-teams-qos".into()),
                 None,
+                true,
             )
             .unwrap_err();
         assert!(
@@ -34388,6 +41087,7 @@ state = "UP"
                 Some(String::new()),
                 Some("other-teams-qos".into()),
                 None,
+                true,
             )
             .unwrap_err();
         assert!(
@@ -34418,8 +41118,18 @@ state = "UP"
         spec.account = Some("research".into());
         let id = submit_and_wait(&cm, spec);
 
-        cm.update_job(id, None, None, None, None, None, Some("b".into()), None)
-            .unwrap();
+        cm.update_job(
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("b".into()),
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(cm.get_job(id).unwrap().spec.qos.as_deref(), Some("b"));
 
         let err = cm
@@ -34432,6 +41142,7 @@ state = "UP"
                 None,
                 Some("other-teams-qos".into()),
                 None,
+                true,
             )
             .unwrap_err();
         assert!(err.to_string().contains("is not permitted"));
@@ -34661,6 +41372,673 @@ state = "UP"
             cm.get_job(id).unwrap().allocated_nodes,
             vec!["n1".to_string()]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_policy_marks_down_just_the_listed_stale_nodes() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "gone", 4, 8000);
+        register_node(&cm, "kept", 4, 8000);
+        for name in ["gone", "kept"] {
+            set_last_heartbeat(&cm, name, Some(Utc::now() - chrono::Duration::seconds(200)));
+        }
+
+        let confirmed = HashSet::from(["gone".to_string()]);
+        cm.check_node_health(90, super::MarkDownPolicy::Only(confirmed));
+        wait_for("confirmed node marked down", || {
+            cm.get_node("gone")
+                .is_some_and(|n| n.state == NodeState::Down)
+        });
+        assert_eq!(cm.get_node("kept").unwrap().state, NodeState::Idle);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_policy_spares_a_listed_node_whose_heartbeat_returned() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "back", 4, 8000);
+        cm.update_heartbeat("back", 0, 8000);
+
+        let confirmed = HashSet::from(["back".to_string()]);
+        let evicted = cm.check_node_health(90, super::MarkDownPolicy::Only(confirmed));
+        assert!(evicted.is_empty());
+        assert_eq!(cm.get_node("back").unwrap().state, NodeState::Idle);
+    }
+
+    fn recover(name: &str) -> super::HealthAction {
+        super::HealthAction::Recover {
+            name: name.into(),
+            old_state: NodeState::Down,
+        }
+    }
+
+    fn reporting(names: &[&str]) -> HashMap<String, super::NodeReport> {
+        names
+            .iter()
+            .map(|n| (n.to_string(), super::NodeReport::StaleJobs(vec![1])))
+            .collect()
+    }
+
+    fn drain(name: &str, reason: &str) -> super::HealthAction {
+        super::HealthAction::Drain {
+            name: name.into(),
+            old_state: NodeState::Down,
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn a_recovery_waits_while_the_node_still_reports_ended_jobs() {
+        let now = std::time::Instant::now();
+        let reporting = reporting(&["held"]);
+        let mut holds = HashMap::new();
+        let gone = super::HealthAction::MarkDown {
+            name: "gone".into(),
+            old_state: NodeState::Idle,
+            admin_locked: false,
+        };
+        let mut actions = vec![recover("held"), recover("clean"), gone];
+
+        super::withhold_recoveries(
+            &mut actions,
+            &reporting,
+            &mut holds,
+            std::time::Duration::from_secs(90),
+            now,
+        );
+
+        assert_eq!(
+            actions,
+            vec![
+                recover("clean"),
+                super::HealthAction::MarkDown {
+                    name: "gone".into(),
+                    old_state: NodeState::Idle,
+                    admin_locked: false,
+                },
+            ]
+        );
+        assert_eq!(holds.get("held"), Some(&now));
+    }
+
+    #[test]
+    fn a_recovery_proceeds_once_the_node_reports_clean() {
+        let started = std::time::Instant::now();
+        let mut holds = HashMap::from([("back".to_string(), started)]);
+        let mut actions = vec![recover("back")];
+
+        super::withhold_recoveries(
+            &mut actions,
+            &HashMap::new(),
+            &mut holds,
+            std::time::Duration::from_secs(90),
+            started + std::time::Duration::from_secs(5),
+        );
+
+        assert_eq!(actions, vec![recover("back")]);
+        assert!(holds.is_empty(), "a clean report ends the hold");
+    }
+
+    #[test]
+    fn a_node_is_drained_after_the_hold_cap_while_ended_jobs_linger() {
+        let started = std::time::Instant::now();
+        let cap = std::time::Duration::from_secs(90);
+        let reporting = reporting(&["stuck"]);
+        let mut holds = HashMap::new();
+        let pass = |holds: &mut HashMap<String, std::time::Instant>, at| {
+            let mut actions = vec![recover("stuck")];
+            super::withhold_recoveries(&mut actions, &reporting, holds, cap, at);
+            actions
+        };
+
+        assert!(pass(&mut holds, started).is_empty());
+        assert!(
+            pass(
+                &mut holds,
+                started + cap - std::time::Duration::from_secs(1)
+            )
+            .is_empty(),
+            "the hold lasts until the cap"
+        );
+        assert_eq!(
+            pass(&mut holds, started + cap),
+            vec![drain("stuck", "Kill task failed (JobId=1)")],
+            "past the cap the node is drained, not recovered"
+        );
+    }
+
+    #[test]
+    fn a_pass_due_at_the_hold_cap_drains_even_if_it_runs_a_hair_early() {
+        let started = std::time::Instant::now();
+        let cap = std::time::Duration::from_secs(45);
+        let reporting = reporting(&["stuck"]);
+        let mut holds = HashMap::from([("stuck".to_string(), started)]);
+        let mut actions = vec![recover("stuck")];
+
+        super::withhold_recoveries(
+            &mut actions,
+            &reporting,
+            &mut holds,
+            cap,
+            started + cap - std::time::Duration::from_micros(180),
+        );
+
+        assert_eq!(actions, vec![drain("stuck", "Kill task failed (JobId=1)")]);
+    }
+
+    #[test]
+    fn an_unknown_report_drains_with_agent_job_list_unavailable_after_the_cap() {
+        let started = std::time::Instant::now();
+        let cap = std::time::Duration::from_secs(45);
+        let reporting = HashMap::from([("stuck".to_string(), super::NodeReport::Unknown)]);
+        let mut holds = HashMap::from([("stuck".to_string(), started)]);
+        let mut actions = vec![recover("stuck")];
+
+        super::withhold_recoveries(&mut actions, &reporting, &mut holds, cap, started + cap);
+
+        assert_eq!(actions, vec![drain("stuck", "Agent job list unavailable")]);
+    }
+
+    #[test]
+    fn a_drain_reason_lists_up_to_five_job_ids() {
+        let reason = super::drain_reason(&super::NodeReport::StaleJobs(vec![1, 2, 3, 4, 5]));
+
+        assert_eq!(reason, "Kill task failed (JobId=1,2,3,4,5)");
+    }
+
+    #[test]
+    fn a_drain_reason_counts_the_job_ids_past_the_first_five() {
+        let reason = super::drain_reason(&super::NodeReport::StaleJobs((1..=8).collect()));
+
+        assert_eq!(reason, "Kill task failed (JobId=1,2,3,4,5,+3 more)");
+    }
+
+    #[test]
+    fn a_held_node_that_went_silent_past_the_cap_starts_a_fresh_hold_on_return() {
+        let started = std::time::Instant::now();
+        let cap = std::time::Duration::from_secs(90);
+        let reporting = reporting(&["back"]);
+        let mut holds = HashMap::new();
+        let mut pass = |mut actions: Vec<super::HealthAction>, at| {
+            super::withhold_recoveries(&mut actions, &reporting, &mut holds, cap, at);
+            actions
+        };
+
+        assert!(pass(vec![recover("back")], started).is_empty());
+        // Silent: past the heartbeat timeout it gets no Recover action at all.
+        assert!(pass(
+            Vec::new(),
+            started + cap + std::time::Duration::from_secs(1)
+        )
+        .is_empty());
+        let returned = started + cap + std::time::Duration::from_secs(30);
+
+        assert!(
+            pass(vec![recover("back")], returned).is_empty(),
+            "a node back from silence still reporting ended jobs is held, not drained"
+        );
+        assert_eq!(holds.get("back"), Some(&returned));
+    }
+
+    fn default_config() -> spur_core::config::SlurmConfig {
+        spur_core::config::SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap()
+    }
+
+    #[test]
+    fn the_hold_cap_covers_the_agent_kill_and_cleanup_budget_plus_a_heartbeat() {
+        let config = default_config();
+        let timeout = config.controller.effective_heartbeat_timeout_secs();
+        let budget = u64::from(config.complete_wait_floor_secs())
+            + spur_core::config::HEARTBEAT_INTERVAL_SECS;
+        assert!(
+            budget > timeout,
+            "at defaults the agent budget is the larger"
+        );
+
+        let cap = super::recovery_hold_cap(timeout, &config);
+
+        assert_eq!(cap, std::time::Duration::from_secs(budget));
+        // 221 s kill wait, cleanup, and epilog, plus a 30 s heartbeat.
+        assert_eq!(cap, std::time::Duration::from_secs(251));
+    }
+
+    #[test]
+    fn the_hold_cap_is_the_heartbeat_timeout_when_that_is_longer() {
+        let cap = super::recovery_hold_cap(600, &default_config());
+
+        assert_eq!(cap, std::time::Duration::from_secs(600));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_returning_node_stays_down_until_it_stops_reporting_ended_jobs() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "back", 4, 8000);
+        cm.apply_health_actions(vec![super::HealthAction::MarkDown {
+            name: "back".into(),
+            old_state: NodeState::Idle,
+            admin_locked: false,
+        }]);
+        wait_for("down applied", || {
+            cm.get_node("back")
+                .is_some_and(|n| n.state == NodeState::Down)
+        });
+        set_last_heartbeat(&cm, "back", Some(Utc::now()));
+
+        cm.record_node_report("back", Some(super::NodeReport::StaleJobs(vec![1])));
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        assert_eq!(cm.get_node("back").unwrap().state, NodeState::Down);
+
+        cm.record_node_report("back", None);
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        wait_for("recovered after a clean report", || {
+            cm.get_node("back")
+                .is_some_and(|n| n.state == NodeState::Idle)
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_down_node_re_registering_stays_down_until_a_heartbeat_reports() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        cm.apply_health_actions(vec![super::HealthAction::MarkDown {
+            name: "n1".into(),
+            old_state: NodeState::Idle,
+            admin_locked: false,
+        }]);
+        wait_for("down applied", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.state == NodeState::Down)
+        });
+
+        // An upgraded agent re-registers with a new version, which replicates a
+        // NodeUpdate to every controller and replays on restart.
+        cm.register_node(
+            "n1".into(),
+            "n1".into(),
+            ResourceSet {
+                cpus: 4,
+                memory_mb: 8000,
+                ..Default::default()
+            },
+            "127.0.0.1".into(),
+            6818,
+            String::new(),
+            "9.9.9".into(),
+            spur_core::node::NodeSource::NativeHost,
+            HashMap::new(),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        wait_for("update applied", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.version.as_deref() == Some("9.9.9"))
+        });
+
+        assert_eq!(cm.get_node("n1").unwrap().last_heartbeat, None);
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        assert_eq!(
+            cm.get_node("n1").unwrap().state,
+            NodeState::Down,
+            "recovery waits for a heartbeat that reports the node's jobs"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_incomplete_report_holds_recovery_until_a_clean_one() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "back", 4, 8000);
+        cm.apply_health_actions(vec![super::HealthAction::MarkDown {
+            name: "back".into(),
+            old_state: NodeState::Idle,
+            admin_locked: false,
+        }]);
+        wait_for("down applied", || {
+            cm.get_node("back")
+                .is_some_and(|n| n.state == NodeState::Down)
+        });
+        set_last_heartbeat(&cm, "back", Some(Utc::now()));
+
+        // A heartbeat that could not enumerate the node's jobs is Unknown, not
+        // clean, so recovery stays held even though no stale job was named.
+        cm.record_node_report("back", Some(super::NodeReport::Unknown));
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        assert_eq!(cm.get_node("back").unwrap().state, NodeState::Down);
+
+        cm.record_node_report("back", None);
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        wait_for("recovered after a complete clean report", || {
+            cm.get_node("back")
+                .is_some_and(|n| n.state == NodeState::Idle)
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn draining_a_capped_out_node_admin_locks_it_until_resume() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        cm.apply_health_actions(vec![super::HealthAction::MarkDown {
+            name: "n1".into(),
+            old_state: NodeState::Idle,
+            admin_locked: false,
+        }]);
+        wait_for("down applied", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.state == NodeState::Down)
+        });
+
+        cm.apply_health_actions(vec![super::HealthAction::Drain {
+            name: "n1".into(),
+            old_state: NodeState::Down,
+            reason: "Kill task failed (JobId=7)".into(),
+        }]);
+        wait_for("drain applied", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.state == NodeState::Drain)
+        });
+        let node = cm.get_node("n1").unwrap();
+        assert!(node.admin_locked, "a cap-out drain must not auto-recover");
+        assert_eq!(
+            node.state_reason.as_deref(),
+            Some("Kill task failed (JobId=7)")
+        );
+        assert_eq!(node.reason_uid, Some(0), "system-initiated, like a DOWN");
+        assert!(node.reason_time.is_some());
+
+        // A fresh heartbeat must not lift the admin drain.
+        cm.update_heartbeat("n1", 0, 8000);
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        assert_eq!(cm.get_node("n1").unwrap().state, NodeState::Drain);
+
+        // Only an operator resume returns it to service.
+        cm.update_node_state("n1", NodeState::Idle, None, None)
+            .unwrap();
+        wait_for("resumed to idle", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.state == NodeState::Idle)
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_health_pass_past_the_hold_cap_drains_and_admin_locks_the_node() {
+        let dir = TempDir::new().unwrap();
+        let cm = down_node_without_heartbeat(&dir).await;
+        let now = Utc::now();
+        set_last_heartbeat(&cm, "n1", Some(now));
+        cm.record_node_report("n1", Some(super::NodeReport::StaleJobs(vec![7])));
+        let started = std::time::Instant::now();
+        let cap = super::recovery_hold_cap(90, &cm.config());
+        // The policy a liveness sweep passes after confirming no node gone.
+        let pass = |at| {
+            cm.check_node_health_at(90, super::MarkDownPolicy::Only(HashSet::new()), now, at);
+        };
+
+        pass(started);
+        pass(started + cap - std::time::Duration::from_secs(1));
+        assert_eq!(cm.get_node("n1").unwrap().state, NodeState::Down);
+        assert!(cm.is_recovery_held("n1"));
+
+        pass(started + cap);
+        wait_for("drain applied", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.state == NodeState::Drain)
+        });
+        let node = cm.get_node("n1").unwrap();
+        assert!(node.admin_locked);
+        assert_eq!(
+            node.state_reason.as_deref(),
+            Some("Kill task failed (JobId=7)")
+        );
+        assert_eq!(node.reason_uid, Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cap_drain_skips_a_node_an_operator_changed_since_the_pass() {
+        let dir = TempDir::new().unwrap();
+        let cm = down_node_without_heartbeat(&dir).await;
+        let drain = || super::HealthAction::Drain {
+            name: "n1".into(),
+            old_state: NodeState::Down,
+            reason: "Kill task failed (JobId=7)".into(),
+        };
+
+        cm.update_node_state("n1", NodeState::Down, Some("bad dimm".into()), Some(1000))
+            .unwrap();
+        cm.apply_health_actions(vec![drain()]);
+        let node = cm.get_node("n1").unwrap();
+        assert_eq!(node.state, NodeState::Down);
+        assert_eq!(node.state_reason.as_deref(), Some("bad dimm"));
+        assert_eq!(node.reason_uid, Some(1000));
+
+        cm.update_node_state("n1", NodeState::Idle, None, None)
+            .unwrap();
+        cm.apply_health_actions(vec![drain()]);
+        let node = cm.get_node("n1").unwrap();
+        assert_eq!(node.state, NodeState::Idle);
+        assert!(!node.admin_locked);
+    }
+
+    async fn held_down_node(dir: &TempDir) -> Arc<ClusterManager> {
+        let cm = test_cluster(dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        cm.apply_health_actions(vec![super::HealthAction::MarkDown {
+            name: "n1".into(),
+            old_state: NodeState::Idle,
+            admin_locked: false,
+        }]);
+        wait_for("down applied", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.state == NodeState::Down)
+        });
+        set_last_heartbeat(&cm, "n1", Some(Utc::now()));
+        cm.record_node_report("n1", Some(super::NodeReport::StaleJobs(vec![1])));
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        assert!(cm.is_recovery_held("n1"));
+        cm
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operator_resume_ends_a_recovery_hold() {
+        let dir = TempDir::new().unwrap();
+        let cm = held_down_node(&dir).await;
+
+        cm.update_node_state("n1", NodeState::Idle, None, None)
+            .unwrap();
+
+        assert!(!cm.is_recovery_held("n1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_a_node_forgets_its_report_and_hold() {
+        let dir = TempDir::new().unwrap();
+        let cm = held_down_node(&dir).await;
+
+        cm.remove_node("n1", false, None).unwrap();
+
+        assert!(!cm.is_recovery_held("n1"));
+        assert!(!cm.reports_stale_jobs("n1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_report_from_an_unknown_node_is_not_kept() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+
+        cm.record_node_report("ghost", Some(super::NodeReport::StaleJobs(vec![1])));
+
+        assert!(!cm.reports_stale_jobs("ghost"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_health_pass_flags_a_silent_node_not_responding_and_a_heartbeat_clears_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        set_last_heartbeat(&cm, "n1", Some(Utc::now() - chrono::Duration::seconds(200)));
+
+        // Kept alive by the probe (Only with nobody confirmed), but still silent:
+        // the node is flagged and stops taking work, though its state stays up.
+        cm.check_node_health(90, super::MarkDownPolicy::Only(HashSet::new()));
+        let node = cm.get_node("n1").unwrap();
+        assert!(node.not_responding);
+        assert!(node.state.is_up() && !node.is_schedulable());
+
+        cm.update_heartbeat("n1", 0, 8000);
+        assert!(!cm.get_node("n1").unwrap().not_responding);
+        cm.check_node_health(90, super::MarkDownPolicy::Allowed);
+        assert!(cm.get_node("n1").unwrap().is_schedulable());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_grace_window_does_not_flag_nodes_not_responding() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        set_last_heartbeat(&cm, "n1", Some(Utc::now() - chrono::Duration::seconds(200)));
+
+        // A just-elected leader has not heard from anyone yet; it must not flag
+        // the whole cluster not-responding during its grace window.
+        cm.check_node_health(90, super::MarkDownPolicy::Suppressed);
+        assert!(!cm.get_node("n1").unwrap().not_responding);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clearing_not_responding_restores_scheduling() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        set_last_heartbeat(&cm, "n1", Some(Utc::now() - chrono::Duration::seconds(200)));
+        cm.check_node_health(90, super::MarkDownPolicy::Only(HashSet::new()));
+        assert!(cm.get_node("n1").unwrap().not_responding);
+
+        cm.clear_not_responding();
+        assert!(cm.get_node("n1").unwrap().is_schedulable());
+    }
+
+    async fn down_node_without_heartbeat(dir: &TempDir) -> Arc<ClusterManager> {
+        let cm = test_cluster(dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        cm.apply_health_actions(vec![super::HealthAction::MarkDown {
+            name: "n1".into(),
+            old_state: NodeState::Idle,
+            admin_locked: false,
+        }]);
+        wait_for("down applied", || {
+            cm.get_node("n1")
+                .is_some_and(|n| n.state == NodeState::Down)
+        });
+        assert_eq!(cm.get_node("n1").unwrap().last_heartbeat, None);
+        cm
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_health_pass_flags_a_down_node_the_leader_has_not_heard_and_a_heartbeat_clears_it() {
+        for policy in [
+            super::MarkDownPolicy::Allowed,
+            super::MarkDownPolicy::Only(HashSet::new()),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let cm = down_node_without_heartbeat(&dir).await;
+
+            cm.check_node_health(90, policy.clone());
+            assert!(
+                cm.get_node("n1").unwrap().not_responding,
+                "{policy:?} should flag a down node with no heartbeat"
+            );
+
+            cm.update_heartbeat("n1", 0, 8000);
+            assert!(!cm.get_node("n1").unwrap().not_responding);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_grace_window_does_not_flag_a_down_node_with_no_heartbeat() {
+        let dir = TempDir::new().unwrap();
+        let cm = down_node_without_heartbeat(&dir).await;
+
+        cm.check_node_health(90, super::MarkDownPolicy::Suppressed);
+        assert!(!cm.get_node("n1").unwrap().not_responding);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_nodes_counts_only_nodes_a_timeout_would_mark_down() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        for name in ["fresh", "stale", "drained", "down"] {
+            register_node(&cm, name, 4, 8000);
+        }
+        let old = Utc::now() - chrono::Duration::seconds(200);
+        {
+            let mut nodes = cm.nodes.write();
+            nodes.get_mut("stale").unwrap().last_heartbeat = Some(old);
+            let drained = nodes.get_mut("drained").unwrap();
+            drained.state = NodeState::Drain;
+            drained.last_heartbeat = Some(old);
+            let down = nodes.get_mut("down").unwrap();
+            down.state = NodeState::Down;
+            down.last_heartbeat = None;
+        }
+
+        let stale = cm.stale_nodes(90, std::time::Duration::from_secs(30), Utc::now());
+        assert_eq!(stale.names, vec!["stale".to_string()]);
+        assert_eq!(
+            stale.watched, 2,
+            "fresh and stale are watched; a drained or down node is not"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_nodes_counts_recent_silence_and_leaves_out_suspended_nodes() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let names = [
+            "fresh",
+            "late",
+            "silent",
+            "stale",
+            "suspended-silent",
+            "suspended-stale",
+        ];
+        for name in names {
+            register_node(&cm, name, 4, 8000);
+        }
+        let ago = |secs| Some(Utc::now() - chrono::Duration::seconds(secs));
+        // Within one interval plus slack, a beat is late, not missed.
+        set_last_heartbeat(&cm, "late", ago(40));
+        set_last_heartbeat(&cm, "silent", ago(60));
+        set_last_heartbeat(&cm, "stale", ago(200));
+        set_last_heartbeat(&cm, "suspended-silent", ago(60));
+        set_last_heartbeat(&cm, "suspended-stale", ago(200));
+        set_node_state(&cm, "suspended-silent", NodeState::Suspended);
+        set_node_state(&cm, "suspended-stale", NodeState::Suspended);
+
+        let stale = cm.stale_nodes(90, std::time::Duration::from_secs(30), Utc::now());
+        let mut stale_names = stale.names.clone();
+        stale_names.sort();
+        assert_eq!(stale_names, vec!["stale", "suspended-stale"]);
+        assert_eq!(
+            stale.suspended,
+            HashSet::from(["suspended-stale".to_string()])
+        );
+        assert_eq!(stale.watched, 4);
+        assert_eq!(stale.recently_silent, 1);
+    }
+
+    #[test]
+    fn the_missed_heartbeat_threshold_follows_the_timeout_and_tick() {
+        let secs =
+            |timeout, tick| missed_heartbeat_secs(timeout, std::time::Duration::from_secs(tick));
+        assert_eq!(secs(90, 30), 45, "defaults");
+        assert_eq!(secs(45, 15), 35);
+        assert_eq!(secs(55, 15), 40);
+        assert_eq!(secs(60, 30), 35);
+        assert_eq!(secs(35, 60), 35, "a tick longer than the timeout");
+        assert_eq!(secs(300, 30), 45);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -35432,6 +42810,7 @@ state = "UP"
 
         let mut spec_a = basic_spec("job-a-shares-n1");
         spec_a.num_nodes = 2;
+        spec_a.script = Some("#!/bin/bash\nsrun ./a\n".into());
         let job_a = submit_and_wait(&cm, spec_a);
         cm.start_job(
             job_a,
@@ -36082,7 +43461,7 @@ state = "UP"
     fn qos_wall(minutes: u32) -> WallCaps {
         WallCaps {
             qos_minutes: Some(minutes),
-            account_minutes: None,
+            ..Default::default()
         }
     }
 
@@ -36148,6 +43527,7 @@ state = "UP"
         let caps = WallCaps {
             qos_minutes: Some(720),
             account_minutes: Some(360),
+            partition_qos_minutes: None,
         };
         super::apply_default_time_limit(&mut spec, &partitions, 0, caps);
         assert_eq!(spec.time_limit, Some(chrono::Duration::minutes(360)));
@@ -36159,6 +43539,7 @@ state = "UP"
         let caps = WallCaps {
             qos_minutes: None,
             account_minutes: Some(90),
+            partition_qos_minutes: None,
         };
         super::apply_default_time_limit(&mut spec, &partitions, 0, caps);
         assert_eq!(spec.time_limit, Some(chrono::Duration::minutes(90)));
@@ -36170,6 +43551,7 @@ state = "UP"
         let caps = WallCaps {
             qos_minutes: Some(720),
             account_minutes: Some(0),
+            partition_qos_minutes: None,
         };
         super::apply_default_time_limit(&mut spec, &partitions, 0, caps);
         assert_eq!(spec.time_limit, Some(chrono::Duration::minutes(720)));
@@ -36243,7 +43625,7 @@ state = "UP"
         spec.qos = Some("burst".into());
         spec.account = Some("eng".into());
 
-        let caps = cluster.wall_caps(&spec);
+        let caps = cluster.wall_caps(&spec, &[]);
         assert!(caps.qos_minutes.is_none());
         assert!(caps.account_minutes.is_none());
     }
@@ -36364,6 +43746,84 @@ state = "UP"
             ..Default::default()
         }];
         super::apply_default_partition(&mut spec, &partitions);
+        assert_eq!(spec.partition.as_deref(), Some("gpu"));
+    }
+
+    fn reservation_bound_to(partition: Option<&str>) -> Reservation {
+        let now = chrono::Utc::now();
+        Reservation {
+            name: "r1".into(),
+            start_time: now,
+            end_time: now + chrono::Duration::hours(1),
+            nodes: vec!["n1".into()],
+            accounts: Vec::new(),
+            users: Vec::new(),
+            flags: Default::default(),
+            owner: String::new(),
+            partition: partition.map(Into::into),
+        }
+    }
+
+    fn spec_naming_reservation(reservation: &str, partition: Option<&str>) -> JobSpec {
+        let mut spec = basic_spec("j");
+        spec.reservation = Some(reservation.into());
+        spec.partition = partition.map(Into::into);
+        spec
+    }
+
+    #[test]
+    fn apply_reservation_partition_sets_unset_partition() {
+        let mut spec = spec_naming_reservation("r1", None);
+        super::apply_reservation_partition(&mut spec, &[reservation_bound_to(Some("gpu"))]);
+        assert_eq!(spec.partition.as_deref(), Some("gpu"));
+    }
+
+    #[test]
+    fn apply_reservation_partition_treats_empty_string_as_unset() {
+        let mut spec = spec_naming_reservation("r1", Some(""));
+        super::apply_reservation_partition(&mut spec, &[reservation_bound_to(Some("gpu"))]);
+        assert_eq!(spec.partition.as_deref(), Some("gpu"));
+    }
+
+    #[test]
+    fn apply_reservation_partition_keeps_explicit_partition() {
+        let mut spec = spec_naming_reservation("r1", Some("cpu"));
+        super::apply_reservation_partition(&mut spec, &[reservation_bound_to(Some("gpu"))]);
+        assert_eq!(spec.partition.as_deref(), Some("cpu"));
+    }
+
+    #[test]
+    fn apply_reservation_partition_noop_without_reservation_partition() {
+        let mut spec = spec_naming_reservation("r1", None);
+        super::apply_reservation_partition(&mut spec, &[reservation_bound_to(None)]);
+        assert_eq!(spec.partition, None);
+    }
+
+    #[test]
+    fn apply_reservation_partition_noop_for_unknown_reservation() {
+        let mut spec = spec_naming_reservation("other", None);
+        super::apply_reservation_partition(&mut spec, &[reservation_bound_to(Some("gpu"))]);
+        assert_eq!(spec.partition, None);
+    }
+
+    #[test]
+    fn apply_reservation_partition_noop_for_non_member() {
+        let mut res = reservation_bound_to(Some("gpu"));
+        res.users = vec!["alice".into()];
+        res.accounts = vec!["research".into()];
+        let mut spec = spec_naming_reservation("r1", None);
+        spec.account = Some("other".into());
+        super::apply_reservation_partition(&mut spec, &[res]);
+        assert_eq!(spec.partition, None);
+    }
+
+    #[test]
+    fn apply_reservation_partition_admits_member_by_account() {
+        let mut res = reservation_bound_to(Some("gpu"));
+        res.accounts = vec!["research".into()];
+        let mut spec = spec_naming_reservation("r1", None);
+        spec.account = Some("research".into());
+        super::apply_reservation_partition(&mut spec, &[res]);
         assert_eq!(spec.partition.as_deref(), Some("gpu"));
     }
 
@@ -37463,6 +44923,7 @@ state = "UP"
             core_spec_count: Some(count),
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }
     }
 
@@ -37512,6 +44973,62 @@ state = "UP"
     }
 
     #[test]
+    fn a_layout_change_turns_held_reserved_cpus_general() {
+        use spur_core::cpu_topology::{CpuRecord, CpuTopology};
+        use spur_core::resource::AllocatedDevice;
+        let dir = TempDir::new().unwrap();
+        let cm = ClusterManager::new(test_config(), dir.path()).unwrap();
+        let records: Vec<CpuRecord> = (0..8)
+            .map(|cpu| CpuRecord {
+                cpu,
+                socket: 0,
+                core_id: cpu,
+                numa_node: Some(0),
+            })
+            .collect();
+        let detected = ResourceSet {
+            cpus: 8,
+            memory_mb: 8192,
+            devices: vec![Device {
+                numa_node: Some(0),
+                ..Device::gpu(7, "mi300x", 0)
+            }],
+            topology: Some(CpuTopology::from_cpus(&records)),
+            ..Default::default()
+        };
+        let mut node = Node::new("n1".into(), detected.clone());
+        node.detected_resources = detected;
+        let reserving = |r| spur_core::config::NodeConfig {
+            core_spec_count: None,
+            restricted_cores_per_gpu: Some(r),
+            ..spec_node_config(0)
+        };
+
+        cm.recompute_core_layout(&mut node, Some(&reserving(2)));
+        let layout = node.core_layout.clone().expect("layout");
+        let mut slice = ResourceAllocations::with_scalar(4, 0);
+        slice.devices.insert(
+            "gpu".into(),
+            vec![AllocatedDevice {
+                device_id: 7,
+                count: 1,
+            }],
+        );
+        layout.stamp(&mut slice);
+        node.hold(&slice);
+        assert_eq!(node.alloc_resources.reserved_cpus, 2);
+
+        cm.recompute_core_layout(&mut node, Some(&reserving(3)));
+        assert_eq!(
+            node.alloc_resources.reserved_cpus, 0,
+            "a job placed under the old layout now counts as general"
+        );
+        node.release(&slice);
+        assert_eq!(node.alloc_resources.cpus, 0);
+        assert_eq!(node.alloc_resources.reserved_cpus, 0);
+    }
+
+    #[test]
     fn a_layout_that_stops_computing_is_kept_and_delivered_with_its_error() {
         let dir = TempDir::new().unwrap();
         let cm = spec_cluster(&dir, 1);
@@ -37530,6 +45047,360 @@ state = "UP"
         let delivery = cm.node_layout_delivery("n1");
         assert!(delivery.layout.is_some());
         assert!(delivery.error.contains("topology"), "{}", delivery.error);
+    }
+
+    /// 2 sockets x 4 cores x 2 threads (CPUs 0-15), one GPU per socket.
+    fn two_socket_gpu_node() -> Node {
+        use spur_core::cpu_topology::{CpuRecord, CpuTopology};
+        let records: Vec<CpuRecord> = (0..16)
+            .map(|cpu| CpuRecord {
+                cpu,
+                socket: cpu / 8,
+                core_id: cpu / 2,
+                numa_node: Some(cpu / 8),
+            })
+            .collect();
+        let gpu = |id: u64, numa: u32| Device {
+            numa_node: Some(numa),
+            ..Device::gpu(id, "mi300x", id as u32)
+        };
+        let detected = ResourceSet {
+            cpus: 16,
+            memory_mb: 8192,
+            devices: vec![gpu(1, 0), gpu(2, 1)],
+            topology: Some(CpuTopology::from_cpus(&records)),
+            ..Default::default()
+        };
+        let mut node = Node::new("n1".into(), detected.clone());
+        node.detected_resources = detected;
+        node.state = NodeState::Idle;
+        node.partitions = vec!["default".into()];
+        node
+    }
+
+    fn capped_reserving_cluster(dir: &TempDir, cap: u32) -> ClusterManager {
+        let mut config = test_config();
+        config.nodes = vec![spur_core::config::NodeConfig {
+            core_spec_count: None,
+            restricted_cores_per_gpu: Some(1),
+            cpus: cap,
+            ..spec_node_config(0)
+        }];
+        ClusterManager::new(config, dir.path()).unwrap()
+    }
+
+    fn reserving_config(r: u32) -> spur_core::config::NodeConfig {
+        spur_core::config::NodeConfig {
+            core_spec_count: None,
+            restricted_cores_per_gpu: Some(r),
+            ..spec_node_config(0)
+        }
+    }
+
+    fn reserving_cluster(dir: &TempDir, r: u32) -> ClusterManager {
+        let mut config = test_config();
+        config.nodes = vec![reserving_config(r)];
+        ClusterManager::new(config, dir.path()).unwrap()
+    }
+
+    /// Picks the fresh rule would not make on `two_socket_gpu_node` at R=1:
+    /// GPU 1 on core 1 (CPUs 2-3) rather than core 0.
+    fn moved_picks() -> Vec<spur_core::core_layout::GpuReservedCpus> {
+        use spur_core::core_layout::GpuReservedCpus;
+        vec![
+            GpuReservedCpus {
+                stable_id: 1,
+                cpus: vec![2, 3],
+            },
+            GpuReservedCpus {
+                stable_id: 2,
+                cpus: vec![8, 9],
+            },
+        ]
+    }
+
+    fn reserved_cpus_of(node: &Node, stable_id: u64) -> Vec<u32> {
+        node.core_layout
+            .as_ref()
+            .and_then(|l| l.gpu_reserved.iter().find(|g| g.stable_id == stable_id))
+            .map(|g| g.cpus.clone())
+            .unwrap_or_default()
+    }
+
+    /// `two_socket_gpu_node`'s CPUs with GPUs `(stable_id, numa)`.
+    fn two_socket_detected(gpus: &[(u64, u32)]) -> ResourceSet {
+        let mut detected = two_socket_gpu_node().detected_resources;
+        detected.devices = gpus
+            .iter()
+            .map(|&(id, numa)| Device {
+                numa_node: Some(numa),
+                ..Device::gpu(id, "mi300x", id as u32)
+            })
+            .collect();
+        detected
+    }
+
+    #[test]
+    fn derive_core_layout_passes_and_updates_reserved_picks() {
+        let dir = TempDir::new().unwrap();
+        let cm = reserving_cluster(&dir, 1);
+        let mut node = two_socket_gpu_node();
+        cm.apply_node_config_policy(&mut node);
+        assert_eq!(
+            reserved_cpus_of(&node, 1),
+            vec![0, 1],
+            "fresh: GPU 1's lowest core"
+        );
+        assert_eq!(
+            node.reserved_picks,
+            node.core_layout.as_ref().unwrap().gpu_reserved
+        );
+
+        node.reserved_picks = moved_picks();
+        cm.apply_node_config_policy(&mut node);
+        assert_eq!(
+            reserved_cpus_of(&node, 1),
+            vec![2, 3],
+            "kept from the previous picks"
+        );
+        assert_eq!(
+            node.reserved_picks,
+            node.core_layout.as_ref().unwrap().gpu_reserved
+        );
+
+        // The live-reconfigure path: unchanged inputs give the same picks.
+        let seq = node.layout_seq;
+        cm.apply_node_config_policy(&mut node);
+        assert_eq!(reserved_cpus_of(&node, 1), vec![2, 3]);
+        assert_eq!(node.layout_seq, seq);
+    }
+
+    #[test]
+    fn a_layout_error_keeps_the_previous_picks() {
+        let dir = TempDir::new().unwrap();
+        let cm = reserving_cluster(&dir, 1);
+        let mut node = two_socket_gpu_node();
+        node.reserved_picks = moved_picks();
+        cm.apply_node_config_policy(&mut node);
+        let (layout, picks) = (node.core_layout.clone(), node.reserved_picks.clone());
+
+        node.detected_resources.topology = None;
+        cm.apply_node_config_policy(&mut node);
+        assert!(node.layout_error.is_some());
+        assert_eq!(node.core_layout, layout);
+        assert_eq!(node.reserved_picks, picks);
+
+        node.detected_resources = two_socket_gpu_node().detected_resources;
+        cm.apply_node_config_policy(&mut node);
+        assert_eq!(
+            reserved_cpus_of(&node, 1),
+            vec![2, 3],
+            "a recovered layout resumes from the kept picks"
+        );
+    }
+
+    #[test]
+    fn reserved_picks_clear_with_the_layout_and_a_re_add_starts_fresh() {
+        let dir = TempDir::new().unwrap();
+        let cm = ClusterManager::new(test_config(), dir.path()).unwrap();
+        let mut node = two_socket_gpu_node();
+        node.reserved_picks = moved_picks();
+        cm.recompute_core_layout(&mut node, Some(&reserving_config(1)));
+        assert_eq!(reserved_cpus_of(&node, 1), vec![2, 3]);
+
+        let no_layout = spur_core::config::NodeConfig {
+            core_spec_count: None,
+            ..spec_node_config(0)
+        };
+        cm.recompute_core_layout(&mut node, Some(&no_layout));
+        assert!(node.core_layout.is_none());
+        assert!(node.reserved_picks.is_empty(), "layout settings removed");
+        cm.recompute_core_layout(&mut node, Some(&reserving_config(1)));
+        assert_eq!(reserved_cpus_of(&node, 1), vec![0, 1], "re-added: fresh");
+
+        node.reserved_picks = moved_picks();
+        cm.recompute_core_layout(&mut node, None);
+        assert!(node.reserved_picks.is_empty(), "no matching [[nodes]]");
+
+        let mut k8s = two_socket_gpu_node();
+        k8s.source = NodeSource::Kubernetes {
+            namespace: "spur".into(),
+        };
+        k8s.reserved_picks = moved_picks();
+        cm.recompute_core_layout(&mut k8s, Some(&reserving_config(1)));
+        assert!(
+            k8s.reserved_picks.is_empty(),
+            "Kubernetes nodes have no layout"
+        );
+    }
+
+    #[test]
+    fn a_restored_snapshot_recomputes_from_the_persisted_picks() {
+        let dir = TempDir::new().unwrap();
+        let cm = reserving_cluster(&dir, 1);
+        let mut node = two_socket_gpu_node();
+        node.reserved_picks = moved_picks();
+        cm.apply_node_config_policy(&mut node);
+        let layout = node.core_layout.clone();
+        cm.nodes.write().insert("n1".into(), node);
+        let data = cm.snapshot_state().unwrap();
+
+        let other = TempDir::new().unwrap();
+        let restored = reserving_cluster(&other, 1);
+        restored.restore_from_snapshot(&data).unwrap();
+        let node = restored.get_node("n1").unwrap();
+        assert_eq!(node.core_layout, layout, "not the fresh rule");
+        assert_eq!(reserved_cpus_of(&node, 1), vec![2, 3]);
+    }
+
+    #[test]
+    fn a_replica_restored_mid_log_agrees_with_one_that_applied_it_all() {
+        let register = WalOperation::NodeRegister {
+            name: "n1".into(),
+            hostname: "n1".into(),
+            resources: two_socket_detected(&[(2, 0), (3, 1)]),
+            address: String::new(),
+            port: 6818,
+            wg_pubkey: String::new(),
+            version: String::new(),
+            labels: HashMap::new(),
+            source: NodeSource::NativeHost,
+            capabilities: Vec::new(),
+            agent_instance: String::new(),
+        };
+        // A lower-id GPU appears beside GPU 2: sticky keeps GPU 2 on core 0,
+        // where the fresh rule would move it to core 1.
+        let update = WalOperation::NodeUpdate {
+            name: "n1".into(),
+            hostname: "n1".into(),
+            resources: two_socket_detected(&[(1, 0), (2, 0), (3, 1)]),
+            address: String::new(),
+            port: 6818,
+            wg_pubkey: String::new(),
+            version: String::new(),
+            source: NodeSource::NativeHost,
+            capabilities: Vec::new(),
+            agent_instance: String::new(),
+        };
+        let (dir_a, dir_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let whole = reserving_cluster(&dir_a, 1);
+        let restored = reserving_cluster(&dir_b, 1);
+
+        whole.apply_operation(&register);
+        restored
+            .restore_from_snapshot(&whole.snapshot_state().unwrap())
+            .unwrap();
+        whole.apply_operation(&update);
+        restored.apply_operation(&update);
+
+        let (a, b) = (
+            whole.get_node("n1").unwrap(),
+            restored.get_node("n1").unwrap(),
+        );
+        assert_eq!(a.core_layout, b.core_layout);
+        assert_eq!(a.reserved_picks, b.reserved_picks);
+        assert_eq!(reserved_cpus_of(&a, 2), vec![0, 1], "GPU 2 kept its core");
+        assert_eq!(reserved_cpus_of(&a, 1), vec![2, 3]);
+    }
+
+    #[test]
+    fn blocked_cpus_are_kept_only_under_the_expected_fingerprint() {
+        use spur_proto::proto::GpuBlockedCpus;
+        let blocked = |stable_id, cpus| GpuBlockedCpus { stable_id, cpus };
+        let dir = TempDir::new().unwrap();
+        let cm = reserving_cluster(&dir, 1);
+        let mut node = two_socket_gpu_node();
+        cm.apply_node_config_policy(&mut node);
+        let expected = node.core_layout.as_ref().unwrap().fingerprint();
+        cm.nodes.write().insert("n1".into(), node);
+
+        cm.record_layout_heartbeat(
+            "n1",
+            expected,
+            "",
+            &[blocked(1, 2), blocked(99, 4), blocked(2, 0)],
+        );
+        assert_eq!(
+            cm.get_node("n1").unwrap().layout_blocked_cpus,
+            BTreeMap::from([(1, 2)]),
+            "unknown GPU 99 and zero counts are dropped"
+        );
+
+        cm.record_layout_heartbeat("n1", 12345, "", &[blocked(2, 1)]);
+        assert!(
+            cm.get_node("n1").unwrap().layout_blocked_cpus.is_empty(),
+            "counts under another layout mean nothing here"
+        );
+
+        cm.record_layout_heartbeat("n1", expected, "", &[blocked(2, 1)]);
+        cm.record_layout_heartbeat("n1", expected, "", &[]);
+        assert!(
+            cm.get_node("n1").unwrap().layout_blocked_cpus.is_empty(),
+            "an empty report clears"
+        );
+    }
+
+    #[test]
+    fn a_layout_change_clears_blocked_cpus() {
+        let dir = TempDir::new().unwrap();
+        let cm = ClusterManager::new(test_config(), dir.path()).unwrap();
+        let mut node = two_socket_gpu_node();
+        cm.recompute_core_layout(&mut node, Some(&reserving_config(1)));
+        node.layout_blocked_cpus.insert(1, 2);
+
+        cm.recompute_core_layout(&mut node, Some(&reserving_config(1)));
+        assert_eq!(
+            node.layout_blocked_cpus.len(),
+            1,
+            "an unchanged layout keeps them"
+        );
+        cm.recompute_core_layout(&mut node, Some(&reserving_config(2)));
+        assert!(node.layout_blocked_cpus.is_empty());
+    }
+
+    #[test]
+    fn a_cpus_cap_beside_reserved_cores_trims_the_general_pool() {
+        let dir = TempDir::new().unwrap();
+        let cm = capped_reserving_cluster(&dir, 10);
+        let mut node = two_socket_gpu_node();
+        cm.apply_node_config_policy(&mut node);
+
+        assert!(node.layout_error.is_none(), "{:?}", node.layout_error);
+        assert_eq!(node.total_resources.cpus, 10);
+        assert_eq!(node.cpu_tot(), 10);
+        let pools = node.cpu_pools().expect("pools");
+        assert_eq!((pools.general, pools.reserved_total), (6, 4));
+        let layout = node.core_layout.as_ref().unwrap();
+        // The last socket's highest cores first, as Slurm keeps the lowest.
+        assert_eq!(layout.trimmed_cpus, vec![10, 11, 12, 13, 14, 15]);
+
+        let nodes: HashMap<String, Node> = [("n1".to_string(), node)].into();
+        let mut spec = basic_spec("cpu-only");
+        spec.partition = Some("default".into());
+        spec.num_tasks = 7;
+        assert_eq!(
+            general_pool_shortfall(&Job::new(1, spec.clone()), &nodes, &[]).as_deref(),
+            Some(
+                "CPU-only job needs 7 CPUs; at most 6 per node are available outside \
+                 GPU-reserved and spec cores"
+            )
+        );
+        spec.num_tasks = 6;
+        assert_eq!(
+            resource_impossible_reason(&Job::new(2, spec), &nodes, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cpus_cap_below_the_reserved_cores_blocks_the_node() {
+        let dir = TempDir::new().unwrap();
+        let cm = capped_reserving_cluster(&dir, 3);
+        let mut node = two_socket_gpu_node();
+        cm.apply_node_config_policy(&mut node);
+        assert!(!node.is_schedulable());
+        let reason = node.layout_block_reason().unwrap();
+        assert!(reason.contains("cpus = 3"), "{reason}");
     }
 
     #[test]
@@ -37562,14 +45433,17 @@ state = "UP"
         let expected = node.core_layout.as_ref().unwrap().fingerprint();
         cm.nodes.write().insert("n1".into(), node);
 
-        assert!(!cm.record_layout_heartbeat("n1", expected, ""));
-        assert!(cm.record_layout_heartbeat("n1", 0, ""));
-        assert!(!cm.record_layout_heartbeat("n1", 0, ""), "rate-limited");
+        assert!(!cm.record_layout_heartbeat("n1", expected, "", &[]));
+        assert!(cm.record_layout_heartbeat("n1", 0, "", &[]));
+        assert!(
+            !cm.record_layout_heartbeat("n1", 0, "", &[]),
+            "rate-limited"
+        );
 
-        assert!(!cm.record_layout_heartbeat("n1", expected, "root write failed"));
+        assert!(!cm.record_layout_heartbeat("n1", expected, "root write failed", &[]));
         let node = cm.get_node("n1").unwrap();
         assert!(
-            cm.record_layout_heartbeat("n1", 12345, "root write failed"),
+            cm.record_layout_heartbeat("n1", 12345, "root write failed", &[]),
             "a failing node holding a different layout still receives the current one"
         );
         assert!(!node.is_schedulable());
@@ -37577,7 +45451,7 @@ state = "UP"
             node.layout_drain_reason().as_deref(),
             Some("core-layout: not enforced: root write failed")
         );
-        assert!(!cm.record_layout_heartbeat("n1", expected, ""));
+        assert!(!cm.record_layout_heartbeat("n1", expected, "", &[]));
         assert!(cm.get_node("n1").unwrap().is_schedulable());
     }
 
@@ -37625,6 +45499,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         };
         let labels = HashMap::from([("gpu".into(), "mi300x".into())]);
         assert!(super::node_config_matches(&nc, "any-host", &labels));
@@ -37656,11 +45531,20 @@ state = "UP"
                 allow_groups: Vec::new(),
                 deny_accounts: Vec::new(),
                 deny_qos: Vec::new(),
+                qos: None,
                 allow_qos: Vec::new(),
                 priority_tier: 1,
                 preempt_mode: String::new(),
                 preempt_exempt_time: None,
                 grace_time: None,
+                max_tres_per_node: Default::default(),
+                max_cpus_per_node: None,
+                max_mem_per_node: None,
+                max_mem_per_cpu: None,
+                def_mem_per_node: None,
+                def_mem_per_cpu: None,
+                def_mem_per_gpu: None,
+                def_cpu_per_gpu: None,
             },
             spur_core::config::PartitionConfig {
                 name: "train".into(),
@@ -37676,11 +45560,20 @@ state = "UP"
                 allow_groups: Vec::new(),
                 deny_accounts: Vec::new(),
                 deny_qos: Vec::new(),
+                qos: None,
                 allow_qos: Vec::new(),
                 priority_tier: 1,
                 preempt_mode: String::new(),
                 preempt_exempt_time: None,
                 grace_time: None,
+                max_tres_per_node: Default::default(),
+                max_cpus_per_node: None,
+                max_mem_per_node: None,
+                max_mem_per_cpu: None,
+                def_mem_per_node: None,
+                def_mem_per_cpu: None,
+                def_mem_per_gpu: None,
+                def_cpu_per_gpu: None,
             },
         ];
         let cm = Arc::new(ClusterManager::new(cfg, dir.path()).unwrap());
@@ -37737,11 +45630,20 @@ state = "UP"
             allow_groups: Vec::new(),
             deny_accounts: Vec::new(),
             deny_qos: Vec::new(),
+            qos: None,
             allow_qos: Vec::new(),
             priority_tier: 1,
             preempt_mode: String::new(),
             preempt_exempt_time: None,
             grace_time: None,
+            max_tres_per_node: Default::default(),
+            max_cpus_per_node: None,
+            max_mem_per_node: None,
+            max_mem_per_cpu: None,
+            def_mem_per_node: None,
+            def_mem_per_cpu: None,
+            def_mem_per_gpu: None,
+            def_cpu_per_gpu: None,
         }];
         let cm = Arc::new(ClusterManager::new(cfg, dir.path()).unwrap());
         let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), cm.clone())
@@ -37813,6 +45715,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         };
         assert!(super::node_config_matches(&nc, "any-host", &HashMap::new()));
         assert!(super::node_config_matches(
@@ -37944,6 +45847,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }];
         let cm = test_cluster_with_config(&dir, cfg).await;
 
@@ -37996,6 +45900,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }];
         let cm = test_cluster_with_config(&dir, cfg).await;
 
@@ -38014,6 +45919,7 @@ state = "UP"
             labels: HashMap::new(),
             source: spur_core::node::NodeSource::NativeHost,
             capabilities: Vec::new(),
+            agent_instance: String::new(),
         });
 
         assert_eq!(
@@ -38039,6 +45945,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }];
         let cm = ClusterManager::new(cfg, dir.path()).unwrap();
 
@@ -38058,6 +45965,7 @@ state = "UP"
             labels: HashMap::new(),
             source: NodeSource::default(),
             capabilities: Vec::new(),
+            agent_instance: String::new(),
         });
 
         let node = cm.get_node("gpu-node").unwrap();
@@ -38092,6 +46000,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }];
         let cm = ClusterManager::new(cfg, dir.path()).unwrap();
 
@@ -38110,6 +46019,7 @@ state = "UP"
             labels: HashMap::from([("gpu".into(), "mi300x".into())]),
             source: NodeSource::default(),
             capabilities: Vec::new(),
+            agent_instance: String::new(),
         });
 
         let node = cm.get_node("gpu-node").unwrap();
@@ -38144,6 +46054,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }];
         let cm = ClusterManager::new(cfg, dir.path()).unwrap();
 
@@ -38162,6 +46073,7 @@ state = "UP"
             labels: HashMap::from([("gpu".into(), "mi250".into())]),
             source: NodeSource::default(),
             capabilities: Vec::new(),
+            agent_instance: String::new(),
         });
 
         let node = cm.get_node("cpu-node").unwrap();
@@ -38186,6 +46098,7 @@ state = "UP"
             core_spec_count: None,
             cpu_spec_list: None,
             daemons_off_spec: true,
+            restricted_cores_per_gpu: None,
         }];
         let cm = ClusterManager::new(cfg, dir.path()).unwrap();
 
@@ -38203,11 +46116,15 @@ state = "UP"
         stale.labels = HashMap::new();
 
         let snap = ClusterSnapshot {
-            jobs: Vec::new(),
+            preemption_usage: Default::default(),
+            node_inventory: None,
+            jobs: Some(Vec::new()),
+            fenced_jobs: Vec::new(),
             nodes: vec![stale],
             reservations: Vec::new(),
             partitions: None,
             deleted_partition_names: HashSet::new(),
+            deleted_nodes: HashMap::new(),
             steps: Vec::new(),
             license_pool: HashMap::new(),
             tokens: Vec::new(),
@@ -38291,6 +46208,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: id,
             nodes: vec![node.into()],
             resources: scalar_alloc(1, 1000),
@@ -38298,6 +46216,9 @@ state = "UP"
             srun_step_dispatch: false,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
     }
@@ -38309,6 +46230,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: id,
             nodes: vec![node.into()],
             resources: scalar_alloc(1, 1000),
@@ -38316,6 +46238,9 @@ state = "UP"
             srun_step_dispatch: true,
             run_attempt: 0,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
     }
@@ -38429,6 +46354,8 @@ state = "UP"
             name: "n1".into(),
             reason: Some("decommission".into()),
             at: None,
+            agent_instance: String::new(),
+            comm_url: None,
         });
         assert!(cm.get_node("n1").is_none());
     }
@@ -38446,6 +46373,8 @@ state = "UP"
             name: "n1".into(),
             reason: None,
             at: None,
+            agent_instance: String::new(),
+            comm_url: None,
         });
         assert_eq!(resp.jobs_finalized.len(), 1);
         assert_eq!(resp.jobs_finalized[0].state, JobState::NodeFail);
@@ -38515,6 +46444,293 @@ state = "UP"
         wait_for("n1 removed", || cm.get_node("n1").is_none());
 
         assert_eq!(cm.get_job(id).unwrap().state, JobState::NodeFail);
+    }
+
+    fn register_agent(
+        cm: &ClusterManager,
+        name: &str,
+        instance: &str,
+    ) -> Result<(), RegisterNodeError> {
+        cm.register_agent_node(
+            instance.into(),
+            name.into(),
+            name.into(),
+            ResourceSet {
+                cpus: 4,
+                memory_mb: 8000,
+                ..Default::default()
+            },
+            "127.0.0.1".into(),
+            6818,
+            String::new(),
+            String::new(),
+            spur_core::node::NodeSource::NativeHost,
+            HashMap::new(),
+            Vec::new(),
+            true,
+        )
+    }
+
+    fn agent_register_op(name: &str, instance: &str) -> WalOperation {
+        WalOperation::NodeRegister {
+            name: name.into(),
+            hostname: name.into(),
+            resources: ResourceSet {
+                cpus: 4,
+                memory_mb: 8000,
+                ..Default::default()
+            },
+            address: "127.0.0.1".into(),
+            port: 6818,
+            wg_pubkey: String::new(),
+            version: String::new(),
+            labels: HashMap::new(),
+            source: spur_core::node::NodeSource::NativeHost,
+            capabilities: Vec::new(),
+            agent_instance: instance.into(),
+        }
+    }
+
+    fn remove_op(name: &str, instance: &str) -> WalOperation {
+        WalOperation::NodeRemove {
+            name: name.into(),
+            reason: None,
+            at: None,
+            agent_instance: instance.into(),
+            comm_url: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleted_node_stays_out_until_its_spurd_restarts() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+
+        register_agent(&cm, "n1", "first").unwrap();
+        cm.remove_node("n1", false, None).unwrap();
+        wait_for("n1 removed", || cm.get_node("n1").is_none());
+
+        let err = register_agent(&cm, "n1", "first").expect_err("the deleted spurd stays out");
+        assert!(matches!(err, RegisterNodeError::Deleted(_)), "{err}");
+        assert!(cm.get_node("n1").is_none());
+
+        register_agent(&cm, "n1", "second").expect("a restarted spurd is admitted");
+        let node = cm.get_node("n1").expect("n1 is back");
+        assert_eq!(node.agent_instance.as_deref(), Some("second"));
+        assert!(
+            !cm.is_deleted_agent("n1", "first"),
+            "readmission clears the delete record"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_a_node_without_an_agent_instance_does_not_keep_it_out() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+
+        register_node(&cm, "n1", 4, 8000);
+        cm.remove_node("n1", false, None).unwrap();
+        wait_for("n1 removed", || cm.get_node("n1").is_none());
+
+        try_register_node(&cm, "n1", 4, 8000).expect("an older agent re-registers as before");
+        assert!(cm.get_node("n1").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unchanged_reregistration_records_the_new_agent_instance() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+
+        register_agent(&cm, "n1", "first").unwrap();
+        register_agent(&cm, "n1", "second").unwrap();
+        assert_eq!(
+            cm.get_node("n1").unwrap().agent_instance.as_deref(),
+            Some("second")
+        );
+
+        cm.remove_node("n1", false, None).unwrap();
+        wait_for("n1 removed", || cm.get_node("n1").is_none());
+        assert!(cm.is_deleted_agent("n1", "second"));
+        assert!(!cm.is_deleted_agent("n1", "first"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replicas_apply_a_registration_whatever_their_delete_records_say() {
+        let (dir_a, dir_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (kept_out, unrecorded) = (test_cluster(&dir_a).await, test_cluster(&dir_b).await);
+        for (cm, recorded) in [(&kept_out, "first"), (&unrecorded, "")] {
+            cm.apply_operation(&agent_register_op("n1", "first"));
+            cm.apply_operation(&remove_op("n1", recorded));
+        }
+        assert!(kept_out.is_deleted_agent("n1", "first"));
+
+        for cm in [&kept_out, &unrecorded] {
+            cm.apply_operation(&agent_register_op("n1", "first"));
+            assert!(cm.get_node("n1").is_some());
+            assert!(!cm.is_deleted_agent("n1", "first"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_path_registration_records_the_new_instance() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_agent(&cm, "n1", "first").unwrap();
+        cm.register_agent_node(
+            "second".into(),
+            "n1".into(),
+            "n1".into(),
+            ResourceSet {
+                cpus: 8,
+                memory_mb: 8000,
+                ..Default::default()
+            },
+            "127.0.0.1".into(),
+            6818,
+            String::new(),
+            String::new(),
+            spur_core::node::NodeSource::NativeHost,
+            HashMap::new(),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+
+        let node = cm.get_node("n1").unwrap();
+        assert_eq!(node.total_resources.cpus, 8, "took the update path");
+        assert_eq!(node.agent_instance.as_deref(), Some("second"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forced_delete_of_a_busy_node_also_keeps_its_spurd_out() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_agent(&cm, "n1", "first").unwrap();
+        let id = submit_and_wait(&cm, basic_spec("j"));
+        start_job_on(&cm, id, "n1");
+
+        cm.remove_node("n1", true, None).unwrap();
+        wait_for("n1 removed", || cm.get_node("n1").is_none());
+
+        assert_eq!(cm.get_job(id).unwrap().state, JobState::NodeFail);
+        assert!(matches!(
+            register_agent(&cm, "n1", "first"),
+            Err(RegisterNodeError::Deleted(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_agent_taking_over_the_node_clears_its_instance() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_agent(&cm, "n1", "first").unwrap();
+
+        try_register_node(&cm, "n1", 4, 8000).unwrap();
+        assert_eq!(cm.get_node("n1").unwrap().agent_instance, None);
+
+        cm.remove_node("n1", false, None).unwrap();
+        wait_for("n1 removed", || cm.get_node("n1").is_none());
+        assert!(!cm.is_deleted_agent("n1", "first"));
+        register_agent(&cm, "n1", "first").expect("nothing was recorded against it");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removal_records_only_the_instance_its_entry_carries() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&agent_register_op("n1", "first"));
+        cm.apply_operation(&remove_op("n1", ""));
+        assert!(
+            !cm.is_deleted_agent("n1", "first"),
+            "an entry from an older leader records nothing"
+        );
+
+        cm.apply_operation(&agent_register_op("n1", ""));
+        cm.apply_operation(&remove_op("n1", "second"));
+        assert!(cm.is_deleted_agent("n1", "second"));
+        assert!(
+            !cm.is_deleted_agent("n1", ""),
+            "an empty instance never matches"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn any_later_registration_of_the_name_clears_the_delete_record() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&agent_register_op("n1", "first"));
+        cm.apply_operation(&remove_op("n1", "first"));
+        assert!(cm.is_deleted_agent("n1", "first"));
+
+        cm.apply_operation(&agent_register_op("n1", ""));
+
+        assert!(cm.get_node("n1").is_some());
+        assert!(!cm.is_deleted_agent("n1", "first"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_relabel_still_records_the_new_instance() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_agent(&cm, "n1", "first").unwrap();
+
+        let err = cm
+            .register_agent_node(
+                "second".into(),
+                "n1".into(),
+                "n1".into(),
+                ResourceSet {
+                    cpus: 4,
+                    memory_mb: 8000,
+                    ..Default::default()
+                },
+                "127.0.0.1".into(),
+                6818,
+                String::new(),
+                String::new(),
+                spur_core::node::NodeSource::NativeHost,
+                HashMap::from([("rack".to_string(), "r1".to_string())]),
+                Vec::new(),
+                false,
+            )
+            .expect_err("an unprivileged relabel is refused");
+
+        assert!(
+            matches!(err, RegisterNodeError::PermissionDenied(_)),
+            "{err}"
+        );
+        assert_eq!(
+            cm.get_node("n1").unwrap().agent_instance.as_deref(),
+            Some("second")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_record_survives_snapshot_restore() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&agent_register_op("n1", "first"));
+        cm.apply_operation(&remove_op("n1", "first"));
+        let bytes = cm.snapshot_state().unwrap();
+
+        let other_dir = TempDir::new().unwrap();
+        let restored = test_cluster(&other_dir).await;
+        restored.apply_operation(&agent_register_op("n2", "other"));
+        restored.apply_operation(&remove_op("n2", "other"));
+        restored.restore_from_snapshot(&bytes).unwrap();
+        assert!(restored.is_deleted_agent("n1", "first"));
+        assert!(
+            !restored.is_deleted_agent("n2", "other"),
+            "restore replaces the delete records"
+        );
+
+        // Frozen snapshot from before delete records existed.
+        restored
+            .restore_from_snapshot(
+                br#"{"jobs":[],"nodes":[],"reservations":[],"steps":[],"license_pool":{}}"#,
+            )
+            .expect("an older snapshot still restores");
+        assert!(!restored.is_deleted_agent("n1", "first"));
     }
 
     /// A stopping agent must not delete its node: the record carries the
@@ -38644,6 +46860,7 @@ state = "UP"
             labels: HashMap::new(),
             source: spur_core::node::NodeSource::NativeHost,
             capabilities: Vec::new(),
+            agent_instance: String::new(),
         });
         assert!(cm.get_node("n1").unwrap().last_heartbeat.is_some());
 
@@ -39092,6 +47309,7 @@ state = "UP"
             JobState::Running,
         ));
         cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
             job_id: id,
             nodes: nodes.iter().map(|n| (*n).to_string()).collect(),
             resources: scalar_alloc(nodes.len() as u32, 1000 * nodes.len() as u64),
@@ -39099,6 +47317,9 @@ state = "UP"
             srun_step_dispatch: true,
             run_attempt,
             idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
             at: None,
         });
     }
@@ -39596,6 +47817,8 @@ state = "UP"
             job_id: id,
             step_id: 0,
             exit_code: 3,
+            oom_killed: false,
+            cancelled: false,
         });
 
         let exit = PtySessionExit {
@@ -39628,6 +47851,8 @@ state = "UP"
                     job_id: id,
                     step_id: 0,
                     exit_code: 0,
+                    oom_killed: false,
+                    cancelled: false,
                 });
             }
             let raft = cm.raft.read().clone().expect("raft is set");
@@ -39717,6 +47942,8 @@ state = "UP"
             is_default: None,
             preempt_exempt_time: None,
             grace_time: None,
+            qos: None,
+            resource_limits: None,
         });
 
         let gpu = cm
@@ -39841,6 +48068,8 @@ state = "UP"
             is_default: None,
             preempt_exempt_time: None,
             grace_time: None,
+            qos: None,
+            resource_limits: None,
         });
 
         assert_eq!(
@@ -39887,6 +48116,8 @@ state = "UP"
             is_default: Some(true),
             preempt_exempt_time: None,
             grace_time: None,
+            qos: None,
+            resource_limits: None,
         });
 
         let parts = cm.get_partitions();
@@ -39935,8 +48166,27 @@ state = "UP"
 
         let update = |grace_time: Option<Option<u32>>| {
             cm.update_partition(
-                "gpu", None, None, None, None, None, None, None, false, None, None, None, None,
-                None, None, None, None, None, grace_time,
+                "gpu",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                grace_time,
+                PartitionLimitsUpdate::default(),
+                None,
             )
         };
         update(None).unwrap();
@@ -40363,15 +48613,16 @@ mod idle_fill_aggregate_tests {
         Job::new(job_id, spec)
     }
 
-    fn gate(job: &mut Job, qos: &Qos, jobs: &HashMap<JobId, Job>) -> Result<u64, PendingReason> {
+    fn gate(job: &Job, qos: &Qos, jobs: &HashMap<JobId, Job>) -> Result<u64, PendingReason> {
         qos_block_with(
             job,
             qos,
-            jobs,
-            &HashMap::new(),
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&HashMap::new())),
+            &EvictionHolds::default(),
             None,
         )
+        .map(|admitted| admitted.charge.nodes)
         .map_err(|blocked| blocked.reason)
     }
 
@@ -40380,9 +48631,9 @@ mod idle_fill_aggregate_tests {
         let qos = grp_node_qos("team", 1);
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], true));
-        let mut cand = candidate(2, "alice", "team", 1);
+        let cand = candidate(2, "alice", "team", 1);
         assert!(
-            gate(&mut cand, &qos, &jobs).is_ok(),
+            gate(&cand, &qos, &jobs).is_ok(),
             "a borrowed sibling must not occupy the group node quota"
         );
 
@@ -40390,9 +48641,9 @@ mod idle_fill_aggregate_tests {
         // node exclusion is what admits the legitimate job.
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut cand = candidate(2, "alice", "team", 1);
+        let cand = candidate(2, "alice", "team", 1);
         assert_eq!(
-            gate(&mut cand, &qos, &jobs),
+            gate(&cand, &qos, &jobs),
             Err(PendingReason::QosGrpNodeLimit)
         );
     }
@@ -40408,14 +48659,14 @@ mod idle_fill_aggregate_tests {
         };
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], true));
-        let mut cand = candidate(2, "alice", "team", 1);
-        assert!(gate(&mut cand, &qos, &jobs).is_ok());
+        let cand = candidate(2, "alice", "team", 1);
+        assert!(gate(&cand, &qos, &jobs).is_ok());
 
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut cand = candidate(2, "alice", "team", 1);
+        let cand = candidate(2, "alice", "team", 1);
         assert_eq!(
-            gate(&mut cand, &qos, &jobs),
+            gate(&cand, &qos, &jobs),
             Err(PendingReason::QoSMaxJobsPerUser)
         );
     }
@@ -40431,14 +48682,14 @@ mod idle_fill_aggregate_tests {
         };
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], true));
-        let mut cand = candidate(2, "alice", "team", 1);
-        assert!(gate(&mut cand, &qos, &jobs).is_ok());
+        let cand = candidate(2, "alice", "team", 1);
+        assert!(gate(&cand, &qos, &jobs).is_ok());
 
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut cand = candidate(2, "alice", "team", 1);
+        let cand = candidate(2, "alice", "team", 1);
         assert_eq!(
-            gate(&mut cand, &qos, &jobs),
+            gate(&cand, &qos, &jobs),
             Err(PendingReason::QosMaxSubmitJobPerUserLimit)
         );
     }
@@ -40491,9 +48742,9 @@ mod idle_fill_aggregate_tests {
         };
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "burst", &["n1"], false));
-        let mut cand = candidate(2, "alice", "burst", 1);
+        let cand = candidate(2, "alice", "burst", 1);
         assert_eq!(
-            gate(&mut cand, &qos, &jobs),
+            gate(&cand, &qos, &jobs),
             Err(PendingReason::QoSMaxJobsPerUser)
         );
     }
@@ -40554,18 +48805,18 @@ mod idle_fill_aggregate_tests {
     }
 
     fn account_gate(
-        job: &mut Job,
+        job: &Job,
         assoc: &AssociationCache,
         jobs: &HashMap<JobId, Job>,
     ) -> Result<u64, PendingReason> {
         account_block_with(
             job,
             assoc,
-            jobs,
-            &HashMap::new(),
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&HashMap::new())),
+            &EvictionHolds::default(),
         )
-        .map(|admitted| admitted.charge)
+        .map(|admitted| admitted.charge.nodes)
     }
 
     #[test]
@@ -40573,17 +48824,17 @@ mod idle_fill_aggregate_tests {
         let assoc = assoc_with("alice", "acct", node_cap(1));
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["n1"], true));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         assert!(
-            account_gate(&mut cand, &assoc, &jobs).is_ok(),
+            account_gate(&cand, &assoc, &jobs).is_ok(),
             "a borrowed sibling must not occupy the association node quota"
         );
 
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["n1"], false));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         assert_eq!(
-            account_gate(&mut cand, &assoc, &jobs),
+            account_gate(&cand, &assoc, &jobs),
             Err(PendingReason::AssocGrpNodeLimit)
         );
     }
@@ -40600,14 +48851,14 @@ mod idle_fill_aggregate_tests {
         );
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["n1"], true));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
-        assert!(account_gate(&mut cand, &assoc, &jobs).is_ok());
+        let cand = candidate_in_account(2, "alice", "acct", 1);
+        assert!(account_gate(&cand, &assoc, &jobs).is_ok());
 
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["n1"], false));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         assert_eq!(
-            account_gate(&mut cand, &assoc, &jobs),
+            account_gate(&cand, &assoc, &jobs),
             Err(PendingReason::AssocMaxJobsLimit)
         );
     }
@@ -40624,14 +48875,14 @@ mod idle_fill_aggregate_tests {
         );
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["n1"], true));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
-        assert!(account_gate(&mut cand, &assoc, &jobs).is_ok());
+        let cand = candidate_in_account(2, "alice", "acct", 1);
+        assert!(account_gate(&cand, &assoc, &jobs).is_ok());
 
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["n1"], false));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         assert_eq!(
-            account_gate(&mut cand, &assoc, &jobs),
+            account_gate(&cand, &assoc, &jobs),
             Err(PendingReason::AssocMaxSubmitJobLimit)
         );
     }
@@ -40651,9 +48902,9 @@ mod idle_fill_aggregate_tests {
         );
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["n1"], false));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         assert_eq!(
-            account_gate(&mut cand, &assoc, &jobs),
+            account_gate(&cand, &assoc, &jobs),
             Err(PendingReason::AssocMaxJobsLimit)
         );
     }
@@ -40671,9 +48922,9 @@ mod idle_fill_aggregate_tests {
         jobs.insert(3, running_in_account(3, "alice", "acct", &["n3"], false));
         jobs.insert(4, running_in_account(4, "alice", "acct", &["n4"], true));
         jobs.insert(5, running_in_account(5, "alice", "acct", &["n5"], true));
-        let mut cand = candidate_in_account(6, "alice", "acct", 2);
+        let cand = candidate_in_account(6, "alice", "acct", 2);
         assert_eq!(
-            account_gate(&mut cand, &assoc, &jobs),
+            account_gate(&cand, &assoc, &jobs),
             Ok(2),
             "3 legitimate + 2 new = 5 <= 6; the borrowed pair is outside the quota"
         );
@@ -40687,9 +48938,9 @@ mod idle_fill_aggregate_tests {
                 running_in_account(id, "alice", "acct", &[LEAF[id as usize]], false),
             );
         }
-        let mut cand = candidate_in_account(6, "alice", "acct", 2);
+        let cand = candidate_in_account(6, "alice", "acct", 2);
         assert_eq!(
-            account_gate(&mut cand, &assoc, &jobs),
+            account_gate(&cand, &assoc, &jobs),
             Err(PendingReason::AssocGrpNodeLimit)
         );
     }
@@ -40723,39 +48974,42 @@ mod idle_fill_aggregate_tests {
             1,
             running_in_account(1, "alice", "acct", &["shared"], false),
         );
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         let charge = account_block_with(
-            &mut cand,
+            &cand,
             &assoc,
-            &jobs,
-            &nodes,
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&nodes)),
+            &EvictionHolds::default(),
         )
         .expect("within cap")
         .charge;
         assert_eq!(
-            charge, 0,
+            charge.nodes, 0,
             "packing onto a legitimate occupied node is credited"
         );
-        assert!(cand.preferred_nodes.contains("shared"));
+        assert!(charge.credited.contains("shared"));
 
         // Borrowed sibling on `shared`: the node is outside the account's
         // occupied set, so the candidate is charged a full new node and gets no
         // packing hint — consistent with the node being excluded from the aggregate.
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_account(1, "alice", "acct", &["shared"], true));
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         let charge = account_block_with(
-            &mut cand,
+            &cand,
             &assoc,
-            &jobs,
-            &nodes,
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&nodes)),
+            &EvictionHolds::default(),
         )
         .expect("within cap")
         .charge;
-        assert_eq!(charge, 1, "a borrowed-only node grants no reuse credit");
-        assert!(!cand.preferred_nodes.contains("shared"));
+        assert_eq!(
+            charge.nodes, 1,
+            "a borrowed-only node grants no reuse credit"
+        );
+        assert!(!charge.credited.contains("shared"));
     }
 
     fn bounded(mut job: Job) -> Job {
@@ -40852,6 +49106,26 @@ mod idle_fill_aggregate_tests {
             !team_over_quota(cap, 0, borrowed),
             "a single borrower on a cap of 1 is within quota and must be spared"
         );
+    }
+
+    /// A node that reported its part during a grace was handed back, so it no
+    /// longer counts against the group the run is charged to.
+    #[test]
+    fn a_node_its_run_already_released_is_no_longer_occupied() {
+        let mut job = running_in_qos(1, "alice", "team", &["n1", "n2"], false);
+        job.node_completions.insert(
+            "n1".into(),
+            spur_core::job::NodeCompletion { code: 0, signal: 0 },
+        );
+        let jobs = HashMap::from([(1, job)]);
+
+        assert_eq!(
+            occupied_nodes(&jobs, |_| true),
+            HashSet::from(["n2".to_string()])
+        );
+        let mut running = RunningTresAccumulator::default();
+        running.add(&jobs[&1]);
+        assert_eq!(running.tres().get(TresType::Node), 1);
     }
 
     #[test]
@@ -40959,16 +49233,16 @@ mod idle_fill_aggregate_tests {
         // Alice runs one legitimate job, which binds *her* limit.
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut alice_again = candidate(2, "alice", "team", 1);
+        let alice_again = candidate(2, "alice", "team", 1);
         assert_eq!(
-            gate(&mut alice_again, &qos, &jobs),
+            gate(&alice_again, &qos, &jobs),
             Err(PendingReason::QoSMaxJobsPerUser),
             "alice's own legitimate job binds alice's per-user limit"
         );
         // Bob is unaffected by it.
-        let mut bob = candidate(3, "bob", "team", 1);
+        let bob = candidate(3, "bob", "team", 1);
         assert!(
-            gate(&mut bob, &qos, &jobs).is_ok(),
+            gate(&bob, &qos, &jobs).is_ok(),
             "alice's job must not bind bob's per-user limit"
         );
 
@@ -40976,10 +49250,10 @@ mod idle_fill_aggregate_tests {
         // effect on alice either, since a borrowed job is outside every aggregate.
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], true));
-        let mut bob = candidate(3, "bob", "team", 1);
-        assert!(gate(&mut bob, &qos, &jobs).is_ok());
-        let mut alice_again = candidate(2, "alice", "team", 1);
-        assert!(gate(&mut alice_again, &qos, &jobs).is_ok());
+        let bob = candidate(3, "bob", "team", 1);
+        assert!(gate(&bob, &qos, &jobs).is_ok());
+        let alice_again = candidate(2, "alice", "team", 1);
+        assert!(gate(&alice_again, &qos, &jobs).is_ok());
     }
 
     #[test]
@@ -40993,20 +49267,17 @@ mod idle_fill_aggregate_tests {
 
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], true));
-        let mut bob = candidate(2, "bob", "team", 1);
+        let bob = candidate(2, "bob", "team", 1);
         assert!(
-            gate(&mut bob, &qos, &jobs).is_ok(),
+            gate(&bob, &qos, &jobs).is_ok(),
             "alice's borrowed node must not consume the group quota bob has a claim on"
         );
 
         // Control: unstamped, alice's job does hold the group quota against bob.
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut bob = candidate(2, "bob", "team", 1);
-        assert_eq!(
-            gate(&mut bob, &qos, &jobs),
-            Err(PendingReason::QosGrpNodeLimit)
-        );
+        let bob = candidate(2, "bob", "team", 1);
+        assert_eq!(gate(&bob, &qos, &jobs), Err(PendingReason::QosGrpNodeLimit));
     }
 
     #[test]
@@ -41017,13 +49288,13 @@ mod idle_fill_aggregate_tests {
         let qos = grp_node_qos("team", 1);
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut bob = candidate(2, "bob", "team", 1);
+        let bob = candidate(2, "bob", "team", 1);
         let blocked = qos_block_with(
-            &mut bob,
+            &bob,
             &qos,
-            &jobs,
-            &HashMap::new(),
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&HashMap::new())),
+            &EvictionHolds::default(),
             None,
         )
         .expect_err("bob is over the shared group cap");
@@ -41041,13 +49312,13 @@ mod idle_fill_aggregate_tests {
         let qos = grp_node_qos("team", 1);
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut cand = candidate(2, "alice", "team", 1);
+        let cand = candidate(2, "alice", "team", 1);
         let blocked = qos_block_with(
-            &mut cand,
+            &cand,
             &qos,
-            &jobs,
-            &HashMap::new(),
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&HashMap::new())),
+            &EvictionHolds::default(),
             None,
         )
         .expect_err("over the node cap");
@@ -41075,13 +49346,13 @@ mod idle_fill_aggregate_tests {
         };
         let mut jobs = HashMap::new();
         jobs.insert(1, running_in_qos(1, "alice", "team", &["n1"], false));
-        let mut cand = candidate(2, "alice", "team", 1);
+        let cand = candidate(2, "alice", "team", 1);
         let blocked = qos_block_with(
-            &mut cand,
+            &cand,
             &qos,
-            &jobs,
-            &HashMap::new(),
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&HashMap::new())),
+            &EvictionHolds::default(),
             None,
         )
         .expect_err("over both caps");
@@ -41146,16 +49417,16 @@ mod idle_fill_aggregate_tests {
             1,
             running_in_account(1, "alice", "acct", &["shared"], false),
         );
-        let mut cand = candidate_in_account(2, "alice", "acct", 1);
+        let cand = candidate_in_account(2, "alice", "acct", 1);
         let admitted = account_block_with(
-            &mut cand,
+            &cand,
             &assoc,
-            &jobs,
-            &nodes,
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&nodes)),
+            &EvictionHolds::default(),
         )
         .expect("credited admission");
-        assert_eq!(admitted.charge, 0, "packing credit applied");
+        assert_eq!(admitted.charge.nodes, 0, "packing credit applied");
         assert!(
             !admitted.admits_without_credit,
             "admission depended on the credit, so this job must not be collected"
@@ -41164,13 +49435,13 @@ mod idle_fill_aggregate_tests {
         // A cap with room to spare admits the same job at full charge, so dropping
         // the hint is safe.
         let assoc = assoc_with("alice", "acct", node_cap(4));
-        let mut cand = candidate_in_account(3, "alice", "acct", 1);
+        let cand = candidate_in_account(3, "alice", "acct", 1);
         let admitted = account_block_with(
-            &mut cand,
+            &cand,
             &assoc,
-            &jobs,
-            &nodes,
-            &PassReservations::default(),
+            &QuotaLedger::from_jobs(jobs.values()),
+            Placement::Packing(&ReuseView::uncapped(&nodes)),
+            &EvictionHolds::default(),
         )
         .expect("within cap");
         assert!(

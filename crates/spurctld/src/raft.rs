@@ -160,9 +160,14 @@ pub struct JobFinalized {
     pub reason_detail: Option<String>,
     #[serde(skip)]
     pub ended_by: Option<CancelProvenance>,
+    /// Compressed hostlist of the nodes the run held.
+    #[serde(skip)]
+    pub nodelist: String,
 }
 
 impl JobFinalized {
+    /// Requeue paths must call this before their reset clears the run's start
+    /// time and nodes.
     pub fn for_job(job: &Job, state: JobState, exit_code: i32) -> Self {
         let actual_secs = job
             .run_time()
@@ -177,26 +182,7 @@ impl JobFinalized {
             reason,
             reason_detail,
             ended_by: job.ended_by(reason).cloned(),
-        }
-    }
-
-    /// Like `for_job` but with a pre-computed elapsed time. Used by requeue
-    /// paths that clear timestamps before constructing the finalized record.
-    pub fn for_job_with_elapsed(
-        job: &Job,
-        state: JobState,
-        exit_code: i32,
-        elapsed_secs: u64,
-    ) -> Self {
-        let (reason, reason_detail) = job.end_reason(state);
-        Self {
-            job_id: job.job_id,
-            state,
-            exit_code,
-            actual_secs: elapsed_secs,
-            reason,
-            reason_detail,
-            ended_by: job.ended_by(reason).cloned(),
+            nodelist: spur_core::hostlist::compress(&job.allocated_nodes),
         }
     }
 }
@@ -222,6 +208,10 @@ pub struct ClientResponse {
     /// holding a placement, and left its exclusion unchanged.
     #[serde(default)]
     pub exclude_applied: bool,
+    /// True when a `JobSpecUpdate` without `may_raise_time_limit` would have
+    /// lengthened the job's time limit, and left the job unchanged.
+    #[serde(default)]
+    pub spec_update_refused: bool,
     /// False when a `JobPreemptSignaled` found the job no longer Running at that
     /// run, or already warned, and left it unchanged.
     #[serde(default)]
@@ -238,6 +228,20 @@ pub struct ClientResponse {
     /// Suspended at that attempt, and left it unchanged.
     #[serde(default)]
     pub time_limit_applied: bool,
+    /// Why an op was refused under admission.node_names: it named an unregistered node,
+    /// or a node it would delete is still in use.
+    #[serde(default)]
+    pub node_inventory_error: Option<String>,
+    /// True when a `NodeRegister`/`NodeUpdate` named a node the saved list excludes.
+    #[serde(default)]
+    pub node_registration_rejected: bool,
+    /// Set when a `PartitionDelete` was refused because this reservation is bound
+    /// to the partition.
+    #[serde(default)]
+    pub partition_delete_blocked_by: Option<String>,
+    /// Why a `ReservationCreate` was refused, e.g. its partition no longer exists.
+    #[serde(default)]
+    pub reservation_rejected: Option<String>,
 }
 
 /// Trait for applying committed Raft entries to the cluster state.
@@ -1036,6 +1040,12 @@ impl RaftHandle {
     /// published [`LeaderSince`] still describes the live term.
     pub fn current_term(&self) -> u64 {
         self.raft.metrics().borrow().current_term
+    }
+
+    /// Whether this node is still the leader of `term`. The term alone is not
+    /// enough: a stopped Raft core keeps its term, but no longer counts as leader.
+    pub fn leads_term(&self, term: u64) -> bool {
+        self.is_leader() && self.current_term() == term
     }
 }
 
@@ -2553,6 +2563,20 @@ mod tests {
         assert!(!handle.is_leader());
         assert_eq!(handle.current_leader(), None);
         assert!(matches!(handle.wait_fatal().await, Fatal::Stopped));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_core_no_longer_leads_the_term_it_held() {
+        let dir = TempDir::new().unwrap();
+        let handle = start_single_node_leader(dir.path(), noop_applier()).await;
+        let term = handle.current_term();
+        assert!(handle.leads_term(term));
+        assert!(!handle.leads_term(term + 1));
+
+        handle.raft.shutdown().await.unwrap();
+
+        assert_eq!(handle.current_term(), term, "stopping keeps the term");
+        assert!(!handle.leads_term(term));
     }
 
     #[tokio::test]

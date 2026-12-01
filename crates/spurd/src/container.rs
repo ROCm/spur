@@ -14,6 +14,7 @@
 //! - NVIDIA: bind-mount /dev/nvidia* + libnvidia-container or driver libs
 
 use std::collections::HashMap;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -137,53 +138,140 @@ pub struct BindMount {
 }
 
 /// Container configuration for a job.
+///
+/// Persisted in a supervisor's launch.json. Optional fields default so a file
+/// from another build still loads; identity fields stay required because a
+/// silent default (uid 0, empty image) would be unsafe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerConfig {
     pub image: String,
+    #[serde(default)]
     pub mounts: Vec<BindMount>,
+    #[serde(default)]
     pub workdir: Option<String>,
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub readonly: bool,
+    #[serde(default)]
     pub mount_home: bool,
+    #[serde(default)]
     pub remap_root: bool,
+    #[serde(default)]
     pub gpu_devices: Vec<u64>,
+    #[serde(default)]
     pub environment: HashMap<String, String>,
+    #[serde(default)]
     pub container_env: HashMap<String, String>,
+    #[serde(default)]
     pub entrypoint: Option<String>,
     pub uid: u32,
     pub gid: u32,
     pub username: String,
     pub home_dir: String,
+    /// Mint socket that no bind source may resolve to or contain; set when the
+    /// container was not granted it.
+    #[serde(default)]
+    pub withheld_socket: Option<PathBuf>,
     /// Registry-based device injection plan (replaces mount_hw_devices when present).
+    #[serde(default)]
     pub device_plan: Option<spur_devices::inject::ContainerInjectionPlan>,
 }
 
-/// Bind-mount the host mint socket so nested `srun` can mint. Host UID 0 does
-/// not receive the socket unless root jobs are explicitly allowed.
+/// Bind-mount the host mint socket so nested `srun` can mint, for a container
+/// whose owner asked for it (`granted`). Host UID 0 does not receive the socket
+/// unless root jobs are explicitly allowed. Without the grant, a bind that
+/// would expose the socket anyway (the socket itself or a directory holding
+/// it), whether a user mount or the home mount, is refused here and again at
+/// mount time against the pinned source.
 pub fn maybe_bind_auth_socket(
-    mounts: &mut Vec<BindMount>,
+    config: &mut ContainerConfig,
     cluster_id: &str,
-    uid: u32,
     allow_root_jobs: bool,
-) {
-    if cluster_id.is_empty() || (uid == 0 && !allow_root_jobs) {
-        return;
+    granted: bool,
+) -> anyhow::Result<()> {
+    if !granted {
+        return withhold_auth_socket(config, cluster_id);
     }
-    let Ok(path) = spur_core::native_mint::resolve_socket_path(cluster_id) else {
-        return;
-    };
+    if cluster_id.is_empty() || (config.uid == 0 && !allow_root_jobs) {
+        // Not mounted for this job, so a mount that would expose it is still refused.
+        withhold_auth_socket(config, cluster_id)?;
+        anyhow::bail!(
+            "--container-auth-socket cannot be honored: {}",
+            if cluster_id.is_empty() {
+                "the cluster id is unknown on this node"
+            } else {
+                "root jobs are not allowed the credential socket"
+            }
+        );
+    }
+    let path = spur_core::native_mint::resolve_socket_path(cluster_id)
+        .map_err(|e| anyhow::anyhow!("--container-auth-socket cannot be honored: {e}"))?;
     if !path.exists() {
-        return;
+        anyhow::bail!(
+            "--container-auth-socket was requested but the mint socket {} does not exist on \
+             this node; is spurauthd running?",
+            path.display()
+        );
     }
     let displayed = path.display().to_string();
-    if mounts.iter().any(|m| m.source == displayed) {
-        return;
+    if config.mounts.iter().any(|m| m.source == displayed) {
+        return Ok(());
     }
-    mounts.push(BindMount {
+    config.mounts.push(BindMount {
         source: displayed.clone(),
         target: displayed,
         readonly: false,
     });
+    Ok(())
+}
+
+fn withhold_auth_socket(config: &mut ContainerConfig, cluster_id: &str) -> anyhow::Result<()> {
+    let Ok(socket) = spur_core::native_mint::resolve_socket_path(cluster_id) else {
+        return Ok(());
+    };
+    let socket = canonical_socket_path(&socket);
+    let home = config.mount_home.then_some(config.home_dir.as_str());
+    let sources = config.mounts.iter().map(|m| m.source.as_str()).chain(home);
+    for source in sources {
+        let real = std::fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+        refuse_if_exposes(&real, source, &socket)?;
+    }
+    config.withheld_socket = Some(socket);
+    Ok(())
+}
+
+/// `socket` with every symlink resolved, also while the socket (or its directory)
+/// does not exist yet: the deepest existing ancestor is canonicalized and the
+/// rest is appended, so `/run/spur/..` and `/var/run/spur/..` compare equal even
+/// while the mint is down.
+fn canonical_socket_path(socket: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut dir = socket;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            return rest.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (dir.parent(), dir.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                dir = parent;
+            }
+            _ => return socket.to_path_buf(),
+        }
+    }
+}
+
+fn refuse_if_exposes(real: &Path, source: &str, socket: &Path) -> anyhow::Result<()> {
+    if socket.starts_with(real) {
+        anyhow::bail!(
+            "container mount '{}' would expose the credential socket {}, which \
+             --container-auth-socket makes available; drop the mount or pass the flag",
+            source,
+            socket.display()
+        );
+    }
+    Ok(())
 }
 
 /// Resolve image reference to a rootfs path.
@@ -242,6 +330,21 @@ pub fn resolve_image(
         searched.join(", "),
         image
     )
+}
+
+/// Whether two image references name the same image: the same reference, or
+/// references that resolve to the same squashfs file for this user. An
+/// unresolvable reference matches only an identical one.
+pub fn same_image(a: &str, b: &str, uid: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let canonical = |image: &str| {
+        resolve_image(image, None, Some(uid))
+            .ok()
+            .and_then(|path| path.canonicalize().ok())
+    };
+    matches!((canonical(a), canonical(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// How the rootfs was set up — determines cleanup strategy.
@@ -471,61 +574,135 @@ pub fn cleanup_rootfs(base: &str, mode: &RootfsMode) {
 }
 
 /// Creates a file or directory at the mount-point destination to match the
-/// source type — bind mounts require the target to already exist.
-pub fn create_mount_target(rootfs: &Path, target: &str, source: &Path) -> anyhow::Result<()> {
-    let dest = rootfs.join(target.trim_start_matches('/'));
-    if source.is_dir() {
-        std::fs::create_dir_all(&dest)
-            .with_context(|| format!("creating mount target dir {}", dest.display()))?;
+/// source type — bind mounts require the target to already exist. Returns a
+/// handle to it, which a mount through [`fd_path`] cannot be redirected from.
+pub fn create_mount_target(rootfs: &Path, target: &str, source: &Path) -> anyhow::Result<OwnedFd> {
+    let root = crate::scratch::ScratchDir::open(rootfs)
+        .with_context(|| format!("open container rootfs {}", rootfs.display()))?;
+    let kind = if source.is_dir() {
+        crate::scratch::MountPoint::Dir
     } else {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating parent dirs for {}", dest.display()))?;
-        }
-        if !dest.exists() {
-            std::fs::File::create(&dest)
-                .with_context(|| format!("creating mount target file {}", dest.display()))?;
-        }
-    }
-    Ok(())
+        crate::scratch::MountPoint::File
+    };
+    crate::scratch::open_mount_point(&root, Path::new(target), kind)
+        .with_context(|| format!("creating mount target {target} in {}", rootfs.display()))
+}
+
+/// A path the kernel resolves to `point` itself, so a mount through it lands
+/// there whatever has since been renamed or linked along the way it was found.
+fn fd_path(point: &impl AsFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", point.as_fd().as_raw_fd()))
 }
 
 fn bind_mount(rootfs: &Path, source: &Path, target: &str, readonly: bool) -> anyhow::Result<()> {
-    create_mount_target(rootfs, target, source)?;
-    let dest = rootfs.join(target.trim_start_matches('/'));
+    bind_mount_withholding(rootfs, source, target, readonly, None)
+}
+
+/// Bind `source` after pinning it with an `O_PATH` descriptor: the withheld
+/// socket check and the mount both act on that one object, so the path cannot
+/// be re-pointed between them.
+fn bind_mount_withholding(
+    rootfs: &Path,
+    source: &Path,
+    target: &str,
+    readonly: bool,
+    withheld: Option<&Path>,
+) -> anyhow::Result<()> {
+    let pin = nix::fcntl::open(
+        source,
+        nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .with_context(|| format!("open mount source {}", source.display()))?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
+    if let Some(socket) = withheld {
+        let real = std::fs::read_link(&pinned)
+            .with_context(|| format!("resolve mount source {}", source.display()))?;
+        refuse_if_exposes(&real, &source.display().to_string(), socket)?;
+    }
+    let point = create_mount_target(rootfs, target, &pinned)?;
     nix::mount::mount(
-        Some(source),
-        &dest,
+        Some(&pinned),
+        &fd_path(&point),
         None::<&str>,
         MsFlags::MS_BIND | MsFlags::MS_REC,
         None::<&str>,
     )
-    .with_context(|| format!("bind mount {} -> {}", source.display(), dest.display()))?;
+    .with_context(|| format!("bind mount {} -> {target}", source.display()))?;
 
     if readonly {
+        // `point` still names what lies beneath the new mount; reopening the
+        // target lands on the mount itself, which is what has to turn read-only.
+        let mounted = create_mount_target(rootfs, target, source)?;
         nix::mount::mount(
             None::<&str>,
-            &dest,
+            &fd_path(&mounted),
             None::<&str>,
             MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY,
             None::<&str>,
         )
-        .with_context(|| format!("remount readonly {}", dest.display()))?;
+        .with_context(|| format!("remount readonly {target}"))?;
     }
     Ok(())
 }
 
+/// Reopen `name` now that a mount sits on it. Anything renamed in under that name
+/// since lives on `parent`'s own filesystem, so it is refused rather than filled.
+fn open_fresh_mount(
+    parent: &crate::scratch::ScratchDir,
+    name: &str,
+) -> std::io::Result<crate::scratch::ScratchDir> {
+    let mounted = parent.subdir(std::ffi::OsStr::new(name), 0o755)?;
+    if mounted.device()? == parent.device()? {
+        return Err(std::io::Error::other(format!(
+            "{} is not the mount just made",
+            mounted.path().display()
+        )));
+    }
+    Ok(mounted)
+}
+
+/// The folders the container's pseudo-filesystems mount onto.
+struct PseudoFsDirs {
+    root: crate::scratch::ScratchDir,
+    proc: crate::scratch::ScratchDir,
+    sys: crate::scratch::ScratchDir,
+    dev: crate::scratch::ScratchDir,
+    run: crate::scratch::ScratchDir,
+}
+
+/// A pseudo-filesystem must sit at its own path, and /dev is reopened by name once
+/// mounted, so a link at one of these refuses the container instead of being followed.
+fn prepare_pseudo_fs_dirs(rootfs: &Path) -> anyhow::Result<PseudoFsDirs> {
+    let root = crate::scratch::ScratchDir::open(rootfs)
+        .with_context(|| format!("open container rootfs {}", rootfs.display()))?;
+    let prepare = |name: &str, mode: u32| {
+        root.subdir(std::ffi::OsStr::new(name), mode)
+            .with_context(|| format!("prepare /{name} in the container rootfs"))
+    };
+    let (proc, sys, dev, run) = (
+        prepare("proc", 0o755)?,
+        prepare("sys", 0o755)?,
+        prepare("dev", 0o755)?,
+        prepare("run", 0o755)?,
+    );
+    Ok(PseudoFsDirs {
+        root,
+        proc,
+        sys,
+        dev,
+        run,
+    })
+}
+
 /// Set up /proc, /sys, /dev, and /run inside the container rootfs.
 pub fn mount_filesystems(rootfs: &Path) -> anyhow::Result<()> {
-    let dirs = ["dev", "proc", "sys", "tmp", "etc", "run"];
-    for d in &dirs {
-        std::fs::create_dir_all(rootfs.join(d)).ok();
-    }
+    let dirs = prepare_pseudo_fs_dirs(rootfs)?;
 
     // /proc
     nix::mount::mount(
         Some("proc"),
-        &rootfs.join("proc"),
+        &fd_path(&dirs.proc),
         Some("proc"),
         MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
         None::<&str>,
@@ -535,7 +712,7 @@ pub fn mount_filesystems(rootfs: &Path) -> anyhow::Result<()> {
     // /sys (read-only)
     nix::mount::mount(
         Some("sysfs"),
-        &rootfs.join("sys"),
+        &fd_path(&dirs.sys),
         Some("sysfs"),
         MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_RDONLY,
         None::<&str>,
@@ -545,80 +722,101 @@ pub fn mount_filesystems(rootfs: &Path) -> anyhow::Result<()> {
     // /dev (tmpfs, mode=755)
     nix::mount::mount(
         Some("tmpfs"),
-        &rootfs.join("dev"),
+        &fd_path(&dirs.dev),
         Some("tmpfs"),
         MsFlags::MS_NOEXEC | MsFlags::MS_STRICTATIME,
         Some("mode=755"),
     )
     .context("mount /dev tmpfs")?;
-
-    // /dev/pts
-    let devpts = rootfs.join("dev/pts");
-    std::fs::create_dir_all(&devpts).ok();
-    nix::mount::mount(
-        Some("devpts"),
-        &devpts,
-        Some("devpts"),
-        MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID,
-        Some("newinstance,ptmxmode=0666,mode=620"),
-    )
-    .unwrap_or_else(|e| warn!(error = %e, "mount devpts (non-critical)"));
-
-    // /dev/shm
-    let devshm = rootfs.join("dev/shm");
-    std::fs::create_dir_all(&devshm).ok();
-    nix::mount::mount(
-        Some("tmpfs"),
-        &devshm,
-        Some("tmpfs"),
-        MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-        Some("mode=1777,size=50%"),
-    )
-    .unwrap_or_else(|e| warn!(error = %e, "mount /dev/shm (non-critical)"));
+    let dev = open_fresh_mount(&dirs.root, "dev").context("open the container's /dev tmpfs")?;
+    populate_dev(&dev);
 
     // /run
     nix::mount::mount(
         Some("tmpfs"),
-        &rootfs.join("run"),
+        &fd_path(&dirs.run),
         Some("tmpfs"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
         Some("mode=755"),
     )
     .unwrap_or_else(|e| warn!(error = %e, "mount /run (non-critical)"));
 
+    Ok(())
+}
+
+/// Only this mount namespace sees the fresh /dev tmpfs, so once it is held as
+/// `dev`, nothing in it can have been planted or swapped.
+fn populate_dev(dev: &crate::scratch::ScratchDir) {
+    for (name, fstype, flags, data) in [
+        (
+            "pts",
+            "devpts",
+            MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID,
+            "newinstance,ptmxmode=0666,mode=620",
+        ),
+        (
+            "shm",
+            "tmpfs",
+            MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            "mode=1777,size=50%",
+        ),
+    ] {
+        let mounted = dev
+            .subdir(std::ffi::OsStr::new(name), 0o755)
+            .map_err(anyhow::Error::from)
+            .and_then(|dir| {
+                Ok(nix::mount::mount(
+                    Some(fstype),
+                    &fd_path(&dir),
+                    Some(fstype),
+                    flags,
+                    Some(data),
+                )?)
+            });
+        if let Err(e) = mounted {
+            warn!(error = %e, "mount /dev/{name} (non-critical)");
+        }
+    }
+
     // Essential device nodes — bind-mount from host
-    for dev in &["null", "zero", "full", "random", "urandom", "tty"] {
-        let host = PathBuf::from(format!("/dev/{}", dev));
-        let target = rootfs.join(format!("dev/{}", dev));
-        if host.exists() {
-            if !target.exists() {
-                std::fs::File::create(&target).ok();
-            }
-            nix::mount::mount(
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        let host = Path::new("/dev").join(name);
+        if !host.exists() {
+            continue;
+        }
+        let bound = crate::scratch::open_mount_point(
+            dev,
+            Path::new(name),
+            crate::scratch::MountPoint::File,
+        )
+        .map_err(anyhow::Error::from)
+        .and_then(|node| {
+            Ok(nix::mount::mount(
                 Some(&host),
-                &target,
+                &fd_path(&node),
                 None::<&str>,
                 MsFlags::MS_BIND,
                 None::<&str>,
-            )
-            .unwrap_or_else(|e| warn!(dev, error = %e, "bind mount /dev device"));
+            )?)
+        });
+        if let Err(e) = bound {
+            warn!(dev = name, error = %e, "bind mount /dev device");
         }
     }
 
     // /dev/console — only if a tty is attached
-    let console = rootfs.join("dev/console");
-    if !console.exists() {
-        std::fs::File::create(&console).ok();
+    crate::scratch::open_mount_point(dev, Path::new("console"), crate::scratch::MountPoint::File)
+        .ok();
+
+    for (target, name) in [
+        ("/proc/self/fd", "fd"),
+        ("/proc/self/fd/0", "stdin"),
+        ("/proc/self/fd/1", "stdout"),
+        ("/proc/self/fd/2", "stderr"),
+        ("/dev/pts/ptmx", "ptmx"),
+    ] {
+        dev.symlink(target, name).ok();
     }
-
-    let dev = rootfs.join("dev");
-    std::os::unix::fs::symlink("/proc/self/fd", dev.join("fd")).ok();
-    std::os::unix::fs::symlink("/proc/self/fd/0", dev.join("stdin")).ok();
-    std::os::unix::fs::symlink("/proc/self/fd/1", dev.join("stdout")).ok();
-    std::os::unix::fs::symlink("/proc/self/fd/2", dev.join("stderr")).ok();
-    std::os::unix::fs::symlink("/dev/pts/ptmx", dev.join("ptmx")).ok();
-
-    Ok(())
 }
 
 /// Apply a registry-based container device injection plan.
@@ -657,20 +855,24 @@ fn apply_container_device_plan(rootfs: &Path, plan: &spur_devices::inject::Conta
 }
 
 /// Process user-specified `--container-mounts` with source-type detection.
-pub fn mount_user_binds(rootfs: &Path, mounts: &[BindMount]) -> anyhow::Result<()> {
+pub fn mount_user_binds(
+    rootfs: &Path,
+    mounts: &[BindMount],
+    withheld: Option<&Path>,
+) -> anyhow::Result<()> {
     for m in mounts {
         let source = Path::new(&m.source);
-        bind_mount(rootfs, source, &m.target, m.readonly)
+        bind_mount_withholding(rootfs, source, &m.target, m.readonly, withheld)
             .with_context(|| format!("user mount {}:{}", m.source, m.target))?;
     }
     Ok(())
 }
 
 /// Bind-mount user home directory into the rootfs.
-pub fn mount_home(rootfs: &Path, home_dir: &str) -> anyhow::Result<()> {
+pub fn mount_home(rootfs: &Path, home_dir: &str, withheld: Option<&Path>) -> anyhow::Result<()> {
     let source = Path::new(home_dir);
     if source.is_dir() {
-        bind_mount(rootfs, source, home_dir, false)
+        bind_mount_withholding(rootfs, source, home_dir, false, withheld)
             .with_context(|| format!("mount home {}", home_dir))?;
     }
     Ok(())
@@ -744,14 +946,88 @@ nameserver 8.8.8.8\n";
     filtered.join("\n") + "\n"
 }
 
+/// Write a fresh container's entry script into its rootfs's `/tmp`, still
+/// reachable after pivot_root. The rootfs comes from a user's image, or a named
+/// container shared across jobs, so its links resolve inside it, never on the node.
+pub(crate) fn write_entry_script(
+    rootfs: &Path,
+    name: &str,
+    content: &str,
+) -> std::io::Result<PathBuf> {
+    let root = crate::scratch::ScratchDir::open(rootfs)?;
+    let tmp = crate::scratch::open_dir_in_root(&root, Path::new("tmp"), 0o1777)?;
+    crate::scratch::write_scratch(
+        &tmp,
+        name,
+        content.as_bytes(),
+        crate::scratch::ScratchOwner::Daemon,
+        0o755,
+    )
+}
+
+/// The image is the user's, so a link at resolv.conf is replaced, not written through.
+fn write_resolv_conf(rootfs: &Path, content: &str) -> std::io::Result<()> {
+    let root = crate::scratch::ScratchDir::open(rootfs)?;
+    let etc = crate::scratch::open_dir_in_root(&root, Path::new("etc"), 0o755)?;
+    crate::scratch::write_scratch(
+        &etc,
+        "resolv.conf",
+        content.as_bytes(),
+        crate::scratch::ScratchOwner::Daemon,
+        0o644,
+    )?;
+    Ok(())
+}
+
+/// These become whole lines of passwd and group, where a line break or ':'
+/// would let the job write entries of its own choosing.
+fn passwd_field_is_safe(value: &str) -> bool {
+    !value.chars().any(|c| c == ':' || c.is_control())
+}
+
+/// Add `line` to `etc/<name>` unless it already lists `account`. The file is
+/// replaced rather than appended to, so a link the image left there is never followed.
+fn add_account_line(
+    etc: &crate::scratch::ScratchDir,
+    name: &str,
+    account: &str,
+    line: &str,
+) -> anyhow::Result<()> {
+    let content = match crate::scratch::read_scratch(etc, name) {
+        Ok(content) => String::from_utf8_lossy(&content).into_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read the container's /etc/{name}"))
+        }
+    };
+    if content
+        .lines()
+        .any(|existing| existing.starts_with(&format!("{account}:")))
+    {
+        return Ok(());
+    }
+    let mut updated = content;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(line);
+    crate::scratch::write_scratch(
+        etc,
+        name,
+        updated.as_bytes(),
+        crate::scratch::ScratchOwner::Daemon,
+        0o644,
+    )
+    .with_context(|| format!("write the container's /etc/{name}"))?;
+    Ok(())
+}
+
 /// Inject DNS/NSS config into the container, skipping any the user already mounted.
 pub fn mount_dns(rootfs: &Path, user_mounts: &[BindMount]) -> anyhow::Result<()> {
     let user_mounted = |target: &str| user_mounts.iter().any(|m| m.target == target);
 
     if !user_mounted("/etc/resolv.conf") {
-        std::fs::create_dir_all(rootfs.join("etc")).ok();
-        let cleaned = build_container_resolv_conf();
-        std::fs::write(rootfs.join("etc/resolv.conf"), &cleaned)
+        write_resolv_conf(rootfs, &build_container_resolv_conf())
             .unwrap_or_else(|e| warn!(error = %e, "failed to write container resolv.conf"));
     }
 
@@ -774,38 +1050,39 @@ pub fn mount_dns(rootfs: &Path, user_mounts: &[BindMount]) -> anyhow::Result<()>
 /// Only appends if the user doesn't already exist. Creates the home
 /// directory inside the rootfs if it doesn't exist.
 pub fn setup_shadow(rootfs: &Path, config: &ContainerConfig) -> anyhow::Result<()> {
-    let passwd = rootfs.join("etc/passwd");
-    if passwd.is_file() {
-        let content = std::fs::read_to_string(&passwd).unwrap_or_default();
-        let has_user = content
-            .lines()
-            .any(|l| l.starts_with(&format!("{}:", config.username)));
-        if !has_user {
-            let entry = format!(
-                "{}:x:{}:{}::{}:/bin/bash\n",
-                config.username, config.uid, config.gid, config.home_dir
-            );
-            let mut f = std::fs::OpenOptions::new().append(true).open(&passwd)?;
-            std::io::Write::write_all(&mut f, entry.as_bytes())?;
+    for (field, value) in [
+        ("user name", &config.username),
+        ("home directory", &config.home_dir),
+    ] {
+        if !passwd_field_is_safe(value) {
+            bail!("container {field} {value:?} cannot appear in /etc/passwd");
         }
     }
-
-    let group = rootfs.join("etc/group");
-    if group.is_file() {
-        let content = std::fs::read_to_string(&group).unwrap_or_default();
-        let has_group = content
-            .lines()
-            .any(|l| l.starts_with(&format!("{}:", config.username)));
-        if !has_group {
-            let entry = format!("{}:x:{}:\n", config.username, config.gid);
-            let mut f = std::fs::OpenOptions::new().append(true).open(&group)?;
-            std::io::Write::write_all(&mut f, entry.as_bytes())?;
-        }
-    }
+    let etc = crate::scratch::ScratchDir::open(rootfs)
+        .and_then(|root| crate::scratch::open_dir_in_root(&root, Path::new("etc"), 0o755))
+        .context("open the container's /etc")?;
+    let user = &config.username;
+    add_account_line(
+        &etc,
+        "passwd",
+        user,
+        &format!(
+            "{user}:x:{}:{}::{}:/bin/bash\n",
+            config.uid, config.gid, config.home_dir
+        ),
+    )?;
+    add_account_line(&etc, "group", user, &format!("{user}:x:{}:\n", config.gid))?;
 
     // Ensure home directory exists inside rootfs
-    let home = rootfs.join(config.home_dir.trim_start_matches('/'));
-    std::fs::create_dir_all(&home).ok();
+    crate::scratch::ScratchDir::open(rootfs)
+        .and_then(|root| {
+            crate::scratch::open_mount_point(
+                &root,
+                Path::new(&config.home_dir),
+                crate::scratch::MountPoint::Dir,
+            )
+        })
+        .ok();
 
     Ok(())
 }
@@ -816,16 +1093,30 @@ pub fn setup_shadow(rootfs: &Path, config: &ContainerConfig) -> anyhow::Result<(
 /// Hooks can inject env vars by appending KEY=VALUE lines to the file at
 /// $SPUR_HOOK_ENVIRON (also available as $ENROOT_ENVIRON for compatibility).
 pub fn run_hooks(rootfs: &Path) -> anyhow::Result<HashMap<String, String>> {
+    run_hooks_from(Path::new("/etc/spur/container.d"), rootfs)
+}
+
+const HOOK_ENVIRON: &str = ".spur_hook_environ";
+
+fn run_hooks_from(container_d: &Path, rootfs: &Path) -> anyhow::Result<HashMap<String, String>> {
     let mut extra_env = HashMap::new();
 
-    // Shared env file for hooks to write KEY=VALUE lines into
-    let hook_env_file = rootfs.join("tmp/.spur_hook_environ");
-
-    let hooks_dir = Path::new("/etc/spur/container.d/hooks.d");
+    let hooks_dir = container_d.join("hooks.d");
     if hooks_dir.is_dir() {
-        std::fs::write(&hook_env_file, "").ok();
+        // Shared env file for hooks to write KEY=VALUE lines into. Root's hooks
+        // open it by name, so it lives where only root can replace it.
+        let host_tmp = crate::scratch::ScratchDir::open(&std::env::temp_dir())
+            .context("open the host temp directory for the hook environment")?;
+        let env_name = format!("{HOOK_ENVIRON}.{}", uuid::Uuid::new_v4().simple());
+        crate::scratch::open_scratch_output(
+            &host_tmp,
+            &env_name,
+            crate::scratch::ScratchOwner::Daemon,
+        )
+        .context("create the hook environment file")?;
+        let hook_env_file = host_tmp.join(&env_name);
 
-        if let Ok(mut entries) = std::fs::read_dir(hooks_dir) {
+        if let Ok(mut entries) = std::fs::read_dir(&hooks_dir) {
             let mut scripts: Vec<PathBuf> = Vec::new();
             while let Some(Ok(entry)) = entries.next() {
                 let path = entry.path();
@@ -851,8 +1142,8 @@ pub fn run_hooks(rootfs: &Path) -> anyhow::Result<HashMap<String, String>> {
             }
         }
 
-        if let Ok(content) = std::fs::read_to_string(&hook_env_file) {
-            for line in content.lines() {
+        if let Ok(content) = crate::scratch::read_scratch(&host_tmp, &env_name) {
+            for line in String::from_utf8_lossy(&content).lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
                     continue;
@@ -862,13 +1153,13 @@ pub fn run_hooks(rootfs: &Path) -> anyhow::Result<HashMap<String, String>> {
                 }
             }
         }
-        std::fs::remove_file(&hook_env_file).ok();
+        crate::scratch::unlink_scratch(&host_tmp, &env_name).ok();
     }
 
     // environ.d — parse KEY=VALUE lines and return them
-    let environ_dir = Path::new("/etc/spur/container.d/environ.d");
+    let environ_dir = container_d.join("environ.d");
     if environ_dir.is_dir() {
-        if let Ok(mut entries) = std::fs::read_dir(environ_dir) {
+        if let Ok(mut entries) = std::fs::read_dir(&environ_dir) {
             let mut files: Vec<PathBuf> = Vec::new();
             while let Some(Ok(entry)) = entries.next() {
                 let path = entry.path();
@@ -894,9 +1185,9 @@ pub fn run_hooks(rootfs: &Path) -> anyhow::Result<HashMap<String, String>> {
     }
 
     // mounts.d — parse fstab-style "src dst" lines, mount with source-type detection
-    let mounts_dir = Path::new("/etc/spur/container.d/mounts.d");
+    let mounts_dir = container_d.join("mounts.d");
     if mounts_dir.is_dir() {
-        if let Ok(mut entries) = std::fs::read_dir(mounts_dir) {
+        if let Ok(mut entries) = std::fs::read_dir(&mounts_dir) {
             let mut files: Vec<PathBuf> = Vec::new();
             while let Some(Ok(entry)) = entries.next() {
                 let path = entry.path();
@@ -1124,11 +1415,11 @@ pub fn container_init(
     }
 
     setup_shadow(rootfs, config)?;
-    mount_user_binds(rootfs, &config.mounts)?;
+    mount_user_binds(rootfs, &config.mounts, config.withheld_socket.as_deref())?;
     mount_dns(rootfs, &config.mounts)?;
 
     if config.mount_home {
-        mount_home(rootfs, &config.home_dir)?;
+        mount_home(rootfs, &config.home_dir, config.withheld_socket.as_deref())?;
     }
 
     let hook_env = run_hooks(rootfs)?;
@@ -1140,13 +1431,136 @@ pub fn container_init(
         drop_privileges(config.uid, config.gid, &supplementary_gids)?;
     }
 
+    let mut hook_env = hook_env;
+    hook_env.insert(
+        spur_core::native_mint::IN_CONTAINER_ENV.to_string(),
+        "1".to_string(),
+    );
     Ok(hook_env)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_script_lands_in_the_rootfs_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+        let rootfs = tempfile::tempdir().unwrap();
+        std::fs::create_dir(rootfs.path().join("tmp")).unwrap();
+
+        let path = write_entry_script(rootfs.path(), "spur_job_7.sh", "#!/bin/bash\ntrue\n")
+            .expect("write entry script");
+
+        assert_eq!(path, rootfs.path().join("tmp/spur_job_7.sh"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "#!/bin/bash\ntrue\n"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn an_entry_script_behind_a_linked_tmp_stays_inside_the_image() {
+        let rootfs = tempfile::tempdir().unwrap();
+        // Not a tempdir: one under /tmp would resolve back through this very link.
+        let elsewhere = Path::new("/spur-test-not-on-this-node");
+        std::os::unix::fs::symlink(elsewhere, rootfs.path().join("tmp")).unwrap();
+
+        write_entry_script(rootfs.path(), "spur_job_7.sh", "x").expect("write entry script");
+
+        assert!(
+            !elsewhere.exists(),
+            "the link must resolve inside the image"
+        );
+        let inside = rootfs.path().join(elsewhere.strip_prefix("/").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(inside.join("spur_job_7.sh")).unwrap(),
+            "x"
+        );
+    }
+
+    #[test]
+    fn an_image_whose_tmp_links_to_var_tmp_still_gets_its_entry_script() {
+        let rootfs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(rootfs.path().join("var/tmp")).unwrap();
+        std::os::unix::fs::symlink("var/tmp", rootfs.path().join("tmp")).unwrap();
+
+        write_entry_script(rootfs.path(), "spur_job_7.sh", "x").expect("write entry script");
+
+        let staged = rootfs.path().join("var/tmp/spur_job_7.sh");
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), "x");
+    }
+
+    // A named container's /tmp outlives the job that wrote to it, so anyone
+    // who ran in it can leave a link at the next script's name.
+    #[test]
+    fn an_entry_script_replaces_a_link_planted_at_its_name() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let target = host.path().join("profile.sh");
+        std::fs::write(&target, "ORIGINAL").unwrap();
+        std::fs::create_dir(rootfs.path().join("tmp")).unwrap();
+        std::os::unix::fs::symlink(&target, rootfs.path().join("tmp/spur_job_7.sh")).unwrap();
+
+        let path = write_entry_script(rootfs.path(), "spur_job_7.sh", "#!/bin/bash\n")
+            .expect("write entry script");
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    }
     use std::sync::{Mutex, MutexGuard};
+
+    #[test]
+    fn container_config_with_only_identity_fields_loads() {
+        let cfg: ContainerConfig = serde_json::from_str(
+            r#"{"image":"docker://alpine","uid":1000,"gid":1000,"username":"u","home_dir":"/home/u"}"#,
+        )
+        .expect("a launch.json container block missing optional fields must load");
+        assert_eq!(cfg.image, "docker://alpine");
+        assert_eq!((cfg.uid, cfg.gid), (1000, 1000));
+        assert!(cfg.mounts.is_empty());
+        assert!(cfg.device_plan.is_none());
+        assert!(!cfg.readonly);
+    }
+
+    #[test]
+    fn container_config_without_image_is_rejected() {
+        let missing = serde_json::from_str::<ContainerConfig>(
+            r#"{"uid":1000,"gid":1000,"username":"u","home_dir":"/home/u"}"#,
+        );
+        assert!(missing.is_err(), "the image must never silently default");
+    }
+
+    #[test]
+    fn the_same_reference_is_the_same_image() {
+        assert!(same_image("docker://alpine", "docker://alpine", 1000));
+    }
+
+    #[test]
+    fn different_unresolvable_references_are_different_images() {
+        assert!(!same_image("docker://alpine", "docker://ubuntu", 1000));
+    }
+
+    #[test]
+    fn two_paths_to_one_squashfs_file_are_the_same_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("a.sqsh");
+        std::fs::write(&image, b"x").unwrap();
+        let link = dir.path().join("link.sqsh");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        let other = dir.path().join("b.sqsh");
+        std::fs::write(&other, b"x").unwrap();
+
+        let (image, link, other) = (
+            image.to_str().unwrap(),
+            link.to_str().unwrap(),
+            other.to_str().unwrap(),
+        );
+        assert!(same_image(image, link, 1000));
+        assert!(!same_image(image, other, 1000));
+    }
 
     /// Serialize tests that mutate `SPUR_IMAGE_DIR` (or any process-global
     /// env var). Cargo runs tests in parallel within a binary, so without
@@ -1154,6 +1568,290 @@ mod tests {
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // --- Credential mint socket ---
+
+    fn test_config(uid: u32) -> ContainerConfig {
+        ContainerConfig {
+            image: "test".into(),
+            mounts: vec![],
+            workdir: None,
+            name: None,
+            readonly: false,
+            mount_home: false,
+            remap_root: false,
+            gpu_devices: vec![],
+            environment: HashMap::new(),
+            container_env: HashMap::new(),
+            entrypoint: None,
+            uid,
+            gid: uid,
+            username: "alice".into(),
+            home_dir: "/home/alice".into(),
+            withheld_socket: None,
+            device_plan: None,
+        }
+    }
+
+    /// Run `maybe_bind_auth_socket` with a socket at `<tempdir>/auth.sock`.
+    fn with_auth_socket<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("auth.sock");
+        std::fs::write(&socket, b"").unwrap();
+        let prev = std::env::var_os(spur_core::native_mint::AUTH_SOCKET_ENV);
+        std::env::set_var(spur_core::native_mint::AUTH_SOCKET_ENV, &socket);
+        let out = f(dir.path());
+        match prev {
+            Some(v) => std::env::set_var(spur_core::native_mint::AUTH_SOCKET_ENV, v),
+            None => std::env::remove_var(spur_core::native_mint::AUTH_SOCKET_ENV),
+        }
+        out
+    }
+
+    fn auth_socket_mounts(uid: u32, granted: bool) -> Vec<BindMount> {
+        with_auth_socket(|_| {
+            let mut cfg = test_config(uid);
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, granted).unwrap();
+            cfg.mounts
+        })
+    }
+
+    #[test]
+    fn auth_socket_is_bound_for_a_non_root_container_that_asked_for_it() {
+        let mounts = auth_socket_mounts(1000, true);
+        assert_eq!(mounts.len(), 1);
+        assert!(mounts[0].source.ends_with("auth.sock"));
+        assert_eq!(mounts[0].source, mounts[0].target);
+    }
+
+    /// Run `f` with `$SPUR_AUTH_SOCKET` pointing at `socket`, which need not exist.
+    fn with_socket_env<T>(socket: &Path, f: impl FnOnce() -> T) -> T {
+        let _guard = env_lock();
+        let prev = std::env::var_os(spur_core::native_mint::AUTH_SOCKET_ENV);
+        std::env::set_var(spur_core::native_mint::AUTH_SOCKET_ENV, socket);
+        let out = f();
+        match prev {
+            Some(v) => std::env::set_var(spur_core::native_mint::AUTH_SOCKET_ENV, v),
+            None => std::env::remove_var(spur_core::native_mint::AUTH_SOCKET_ENV),
+        }
+        out
+    }
+
+    #[test]
+    fn a_granted_container_on_a_node_without_the_socket_fails_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("auth.sock");
+        let mut cfg = test_config(1000);
+        let err = with_socket_env(&missing, || {
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, true)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("spurauthd"), "{err}");
+        assert!(cfg.mounts.is_empty());
+    }
+
+    #[test]
+    fn a_granted_container_that_cannot_get_the_socket_fails_and_still_refuses_an_exposing_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("auth.sock");
+        std::fs::write(&socket, b"").unwrap();
+        let exposing = |cfg: &mut ContainerConfig| {
+            cfg.mounts.push(BindMount {
+                source: dir.path().display().to_string(),
+                target: "/mnt".into(),
+                readonly: false,
+            });
+        };
+        // uid 0 without root jobs, and an empty cluster id: the grant cannot be honored.
+        let mut root = test_config(0);
+        let mut empty = test_config(1000);
+        let mut plain_root = test_config(0);
+        let (root_err, empty_err, plain_err) = with_socket_env(&socket, || {
+            exposing(&mut root);
+            exposing(&mut empty);
+            (
+                maybe_bind_auth_socket(&mut root, "cluster", false, true).unwrap_err(),
+                maybe_bind_auth_socket(&mut empty, "", false, true).unwrap_err(),
+                maybe_bind_auth_socket(&mut plain_root, "cluster", false, true).unwrap_err(),
+            )
+        });
+        assert!(root_err.to_string().contains("would expose"), "{root_err}");
+        assert!(
+            empty_err.to_string().contains("would expose"),
+            "{empty_err}"
+        );
+        assert!(
+            plain_err.to_string().contains("cannot be honored"),
+            "{plain_err}"
+        );
+    }
+
+    #[test]
+    fn an_absent_socket_is_compared_through_its_symlinked_directory() {
+        // `<tmp>/run` is a symlink to `<tmp>/var/run`, like /run -> /var/run; the
+        // socket is not there, but a mount of the real directory must still be refused.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_run = tmp.path().join("var/run");
+        std::fs::create_dir_all(real_run.join("spur")).unwrap();
+        std::os::unix::fs::symlink(&real_run, tmp.path().join("run")).unwrap();
+        let socket = tmp.path().join("run/spur/c/auth.sock");
+        let mut cfg = test_config(1000);
+        cfg.mounts.push(BindMount {
+            source: real_run.join("spur").display().to_string(),
+            target: "/mnt".into(),
+            readonly: false,
+        });
+        let err = with_socket_env(&socket, || {
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, false)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("would expose"), "{err}");
+        assert_eq!(cfg.withheld_socket, None, "a refused plan records nothing");
+        let canonical = canonical_socket_path(&socket);
+        assert_eq!(
+            canonical,
+            std::fs::canonicalize(&real_run)
+                .unwrap()
+                .join("spur/c/auth.sock")
+        );
+    }
+
+    #[test]
+    fn auth_socket_is_not_bound_unless_asked_for() {
+        assert!(auth_socket_mounts(1000, false).is_empty());
+    }
+
+    #[test]
+    fn root_does_not_get_the_auth_socket_unless_root_jobs_are_allowed() {
+        with_auth_socket(|_| {
+            let mut cfg = test_config(0);
+            assert!(maybe_bind_auth_socket(&mut cfg, "cluster", false, true).is_err());
+            assert!(cfg.mounts.is_empty());
+            maybe_bind_auth_socket(&mut cfg, "cluster", true, true).unwrap();
+            assert_eq!(cfg.mounts.len(), 1);
+        });
+    }
+
+    fn ungranted_with_user_mount(source: impl Fn(&Path) -> PathBuf) -> anyhow::Result<()> {
+        with_auth_socket(|dir| {
+            let src = source(dir).display().to_string();
+            let mut cfg = test_config(1000);
+            cfg.mounts = vec![BindMount {
+                source: src.clone(),
+                target: src,
+                readonly: true,
+            }];
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, false)
+        })
+    }
+
+    #[test]
+    fn an_ungranted_auth_socket_refuses_a_mount_of_the_socket() {
+        let err = ungranted_with_user_mount(|d| d.join("auth.sock")).unwrap_err();
+        assert!(err.to_string().contains("credential socket"), "{err}");
+    }
+
+    #[test]
+    fn an_ungranted_auth_socket_refuses_a_mount_of_its_directory() {
+        assert!(ungranted_with_user_mount(|d| d.to_path_buf()).is_err());
+        assert!(ungranted_with_user_mount(|_| PathBuf::from("/")).is_err());
+    }
+
+    #[test]
+    fn an_ungranted_auth_socket_allows_unrelated_mounts() {
+        assert!(ungranted_with_user_mount(|d| d.join("other")).is_ok());
+    }
+
+    fn ungranted_with_home(
+        home: impl Fn(&Path) -> PathBuf,
+        mount_home: bool,
+    ) -> anyhow::Result<()> {
+        with_auth_socket(|dir| {
+            let mut cfg = test_config(1000);
+            cfg.mount_home = mount_home;
+            cfg.home_dir = home(dir).display().to_string();
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, false)
+        })
+    }
+
+    #[test]
+    fn an_ungranted_auth_socket_refuses_a_home_mount_that_holds_it() {
+        let err = ungranted_with_home(|d| d.to_path_buf(), true).unwrap_err();
+        assert!(err.to_string().contains("credential socket"), "{err}");
+        assert!(ungranted_with_home(|_| PathBuf::from("/"), true).is_err());
+    }
+
+    #[test]
+    fn an_ungranted_auth_socket_ignores_a_home_that_is_not_mounted() {
+        assert!(ungranted_with_home(|d| d.to_path_buf(), false).is_ok());
+        assert!(ungranted_with_home(|d| d.join("other"), true).is_ok());
+    }
+
+    #[test]
+    fn an_ungranted_container_withholds_the_socket_at_mount_time() {
+        let cfg = with_auth_socket(|dir| {
+            let mut cfg = test_config(1000);
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, false).unwrap();
+            assert_eq!(
+                cfg.withheld_socket.as_deref(),
+                Some(
+                    std::fs::canonicalize(dir.join("auth.sock"))
+                        .unwrap()
+                        .as_path()
+                )
+            );
+            cfg
+        });
+        let granted = with_auth_socket(|_| {
+            let mut cfg = test_config(1000);
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, true).unwrap();
+            cfg
+        });
+        assert!(cfg.withheld_socket.is_some());
+        assert!(granted.withheld_socket.is_none());
+    }
+
+    #[test]
+    fn a_source_swapped_to_the_socket_after_validation_is_refused_when_bound() {
+        with_auth_socket(|dir| {
+            let mut cfg = test_config(1000);
+            let benign = dir.join("benign");
+            std::fs::create_dir(&benign).unwrap();
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&benign, &link).unwrap();
+            cfg.mounts = vec![BindMount {
+                source: link.display().to_string(),
+                target: "/data".into(),
+                readonly: false,
+            }];
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, false).unwrap();
+
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(dir, &link).unwrap();
+
+            let rootfs = tempfile::tempdir().unwrap();
+            let err = mount_user_binds(rootfs.path(), &cfg.mounts, cfg.withheld_socket.as_deref())
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("credential socket"), "{err:#}");
+        });
+    }
+
+    #[test]
+    fn home_mount_is_refused_at_mount_time_when_it_resolves_to_the_socket_dir() {
+        with_auth_socket(|dir| {
+            let mut cfg = test_config(1000);
+            maybe_bind_auth_socket(&mut cfg, "cluster", false, false).unwrap();
+            let rootfs = tempfile::tempdir().unwrap();
+            let err = mount_home(
+                rootfs.path(),
+                &dir.display().to_string(),
+                cfg.withheld_socket.as_deref(),
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("credential socket"), "{err:#}");
+        });
     }
 
     // --- Mount parsing ---
@@ -1552,6 +2250,240 @@ mod tests {
         assert!(target.is_file(), "target must be a file, not directory");
     }
 
+    // The image is the user's, so its links are followed as the container will
+    // see them: inside the rootfs, never out to the host.
+    #[test]
+    fn a_mount_target_behind_an_image_link_stays_inside_the_image() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        // Not a tempdir: on a runner whose TMPDIR is under /mnt it would loop back here.
+        let elsewhere = Path::new("/spur-test-not-on-this-node");
+        std::os::unix::fs::symlink(elsewhere, rootfs.path().join("mnt")).unwrap();
+
+        create_mount_target(rootfs.path(), "/mnt/data", source.path()).unwrap();
+
+        assert!(
+            !elsewhere.exists(),
+            "the link must resolve inside the image"
+        );
+        let inside = rootfs.path().join(elsewhere.strip_prefix("/").unwrap());
+        assert!(inside.join("data").is_dir());
+    }
+
+    #[test]
+    fn a_file_mount_target_behind_an_image_link_stays_inside_the_image() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let target = host.path().join("nologin");
+        std::fs::create_dir(rootfs.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink(&target, rootfs.path().join("etc/hosts")).unwrap();
+        let source = tempfile::NamedTempFile::new().unwrap();
+
+        create_mount_target(rootfs.path(), "/etc/hosts", source.path()).unwrap();
+
+        assert!(!target.exists(), "no file may appear where the link points");
+        assert!(rootfs
+            .path()
+            .join(target.strip_prefix("/").unwrap())
+            .is_file());
+    }
+
+    #[test]
+    fn a_mount_target_cannot_climb_out_of_the_rootfs() {
+        let parent = tempfile::tempdir().unwrap();
+        let rootfs = parent.path().join("rootfs");
+        std::fs::create_dir(&rootfs).unwrap();
+        let source = tempfile::tempdir().unwrap();
+
+        create_mount_target(&rootfs, "/../escape", source.path()).unwrap();
+
+        assert!(!parent.path().join("escape").exists());
+        assert!(rootfs.join("escape").is_dir());
+    }
+
+    // Merged-/usr images reach /lib, /bin and /sbin through relative links, which
+    // mounts beneath them must keep following.
+    #[test]
+    fn a_mount_target_follows_the_images_own_relative_links() {
+        let rootfs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(rootfs.path().join("usr/lib")).unwrap();
+        std::os::unix::fs::symlink("usr/lib", rootfs.path().join("lib")).unwrap();
+        let source = tempfile::tempdir().unwrap();
+
+        create_mount_target(rootfs.path(), "/lib/modules", source.path()).unwrap();
+
+        assert!(rootfs.path().join("usr/lib/modules").is_dir());
+    }
+
+    #[test]
+    fn a_folder_that_was_not_just_mounted_is_refused() {
+        let rootfs = tempfile::tempdir().unwrap();
+        std::fs::create_dir(rootfs.path().join("dev")).unwrap();
+        let root = crate::scratch::ScratchDir::open(rootfs.path()).unwrap();
+
+        assert!(open_fresh_mount(&root, "dev").is_err());
+    }
+
+    #[test]
+    fn pseudo_filesystem_dirs_are_never_prepared_through_a_link() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(host.path(), rootfs.path().join("run")).unwrap();
+
+        assert!(prepare_pseudo_fs_dirs(rootfs.path()).is_err());
+        assert_eq!(std::fs::read_dir(host.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pseudo_filesystem_dirs_are_created_when_the_image_lacks_them() {
+        let rootfs = tempfile::tempdir().unwrap();
+        prepare_pseudo_fs_dirs(rootfs.path()).unwrap();
+        for dir in ["dev", "proc", "sys", "run"] {
+            assert!(rootfs.path().join(dir).is_dir(), "{dir}");
+        }
+    }
+
+    #[test]
+    fn resolv_conf_replaces_a_link_in_the_image() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let host_file = host.path().join("shadow");
+        std::fs::write(&host_file, "ORIGINAL").unwrap();
+        std::fs::create_dir(rootfs.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink(&host_file, rootfs.path().join("etc/resolv.conf")).unwrap();
+
+        write_resolv_conf(rootfs.path(), "nameserver 10.0.0.1\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&host_file).unwrap(), "ORIGINAL");
+        assert_eq!(
+            std::fs::read_to_string(rootfs.path().join("etc/resolv.conf")).unwrap(),
+            "nameserver 10.0.0.1\n"
+        );
+    }
+
+    // Hooks run as root and open their env file by name, so it must sit where
+    // the job's user cannot swap it for a link, which the rootfs is not.
+    #[test]
+    fn the_hook_environ_file_lives_outside_the_rootfs() {
+        let container_d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(container_d.path().join("hooks.d")).unwrap();
+        std::fs::write(
+            container_d.path().join("hooks.d/10-env.sh"),
+            "echo FOO=bar >> \"$SPUR_HOOK_ENVIRON\"\n\
+             echo SEEN=$SPUR_HOOK_ENVIRON >> \"$SPUR_HOOK_ENVIRON\"\n",
+        )
+        .unwrap();
+        let rootfs = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let host_file = host.path().join("shadow");
+        std::fs::write(&host_file, "ORIGINAL").unwrap();
+        std::fs::create_dir(rootfs.path().join("tmp")).unwrap();
+        std::os::unix::fs::symlink(&host_file, rootfs.path().join("tmp/.spur_hook_environ"))
+            .unwrap();
+
+        let env = run_hooks_from(container_d.path(), rootfs.path()).unwrap();
+
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+        let seen = Path::new(&env["SEEN"]);
+        assert!(!seen.starts_with(rootfs.path()), "{}", seen.display());
+        assert!(!seen.exists(), "the env file is removed once read");
+        assert_eq!(std::fs::read_to_string(&host_file).unwrap(), "ORIGINAL");
+    }
+
+    fn shadow_config(username: &str, home_dir: &str) -> ContainerConfig {
+        ContainerConfig {
+            image: "test".into(),
+            mounts: vec![],
+            workdir: None,
+            name: None,
+            readonly: false,
+            mount_home: false,
+            remap_root: false,
+            gpu_devices: vec![],
+            environment: HashMap::new(),
+            container_env: HashMap::new(),
+            entrypoint: None,
+            uid: 1000,
+            gid: 1000,
+            username: username.into(),
+            home_dir: home_dir.into(),
+            withheld_socket: None,
+            device_plan: None,
+        }
+    }
+
+    #[test]
+    fn account_files_are_never_appended_through_a_link() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let host_passwd = host.path().join("passwd");
+        std::fs::write(&host_passwd, "root:x:0:0:root:/root:/bin/bash\n").unwrap();
+        std::fs::create_dir(rootfs.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink(&host_passwd, rootfs.path().join("etc/passwd")).unwrap();
+
+        assert!(setup_shadow(rootfs.path(), &shadow_config("alice", "/home/alice")).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&host_passwd).unwrap(),
+            "root:x:0:0:root:/root:/bin/bash\n"
+        );
+    }
+
+    #[test]
+    fn account_lines_behind_a_linked_etc_stay_inside_the_image() {
+        let root_line = "root:x:0:0:root:/root:/bin/bash\n";
+        let rootfs = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("passwd"), root_line).unwrap();
+        let inside = rootfs.path().join(host.path().strip_prefix("/").unwrap());
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("passwd"), root_line).unwrap();
+        std::os::unix::fs::symlink(host.path(), rootfs.path().join("etc")).unwrap();
+
+        setup_shadow(rootfs.path(), &shadow_config("alice", "/home/alice")).unwrap();
+
+        let passwd = std::fs::read_to_string(inside.join("passwd")).unwrap();
+        assert!(passwd.contains("alice:x:1000:1000"), "{passwd}");
+        assert_eq!(
+            std::fs::read_to_string(host.path().join("passwd")).unwrap(),
+            root_line
+        );
+    }
+
+    #[test]
+    fn a_fifo_at_the_images_passwd_stops_the_container_without_blocking() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let etc = rootfs.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let passwd = etc.join("passwd");
+        nix::unistd::mkfifo(&passwd, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+
+        assert!(setup_shadow(rootfs.path(), &shadow_config("alice", "/home/alice")).is_err());
+    }
+
+    // These become whole lines of passwd and group, so a line break in them
+    // would let the job write accounts of its own choosing.
+    #[test]
+    fn a_home_dir_that_would_break_the_passwd_line_is_rejected() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let etc = rootfs.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        std::fs::write(etc.join("passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
+        let home = "/home/alice\nevil::0:0::/root:/bin/bash";
+
+        assert!(setup_shadow(rootfs.path(), &shadow_config("alice", home)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(etc.join("passwd")).unwrap(),
+            "root:x:0:0:root:/root:/bin/bash\n"
+        );
+    }
+
+    #[test]
+    fn passwd_fields_cannot_carry_a_line_break_or_a_separator() {
+        assert!(passwd_field_is_safe("/home/alice"));
+        assert!(!passwd_field_is_safe("/home/alice\nevil"));
+        assert!(!passwd_field_is_safe("/home/a:b"));
+    }
+
     // --- setup_shadow ---
 
     #[test]
@@ -1578,6 +2510,7 @@ mod tests {
             gid: 1000,
             username: "alice".into(),
             home_dir: "/home/alice".into(),
+            withheld_socket: None,
             device_plan: None,
         };
         setup_shadow(rootfs.path(), &config).unwrap();
@@ -1619,6 +2552,7 @@ mod tests {
             gid: 1000,
             username: "alice".into(),
             home_dir: "/home/alice".into(),
+            withheld_socket: None,
             device_plan: None,
         };
         setup_shadow(rootfs.path(), &config).unwrap();

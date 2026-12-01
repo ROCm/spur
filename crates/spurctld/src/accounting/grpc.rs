@@ -59,6 +59,15 @@ fn usage_visible_accounts(scope: &spur_core::rbac::ReadScope, partial: bool) -> 
     names
 }
 
+/// Lets the client keep a coordinator's own rows in accounts they do not
+/// coordinate, which `visible_accounts` alone would hide.
+fn usage_partial_caller(scope: &spur_core::rbac::ReadScope, partial: bool) -> Option<String> {
+    match scope {
+        spur_core::rbac::ReadScope::Coordinated { user, .. } if partial => Some(user.clone()),
+        _ => None,
+    }
+}
+
 /// The user predicate a private read hands to SQL.
 #[derive(Debug)]
 enum ScopedUser {
@@ -132,6 +141,23 @@ fn normalize_admin_level(raw: &str) -> Result<&str, Status> {
              (also spelled Administrator or SuperUser)"
         ))
     })
+}
+
+/// Normalize a comma-separated QOS allow-list: trim, drop empty tokens (a
+/// trailing comma is harmless), and reject any name that is not a QOS.
+async fn normalize_qos_list(pool: &PgPool, list: &str) -> Result<String, Status> {
+    let names: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let missing = db::missing_qos(pool, &names)
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+    if let Some(name) = missing.first() {
+        return Err(Status::not_found(format!("QOS '{name}' does not exist")));
+    }
+    Ok(names.join(","))
 }
 
 /// Map an optional TRES/text proto field to a nullable-column patch: unset ->
@@ -537,6 +563,7 @@ impl SlurmAccounting for AccountingService {
                 // recorded through it is treated as an ordinary one.
                 idle_fill: false,
                 time_limit_secs: None,
+                alloc_cpus: None,
             },
         )
         .await
@@ -574,6 +601,7 @@ impl SlurmAccounting for AccountingService {
         db::record_job_end(
             &mut tx,
             &db::JobEndRecord {
+                preemption_usage: None,
                 job_id: req.job_id,
                 state: state_str.to_string(),
                 exit_code: req.exit_code,
@@ -587,6 +615,8 @@ impl SlurmAccounting for AccountingService {
                 reason_detail: String::new(),
                 ended_by: String::new(),
                 ended_by_uid: None,
+                // RecordJobEndRequest carries no node list.
+                nodelist: String::new(),
                 submission: None,
             },
         )
@@ -655,96 +685,31 @@ impl SlurmAccounting for AccountingService {
 
         let jobs = records
             .iter()
-            .map(|r| JobInfo {
-                fabric_bindings: Default::default(),
-                gpu_bindings: Default::default(),
-                job_id: r.job_id,
-                name: r.name.clone(),
-                user: r.user_name.clone(),
-                uid: 0,
-                partition: r.partition.clone(),
-                account: r.account.clone(),
-                state: db_job_state_str_to_proto(&r.state),
-                state_reason: String::new(),
-                submit_time: Some(datetime_to_proto(r.submit_time)),
-                start_time: r.start_time.map(datetime_to_proto),
-                end_time: r.end_time.map(datetime_to_proto),
-                time_limit: r.time_limit_secs.map(|s| prost_types::Duration {
-                    seconds: s,
-                    nanos: 0,
-                }),
-                run_time: match (r.start_time, r.end_time) {
-                    (Some(s), Some(e)) => Some(prost_types::Duration {
-                        seconds: (e - s).num_seconds(),
-                        nanos: 0,
-                    }),
-                    _ => None,
-                },
-                num_nodes: r.num_nodes as u32,
-                num_tasks: r.num_tasks as u32,
-                cpus_per_task: 1,
-                nodelist: r.nodelist.clone(),
-                work_dir: String::new(),
-                command: String::new(),
-                exit_code: r.exit_code,
-                exit_signal: r.exit_signal,
-                derived_exit_code: r.derived_exit_code,
-                stdout_path: String::new(),
-                stderr_path: String::new(),
-                stdin_path: String::new(),
-                resources: None,
-                priority: 0,
-                qos: String::new(),
-                array_job_id: 0,
-                array_task_id: 0,
-                reservation: r.reservation.clone(),
-                comment: String::new(),
-                srun_step_dispatch: false,
-                req_gpus: r.total_gpus as u32,
-                req_gpus_detail: String::new(),
-                preempted_by: r.preempted_by.unwrap_or(0),
-                preempt_mode: r.preempt_mode.clone(),
-                preempt_qos: r.preempt_qos.clone(),
-                idle_fill: r.idle_fill,
-                end_reason: r.reason.clone(),
-                end_reason_detail: r.reason_detail.clone(),
-                ended_by: if show_actors {
-                    r.ended_by.clone()
-                } else {
-                    String::new()
-                },
-                ended_by_uid: r.ended_by_uid.filter(|_| show_actors),
-                // Live-only: a finished row has no current suspend or requeue.
-                suspended_by: String::new(),
-                last_requeue: String::new(),
-                last_requeue_by: String::new(),
-                preempt_time: None,
-                // Kept exhaustive so a new JobInfo field forces a decision here;
-                // the accounting store has no requested-placement columns.
-                req_nodelist: String::new(),
-                exc_nodelist: String::new(),
-                features: String::new(),
-                dependency: Vec::new(),
-                submit_line: String::new(),
-                req_tres: String::new(),
-                min_cpus_node: 0,
-                min_memory_node_mb: 0,
-                min_memory_is_per_cpu: false,
-                eligible_time: None,
-                accrue_time: None,
-                last_sched_eval: None,
-                deadline: None,
-                time_min: None,
-                requeue: false,
-                restarts: 0,
-                batch_flag: false,
-                exclusive: false,
-                planned_start_time: None,
-                sched_nodelist: String::new(),
-            })
+            .map(|r| history_job_info(r, show_actors))
             .collect();
 
         Ok(Response::new(GetJobHistoryResponse { jobs }))
+    }
+
+    async fn get_preemption_usage(
+        &self,
+        request: Request<GetPreemptionUsageRequest>,
+    ) -> Result<Response<GetPreemptionUsageResponse>, Status> {
+        let page = super::preemption::Page::parse(request.get_ref())?;
+        let scope = self.caller_read_scope_with(
+            &request,
+            |auth| auth.jobs_private() || auth.usage_private(),
+            true,
+        );
+        let pool = self.pool()?;
+        let response = tokio::time::timeout(
+            super::notifier::ATTEMPT_TIMEOUT,
+            super::preemption::report(&pool, request.get_ref(), page, &scope),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("preemption report timed out"))?
+        .map_err(internal)?;
+        Ok(Response::new(response))
     }
 
     async fn get_usage(
@@ -776,6 +741,7 @@ impl SlurmAccounting for AccountingService {
                     scoped_to_user: scoped_to,
                     partial: false,
                     visible_accounts: usage_visible_accounts(&scope, false),
+                    partial_caller: usage_partial_caller(&scope, false),
                 }));
             }
             ScopedUser::Query(user) => user,
@@ -838,6 +804,7 @@ impl SlurmAccounting for AccountingService {
             scoped_to_user: scoped_to,
             partial,
             visible_accounts: usage_visible_accounts(&scope, partial),
+            partial_caller: usage_partial_caller(&scope, partial),
         }))
     }
 
@@ -857,6 +824,10 @@ impl SlurmAccounting for AccountingService {
         if let Some(g) = &req.grp_tres {
             validate_tres("grptres", g)?;
         }
+        let allowed_qos_normalized = match req.allowed_qos.as_deref() {
+            None => None,
+            Some(list) => Some(normalize_qos_list(pool, list).await?),
+        };
         let update = db::AccountUpdate {
             description: req.description.as_deref(),
             organization: req.organization.as_deref(),
@@ -864,6 +835,7 @@ impl SlurmAccounting for AccountingService {
             fairshare: req.fairshare_weight.map(fairshare_to_i32).transpose()?,
             max_running_jobs: nullable_limit(req.max_running_jobs, "max_running_jobs")?,
             grp_tres: nullable_str(&req.grp_tres),
+            allowed_qos: nullable_str(&allowed_qos_normalized),
         };
         let mut tx = pool.begin().await.map_err(internal)?;
         let result = db::upsert_account(&mut tx, &req.name, update)
@@ -876,6 +848,7 @@ impl SlurmAccounting for AccountingService {
             ("fairshare_weight", req.fairshare_weight.map(Into::into)),
             ("max_running_jobs", req.max_running_jobs.map(Into::into)),
             ("grp_tres", req.grp_tres.map(Into::into)),
+            ("allowed_qos", allowed_qos_normalized.map(Into::into)),
         ]);
         write_txn_in_band(
             &mut tx,
@@ -981,6 +954,7 @@ impl SlurmAccounting for AccountingService {
                 fairshare_weight: r.fairshare_weight as f64,
                 max_running_jobs: limit_to_wire(r.max_running_jobs),
                 grp_tres: r.grp_tres.unwrap_or_default(),
+                allowed_qos: r.allowed_qos.unwrap_or_default(),
             })
             .collect();
 
@@ -1016,20 +990,7 @@ impl SlurmAccounting for AccountingService {
         // the stored allow-list untouched; an explicit empty clears it.
         let allowed_qos_normalized: Option<String> = match req.allowed_qos.as_deref() {
             None => None,
-            Some(list) => {
-                let names: Vec<&str> = list
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let missing = db::missing_qos(pool, &names)
-                    .await
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                if let Some(name) = missing.first() {
-                    return Err(Status::not_found(format!("QOS '{name}' does not exist")));
-                }
-                Some(names.join(","))
-            }
+            Some(list) => Some(normalize_qos_list(pool, list).await?),
         };
         // Cross-check the default is in the allow-list only when both are
         // restated here; a preserved (unset) side can't be validated without a
@@ -1054,13 +1015,7 @@ impl SlurmAccounting for AccountingService {
             admin_level,
             is_default: req.is_default,
             default_qos: nullable_str(&req.default_qos),
-            allowed_qos: allowed_qos_normalized.as_deref().map(|s| {
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s)
-                }
-            }),
+            allowed_qos: nullable_str(&allowed_qos_normalized),
             max_running_jobs: nullable_limit(req.max_running_jobs, "max_running_jobs")?,
             max_submit_jobs: nullable_limit(req.max_submit_jobs, "max_submit_jobs")?,
             grp_submit_jobs: nullable_limit(req.grp_submit_jobs, "grp_submit_jobs")?,
@@ -1759,6 +1714,107 @@ fn datetime_to_proto(dt: DateTime<Utc>) -> prost_types::Timestamp {
     }
 }
 
+/// One accounting-history row as the `JobInfo` sacct reads.
+fn history_job_info(r: &db::JobRecord, show_actors: bool) -> JobInfo {
+    JobInfo {
+        preemption_usage: Some(crate::metrics_proto::preemption_usage_to_proto(
+            &r.preemption_usage,
+        )),
+        fabric_bindings: Default::default(),
+        gpu_bindings: Default::default(),
+        job_id: r.job_id,
+        name: r.name.clone(),
+        user: r.user_name.clone(),
+        uid: 0,
+        partition: r.partition.clone(),
+        effective_partition: String::new(),
+        mem_per_tres: String::new(),
+        cpus_per_gpu: None,
+        alloc_cpus: r.alloc_cpus,
+        account: r.account.clone(),
+        state: db_job_state_str_to_proto(&r.state),
+        state_reason: String::new(),
+        submit_time: Some(datetime_to_proto(r.submit_time)),
+        start_time: r.start_time.map(datetime_to_proto),
+        end_time: r.end_time.map(datetime_to_proto),
+        time_limit: r.time_limit_secs.map(|s| prost_types::Duration {
+            seconds: s,
+            nanos: 0,
+        }),
+        run_time: match (r.start_time, r.end_time) {
+            (Some(s), Some(e)) => Some(prost_types::Duration {
+                seconds: (e - s).num_seconds(),
+                nanos: 0,
+            }),
+            _ => None,
+        },
+        num_nodes: r.num_nodes as u32,
+        num_tasks: r.num_tasks as u32,
+        cpus_per_task: r.cpus_per_task,
+        nodelist: r.nodelist.clone(),
+        work_dir: String::new(),
+        command: String::new(),
+        exit_code: r.exit_code,
+        exit_signal: r.exit_signal,
+        derived_exit_code: r.derived_exit_code,
+        stdout_path: String::new(),
+        stderr_path: String::new(),
+        stdin_path: String::new(),
+        resources: None,
+        priority: 0,
+        qos: r.qos.clone(),
+        array_job_id: 0,
+        array_task_id: 0,
+        reservation: r.reservation.clone(),
+        comment: String::new(),
+        srun_step_dispatch: false,
+        req_gpus: r.total_gpus as u32,
+        req_gpus_detail: String::new(),
+        preempted_by: r.preempted_by.unwrap_or(0),
+        preempt_mode: r.preempt_mode.clone(),
+        preempt_qos: r.preempt_qos.clone(),
+        idle_fill: r.idle_fill,
+        end_reason: r.reason.clone(),
+        end_reason_detail: r.reason_detail.clone(),
+        ended_by: if show_actors {
+            r.ended_by.clone()
+        } else {
+            String::new()
+        },
+        ended_by_uid: r.ended_by_uid.filter(|_| show_actors),
+        // Live-only: a finished row has no current suspend or requeue.
+        suspended_by: String::new(),
+        last_requeue: String::new(),
+        last_requeue_by: String::new(),
+        preempt_time: None,
+        // Kept exhaustive so a new JobInfo field forces a decision here;
+        // the accounting store has no requested-placement columns.
+        req_nodelist: String::new(),
+        exc_nodelist: String::new(),
+        features: String::new(),
+        dependency: Vec::new(),
+        submit_line: String::new(),
+        req_tres: String::new(),
+        min_cpus_node: 0,
+        min_memory_node_mb: 0,
+        min_memory_is_per_cpu: false,
+        eligible_time: None,
+        accrue_time: None,
+        last_sched_eval: None,
+        deadline: None,
+        time_min: None,
+        requeue: false,
+        restarts: 0,
+        batch_flag: false,
+        exclusive: false,
+        planned_start_time: None,
+        sched_nodelist: String::new(),
+        batch_host: String::new(),
+        script_placement: String::new(),
+        resolved_script_placement: String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1844,6 +1900,7 @@ mod tests {
         assert_rpc_unavailable!(record_job_end, RecordJobEndRequest);
         assert_rpc_unavailable!(get_job_history, GetJobHistoryRequest);
         assert_rpc_unavailable!(get_usage, GetUsageRequest);
+        assert_rpc_unavailable!(get_preemption_usage, GetPreemptionUsageRequest);
         assert_rpc_unavailable!(create_account, CreateAccountRequest);
         assert_rpc_unavailable!(delete_account, DeleteAccountRequest);
         assert_rpc_unavailable!(list_accounts, ListAccountsRequest);
@@ -2132,6 +2189,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn preemption_report_rejects_bad_page_before_database_access() {
+        let service = AccountingService::unavailable("test without database");
+        for request in [
+            GetPreemptionUsageRequest {
+                limit: 1001,
+                ..Default::default()
+            },
+            GetPreemptionUsageRequest {
+                page_token: "bogus".into(),
+                ..Default::default()
+            },
+            GetPreemptionUsageRequest {
+                user: "x".repeat(1025),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                service
+                    .get_preemption_usage(Request::new(request))
+                    .await
+                    .expect_err("invalid request")
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
+    fn usage_names_the_coordinator_only_on_their_partial_reply() {
+        let carol = spur_core::rbac::ReadScope::Coordinated {
+            user: "carol".into(),
+            accounts: vec!["physics".into()],
+        };
+        assert_eq!(usage_partial_caller(&carol, true).as_deref(), Some("carol"));
+        assert_eq!(usage_partial_caller(&carol, false), None);
+        assert_eq!(
+            usage_partial_caller(&spur_core::rbac::ReadScope::Caller("alice".into()), true),
+            None
+        );
+        assert_eq!(
+            usage_partial_caller(&spur_core::rbac::ReadScope::All, true),
+            None
+        );
+    }
+
     #[test]
     fn scoped_sql_user_pins_the_caller_and_skips_someone_else() {
         let scope = spur_core::rbac::ReadScope::Caller("alice".into());
@@ -2302,6 +2405,64 @@ mod tests {
         admin.extensions_mut().insert(identity("carol", true));
         let err = service.list_accounts(admin).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
+
+    fn history_record(alloc_cpus: Option<u64>) -> db::JobRecord {
+        db::JobRecord {
+            preemption_usage: Default::default(),
+            job_id: 7,
+            name: "per-gpu".into(),
+            user_name: "alice".into(),
+            account: "ml".into(),
+            partition: "gpu".into(),
+            qos: "high".into(),
+            state: "COMPLETED".into(),
+            exit_code: 0,
+            exit_signal: 0,
+            derived_exit_code: 0,
+            num_nodes: 1,
+            num_tasks: 2,
+            cpus_per_task: 3,
+            alloc_cpus,
+            nodelist: "n1".into(),
+            submit_time: Utc::now(),
+            start_time: None,
+            end_time: None,
+            reservation: String::new(),
+            preempted_by: None,
+            preempt_mode: String::new(),
+            preempt_qos: String::new(),
+            idle_fill: false,
+            total_gpus: 2,
+            time_limit_secs: None,
+            reason: String::new(),
+            reason_detail: String::new(),
+            ended_by: String::new(),
+            ended_by_uid: None,
+        }
+    }
+
+    #[test]
+    fn job_history_carries_the_recorded_cpus() {
+        let info = history_job_info(&history_record(Some(16)), false);
+        assert_eq!(info.alloc_cpus, Some(16));
+        assert_eq!(info.cpus_per_task, 3);
+
+        let legacy = history_job_info(&history_record(None), false);
+        assert_eq!(legacy.alloc_cpus, None);
+        assert_eq!(legacy.num_tasks * legacy.cpus_per_task, 6);
+    }
+
+    #[test]
+    fn job_history_carries_the_recorded_qos_nodes_and_submit_time() {
+        let record = history_record(None);
+        let info = history_job_info(&record, false);
+        assert_eq!(info.qos, "high");
+        assert_eq!(info.nodelist, "n1");
+        assert_eq!(
+            info.submit_time.map(|t| t.seconds),
+            Some(record.submit_time.timestamp())
+        );
     }
 
     fn history_for(user: &str) -> Request<GetJobHistoryRequest> {

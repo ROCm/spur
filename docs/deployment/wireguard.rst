@@ -131,6 +131,8 @@ key, so the controller leaves the node out of mesh membership. If ``spurctld``
 names the wrong interface, it cannot read peer endpoints, and worker-to-worker
 tunnels may fall back to hub-and-spoke.
 
+.. _wireguard-remove-node:
+
 Removing a node from the mesh
 =============================
 
@@ -141,8 +143,10 @@ Removing a node from the mesh
    mutation; it does not touch cluster state. Under a SPUR-managed k0s cluster the
    controller's reconcile loop rebuilds mesh membership from live node inventory
    every ~30s, so if the node is still registered it will simply re-push the peer
-   you just removed. Run ``spur node remove <node>`` (or the equivalent) first, so
-   the reconcile no longer includes it, then remove the peer.
+   you just removed. Run ``spur node remove <node>``, or drop it from
+   ``admission.node_names`` and run ``scontrol reconfigure`` (see
+   :ref:`configured-node-list`; remove its Kubernetes membership first), so the
+   reconcile no longer includes it, then remove the peer.
 
 When a node leaves, drop its peer entry so it does not linger as a "ghost" peer
 (and, on the node itself, tear the interface down so it does not rejoin on
@@ -156,7 +160,9 @@ reboot):
    # 2. On the controller — drop the departed node's peer (idempotent):
    sudo spur net remove-peer --key <departed-node-pubkey> --interface spur0
 
-   # 3. On the departed node — stop and de-persist the interface:
+   # 3. On the departed node — disable spurd so a reboot does not add it back,
+   #    then stop and de-persist the interface:
+   sudo systemctl disable --now spurd
    sudo systemctl disable --now wg-quick@spur0
    sudo rm -f /etc/wireguard/spur0.conf
 
@@ -173,11 +179,10 @@ otherwise the others keep a stale peer.
 
 .. note::
 
-   The Ansible ``remove_nodes.yml`` playbook automates all of the above — the
-   controller-side ``remove-peer`` (on all controllers) and the node-side teardown
-   — but that WireGuard cleanup ships in `spur-toolkit#23
-   <https://github.com/ROCm/spur-toolkit/pull/23>`_, which is not yet merged. Until
-   it lands, perform these steps manually.
+   The Ansible ``remove_nodes.yml`` playbook automates all of the above. With
+   ``spur_transport=wireguard`` it runs ``spur net remove-peer`` on every surviving
+   mesh member (controllers, agents, and login nodes) and tears down the interface
+   and ``/etc/wireguard/<iface>.conf`` on the removed node. See :doc:`ansible`.
 
 High availability over the mesh
 ===============================
@@ -204,10 +209,11 @@ position):
 
 Raft elects a leader automatically; clients and agents may target any controller
 and are redirected to the current leader. See :doc:`native-host` for the full
-per-node controller/agent setup. An inventory-driven, multi-controller
-WireGuard-mesh flow is added by `spur-toolkit#23
-<https://github.com/ROCm/spur-toolkit/pull/23>`_ (not yet merged — until it lands
-the Ansible role supports a single controller under WireGuard only).
+per-node controller/agent setup. Ansible automates this for multi-controller
+inventories: with the controllers in ``spur_controllers`` and
+``spur_transport=wireguard``, the ``spur_wireguard`` role runs the bootstrap
+``net init`` and the full-mesh ``net mesh`` pass, and the ``spur_controller`` role
+renders ``hosts``/``peers`` with the mesh IPs (see :doc:`ansible`).
 
 k0s cluster inside the mesh
 ===========================
@@ -228,8 +234,6 @@ cluster.
 
 .. note::
 
-   The Ansible ``spur_k8s_*`` variables and the ``k8s_up.yml`` /
-   ``k8s_add_nodes.yml`` playbooks referenced for this flow ship in `spur-toolkit#23
-   <https://github.com/ROCm/spur-toolkit/pull/23>`_, which is not yet merged. Until
-   it lands, drive ``spur k8s up`` / ``add-nodes`` directly (as shown above) rather
-   than via those playbooks.
+   With Ansible, set ``spur_k8s_enabled=true`` before ``deploy.yml``, then run the
+   ``k8s_up.yml`` and ``k8s_add_nodes.yml`` playbooks, which wrap ``spur k8s up``
+   and ``spur k8s add-nodes``. See :doc:`ansible` for the ``spur_k8s_*`` variables.

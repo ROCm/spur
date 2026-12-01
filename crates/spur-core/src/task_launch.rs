@@ -6,114 +6,20 @@
 //! Used by batch `launch_job` and srun step dispatch on agents.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
-
-use regex::Regex;
 
 use crate::mpi::{MPI_MPIRUN, MPI_PMIX};
+use crate::script_placement::ResolvedPlacement;
 use crate::spur_env::SpurEnv;
 use crate::step::{distribute_tasks, CpuBind, GpuBind, TaskDistribution};
 
-static STEP_LAUNCH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s;&|])(?:/.*/)?(srun|mpirun|mpiexec)\b").expect("valid step-launch regex")
-});
-
-/// Placeholder for a quoted span when sanitizing a line for step-launcher detection.
-/// Must not be whitespace or a shell command separator so word adjacency is preserved.
-const QUOTED_SPAN_PLACEHOLDER: char = 'x';
-
-fn hash_starts_shell_comment(line: &str, hash_index: usize) -> bool {
-    if hash_index == 0 {
-        return true;
-    }
-    let prev = line.as_bytes()[hash_index - 1] as char;
-    matches!(prev, ' ' | '\t' | ';' | '&' | '|' | '(' | ')')
-}
-
-/// Build a sanitized copy of a shell line for step-launcher regex matching: quoted
-/// spans collapse to a single placeholder (preserving adjacency with neighbors),
-/// and `#` starts a comment only at a word boundary.
-fn sanitize_shell_line_for_step_launch(line: &str) -> String {
-    let mut sanitized = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-                sanitized.push(QUOTED_SPAN_PLACEHOLDER);
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_double = false;
-                sanitized.push(QUOTED_SPAN_PLACEHOLDER);
-            }
-            i += 1;
-            continue;
-        }
-        if c == '\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_double = true;
-            i += 1;
-            continue;
-        }
-        if c == '#' && hash_starts_shell_comment(line, i) {
-            break;
-        }
-        sanitized.push(c);
-        i += 1;
-    }
-
-    sanitized
-}
-
-/// True when a batch script delegates rank fan-out to an inner step launcher.
-pub fn batch_script_uses_step_launch(script: &str) -> bool {
-    for line in script.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let sanitized = sanitize_shell_line_for_step_launch(trimmed);
-        if STEP_LAUNCH_RE.is_match(sanitized.trim()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether batch `launch_job` should fan out the user script into per-rank
-/// wrappers on this node.
-///
-/// Batch scripts normally run once per node; multi-rank MPI is the script's
-/// job via an internal `srun`. Spur additionally fans out when `--mpi=pmix`
-/// is set so direct batch launches (no inner `srun`) spawn one rank per task on
-/// the node. Standalone `srun` routed through the batch path uses `task_fanout`
-/// for the same effect with non-PMIx commands.
-///
-/// `--mpi=mpirun` never fans out: Spur launches exactly one task (mpirun) per
-/// node and mpirun handles rank fan-out internally.
+/// Whether batch `launch_job` fans the script out into one wrapper per task on this node:
+/// with `task_fanout` (srun via the batch path), or with PMIx on an `all-nodes` run. mpirun
+/// fans out its own ranks, and a batch-host script is a driver, not a rank.
 pub fn use_multi_task_launch(
     tasks_per_node: u32,
     task_fanout: bool,
     mpi: &str,
-    script: &str,
+    placement: ResolvedPlacement,
 ) -> bool {
     if tasks_per_node <= 1 {
         return false;
@@ -124,7 +30,7 @@ pub fn use_multi_task_launch(
     if task_fanout {
         return true;
     }
-    mpi == MPI_PMIX && !batch_script_uses_step_launch(script)
+    mpi == MPI_PMIX && placement == ResolvedPlacement::AllNodes
 }
 
 /// How batch `launch_job` runs the user script on this node.
@@ -144,33 +50,28 @@ pub fn batch_launch(
     tasks_per_node: u32,
     task_fanout: bool,
     mpi: &str,
-    script: &str,
+    placement: ResolvedPlacement,
 ) -> BatchLaunch {
     if mpi == MPI_MPIRUN && task_fanout {
         return BatchLaunch::Mpirun;
     }
-    if use_multi_task_launch(tasks_per_node, task_fanout, mpi, script) {
+    if use_multi_task_launch(tasks_per_node, task_fanout, mpi, placement) {
         return BatchLaunch::FanOut;
     }
-    if mpi == MPI_PMIX && !batch_script_uses_step_launch(script) {
+    if mpi == MPI_PMIX && placement == ResolvedPlacement::AllNodes {
         return BatchLaunch::LoneRank;
     }
     BatchLaunch::Script
 }
 
-/// True when batch dispatch already ran multi-node PMIx prepare for this job.
-///
-/// Direct `#SBATCH --mpi=pmix` on multiple nodes prepares PMIx before launch.
-/// Batch scripts with an inner `srun` skip batch prepare; their steps prepare
-/// independently. Must stay aligned with `confirm_dispatch_on_nodes`.
+/// True when batch dispatch already ran PMIx prepare: on a multi-node PMIx `all-nodes` run,
+/// since a batch-host script's steps prepare their own. Must match `confirm_dispatch_on_nodes`.
 pub fn batch_dispatched_multi_node_pmix(
     job_mpi: Option<&str>,
     num_allocated_nodes: u32,
-    script: Option<&str>,
+    placement: ResolvedPlacement,
 ) -> bool {
-    job_mpi == Some(MPI_PMIX)
-        && num_allocated_nodes > 1
-        && !script.is_some_and(batch_script_uses_step_launch)
+    job_mpi == Some(MPI_PMIX) && num_allocated_nodes > 1 && placement == ResolvedPlacement::AllNodes
 }
 
 /// Whether a multi-node PMIx step needs controller-side `PreparePmix` before
@@ -179,19 +80,13 @@ pub fn step_needs_pmix_prepare(
     step_num_nodes: u32,
     job_mpi: Option<&str>,
     num_allocated_nodes: u32,
-    script: Option<&str>,
+    placement: ResolvedPlacement,
 ) -> bool {
-    step_num_nodes > 1 && !batch_dispatched_multi_node_pmix(job_mpi, num_allocated_nodes, script)
+    step_num_nodes > 1 && !batch_dispatched_multi_node_pmix(job_mpi, num_allocated_nodes, placement)
 }
 
-/// Bash body for non-primary batch nodes when the user script uses `srun`.
-///
-/// The batch script runs only on the first allocated node; companions hold
-/// their slice of the allocation until the controller tears them down.
-///
-/// Backgrounded and waited on: a non-interactive bash defers a signal until its
-/// foreground child exits, so sleeping in the foreground would hold the whole
-/// job in Completing until the current sleep ran out.
+/// Bash body for a batch-host run's other nodes, holding their slice until stopped. Sleeping
+/// in the background lets TERM through at once; bash defers it while a foreground child runs.
 pub fn batch_companion_hold_script() -> &'static str {
     "#!/bin/bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 60 & wait $!; done\n"
 }
@@ -321,6 +216,45 @@ fn hip_relative_indices(visible: &str) -> String {
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Renumber GPU selectors to their position in `SPUR_JOB_GPUS`.
+///
+/// For a launch fenced to its own GPUs by a device filter: the runtimes there can
+/// open no other GPU, so they enumerate its GPUs from 0 and a node-wide id would
+/// name a device they cannot see. `SPUR_JOB_GPUS` itself keeps the node's ids,
+/// as Slurm's `SLURM_JOB_GPUS` does, so tools can still tell which GPUs these
+/// are; `SPUR_LOCAL_GPUS` carries the local numbering for the per-task split.
+/// An id outside `SPUR_JOB_GPUS` is left as is.
+pub fn localize_gpu_selectors(env: &mut HashMap<String, String>) {
+    let Some(ids) = env.get("SPUR_JOB_GPUS").cloned() else {
+        return;
+    };
+    let count = ids.split(',').filter(|id| !id.is_empty()).count();
+    if count > 0 {
+        let local: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+        env.insert("SPUR_LOCAL_GPUS".into(), local.join(","));
+    }
+    let rank: HashMap<&str, String> = ids
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .enumerate()
+        .map(|(i, id)| (id, i.to_string()))
+        .collect();
+    for var in [
+        "ROCR_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+        "GPU_DEVICE_ORDINAL",
+        "ZE_AFFINITY_MASK",
+    ] {
+        if let Some(value) = env.get_mut(var) {
+            *value = value
+                .split(',')
+                .map(|id| rank.get(id).map_or(id, String::as_str))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
 }
 
 /// Hide all GPUs from the common vendor runtimes for a zero-GPU job.
@@ -637,13 +571,16 @@ fn bash_export_block(env: &HashMap<String, String>, indent: &str) -> String {
         .collect()
 }
 
-/// Bash that narrows one task's GPU visibility to its slice of `SPUR_JOB_GPUS`.
+/// Bash that narrows one task's GPU visibility to its slice of the launch's GPUs.
 ///
-/// `HIP_VISIBLE_DEVICES` is renumbered because `ROCR_VISIBLE_DEVICES` has already
-/// filtered and renumbered the driver-visible set by the time HIP applies its own
-/// selector; see `hip_relative_indices`.
+/// It slices `SPUR_LOCAL_GPUS` when a GPU fence set it, else `SPUR_JOB_GPUS`:
+/// inside the fence the runtimes number the GPUs from 0 while `SPUR_JOB_GPUS`
+/// keeps the node's ids. `HIP_VISIBLE_DEVICES` is renumbered because
+/// `ROCR_VISIBLE_DEVICES` has already filtered and renumbered the
+/// driver-visible set by the time HIP applies its own selector; see
+/// `hip_relative_indices`.
 const PER_TASK_GPU_VISIBILITY_BASH: &str = r#"  if [ -n "$SPUR_JOB_GPUS" ]; then
-    IFS=',' read -ra _ALL_GPUS <<< "$SPUR_JOB_GPUS"
+    IFS=',' read -ra _ALL_GPUS <<< "${SPUR_LOCAL_GPUS:-$SPUR_JOB_GPUS}"
     _GPUS_PER_TASK=$(( ${#_ALL_GPUS[@]} / _TASKS_ON_NODE ))
     if [ $_GPUS_PER_TASK -gt 0 ]; then
       _START=$((SPUR_LOCALID * _GPUS_PER_TASK))
@@ -895,33 +832,34 @@ mod tests {
         assert!(script.contains("taskset -c ${_CPU_MAP[$_CPU_IDX]}"));
     }
 
+    const EVERY_NODE: ResolvedPlacement = ResolvedPlacement::AllNodes;
+    const BATCH_HOST: ResolvedPlacement = ResolvedPlacement::BatchHost;
+
     #[test]
     fn use_multi_task_launch_batch_pmix_fans_out() {
-        assert!(use_multi_task_launch(4, false, MPI_PMIX, "/tmp/hello_mpi"));
-        assert!(!use_multi_task_launch(1, false, MPI_PMIX, "/tmp/hello_mpi"));
-        assert!(!use_multi_task_launch(4, false, "none", "echo hi"));
-        assert!(use_multi_task_launch(4, true, "none", "hostname"));
-        assert!(!use_multi_task_launch(1, true, "none", "hostname"));
+        assert!(use_multi_task_launch(4, false, MPI_PMIX, EVERY_NODE));
+        assert!(!use_multi_task_launch(1, false, MPI_PMIX, EVERY_NODE));
+        assert!(!use_multi_task_launch(4, false, "none", EVERY_NODE));
+        assert!(use_multi_task_launch(4, true, "none", EVERY_NODE));
+        assert!(!use_multi_task_launch(1, true, "none", EVERY_NODE));
     }
 
     #[test]
     fn a_lone_pmix_batch_rank_is_wrapped() {
-        let direct = "#!/bin/bash\n#SBATCH --mpi=pmix\n/tmp/hello_mpi\n";
         assert_eq!(
-            batch_launch(1, false, MPI_PMIX, direct),
+            batch_launch(1, false, MPI_PMIX, EVERY_NODE),
             BatchLaunch::LoneRank
         );
     }
 
     #[test]
     fn a_pmix_batch_driver_runs_unwrapped() {
-        let driver = "#!/bin/bash\n#SBATCH --mpi=pmix\nsrun --mpi=pmix /tmp/hello_mpi\n";
         assert_eq!(
-            batch_launch(1, false, MPI_PMIX, driver),
+            batch_launch(1, false, MPI_PMIX, BATCH_HOST),
             BatchLaunch::Script
         );
         assert_eq!(
-            batch_launch(4, false, MPI_PMIX, driver),
+            batch_launch(4, false, MPI_PMIX, BATCH_HOST),
             BatchLaunch::Script
         );
     }
@@ -929,11 +867,11 @@ mod tests {
     #[test]
     fn a_non_mpi_batch_script_runs_unwrapped() {
         assert_eq!(
-            batch_launch(1, false, "none", "hostname"),
+            batch_launch(1, false, "none", EVERY_NODE),
             BatchLaunch::Script
         );
         assert_eq!(
-            batch_launch(4, false, "none", "hostname"),
+            batch_launch(4, false, "none", EVERY_NODE),
             BatchLaunch::Script
         );
     }
@@ -941,11 +879,11 @@ mod tests {
     #[test]
     fn several_local_tasks_fan_out() {
         assert_eq!(
-            batch_launch(4, false, MPI_PMIX, "/tmp/hello_mpi"),
+            batch_launch(4, false, MPI_PMIX, EVERY_NODE),
             BatchLaunch::FanOut
         );
         assert_eq!(
-            batch_launch(4, true, "none", "hostname"),
+            batch_launch(4, true, "none", EVERY_NODE),
             BatchLaunch::FanOut
         );
     }
@@ -953,11 +891,11 @@ mod tests {
     #[test]
     fn a_lone_standalone_srun_task_is_wrapped_only_for_pmix() {
         assert_eq!(
-            batch_launch(1, true, "none", "hostname"),
+            batch_launch(1, true, "none", EVERY_NODE),
             BatchLaunch::Script
         );
         assert_eq!(
-            batch_launch(1, true, MPI_PMIX, "/tmp/hello_mpi"),
+            batch_launch(1, true, MPI_PMIX, EVERY_NODE),
             BatchLaunch::LoneRank
         );
     }
@@ -965,98 +903,32 @@ mod tests {
     #[test]
     fn batch_launch_mpirun_with_task_fanout() {
         assert_eq!(
-            batch_launch(4, true, MPI_MPIRUN, "/tmp/hello_mpi"),
+            batch_launch(4, true, MPI_MPIRUN, EVERY_NODE),
             BatchLaunch::Mpirun
         );
         assert_eq!(
-            batch_launch(1, true, MPI_MPIRUN, "/tmp/hello_mpi"),
+            batch_launch(1, true, MPI_MPIRUN, EVERY_NODE),
             BatchLaunch::Mpirun
         );
         // Without task_fanout, mpirun falls through to Script (batch script
         // calls mpirun directly).
         assert_eq!(
-            batch_launch(4, false, MPI_MPIRUN, "/tmp/hello_mpi"),
+            batch_launch(4, false, MPI_MPIRUN, EVERY_NODE),
             BatchLaunch::Script
         );
     }
 
     #[test]
     fn use_multi_task_launch_mpirun_never_fans_out() {
-        assert!(!use_multi_task_launch(
-            4,
-            false,
-            MPI_MPIRUN,
-            "/tmp/hello_mpi"
-        ));
-        assert!(!use_multi_task_launch(
-            4,
-            true,
-            MPI_MPIRUN,
-            "/tmp/hello_mpi"
-        ));
-        assert!(!use_multi_task_launch(
-            1,
-            false,
-            MPI_MPIRUN,
-            "/tmp/hello_mpi"
-        ));
+        assert!(!use_multi_task_launch(4, false, MPI_MPIRUN, EVERY_NODE));
+        assert!(!use_multi_task_launch(4, true, MPI_MPIRUN, EVERY_NODE));
+        assert!(!use_multi_task_launch(1, false, MPI_MPIRUN, EVERY_NODE));
     }
 
     #[test]
-    fn use_multi_task_launch_batch_pmix_skips_inner_srun() {
-        let direct = "#!/bin/bash\n#SBATCH --mpi=pmix\n/tmp/hello_mpi\n";
-        assert!(use_multi_task_launch(2, false, MPI_PMIX, direct));
-
-        let inner_srun = "#!/bin/bash\n#SBATCH --mpi=pmix\nsrun --mpi=pmix /tmp/hello_mpi\n";
-        assert!(!use_multi_task_launch(2, false, MPI_PMIX, inner_srun));
-
-        let commented = "#!/bin/bash\n# srun should not match\n/tmp/hello_mpi\n";
-        assert!(use_multi_task_launch(2, false, MPI_PMIX, commented));
-    }
-
-    #[test]
-    fn batch_script_uses_step_launch_detects_launchers() {
-        assert!(batch_script_uses_step_launch("srun --mpi=pmix /tmp/a\n"));
-        assert!(batch_script_uses_step_launch("mpirun -np 4 /tmp/a\n"));
-        assert!(batch_script_uses_step_launch("mpiexec -n 4 /tmp/a\n"));
-        assert!(batch_script_uses_step_launch("&& srun hostname\n"));
-        assert!(!batch_script_uses_step_launch(
-            "#SBATCH --mpi=pmix\n/tmp/a\n"
-        ));
-        assert!(!batch_script_uses_step_launch("# srun hidden in comment\n"));
-    }
-
-    #[test]
-    fn batch_script_uses_step_launch_ignores_launchers_in_quotes() {
-        assert!(!batch_script_uses_step_launch(
-            "echo \"this job launches no steps, but the word srun appears in this string\"\n",
-        ));
-        assert!(!batch_script_uses_step_launch(
-            "echo \"token=use srun here\"\n"
-        ));
-        assert!(!batch_script_uses_step_launch(
-            "echo \"token=prefixsrunsuffix\"\n"
-        ));
-        assert!(!batch_script_uses_step_launch(
-            "echo 'srun is only in single quotes'\n"
-        ));
-        assert!(batch_script_uses_step_launch(
-            "echo \"quoted\"; srun -n 2 hostname\n"
-        ));
-        assert!(batch_script_uses_step_launch(
-            "srun hostname # real invocation, srun in comment ignored\n",
-        ));
-        assert!(!batch_script_uses_step_launch("echo \"x\"srun\n"));
-        assert!(!batch_script_uses_step_launch("foo|\"x\"srun\n"));
-        assert!(!batch_script_uses_step_launch("\"$VAR\"srun\n"));
-        assert!(batch_script_uses_step_launch(
-            "echo foo#bar; srun -n 2 hostname\n"
-        ));
-        assert!(!batch_script_uses_step_launch("echo ${VAR#prefix}\n"));
-        // Unclosed quotes: remainder of line is treated as quoted; not full shell parsing.
-        assert!(!batch_script_uses_step_launch(
-            "echo \"unclosed; srun -n 2 hostname\n"
-        ));
+    fn use_multi_task_launch_batch_pmix_skips_a_batch_host_driver() {
+        assert!(use_multi_task_launch(2, false, MPI_PMIX, EVERY_NODE));
+        assert!(!use_multi_task_launch(2, false, MPI_PMIX, BATCH_HOST));
     }
 
     #[test]
@@ -1064,16 +936,16 @@ mod tests {
         assert!(batch_dispatched_multi_node_pmix(
             Some(MPI_PMIX),
             2,
-            Some("#!/bin/bash\n/tmp/hello_mpi\n"),
+            EVERY_NODE
         ));
     }
 
     #[test]
-    fn batch_dispatched_multi_node_pmix_skips_inner_srun() {
+    fn batch_dispatched_multi_node_pmix_skips_a_batch_host_driver() {
         assert!(!batch_dispatched_multi_node_pmix(
             Some(MPI_PMIX),
             2,
-            Some("#!/bin/bash\nsrun --mpi=pmix /tmp/hello_mpi\n"),
+            BATCH_HOST
         ));
     }
 
@@ -1082,30 +954,23 @@ mod tests {
         assert!(!batch_dispatched_multi_node_pmix(
             Some(MPI_PMIX),
             1,
-            Some("#!/bin/bash\n/tmp/hello_mpi\n"),
+            EVERY_NODE
         ));
     }
 
     #[test]
-    fn step_needs_pmix_prepare_inner_srun_batch() {
-        let script = "#!/bin/bash\nsrun --mpi=pmix /tmp/hello_mpi\n";
-        assert!(step_needs_pmix_prepare(2, Some(MPI_PMIX), 2, Some(script),));
+    fn step_needs_pmix_prepare_after_a_batch_host_driver() {
+        assert!(step_needs_pmix_prepare(2, Some(MPI_PMIX), 2, BATCH_HOST));
     }
 
     #[test]
     fn step_needs_pmix_prepare_skips_after_direct_batch_pmix() {
-        let script = "#!/bin/bash\n/tmp/hello_mpi\n";
-        assert!(!step_needs_pmix_prepare(2, Some(MPI_PMIX), 2, Some(script),));
+        assert!(!step_needs_pmix_prepare(2, Some(MPI_PMIX), 2, EVERY_NODE));
     }
 
     #[test]
     fn step_needs_pmix_prepare_hold_allocation_without_batch_mpi() {
-        assert!(step_needs_pmix_prepare(
-            2,
-            None,
-            2,
-            Some("#!/bin/bash\nsleep 60\n")
-        ));
+        assert!(step_needs_pmix_prepare(2, None, 2, EVERY_NODE));
     }
 
     #[test]
@@ -1239,6 +1104,57 @@ mod tests {
     }
 
     #[test]
+    fn localize_gpu_selectors_numbers_a_fenced_launchs_gpus_from_zero() {
+        let mut env: HashMap<String, String> = [
+            ("SPUR_JOB_GPUS", "5,2"),
+            ("ROCR_VISIBLE_DEVICES", "5,2"),
+            ("CUDA_VISIBLE_DEVICES", "2"),
+            ("GPU_DEVICE_ORDINAL", "5,2"),
+            ("HIP_VISIBLE_DEVICES", "0,1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        localize_gpu_selectors(&mut env);
+        assert_eq!(env["SPUR_JOB_GPUS"], "5,2", "the node's ids stay visible");
+        assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
+        assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
+        assert_eq!(
+            env["CUDA_VISIBLE_DEVICES"], "1",
+            "a selector naming a subset keeps pointing at the same GPU"
+        );
+        assert_eq!(env["GPU_DEVICE_ORDINAL"], "0,1");
+        assert_eq!(env["HIP_VISIBLE_DEVICES"], "0,1", "HIP is already relative");
+        assert!(
+            !env.contains_key("ZE_AFFINITY_MASK"),
+            "absent selectors stay absent"
+        );
+    }
+
+    #[test]
+    fn localize_gpu_selectors_keeps_deny_tokens_and_foreign_ids() {
+        let mut env = HashMap::new();
+        gpu_deny_visibility(&mut env);
+        let denied = env.clone();
+        localize_gpu_selectors(&mut env);
+        assert_eq!(
+            env, denied,
+            "an empty grant leaves every deny token in place"
+        );
+
+        let mut env: HashMap<String, String> =
+            [("SPUR_JOB_GPUS", "3"), ("ROCR_VISIBLE_DEVICES", "7")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        localize_gpu_selectors(&mut env);
+        assert_eq!(
+            env["ROCR_VISIBLE_DEVICES"], "7",
+            "an id outside the grant is not invented"
+        );
+    }
+
+    #[test]
     fn apply_gpu_bind_env_denies_when_no_gpus_allocated() {
         let mut target = HashMap::new();
         let mut source = HashMap::new();
@@ -1290,6 +1206,75 @@ mod tests {
             target.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
             Some("5,6")
         );
+    }
+
+    fn task_gpu_visibility(env: &[(&str, &str)], local_id: u32, tasks: u32) -> String {
+        let script = format!(
+            "_TASKS_ON_NODE={tasks}\nSPUR_LOCALID={local_id}\n{PER_TASK_GPU_VISIBILITY_BASH}\
+             echo \"$ROCR_VISIBLE_DEVICES|$CUDA_VISIBLE_DEVICES\"\n"
+        );
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env_clear()
+            .envs(env.iter().copied())
+            .output()
+            .expect("run bash");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn fenced_env(selectors: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut env: HashMap<String, String> = selectors
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        localize_gpu_selectors(&mut env);
+        env
+    }
+
+    fn as_pairs(env: &HashMap<String, String>) -> Vec<(&str, &str)> {
+        env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+
+    #[test]
+    fn per_task_gpu_visibility_slices_a_fenced_steps_local_gpus() {
+        // A step fenced to node GPUs 5 and 2: its runtimes see them as 0 and 1.
+        let env = fenced_env(&[("SPUR_JOB_GPUS", "5,2"), ("ROCR_VISIBLE_DEVICES", "5,2")]);
+        assert_eq!(task_gpu_visibility(&as_pairs(&env), 0, 2), "0|0");
+        assert_eq!(task_gpu_visibility(&as_pairs(&env), 1, 2), "1|1");
+    }
+
+    #[test]
+    fn per_task_gpu_visibility_slices_a_fence_without_selectors() {
+        // `no_gpu_env` GRES (or Intel) sets no selector of Spur's own.
+        let env = fenced_env(&[("SPUR_JOB_GPUS", "5,2")]);
+        assert_eq!(task_gpu_visibility(&as_pairs(&env), 1, 2), "1|1");
+    }
+
+    #[test]
+    fn per_task_gpu_visibility_slices_node_ids_outside_a_fenced_step() {
+        let env = [
+            ("SPUR_JOB_GPUS", "5,6,7,8"),
+            ("ROCR_VISIBLE_DEVICES", "5,6,7,8"),
+        ];
+        assert_eq!(task_gpu_visibility(&env, 1, 2), "7,8|7,8");
+    }
+
+    #[test]
+    fn a_users_own_selector_does_not_steer_the_per_task_split() {
+        let env = [
+            ("SPUR_JOB_GPUS", "5,6"),
+            ("CUDA_VISIBLE_DEVICES", "5,6"),
+            ("ROCR_VISIBLE_DEVICES", "0,1,2,3"),
+        ];
+        assert_eq!(task_gpu_visibility(&env, 1, 2), "6|6");
+    }
+
+    #[test]
+    fn per_task_gpu_visibility_leaves_a_zero_gpu_launch_denied() {
+        let env = [("SPUR_JOB_GPUS", ""), ("ROCR_VISIBLE_DEVICES", "-1")];
+        assert_eq!(task_gpu_visibility(&env, 0, 2), "-1|");
     }
 
     #[test]

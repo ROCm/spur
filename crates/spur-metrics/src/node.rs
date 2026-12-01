@@ -46,6 +46,14 @@ pub struct NodeMetricsSnapshot {
     pub alloc_gpus: u64,
     /// Per-node breakdown, sorted by name for stable encoding.
     pub per_node: Vec<PerNodeMetrics>,
+    /// Nodes the leader is not hearing heartbeats from, in any state.
+    pub not_responding: u64,
+    /// Whether the leader's last health pass withheld every Down because too
+    /// many nodes went silent at once. Set by the controller, not [`Self::collect`].
+    pub liveness_breaker_tripped: bool,
+    /// Silent nodes the leader keeps up because their agent still answers its
+    /// probe. Set by the controller, not [`Self::collect`].
+    pub silent_answering: u64,
 }
 
 /// Map [`NodeState`] to a stable index in [`NodeMetricsSnapshot::by_state`]
@@ -84,6 +92,7 @@ impl NodeMetricsSnapshot {
         for node in nodes {
             snap.total += 1;
             snap.by_state[node_state_index(node.state)] += 1;
+            snap.not_responding += u64::from(node.not_responding);
 
             let total_cpus = u64::from(node.total_resources.cpus);
             let alloc_cpus = u64::from(node.alloc_resources.cpus);
@@ -125,10 +134,9 @@ impl NodeMetricsSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use spur_core::device::Device;
     use spur_core::node::{Node, NodeState};
-    use spur_core::resource::{
-        AllocatedDevice, GpuLinkType, GpuResource, ResourceAllocations, ResourceSet,
-    };
+    use spur_core::resource::{AllocatedDevice, ResourceAllocations, ResourceSet};
 
     use super::*;
 
@@ -164,14 +172,14 @@ mod tests {
     fn resources(cpus: u32, memory_mb: u64, gpu_count: u32) -> ResourceSet {
         let mut gpus = Vec::new();
         for i in 0..gpu_count {
-            gpus.push(GpuResource {
-                device_id: i,
-                gpu_type: "mi300x".into(),
-                memory_mb: 0,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::XGMI,
-                topology: None,
+            gpus.push(Device {
+                numa_node: None,
+                affinity_cpus: Vec::new(),
+                gres_name: "gpu".into(),
+                device_type: "mi300x".into(),
                 stable_id: i as u64,
+                index: i,
+                topology: None,
             });
         }
         ResourceSet {
@@ -179,7 +187,7 @@ mod tests {
             block_file_revision: None,
             cpus,
             memory_mb,
-            gpus,
+            devices: gpus,
             generic: Default::default(),
             generation: 0,
             topology: None,
@@ -240,6 +248,32 @@ mod tests {
         assert_eq!(snap.per_node[2].name, "c");
         assert_eq!(snap.per_node[0].cpu_load, 10);
         assert_eq!(snap.per_node[0].free_memory_bytes, memory_mb_to_bytes(4096));
+    }
+
+    #[test]
+    fn counts_not_responding_nodes_across_states() {
+        let mut idle = node_named(
+            "idle",
+            NodeState::Idle,
+            resources(4, 8192, 0),
+            ResourceAllocations::default(),
+            0,
+            0,
+        );
+        idle.not_responding = true;
+        let mut down = idle.clone();
+        down.name = "down".into();
+        down.state = NodeState::Down;
+        let mut heard = idle.clone();
+        heard.name = "heard".into();
+        heard.not_responding = false;
+
+        let snap = NodeMetricsSnapshot::collect([&idle, &down, &heard]);
+        assert_eq!(snap.not_responding, 2);
+        assert!(
+            !snap.liveness_breaker_tripped,
+            "the breaker is not a property of the node map"
+        );
     }
 
     #[test]

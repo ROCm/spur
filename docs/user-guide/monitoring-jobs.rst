@@ -273,8 +273,11 @@ Common reasons include ``Priority`` (waiting its turn), ``Resources`` (waiting
 for nodes to free up), ``Dependency`` (waiting on another job), ``Reservation``
 (waiting for a reservation window), ``Preempted`` (requeue-preempted and held
 until its eligibility window reopens), ``JobArrayTaskLimit`` (held back by the
-array's own ``%N`` concurrency cap, see :ref:`submit-arrays`), and various QOS
-or association limit reasons (``QOSMax*``, ``AssocMax*``, ``AssocGrp*``).
+array's own ``%N`` concurrency cap, see :ref:`submit-arrays`),
+``PartitionTresLimit`` (held back by a partition's per-node resource cap; the
+column shows a description with the numbers, see
+:doc:`/admin-guide/partition-resource-limits`), and various QOS or association
+limit reasons (``QOSMax*``, ``AssocMax*``, ``AssocGrp*``).
 
 View Nodes & Partitions — ``sinfo``
 -----------------------------------
@@ -306,9 +309,19 @@ Flags:
      - Filter by partition.
    * - ``--states``
      - ``-t``
-     - Filter by node state (comma-separated). Accepts the base states and the
-       display-only labels ``resv`` (or ``reserved``), ``maint``, and ``plnd``
-       (or ``planned``). ``all`` disables the filter.
+     - Filter by node state (comma-separated; a node in any listed state
+       matches). Accepts the base states, the display-only labels ``resv`` (or
+       ``reserved``), ``maint``, and ``plnd`` (or ``planned``), and
+       ``no_respond`` (or ``noresp``) for nodes the controller is not hearing
+       from. ``all`` disables the filter.
+   * - ``--dead``
+     - ``-d``
+     - Only nodes the controller is not hearing from. Combines with ``-t`` and
+       ``-r``; a node must match all of them.
+   * - ``--responding``
+     - ``-r``
+     - Only nodes the controller is hearing from. Combines with ``-t`` and
+       ``-d``; a node must match all of them.
    * - ``--nodes``
      - ``-n``
      - Filter by node.
@@ -337,6 +350,18 @@ PARTITION STATE CPUS MEMORY GRES``.
    sinfo -N -o "%N %.6D %.11T %c %m %G"
    sinfo -p gpu -l
 
+``%z`` prints Slurm's ``S:C:T`` (sockets, cores per socket, threads per core),
+as in ``sinfo -N -o "%N %z"``. A node whose agent reported no CPU topology
+shows ``N/A``. In the partition view, where a row covers several nodes, the
+row shows the shared value only when every node in it agrees; otherwise, or
+when any node is unknown, it shows ``N/A``.
+
+The ``GRES`` column (``%G``), like ``Gres=`` in ``scontrol show node``, lists one
+``name[:type]:count`` entry per name and type: GPUs first in inventory order,
+then other device kinds by name, then countable pools, for example
+``gpu:mi300x:8,nic:pollara400:8,bandwidth:lustre:4096``. A node with none shows
+``(null)`` in ``sinfo`` and no ``Gres=`` line in ``scontrol``.
+
 ``-R`` / ``--list-reasons`` lists only nodes that are unavailable (``down``,
 ``drain``, ``drng``, ``err``), grouped by the admin reason set when the node was
 drained or downed, one row per reason with a compressed nodelist:
@@ -358,6 +383,26 @@ to a name, or a node whose reason predates provenance tracking, renders as
 ``Reason=<text> [<user>@<timestamp>]`` when a set-time is recorded, and the REST
 node object carries ``reason_uid`` and ``reason_time`` fields.
 
+``scontrol show node`` ends its ``CPUTot=`` line with Slurm's ``Sockets=``,
+``CoresPerSocket=`` and ``ThreadsPerCore=``, derived from the CPU topology the
+node's agent reported: cores and threads are divided evenly as ``slurmd`` does,
+so uneven sockets or partly offline threads round down. A node whose agent
+reported no topology (a Kubernetes-backed node, or an agent older than the
+controller) leaves the three fields out. A ``Capabilities=`` line lists the
+optional features the node's agent advertised (for example ``signal-job``).
+
+When a node reserves cores per GPU (``restricted_cores_per_gpu``),
+``scontrol show node`` adds ``RestrictedCoresPerGPU=<R>(CPUs:<list>)`` naming how many
+cores each GPU reserves and, across all GPUs, which CPU ids they are; a GPU job's CPUs beyond
+that count, or a CPU-only job, draw from the node's general pool instead. Each
+``GPUDevice=`` line then ends with ``ReservedCPUs=<list>``, that GPU's own picks,
+and ``AffinityCPUs=<list>``, the CPUs the picks are drawn from (the GPU's
+``cores=``, else its NUMA node's CPUs). Either field is left out when unknown,
+and ``AffinityCPUs`` is shown even without reserved cores. The REST node object
+carries the same data as ``sockets``, ``cores``, ``threads`` (``null`` when
+unknown), ``gpu_cpus`` (``stable_id``, ``reserved_cpus``, ``affinity_cpus``) and
+``capabilities``. See :doc:`/admin-guide/configuration` for the full node-field reference.
+
 Node states are shown as short abbreviations: ``idle`` (free), ``alloc`` (fully
 allocated), ``mix`` (partly allocated), ``down``, ``drain`` (offline, not
 accepting jobs), ``drng`` (draining), ``err`` (error), ``unk``
@@ -374,6 +419,28 @@ and ``planned`` are accepted as aliases for ``resv`` and ``plnd``. ``-t resv``
 also matches ``maint`` nodes (a maintenance reservation is still a reservation),
 while ``-t maint`` matches only maintenance nodes. ``-t idle`` returns all idle
 nodes, including those shown as ``resv``, ``maint``, or ``plnd``.
+
+A trailing ``*`` on the state (``idle*``, ``mix*``, ``down*``) marks a node the
+controller is not currently hearing from: its heartbeats have gone stale, so it
+is given no new work until they resume, while its running jobs are untouched.
+Filter on it with ``-t no_respond``, ``--dead`` (``-d``, only non-responding
+nodes), or ``--responding`` (``-r``, only responding nodes). Like the other
+``-t`` states, ``no_respond`` widens the list: ``sinfo -t idle,no_respond``
+shows idle nodes plus every non-responding node, whatever its state. ``-d`` and
+``-r`` narrow it instead: ``sinfo -t idle -d`` shows only idle nodes that are
+not responding, and ``-d -r`` together match nothing.
+``scontrol show node`` shows the same condition as a ``+NOT_RESPONDING`` suffix
+on ``State=``, the REST node object carries a ``not_responding`` boolean, and
+``spur health`` stars the node and counts it as unhealthy.
+
+The flag is the current leader's view of its heartbeats. It is blank for the
+grace window after a leadership change (see :ref:`node-liveness`), so a silent
+node can still take new work in that window. Once it ends, a ``DOWN`` node the
+leader has not heard from shows as ``down*``. A follower never sets it: the REST
+API answers node reads from the controller it reaches, so ``not_responding`` is
+``false`` for every node when that is a follower, and the CLI shows no ``*``
+when a follower serves a read itself because it cannot forward it to the leader.
+Query the leader for this flag.
 
 Accounting History — ``sacct``
 -------------------------------
@@ -398,6 +465,10 @@ Flags:
    * - ``--user``
      - ``-u``
      - Filter by user.
+   * - ``--allusers``
+     - ``-a``
+     - Show every user's jobs you may read. This is already the default, so
+       ``-a`` matters only against ``-u``: the last of the two wins, as in Slurm.
    * - ``--account``
      - ``-A``
      - Filter by account.
@@ -416,20 +487,26 @@ Flags:
    * - ``--jobs``
      - ``-j``
      - Filter by job ID (comma list; step suffixes like ``30.0`` match the base
-       job). A non-numeric ID is an error.
+       job). A non-numeric ID is an error. An id with no record is left out.
+       Without ``--limit``, every requested id that has a record is returned,
+       up to 10000.
    * - ``--format``
      - ``-o``
      - Comma-separated field names (see below).
    * - ``--long``
      - ``-l``
-     - Long form; adds DerivedExitCode, Start, End, TimeLimit, the three
-       preemption fields, and Reason.
+     - Long form; adds DerivedExitCode, Submit, Start, End, TimeLimit, the
+       three preemption fields, and Reason.
    * - ``--brief``
      - ``-b``
      - Brief form: JobID, State, ExitCode.
    * - ``--noheader``
      - ``-n``
      - Omit the header line.
+   * - ``--allocations``
+     - ``-X``
+     - Accepted for compatibility. History has one row per job and no step rows,
+       so there is nothing to drop.
    * - ``--parsable2``
      - ``-P``
      - Print fields ``|`` delimited, **without** a trailing ``|``: one header
@@ -440,21 +517,52 @@ Flags:
        the last one wins.
    * - ``--limit``
      -
-     - Maximum rows to return. Default ``100``.
+     - Maximum rows to print. Must be at least 1. Default ``100`` when ``-j``
+       is omitted. ``sacct`` prints at most 10000 rows. When a page
+       hides further matches, a warning is printed to stderr and the command
+       still exits 0.
 
 Unlike ``squeue``, ``--format`` here takes **comma-separated field names**, not
-``%`` letters. Available fields include ``JobID``, ``JobName``, ``User``,
-``Account``, ``Partition``, ``State``, ``Elapsed``, ``NNodes``, ``ExitCode``,
-``DerivedExitCode``, ``Start``, ``End``, ``Submit``, ``TimeLimit``, ``NodeList``,
-``NCPUS``, ``ReqMem``, ``QOS``, ``PreemptedBy``, ``PreemptMode``, ``PreemptQOS``,
-``Borrowed``, ``Reason``, ``ReasonDetail``, ``EndedBy``, and ``ReqGPUS``. Set a per-field width with
-``Field%N``, e.g. ``JobName%20``.
+``%`` letters. The available fields are ``JobID``, ``JobIDRaw``, ``JobName``,
+``User``, ``Account``, ``Partition``, ``State``, ``Elapsed``, ``ElapsedRaw``,
+``NNodes``, ``ExitCode``, ``DerivedExitCode``, ``Start``, ``End``, ``Submit``,
+``TimeLimit``, ``NodeList``, ``NCPUS``, ``AllocCPUS``, ``ReqMem``, ``QOS``,
+``Reservation``, ``PreemptedBy``, ``PreemptMode``, ``PreemptQOS``, ``Borrowed``,
+``ReqGPUS``, ``Reason``, ``ReasonDetail``, and ``EndedBy``. ``AllocCPUS`` is the
+same value as ``NCPUS``, as in Slurm, and ``Reservation`` is blank for a job that
+ran outside a reservation. ``JobIDRaw`` is the bare numeric job ID, and
+``ElapsedRaw`` is ``Elapsed`` in whole seconds (``0`` for a job that never
+started).
+Set a per-field width with ``Field%N``, e.g. ``JobName%20``. Names are matched in
+full, ignoring case.
+
+A Slurm field Spur does not provide, such as ``AllocTRES``, ``MaxRSS``, or
+``WorkDir``, prints as an ``N/A`` column under its Slurm name, so a Slurm script
+keeps its column positions. A name Slurm does not know either fails with
+``Invalid field requested: <name>``: ``sacct`` exits non-zero and prints no table.
 
 ``NodeList`` is the compressed hostlist of the nodes the job was allocated, in
 the same form ``squeue`` and ``scontrol show job`` print (``node[01-04]``). It
-is recorded when the job starts, so it stays available after the job leaves
-the controller; a requeued job shows the nodes of its latest run. Jobs that
-started before this release recorded no node list and show it empty.
+is recorded when the job starts and again when it ends, so it stays available
+after the job leaves the controller; a requeued job shows the nodes of its
+latest run. A job that was never given nodes, such as one cancelled while
+waiting in the queue, shows ``None assigned``, as Slurm prints it. A job
+cancelled while its launch was still being confirmed shows the nodes it was
+given, with ``Start`` reading ``Unknown``. Jobs that started before this
+release recorded no node list and show it empty.
+
+``QOS`` is the QOS the job ran under, including a default QOS applied at
+submission. Spur has no stock ``normal`` QOS: a job that resolved to no QOS,
+with no ``accounting.default_qos`` configured, shows it empty. ``Submit`` is
+when the job was submitted and stays fixed across requeues, so for a job that
+was never requeued ``Start`` minus ``Submit`` is how long it waited in the
+queue.
+
+``NCPUS`` is the job's total allocated CPUs, recorded when the job starts: for
+a ``--cpus-per-gpu`` job this already counts the CPUs its GPUs brought in, so
+it reads higher than ``cpus-per-task x tasks`` alone would suggest. Jobs that
+started before this release recorded no CPU count and show
+``cpus-per-task x tasks``.
 
 ``PreemptedBy`` is the job ID of the higher-priority job that caused the
 preemption (``N/A`` when the job was not preempted). ``PreemptMode`` is one of
@@ -513,7 +621,11 @@ example ``sacct -n -s FAILED,NODE_FAIL --format=Reason`` piped through
    * - ``CompletingTimeout``
      - FAILED
      - The controller stopped waiting for the job's nodes to report; the
-       detail lists the nodes that never did.
+       detail lists the nodes that never did. ``ExitCode`` still comes from the
+       node whose report decides the job, such as the first copy that failed,
+       and reads ``1:0`` only when that node exited cleanly. A node the kernel
+       OOM-killed ends the job ``OUT_OF_MEMORY`` instead, unless it was a copy
+       stopped after another copy failed.
    * - ``TimeLimit``
      - TIMEOUT
      - The job reached its time limit, however the process then died.
@@ -593,6 +705,10 @@ Time arguments accept an absolute date (``YYYY-MM-DD`` or
    sacct -s PREEMPTED --format=JobID,JobName,State,ExitCode,PreemptedBy,PreemptMode,PreemptQOS
    sacct -s PR,CA     # short codes also accepted
 
+State names and short codes are case-insensitive. An unknown state in a list
+makes the command exit with an error before querying accounting. Omit ``-s``
+or use ``-s all`` to query all states.
+
 Running-Job Stats — ``sstat``
 -----------------------------
 
@@ -607,7 +723,9 @@ the base job. A non-numeric ID is an error.
 
 Default fields: ``JobID NTasks NCPUS MemAlloc GPUAlloc Elapsed Nodelist``.
 ``--format``/``-o`` takes field names; ``--parsable``/``-p`` produces
-``|``-delimited output.
+``|``-delimited output. ``NCPUS`` is the running job's ``ReqTRES`` ``cpu=``
+count, so a ``--cpus-per-gpu`` job's count already includes the CPUs its GPUs
+brought in.
 
 .. note::
 
@@ -627,9 +745,10 @@ an entity: ``job``, ``node``, ``partition``, ``reservation``, ``step``, or
    The diagnostic fields below are printed on every job, with ``(null)`` for an
    unset string, so a parser must key on the field name rather than on a line
    being absent. Some fields still appear only when set (``Comment``,
-   ``Reservation``, ``ArrayJobId``, ``SchedNodeList``, ``StdIn``, the GPU line,
-   the preemption line, and the ``SuspendedBy``/``LastRequeue`` line), and
-   ``MinMemoryNode`` is spelled ``MinMemoryCPU`` for a ``--mem-per-cpu`` job.
+   ``Reservation``, ``ArrayJobId``, ``SchedNodeList``, ``StdIn``, ``BatchHost``,
+   the GPU line, the preemption line, and the ``SuspendedBy``/``LastRequeue``
+   line), ``ScriptPlacement`` appears on batch jobs only, and ``MinMemoryNode``
+   is spelled ``MinMemoryCPU`` for a ``--mem-per-cpu`` job.
 
 For a live job someone acted on, ``scontrol show job`` adds a line naming who.
 ``SuspendedBy`` is the user who suspended the job, only while it stays
@@ -653,6 +772,30 @@ The user names are shown to the same audience as ``EndedBy`` in ``sacct``
    scontrol show job 1024
    spur show node node01
    scontrol show partition gpu
+
+One record per line — ``-o`` / ``--oneliner``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``-o`` (``--oneliner``) prints each job, node, partition, or reservation on a
+single line of space-separated ``Key=Value`` pairs instead of the indented
+multi-line block, which makes the output easy to filter with ``grep`` or
+``awk``. The flag may appear before or after the entity. Every other entity
+(``step``, ``config``, ``federation``, ``assoc_mgr``, ``topology``,
+``hostnames``, ``hostlist``, ``hostlistsorted``) accepts ``-o`` and prints its
+usual output.
+
+.. code-block:: bash
+
+   scontrol show reservation maint -o
+   # ReservationName=maint StartTime=... EndTime=... Nodes=n[1-2] Users=alice,bob
+
+   scontrol -o show reservation maint | grep -oE 'EndTime=[^ ]+|Users=[^ ]+'
+
+Values that contain spaces, such as a node's ``Reason=`` or a job's
+``Comment=``, are printed as-is, so a field-splitting parser should anchor on
+the next ``Key=`` rather than on whitespace alone. Repeated lines become
+repeated keys on the one line (a node prints one ``GPUDevice=`` group per GPU),
+so a parser that builds a key-to-value map keeps only the last of them.
 
 Expanding node lists — ``scontrol show hostnames`` / ``hostlist``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -709,10 +852,20 @@ the job starts on its own once matching nodes join.
      - Nodes actually **allocated**. Empty (``(null)``) while pending, except
        briefly while the controller reserves nodes and confirms the launch
        (bounded by ``dispatch_timeout_secs``). Not the same as ``ReqNodeList``.
+   * - ``BatchHost`` / ``ScriptPlacement``
+     - Batch jobs only. ``ScriptPlacement`` is the requested value while the job
+       is pending (``(null)`` when left to the cluster default) and the resolved
+       one (``batch-host`` or ``all-nodes``) once it starts. ``BatchHost`` is the
+       first allocated node, the one a ``batch-host`` script runs on, and appears
+       once the job starts. See :ref:`submit-script-placement`.
    * - ``Features``
      - Node feature constraint from ``-C/--constraint``.
    * - ``ReqTRES``
      - Requested resource totals, e.g. ``cpu=16,mem=32000M,node=2,gres/gpu=8``.
+   * - ``CpusPerTres``
+     - ``gpu:<n>`` when the job set ``--cpus-per-gpu``; omitted otherwise.
+   * - ``MemPerTres``
+     - ``gpu:<MB>`` when the job set ``--mem-per-gpu``; omitted otherwise.
    * - ``MinCPUsNode`` / ``MinMemoryNode``
      - Per-node minima implied by the request. Memory is in MB with an ``M``
        suffix; a bare ``0`` means none was requested. A ``--mem-per-cpu`` job
@@ -778,8 +931,13 @@ per-cycle scheduling depth limit are not reported:
 
 ``reason`` is one of ``het_group_incomplete``, ``no_suitable_nodes``,
 ``requested_nodes_unavailable``, ``too_few_candidates``, ``no_capacity_at_start``,
-or ``future_slot_reserved``. The last means the job can be placed and the
-scheduler is holding a future slot for it, reported with ``planned_start``.
+``future_slot_reserved``, or ``refused_at_start``. ``future_slot_reserved`` means
+the job can be placed and the scheduler is holding a future slot for it, reported
+with ``planned_start``. ``refused_at_start`` means the job could be placed, now or
+in a future slot, but on the nodes it was placed on it would be over a QOS,
+partition QOS or account limit, counting the jobs started earlier in the same
+cycle and the room held for preemptions in flight. It holds no slot and pends with
+that limit's reason, for example ``QOSGrpNodeLimit``.
 
 .. note::
 
@@ -805,7 +963,14 @@ fields:
 While a job is inside its preemption grace period, ``scontrol show job`` instead
 prints a line holding only ``PreemptTime=<timestamp>``, the moment the job was
 signaled to wind down, and ``EndTime`` shows when the grace ends. ``PreemptTime``
-is omitted for a job that is not in a grace.
+is omitted for a job that is not in a grace. The REST job object
+(``GET /api/v1/job/<id>``, ``GET /api/v1/jobs``, and the same under
+``/slurm/v0.0.42``) reports the same as ``preempt_time`` (Unix seconds, ``null``
+outside a grace) and ``end_time``. While the job is still running, ``end_time``
+is the projected end of its grace, not the time it finished: use ``job_state``
+to tell whether a job has ended. The same job object also reports
+``cpus_per_gpu`` and ``memory_per_gpu``, both ``null`` when the job did not
+request them.
 
 .. _preemption-grace-user:
 
@@ -969,8 +1134,10 @@ Reading it:
   ``MaxSubmitJobsPU``, ``MaxTRESPU``), and the per-account submit cap
   ``MaxSubmitJobsPA``. An association caps each ``(user, account)`` pair on its
   own, so its per-user caps and its ``MaxTRESPJ`` ride on each ``User=`` line
-  instead. ``MaxTRESPJ`` bounds one job; ``MaxTRESPU``, or ``MaxTRES`` on an
-  association ``User=`` line, bounds that user's total. ``MaxSubmitJobsPA`` and
+  instead. ``MaxTRESPJ`` bounds one job and ``MaxTRESPU`` bounds a user's total
+  within the QOS. An association carries no per-user TRES cap, so ``MaxTRES`` on
+  a ``User=`` line always reads ``N``; a cap on one user across accounts is a
+  :ref:`partition QOS <partition-qos>`. ``MaxSubmitJobsPA`` and
   ``GrpWall`` are QOS-only and never appear in association records.
 * ``Grp*`` figures are the whole scope's, summed across every user, and stay on
   the scope line. ``GrpWall`` is the QOS's wall-clock budget beside the spend
@@ -1003,8 +1170,9 @@ and accounts they take part in, and only their own ``User=`` lines; a ``users=``
 selector is replaced with their own name. ``sshare`` omits other users'
 rows and leaves account totals and shares of the total blank. ``sreport``
 utilization fills in only your own usage and fairshare and leaves the other
-cells blank. ``sprio`` and ``sreport job`` sizes follow
-``"jobs"`` instead. ``Grp*`` totals on the scope line
+cells blank. ``sreport preemptions`` shows only your own rows and the accounts
+you coordinate when either ``"jobs"`` or ``"usage"`` is private. ``sprio`` and
+``sreport job`` sizes follow ``"jobs"`` instead. ``Grp*`` totals on the scope line
 still include every user's jobs. Operators and Administrators are exempt.
 
 Cluster Metrics — ``/metrics``
@@ -1050,8 +1218,8 @@ Endpoints
      - Planned
      - Route exists but currently returns an empty body.
    * - ``/metrics/scheduler``
-     - Planned
-     - Route exists but currently returns an empty body.
+     - Live
+     - Scheduler cycle statistics and preemption outcomes.
    * - ``/metrics/k8s``
      - Live
      - Spur-managed k0s cluster lifecycle and per-node health (``spur_k8s_*``).
@@ -1086,6 +1254,152 @@ All gauges. ``<state>`` expands to one metric per job state: ``pending``,
    * - ``spur_jobs_gpus_alloc``
      - GPUs allocated to running/completing jobs.
 
+Preemption outcomes — ``/metrics/scheduler``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a pending job (the requester) preempts running jobs (the victims), Spur
+records whether the launch of the requester used the capacity each victim released.
+Counts describe **victim runs**, not nodes: preempting the same job on two runs
+counts twice. Suspension and idle-fill reclaim without an owner-directed handoff
+are excluded. A grace warning alone does not count; the first released slice
+opens one observation for that victim run.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 48 12 40
+
+   * - Metric
+     - Type
+     - Meaning
+   * - ``spur_scheduler_preemptions_used_total``
+     - Counter
+     - Victim runs with matching released capacity in a confirmed requesting launch.
+   * - ``spur_scheduler_preemptions_unused_total{reason,initiator}``
+     - Counter
+     - Victim runs closed without confirmed use by the requesting launch.
+   * - ``spur_scheduler_preemptions_open``
+     - Gauge
+     - Victim runs that released capacity but whose requesting launch outcome is unresolved.
+   * - ``spur_scheduler_preemption_exports_pending``
+     - Gauge
+     - Finished jobs past retention kept in the controller until their counts reach accounting.
+   * - ``spur_scheduler_preemption_export_oldest_seconds``
+     - Gauge
+     - Age of the oldest of those jobs, from its end time.
+
+For example, if a requester preempts A on n1 and B on n2, then launches only
+using B's capacity, used increases by one and unused by one. Partial reports
+and replay do not count a victim run again. A successful launch followed by a
+later application failure remains used. A failed release is a launch failure,
+even if the controller already recorded the job as Running. Native interactive
+allocations count as launched once allocation registration and activation succeed.
+
+``reason`` has four values:
+
+* ``started_elsewhere``: the launch succeeded without matching released capacity.
+* ``launch_failed``: a reserved requesting launch was rejected, held, backed off,
+  lost its nodes, or was not released.
+* ``cancelled``: cancellation ended the request before use.
+* ``ended_other``: another end or a superseding attempt closed the request,
+  including an outcome that could not be confirmed after controller failure.
+
+``initiator`` is ``user``, ``admin``, ``system``, or ``unknown``. Cancellation
+uses the authenticated cancellation provenance. Scheduler placement and launch
+failures use ``system``. Missing provenance stays ``unknown``. The label records
+the observed operation, not an inferred root cause: a launch rejection caused
+by user-supplied input still has a system launch-failure verdict. The
+``ended_other`` / ``unknown`` bucket is uncertainty, not proof of resource loss.
+No username, job ID, or node name is a Prometheus label.
+
+The counts are also available from:
+
+* ``sdiag``: cluster totals, unused counts by cause, and, when finished jobs past
+  retention are waiting for export, how many and the oldest one's age.
+* ``scontrol show job``: ``PreemptionsUsed``, ``PreemptionsUnused``, and
+  ``PreemptionsOpen`` on the requesting job, plus ``UnusedPreemptionCauses`` as
+  comma-separated ``reason/initiator:count`` pairs. Printed only when a count is
+  nonzero.
+* REST job responses: the same counts and causes in ``preemption_usage``.
+* ``sreport preemptions``: lifetime totals per requesting user and account
+  (see below).
+
+A device-backed victim counts as used only when the requester received the same
+node-local devices; using CPU on the same GPU node is not enough. CPU and memory
+have no identity, so they are matched against a capacity budget. Both are
+approximations: they do not prove a preemption was necessary or measure lost
+GPU-hours. One victim using any matching capacity counts once.
+
+If the requesting launch fails before it reserves nodes, the observation stays
+open so a retry can still use the capacity. If the requester gives up a
+reservation before it starts (a backoff, a hold, or a node going down), the
+observation closes as ``launch_failed`` and a later retry does not count as use.
+A launch result that was not recorded before a controller restart closes as
+``ended_other`` / ``unknown`` once the new leader's dispatch grace expires (twice
+the dispatch timeout; never, if that timeout is disabled). This records
+uncertainty, not a launch failure.
+
+Cluster totals and per-job counts survive controller restart and are not
+cleared by ``sdiag --reset``.
+
+Lifetime user/account reporting
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``sreport preemptions`` needs PostgreSQL accounting:
+
+.. code-block:: console
+
+   sreport preemptions
+   sreport preemptions --user alice --parsable
+   sreport preemptions --account research --limit 25
+   sreport preemptions --account research --by-cause
+   sreport preemptions --account research --limit 25 --page-token '<token>'
+
+Rows show ``User``, ``Account``, ``Used``, ``Unused``, and ``Open``. Each row is a
+requesting user/account pair; a user's rows across accounts add to that user's
+total. A complete account report requires every page for that account. The CLI
+prints the next-page token on standard error when another page exists. The
+default page contains at most 100 rows; ``--limit`` accepts 1 through 1000.
+``--start`` and ``--end`` are rejected because these are lifetime totals rather
+than event-time reports. Pages are read in user/account order, not from a frozen
+snapshot: counts can change between pages, and a pair added before the current
+position during paging is not shown.
+
+Add ``--by-cause`` to show only nonzero unused counts, with one row per requesting
+user/account, reason, and initiator. These use the same values as the scheduler
+metrics and count victim runs, not nodes. For example:
+
+.. code-block:: text
+
+   $ sreport preemptions --by-cause
+   User                 Account              Reason               Initiator          Unused
+   alice                research             cancelled            user                    2
+   alice                research             launch_failed        system                  1
+
+With ``--parsable --by-cause``, the columns are
+``User|Account|Reason|Initiator|Unused``. For example:
+
+.. code-block:: text
+
+   $ sreport preemptions --parsable --noheader --by-cause --user alice
+   alice|research|cancelled|user|2
+   alice|research|launch_failed|system|1
+
+Cause counts add up to the pair's ``Unused`` total in the default report. Pairs
+with no unused counts have no rows in the cause report. Pagination still counts
+user/account pairs and keeps their causes together, so a page can have no cause
+rows and still print a next-page token; continue until there is no token.
+
+The report applies both ``jobs`` and ``usage`` privacy settings, including
+coordinator visibility (see :ref:`private-data`). A scoped report is not a full
+account or cluster total. Cluster totals in ``sdiag`` and the metrics are
+aggregates with no per-user detail and are not scoped.
+
+Accounting reports lag the live counts, and ``Open`` there is the last exported
+value. :ref:`preemption-outcome-export` describes how counts reach PostgreSQL
+and what happens during an accounting outage.
+
+.. _node-metrics:
+
 Node metrics — ``/metrics/nodes``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1104,6 +1418,19 @@ All gauges. Cluster-wide totals carry no labels; per-node gauges carry a
      - Total number of nodes.
    * - ``spur_nodes_<state>``
      - Number of nodes in each state.
+   * - ``spur_nodes_not_responding``
+     - Number of nodes the leader is not hearing heartbeats from (the ``*`` in
+       ``sinfo``), in any state, so it overlaps the per-state counts. See
+       :ref:`node-liveness`.
+   * - ``spur_nodes_liveness_breaker_tripped``
+     - ``1`` while the leader's last health pass marked no node ``DOWN``
+       because too many nodes went silent at once, otherwise ``0``. See
+       :ref:`node-liveness`.
+   * - ``spur_nodes_silent_answering``
+     - Number of nodes the leader keeps up because their agent answers its
+       liveness probe though their heartbeats do not reach it. Such a node can
+       hold finished jobs as running, so alert if this stays above ``0``. Set
+       only by the leader. See :ref:`node-liveness`.
    * - ``spur_nodes_cpus`` / ``spur_nodes_cpus_alloc``
      - Total and allocated CPUs across all nodes.
    * - ``spur_nodes_memory_bytes`` / ``spur_nodes_memory_alloc_bytes``
@@ -1325,8 +1652,10 @@ so the resources become usable within about 40 seconds.
 **Update a job or node** with ``scontrol update`` and ``Key=Value`` pairs. Job
 updates need ``JobId=`` and accept ``Priority=``, ``TimeLimit=``, ``Partition=``,
 ``Account=``, ``Comment=``, ``QOS=``, and ``ExcNodeList=`` (also spelled
-``ExcludedNodes=``). Node updates need ``NodeName=`` and accept ``State=`` and
-``Reason=``.
+``ExcludedNodes=``). A job's owner can shorten its ``TimeLimit=``, but only an
+operator or administrator can lengthen it. Under the default ``permissive`` auth
+mode, a request with no credential is trusted and can lengthen it. Node updates need
+``NodeName=`` and accept ``State=`` and ``Reason=``.
 
 ``ExcNodeList=`` takes a hostlist expression and replaces the job's excluded
 nodes, the list ``sbatch -x`` sets; an empty or blank value clears it, and an

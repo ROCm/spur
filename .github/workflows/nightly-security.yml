@@ -29,6 +29,7 @@ jobs:
       scan_mode: all
       report_formats: sarif
       bandit_config_path: .github/scan_tools_configs/bandit.yml
+      codeql_config_path: .github/scan_tools_configs/codeql.yml
       gitleaks_config_path: .github/scan_tools_configs/gitleaks.toml
       trivy_config_path: .github/scan_tools_configs/trivy.yml
       zizmor_config_path: .github/scan_tools_configs/zizmor.yml
@@ -67,7 +68,7 @@ jobs:
 
       - name: Upload SARIF to GitHub Security
         if: always() && steps.scan.outcome != 'skipped'
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           sarif_file: trivy-nightly.sarif
           category: trivy-nightly

@@ -31,17 +31,24 @@ use spur_spank::{SpankContext, SpankHandle, SpankHook, SpankHost};
 use spur_core::config::{CgroupConfig, HooksConfig, MpiConfig};
 use spur_core::gpu_binding::BindingCheck;
 use spur_core::mpi::{resolve_step_mpi, PmixLaunchPlan, MPI_MPIRUN, MPI_NONE, MPI_PMIX};
+use spur_core::native_exec::resolve_cgroup_budget;
+use spur_core::script_placement::ResolvedPlacement;
 use spur_core::spur_env::SpurEnv;
 use spur_core::task_launch::{
-    batch_companion_hold_script, batch_launch, batch_script_uses_step_launch,
-    build_mpi_mpirun_wrapper, build_multi_task_pmix_wrapper, build_multi_task_wrapper,
-    build_step_task_plan, slurm_tasks_per_node_str, use_multi_task_launch, BatchLaunch,
+    batch_companion_hold_script, batch_launch, build_mpi_mpirun_wrapper,
+    build_multi_task_pmix_wrapper, build_multi_task_wrapper, build_step_task_plan,
+    slurm_tasks_per_node_str, use_multi_task_launch, BatchLaunch,
 };
 use spur_devices::DeviceRegistry;
 
 use crate::executor;
+use crate::launch_record::{LaunchPhase, LaunchRecord, LaunchRecords};
 use crate::mpi_plugin::{self, MpiPluginHost, PmixLaunchGuard};
 use crate::reporter::NodeReporter;
+
+fn gpu_selection(gpu_ids: &[u64]) -> spur_devices::DeviceSelection {
+    spur_devices::DeviceSelection::from([("gpu".to_string(), gpu_ids.to_vec())])
+}
 
 /// Apply GPU-deny sentinels to a job env when no GPUs were allocated.
 ///
@@ -288,6 +295,7 @@ async fn launch_stepd(
     descriptor.cred_kid = launch_spec.cred_kid.clone();
     descriptor.cred_digest = launch_spec.cred_digest.clone();
     descriptor.pty_step_id = launch_spec.pty_step_id;
+    descriptor.record_job_container(&launch_spec);
     let namespaces = launch_namespaces(config, nix::unistd::geteuid().is_root());
     descriptor.has_pid_namespace = namespaces.pid;
     descriptor.has_user_namespace = namespaces.user;
@@ -520,6 +528,44 @@ fn launch_step_id(pty: bool) -> spur_core::step::StepId {
     }
 }
 
+/// The placement a launch names. A controller that predates the field leaves it
+/// empty, and then the script decides, as it always has.
+fn launch_placement(requested: &str, script: &str) -> Result<ResolvedPlacement, Status> {
+    if requested.is_empty() {
+        return Ok(ResolvedPlacement::scanned(Some(script)));
+    }
+    requested.parse().map_err(Status::invalid_argument)
+}
+
+/// Whether this node only holds its slice while the batch host runs the script.
+fn holds_for_batch_host(placement: ResolvedPlacement, task_offset: u32, task_fanout: bool) -> bool {
+    placement == ResolvedPlacement::BatchHost && task_offset > 0 && !task_fanout
+}
+
+/// The files a batch launch's stdio opens.
+struct BatchStdio {
+    stdout: String,
+    stderr: String,
+    stdin: String,
+}
+
+/// A holder runs no user code, so it leaves the job's files alone: on shared
+/// storage, opening them would truncate what the batch host has written.
+fn batch_stdio(spec: &JobSpec, allocation_holder: bool) -> BatchStdio {
+    if allocation_holder {
+        return BatchStdio {
+            stdout: "/dev/null".into(),
+            stderr: "/dev/null".into(),
+            stdin: String::new(),
+        };
+    }
+    BatchStdio {
+        stdout: spec.stdout_path.clone(),
+        stderr: spec.stderr_path.clone(),
+        stdin: spec.stdin_path.clone(),
+    }
+}
+
 fn execution_status(err: spur_core::native_cred::CredentialError) -> Status {
     use spur_core::native_cred::CredentialStatusCode;
     match err.status_code() {
@@ -631,7 +677,7 @@ fn replayable_allocations(
 /// index, not a current stable_id) is left untranslated; not a supported upgrade.
 pub fn translate_legacy_gpu_ids(
     recorded: &[u64],
-    current_gpus: &[spur_core::resource::GpuResource],
+    current_gpus: &[spur_core::device::Device],
 ) -> Option<Vec<u64>> {
     if recorded.is_empty() {
         return None;
@@ -688,7 +734,7 @@ pub fn may_record_positional_gpu_ids(resources: &crate::stepd::StepdJobResources
 /// The gpu ids adopted sessions hold, as replay puts them back on the ledger.
 pub fn startup_held_gpu_ids(
     descriptors: &[crate::stepd::StepdDescriptor],
-    current_gpus: &[spur_core::resource::GpuResource],
+    current_gpus: &[spur_core::device::Device],
 ) -> std::collections::HashSet<u64> {
     descriptors
         .iter()
@@ -820,16 +866,25 @@ fn follow_ledger_renames(
     rename_descriptor_gpu_ids(state_dir, renamed);
 }
 
-/// A descriptor with no recorded cores — a step, or one written before they
-/// were persisted; the lowest free cores keep occupancy right if not identity.
-fn fallback_cpu_ids(allocation: &NodeAllocation, cpus: u32) -> Vec<u32> {
-    allocation
-        .cpu_ids()
-        .iter()
-        .copied()
-        .filter(|&cpu| !allocation.is_allocated(cpu))
-        .take(cpus as usize)
-        .collect()
+/// What a surviving job's own cgroup says about the CPUs it runs on.
+enum LiveCpus {
+    Running(Vec<u32>),
+    /// No cgroup: the job did not survive, so there is nothing to place.
+    Gone,
+    /// The cgroup is there but its cpuset cannot be read.
+    Unknown,
+}
+
+fn read_live_cpus(cgroup_root: &std::path::Path, job_id: u32, run_attempt: u32) -> LiveCpus {
+    let job = crate::executor::cgroup_path_for(cgroup_root, job_id, run_attempt);
+    if !job.is_dir() {
+        return LiveCpus::Gone;
+    }
+    std::fs::read_to_string(job.join("cpuset.cpus.effective"))
+        .ok()
+        .and_then(|list| spur_core::cpu_topology::parse_cpu_list(list.trim()).ok())
+        .filter(|cpus| !cpus.is_empty())
+        .map_or(LiveCpus::Unknown, LiveCpus::Running)
 }
 
 /// Every supervisor a job currently holds. Job-level operations (signal,
@@ -1225,6 +1280,7 @@ pub struct TrackedJob {
     has_pid_namespace: bool,
     has_user_namespace: bool,
     has_mount_namespace: bool,
+    container: crate::job_entry::JobContainer,
     _pty_master: Option<std::os::fd::OwnedFd>,
     work_dir: String,
     uid: u32,
@@ -1236,6 +1292,9 @@ pub struct TrackedJob {
     gpu_devices: Vec<u64>,
     cpus: u32,
     memory_mb: u64,
+    /// The node's schedulable memory, for a typed step's ceiling check when
+    /// `memory_mb` is 0; 0 = unknown (e.g. recovered after a restart).
+    memory_ceiling_mb: u64,
     nodelist: String,
     mpi: String,
     /// Run epoch; echoed on completion and guards the grace-period SIGKILL.
@@ -1351,13 +1410,20 @@ async fn run_completion_hooks_and_report(
                 cpus: c.cpus,
                 memory_mb: c.memory_mb,
             };
-            if let Err(e) = spur_core::hooks::run_hook(epilog_script, &ctx).await {
+            if let Err(e) = spur_core::hooks::run_hook_bounded(
+                epilog_script,
+                &ctx,
+                hooks.epilog_timeout(),
+                |_, _| {},
+            )
+            .await
+            {
                 error!(
                     job_id = c.job_id,
                     error = %e,
                     "epilog hook failed — requesting node drain"
                 );
-                drain_jobs.insert(c.job_id, "epilog script failed".into());
+                drain_jobs.insert(c.job_id, EPILOG_FAILED_DRAIN_REASON.into());
             }
         }
     }
@@ -1577,12 +1643,12 @@ async fn wait_for_stepd_release(
 }
 
 /// Backstop for a supervisor that's alive but wedged (frozen, deadlocked, or
-/// stuck in a hung hook) rather than exited — `stepd_liveness` reads a
+/// stuck in an unbounded hook) rather than exited — `stepd_liveness` reads a
 /// wedged process identically to a healthy one, so nothing gated on it ever
 /// fires here. Comfortably above the existing escalation stack (this
 /// function's own 3s bound, the cancel's kill wait, the 10s stepd-request
 /// timeout), so it never fires during ordinary resolution.
-const STEPD_FORCE_RECLAIM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const STEPD_FORCE_RECLAIM_TIMEOUT: std::time::Duration = crate::teardown_lease::LEASE_SLACK;
 
 /// One poll window between kill retries; the ledger only releases once one
 /// of these confirms the stepd is actually gone, never on a bare timeout.
@@ -1649,9 +1715,9 @@ fn force_kill_stepd(descriptor: &crate::stepd::StepdDescriptor) {
 /// Spawned once `wait_for_stepd_release`'s own bound elapses with a still-
 /// live descriptor. Waits out the wall-clock force window (from the
 /// original cancel, not from this spawn) after the kill wait has had its
-/// chance to end the supervisor gracefully, then kills and fences
-/// unconditionally — attempt-scoped the same way the active-fence loop is,
-/// so a redispatch that already superseded this attempt is never touched.
+/// chance to end the supervisor gracefully, then kills and fences it once no
+/// teardown lease defers that — attempt-scoped the same way the active-fence
+/// loop is, so a redispatch that already superseded this attempt is never touched.
 fn spawn_wedged_stepd_force_reclaim(
     job_id: u32,
     run_attempt: u32,
@@ -1659,8 +1725,8 @@ fn spawn_wedged_stepd_force_reclaim(
     kill_wait: std::time::Duration,
     context: CompletionListenerContext,
 ) {
-    let force_deadline =
-        active_fence_deadline - CANCEL_REAP_TIMEOUT + kill_wait + force_reclaim_timeout();
+    let force_window = force_reclaim_timeout();
+    let force_deadline = active_fence_deadline - CANCEL_REAP_TIMEOUT + kill_wait + force_window;
     tokio::spawn(async move {
         tokio::time::sleep_until(force_deadline).await;
         // `running` and `stepds` are locked in separate statements, never
@@ -1688,18 +1754,24 @@ fn spawn_wedged_stepd_force_reclaim(
             {
                 continue;
             }
-            warn!(
-                job_id,
-                run_attempt,
-                pid = descriptor.pid,
-                window_secs = force_reclaim_timeout().as_secs(),
-                "stepd still alive past the force-reclaim window; force-reclaiming"
-            );
             // Spawned per descriptor: a sibling step that never confirms dead
             // must not stall fencing of this one, or one wedged step
             // withholds every other step's resources too.
             let context = context.clone();
+            let finish_grace = force_window;
             tokio::spawn(async move {
+                if !await_lease_expiry(&context, &descriptor, job_id, run_attempt, finish_grace)
+                    .await
+                {
+                    return;
+                }
+                warn!(
+                    job_id,
+                    run_attempt,
+                    pid = descriptor.pid,
+                    window_secs = finish_grace.as_secs(),
+                    "stepd still alive past the force-reclaim window; force-reclaiming"
+                );
                 // Never release on an unconfirmed kill — the workload may
                 // still hold its CPUs/GPUs. Retry instead of giving up; a
                 // fresh liveness check before each kill avoids a reused pid.
@@ -1734,31 +1806,121 @@ fn spawn_wedged_stepd_force_reclaim(
     });
 }
 
-/// Enforced per-node budget: the controller's allocation wins, the spec is the
-/// fallback (every task on this node, and `--mem-per-cpu` when `--mem` is unset).
-fn resolve_cgroup_budget(
-    alloc: Option<&ResourceAllocations>,
-    spec: &JobSpec,
-    tasks_per_node: u32,
-) -> (u32, u64) {
-    let (alloc_cpus, alloc_mem_mb) = alloc.map(|a| (a.cpus, a.memory_mb)).unwrap_or((0, 0));
-    // Saturating: the spec is caller-supplied, and a wrapped product would set
-    // limits from a budget bearing no relation to what the job asked for.
-    let cpus = if alloc_cpus > 0 {
-        alloc_cpus
-    } else {
-        tasks_per_node
-            .max(1)
-            .saturating_mul(spec.cpus_per_task.max(1))
-    };
-    let memory_mb = if alloc_mem_mb > 0 {
-        alloc_mem_mb
-    } else if spec.memory_per_node_mb > 0 {
-        spec.memory_per_node_mb
-    } else {
-        spec.memory_per_cpu_mb.saturating_mul(cpus as u64)
-    };
-    (cpus, memory_mb)
+/// How often a deferred reclaim re-reads the supervisor's lease and liveness.
+const LEASE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Defers the force-reclaim while the supervisor holds a teardown lease, and
+/// briefly after it drops one, never past [`crate::teardown_lease::longest_hold`].
+/// `false`: the supervisor finished, died, or was superseded meanwhile.
+async fn await_lease_expiry(
+    context: &CompletionListenerContext,
+    descriptor: &crate::stepd::StepdDescriptor,
+    job_id: u32,
+    run_attempt: u32,
+    finish_grace: std::time::Duration,
+) -> bool {
+    use crate::teardown_lease::{reclaim_decision, ReclaimDecision};
+
+    let longest_hold = crate::teardown_lease::longest_hold(std::time::Duration::from_secs(
+        descriptor.cleanup_timeout_secs.into(),
+    ));
+    let hold_deadline = tokio::time::Instant::now() + longest_hold;
+    let mut announced = false;
+    let mut deferred = false;
+    let mut finish_deadline: Option<tokio::time::Instant> = None;
+    let mut unreadable_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let until_hold_deadline =
+            hold_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if until_hold_deadline.is_zero() {
+            warn!(
+                job_id,
+                run_attempt,
+                longest_hold_secs = longest_hold.as_secs(),
+                "stepd's teardown lease outlasted the longest any teardown can take; reclaiming"
+            );
+            return true;
+        }
+        let read =
+            context
+                .stepds_store
+                .unfinished_teardown_lease(job_id, run_attempt, descriptor.step_id);
+        // An unreadable clock reads as past every deadline: the reclaim is the
+        // pre-lease behavior, not a hold with no end.
+        let now = crate::teardown_lease::boot_ms().unwrap_or(u64::MAX);
+        let hold = match read {
+            Err(error) => {
+                if unreadable_deadline.is_none() {
+                    warn!(job_id, run_attempt, %error, "cannot read the stepd's teardown lease; retrying");
+                }
+                let deadline = *unreadable_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + finish_grace);
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return true;
+                }
+                left.min(LEASE_POLL_INTERVAL)
+            }
+            Ok(lease) => {
+                unreadable_deadline = None;
+                match reclaim_decision(lease.as_ref(), now) {
+                    ReclaimDecision::Defer(remaining) => {
+                        deferred = true;
+                        // A lease that comes back (a failed read, then a good one)
+                        // is still the bounded phase, not a supervisor that finished.
+                        finish_deadline = None;
+                        if !announced {
+                            announced = true;
+                            info!(
+                                job_id,
+                                run_attempt,
+                                phase = ?lease.as_ref().map(|lease| lease.phase),
+                                remaining_secs = remaining.as_secs(),
+                                "stepd holds a teardown lease; deferring force-reclaim until it finishes or lapses"
+                            );
+                        }
+                        remaining.min(LEASE_POLL_INTERVAL)
+                    }
+                    // The ledger hides the lease once the epilog outcome is recorded,
+                    // which is before the supervisor has reported it.
+                    ReclaimDecision::Reclaim if deferred && lease.is_none() => {
+                        let deadline = *finish_deadline.get_or_insert_with(|| {
+                            info!(
+                                job_id,
+                                run_attempt,
+                                "stepd dropped its teardown lease; waiting for it to report before reclaiming"
+                            );
+                            tokio::time::Instant::now() + finish_grace
+                        });
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if left.is_zero() {
+                            return true;
+                        }
+                        left.min(LEASE_POLL_INTERVAL)
+                    }
+                    ReclaimDecision::Reclaim => return true,
+                }
+            }
+        };
+        tokio::time::sleep(hold.min(until_hold_deadline)).await;
+
+        let tracked = context
+            .running
+            .lock()
+            .await
+            .get(&job_id)
+            .is_some_and(|tracked| tracked.run_attempt == run_attempt);
+        if !tracked {
+            return false;
+        }
+        match crate::stepd::stepd_liveness(descriptor) {
+            Ok(crate::stepd::StepdLiveness::Stale) => {
+                fence_dead_stepd(context, descriptor.clone()).await;
+                return false;
+            }
+            Ok(crate::stepd::StepdLiveness::Live) | Err(_) => {}
+        }
+    }
 }
 
 /// What to do with an allocation once its cgroup setup has been attempted.
@@ -2106,6 +2268,10 @@ fn tracked_from_session(descriptor: &crate::stepd::StepdDescriptor, owns_job: bo
         has_pid_namespace: descriptor.has_pid_namespace,
         has_user_namespace: descriptor.has_user_namespace,
         has_mount_namespace: descriptor.has_mount_namespace,
+        container: crate::job_entry::JobContainer::recorded(
+            owns_job && descriptor.container_rootfs_mode.is_some(),
+            &descriptor.container_image,
+        ),
         _pty_master: None,
         work_dir: descriptor.work_dir.clone(),
         uid: descriptor.uid,
@@ -2115,6 +2281,7 @@ fn tracked_from_session(descriptor: &crate::stepd::StepdDescriptor, owns_job: bo
         gpu_devices: descriptor.resources.gpu_devices.clone(),
         cpus: descriptor.resources.cpus,
         memory_mb: descriptor.resources.memory_mb,
+        memory_ceiling_mb: descriptor.resources.memory_ceiling_mb,
         nodelist: descriptor.resources.nodelist.clone(),
         mpi: descriptor.resources.mpi.clone(),
         run_attempt: descriptor.run_attempt,
@@ -2277,9 +2444,10 @@ pub(crate) fn monitor_recovered_stepds(
                         signal: completion.signal,
                         run_attempt: completion.run_attempt,
                         reporting_node: &hostname,
-                        drain: completion.epilog_failed.then_some(&DrainRequest {
-                            reason: "epilog script failed".into(),
-                        }),
+                        drain: completion
+                            .epilog_failed
+                            .then(|| drain_for(EPILOG_FAILED_DRAIN_REASON))
+                            .as_ref(),
                         step_id: Some(completion.step_id),
                         node_token: reporter.node_token(),
                         pty_step_id: completion.pty_step_id,
@@ -2323,6 +2491,19 @@ const WORKLOAD_DEATH_POLLS: u32 = 20;
 const WORKLOAD_DEATH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 const WORKLOAD_PID_POLLS: u32 = 40;
 const WORKLOAD_PID_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+/// The controller marks a job Running before StartJob releases its batch
+/// workload, and gives that release up to 5s; an entry into the job waits as long.
+const BATCH_RELEASE_POLLS: u32 = 100;
+const BATCH_RELEASE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What the job's batch supervisor says about its workload.
+enum BatchWorkload {
+    Live(crate::stepd::StepdSnapshot),
+    /// Still held at the launch gate after every poll.
+    Gated,
+    /// No batch supervisor, an unreadable one, or a workload that has exited.
+    Unknown,
+}
 
 /// A supervisor that dies before pushing completion leaves no other record, so
 /// its tracked pid and start ticks are re-checked on this interval.
@@ -2515,6 +2696,43 @@ async fn report_runtime_completion(
     true
 }
 
+const EPILOG_FAILED_DRAIN_REASON: &str = "epilog script failed";
+const TEARDOWN_INTERRUPTED_DRAIN_REASON: &str =
+    "job teardown did not complete before its supervisor was lost";
+
+fn drain_for(reason: &str) -> DrainRequest {
+    DrainRequest {
+        reason: reason.into(),
+    }
+}
+
+/// The drain a lost supervisor's completion carries, every time it is
+/// reported. A ledger that cannot be settled drains too: nothing then shows
+/// the node epilog, which readies the node for its next job, ever finished.
+fn settle_lost_teardown(
+    store: &crate::stepd::StepdStore,
+    descriptor: &crate::stepd::StepdDescriptor,
+) -> Option<DrainRequest> {
+    let (job_id, run_attempt) = (descriptor.job_id, descriptor.run_attempt);
+    let outcome = store
+        .settle_interrupted_teardown(descriptor)
+        .and_then(|_| store.epilog_outcome(job_id, run_attempt, descriptor.step_id));
+    match outcome {
+        Ok(None | Some(crate::stepd::EpilogOutcome::Succeeded)) => None,
+        Ok(Some(crate::stepd::EpilogOutcome::ScriptFailed)) => {
+            Some(drain_for(EPILOG_FAILED_DRAIN_REASON))
+        }
+        Ok(Some(crate::stepd::EpilogOutcome::SupervisorLost)) => {
+            Some(drain_for(TEARDOWN_INTERRUPTED_DRAIN_REASON))
+        }
+        Err(error) => {
+            warn!(job_id, run_attempt, %error,
+                "cannot settle the teardown a lost stepd left; draining its node");
+            Some(drain_for(TEARDOWN_INTERRUPTED_DRAIN_REASON))
+        }
+    }
+}
+
 async fn fence_dead_stepd(
     context: &CompletionListenerContext,
     descriptor: crate::stepd::StepdDescriptor,
@@ -2563,13 +2781,16 @@ async fn fence_dead_stepd(
             warn!(job_id = descriptor.job_id, run_attempt = descriptor.run_attempt, %reason,
                 "stepd recorded why its launch failed before dying");
         }
-        if let Err(error) =
-            obligations.append(&crate::stepd::StepdObligation::ExitObserved { exit_code, signal })
-        {
+        if let Err(error) = obligations.append(&crate::stepd::StepdObligation::ExitObserved {
+            exit_code,
+            signal,
+            synthesized: true,
+        }) {
             warn!(job_id = descriptor.job_id, run_attempt = descriptor.run_attempt, %error,
                 "failed to record synthetic exit for a dead stepd");
         }
     }
+    let epilog_drain = settle_lost_teardown(store, &descriptor);
     release_stepd_tracking(running, allocation, stepds, &descriptor, "stepd crash").await;
     // The supervisor cannot be recovered, but its death still has to reach the
     // controller: unreported, the job holds its allocation in Running forever.
@@ -2582,7 +2803,7 @@ async fn fence_dead_stepd(
             signal,
             run_attempt: descriptor.run_attempt,
             reporting_node: hostname,
-            drain: None,
+            drain: epilog_drain.as_ref(),
             step_id: Some(descriptor.step_id),
             node_token: reporter.node_token(),
             pty_step_id: descriptor.pty_step_id,
@@ -2740,9 +2961,9 @@ async fn handle_completion_notification(
                     signal,
                     run_attempt,
                     reporting_node: &context.hostname,
-                    drain: epilog_failed.then_some(&DrainRequest {
-                        reason: "epilog script failed".into(),
-                    }),
+                    drain: epilog_failed
+                        .then(|| drain_for(EPILOG_FAILED_DRAIN_REASON))
+                        .as_ref(),
                     step_id: Some(step_id),
                     node_token: context.reporter.node_token(),
                     pty_step_id: descriptor.pty_step_id,
@@ -2828,6 +3049,19 @@ async fn replay_runtime_completions(
 ) -> anyhow::Result<Vec<crate::stepd::PendingStepdCompletion>> {
     let mut reconciled = Vec::new();
     for completion in store.discover_unacknowledged_completions()? {
+        // Replay reaches a dead supervisor before the liveness watchdog does,
+        // so it must settle that supervisor's teardown itself.
+        let session = store.session_dir(
+            completion.job_id,
+            completion.run_attempt,
+            completion.step_id,
+        );
+        let drain = match store.load_descriptor(&session) {
+            Ok(descriptor) => settle_lost_teardown(store, &descriptor),
+            Err(_) => completion
+                .epilog_failed
+                .then(|| drain_for(EPILOG_FAILED_DRAIN_REASON)),
+        };
         if report_runtime_completion(
             store,
             controller_addr,
@@ -2837,9 +3071,7 @@ async fn replay_runtime_completions(
                 signal: completion.signal,
                 run_attempt: completion.run_attempt,
                 reporting_node,
-                drain: completion.epilog_failed.then_some(&DrainRequest {
-                    reason: "epilog script failed".into(),
-                }),
+                drain: drain.as_ref(),
                 step_id: Some(completion.step_id),
                 node_token: node_token.to_string(),
                 pty_step_id: completion.pty_step_id,
@@ -2902,7 +3134,14 @@ async fn quarantine_expired_cleanup(
             continue;
         }
         if !record.quarantine_acknowledged {
-            if !report_node_quarantine(controller_addr, reporting_node, node_token).await {
+            if !report_node_quarantine(
+                controller_addr,
+                reporting_node,
+                node_token,
+                crate::cgroup_cleanup::DRAIN_REASON,
+            )
+            .await
+            {
                 break;
             }
             cleanup.acknowledge_quarantine(&record)?;
@@ -2944,6 +3183,7 @@ async fn report_orphan_cleanup_completion(
                     .append(&crate::stepd::StepdObligation::ExitObserved {
                         exit_code: exit.0,
                         signal: exit.1,
+                        synthesized: true,
                     })?;
                 exit
             }
@@ -2981,6 +3221,7 @@ async fn report_node_quarantine(
     controller_addr: &str,
     reporting_node: &str,
     node_token: &str,
+    drain_reason: &str,
 ) -> bool {
     let result = retry_controller_rpc(|_| async {
         let channel = spur_client::connect_channel(controller_addr)
@@ -2995,7 +3236,7 @@ async fn report_node_quarantine(
                 state: spur_core::job::JobState::Completed.to_proto_i32(),
                 reporting_node: reporting_node.to_owned(),
                 drain_node: true,
-                drain_reason: crate::cgroup_cleanup::DRAIN_REASON.into(),
+                drain_reason: drain_reason.to_owned(),
                 node_token: node_token.to_owned(),
                 ..Default::default()
             })
@@ -3004,7 +3245,7 @@ async fn report_node_quarantine(
     })
     .await;
     if let Err(error) = &result {
-        warn!(%error, "could not confirm node quarantine for pending cleanup");
+        warn!(%error, drain_reason, "could not confirm node quarantine");
     }
     result.is_ok()
 }
@@ -3152,6 +3393,7 @@ fn cancelled_step_response() -> RunCommandResponse {
         exit_code: 128 + nix::sys::signal::Signal::SIGTERM as i32,
         stdout: String::new(),
         stderr: "step cancelled".into(),
+        oom_killed: false,
     }
 }
 
@@ -3212,63 +3454,52 @@ async fn kill_step_process_group(child: &mut tokio::process::Child) {
 }
 
 #[cfg(test)]
-mod budget_tests {
-    use super::resolve_cgroup_budget;
-    // Explicit path: `spur_core::resource::ResourceAllocations` is a different
-    // type with the same name, and the module glob-imports the proto one.
-    use spur_proto::proto::{JobSpec, ResourceAllocations};
+mod oom_tests {
+    use spur_core::job::OOM_SIGNAL_FLAG;
 
-    fn spec(cpus_per_task: u32, mem_node: u64, mem_per_cpu: u64) -> JobSpec {
-        JobSpec {
-            cpus_per_task,
-            memory_per_node_mb: mem_node,
-            memory_per_cpu_mb: mem_per_cpu,
-            ..Default::default()
-        }
-    }
-
+    // A child the supervisor sees OOM-killed via its cgroup, but which then
+    // exits on its own (no real signal), carries only the flag: `signal ==
+    // OOM_SIGNAL_FLAG`. `step_reply` must still report the real exit code.
     #[test]
-    fn allocation_wins_when_present() {
-        // Spec asks 2 cpus / 1024 MB per task; the node allocation grants 8/32G.
-        let alloc = ResourceAllocations {
-            cpus: 8,
-            memory_mb: 32_768,
-            ..Default::default()
-        };
+    fn step_reply_decodes_a_flag_only_oom_kill_with_the_real_exit_code() {
+        use crate::step_completion::StepOutcome;
         assert_eq!(
-            resolve_cgroup_budget(Some(&alloc), &spec(2, 1024, 0), 4),
-            (8, 32_768)
+            super::step_reply(StepOutcome {
+                exit_code: 3,
+                signal: OOM_SIGNAL_FLAG,
+            }),
+            (3, true),
         );
     }
 
     #[test]
-    fn spec_fallback_counts_every_task_on_the_node() {
-        // The G1 undercount: 4 tasks x 2 cpus is 8 cores, not 2.
-        assert_eq!(resolve_cgroup_budget(None, &spec(2, 1024, 0), 4), (8, 1024));
+    fn step_reply_keeps_deciding_real_signal_deaths_the_same_way() {
+        use crate::step_completion::StepOutcome;
+        assert_eq!(
+            super::step_reply(StepOutcome {
+                exit_code: 0,
+                signal: 9,
+            }),
+            (137, false),
+            "a plain SIGKILL"
+        );
+        assert_eq!(
+            super::step_reply(StepOutcome {
+                exit_code: 0,
+                signal: OOM_SIGNAL_FLAG | 9,
+            }),
+            (137, true),
+            "SIGKILL plus the OOM flag"
+        );
     }
 
-    #[test]
-    fn spec_fallback_honors_mem_per_cpu() {
-        // --mem-per-cpu=512 with 8 cores on this node.
-        assert_eq!(resolve_cgroup_budget(None, &spec(2, 0, 512), 4), (8, 4096));
-    }
-
-    #[test]
-    fn an_absurd_spec_saturates_instead_of_wrapping() {
-        // A spec reaches the agent unvalidated, and a wrapped product would
-        // hand limits_for a budget unrelated to the request.
-        let (cpus, memory_mb) = resolve_cgroup_budget(None, &spec(100_000, 0, 0), 100_000);
-        assert_eq!(cpus, u32::MAX);
-        assert_eq!(memory_mb, 0, "no memory request stays unbounded");
-
-        let (cpus, memory_mb) = resolve_cgroup_budget(None, &spec(u32::MAX, 0, u64::MAX), 2);
-        assert_eq!(cpus, u32::MAX);
-        assert_eq!(memory_mb, u64::MAX);
-    }
-
-    #[test]
-    fn floors_cpus_at_one() {
-        assert_eq!(resolve_cgroup_budget(None, &spec(0, 0, 0), 0), (1, 0));
+    // The replay path (`await_step` -> `awaited_step_response`) must decode a
+    // flag-only outcome the same way the live path does.
+    #[tokio::test]
+    async fn awaited_step_response_reports_the_real_exit_code_for_a_flag_only_oom_kill() {
+        let response = super::awaited_step_response(1, 1, 3, OOM_SIGNAL_FLAG).await;
+        assert_eq!(response.exit_code, 3);
+        assert!(response.oom_killed);
     }
 }
 
@@ -3546,7 +3777,7 @@ fn interactive_exit_future(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send>> {
     Box::pin(async move {
         match waiter.await {
-            Ok(outcome) => spur_core::process::shell_exit_code(&step_exit_status(outcome)),
+            Ok(outcome) => step_reply(outcome).0,
             Err(_) => 128,
         }
     })
@@ -3577,27 +3808,64 @@ fn settled_outcome_belongs_to_this_invocation(
     last_launched_step_id.is_none_or(|last| last == requested_step_id)
 }
 
-/// What a step's own `--container-image` resolves to once weighed against
-/// whether its parent job already provides one to join.
+/// Where a step runs, once its own `--container-image` is weighed against the
+/// job it belongs to.
 enum StepContainerPlan {
-    /// No image requested, or requested but a live containerized parent takes
-    /// priority — the step joins the parent's namespaces instead.
-    None,
-    /// No containerized parent to join: build a fresh rootfs for this step.
+    /// Inside the job's namespaces.
+    JoinParent,
+    /// On the host, outside any container.
+    Host,
+    /// In a rootfs of its own, outside the job's namespaces.
     Fresh(spur_proto::proto::ContainerSpec),
 }
 
+/// A job that runs in a container has one rootfs for all its steps. A step
+/// naming that same image joins it; one naming another image cannot be
+/// honoured and is refused rather than run in the wrong one. A job whose image
+/// was not recorded accepts any step image and the step joins it. Any other
+/// job, including a batch job whose namespaces are only the isolation a root
+/// agent gives every batch process, lets a step with an image build its own;
+/// a step without one joins the job's namespaces when it has any.
 fn resolve_step_container_plan(
     container: Option<&spur_proto::proto::ContainerSpec>,
-    joins_parent_namespaces: bool,
-) -> StepContainerPlan {
+    parent: &crate::job_entry::JobEntry,
+    job_id: u32,
+    step_id: u32,
+) -> Result<StepContainerPlan, Status> {
+    use crate::job_entry::JobContainer;
+    let enterable = parent.is_enterable();
     let Some(c) = container.filter(|c| !c.image.is_empty()) else {
-        return StepContainerPlan::None;
+        return Ok(if enterable {
+            StepContainerPlan::JoinParent
+        } else {
+            StepContainerPlan::Host
+        });
     };
-    if joins_parent_namespaces {
-        return StepContainerPlan::None;
+    match (&parent.container, enterable) {
+        (JobContainer::Image(job_image), true) => {
+            if crate::container::same_image(job_image, &c.image, parent.uid) {
+                Ok(StepContainerPlan::JoinParent)
+            } else {
+                Err(Status::failed_precondition(format!(
+                    "--container-image {} differs from the image this job runs in ({job_image}), \
+                     and a step of a containerized job cannot use another one; drop the flag to \
+                     run the step in the job's container, or submit the job without \
+                     --container-image to give each step its own",
+                    c.image
+                )))
+            }
+        }
+        (JobContainer::Unrecorded, true) => {
+            warn!(
+                job_id,
+                step_id,
+                image = %c.image,
+                "job container image unknown; step joins the job's container"
+            );
+            Ok(StepContainerPlan::JoinParent)
+        }
+        _ => Ok(StepContainerPlan::Fresh(c.clone())),
     }
-    StepContainerPlan::Fresh(c.clone())
 }
 
 /// Everything needed to resolve an image and stage a fresh rootfs for a
@@ -3621,6 +3889,7 @@ struct ContainerLaunchRequest {
     device_plan: Option<spur_devices::inject::ContainerInjectionPlan>,
     resolve_user: Option<String>,
     rootfs_base: String,
+    auth_socket: bool,
 }
 
 fn build_container_launch(
@@ -3660,9 +3929,16 @@ fn build_container_launch(
             req.username
         },
         home_dir: req.home_dir,
+        withheld_socket: None,
         device_plan: req.device_plan,
     };
-    crate::container::maybe_bind_auth_socket(&mut cfg.mounts, cluster_id, req.uid, allow_root_jobs);
+    crate::container::maybe_bind_auth_socket(
+        &mut cfg,
+        cluster_id,
+        allow_root_jobs,
+        req.auth_socket,
+    )
+    .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
     let image_path =
         crate::container::resolve_image(&req.image, req.resolve_user.as_deref(), Some(req.uid))
@@ -3739,18 +4015,15 @@ fn stage_fresh_container_step(
             device_plan: ctx.device_plan,
             resolve_user: None,
             rootfs_base: ctx.rootfs_base,
+            auth_socket: c.auth_socket,
         },
     )?;
-    // `executor::launch_job`'s container path execs this fixed in-container
-    // path unconditionally for every freshly-containerized step.
-    let container_script = format!("{}/tmp/spur_job_{job_id}.sh", launch.rootfs.display());
-    std::fs::write(&container_script, step_script)
-        .map_err(|e| Status::internal(format!("failed to write container script: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&container_script, std::fs::Permissions::from_mode(0o755));
-    }
+    crate::container::write_entry_script(
+        &launch.rootfs,
+        &format!("spur_job_{job_id}.sh"),
+        step_script,
+    )
+    .map_err(|e| Status::internal(format!("failed to write container script: {e}")))?;
     Ok((launch, rootfs_mode))
 }
 
@@ -3794,12 +4067,13 @@ fn step_scratch_names(node_id: u32, step_id: u32) -> (String, String) {
 /// them and survives independently of the job it is running work for.
 fn supervised_step_script(
     job_entry: &crate::job_entry::JobEntry,
+    joins_parent_namespaces: bool,
     uid: u32,
     gid: u32,
     work_dir: &str,
     command: &[String],
 ) -> Result<String, Status> {
-    if !(job_entry.has_namespaces() && job_entry.pid > 0) {
+    if !joins_parent_namespaces {
         return build_one_shot_command_script(command);
     }
     let priv_drop = crate::privdrop::PrivDrop::resolve_if_needed(uid, gid);
@@ -3834,6 +4108,7 @@ fn supervised_step_script(
 /// step does.
 fn interactive_step_script(
     job_entry: &crate::job_entry::JobEntry,
+    joins_parent_namespaces: bool,
     uid: u32,
     gid: u32,
     argv: &[String],
@@ -3844,7 +4119,14 @@ fn interactive_step_script(
     } else {
         argv
     };
-    supervised_step_script(job_entry, uid, gid, &job_entry.work_dir, command)
+    supervised_step_script(
+        job_entry,
+        joins_parent_namespaces,
+        uid,
+        gid,
+        &job_entry.work_dir,
+        command,
+    )
 }
 
 /// The same shape RunCommand would have returned, output included: a user
@@ -3855,33 +4137,40 @@ async fn awaited_step_response(
     exit_code: i32,
     signal: i32,
 ) -> RunCommandResponse {
+    let (exit_code, oom_killed) =
+        step_reply(crate::step_completion::StepOutcome { exit_code, signal });
     RunCommandResponse {
-        exit_code: spur_core::process::shell_exit_code(&step_exit_status(
-            crate::step_completion::StepOutcome { exit_code, signal },
-        )),
+        exit_code,
         stdout: read_back_step_output(job_id, step_id, false).await,
         stderr: read_back_step_output(job_id, step_id, true).await,
+        oom_killed,
     }
 }
 
 async fn read_back_step_output(job_id: u32, step_id: u32, stderr: bool) -> String {
     for path in crate::executor::step_output_path_candidates(job_id, step_id, stderr) {
-        if let Ok(bytes) = tokio::fs::read(&path).await {
+        if let Ok(bytes) = crate::scratch::read_spool_file(&path).await {
             return String::from_utf8_lossy(&bytes).into_owned();
         }
     }
     String::new()
 }
 
-/// wait(2) encoding, so a caller comparing against a directly-reaped step's
-/// status sees the same shape.
-fn step_exit_status(outcome: crate::step_completion::StepOutcome) -> std::process::ExitStatus {
-    use std::os::unix::process::ExitStatusExt;
-    if outcome.signal != 0 {
-        std::process::ExitStatus::from_raw(outcome.signal)
+/// The reply for a step whose outcome may carry `OOM_SIGNAL_FLAG`: strips the
+/// flag before deciding between a signal exit and the real `exit_code`, so a
+/// flag-only outcome (the child exited on its own after being OOM-killed, no
+/// real signal) reports that exit code with `oom_killed` still true instead of
+/// collapsing to wait(2)'s "exit code 16, not signaled" once the signal is
+/// zero.
+fn step_reply(outcome: crate::step_completion::StepOutcome) -> (i32, bool) {
+    let oom_killed = outcome.signal & spur_core::job::OOM_SIGNAL_FLAG != 0;
+    let signal = outcome.signal & !spur_core::job::OOM_SIGNAL_FLAG;
+    let exit_code = if signal != 0 {
+        128 + signal
     } else {
-        std::process::ExitStatus::from_raw(outcome.exit_code << 8)
-    }
+        outcome.exit_code
+    };
+    (exit_code, oom_killed)
 }
 
 /// Builds a fresh interactive step's process environment, in the same
@@ -4303,8 +4592,15 @@ pub struct AgentService {
     interactive_launch_steps: Arc<Mutex<HashMap<(u32, u32), u32>>>,
     /// Serializes setup against teardown for a job id, which a re-dispatch reuses.
     lifecycle: crate::job_lifecycle::JobLifecycle,
+    launch_holds: LaunchHolds,
+    pending_quarantines: PendingQuarantines,
     /// Serializes launches that would land on one supervisor session.
     step_launches: crate::job_lifecycle::StepLaunchLifecycle,
+    /// GPUs launching steps have taken before their supervisor's descriptor holds them.
+    pending_step_shares: crate::step_resources::PendingStepShares,
+    /// Typed-step shares claimed ahead of launch (two-phase dispatch), until
+    /// `RunCommand` consumes them, `CancelStep` releases them, or they expire.
+    step_claims: crate::step_resources::StepClaims,
     stepds: Arc<Mutex<StepdMap>>,
     stepd_state_dir: std::path::PathBuf,
     /// Candidate roots `RunCommand`'s job spool is created under, in order.
@@ -4446,7 +4742,11 @@ impl AgentService {
             live_ptys: Arc::new(Mutex::new(std::collections::HashSet::new())),
             interactive_launch_steps: Arc::new(Mutex::new(HashMap::new())),
             lifecycle: crate::job_lifecycle::JobLifecycle::default(),
+            launch_holds: LaunchHolds::default(),
+            pending_quarantines: PendingQuarantines::default(),
             step_launches: crate::job_lifecycle::StepLaunchLifecycle::default(),
+            pending_step_shares: crate::step_resources::PendingStepShares::default(),
+            step_claims: crate::step_resources::StepClaims::default(),
             stepds: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             force_legacy_launch: true,
@@ -4567,26 +4867,24 @@ impl AgentService {
         descriptors: &[crate::stepd::StepdDescriptor],
         renamed: &HashMap<u64, u64>,
     ) {
+        let root = std::path::Path::new(crate::executor::CGROUP_ROOT);
+        self.replay_adopted_allocations_in(descriptors, renamed, root)
+            .await;
+    }
+
+    async fn replay_adopted_allocations_in(
+        &self,
+        descriptors: &[crate::stepd::StepdDescriptor],
+        renamed: &HashMap<u64, u64>,
+        cgroup_root: &std::path::Path,
+    ) {
         let store = crate::stepd::StepdStore::new(&self.stepd_state_dir);
         let mut allocation = self.allocation.lock().await;
+        // Before any replay, so a recovered job never lands on spec or another
+        // GPU's reserved CPUs.
+        self.apply_spec_exclusions(&mut allocation);
         for descriptor in replayable_allocations(descriptors) {
             let resources = &descriptor.resources;
-            // Dropping a contested core costs this job some occupancy; dropping
-            // the whole replay would leave its live GPUs reading free.
-            let cpu_ids = if resources.cpu_ids.is_empty() {
-                fallback_cpu_ids(&allocation, resources.cpus)
-            } else {
-                allocation.claimable_cpu_ids(descriptor.job_id, &resources.cpu_ids)
-            };
-            if cpu_ids.len() < resources.cpus as usize {
-                warn!(
-                    job_id = descriptor.job_id,
-                    wanted = resources.cpus,
-                    got = cpu_ids.len(),
-                    "fewer free cores than an adopted job recorded; its cores are \
-                     under-counted until it ends"
-                );
-            }
             // The ledger carries the current encoding for every job, bound or not.
             let recorded = renamed_gpu_ids(&resources.gpu_devices, renamed);
             // A legacy descriptor holds positional ids that no longer match the
@@ -4609,6 +4907,49 @@ impl AgentService {
                 }
                 None => recorded,
             };
+            // Dropping a contested core costs this job some occupancy; dropping
+            // the whole replay would leave its live GPUs reading free.
+            let cpu_ids = if !resources.cpu_ids.is_empty() {
+                allocation.claimable_cpu_ids(descriptor.job_id, &resources.cpu_ids)
+            } else {
+                match read_live_cpus(cgroup_root, descriptor.job_id, descriptor.run_attempt) {
+                    // The cgroup can expose more CPUs than the job's own
+                    // budget (e.g. it inherited the root's full cpuset before
+                    // ever writing its own), so cap the claim at resources.cpus.
+                    LiveCpus::Running(ids) => allocation
+                        .claimable_cpu_ids(descriptor.job_id, &ids)
+                        .into_iter()
+                        .take(resources.cpus as usize)
+                        .collect(),
+                    LiveCpus::Gone => {
+                        info!(
+                            job_id = descriptor.job_id,
+                            "an adopted job's cgroup is gone; nothing of it to hold"
+                        );
+                        continue;
+                    }
+                    // Counted but placed by the same rule as a launch, never on
+                    // another GPU's reserved CPUs: guessing a real placement is wrong.
+                    LiveCpus::Unknown => {
+                        warn!(
+                            job_id = descriptor.job_id,
+                            "an adopted job's cpuset is unreadable; holding its CPU count"
+                        );
+                        allocation
+                            .pick_cpu_ids(resources.cpus, &gpu_ids)
+                            .unwrap_or_default()
+                    }
+                }
+            };
+            if cpu_ids.len() < resources.cpus as usize {
+                warn!(
+                    job_id = descriptor.job_id,
+                    wanted = resources.cpus,
+                    got = cpu_ids.len(),
+                    "fewer free cores than an adopted job recorded; its cores are \
+                     under-counted until it ends"
+                );
+            }
             let restored = allocation.restore_for_job(
                 descriptor.job_id,
                 descriptor.run_attempt,
@@ -4746,6 +5087,33 @@ impl AgentService {
         self.allocation.clone()
     }
 
+    /// The job's batch workload, waiting up to `polls` times while its gate holds
+    /// it. Each answer stands alone: a gate reports active with no pid until it
+    /// is released, and the supervisor only answers again once the workload runs.
+    async fn batch_workload(&self, job_id: u32, polls: u32) -> BatchWorkload {
+        let batch = self
+            .stepds
+            .lock()
+            .await
+            .get(&(job_id, spur_core::step::STEP_BATCH))
+            .cloned();
+        let Some(descriptor) = batch else {
+            return BatchWorkload::Unknown;
+        };
+        for _ in 0..polls {
+            match crate::stepd::query_state(&descriptor, uuid::Uuid::new_v4().to_string()).await {
+                Ok(snapshot) if is_live_workload(&snapshot) => {
+                    return BatchWorkload::Live(snapshot)
+                }
+                Ok(snapshot) if snapshot.active => {
+                    tokio::time::sleep(BATCH_RELEASE_POLL_INTERVAL).await
+                }
+                _ => return BatchWorkload::Unknown,
+            }
+        }
+        BatchWorkload::Gated
+    }
+
     /// The job's own process, asked of its supervisor over the control socket —
     /// live state, so it is not kept in the durable descriptor.
     async fn supervised_state(&self, job_id: u32) -> Option<crate::stepd::StepdSnapshot> {
@@ -4776,6 +5144,162 @@ impl AgentService {
             .await
     }
 
+    /// Hold `request` beside what the job attempt's other typed steps hold:
+    /// pending launches, and supervisors through their descriptors.
+    async fn reserve_step_share(
+        &self,
+        key: crate::step_resources::StepKey,
+        job: &crate::step_resources::JobShare<'_>,
+        request: &crate::step_resources::NodeRequest,
+    ) -> Result<crate::step_resources::StepShareReservation, Status> {
+        let (job_id, run_attempt, step_id) = key;
+        // Lazy expiry is enough: a stale claim only matters when another
+        // step tries to reserve against it.
+        self.step_claims.expire(std::time::Instant::now());
+        // Before the steps lock: it locks the ledger, and the two are never nested.
+        let pin = self.step_pin_source(job_id, run_attempt).await;
+        let stepds = self.stepds.lock().await;
+        let held: Vec<_> = stepds
+            .values()
+            .filter(|d| d.job_id == job_id && d.run_attempt == run_attempt && d.step_id != step_id)
+            .map(|d| {
+                let key = (d.job_id, d.run_attempt, d.step_id);
+                (key, d.resources.step_limits.clone())
+            })
+            .collect();
+        self.pending_step_shares
+            .reserve_pinned(key, job, request, held, pin.as_ref())
+            .map_err(|exhausted| spur_proto::step_share_busy(exhausted.to_string()))
+    }
+
+    /// Where a typed GPU step's pinned CPUs come from; `None` when cores are not
+    /// constrained or the job's CPU IDs are not known here.
+    async fn step_pin_source(
+        &self,
+        job_id: u32,
+        run_attempt: u32,
+    ) -> Option<crate::step_resources::PinSource> {
+        if !self.cgroup.constrain_cores {
+            return None;
+        }
+        let job_cpus = self
+            .allocation
+            .lock()
+            .await
+            .owner_cpu_ids(job_id, run_attempt)
+            .filter(|cpus| !cpus.is_empty())?
+            .to_vec();
+        let reserved_of = self
+            .reporter
+            .held_exclusions()
+            .gpu_reserved
+            .into_iter()
+            .map(|g| (g.stable_id, g.cpus))
+            .collect();
+        Some(crate::step_resources::PinSource {
+            job_cpus,
+            reserved_of,
+            near_of: self.reporter.gpu_near_cpus(),
+        })
+    }
+
+    /// The ceiling a job with no memory budget of its own gets on this node:
+    /// the controller's value, or (predating that field) this agent's own
+    /// detected total memory. Warns once when neither is known, since the job
+    /// then runs unbounded exactly as it always has.
+    fn resolve_memory_ceiling(&self, job_id: u32, node_memory_ceiling_mb: u64) -> u64 {
+        let detected = self.reporter.snapshot_resources().memory_mb;
+        let ceiling =
+            spur_core::native_exec::resolve_memory_ceiling(node_memory_ceiling_mb, detected);
+        if ceiling == 0 {
+            warn!(
+                job_id,
+                "no node memory ceiling available (older controller and undetectable local \
+                 memory); a job with no memory request of its own will run unbounded"
+            );
+        }
+        ceiling
+    }
+
+    /// Resolve a step's own share of this node and hold it. A step that asked
+    /// for nothing gets empty limits and keeps sharing the job's resources; an
+    /// `--overlap` step is limited but holds nothing, as in Slurm.
+    async fn claim_step_share(
+        &self,
+        request: Option<&spur_proto::proto::StepResources>,
+        key: crate::step_resources::StepKey,
+        placement: crate::step_resources::StepPlacement,
+        job: &crate::step_resources::JobShare<'_>,
+        overlap: bool,
+    ) -> Result<
+        (
+            crate::step_resources::StepLimits,
+            Option<crate::step_resources::StepShareReservation>,
+        ),
+        Status,
+    > {
+        let Some(request) = request else {
+            return Ok(Default::default());
+        };
+        let resolved = crate::step_resources::resolve(request, placement, job)
+            .map_err(Status::invalid_argument)?;
+        if resolved.is_empty() {
+            return Ok(Default::default());
+        }
+        if let Some(reason) =
+            crate::step_resources::unenforceable(&resolved, &self.cgroup, self.spurd_is_root)
+        {
+            return Err(Status::failed_precondition(format!(
+                "node {} cannot give the step limits of its own: {reason}",
+                self.reporter.hostname
+            )));
+        }
+        if overlap {
+            let limits = crate::step_resources::StepLimits {
+                cpus: resolved.cpus,
+                memory_mb: resolved.memory_mb,
+                gpus: resolved.gpus.map(|n| resolved.gpu_pool[..n].to_vec()),
+                cpu_ids: Vec::new(),
+                overlap: true,
+            };
+            return Ok((limits, None));
+        }
+        let reservation = self.reserve_step_share(key, job, &resolved).await?;
+        Ok((reservation.limits().clone(), Some(reservation)))
+    }
+
+    /// Checks a `ClaimStep` request's credential, when native auth is
+    /// configured. Unlike `run_command`'s credential check, this never
+    /// records a launch acceptance — a claim starts nothing.
+    async fn verify_claim_credential(&self, req: &ClaimStepRequest) -> Result<(), Status> {
+        let Some(keys) = &self.cred_keys else {
+            return Ok(());
+        };
+        if req.execution_credential.is_empty() {
+            return Err(Status::unauthenticated("execution credential required"));
+        }
+        let now = spur_core::native_mint::unix_now().unwrap_or(0);
+        let cred = spur_core::native_exec::verify_execution(
+            &req.execution_credential,
+            keys,
+            &self.cluster_id,
+            now,
+        )
+        .map_err(map_exec_err)?;
+        cred.require_kind(spur_core::native_cred::CredentialKind::Step)
+            .map_err(map_exec_err)?;
+        cred.require_node(self.reporter.hostname.as_str())
+            .map_err(map_exec_err)?;
+        cred.require_run_attempt(req.run_attempt)
+            .map_err(map_exec_err)?;
+        if cred.job_id != req.job_id || cred.step_id != req.step_id {
+            return Err(Status::permission_denied(
+                "execution credential does not match the claimed step",
+            ));
+        }
+        Ok(())
+    }
+
     /// Run a numbered step under its own supervisor. The job already holds its
     /// allocation and tracking, so none of LaunchJob's bookkeeping repeats here.
     async fn run_supervised_step_to_spool(
@@ -4789,7 +5313,7 @@ impl AgentService {
             Option<crate::job_lifecycle::KeyedLifecycleGuard<u32>>,
         ),
         persist_cred: (String, String, String),
-    ) -> Result<Option<std::process::ExitStatus>, Status> {
+    ) -> Result<Option<(i32, bool)>, Status> {
         let (admission, lifecycle) = admission;
         let (job_id, _, step_id) = *admission.key();
         let run_attempt = cfg.run_attempt;
@@ -4920,7 +5444,7 @@ impl AgentService {
         }
 
         match waiter.await {
-            Ok(outcome) => Ok(Some(step_exit_status(outcome))),
+            Ok(outcome) => Ok(Some(step_reply(outcome))),
             // The supervisor died without reporting; its cgroup and session are
             // reaped by the crash watchdog, so only the status is lost here.
             Err(_) => Err(Status::internal(
@@ -5138,6 +5662,7 @@ impl AgentService {
         let mpi_host = self.mpi_host.clone();
         let hooks = self.hooks.clone();
         let lifecycle = self.lifecycle.clone();
+        let launch_holds = self.launch_holds.clone();
         let reporter = self.reporter.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
@@ -5205,7 +5730,11 @@ impl AgentService {
                 // can't race a committing launch.
                 {
                     let jobs = running.lock().await;
-                    reconcile_orphaned_allocations(&jobs, &mut *allocation.lock().await);
+                    reconcile_orphaned_allocations(
+                        &jobs,
+                        &launch_holds,
+                        &mut *allocation.lock().await,
+                    );
                 }
 
                 run_completion_hooks_and_report(
@@ -5236,9 +5765,11 @@ const LAUNCHING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 /// snapshot (see the monitor loop). Returns nothing; logs what it reclaimed.
 fn reconcile_orphaned_allocations(
     running: &HashMap<u32, TrackedJob>,
+    launch_holds: &LaunchHolds,
     allocation: &mut NodeAllocation,
 ) {
-    let live: std::collections::HashSet<u32> = running.keys().copied().collect();
+    let mut live = launch_holds.job_ids();
+    live.extend(running.keys().copied());
     let reclaimed = allocation.reconcile(&live, std::time::Instant::now(), LAUNCHING_TTL);
     if !reclaimed.is_empty() {
         warn!(
@@ -5292,6 +5823,356 @@ impl Drop for LaunchReservationGuard {
         }
     }
 }
+
+/// Launch attempts whose reservation only the launch may release: from prolog
+/// entry until a supervisor owns the job or the epilog undoing the prolog exits.
+/// Another job given those GPUs earlier would have its state removed by that
+/// epilog. Each entry records whether a cancel arrived meanwhile.
+#[derive(Clone, Default)]
+struct LaunchHolds(Arc<std::sync::Mutex<HashMap<(u32, u32), bool>>>);
+
+impl LaunchHolds {
+    fn begin(&self, job_id: u32, run_attempt: u32) -> LaunchHold {
+        self.entries().insert((job_id, run_attempt), false);
+        LaunchHold {
+            holds: self.clone(),
+            key: (job_id, run_attempt),
+        }
+    }
+
+    /// Leaves a held attempt's release to its launch; false when nothing holds it.
+    fn defer_cancel(&self, job_id: u32, run_attempt: u32) -> bool {
+        match self.entries().get_mut(&(job_id, run_attempt)) {
+            Some(cancelled) => {
+                *cancelled = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn job_ids(&self) -> std::collections::HashSet<u32> {
+        self.entries().keys().map(|(job_id, _)| *job_id).collect()
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<(u32, u32), bool>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct LaunchHold {
+    holds: LaunchHolds,
+    key: (u32, u32),
+}
+
+impl LaunchHold {
+    fn cancelled(&self) -> bool {
+        self.holds
+            .entries()
+            .get(&self.key)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Ends the hold and reports whether a cancel was deferred to it, in one
+    /// step so a cancel cannot land between the check and the release.
+    fn finish(self) -> bool {
+        self.holds.entries().remove(&self.key).unwrap_or(false)
+    }
+}
+
+impl Drop for LaunchHold {
+    fn drop(&mut self) {
+        self.holds.entries().remove(&self.key);
+    }
+}
+
+/// What a launch owes the node once its prolog ran and until a supervisor owns
+/// the job: the epilog, before the reservation and job id are given up. Dropped
+/// unhanded, as a dropped handler drops it, it still runs that epilog detached.
+struct LaunchCleanup(Option<LaunchCleanupParts>);
+
+type PrologTask = tokio::task::JoinHandle<(anyhow::Result<()>, spur_core::hooks::HookContext)>;
+
+struct LaunchCleanupParts {
+    reservation: LaunchReservationGuard,
+    lifecycle: crate::job_lifecycle::KeyedLifecycleGuard<u32>,
+    hold: Option<LaunchHold>,
+    prolog: Option<PrologTask>,
+    epilog: Option<String>,
+    epilog_ctx: Option<spur_core::hooks::HookContext>,
+    epilog_timeout: std::time::Duration,
+    reporter: Arc<NodeReporter>,
+    records: LaunchRecords,
+    /// On disk while an epilog is owed, so a restarted agent still runs it.
+    record: Option<LaunchRecord>,
+    pending_quarantines: PendingQuarantines,
+}
+
+/// Failed-launch epilogs whose node quarantine the controller has not yet
+/// acknowledged; the node takes no new work meanwhile.
+#[derive(Clone, Default)]
+struct PendingQuarantines(Arc<std::sync::atomic::AtomicUsize>);
+
+impl PendingQuarantines {
+    fn begin(&self) -> PendingQuarantine {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PendingQuarantine(self.0.clone())
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+struct PendingQuarantine(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for PendingQuarantine {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn save_launch_record(records: &LaunchRecords, record: &LaunchRecord) {
+    if let Err(error) = records.write(record) {
+        warn!(
+            job_id = record.job_id,
+            run_attempt = record.run_attempt,
+            %error,
+            "cannot record a launch's hold; a restart would forget the epilog it owes"
+        );
+    }
+}
+
+fn forget_launch_record(records: &LaunchRecords, job_id: u32, run_attempt: u32) {
+    if let Err(error) = records.remove(job_id, run_attempt) {
+        warn!(job_id, run_attempt, %error, "cannot remove a launch's hold record");
+    }
+}
+
+/// A job's newer attempt superseded its older ones, whose records only a
+/// failed removal left behind.
+fn newest_attempt_per_job(
+    recovered: Vec<LaunchRecord>,
+    records: &LaunchRecords,
+) -> Vec<LaunchRecord> {
+    let mut newest: HashMap<u32, LaunchRecord> = HashMap::new();
+    for record in recovered {
+        let superseded = match newest.get(&record.job_id) {
+            Some(kept) if kept.run_attempt >= record.run_attempt => record,
+            _ => match newest.insert(record.job_id, record) {
+                Some(older) => older,
+                None => continue,
+            },
+        };
+        forget_launch_record(records, superseded.job_id, superseded.run_attempt);
+    }
+    newest.into_values().collect()
+}
+
+fn epilog_context(prolog_ctx: spur_core::hooks::HookContext) -> spur_core::hooks::HookContext {
+    spur_core::hooks::HookContext {
+        script_context: "epilog_slurmd".into(),
+        ..prolog_ctx
+    }
+}
+
+/// An epilog is owed only once the prolog exited zero; a failed prolog is the
+/// controller's to handle with a drain.
+async fn await_prolog(task: PrologTask) -> anyhow::Result<spur_core::hooks::HookContext> {
+    let (result, ctx) = task.await?;
+    result.map(|()| ctx)
+}
+
+impl LaunchCleanup {
+    /// Runs the prolog in a task this cleanup owns: a handler dropped meanwhile
+    /// leaves it to finish, then the epilog to undo it, before anything is released.
+    async fn run_prolog(
+        &mut self,
+        prolog: String,
+        ctx: spur_core::hooks::HookContext,
+        allocated: &AllocationResult,
+    ) -> anyhow::Result<()> {
+        let Some(parts) = self.0.as_mut() else {
+            anyhow::bail!("launch cleanup already finished");
+        };
+        if parts.epilog.is_some() {
+            let record = parts.record.insert(LaunchRecord {
+                job_id: parts.reservation.job_id,
+                run_attempt: parts.reservation.run_attempt,
+                cpu_ids: allocated.cpu_ids.clone(),
+                memory_mb: allocated.memory_mb,
+                gpu_ids: allocated.gpu_ids.clone(),
+                prolog_ctx: ctx.clone(),
+                phase: LaunchPhase::Prolog { hook: None },
+            });
+            save_launch_record(&parts.records, record);
+        }
+        let on_spawn = parts.on_hook_spawn(|hook| LaunchPhase::Prolog { hook: Some(hook) });
+        let task = parts.prolog.insert(tokio::spawn(async move {
+            let result = spur_core::hooks::run_hook_grouped(&prolog, &ctx, on_spawn).await;
+            (result, ctx)
+        }));
+        let outcome = task.await;
+        parts.prolog = None;
+        let (result, ctx) = outcome?;
+        result?;
+        parts.epilog_ctx = Some(epilog_context(ctx));
+        Ok(())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|parts| parts.hold.as_ref())
+            .is_some_and(LaunchHold::cancelled)
+    }
+
+    /// Runs the epilog, if one is owed, and releases what the launch held.
+    async fn fail(mut self) {
+        if let Some(task) = self.start_teardown() {
+            if let Err(error) = task.await {
+                error!(%error, "failed-launch teardown task did not finish");
+            }
+        }
+    }
+
+    /// The supervisor now owns the job's teardown. Returns the reservation and
+    /// job id for the launch to commit, and whether a cancel arrived meanwhile.
+    fn hand_off(
+        mut self,
+    ) -> (
+        LaunchReservationGuard,
+        crate::job_lifecycle::KeyedLifecycleGuard<u32>,
+        bool,
+    ) {
+        let parts = self
+            .0
+            .take()
+            .expect("a launch cleanup is handed off at most once");
+        if let Some(record) = &parts.record {
+            forget_launch_record(&parts.records, record.job_id, record.run_attempt);
+        }
+        let cancelled = parts.hold.is_some_and(LaunchHold::finish);
+        (parts.reservation, parts.lifecycle, cancelled)
+    }
+
+    fn start_teardown(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let mut parts = self.0.take()?;
+        let prolog = parts.prolog.take();
+        let owed = parts.epilog.is_some() && parts.epilog_ctx.is_some();
+        if prolog.is_none() && !owed {
+            parts.release();
+            return None;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            parts.release();
+            return None;
+        };
+        Some(runtime.spawn(async move {
+            if let Some(task) = prolog {
+                parts.epilog_ctx = await_prolog(task).await.ok().map(epilog_context);
+            }
+            parts.run_epilog().await;
+            parts.release();
+        }))
+    }
+}
+
+impl LaunchCleanupParts {
+    /// Runs the epilog if the prolog left one owed. A failure quarantines the
+    /// node, returning only once the controller has acknowledged it.
+    async fn run_epilog(&mut self) {
+        let (Some(epilog), Some(ctx)) = (self.epilog.take(), self.epilog_ctx.take()) else {
+            return;
+        };
+        self.enter_phase(LaunchPhase::Epilog { hook: None });
+        let on_spawn = self.on_hook_spawn(|hook| LaunchPhase::Epilog { hook: Some(hook) });
+        let result =
+            spur_core::hooks::run_hook_bounded(&epilog, &ctx, self.epilog_timeout, on_spawn).await;
+        let Err(e) = result else {
+            return;
+        };
+        error!(job_id = ctx.job_id, error = %e, "epilog hook failed after a failed launch — quarantining node");
+        let pending = self.pending_quarantines.begin();
+        self.quarantine(pending).await;
+    }
+
+    async fn finish_recovered(mut self, pending: Option<PendingQuarantine>) {
+        match pending {
+            Some(pending) => self.quarantine(pending).await,
+            None => self.run_epilog().await,
+        }
+        self.release();
+    }
+
+    /// Returns once the controller has acknowledged the quarantine; `_pending`
+    /// keeps new work off the node until then.
+    async fn quarantine(&mut self, _pending: PendingQuarantine) {
+        self.enter_phase(LaunchPhase::QuarantinePending);
+        while !report_node_quarantine(
+            &self.reporter.controller_addr,
+            &self.reporter.hostname,
+            &self.reporter.node_token(),
+            EPILOG_FAILED_DRAIN_REASON,
+        )
+        .await
+        {
+            tokio::time::sleep(FAILED_LAUNCH_QUARANTINE_RETRY).await;
+        }
+    }
+
+    fn enter_phase(&mut self, phase: LaunchPhase) {
+        if let Some(record) = self.record.as_mut() {
+            record.phase = phase;
+            save_launch_record(&self.records, record);
+        }
+    }
+
+    /// Records a spawned hook's group, so a restarted agent can stop it.
+    fn on_hook_spawn(
+        &self,
+        phase: fn(crate::teardown_lease::HookProcess) -> LaunchPhase,
+    ) -> impl FnOnce(u32, &str) + Send + 'static {
+        let records = self.records.clone();
+        let record = self.record.clone();
+        move |pid, group_token| {
+            let Some(mut record) = record else {
+                return;
+            };
+            record.phase = phase(crate::teardown_lease::HookProcess {
+                pid,
+                group_token: group_token.to_string(),
+            });
+            save_launch_record(&records, &record);
+        }
+    }
+
+    /// The record goes first: a restart after it must not run the epilog
+    /// against resources a new job may already hold. The reservation goes
+    /// before the hold, so a cancel that finds the hold gone finds nothing
+    /// left to release, and the job id goes last.
+    fn release(self) {
+        if let Some(record) = &self.record {
+            forget_launch_record(&self.records, record.job_id, record.run_attempt);
+        }
+        drop(self.reservation);
+        drop(self.hold);
+        drop(self.lifecycle);
+    }
+}
+
+impl Drop for LaunchCleanup {
+    fn drop(&mut self) {
+        self.start_teardown();
+    }
+}
+
+/// Between rounds of asking the controller to quarantine a node whose
+/// failed-launch epilog failed; each round already retries the RPC.
+const FAILED_LAUNCH_QUARANTINE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 use spur_proto::controller_rpc_retryable;
 
@@ -5567,7 +6448,7 @@ fn build_launch_plan(
     priv_drop: Option<&crate::privdrop::PrivDrop>,
     command: &[String],
 ) -> LaunchPlan {
-    if entry.has_namespaces() && entry.pid > 0 {
+    if entry.is_enterable() {
         LaunchPlan {
             program: "nsenter".to_string(),
             args: build_nsenter_argv(entry, priv_drop, command),
@@ -5650,6 +6531,7 @@ mod child_containment_tests {
 
     fn entry(namespaced: bool, cgroup: Option<&str>) -> crate::job_entry::JobEntry {
         crate::job_entry::JobEntry {
+            container: crate::job_entry::JobContainer::None,
             pid: if namespaced { 1234 } else { 0 },
             has_pid_namespace: namespaced,
             has_user_namespace: false,
@@ -5704,47 +6586,18 @@ mod child_containment_tests {
     }
 }
 
-fn cleanup_step_scripts(dir: &std::path::Path, paths: &[&std::path::Path]) {
-    for path in paths {
-        let _ = std::fs::remove_file(path);
-    }
-    let _ = std::fs::remove_dir(dir);
-}
-
+/// A step's generated scripts in the job's spool folder, unlinked on drop. The
+/// folder itself is shared with the job's other steps and outlives them.
 struct StepScriptCleanup {
-    dir: std::path::PathBuf,
-    paths: Vec<std::path::PathBuf>,
-}
-
-impl StepScriptCleanup {
-    fn stage_in_rootfs(&self, rootfs: &std::path::Path, uid: u32, gid: u32) -> anyhow::Result<()> {
-        for source in &self.paths {
-            let relative = source
-                .strip_prefix("/")
-                .map_err(|_| anyhow::anyhow!("step script path must be absolute"))?;
-            if relative
-                .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
-            {
-                anyhow::bail!("step script path contains unsupported components");
-            }
-            let destination = rootfs.join(relative);
-            let parent = destination
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("step script has no parent directory"))?;
-            std::fs::create_dir_all(parent)?;
-            let content = std::fs::read_to_string(source)?;
-            crate::executor::write_job_scratch(&destination, &content, uid, gid)?;
-        }
-        Ok(())
-    }
+    dir: crate::scratch::ScratchDir,
+    names: Vec<String>,
 }
 
 impl Drop for StepScriptCleanup {
     fn drop(&mut self) {
-        let path_refs: Vec<&std::path::Path> =
-            self.paths.iter().map(std::path::PathBuf::as_path).collect();
-        cleanup_step_scripts(&self.dir, &path_refs);
+        for name in &self.names {
+            let _ = crate::scratch::unlink_scratch(&self.dir, name);
+        }
     }
 }
 
@@ -6140,7 +6993,7 @@ fn refresh_bound_fabric(
     file_bound: bool,
     sysfs: &std::path::Path,
 ) -> Result<(), Status> {
-    for gpu in &mut inventory.gpus {
+    for gpu in inventory.gpus_mut() {
         if !bound.contains(&gpu.stable_id) {
             continue;
         }
@@ -6209,6 +7062,7 @@ impl SlurmAgent for AgentService {
             usage_reset_period: String::new(),
             kill_wait_secs: None,
             timeout_kill_wait_secs: None,
+            capabilities: Vec::new(),
         }))
     }
 
@@ -6240,6 +7094,7 @@ impl SlurmAgent for AgentService {
             .spec
             .ok_or_else(|| Status::invalid_argument("missing job spec"))?;
         let mut persist_cred = (String::new(), String::new(), String::new());
+        let mut verified_cred = None;
         if let Some(keys) = &self.cred_keys {
             if req.execution_credential.is_empty() {
                 spur_core::native_metrics::inc_exec_fail();
@@ -6275,28 +7130,7 @@ impl SlurmAgent for AgentService {
             cred.require_slice(hostname, cpus, memory_mb, &devices)
                 .map_err(map_exec_err)?;
             persist_cred = persist_execution_meta(&cred);
-            match self.launch_acceptance.accept(&cred) {
-                Ok(true) => spur_core::native_metrics::inc_exec_ok(),
-                Ok(false) => {
-                    spur_core::native_metrics::inc_exec_ok();
-                    let paths = self
-                        .running
-                        .lock()
-                        .await
-                        .get(&req.job_id)
-                        .filter(|tracked| tracked.run_attempt == req.run_attempt)
-                        .map(|tracked| (tracked.stdout_path.clone(), tracked.stderr_path.clone()))
-                        .unwrap_or_default();
-                    return Ok(Response::new(LaunchJobResponse {
-                        success: true,
-                        error: String::new(),
-                        stdout_path: paths.0,
-                        stderr_path: paths.1,
-                        failure_kind: LaunchFailureKind::LaunchFailureUnspecified as i32,
-                    }));
-                }
-                Err(e) => return Err(map_exec_err(e)),
-            }
+            verified_cred = Some(cred);
         }
         let job_id = req.job_id;
         // A launch names the node the controller scheduled it onto. If it does not name this host it
@@ -6328,6 +7162,40 @@ impl SlurmAgent for AgentService {
         ) {
             warn!(job_id, uid = spec.uid, "{msg}");
             return Err(Status::permission_denied(msg));
+        }
+
+        // Validated before the credential is recorded or the previous run fenced: a
+        // recorded credential's duplicate counts as launched, and a fence is final.
+        let placement = launch_placement(&req.script_placement, &spec.script)?;
+        let allocation_holder = holds_for_batch_host(placement, task_offset, req.task_fanout);
+        let script = if allocation_holder {
+            batch_companion_hold_script().to_string()
+        } else {
+            build_job_script(&spec.script, &spec.argv, &spec.script_args)?
+        };
+        if let Some(cred) = &verified_cred {
+            match self.launch_acceptance.accept(cred) {
+                Ok(true) => spur_core::native_metrics::inc_exec_ok(),
+                Ok(false) => {
+                    spur_core::native_metrics::inc_exec_ok();
+                    let paths = self
+                        .running
+                        .lock()
+                        .await
+                        .get(&job_id)
+                        .filter(|tracked| tracked.run_attempt == run_attempt)
+                        .map(|tracked| (tracked.stdout_path.clone(), tracked.stderr_path.clone()))
+                        .unwrap_or_default();
+                    return Ok(Response::new(LaunchJobResponse {
+                        success: true,
+                        error: String::new(),
+                        stdout_path: paths.0,
+                        stderr_path: paths.1,
+                        failure_kind: LaunchFailureKind::LaunchFailureUnspecified as i32,
+                    }));
+                }
+                Err(e) => return Err(map_exec_err(e)),
+            }
         }
 
         // Held until this run is tracked (or its half-built state is cleaned up), so a
@@ -6400,14 +7268,6 @@ impl SlurmAgent for AgentService {
         // collision-prone shared anchor for relative output paths.
         let work_dir = spec.work_dir.clone();
 
-        let allocation_holder =
-            batch_script_uses_step_launch(&spec.script) && task_offset > 0 && !req.task_fanout;
-        let script = if allocation_holder {
-            batch_companion_hold_script().to_string()
-        } else {
-            build_job_script(&spec.script, &spec.argv, &spec.script_args)?
-        };
-
         // Compute tasks_per_node for both single- and multi-node jobs
         let tasks_per_node = if spec.tasks_per_node > 0 {
             spec.tasks_per_node
@@ -6456,10 +7316,11 @@ impl SlurmAgent for AgentService {
         senv.set_with_slurm_twin("SPUR_NODELIST", &spec.nodelist);
         senv.set_with_slurm_twin("SPUR_JOB_NODELIST", &spec.nodelist);
         senv.set_with_slurm_twin("SPURD_NODENAME", &hostname);
-        senv.set_with_slurm_twin(
-            "SPUR_CPUS_ON_NODE",
-            tasks_per_node.saturating_mul(spec.cpus_per_task.max(1)),
-        );
+        // The same count the job's cgroup is sized to, per-GPU CPUs included.
+        let (cpus_on_node, _) =
+            resolve_cgroup_budget(req.allocated.as_ref(), &spec, tasks_per_node);
+        senv.set_with_slurm_twin("SPUR_CPUS_ON_NODE", cpus_on_node);
+        SpurEnv::set_per_gpu(&mut senv, &spec);
         senv.set("SPUR_CONTROLLER_ADDR", &self.reporter.controller_addr);
 
         if array_job_id != 0 {
@@ -6468,7 +7329,7 @@ impl SlurmAgent for AgentService {
         }
 
         let pmix_multi_task = spec.mpi == MPI_PMIX
-            && use_multi_task_launch(tasks_per_node, req.task_fanout, &spec.mpi, &spec.script);
+            && use_multi_task_launch(tasks_per_node, req.task_fanout, &spec.mpi, placement);
 
         // Spur-only vars
         senv.set("SPUR_NODE_RANK", node_rank);
@@ -6567,14 +7428,16 @@ impl SlurmAgent for AgentService {
                     username
                 },
                 home_dir,
+                withheld_socket: None,
                 device_plan: None, // set after GRES allocation
             };
             crate::container::maybe_bind_auth_socket(
-                &mut cfg.mounts,
+                &mut cfg,
                 &self.cluster_id,
-                uid,
                 self.allow_root_jobs,
-            );
+                spec.container_auth_socket,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
             let image_path = crate::container::resolve_image(
                 &spec.container_image,
@@ -6591,18 +7454,12 @@ impl SlurmAgent for AgentService {
             .map_err(|e| Status::internal(format!("container setup failed: {}", e)))?;
 
             // Copy user script into rootfs/tmp/ so it's accessible after pivot_root
-            let container_script = format!("{}/tmp/spur_job_{}.sh", rootfs.display(), job_id);
-            std::fs::write(&container_script, &script).map_err(|e| {
-                Status::internal(format!("failed to write container script: {}", e))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &container_script,
-                    std::fs::Permissions::from_mode(0o755),
-                );
-            }
+            crate::container::write_entry_script(
+                &rootfs,
+                &format!("spur_job_{job_id}.sh"),
+                &script,
+            )
+            .map_err(|e| Status::internal(format!("failed to write container script: {e}")))?;
 
             rootfs_path = Some(rootfs);
             container_config = Some(cfg);
@@ -6621,7 +7478,7 @@ impl SlurmAgent for AgentService {
         let mut supervised_pmix = None;
         let mut pmix_plan: Option<PmixLaunchPlan> = None;
         let mut pmix_per_local_rank_env: Option<Vec<HashMap<String, String>>> = None;
-        if spec.mpi == MPI_PMIX && !batch_script_uses_step_launch(&spec.script) {
+        if spec.mpi == MPI_PMIX && placement == ResolvedPlacement::AllNodes {
             let proto = req.pmix_plan.as_ref().ok_or_else(|| {
                 Status::failed_precondition("missing PMIx launch plan for --mpi=pmix job")
             })?;
@@ -6656,7 +7513,7 @@ impl SlurmAgent for AgentService {
         // out when `task_fanout` is set (standalone `srun` routed through the batch
         // path) or when `--mpi=pmix` is set so a direct batch launch spawns one
         // MPI rank per local task without requiring an inner `srun`.
-        let shape = batch_launch(tasks_per_node, req.task_fanout, &spec.mpi, &spec.script);
+        let shape = batch_launch(tasks_per_node, req.task_fanout, &spec.mpi, placement);
         let launch_script = if shape == BatchLaunch::Mpirun {
             if spec.argv.is_empty() {
                 return Err(Status::invalid_argument(
@@ -6727,6 +7584,7 @@ impl SlurmAgent for AgentService {
 
         let (cpus, memory_mb) =
             resolve_cgroup_budget(req.allocated.as_ref(), &spec, tasks_per_node);
+        let memory_ceiling_mb = self.resolve_memory_ceiling(job_id, req.node_memory_ceiling_mb);
 
         // The generation check is performed inside `allocate_local_resources`
         // under the same allocation lock as the allocate, so a refresh publish
@@ -6744,12 +7602,12 @@ impl SlurmAgent for AgentService {
 
         // Release the reservation on any exit before commit, including a
         // cancelled launch future; disarmed once committed to `running`.
-        let mut reservation_guard =
+        let reservation_guard =
             LaunchReservationGuard::new(self.allocation.clone(), job_id, run_attempt);
 
         let injection = {
             let reg = self.device_registry.lock().await;
-            reg.build_job_injection_plans("gpu", &allocated_device_ids, spec.uid, spec.gid)
+            reg.build_job_injection_plans(&gpu_selection(&allocated_device_ids), spec.uid, spec.gid)
         };
         let (host_device_plan, container_device_plan) = match injection {
             Ok(plans) => plans,
@@ -6768,6 +7626,7 @@ impl SlurmAgent for AgentService {
             cfg.device_plan = Some(container_device_plan);
         }
 
+        let mut cleanup = self.launch_cleanup(reservation_guard, lifecycle);
         if let Some(ref prolog) = self.hooks.prolog {
             let ctx = spur_core::hooks::HookContext {
                 job_id,
@@ -6781,7 +7640,7 @@ impl SlurmAgent for AgentService {
                 cpus,
                 memory_mb,
             };
-            if let Err(e) = spur_core::hooks::run_hook(prolog, &ctx).await {
+            if let Err(e) = cleanup.run_prolog(prolog.clone(), ctx, &alloc_result).await {
                 // No completion report and no self-drain: the controller owns
                 // both decisions here, because only it can pair the drain with
                 // the hold that stops the job walking the cluster.
@@ -6799,8 +7658,15 @@ impl SlurmAgent for AgentService {
 
         if let Some(plan) = pmix_plan.as_ref() {
             if pmix_per_local_rank_env.is_none() {
-                mpi_plugin::apply_pmix_setup_fork_env(&self.mpi_host, plan, task_offset, &mut env)
-                    .map_err(Status::failed_precondition)?;
+                if let Err(e) = mpi_plugin::apply_pmix_setup_fork_env(
+                    &self.mpi_host,
+                    plan,
+                    task_offset,
+                    &mut env,
+                ) {
+                    cleanup.fail().await;
+                    return Err(Status::failed_precondition(e));
+                }
             }
         }
 
@@ -6829,8 +7695,10 @@ impl SlurmAgent for AgentService {
                 &self.cgroup,
                 cpus,
                 memory_mb,
+                memory_ceiling_mb,
                 &cpu_ids,
                 &host_device_plan.device_paths,
+                &crate::step_resources::StepLimits::default(),
             );
             match allocation_cgroup(setup, self.cgroup.required) {
                 AllocationCgroup::Record(path) => path,
@@ -6839,6 +7707,7 @@ impl SlurmAgent for AgentService {
                     None
                 }
                 AllocationCgroup::Refuse(reason) => {
+                    cleanup.fail().await;
                     return Err(Status::resource_exhausted(format!(
                         "cgroup setup failed for pty job: {reason}"
                     )));
@@ -6856,6 +7725,7 @@ impl SlurmAgent for AgentService {
                     Some(executor::ContainerLaunchConfig { config, rootfs })
                 }
                 _ => {
+                    cleanup.fail().await;
                     return Err(Status::internal(
                         "internal error: container config missing after setup",
                     ));
@@ -6865,6 +7735,7 @@ impl SlurmAgent for AgentService {
             None
         };
 
+        let stdio = batch_stdio(&spec, allocation_holder);
         let launch_cfg = executor::JobLaunchConfig {
             step_id: launch_step,
             job_id,
@@ -6880,11 +7751,13 @@ impl SlurmAgent for AgentService {
             pmix_multi_task,
             joins_parent_namespaces: false,
             allocation_holder,
-            stdout_path: spec.stdout_path.clone(),
-            stderr_path: spec.stderr_path.clone(),
-            stdin_path: spec.stdin_path.clone(),
+            step_limits: Default::default(),
+            stdout_path: stdio.stdout,
+            stderr_path: stdio.stderr,
+            stdin_path: stdio.stdin,
             cpus,
             memory_mb,
+            memory_ceiling_mb,
             gpu_devices: allocated_device_ids,
             cpu_ids,
             open_mode: if spec.open_mode.is_empty() {
@@ -6926,6 +7799,16 @@ impl SlurmAgent for AgentService {
         let admission = self
             .admit_step_launch(job_id, run_attempt, launch_step)
             .await;
+        if cleanup.cancelled() {
+            cleanup.fail().await;
+            return Ok(Response::new(LaunchJobResponse {
+                success: false,
+                error: "job cancelled before its launch".into(),
+                stdout_path: String::new(),
+                stderr_path: String::new(),
+                failure_kind: LaunchFailureKind::LaunchFailureUnspecified as i32,
+            }));
+        }
 
         let launch_result = if stepd_enabled {
             launch_stepd(
@@ -6977,6 +7860,7 @@ impl SlurmAgent for AgentService {
 
         match launch_result {
             Ok((mut result, runtime_descriptor)) => {
+                let (mut reservation_guard, lifecycle) = self.hand_off_launch(cleanup).await;
                 pmix_guard.as_mut().map(PmixLaunchGuard::disarm);
 
                 // Claim the stepd slot before committing anything
@@ -7077,6 +7961,12 @@ impl SlurmAgent for AgentService {
 
                 info!(job_id, gpus = ?launch_cfg.gpu_devices, "job launched successfully");
                 let namespaces = launch_namespaces(&launch_cfg, nix::unistd::geteuid().is_root());
+                let job_container = launch_cfg
+                    .container
+                    .as_ref()
+                    .map_or(crate::job_entry::JobContainer::None, |c| {
+                        crate::job_entry::JobContainer::Image(c.config.image.clone())
+                    });
                 // Report the real resolved paths back so the controller can
                 // surface where output actually landed (e.g. the /tmp fallback).
                 let stdout_path = result.stdout_path.clone();
@@ -7093,6 +7983,7 @@ impl SlurmAgent for AgentService {
                         has_pid_namespace: namespaces.pid,
                         has_user_namespace: namespaces.user,
                         has_mount_namespace: namespaces.mount,
+                        container: job_container,
                         _pty_master: result.pty_master,
                         work_dir: launch_cfg.work_dir,
                         uid: launch_cfg.uid,
@@ -7102,6 +7993,7 @@ impl SlurmAgent for AgentService {
                         gpu_devices: launch_cfg.gpu_devices,
                         cpus: launch_cfg.cpus,
                         memory_mb: launch_cfg.memory_mb,
+                        memory_ceiling_mb: launch_cfg.memory_ceiling_mb,
                         nodelist: launch_cfg.nodelist,
                         mpi: spec.mpi.clone(),
                         run_attempt,
@@ -7138,7 +8030,8 @@ impl SlurmAgent for AgentService {
                 }))
             }
             Err(e) => {
-                // reservation_guard releases the allocation and PMI on this return.
+                // reservation_guard releases the allocation and PMI once the failed
+                // launch's teardown below ends.
                 let failure_kind = match e {
                     executor::LaunchError::PrologFailed(_) => {
                         LaunchFailureKind::LaunchFailureProlog
@@ -7148,6 +8041,7 @@ impl SlurmAgent for AgentService {
                 let err_msg = e.to_string();
                 error!(job_id, error = %err_msg, "failed to launch job");
                 self.drain_on_node_fault(&e, job_id);
+                cleanup.fail().await;
 
                 Ok(Response::new(LaunchJobResponse {
                     success: false,
@@ -7371,7 +8265,9 @@ impl SlurmAgent for AgentService {
         if !jobs.contains_key(&job_id) {
             // `pre_cancel_attempt` already checked the ledger; `None` means
             // anything found now landed during the signal call and is not ours.
-            if let Some(attempt) = pre_cancel_attempt {
+            let releasable = pre_cancel_attempt
+                .filter(|&attempt| !self.launch_holds.defer_cancel(job_id, attempt));
+            if let Some(attempt) = releasable {
                 self.allocation.lock().await.release_job_if(job_id, attempt);
             }
         }
@@ -7412,8 +8308,12 @@ impl SlurmAgent for AgentService {
     ) -> Result<Response<()>, Status> {
         Self::require_controller(&request)?;
         let req = request.into_inner();
+        // Literal attempt key: an "any attempt" tombstone would refuse a requeued run of the same step.
         self.launch_acceptance
             .cancel(req.job_id, req.step_id, req.run_attempt);
+        // A stale claim must go regardless of whether this attempt still runs.
+        self.step_claims
+            .release(req.job_id, req.run_attempt, req.step_id);
         // Step ids restart at 0 on a requeue, so a cancel from a superseded
         // attempt would otherwise signal the redispatch's step of the same id.
         if !self.runs_attempt(req.job_id, req.run_attempt).await {
@@ -7443,6 +8343,89 @@ impl SlurmAgent for AgentService {
         };
         if let Some(pid) = pid {
             signal_step_tree(pid, signal);
+        }
+        Ok(Response::new(()))
+    }
+
+    async fn claim_step(&self, request: Request<ClaimStepRequest>) -> Result<Response<()>, Status> {
+        Self::require_controller(&request)?;
+        let req = request.into_inner();
+        if req.release {
+            self.step_claims
+                .release(req.job_id, req.run_attempt, req.step_id);
+            return Ok(Response::new(()));
+        }
+        self.verify_claim_credential(&req).await?;
+        let key = (req.job_id, req.run_attempt, req.step_id);
+        // Same slot as RunCommand, so a claim never races the launch that consumes it.
+        let _admission = self
+            .admit_step_launch(req.job_id, req.run_attempt, req.step_id)
+            .await;
+        self.step_claims
+            .release(req.job_id, req.run_attempt, req.step_id);
+        // A busy-retry release leaves the step live for srun's retry and never
+        // tombstones it; only an actual CancelStep does, so a claim arriving
+        // after one must hold nothing rather than re-reserve the share.
+        if self
+            .launch_acceptance
+            .is_cancelled(req.job_id, req.step_id, req.run_attempt)
+        {
+            return Err(Status::failed_precondition(format!(
+                "step {}.{} was cancelled",
+                req.job_id, req.step_id
+            )));
+        }
+        self.ensure_node_cleanup_ready()?;
+        let (cpus, memory_mb, memory_ceiling_mb, gpu_devices, attempt) = {
+            let jobs = self.running.lock().await;
+            let tracked = jobs.get(&req.job_id).ok_or_else(|| {
+                Status::not_found(format!("job {} not running on this node", req.job_id))
+            })?;
+            (
+                tracked.cpus,
+                tracked.memory_mb,
+                tracked.memory_ceiling_mb,
+                tracked.gpu_devices.clone(),
+                tracked.run_attempt,
+            )
+        };
+        if attempt != req.run_attempt {
+            return Err(Status::aborted(
+                "job attempt changed while claiming the step",
+            ));
+        }
+        let step_nodes = req
+            .nodelist
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .count()
+            .max(1) as u32;
+        let gpu_types = self.reporter.gpu_types();
+        let (_, reservation) = self
+            .claim_step_share(
+                req.resources.as_ref(),
+                key,
+                crate::step_resources::StepPlacement {
+                    tasks_on_node: req.num_tasks.max(1),
+                    step_nodes,
+                },
+                &crate::step_resources::JobShare {
+                    cpus,
+                    memory_mb,
+                    memory_ceiling_mb,
+                    gpus: &gpu_devices,
+                    gpu_types: &gpu_types,
+                },
+                false,
+            )
+            .await?;
+        if let Some(reservation) = reservation {
+            self.step_claims.hold(
+                key,
+                reservation,
+                std::time::Instant::now(),
+                crate::step_resources::claim_ttl(req.ttl_secs),
+            );
         }
         Ok(Response::new(()))
     }
@@ -7595,7 +8578,7 @@ impl SlurmAgent for AgentService {
         self.require_spec_enforced().await?;
         // Creates this id's cgroup, so it must not run while a prior run's teardown
         // still owns the directory.
-        let _lifecycle = self.lifecycle.acquire(req.job_id).await;
+        let lifecycle = self.lifecycle.acquire(req.job_id).await;
         #[cfg(test)]
         let supervise_allocation = !self.force_legacy_launch;
         #[cfg(not(test))]
@@ -7627,6 +8610,7 @@ impl SlurmAgent for AgentService {
 
         let cpus = allocated.map(|a| a.cpus).unwrap_or(req.cpus).max(1);
         let memory_mb = allocated.map(|a| a.memory_mb).unwrap_or(req.memory_mb);
+        let memory_ceiling_mb = self.resolve_memory_ceiling(req.job_id, req.node_memory_ceiling_mb);
 
         // Resolved before the running lock and the reservation: this is the one
         // step that awaits another lock, and failing here needs no release.
@@ -7705,12 +8689,13 @@ impl SlurmAgent for AgentService {
                     AllocError::CpusUnavailable => {
                         Status::resource_exhausted("allocated cores unavailable on this node")
                     }
+                    AllocError::ReservedCpusHeld => reserved_cpus_held_refusal(),
                 })?;
             result
         };
         // Releases the allocation on any exit that does not record the job,
         // including a cancelled future; disarmed once it reaches `running`.
-        let mut reservation_guard =
+        let reservation_guard =
             LaunchReservationGuard::new(self.allocation.clone(), req.job_id, req.run_attempt);
 
         // This allocation launches nothing, so its cgroup has to be created
@@ -7724,8 +8709,10 @@ impl SlurmAgent for AgentService {
             &self.cgroup,
             cpus,
             memory_mb,
+            memory_ceiling_mb,
             &alloc_result.cpu_ids,
             &device_paths,
+            &crate::step_resources::StepLimits::default(),
         );
         let cgroup_path = match allocation_cgroup(setup, self.cgroup.required) {
             AllocationCgroup::Record(path) => path,
@@ -7757,6 +8744,7 @@ impl SlurmAgent for AgentService {
         // — once per allocation on the node, before the extern stepd (and thus
         // any step workload) starts. Pairs with the node Epilog the extern
         // stepd runs on teardown (owns_job_lifetime(STEP_EXTERN)).
+        let mut cleanup = self.launch_cleanup(reservation_guard, lifecycle);
         if let Some(ref prolog) = self.hooks.prolog {
             let ctx = spur_core::hooks::HookContext {
                 job_id: req.job_id,
@@ -7770,7 +8758,7 @@ impl SlurmAgent for AgentService {
                 cpus,
                 memory_mb,
             };
-            if let Err(e) = spur_core::hooks::run_hook(prolog, &ctx).await {
+            if let Err(e) = cleanup.run_prolog(prolog.clone(), ctx, &alloc_result).await {
                 error!(job_id = req.job_id, error = %e, "prolog hook failed before srun allocation");
                 // Release what the allocation set up so a failed prolog does not
                 // strand the cgroup; the reservation guard releases on return.
@@ -7789,13 +8777,14 @@ impl SlurmAgent for AgentService {
             }
         }
 
-        let runtime_descriptor = if supervise_allocation {
+        let (runtime_descriptor, mut reservation_guard, _lifecycle) = if supervise_allocation {
             let config = executor::JobLaunchConfig {
                 job_id: req.job_id,
                 run_attempt: req.run_attempt,
                 step_id: spur_core::step::STEP_EXTERN,
                 joins_parent_namespaces: false,
                 allocation_holder: false,
+                step_limits: Default::default(),
                 script: String::new(),
                 work_dir: req.work_dir.clone(),
                 name: String::new(),
@@ -7809,6 +8798,7 @@ impl SlurmAgent for AgentService {
                 stdin_path: String::new(),
                 cpus,
                 memory_mb,
+                memory_ceiling_mb,
                 gpu_devices: controller_gpu_ids.clone(),
                 cpu_ids: alloc_result.cpu_ids.clone(),
                 open_mode: None,
@@ -7830,7 +8820,14 @@ impl SlurmAgent for AgentService {
             let admission = self
                 .admit_step_launch(req.job_id, req.run_attempt, spur_core::step::STEP_EXTERN)
                 .await;
-            let (_, mut descriptor) = launch_stepd(
+            if cleanup.cancelled() {
+                cleanup.fail().await;
+                return Err(Status::aborted(format!(
+                    "job {} was cancelled before its allocation started",
+                    req.job_id
+                )));
+            }
+            let launched = launch_stepd(
                 &config,
                 req.run_attempt,
                 &self.reporter.controller_addr,
@@ -7852,11 +8849,18 @@ impl SlurmAgent for AgentService {
                 },
                 &admission,
             )
-            .await
-            .map_err(|error| {
-                self.drain_on_node_fault(&error, req.job_id);
-                Status::unavailable(format!("failed to start allocation stepd: {error}"))
-            })?;
+            .await;
+            let mut descriptor = match launched {
+                Ok((_, descriptor)) => descriptor,
+                Err(error) => {
+                    self.drain_on_node_fault(&error, req.job_id);
+                    cleanup.fail().await;
+                    return Err(Status::unavailable(format!(
+                        "failed to start allocation stepd: {error}"
+                    )));
+                }
+            };
+            let (reservation_guard, lifecycle) = self.hand_off_launch(cleanup).await;
 
             // The allocation's cgroup is created here, not by the supervisor, so
             // record it or a stale session leaves its steps unreaped.
@@ -7887,9 +8891,10 @@ impl SlurmAgent for AgentService {
                     req.job_id
                 )));
             }
-            true
+            (true, reservation_guard, lifecycle)
         } else {
-            false
+            let (reservation_guard, lifecycle) = self.hand_off_launch(cleanup).await;
+            (false, reservation_guard, lifecycle)
         };
 
         let mut jobs = self.running.lock().await;
@@ -7917,6 +8922,7 @@ impl SlurmAgent for AgentService {
             TrackedJob {
                 fabric_binding: fabric_binding.clone(),
                 gpu_binding: gpu_binding.clone(),
+                container: crate::job_entry::JobContainer::None,
                 job: executor::RunningJob::AllocationOnly,
                 rootfs_mode: crate::container::RootfsMode::Extracted,
                 stdout_path: String::new(),
@@ -7933,6 +8939,7 @@ impl SlurmAgent for AgentService {
                 gpu_devices: controller_gpu_ids.clone(),
                 cpus,
                 memory_mb,
+                memory_ceiling_mb,
                 nodelist: req.nodelist,
                 mpi: req.mpi,
                 // Matches the epoch the allocation table was keyed with; 0 from an
@@ -8079,6 +9086,19 @@ impl SlurmAgent for AgentService {
             .admit_step_launch(job_id, step_run_attempt, step_id)
             .await;
 
+        // Taken before the replay checks, so a re-sent step's claim never outlives this call.
+        let claimed_share = (!req.overlap)
+            .then(|| self.step_claims.take((job_id, step_run_attempt, step_id)))
+            .flatten();
+        if self
+            .launch_acceptance
+            .is_cancelled(job_id, step_id, step_run_attempt)
+        {
+            return Err(Status::failed_precondition(format!(
+                "step {job_id}.{step_id} was cancelled"
+            )));
+        }
+
         // Idempotent retry: if the same step already ran (or is still running)
         // for this run_attempt, return its result instead of relaunching.
         // This makes a controller-restart harmless: the re-sent RunStep
@@ -8203,6 +9223,7 @@ impl SlurmAgent for AgentService {
             partition,
             cpus,
             memory_mb,
+            memory_ceiling_mb,
             nodelist,
             job_mpi,
             job_owner,
@@ -8235,6 +9256,7 @@ impl SlurmAgent for AgentService {
                 has_pid_namespace: tracked.has_pid_namespace,
                 has_user_namespace: tracked.has_user_namespace,
                 has_mount_namespace: tracked.has_mount_namespace,
+                container: tracked.container.clone(),
                 uid: tracked.uid,
                 gid: tracked.gid,
                 work_dir: tracked.work_dir.clone(),
@@ -8248,6 +9270,7 @@ impl SlurmAgent for AgentService {
                 tracked.partition.clone(),
                 tracked.cpus,
                 tracked.memory_mb,
+                tracked.memory_ceiling_mb,
                 nodelist,
                 tracked.mpi.clone(),
                 tracked.user.clone(),
@@ -8264,6 +9287,10 @@ impl SlurmAgent for AgentService {
                 "job attempt changed while admitting the step",
             ));
         }
+
+        let step_container_plan =
+            resolve_step_container_plan(req.container.as_ref(), &job_entry, job_id, step_id)?;
+        let joins_parent_namespaces = matches!(step_container_plan, StepContainerPlan::JoinParent);
 
         let job_nodelist = nodelist;
         let step_nodelist = if req.nodelist.trim().is_empty() {
@@ -8282,14 +9309,50 @@ impl SlurmAgent for AgentService {
             .count()
             .max(1) as u32;
 
-        let (mut gpu_env, host_device_plan, container_device_plan) = if gpu_devices.is_empty() {
+        // Held until this RPC returns. Once the step's supervisor is tracked, its
+        // descriptor holds the share too, so a dropped RPC cannot free it early.
+        let gpu_types = self.reporter.gpu_types();
+        // Without a claim (no ClaimStep was sent), reserve in a single phase.
+        if req.claimed && !req.overlap && claimed_share.is_none() {
+            return Err(Status::failed_precondition(format!(
+                "step {job_id}.{step_id}'s claimed share expired before launch"
+            )));
+        }
+        let (step_limits, _step_share_reservation) = match claimed_share {
+            Some(reservation) => (reservation.limits().clone(), Some(reservation)),
+            None => {
+                self.claim_step_share(
+                    req.resources.as_ref(),
+                    (job_id, job_attempt, step_id),
+                    crate::step_resources::StepPlacement {
+                        tasks_on_node: num_tasks,
+                        step_nodes: num_nodes,
+                    },
+                    &crate::step_resources::JobShare {
+                        cpus,
+                        memory_mb,
+                        memory_ceiling_mb,
+                        gpus: &gpu_devices,
+                        gpu_types: &gpu_types,
+                    },
+                    req.overlap,
+                )
+                .await?
+            }
+        };
+        let launch_gpus = step_limits
+            .gpus
+            .clone()
+            .unwrap_or_else(|| gpu_devices.clone());
+
+        let (mut gpu_env, host_device_plan, container_device_plan) = if launch_gpus.is_empty() {
             (HashMap::new(), None, None)
         } else {
             let (mut host_plan, container_plan) = self
                 .device_registry
                 .lock()
                 .await
-                .build_job_injection_plans("gpu", &gpu_devices, req.uid, req.gid)
+                .build_job_injection_plans(&gpu_selection(&launch_gpus), req.uid, req.gid)
                 .map_err(|e| {
                     Status::failed_precondition(format!("GPU injection plan failed: {}", e))
                 })?;
@@ -8299,7 +9362,7 @@ impl SlurmAgent for AgentService {
             host_plan.env.clear();
             (env, Some(host_plan), Some(container_plan))
         };
-        maybe_deny_gpu_env(&mut gpu_env, &gpu_devices);
+        maybe_deny_gpu_env(&mut gpu_env, &launch_gpus);
 
         let mut senv = SpurEnv::new();
         senv.extend(&req.environment);
@@ -8311,7 +9374,7 @@ impl SlurmAgent for AgentService {
         senv.set_with_slurm_twin("SPUR_CPUS_ON_NODE", cpus);
         senv.extend(&gpu_env);
         let mut bind_env = HashMap::new();
-        spur_core::task_launch::apply_gpu_bind_env(&mut bind_env, &req.environment, &gpu_devices);
+        spur_core::task_launch::apply_gpu_bind_env(&mut bind_env, &req.environment, &launch_gpus);
         senv.extend(&bind_env);
         if let Some(cpu_bind) = spur_core::task_launch::unsupported_cpu_bind(&req.environment) {
             warn!(
@@ -8366,6 +9429,11 @@ impl SlurmAgent for AgentService {
         let supervise_step = true;
         #[cfg(test)]
         let supervise_step = supervise_step && !self.force_legacy_launch;
+        if !supervise_step && !step_limits.is_empty() {
+            return Err(Status::failed_precondition(
+                "a step's own limits need a supervised step",
+            ));
+        }
         if !supervise_step {
             drop(lifecycle.take());
         }
@@ -8417,24 +9485,33 @@ impl SlurmAgent for AgentService {
             || step_mpi
             || step_mpirun
         {
-            let step_dir =
-                crate::executor::prepare_step_script_dir(&work_dir, job_id, req.uid, req.gid)
-                    .map_err(|e| {
-                        Status::internal(format!("failed to create step script dir: {e}"))
-                    })?;
+            // In the job's spool folder rather than its work dir: the job picks
+            // the work dir, so a folder there is one root must never create or chown.
+            let dir = match crate::executor::create_job_spool_dir_under(
+                &self.job_spool_roots,
+                job_id,
+                req.uid,
+                req.gid,
+            ) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    self.drain_on_node_fault(&error, job_id);
+                    return Err(Status::internal(format!("step script dir: {error}")));
+                }
+            };
+            let owner = crate::executor::job_scratch_owner(req.uid, req.gid);
             let mut guard = StepScriptCleanup {
-                dir: step_dir.clone(),
-                paths: Vec::new(),
+                dir,
+                names: Vec::new(),
             };
 
             let (user_script_name, wrapper_name) = step_scratch_names(node_id, step_id);
-            let user_script_path = step_dir.join(user_script_name);
             let user_script = build_one_shot_command_script(&req.command)?;
-            crate::executor::write_job_scratch(&user_script_path, &user_script, req.uid, req.gid)
-                .map_err(|e| Status::internal(format!("failed to write step script: {e}")))?;
-            guard.paths.push(user_script_path.clone());
+            let user_script_path =
+                self.write_step_script(&guard.dir, &user_script_name, &user_script, owner, job_id)?;
+            guard.names.push(user_script_name);
 
-            let wrapper_path = step_dir.join(wrapper_name);
+            let wrapper_path = guard.dir.join(&wrapper_name);
             let wrapper = if step_mpirun {
                 let total_tasks = step_num_tasks.max(num_tasks);
                 let user_cmd = shlex::try_join(req.command.iter().map(String::as_str))
@@ -8485,10 +9562,9 @@ impl SlurmAgent for AgentService {
                 ))
             };
             if let Some(wrapper) = wrapper {
-                crate::executor::write_job_scratch(&wrapper_path, &wrapper, req.uid, req.gid)
-                    .map_err(|e| Status::internal(format!("failed to write step wrapper: {e}")))?;
+                self.write_step_script(&guard.dir, &wrapper_name, &wrapper, owner, job_id)?;
             }
-            guard.paths.push(wrapper_path.clone());
+            guard.names.push(wrapper_name);
 
             if num_tasks > 1 {
                 senv.set("SPUR_TASK_OFFSET", req.task_offset);
@@ -8510,6 +9586,9 @@ impl SlurmAgent for AgentService {
         let _step_script_guard = step_script_cleanup;
 
         let mut env = senv.into_map();
+        if step_limits.gpus.is_some() {
+            spur_core::task_launch::localize_gpu_selectors(&mut env);
+        }
         if num_tasks > 1 && step_mpi {
             mpi_plugin::strip_launcher_mpi_env(&mut env);
         }
@@ -8575,33 +9654,22 @@ impl SlurmAgent for AgentService {
             }
         }
 
-        let joins_parent_namespaces = job_entry.has_namespaces() && job_entry.pid > 0;
         let mut supervised_rootfs_mode = None;
         let mut supervised_step_cfg = if supervise_step {
             let command: Vec<String> = std::iter::once(program.clone())
                 .chain(program_args.iter().cloned())
                 .collect();
-            let step_script =
-                supervised_step_script(&job_entry, req.uid, req.gid, &work_dir, &command)?;
-            let username = job_owner.clone();
-            let container = match resolve_step_container_plan(
-                req.container.as_ref(),
+            let step_script = supervised_step_script(
+                &job_entry,
                 joins_parent_namespaces,
-            ) {
-                StepContainerPlan::None => {
-                    if joins_parent_namespaces {
-                        if let Some(c) = req.container.as_ref().filter(|c| !c.image.is_empty()) {
-                            warn!(
-                                job_id,
-                                step_id,
-                                image = %c.image,
-                                "step --container-image ignored: joining the parent job's \
-                                 running container instead of building a new one"
-                            );
-                        }
-                    }
-                    None
-                }
+                req.uid,
+                req.gid,
+                &work_dir,
+                &command,
+            )?;
+            let username = job_owner.clone();
+            let container = match &step_container_plan {
+                StepContainerPlan::JoinParent | StepContainerPlan::Host => None,
                 StepContainerPlan::Fresh(c) => {
                     let home_dir = env
                         .get("HOME")
@@ -8610,9 +9678,9 @@ impl SlurmAgent for AgentService {
                     let (launch, rootfs_mode) = stage_fresh_container_step(
                         &self.cluster_id,
                         self.allow_root_jobs,
-                        &c,
+                        c,
                         FreshContainerContext {
-                            gpu_devices: gpu_devices.clone(),
+                            gpu_devices: launch_gpus.clone(),
                             device_plan: container_device_plan.clone(),
                             uid: req.uid,
                             gid: req.gid,
@@ -8651,6 +9719,7 @@ impl SlurmAgent for AgentService {
                 stdin_path: String::new(),
                 cpus,
                 memory_mb,
+                memory_ceiling_mb,
                 gpu_devices: gpu_devices.clone(),
                 cpu_ids: Vec::new(),
                 uid: req.uid,
@@ -8667,6 +9736,7 @@ impl SlurmAgent for AgentService {
                 cgroup: self.cgroup.clone(),
                 io_mode: executor::LaunchIo::File,
                 pmix_multi_task: step_mpi && num_tasks > 1,
+                step_limits,
             })
         } else {
             None
@@ -8724,10 +9794,11 @@ impl SlurmAgent for AgentService {
         };
 
         // Dispatch paths, each wiring the step's stdio to the spool files above.
-        // `None` means the step was cancelled before it ran.
-        let maybe_status: Option<std::process::ExitStatus> = if let Some(step_cfg) =
-            supervised_step_cfg.take()
-        {
+        // `None` means the step was cancelled before it ran. Each arm reduces
+        // its own result (a real `ExitStatus` for the three host/container
+        // arms, an already-decoded reply for the supervised one) to the same
+        // (shell exit code, oom_killed) shape so the response is built once.
+        let maybe_reply: Option<(i32, bool)> = if let Some(step_cfg) = supervised_step_cfg.take() {
             // Supervised: the step gets its own spurstepd and outlives a restart
             // of this agent. Its script enters the parent's namespaces, if any,
             // so the supervisor itself stays outside them.
@@ -8740,24 +9811,9 @@ impl SlurmAgent for AgentService {
                 persist_cred,
             )
             .await?
-        } else if job_entry.has_namespaces() && job_entry.pid > 0 {
-            // Case 1: parent job is containerized — enter its namespaces via nsenter
-            // (srun inside sbatch/salloc --container-image).
-            //
-            // If the step asked for its own image, it is not honored here: the
-            // step joins the parent's live container. Leave a trace rather than
-            // silently dropping it.
-            if let Some(c) = req.container.as_ref() {
-                if !c.image.is_empty() {
-                    warn!(
-                        job_id,
-                        step_id,
-                        image = %c.image,
-                        "step --container-image ignored: joining the parent job's \
-                         running container instead of building a new one"
-                    );
-                }
-            }
+        } else if joins_parent_namespaces {
+            // Case 1: the step joins the job's namespaces via nsenter, whether
+            // those are a job-level container's or the batch job's own.
             // Enter the step's work_dir *inside* the container by cd-ing in a
             // shell that runs after nsenter — a host-side chdir does not
             // survive entering the container's pivoted mount namespace, and
@@ -8809,13 +9865,13 @@ impl SlurmAgent for AgentService {
                 self.cgroup.required,
             )
             .await?
-        } else if req.container.as_ref().is_some_and(|c| !c.image.is_empty()) {
-            // Case 2: standalone srun --container-image with no running parent
-            // container — set up a fresh rootfs for this step.
-            let c = req
-                .container
-                .as_ref()
-                .expect("container present in this arm");
+            .map(|status| {
+                // The legacy direct-launch path (force_legacy_launch, test-only)
+                // never sees the cgroup OOM annotation spurstepd adds.
+                (spur_core::process::shell_exit_code(&status), false)
+            })
+        } else if let StepContainerPlan::Fresh(c) = &step_container_plan {
+            // Case 2: the step builds its own rootfs, outside the job's namespaces.
             let step_uid = req.uid;
             let step_gid = req.gid;
 
@@ -8880,14 +9936,16 @@ impl SlurmAgent for AgentService {
                     username
                 },
                 home_dir,
+                withheld_socket: None,
                 device_plan: container_device_plan,
             };
             crate::container::maybe_bind_auth_socket(
-                &mut container_cfg.mounts,
+                &mut container_cfg,
                 &self.cluster_id,
-                step_uid,
                 self.allow_root_jobs,
-            );
+                c.auth_socket,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
             let image_path = crate::container::resolve_image(&c.image, None, Some(step_uid))
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -8914,11 +9972,9 @@ impl SlurmAgent for AgentService {
             // Multi-task and labeled commands use agent-generated wrappers. A
             // fresh container cannot see their host paths after pivot_root.
             if let Some(ref scripts) = _step_script_guard {
-                scripts
-                    .stage_in_rootfs(&rootfs, step_uid, step_gid)
-                    .map_err(|e| {
-                        Status::internal(format!("failed to stage step scripts in container: {e}"))
-                    })?;
+                container_cfg
+                    .mounts
+                    .push(crate::executor::job_spool_mount(&scripts.dir));
             }
 
             // Write the step command as a script inside the rootfs so it's
@@ -8933,22 +9989,12 @@ impl SlurmAgent for AgentService {
                 })?;
                 format!("#!/bin/bash\n{joined}\n")
             };
-            let script_in_rootfs = format!(
-                "{}/tmp/spur_step_{}_{}.sh",
-                rootfs.display(),
-                job_id,
-                step_id
-            );
-            std::fs::write(&script_in_rootfs, &step_script_content)
-                .map_err(|e| Status::internal(format!("failed to write step script: {e}")))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &script_in_rootfs,
-                    std::fs::Permissions::from_mode(0o755),
-                );
-            }
+            crate::container::write_entry_script(
+                &rootfs,
+                &format!("spur_step_{job_id}_{step_id}.sh"),
+                &step_script_content,
+            )
+            .map_err(|e| Status::internal(format!("failed to write step script: {e}")))?;
 
             // Script path inside the container (after pivot_root, host paths are gone).
             let script_in_container = format!("/tmp/spur_step_{}_{}.sh", job_id, step_id);
@@ -8973,7 +10019,11 @@ impl SlurmAgent for AgentService {
             if child_pid != 0 {
                 rootfs_guard.pid = Some(child_pid);
             }
-            maybe_status
+            maybe_status.map(|status| {
+                // The legacy direct-launch path (force_legacy_launch, test-only)
+                // never sees the cgroup OOM annotation spurstepd adds.
+                (spur_core::process::shell_exit_code(&status), false)
+            })
         } else {
             // Case 3: no container — plain host process. Route through the same
             // launch plan as the other arms so the child joins the job cgroup.
@@ -9007,10 +10057,15 @@ impl SlurmAgent for AgentService {
                 self.cgroup.required,
             )
             .await?
+            .map(|status| {
+                // The legacy direct-launch path (force_legacy_launch, test-only)
+                // never sees the cgroup OOM annotation spurstepd adds.
+                (spur_core::process::shell_exit_code(&status), false)
+            })
         };
 
-        let status = match maybe_status {
-            Some(s) => s,
+        let (exit_code, oom) = match maybe_reply {
+            Some(reply) => reply,
             None => return Ok(Response::new(cancelled_step_response())),
         };
 
@@ -9044,8 +10099,8 @@ impl SlurmAgent for AgentService {
         // Backward-compatible: the response still carries the step's output by
         // reading the spool files back, which is what bounds it in memory.
         let read_back = |path: String| async move {
-            match tokio::fs::read(&path).await {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            match crate::scratch::read_spool_file(std::path::Path::new(&path)).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) => {
                     // Don't fail the step over a read-back error, but log it so a
                     // missing response body can be correlated with a filesystem
@@ -9057,9 +10112,10 @@ impl SlurmAgent for AgentService {
         };
         let stdout = read_back(stdout_path).await;
         Ok(Response::new(RunCommandResponse {
-            exit_code: spur_core::process::shell_exit_code(&status),
+            exit_code,
             stdout,
             stderr: read_back(stderr_path).await,
+            oom_killed: oom,
         }))
     }
 
@@ -9211,15 +10267,16 @@ impl SlurmAgent for AgentService {
                     return;
                 }
                 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-                let mut file = match tokio::fs::File::open(&file_path).await {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(Status::internal(format!("open step output file: {e}"))))
-                            .await;
-                        return;
-                    }
-                };
+                let mut file =
+                    match crate::scratch::open_spool_file(std::path::Path::new(&file_path)).await {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(Status::internal(format!("open step output file: {e}"))))
+                                .await;
+                            return;
+                        }
+                    };
                 // Tail incrementally: seek to the last offset and read only the
                 // newly appended bytes each poll, instead of re-reading the whole
                 // file (which is O(n^2) for high-volume steps).
@@ -9472,14 +10529,28 @@ impl SlurmAgent for AgentService {
             return Err(Status::permission_denied(msg));
         }
 
-        let parent_has_namespaces = entry.has_namespaces() && entry.pid > 0;
-        let container_plan =
-            resolve_step_container_plan(init.container.as_ref(), parent_has_namespaces);
+        let container_plan = resolve_step_container_plan(
+            init.container.as_ref(),
+            &entry,
+            init.job_id,
+            spur_core::step::STEP_INTERACTIVE,
+        )?;
+        let joins_parent_namespaces = matches!(container_plan, StepContainerPlan::JoinParent);
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<InteractiveOutput, Status>>(64);
 
         let step_id = spur_core::step::STEP_INTERACTIVE;
-        let (run_attempt, cpus, memory_mb, gpu_devices, partition, nodelist, user, allocation) = {
+        let (
+            run_attempt,
+            cpus,
+            memory_mb,
+            memory_ceiling_mb,
+            gpu_devices,
+            partition,
+            nodelist,
+            user,
+            allocation,
+        ) = {
             let jobs = self.running.lock().await;
             let tracked = jobs.get(&init.job_id).ok_or_else(|| {
                 Status::failed_precondition(format!(
@@ -9491,6 +10562,7 @@ impl SlurmAgent for AgentService {
                 tracked.run_attempt,
                 tracked.cpus,
                 tracked.memory_mb,
+                tracked.memory_ceiling_mb,
                 tracked.gpu_devices.clone(),
                 tracked.partition.clone(),
                 tracked.nodelist.clone(),
@@ -9566,9 +10638,8 @@ impl SlurmAgent for AgentService {
                     run_attempt,
                     step_id,
                 )?;
-                let shell_code = spur_core::process::shell_exit_code(&step_exit_status(
-                    crate::step_completion::StepOutcome { exit_code, signal },
-                ));
+                let shell_code =
+                    step_reply(crate::step_completion::StepOutcome { exit_code, signal }).0;
                 info!(
                     job_id = init.job_id,
                     shell_code, "terminal already finished; reporting its recorded exit"
@@ -9599,24 +10670,18 @@ impl SlurmAgent for AgentService {
                 }
                 None => {
                     self.ensure_node_cleanup_ready()?;
-                    let script = interactive_step_script(&entry, entry.uid, entry.gid, &argv)?;
+                    let script = interactive_step_script(
+                        &entry,
+                        joins_parent_namespaces,
+                        entry.uid,
+                        entry.gid,
+                        &argv,
+                    )?;
                     let mut container_rootfs_mode = None;
                     let mut fresh_container_env: Option<HashMap<String, String>> = None;
                     let mut host_identity_env: Option<HashMap<String, String>> = None;
                     let container = match &container_plan {
-                        StepContainerPlan::None => {
-                            if parent_has_namespaces {
-                                if let Some(c) =
-                                    init.container.as_ref().filter(|c| !c.image.is_empty())
-                                {
-                                    warn!(
-                                        job_id = init.job_id,
-                                        image = %c.image,
-                                        "step --container-image ignored: joining the parent job's \
-                                         running container instead of building a new one"
-                                    );
-                                }
-                            }
+                        StepContainerPlan::JoinParent | StepContainerPlan::Host => {
                             if entry.uid > 0 {
                                 if let Some(user) = nix::unistd::User::from_uid(
                                     nix::unistd::Uid::from_raw(entry.uid),
@@ -9657,8 +10722,7 @@ impl SlurmAgent for AgentService {
                                     .lock()
                                     .await
                                     .build_job_injection_plans(
-                                        "gpu",
-                                        &gpu_devices,
+                                        &gpu_selection(&gpu_devices),
                                         entry.uid,
                                         entry.gid,
                                     )
@@ -9724,8 +10788,9 @@ impl SlurmAgent for AgentService {
                         job_id: init.job_id,
                         run_attempt,
                         step_id,
-                        joins_parent_namespaces: parent_has_namespaces,
+                        joins_parent_namespaces,
                         allocation_holder: false,
+                        step_limits: Default::default(),
                         script,
                         work_dir: entry.work_dir.clone(),
                         name: format!("{}.{}", init.job_id, step_id),
@@ -9744,6 +10809,7 @@ impl SlurmAgent for AgentService {
                         stdin_path: String::new(),
                         cpus,
                         memory_mb,
+                        memory_ceiling_mb,
                         gpu_devices,
                         cpu_ids: Vec::new(),
                         open_mode: None,
@@ -10136,6 +11202,20 @@ impl SlurmAgent for AgentService {
     }
 }
 
+/// A launch whose GPUs' reserved CPUs a job from before a core-layout change
+/// still holds. Still `ResourceExhausted`, so an older controller keeps its
+/// path; the trailer lets a newer one spare the job's requeue budget.
+fn reserved_cpus_held_refusal() -> Status {
+    let mut status = Status::resource_exhausted(
+        "reserved CPUs of the allocated GPUs are held by a job from before a core-layout change",
+    );
+    status.metadata_mut().insert(
+        spur_proto::LAUNCH_REFUSAL_HEADER,
+        tonic::metadata::MetadataValue::from_static(spur_proto::REFUSAL_RESERVED_CPUS_HELD),
+    );
+    status
+}
+
 impl AgentService {
     /// Refuse a new workload unless the node's core/memory specialization layout
     /// is in effect, independent of `[cgroup] required`.
@@ -10153,6 +11233,12 @@ impl AgentService {
     }
 
     fn ensure_node_cleanup_ready(&self) -> Result<(), Status> {
+        if self.pending_quarantines.any() {
+            warn!("refusing new work until the controller quarantines this node after a failed epilog");
+            return Err(Status::resource_exhausted(
+                "node is waiting to be drained after a failed epilog",
+            ));
+        }
         crate::stepd::StepdStore::new(&self.stepd_state_dir)
             .ensure_cleanup_ready()
             .map_err(|error| {
@@ -10171,6 +11257,150 @@ impl AgentService {
                 request_node_drain(&controller, &node_name, &drain_reason, job_id).await;
             });
         }
+    }
+
+    /// Takes over a launch's reservation and job id at prolog entry; with a
+    /// prolog configured, the reservation is held against cancel and reclaim
+    /// from here until the launch hands it to a supervisor or tears it down.
+    fn launch_cleanup(
+        &self,
+        reservation: LaunchReservationGuard,
+        lifecycle: crate::job_lifecycle::KeyedLifecycleGuard<u32>,
+    ) -> LaunchCleanup {
+        let hold = self.hooks.prolog.is_some().then(|| {
+            self.launch_holds
+                .begin(reservation.job_id, reservation.run_attempt)
+        });
+        LaunchCleanup(Some(LaunchCleanupParts {
+            reservation,
+            lifecycle,
+            hold,
+            prolog: None,
+            epilog: self.hooks.epilog.clone(),
+            epilog_ctx: None,
+            epilog_timeout: self.hooks.epilog_timeout(),
+            reporter: self.reporter.clone(),
+            records: LaunchRecords::new(&self.stepd_state_dir),
+            record: None,
+            pending_quarantines: self.pending_quarantines.clone(),
+        }))
+    }
+
+    /// Takes back what a previous agent's launches still held between prolog
+    /// entry and a supervisor: their resources and job ids are held again, a
+    /// hook it left running is killed, and the epilog runs again, or the
+    /// pending quarantine is retried, before anything is released. Runs before
+    /// the agent serves, after the adopted supervisors are replayed.
+    pub async fn recover_launch_holds(&self) {
+        let records = LaunchRecords::new(&self.stepd_state_dir);
+        let recovered = match records.load() {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                error!(%error, "cannot read launch hold records; their epilogs are not rerun");
+                return;
+            }
+        };
+        for record in newest_attempt_per_job(recovered, &records) {
+            let (job_id, run_attempt) = (record.job_id, record.run_attempt);
+            if self.supervisor_adopted(job_id, run_attempt).await {
+                forget_launch_record(&records, job_id, run_attempt);
+                continue;
+            }
+            if let Some(hook) = record.phase.hook() {
+                if crate::teardown_lease::kill_orphaned_hook(hook) {
+                    warn!(
+                        job_id,
+                        run_attempt,
+                        pid = hook.pid,
+                        "killed a hook the previous agent left running"
+                    );
+                }
+            }
+            let restored = self.allocation.lock().await.restore_for_job(
+                job_id,
+                run_attempt,
+                &record.cpu_ids,
+                record.memory_mb,
+                &record.gpu_ids,
+            );
+            // An epilog run without the resources held could undo another job's state.
+            if let Err(error) = &restored {
+                error!(
+                    job_id,
+                    run_attempt,
+                    ?error,
+                    "cannot hold a recovered launch's resources again; quarantining instead of rerunning its epilog"
+                );
+            }
+            let pending = (record.phase == LaunchPhase::QuarantinePending || restored.is_err())
+                .then(|| self.pending_quarantines.begin());
+            let parts = LaunchCleanupParts {
+                reservation: LaunchReservationGuard::new(
+                    self.allocation.clone(),
+                    job_id,
+                    run_attempt,
+                ),
+                lifecycle: self.lifecycle.acquire(job_id).await,
+                hold: Some(self.launch_holds.begin(job_id, run_attempt)),
+                prolog: None,
+                epilog: self.hooks.epilog.clone(),
+                epilog_ctx: Some(epilog_context(record.prolog_ctx.clone())),
+                epilog_timeout: self.hooks.epilog_timeout(),
+                reporter: self.reporter.clone(),
+                records: records.clone(),
+                record: Some(record),
+                pending_quarantines: self.pending_quarantines.clone(),
+            };
+            info!(
+                job_id,
+                run_attempt, "finishing a launch's teardown the previous agent left owed"
+            );
+            tokio::spawn(parts.finish_recovered(pending));
+        }
+    }
+
+    async fn supervisor_adopted(&self, job_id: u32, run_attempt: u32) -> bool {
+        self.stepds
+            .lock()
+            .await
+            .values()
+            .any(|session| session.job_id == job_id && session.run_attempt >= run_attempt)
+    }
+
+    /// Gives a started launch back its reservation and job id. A cancel the
+    /// hold deferred is applied now, so the commit finds the reservation gone,
+    /// the same as a cancel landing mid-launch without a prolog.
+    async fn hand_off_launch(
+        &self,
+        cleanup: LaunchCleanup,
+    ) -> (
+        LaunchReservationGuard,
+        crate::job_lifecycle::KeyedLifecycleGuard<u32>,
+    ) {
+        let (reservation, lifecycle, cancelled) = cleanup.hand_off();
+        if cancelled {
+            self.allocation
+                .lock()
+                .await
+                .release_job_if(reservation.job_id, reservation.run_attempt);
+        }
+        (reservation, lifecycle)
+    }
+
+    fn write_step_script(
+        &self,
+        dir: &crate::scratch::ScratchDir,
+        name: &str,
+        content: &str,
+        owner: crate::scratch::ScratchOwner,
+        job_id: u32,
+    ) -> Result<std::path::PathBuf, Status> {
+        executor::write_spool_scratch(dir, name, content, owner, "write step script").map_err(
+            |error| {
+                self.drain_on_node_fault(&error, job_id);
+                Status::internal(format!("failed to write step script: {error}"))
+            },
+        )
     }
 
     /// Drops the tracked entry for `job_id` only if it's still `run_attempt` —
@@ -10250,7 +11480,7 @@ impl AgentService {
             .device_registry
             .lock()
             .await
-            .build_job_injection_plans("gpu", gpu_devices, uid, gid)
+            .build_job_injection_plans(&gpu_selection(gpu_devices), uid, gid)
             .map_err(|e| {
                 error!(job_id, error = %e, "device registry resolution failed");
                 Status::failed_precondition(format!("device resolution failed: {}", e))
@@ -10363,7 +11593,7 @@ impl AgentService {
 
     /// Exclude exactly the held layout's spec CPUs, under the allocation lock.
     fn apply_spec_exclusions(&self, alloc: &mut NodeAllocation) {
-        alloc.set_spec_exclusions(&self.reporter.held_spec_cpus());
+        self.reporter.held_exclusions().apply(alloc);
     }
 
     /// Record controller-allocated GPUs and reserve the local CPU/memory budget.
@@ -10400,7 +11630,8 @@ impl AgentService {
         // Hold running across the reclaim (running-then-allocation, as in commit)
         // so a concurrent commit can't make a live owner look stale.
         let running = self.running.lock().await;
-        let live: std::collections::HashSet<u32> = running.keys().copied().collect();
+        let mut live: std::collections::HashSet<u32> = running.keys().copied().collect();
+        live.extend(self.launch_holds.job_ids());
 
         let mut alloc = self.allocation.lock().await;
 
@@ -10502,8 +11733,20 @@ impl AgentService {
                     "job {job_id} was superseded by a newer attempt on this node"
                 )));
             }
-            // Only a replay of recorded cores can raise this; dispatch derives
-            // its own, so reaching here means the ledger disagrees with the node.
+            // A job placed under an earlier layout still sits on these GPUs'
+            // reserved CPUs. It frees them on its own, so the refusal says so.
+            Err(AllocError::ReservedCpusHeld) => {
+                warn!(
+                    job_id,
+                    gpus = ?controller_gpu_ids,
+                    "rejecting launch: its GPUs' reserved CPUs are held by a job from \
+                     before a core-layout change"
+                );
+                return Err(reserved_cpus_held_refusal());
+            }
+            // The general pool is shorter than the controller counted.
+            // Resource-exhausted requeues the job instead of running it on CPUs
+            // it was never charged for.
             Err(AllocError::CpusUnavailable) => {
                 warn!(job_id, "rejecting launch: allocated cores unavailable");
                 return Err(Status::resource_exhausted(
@@ -11229,10 +12472,29 @@ impl AgentService {
     ///
     /// Backs `exec_in_job` and `interactive_session` (attach), both reachable
     /// only after the controller's `job.state == Running` check — i.e. every
-    /// node has confirmed LaunchJob (confirm_dispatch_on_nodes) — so no retry
-    /// on a miss. Restart mid-job (empty `running`) is the one uncovered case.
+    /// node has confirmed LaunchJob (confirm_dispatch_on_nodes). The controller
+    /// releases the batch workload only after that, so an entry waits for the
+    /// release rather than being read with no process to take the job's
+    /// environment and namespaces from, and is `Unavailable` if the release
+    /// never comes. Restart mid-job (empty `running`) is the one uncovered case.
     async fn job_entry(&self, job_id: u32) -> Result<crate::job_entry::JobEntry, Status> {
-        let supervised = self.supervised_state(job_id).await;
+        self.job_entry_polling(job_id, BATCH_RELEASE_POLLS).await
+    }
+
+    async fn job_entry_polling(
+        &self,
+        job_id: u32,
+        release_polls: u32,
+    ) -> Result<crate::job_entry::JobEntry, Status> {
+        let supervised = match self.batch_workload(job_id, release_polls).await {
+            BatchWorkload::Live(snapshot) => Some(snapshot),
+            BatchWorkload::Gated => {
+                return Err(Status::unavailable(format!(
+                    "job {job_id} was not released on this node"
+                )))
+            }
+            BatchWorkload::Unknown => self.supervised_state(job_id).await,
+        };
         let supervised_pid = supervised.as_ref().map(|state| state.job_pid);
         // The supervisor creates the cgroup after spurd's launch returns, so it
         // is read live rather than from the descriptor written before the exec.
@@ -11259,6 +12521,7 @@ impl AgentService {
             has_pid_namespace: tracked.has_pid_namespace,
             has_user_namespace: tracked.has_user_namespace,
             has_mount_namespace: tracked.has_mount_namespace,
+            container: tracked.container.clone(),
             uid: tracked.uid,
             gid: tracked.gid,
             work_dir: tracked.work_dir.clone(),
@@ -11556,6 +12819,7 @@ impl TrackedJob {
         Self {
             job: executor::RunningJob::AllocationOnly,
             rootfs_mode: crate::container::RootfsMode::Extracted,
+            container: crate::job_entry::JobContainer::None,
             stdout_path: "/dev/null".into(),
             stderr_path: "/dev/null".into(),
             has_pid_namespace: false,
@@ -11572,6 +12836,7 @@ impl TrackedJob {
             gpu_binding: None,
             cpus: 1,
             memory_mb: 0,
+            memory_ceiling_mb: 0,
             nodelist: String::new(),
             mpi: String::new(),
             run_attempt: 0,
@@ -11638,6 +12903,7 @@ impl AgentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spur_core::device::Device;
     use spur_core::resource::ResourceSet;
     use tonic::Request;
 
@@ -12035,6 +13301,39 @@ mod tests {
             .expect_err("an unconfirmed fence must refuse the launch");
 
         assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_run_one_kept(&svc, spur_core::step::STEP_BATCH).await;
+    }
+
+    #[tokio::test]
+    async fn a_launch_with_an_unknown_placement_fences_nothing() {
+        let svc = test_agent_service(test_reporter()).with_supervised_launch();
+        let cgroup_root = tempfile::tempdir().expect("cgroup root");
+        seed_unfenceable_run(&svc, spur_core::step::STEP_BATCH, &cgroup_root).await;
+
+        let refused = svc
+            .launch_job(Request::new(LaunchJobRequest {
+                job_id: 79,
+                run_attempt: 2,
+                script_placement: "per-socket".into(),
+                spec: Some(JobSpec {
+                    uid: 1000,
+                    name: "j".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    num_tasks: 1,
+                    num_nodes: 1,
+                    cpus_per_task: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("an unknown placement must be refused");
+
+        assert_eq!(
+            refused.code(),
+            tonic::Code::InvalidArgument,
+            "refused before the fence is even tried: {refused}"
+        );
         assert_run_one_kept(&svc, spur_core::step::STEP_BATCH).await;
     }
 
@@ -12706,6 +14005,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_launch_leaves_its_credential_unrecorded() {
+        use spur_core::native_cred::{CredentialKind, ExecutionCredential, NodeResourceSlice};
+
+        let mut svc = test_agent_service(test_reporter());
+        svc.cluster_id = "launch-test".into();
+        let now = spur_core::native_mint::unix_now().expect("time");
+        let (private, public) =
+            spur_core::native_jwks::generate_ed25519_jwks("fixture").expect("keys");
+        let signing =
+            spur_core::native_jwks::Ed25519SigningKeySet::from_bytes(private.as_bytes(), now)
+                .expect("signing");
+        svc.cred_keys = Some(Arc::new(
+            spur_core::native_jwks::Ed25519VerifyKeySet::from_bytes(public.as_bytes(), now)
+                .expect("verification"),
+        ));
+        let script = "#!/bin/bash\ntrue\n";
+        let credential = ExecutionCredential {
+            kind: CredentialKind::Job,
+            cluster_id: svc.cluster_id.clone(),
+            key_id: String::new(),
+            job_id: 79,
+            step_id: 0,
+            run_attempt: 1,
+            user: "fixture".into(),
+            uid: 1000,
+            gid: 1000,
+            supplementary_gids: vec![],
+            account: String::new(),
+            partition: String::new(),
+            qos: String::new(),
+            resources_by_node: vec![NodeResourceSlice {
+                node: svc.reporter.hostname.clone(),
+                cpus: 0,
+                memory_mb: 0,
+                devices: vec![],
+            }],
+            command_digest: spur_core::native_exec::command_digest(script, &[], ""),
+            container_digest: None,
+            issued_at: now,
+            not_before: now,
+            expires_at: now + 3600,
+            credential_id: [2; 16],
+        };
+
+        let refused = svc
+            .launch_job(Request::new(LaunchJobRequest {
+                job_id: 79,
+                run_attempt: 1,
+                script_placement: "per-socket".into(),
+                execution_credential: spur_core::native_exec::sign_execution(
+                    credential.clone(),
+                    &signing,
+                    now,
+                )
+                .expect("token"),
+                spec: Some(JobSpec {
+                    uid: 1000,
+                    gid: 1000,
+                    name: "j".into(),
+                    script: script.into(),
+                    num_tasks: 1,
+                    num_nodes: 1,
+                    cpus_per_task: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("an unknown placement must be refused");
+
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+        assert_eq!(
+            svc.launch_acceptance.accept(&credential),
+            Ok(true),
+            "a retry must launch rather than read as already launched"
+        );
+    }
+
+    #[tokio::test]
     async fn a_step_launch_admission_blocks_a_duplicate_until_it_is_released() {
         let svc = Arc::new(AgentService::new(
             test_reporter(),
@@ -13016,6 +14394,7 @@ mod tests {
             .append(&crate::stepd::StepdObligation::ExitObserved {
                 exit_code: 9,
                 signal: 15,
+                synthesized: false,
             })
             .expect("record exit");
         assert_eq!(
@@ -13224,6 +14603,7 @@ mod tests {
             .append(&crate::stepd::StepdObligation::ExitObserved {
                 exit_code: 0,
                 signal: 0,
+                synthesized: false,
             })
             .expect("record exit");
         store
@@ -13758,6 +15138,263 @@ mod tests {
         );
     }
 
+    // The node epilog runs only after a real exit is recorded, so a supervisor
+    // lost before one never left it unfinished.
+    #[tokio::test]
+    async fn fencing_a_stepd_lost_before_it_recorded_an_exit_does_not_drain() {
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+
+        fence_against_controller(controller_addr, &store).await;
+
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].drain_reason.is_empty());
+    }
+
+    // A supervisor lost outside a leased phase, such as in TaskEpilog, leaves
+    // no lease; its recorded exit alone shows the epilog never confirmed.
+    #[tokio::test]
+    async fn fencing_a_stepd_lost_after_its_exit_drains_without_a_lease() {
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+        store
+            .prepare_session_dir(42, 7, spur_core::step::STEP_BATCH)
+            .expect("session directory");
+        store
+            .obligations(42, 7, spur_core::step::STEP_BATCH)
+            .append(&crate::stepd::StepdObligation::ExitObserved {
+                exit_code: 0,
+                signal: 0,
+                synthesized: false,
+            })
+            .expect("record the exit");
+
+        fence_against_controller(controller_addr, &store).await;
+
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].drain_reason, TEARDOWN_INTERRUPTED_DRAIN_REASON);
+    }
+
+    // Root ignores file modes, so a corrupt ledger stands in for one that
+    // cannot be written: either way the settlement cannot be recorded.
+    #[tokio::test]
+    async fn fencing_a_stepd_whose_teardown_cannot_be_settled_still_drains() {
+        use std::io::Write;
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+        let session = store
+            .prepare_session_dir(42, 7, spur_core::step::STEP_BATCH)
+            .expect("session directory");
+        store
+            .obligations(42, 7, spur_core::step::STEP_BATCH)
+            .append(&crate::stepd::StepdObligation::ExitObserved {
+                exit_code: 0,
+                signal: 0,
+                synthesized: false,
+            })
+            .expect("record the exit");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(session.join(crate::stepd::OBLIGATION_FILE))
+            .and_then(|mut ledger| ledger.write_all(b"not an obligation\n"))
+            .expect("corrupt the ledger");
+
+        fence_against_controller(controller_addr, &store).await;
+
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].drain_reason, TEARDOWN_INTERRUPTED_DRAIN_REASON);
+    }
+
+    /// A dead supervisor's session whose node epilog was still running: the
+    /// returned child is that epilog, left behind in its own process group.
+    /// The epilog readies the node for its next job, so the node must drain.
+    fn session_lost_mid_epilog(
+        store: &crate::stepd::StepdStore,
+    ) -> (crate::stepd::StepdDescriptor, std::process::Child) {
+        const GROUP_TOKEN: &str = "orphaned-epilog";
+        let descriptor = fenced_session(store);
+        let mut orphan = std::process::Command::new("sleep");
+        std::os::unix::process::CommandExt::process_group(&mut orphan, 0);
+        let orphan = orphan
+            .arg("300")
+            .env(spur_core::hooks::HOOK_GROUP_TOKEN_ENV, GROUP_TOKEN)
+            .spawn()
+            .expect("spawn orphaned epilog");
+        store
+            .obligations(42, 7, spur_core::step::STEP_BATCH)
+            .append(&crate::stepd::StepdObligation::ExitObserved {
+                exit_code: 0,
+                signal: 0,
+                synthesized: false,
+            })
+            .expect("record the exit");
+        let lease = crate::teardown_lease::TeardownLease::new(
+            crate::teardown_lease::TeardownPhase::Epilog,
+            std::time::Duration::from_secs(300),
+        )
+        .expect("lease")
+        .with_hook(crate::teardown_lease::HookProcess {
+            pid: orphan.id(),
+            group_token: GROUP_TOKEN.into(),
+        });
+        crate::teardown_lease::grant(
+            &store.session_dir(
+                descriptor.job_id,
+                descriptor.run_attempt,
+                descriptor.step_id,
+            ),
+            &lease,
+        )
+        .expect("grant lease");
+        (descriptor, orphan)
+    }
+
+    #[tokio::test]
+    async fn fencing_a_stepd_lost_mid_epilog_kills_the_orphan_and_drains_the_node() {
+        use std::os::unix::process::ExitStatusExt;
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+        let (_descriptor, mut orphan) = session_lost_mid_epilog(&store);
+
+        fence_against_controller(controller_addr, &store).await;
+
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].drain_reason, TEARDOWN_INTERRUPTED_DRAIN_REASON);
+        assert_eq!(
+            orphan.wait().expect("reap the orphan").signal(),
+            Some(libc::SIGKILL)
+        );
+    }
+
+    // The supervisor records the failure before it clears the lease and reports.
+    // A fence that lands in that gap must not report the job as clean.
+    #[tokio::test]
+    async fn fencing_a_stepd_that_recorded_a_failed_epilog_drains_without_a_lease() {
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+        let descriptor = fenced_session(&store);
+        let obligations = store.obligations(
+            descriptor.job_id,
+            descriptor.run_attempt,
+            descriptor.step_id,
+        );
+        obligations
+            .append(&crate::stepd::StepdObligation::ExitObserved {
+                exit_code: 1,
+                signal: 0,
+                synthesized: false,
+            })
+            .expect("record the exit");
+        obligations
+            .append(&crate::stepd::StepdObligation::EpilogCompleted {
+                failed: true,
+                supervisor_lost: false,
+            })
+            .expect("record the epilog");
+
+        fence_against_controller(controller_addr, &store).await;
+
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].drain_reason, EPILOG_FAILED_DRAIN_REASON);
+    }
+
+    // The replay loop reaches a dead supervisor two seconds in, well before the
+    // liveness watchdog does, so it must not report the job as cleanly done.
+    #[tokio::test]
+    async fn replaying_a_stepd_lost_mid_epilog_kills_the_orphan_and_drains_the_node() {
+        use std::os::unix::process::ExitStatusExt;
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+        let (_descriptor, mut orphan) = session_lost_mid_epilog(&store);
+
+        let replayed = replay_runtime_completions(&store, &controller_addr, "test-node", "")
+            .await
+            .expect("replay completions");
+
+        assert_eq!(replayed.len(), 1);
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].drain_node);
+        assert_eq!(reports[0].drain_reason, TEARDOWN_INTERRUPTED_DRAIN_REASON);
+        assert_eq!(
+            orphan.wait().expect("reap the orphan").signal(),
+            Some(libc::SIGKILL)
+        );
+    }
+
+    // An agent restart between settling and an acknowledged report replays
+    // the completion again; the operator must see the same reason both times.
+    #[tokio::test]
+    async fn a_replay_after_an_earlier_settle_keeps_the_interrupted_reason() {
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+        let (descriptor, mut orphan) = session_lost_mid_epilog(&store);
+        assert!(store
+            .settle_interrupted_teardown(&descriptor)
+            .expect("settle"));
+        orphan.wait().expect("reap the orphan");
+
+        replay_runtime_completions(&store, &controller_addr, "test-node", "")
+            .await
+            .expect("replay completions");
+
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].drain_reason, TEARDOWN_INTERRUPTED_DRAIN_REASON);
+    }
+
+    // The supervisor crashed partway through appending its epilog outcome, and
+    // the fence's report never reached the controller: the replay must drain.
+    #[tokio::test]
+    async fn a_torn_ledger_still_drains_through_the_retry_after_a_failed_report() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let store = crate::stepd::StepdStore::new(state.path());
+        let (_descriptor, mut orphan) = session_lost_mid_epilog(&store);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(
+                store
+                    .session_dir(42, 7, spur_core::step::STEP_BATCH)
+                    .join(crate::stepd::OBLIGATION_FILE),
+            )
+            .and_then(|mut ledger| ledger.write_all(b"{\"obligation\":\"epilog_comp"))
+            .expect("tear the ledger");
+
+        fence_against_controller("http://127.0.0.1:1".into(), &store).await;
+
+        assert_eq!(
+            orphan.wait().expect("reap the orphan").signal(),
+            Some(libc::SIGKILL)
+        );
+        assert_eq!(
+            pending_replays(&store),
+            1,
+            "a report the controller never took must stay replayable"
+        );
+        let replayed = replay_runtime_completions(&store, &controller_addr, "test-node", "")
+            .await
+            .expect("replay completions");
+        assert_eq!(replayed.len(), 1);
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].drain_reason, TEARDOWN_INTERRUPTED_DRAIN_REASON);
+    }
+
     // After a restart the replay loop is all that reports a session's exit, so
     // the numbered step has to come back from disk with the rest of it.
     #[tokio::test]
@@ -13783,6 +15420,7 @@ mod tests {
             .append(&crate::stepd::StepdObligation::ExitObserved {
                 exit_code: 0,
                 signal: 1,
+                synthesized: false,
             })
             .expect("record exit");
 
@@ -13997,6 +15635,7 @@ mod tests {
             .append(&crate::stepd::StepdObligation::ExitObserved {
                 exit_code: 9,
                 signal: 0,
+                synthesized: false,
             })
             .unwrap();
         context
@@ -14241,6 +15880,7 @@ mod tests {
 
     fn plain_job_entry() -> crate::job_entry::JobEntry {
         crate::job_entry::JobEntry {
+            container: crate::job_entry::JobContainer::None,
             pid: 0,
             has_pid_namespace: false,
             has_user_namespace: false,
@@ -14252,35 +15892,130 @@ mod tests {
         }
     }
 
+    fn alpine() -> spur_proto::proto::ContainerSpec {
+        spur_proto::proto::ContainerSpec {
+            image: "docker://alpine".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A root agent's batch job: fresh PID and mount namespaces, no container.
+    fn batch_job_entry() -> crate::job_entry::JobEntry {
+        let mut entry = plain_job_entry();
+        entry.pid = 4242;
+        entry.has_pid_namespace = true;
+        entry.has_mount_namespace = true;
+        entry
+    }
+
+    fn containerized_job_entry() -> crate::job_entry::JobEntry {
+        let mut entry = batch_job_entry();
+        entry.container = crate::job_entry::JobContainer::Image("docker://job-image".into());
+        entry
+    }
+
+    fn plan(
+        container: Option<&spur_proto::proto::ContainerSpec>,
+        entry: &crate::job_entry::JobEntry,
+    ) -> Result<StepContainerPlan, Status> {
+        resolve_step_container_plan(container, entry, 7, 3)
+    }
+
+    fn job_image() -> spur_proto::proto::ContainerSpec {
+        spur_proto::proto::ContainerSpec {
+            image: "docker://job-image".into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn a_plain_step_with_no_container_needs_no_plan() {
+    fn a_plain_step_with_no_container_runs_on_the_host() {
         assert!(matches!(
-            resolve_step_container_plan(None, false),
-            StepContainerPlan::None
+            plan(None, &plain_job_entry()),
+            Ok(StepContainerPlan::Host)
         ));
     }
 
     #[test]
-    fn a_step_with_its_own_image_and_no_containerized_parent_builds_fresh() {
-        let container = spur_proto::proto::ContainerSpec {
-            image: "docker://alpine".into(),
-            ..Default::default()
-        };
+    fn a_step_with_its_own_image_and_no_namespaced_parent_builds_fresh() {
         assert!(matches!(
-            resolve_step_container_plan(Some(&container), false),
-            StepContainerPlan::Fresh(c) if c.image == "docker://alpine"
+            plan(Some(&alpine()), &plain_job_entry()),
+            Ok(StepContainerPlan::Fresh(c)) if c.image == "docker://alpine"
         ));
     }
 
     #[test]
-    fn a_step_s_own_image_is_ignored_when_joining_a_containerized_parent() {
-        let container = spur_proto::proto::ContainerSpec {
-            image: "docker://alpine".into(),
-            ..Default::default()
-        };
+    fn a_step_with_its_own_image_in_a_batch_job_builds_fresh_outside_its_namespaces() {
         assert!(matches!(
-            resolve_step_container_plan(Some(&container), true),
-            StepContainerPlan::None
+            plan(Some(&alpine()), &batch_job_entry()),
+            Ok(StepContainerPlan::Fresh(c)) if c.image == "docker://alpine"
+        ));
+    }
+
+    #[test]
+    fn a_step_without_an_image_in_a_batch_job_joins_its_namespaces() {
+        let entry = batch_job_entry();
+        assert!(matches!(
+            plan(None, &entry),
+            Ok(StepContainerPlan::JoinParent)
+        ));
+        let empty_image = spur_proto::proto::ContainerSpec::default();
+        assert!(matches!(
+            plan(Some(&empty_image), &entry),
+            Ok(StepContainerPlan::JoinParent)
+        ));
+    }
+
+    #[test]
+    fn a_step_without_an_image_in_a_containerized_job_joins_its_container() {
+        assert!(matches!(
+            plan(None, &containerized_job_entry()),
+            Ok(StepContainerPlan::JoinParent)
+        ));
+    }
+
+    #[test]
+    fn a_step_naming_the_jobs_own_image_joins_its_container() {
+        assert!(matches!(
+            plan(Some(&job_image()), &containerized_job_entry()),
+            Ok(StepContainerPlan::JoinParent)
+        ));
+    }
+
+    #[test]
+    fn a_step_naming_an_image_joins_a_job_whose_image_was_never_recorded() {
+        let mut entry = containerized_job_entry();
+        entry.container = crate::job_entry::JobContainer::Unrecorded;
+        assert!(matches!(
+            plan(Some(&alpine()), &entry),
+            Ok(StepContainerPlan::JoinParent)
+        ));
+    }
+
+    #[test]
+    fn a_step_naming_a_different_image_is_refused_in_a_containerized_job() {
+        let status = match plan(Some(&alpine()), &containerized_job_entry()) {
+            Err(status) => status,
+            Ok(_) => panic!("the step's image must not be dropped silently"),
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("docker://alpine"), "{status:?}");
+        assert!(
+            status.message().contains("docker://job-image"),
+            "{status:?}"
+        );
+    }
+
+    #[test]
+    fn a_namespaced_parent_with_no_live_pid_is_not_joined() {
+        let mut entry = batch_job_entry();
+        entry.pid = 0;
+        assert!(matches!(plan(None, &entry), Ok(StepContainerPlan::Host)));
+        let mut containerized = containerized_job_entry();
+        containerized.pid = 0;
+        assert!(matches!(
+            plan(Some(&alpine()), &containerized),
+            Ok(StepContainerPlan::Fresh(_))
         ));
     }
 
@@ -14602,6 +16337,7 @@ mod tests {
     fn a_plain_steps_script_runs_the_command_directly() {
         let script = supervised_step_script(
             &plain_job_entry(),
+            false,
             1000,
             1000,
             "/tmp",
@@ -14622,8 +16358,9 @@ mod tests {
         entry.has_mount_namespace = true;
         entry.pid = 4242;
 
-        let script = supervised_step_script(&entry, 1000, 1000, "/tmp", &["true".to_string()])
-            .expect("script");
+        let script =
+            supervised_step_script(&entry, true, 1000, 1000, "/tmp", &["true".to_string()])
+                .expect("script");
 
         // Inside the script, so the supervisor itself stays out of the job's
         // namespaces and outlives it.
@@ -14644,6 +16381,7 @@ mod tests {
 
         let script = supervised_step_script(
             &entry,
+            true,
             1000,
             1000,
             "/srv/step-scratch",
@@ -14662,41 +16400,40 @@ mod tests {
     }
 
     #[test]
-    fn a_namespaced_parent_with_no_live_pid_runs_the_command_directly() {
-        let mut entry = plain_job_entry();
-        entry.has_pid_namespace = true;
-
-        let script = supervised_step_script(&entry, 1000, 1000, "/tmp", &["true".to_string()])
-            .expect("script");
+    fn a_step_outside_its_parent_s_namespaces_runs_the_command_directly() {
+        let script = supervised_step_script(
+            &batch_job_entry(),
+            false,
+            1000,
+            1000,
+            "/tmp",
+            &["true".to_string()],
+        )
+        .expect("script");
 
         assert!(!script.contains("nsenter"), "{script}");
     }
 
     #[test]
-    fn an_exit_code_survives_the_wait_encoding() {
-        use std::os::unix::process::ExitStatusExt;
-        let status = step_exit_status(crate::step_completion::StepOutcome {
-            exit_code: 7,
-            signal: 0,
-        });
-
-        assert_eq!(status.code(), Some(7));
-        assert_eq!(status.signal(), None);
+    fn step_reply_reports_a_plain_exit_code() {
+        assert_eq!(
+            step_reply(crate::step_completion::StepOutcome {
+                exit_code: 7,
+                signal: 0,
+            }),
+            (7, false)
+        );
     }
 
     #[test]
-    fn a_signalled_step_reports_its_signal_not_an_exit_code() {
-        use std::os::unix::process::ExitStatusExt;
-        let status = step_exit_status(crate::step_completion::StepOutcome {
-            exit_code: 0,
-            signal: nix::sys::signal::Signal::SIGTERM as i32,
-        });
-
+    fn step_reply_reports_128_plus_signal_for_a_signal_death() {
         assert_eq!(
-            status.signal(),
-            Some(nix::sys::signal::Signal::SIGTERM as i32)
+            step_reply(crate::step_completion::StepOutcome {
+                exit_code: 0,
+                signal: nix::sys::signal::Signal::SIGTERM as i32,
+            }),
+            (128 + nix::sys::signal::Signal::SIGTERM as i32, false)
         );
-        assert_eq!(status.code(), None);
     }
 
     #[tokio::test]
@@ -14721,6 +16458,20 @@ mod tests {
         })
         .expect("send");
         assert_eq!(interactive_exit_future(rx).await, 128 + 9);
+    }
+
+    // A flag-only OOM kill (the child exited on its own after an OOM kill;
+    // `signal` carries only `OOM_SIGNAL_FLAG`, no real signal) must report the
+    // real exit code, not wait(2)'s "exit code 16" collapse.
+    #[tokio::test]
+    async fn interactive_exit_future_reports_the_real_exit_code_for_a_flag_only_oom_kill() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(crate::step_completion::StepOutcome {
+            exit_code: 3,
+            signal: spur_core::job::OOM_SIGNAL_FLAG,
+        })
+        .expect("send");
+        assert_eq!(interactive_exit_future(rx).await, 3);
     }
 
     // A dropped waiter (e.g. the stepd vanished without reporting) must not
@@ -14750,7 +16501,7 @@ mod tests {
 
     #[test]
     fn interactive_step_script_defaults_an_empty_argv_to_a_shell() {
-        let script = interactive_step_script(&plain_job_entry(), 1000, 1000, &[])
+        let script = interactive_step_script(&plain_job_entry(), false, 1000, 1000, &[])
             .expect("script")
             .trim()
             .to_string();
@@ -14759,10 +16510,11 @@ mod tests {
 
     #[test]
     fn interactive_step_script_honors_an_explicit_command() {
-        let script = interactive_step_script(&plain_job_entry(), 1000, 1000, &["zsh".to_string()])
-            .expect("script")
-            .trim()
-            .to_string();
+        let script =
+            interactive_step_script(&plain_job_entry(), false, 1000, 1000, &["zsh".to_string()])
+                .expect("script")
+                .trim()
+                .to_string();
         assert!(script.ends_with("zsh"), "{script}");
     }
 
@@ -15005,6 +16757,7 @@ mod tests {
             .append(&crate::stepd::StepdObligation::ExitObserved {
                 exit_code: 0,
                 signal: 0,
+                synthesized: false,
             })
             .expect("record exit");
 
@@ -15622,6 +17375,7 @@ mod tests {
 
     fn nsenter_job_entry(uid: u32, gid: u32) -> crate::job_entry::JobEntry {
         crate::job_entry::JobEntry {
+            container: crate::job_entry::JobContainer::None,
             pid: 1234,
             has_pid_namespace: true,
             has_user_namespace: false,
@@ -15757,6 +17511,7 @@ mod tests {
     #[test]
     fn build_launch_plan_no_namespaces_spawns_directly_with_child_drop() {
         let entry = crate::job_entry::JobEntry {
+            container: crate::job_entry::JobContainer::None,
             pid: 0,
             has_pid_namespace: false,
             has_user_namespace: false,
@@ -15781,6 +17536,7 @@ mod tests {
         // has_namespaces() is true but pid is 0 (no live process to enter):
         // fall back to a direct spawn rather than a broken nsenter.
         let entry = crate::job_entry::JobEntry {
+            container: crate::job_entry::JobContainer::None,
             pid: 0,
             has_pid_namespace: true,
             has_user_namespace: false,
@@ -15939,6 +17695,32 @@ mod tests {
             new_running_jobs(),
             crate::reporter::ReporterTimeouts::default(),
         ))
+    }
+
+    /// `resolve_memory_ceiling` is the one place both `LaunchJob` and
+    /// `RegisterJobAllocation` get a job's node ceiling from (see their call
+    /// sites), so exercising it here covers both RPCs' resolution at once.
+    #[tokio::test]
+    async fn resolve_memory_ceiling_prefers_the_controllers_value() {
+        let svc = AgentService::new(
+            test_reporter(),
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        );
+        assert_eq!(svc.resolve_memory_ceiling(1, 16_384), 16_384);
+    }
+
+    #[tokio::test]
+    async fn resolve_memory_ceiling_falls_back_to_detected_memory_for_an_older_controller() {
+        let svc = AgentService::new(
+            test_reporter(),
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        );
+        // test_reporter()'s ResourceSet reports memory_mb: 8192.
+        assert_eq!(svc.resolve_memory_ceiling(1, 0), 8192);
     }
 
     /// An executable script at a temp path that exits with `code`.
@@ -16210,6 +17992,722 @@ mod tests {
             "the cause chain must survive into the reported error, got {:?}",
             resp.error
         );
+    }
+
+    /// Written by a child process onto a fresh inode: a write handle held here
+    /// could be inherited by a process another test is forking, and executing
+    /// the script would then fail with ETXTBSY.
+    fn hook_script(body: &str) -> tempfile::TempPath {
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        std::fs::remove_file(&path).unwrap();
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(format!("#!/bin/bash\n{body}"))
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing the hook script failed: {status}");
+        path
+    }
+
+    fn shell_path(path: &std::path::Path) -> String {
+        shlex::try_quote(path.to_str().unwrap())
+            .unwrap()
+            .into_owned()
+    }
+
+    fn recording_hook_script(target: &std::path::Path) -> tempfile::TempPath {
+        hook_script(&format!(
+            "echo \"$SPUR_SCRIPT_CONTEXT $SPUR_JOB_ID\" >> {}",
+            shell_path(target)
+        ))
+    }
+
+    /// A hook that creates `<name>.started`, then waits until the test creates
+    /// `<name>.release`; it also stops once `dir` is gone, so a failed test
+    /// leaves no hook behind.
+    fn blocking_hook(
+        dir: &std::path::Path,
+        name: &str,
+    ) -> (tempfile::TempPath, [std::path::PathBuf; 2]) {
+        let markers = [
+            dir.join(format!("{name}.started")),
+            dir.join(format!("{name}.release")),
+        ];
+        let script = hook_script(&format!(
+            "touch {started}\nwhile [ ! -e {release} ] && [ -d {dir} ]; do sleep 0.01; done",
+            started = shell_path(&markers[0]),
+            release = shell_path(&markers[1]),
+            dir = shell_path(dir),
+        ));
+        (script, markers)
+    }
+
+    async fn file_appears(path: &std::path::Path) {
+        while !path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits for `ready`, failing rather than hanging if the launch returns first.
+    async fn before_launch_returns<T: std::fmt::Debug>(
+        launch: &mut tokio::task::JoinHandle<T>,
+        ready: impl std::future::Future<Output = ()>,
+    ) {
+        tokio::select! {
+            () = ready => {}
+            outcome = launch => panic!("the launch returned first: {outcome:?}"),
+        }
+    }
+
+    /// An agent whose supervised launch of `job_id`'s `step_id` fails right after
+    /// its prolog: a file where the step's session directory goes stops any start.
+    fn agent_failing_after_prolog(
+        reporter: Arc<NodeReporter>,
+        [prolog, epilog]: &[tempfile::TempPath; 2],
+        state_dir: &std::path::Path,
+        job_id: u32,
+        step_id: spur_core::step::StepId,
+    ) -> AgentService {
+        let session = crate::stepd::StepdStore::new(state_dir)
+            .claim_session_dir(job_id, 0, step_id)
+            .unwrap();
+        std::fs::remove_dir(&session).unwrap();
+        std::fs::write(&session, b"").unwrap();
+        AgentService::new(
+            reporter,
+            HooksConfig {
+                prolog: Some(prolog.to_str().unwrap().to_string()),
+                epilog: Some(epilog.to_str().unwrap().to_string()),
+                ..Default::default()
+            },
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        )
+        .with_supervised_launch()
+        .with_runtime_state_dir(state_dir)
+    }
+
+    fn register_one_cpu(job_id: u32) -> Request<RegisterJobAllocationRequest> {
+        Request::new(RegisterJobAllocationRequest {
+            job_id,
+            cpus: 1,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_fails_after_the_prolog_runs_the_epilog() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("hooks");
+        let hooks = [
+            recording_hook_script(&record),
+            recording_hook_script(&record),
+        ];
+        let svc = agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            77,
+            spur_core::step::STEP_BATCH,
+        );
+
+        let resp = svc
+            .launch_job(Request::new(LaunchJobRequest {
+                job_id: 77,
+                spec: Some(JobSpec {
+                    uid: 1000,
+                    name: "unlaunched".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    num_tasks: 1,
+                    num_nodes: 1,
+                    cpus_per_task: 1,
+                    work_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("a failed launch is a launch outcome")
+            .into_inner();
+
+        assert!(!resp.success, "the launch must fail: {resp:?}");
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "prolog_slurmd 77\nepilog_slurmd 77\n",
+            "what the prolog set up must be undone when no job came to own it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_srun_allocation_that_fails_after_the_prolog_runs_the_epilog() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("hooks");
+        let hooks = [
+            recording_hook_script(&record),
+            recording_hook_script(&record),
+        ];
+        let svc = agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            78,
+            spur_core::step::STEP_EXTERN,
+        );
+
+        svc.register_job_allocation(register_one_cpu(78))
+            .await
+            .expect_err("the allocation's supervisor cannot start");
+
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "prolog_slurmd 78\nepilog_slurmd 78\n",
+            "what the prolog set up must be undone when no allocation came to own it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_leaves_a_failed_launch_reserved_until_its_epilog_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
+        let hooks = [hook_script("exit 0"), epilog];
+        let svc = Arc::new(agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            79,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let mut launch = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.register_job_allocation(register_one_cpu(79)).await }
+        });
+        before_launch_returns(&mut launch, file_appears(&started)).await;
+
+        svc.cancel_job(Request::new(AgentCancelJobRequest {
+            job_id: 79,
+            signal: 9,
+            run_attempt: 0,
+            kill_wait_secs: 0,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.allocation.lock().await.owner_attempt(79),
+            Some(0),
+            "another job must not get these resources while the epilog still runs"
+        );
+
+        std::fs::write(&release, b"").unwrap();
+        launch
+            .await
+            .unwrap()
+            .expect_err("the allocation's supervisor cannot start");
+        assert_eq!(svc.allocation.lock().await.owner_attempt(79), None);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_launch_handler_still_finishes_its_epilog_before_releasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
+        let hooks = [hook_script("exit 0"), epilog];
+        let svc = Arc::new(agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            80,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let mut launch = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.register_job_allocation(register_one_cpu(80)).await }
+        });
+        before_launch_returns(&mut launch, file_appears(&started)).await;
+
+        launch.abort();
+        assert!(launch.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            svc.allocation.lock().await.owner_attempt(80),
+            Some(0),
+            "dropping the handler must neither stop the epilog nor free its resources"
+        );
+
+        std::fs::write(&release, b"").unwrap();
+        // The teardown releases the reservation before it gives up the job id.
+        let _lifecycle = svc.lifecycle.acquire(80).await;
+        assert_eq!(svc.allocation.lock().await.owner_attempt(80), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_epilog_failure_quarantines_the_node_before_releasing() {
+        let (controller, reports, drains, gate) = spawn_gated_mock_controller();
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = [hook_script("exit 0"), hook_script("exit 1")];
+        let svc = Arc::new(agent_failing_after_prolog(
+            test_reporter_with_controller(&controller),
+            &hooks,
+            dir.path(),
+            81,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let mut launch = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.register_job_allocation(register_one_cpu(81)).await }
+        });
+
+        before_launch_returns(&mut launch, gate.started.notified()).await;
+        assert_eq!(
+            svc.allocation.lock().await.owner_attempt(81),
+            Some(0),
+            "the node must stay fenced locally until the controller confirms its quarantine"
+        );
+        let report = reports.lock().unwrap()[0].clone();
+        assert_eq!(
+            (
+                report.job_id,
+                report.drain_node,
+                report.reporting_node.as_str()
+            ),
+            (0, true, "test-node")
+        );
+        assert_eq!(report.drain_reason, EPILOG_FAILED_DRAIN_REASON);
+        assert!(
+            svc.ensure_node_cleanup_ready().is_err(),
+            "no new work may land before the controller has drained the node"
+        );
+
+        gate.release.notify_one();
+        launch
+            .await
+            .unwrap()
+            .expect_err("the allocation's supervisor cannot start");
+        assert_eq!(svc.allocation.lock().await.owner_attempt(81), None);
+        assert!(svc.ensure_node_cleanup_ready().is_ok());
+        assert!(
+            drains.requests.lock().unwrap().is_empty(),
+            "the admin-only drain RPC is not how an agent quarantines itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_prolog_keeps_the_reservation_until_the_epilog_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (prolog, [prolog_started, prolog_release]) = blocking_hook(dir.path(), "prolog");
+        let (epilog, [epilog_started, epilog_release]) = blocking_hook(dir.path(), "epilog");
+        let hooks = [prolog, epilog];
+        let svc = Arc::new(agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            82,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let mut launch = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.register_job_allocation(register_one_cpu(82)).await }
+        });
+        before_launch_returns(&mut launch, file_appears(&prolog_started)).await;
+
+        svc.cancel_job(Request::new(AgentCancelJobRequest {
+            job_id: 82,
+            signal: 9,
+            run_attempt: 0,
+            kill_wait_secs: 0,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.allocation.lock().await.owner_attempt(82),
+            Some(0),
+            "another job must not get these resources while the prolog still runs"
+        );
+
+        std::fs::write(&prolog_release, b"").unwrap();
+        before_launch_returns(&mut launch, file_appears(&epilog_started)).await;
+        assert_eq!(svc.allocation.lock().await.owner_attempt(82), Some(0));
+
+        std::fs::write(&epilog_release, b"").unwrap();
+        let error = launch
+            .await
+            .unwrap()
+            .expect_err("a cancelled allocation does not start");
+        assert!(
+            error.message().contains("cancelled"),
+            "the cancel, not the launch, must stop the allocation: {error:?}"
+        );
+        assert_eq!(svc.allocation.lock().await.owner_attempt(82), None);
+    }
+
+    #[tokio::test]
+    async fn a_handler_dropped_before_its_supervisor_starts_still_runs_the_epilog() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("hooks");
+        let hooks = [
+            recording_hook_script(&record),
+            recording_hook_script(&record),
+        ];
+        let svc = Arc::new(agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            83,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let session = (83, 0, spur_core::step::STEP_EXTERN);
+        let slot = svc.step_launches.acquire(session).await;
+        let mut launch = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.register_job_allocation(register_one_cpu(83)).await }
+        });
+        before_launch_returns(&mut launch, async {
+            while !svc.step_launches.has_waiter(&session) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        launch.abort();
+        assert!(launch.await.unwrap_err().is_cancelled());
+        drop(slot);
+        // The teardown releases the reservation before it gives up the job id.
+        let _lifecycle = svc.lifecycle.acquire(83).await;
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "prolog_slurmd 83\nepilog_slurmd 83\n",
+            "a handler dropped after the prolog still owes the node its epilog"
+        );
+        assert_eq!(svc.allocation.lock().await.owner_attempt(83), None);
+    }
+
+    #[tokio::test]
+    async fn a_handler_dropped_during_the_prolog_keeps_the_reservation_until_the_epilog_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("hooks");
+        let (prolog, [started, release]) = blocking_hook(dir.path(), "prolog");
+        let hooks = [prolog, recording_hook_script(&record)];
+        let svc = Arc::new(agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            84,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let mut launch = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.register_job_allocation(register_one_cpu(84)).await }
+        });
+        before_launch_returns(&mut launch, file_appears(&started)).await;
+
+        launch.abort();
+        assert!(launch.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            svc.allocation.lock().await.owner_attempt(84),
+            Some(0),
+            "another job must not get these resources while the prolog still runs"
+        );
+
+        std::fs::write(&release, b"").unwrap();
+        // The teardown releases the reservation before it gives up the job id.
+        let _lifecycle = svc.lifecycle.acquire(84).await;
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            "epilog_slurmd 84\n",
+            "the prolog a dropped handler left running must still be undone"
+        );
+        assert_eq!(svc.allocation.lock().await.owner_attempt(84), None);
+    }
+
+    fn launch_record(job_id: u32, phase: LaunchPhase) -> LaunchRecord {
+        LaunchRecord {
+            job_id,
+            run_attempt: 1,
+            cpu_ids: vec![0],
+            memory_mb: 0,
+            gpu_ids: Vec::new(),
+            prolog_ctx: spur_core::hooks::HookContext {
+                job_id,
+                work_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                uid: nix::unistd::getuid().as_raw(),
+                gid: nix::unistd::getgid().as_raw(),
+                partition: String::new(),
+                nodelist: String::new(),
+                script_context: "prolog_slurmd".into(),
+                gpu_devices: Vec::new(),
+                cpus: 1,
+                memory_mb: 0,
+            },
+            phase,
+        }
+    }
+
+    /// A process group like a hook's, left behind by an agent that died.
+    fn leftover_hook() -> (std::process::Child, crate::teardown_lease::HookProcess) {
+        use std::os::unix::process::CommandExt;
+        let token = "a-leftover-hooks-token";
+        let leader = std::process::Command::new("sh")
+            .args(["-c", "exec sleep 300"])
+            .env(spur_core::hooks::HOOK_GROUP_TOKEN_ENV, token)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let hook = crate::teardown_lease::HookProcess {
+            pid: leader.id(),
+            group_token: token.into(),
+        };
+        (leader, hook)
+    }
+
+    fn agent_after_restart(
+        reporter: Arc<NodeReporter>,
+        epilog: &std::path::Path,
+        state_dir: &std::path::Path,
+    ) -> AgentService {
+        AgentService::new(
+            reporter,
+            HooksConfig {
+                epilog: Some(epilog.to_str().unwrap().to_string()),
+                ..Default::default()
+            },
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        )
+        .with_runtime_state_dir(state_dir)
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_keeps_its_epilog_on_record_until_it_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
+        let hooks = [hook_script("exit 0"), epilog];
+        let svc = Arc::new(agent_failing_after_prolog(
+            test_reporter(),
+            &hooks,
+            dir.path(),
+            85,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let mut launch = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.register_job_allocation(register_one_cpu(85)).await }
+        });
+        before_launch_returns(&mut launch, file_appears(&started)).await;
+
+        let records = LaunchRecords::new(dir.path());
+        let recorded = records.load().unwrap();
+        let [record] = recorded.as_slice() else {
+            panic!("one launch must be on record: {recorded:?}");
+        };
+        assert_eq!((record.job_id, record.run_attempt), (85, 0));
+        let Some(hook) = record.phase.hook() else {
+            panic!("the running epilog's group must be recorded: {record:?}");
+        };
+        assert!(
+            matches!(record.phase, LaunchPhase::Epilog { .. })
+                && crate::teardown_lease::is_the_hooks_group(hook).unwrap(),
+            "a restarted agent must be able to find the running epilog: {record:?}"
+        );
+
+        std::fs::write(&release, b"").unwrap();
+        launch
+            .await
+            .unwrap()
+            .expect_err("the allocation's supervisor cannot start");
+        assert_eq!(records.load().unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_kills_the_leftover_epilog_and_reruns_it_before_releasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
+        let (mut leftover, hook) = leftover_hook();
+        let records = LaunchRecords::new(dir.path());
+        records
+            .write(&launch_record(86, LaunchPhase::Epilog { hook: Some(hook) }))
+            .unwrap();
+        let svc = agent_after_restart(test_reporter(), &epilog, dir.path());
+
+        svc.recover_launch_holds().await;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&leftover.wait().unwrap()),
+            Some(libc::SIGKILL),
+            "the old agent's epilog must not outlive the restart"
+        );
+        assert_eq!(
+            svc.allocation.lock().await.owner_attempt(86),
+            Some(1),
+            "no new job may get these resources before the epilog runs again"
+        );
+        assert!(
+            svc.ensure_node_cleanup_ready().is_ok(),
+            "only a pending quarantine refuses new work"
+        );
+
+        file_appears(&started).await;
+        assert_eq!(svc.allocation.lock().await.owner_attempt(86), Some(1));
+        std::fs::write(&release, b"").unwrap();
+        // The teardown releases the reservation before it gives up the job id.
+        let _lifecycle = svc.lifecycle.acquire(86).await;
+        assert_eq!(svc.allocation.lock().await.owner_attempt(86), None);
+        assert_eq!(records.load().unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_takes_no_work_until_its_pending_quarantine_is_acknowledged() {
+        let (controller, reports, _drains, gate) = spawn_gated_mock_controller();
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("hooks");
+        let epilog = recording_hook_script(&ran);
+        LaunchRecords::new(dir.path())
+            .write(&launch_record(87, LaunchPhase::QuarantinePending))
+            .unwrap();
+        let svc = agent_after_restart(
+            test_reporter_with_controller(&controller),
+            &epilog,
+            dir.path(),
+        );
+
+        svc.recover_launch_holds().await;
+        let refused = svc
+            .ensure_node_cleanup_ready()
+            .expect_err("new work must wait for the controller's drain");
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+
+        gate.started.notified().await;
+        let report = reports.lock().unwrap()[0].clone();
+        assert_eq!(
+            (report.job_id, report.drain_node),
+            (0, true),
+            "the quarantine the old agent owed must be reported again"
+        );
+        assert!(svc.ensure_node_cleanup_ready().is_err());
+        assert_eq!(svc.allocation.lock().await.owner_attempt(87), Some(1));
+
+        gate.release.notify_one();
+        let _lifecycle = svc.lifecycle.acquire(87).await;
+        assert!(svc.ensure_node_cleanup_ready().is_ok());
+        assert_eq!(svc.allocation.lock().await.owner_attempt(87), None);
+        assert!(
+            !ran.exists(),
+            "a failed epilog is not rerun once its quarantine was owed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_quarantines_rather_than_rerun_an_epilog_it_cannot_hold_resources_for(
+    ) {
+        let (controller, reports, _drains, gate) = spawn_gated_mock_controller();
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("hooks");
+        let epilog = recording_hook_script(&ran);
+        let mut unknown_gpu = launch_record(90, LaunchPhase::Epilog { hook: None });
+        unknown_gpu.gpu_ids = vec![5];
+        LaunchRecords::new(dir.path()).write(&unknown_gpu).unwrap();
+        let svc = agent_after_restart(
+            test_reporter_with_controller(&controller),
+            &epilog,
+            dir.path(),
+        );
+
+        svc.recover_launch_holds().await;
+        assert!(svc.ensure_node_cleanup_ready().is_err());
+        gate.started.notified().await;
+        assert!(reports.lock().unwrap()[0].drain_node);
+
+        gate.release.notify_one();
+        let _lifecycle = svc.lifecycle.acquire(90).await;
+        assert!(
+            !ran.exists(),
+            "an epilog must not run against resources the agent could not hold"
+        );
+        assert!(svc.ensure_node_cleanup_ready().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_recovers_only_a_jobs_newest_attempt() {
+        let (controller, _reports, _drains, gate) = spawn_gated_mock_controller();
+        let dir = tempfile::tempdir().unwrap();
+        let epilog = hook_script("exit 0");
+        let records = LaunchRecords::new(dir.path());
+        let older = launch_record(91, LaunchPhase::QuarantinePending);
+        let newer = LaunchRecord {
+            run_attempt: 2,
+            ..older.clone()
+        };
+        records.write(&older).unwrap();
+        records.write(&newer).unwrap();
+        let svc = agent_after_restart(
+            test_reporter_with_controller(&controller),
+            &epilog,
+            dir.path(),
+        );
+
+        svc.recover_launch_holds().await;
+        assert_eq!(records.load().unwrap(), vec![newer]);
+        assert_eq!(svc.allocation.lock().await.owner_attempt(91), Some(2));
+
+        gate.started.notified().await;
+        gate.release.notify_one();
+        let _lifecycle = svc.lifecycle.acquire(91).await;
+        assert_eq!(records.load().unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_leaves_a_launch_its_supervisor_took_over_to_that_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("hooks");
+        let epilog = recording_hook_script(&ran);
+        let records = LaunchRecords::new(dir.path());
+        records
+            .write(&launch_record(88, LaunchPhase::Prolog { hook: None }))
+            .unwrap();
+        let svc = agent_after_restart(test_reporter(), &epilog, dir.path());
+        svc.adopt_stepds(&[crate::stepd::StepdDescriptor::new(
+            88,
+            1,
+            spur_core::step::STEP_EXTERN,
+            0,
+            0,
+            std::path::PathBuf::new(),
+            std::path::PathBuf::new(),
+        )])
+        .await;
+
+        svc.recover_launch_holds().await;
+        let _lifecycle = svc.lifecycle.acquire(88).await;
+        assert!(!ran.exists(), "the supervisor owns this job's epilog");
+        assert_eq!(records.load().unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_cannot_reclaim_the_gpus_of_a_recovered_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
+        let mut recovered = launch_record(89, LaunchPhase::Epilog { hook: None });
+        recovered.gpu_ids = vec![0];
+        LaunchRecords::new(dir.path()).write(&recovered).unwrap();
+        let svc = agent_after_restart(test_reporter_with_gpus(&[0]), &epilog, dir.path());
+        svc.recover_launch_holds().await;
+        file_appears(&started).await;
+
+        let spec = JobSpec {
+            cpus_per_task: 1,
+            gres: vec!["gpu:1".into()],
+            ..Default::default()
+        };
+        let err = svc
+            .allocate_local_for_test(100, &spec, Some(&gpu_alloc_request(&[0])))
+            .await
+            .expect_err("a recovered launch still in its epilog is not a stale owner");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(svc.allocation.lock().await.owner_attempt(89), Some(1));
+
+        std::fs::write(&release, b"").unwrap();
+        let _lifecycle = svc.lifecycle.acquire(89).await;
+        assert_eq!(svc.allocation.lock().await.owner_attempt(89), None);
     }
 
     #[tokio::test]
@@ -16549,6 +19047,7 @@ mod tests {
             step_id: spur_core::step::STEP_BATCH,
             joins_parent_namespaces: false,
             allocation_holder: false,
+            step_limits: Default::default(),
             script: String::new(),
             work_dir: "/tmp".into(),
             name: String::new(),
@@ -16562,6 +19061,7 @@ mod tests {
             stdin_path: String::new(),
             cpus: 1,
             memory_mb: 0,
+            memory_ceiling_mb: 0,
             gpu_devices: Vec::new(),
             cpu_ids: Vec::new(),
             open_mode: None,
@@ -16634,6 +19134,72 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_follows_the_controllers_placement() {
+        assert_eq!(
+            launch_placement("batch-host", "#!/bin/bash\n./runner.sh\n").unwrap(),
+            ResolvedPlacement::BatchHost
+        );
+        assert_eq!(
+            launch_placement("all-nodes", "#!/bin/bash\nsrun ./train\n").unwrap(),
+            ResolvedPlacement::AllNodes
+        );
+    }
+
+    #[test]
+    fn a_launch_from_an_older_controller_reads_the_placement_off_its_script() {
+        assert_eq!(
+            launch_placement("", "#!/bin/bash\nsrun ./train\n").unwrap(),
+            ResolvedPlacement::BatchHost
+        );
+        assert_eq!(
+            launch_placement("", "#!/bin/bash\n./train\n").unwrap(),
+            ResolvedPlacement::AllNodes
+        );
+    }
+
+    #[test]
+    fn a_launch_naming_an_unknown_placement_is_refused() {
+        let err = launch_placement("auto", "#!/bin/bash\n./train\n").unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn only_the_other_nodes_of_a_batch_host_script_hold() {
+        use ResolvedPlacement::{AllNodes, BatchHost};
+
+        assert!(
+            !holds_for_batch_host(BatchHost, 0, false),
+            "the batch host runs it"
+        );
+        assert!(holds_for_batch_host(BatchHost, 4, false));
+        assert!(
+            !holds_for_batch_host(BatchHost, 4, true),
+            "an srun fan-out runs on every node"
+        );
+        assert!(!holds_for_batch_host(AllNodes, 4, false));
+    }
+
+    #[test]
+    fn a_holder_leaves_the_jobs_stdio_files_alone() {
+        let spec = JobSpec {
+            stdout_path: "/shared/out.log".into(),
+            stderr_path: "/shared/err.log".into(),
+            stdin_path: "/shared/in.txt".into(),
+            ..Default::default()
+        };
+
+        let held = batch_stdio(&spec, true);
+        assert_eq!(held.stdout, "/dev/null");
+        assert_eq!(held.stderr, "/dev/null");
+        assert_eq!(held.stdin, "");
+
+        let ran = batch_stdio(&spec, false);
+        assert_eq!(ran.stdout, "/shared/out.log");
+        assert_eq!(ran.stderr, "/shared/err.log");
+        assert_eq!(ran.stdin, "/shared/in.txt");
+    }
+
+    #[test]
     fn an_unprivileged_plain_launch_lands_nowhere() {
         let ns = launch_namespaces(&namespace_test_config(), false);
 
@@ -16658,6 +19224,7 @@ mod tests {
             gid: 1000,
             username: "testuser".into(),
             home_dir: "/home/testuser".into(),
+            withheld_socket: None,
             device_plan: None,
         };
         let cfg = executor::JobLaunchConfig {
@@ -16721,11 +19288,13 @@ mod tests {
             gpu_binding: None,
             cpus: 8,
             memory_mb: 4096,
+            memory_ceiling_mb: 0,
             gpu_devices: vec![2, 3],
             cpu_ids: vec![0, 1, 2, 3, 4, 5, 6, 7],
             partition: "gpu".into(),
             nodelist: "node-a,node-b".into(),
             mpi: "pmix".into(),
+            step_limits: Default::default(),
         };
 
         recover_stepds(&running, vec![descriptor]).await;
@@ -16819,6 +19388,7 @@ mod tests {
             .append(&crate::stepd::StepdObligation::ExitObserved {
                 exit_code: 5,
                 signal: 0,
+                synthesized: false,
             })
             .expect("record the step's exit");
         svc.stepds
@@ -16837,6 +19407,61 @@ mod tests {
             .expect("a recorded exit must be returned, not parked on");
 
         assert_eq!(response.into_inner().exit_code, 5);
+    }
+
+    #[tokio::test]
+    async fn await_step_decodes_a_flag_only_oom_kill_with_the_real_exit_code() {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let svc = AgentService::new(
+            test_reporter(),
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        )
+        .with_runtime_state_dir(state_dir.path().to_path_buf());
+        svc.insert_test_job(44, TrackedJob::dummy(std::process::id()))
+            .await;
+        let store = crate::stepd::StepdStore::new(state_dir.path());
+        let mut descriptor = crate::stepd::StepdDescriptor::new(
+            44,
+            1,
+            3,
+            0,
+            0,
+            std::path::PathBuf::new(),
+            std::path::PathBuf::new(),
+        );
+        descriptor.socket_path = store.session_dir(44, 1, 3).join("runtime.sock");
+        store.publish(&descriptor).expect("publish descriptor");
+        store
+            .obligations(44, 1, 3)
+            .append(&crate::stepd::StepdObligation::ExitObserved {
+                exit_code: 3,
+                signal: spur_core::job::OOM_SIGNAL_FLAG,
+                synthesized: false,
+            })
+            .expect("record the step's exit");
+        svc.stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor);
+
+        let response = svc
+            .await_step(Request::new(AwaitStepRequest {
+                job_id: 44,
+                step_id: 3,
+                user: "testuser".into(),
+                run_attempt: 0,
+            }))
+            .await
+            .expect("a recorded exit must be returned, not parked on")
+            .into_inner();
+
+        assert_eq!(response.exit_code, 3, "the real exit code, not 16");
+        assert!(
+            response.oom_killed,
+            "a flag-only outcome must still report oom_killed"
+        );
     }
 
     /// A batch session as its supervisor published it, recording where the
@@ -16890,6 +19515,47 @@ mod tests {
             tracked.rootfs_mode,
             crate::container::RootfsMode::Overlay,
             "guessing Extracted would skip the unmount and leak the overlay"
+        );
+    }
+
+    #[tokio::test]
+    async fn adoption_restores_what_the_job_container_was_recorded_as() {
+        use crate::job_entry::JobContainer;
+        let session = |job_id: u32, step_id: u32| {
+            crate::stepd::StepdDescriptor::new(
+                job_id,
+                1,
+                step_id,
+                0,
+                0,
+                std::path::PathBuf::new(),
+                std::path::PathBuf::new(),
+            )
+        };
+        let mut containerized = session(51, spur_core::step::STEP_BATCH);
+        containerized.container_rootfs_mode = Some(crate::container::RootfsMode::Overlay);
+        containerized.container_image = "docker://job-image".into();
+        let mut unrecorded = session(52, spur_core::step::STEP_BATCH);
+        unrecorded.container_rootfs_mode = Some(crate::container::RootfsMode::Overlay);
+        let plain = session(53, spur_core::step::STEP_BATCH);
+        let mut step = session(54, 2);
+        step.container_rootfs_mode = Some(crate::container::RootfsMode::Overlay);
+        step.container_image = "docker://step-image".into();
+
+        let running = new_running_jobs();
+        recover_stepds(&running, vec![containerized, unrecorded, plain, step]).await;
+
+        let jobs = running.lock().await;
+        assert_eq!(
+            jobs[&51].container,
+            JobContainer::Image("docker://job-image".into())
+        );
+        assert_eq!(jobs[&52].container, JobContainer::Unrecorded);
+        assert_eq!(jobs[&53].container, JobContainer::None);
+        assert_eq!(
+            jobs[&54].container,
+            JobContainer::None,
+            "a step's own container is not the job's"
         );
     }
 
@@ -17099,6 +19765,7 @@ mod tests {
                 .append(&crate::stepd::StepdObligation::ExitObserved {
                     exit_code,
                     signal: 0,
+                    synthesized: false,
                 })
                 .expect("record the step's exit");
         }
@@ -17354,6 +20021,7 @@ mod tests {
                 .append(&crate::stepd::StepdObligation::ExitObserved {
                     exit_code: outcome.exit_code,
                     signal: outcome.signal,
+                    synthesized: false,
                 })
                 .expect("record step exit");
             obligations
@@ -17480,6 +20148,7 @@ mod tests {
             .append(&crate::stepd::StepdObligation::ExitObserved {
                 exit_code: 9,
                 signal: 0,
+                synthesized: false,
             })
             .expect("record the redispatch's exit");
 
@@ -18057,15 +20726,13 @@ mod tests {
         );
 
         let spool = root.path().join("spool/job42");
-        let scripts = root.path().join(".spur_step_42");
         std::fs::create_dir_all(&spool).unwrap();
-        std::fs::create_dir(&scripts).unwrap();
         let (user_script, wrapper) = step_scratch_names(0, step_id);
         let files = [
             spool.join("step3.out"),
             spool.join("step3.err"),
-            scripts.join(user_script),
-            scripts.join(wrapper),
+            spool.join(user_script),
+            spool.join(wrapper),
         ];
         for path in &files {
             std::fs::write(path, b"original step data").unwrap();
@@ -18302,34 +20969,46 @@ mod tests {
         assert_eq!(resp.stdout.trim(), "0 1 test-node n1,n2,test-node 3");
     }
 
-    #[test]
-    fn step_scripts_are_staged_at_their_container_paths() {
-        let work = tempfile::TempDir::new().unwrap();
-        let rootfs = tempfile::TempDir::new().unwrap();
-        let dir = work.path().join(".spur_step_1");
-        std::fs::create_dir(&dir).unwrap();
-        let command = dir.join("cmd_0.sh");
-        let wrapper = dir.join("wrapper_0.sh");
-        std::fs::write(&command, "#!/bin/bash\necho staged\n").unwrap();
-        std::fs::write(
-            &wrapper,
-            format!("#!/bin/bash\nbash {}\n", command.display()),
+    // The job picks its own work dir, so a step folder planted there must never
+    // be created, chmod'ed or chowned by root.
+    #[tokio::test]
+    async fn a_labeled_step_never_touches_a_step_folder_planted_in_its_work_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let (svc, job_id) = run_command_test_setup().await;
+        let work_dir = tempfile::tempdir().unwrap();
+        let canary = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(canary.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(
+            canary.path(),
+            work_dir.path().join(format!(".spur_step_{job_id}")),
         )
         .unwrap();
-        let scripts = StepScriptCleanup {
-            dir,
-            paths: vec![command.clone(), wrapper.clone()],
-        };
 
-        scripts.stage_in_rootfs(rootfs.path(), 0, 0).unwrap();
+        let resp = svc
+            .run_command(Request::new(RunCommandRequest {
+                command: vec!["echo".into(), "labeled".into()],
+                uid: 0,
+                gid: 0,
+                job_id,
+                label: true,
+                work_dir: work_dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
 
-        for source in [&command, &wrapper] {
-            let destination = rootfs.path().join(source.strip_prefix("/").unwrap());
-            assert_eq!(
-                std::fs::read_to_string(destination).unwrap(),
-                std::fs::read_to_string(source).unwrap()
-            );
-        }
+        assert_eq!(resp.exit_code, 0, "{}", resp.stderr);
+        let mode = std::fs::metadata(canary.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "the planted folder's target must be left alone"
+        );
+        assert_eq!(std::fs::read_dir(canary.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -18428,20 +21107,8 @@ mod tests {
         );
     }
 
-    /// The parent-container (nsenter) path takes precedence over setting up a
-    /// fresh container: a step whose tracked job already has live namespaces must
-    /// enter them, never call `resolve_image`. Proven by the *absence* of the
-    /// image-not-found error even though a bogus image is supplied.
-    #[tokio::test]
-    async fn run_command_enters_parent_namespaces_before_new_container() {
-        let (svc, job_id) = run_command_test_setup().await;
-        {
-            let mut jobs = svc.running.lock().await;
-            let job = jobs.get_mut(&job_id).unwrap();
-            job.has_pid_namespace = true;
-            job.has_mount_namespace = true;
-        }
-        let req = Request::new(RunCommandRequest {
+    fn run_command_with_bogus_image(job_id: u32) -> Request<RunCommandRequest> {
+        Request::new(RunCommandRequest {
             command: vec!["echo".into(), "hi".into()],
             uid: 0,
             gid: 0,
@@ -18453,37 +21120,96 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
-        });
-        // The nsenter path was taken, not Case 2: the bogus image is never
-        // resolved. On a typical (unprivileged) test runner setns is denied, so
-        // the step comes back as a run with an nsenter trace on stderr — the
-        // observable branch — rather than the "image not found" resolution error.
-        match svc.run_command(req).await {
-            Ok(resp) => {
-                let r = resp.into_inner();
-                assert!(
-                    !r.stdout.contains("not found in [") && !r.stderr.contains("not found in ["),
-                    "namespaced job must nsenter, not resolve a new image: {r:?}"
-                );
-                assert!(
-                    r.exit_code == 0
-                        || r.stderr.to_lowercase().contains("nsenter")
-                        || r.stderr.contains("Operation not permitted")
-                        || !r.stderr.is_empty(),
-                    "expected the nsenter path (success, or an nsenter/permission \
-                     failure on an unprivileged runner), got: {r:?}"
-                );
-            }
-            Err(err) => {
-                // A spawn error (e.g. no nsenter binary) is acceptable, as long as
-                // it is not image resolution — that would mean Case 2 was entered.
-                assert!(
-                    !err.message().contains("not found in ["),
-                    "namespaced job should nsenter, not resolve a new image: {}",
-                    err.message()
-                );
-            }
+        })
+    }
+
+    /// A root agent runs every batch job in fresh PID and mount namespaces; a
+    /// step naming its own image there must build its own container, not join
+    /// those namespaces and drop the image. Proven by the step reaching image
+    /// resolution, which fails on the bogus image.
+    #[tokio::test]
+    async fn run_command_with_image_in_a_namespaced_batch_job_builds_its_own_container() {
+        let (svc, job_id) = run_command_test_setup().await;
+        {
+            let mut jobs = svc.running.lock().await;
+            let job = jobs.get_mut(&job_id).unwrap();
+            job.has_pid_namespace = true;
+            job.has_mount_namespace = true;
         }
+        let err = svc
+            .run_command(run_command_with_bogus_image(job_id))
+            .await
+            .expect_err("the bogus image must fail to resolve, not be ignored");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("not found"), "{}", err.message());
+    }
+
+    #[tokio::test]
+    async fn run_command_refuses_a_different_step_image_in_a_containerized_job() {
+        let (svc, job_id) = run_command_test_setup().await;
+        {
+            let mut jobs = svc.running.lock().await;
+            let job = jobs.get_mut(&job_id).unwrap();
+            job.has_pid_namespace = true;
+            job.has_mount_namespace = true;
+            job.container = crate::job_entry::JobContainer::Image("/images/job-image.sqsh".into());
+        }
+        let err = svc
+            .run_command(run_command_with_bogus_image(job_id))
+            .await
+            .expect_err("the step's image cannot be honoured, so it must not run");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("differs from"), "{}", err.message());
+    }
+
+    #[tokio::test]
+    async fn interactive_session_refuses_a_different_step_image_in_a_containerized_job() {
+        use spur_proto::proto::{interactive_input, InitSession, InteractiveInput};
+
+        let (svc, job_id) = run_command_test_setup().await;
+        {
+            let mut jobs = svc.running.lock().await;
+            let job = jobs.get_mut(&job_id).unwrap();
+            job.uid = 1000;
+            job.gid = 1000;
+            job.has_pid_namespace = true;
+            job.has_mount_namespace = true;
+            job.container = crate::job_entry::JobContainer::Image("/images/job-image.sqsh".into());
+        }
+        let incoming = tonic::transport::server::TcpIncoming::bind(
+            "127.0.0.1:0".parse().expect("loopback address"),
+        )
+        .expect("bind agent fixture");
+        let address = format!("http://{}", incoming.local_addr().expect("agent address"));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(spur_proto::agent_server(svc))
+                .serve_with_incoming(incoming)
+                .await
+                .expect("serve agent fixture");
+        });
+        let mut client = spur_proto::proto::slurm_agent_client::SlurmAgentClient::connect(address)
+            .await
+            .expect("connect agent fixture");
+        let result = client
+            .interactive_session(tokio_stream::iter([InteractiveInput {
+                msg: Some(interactive_input::Msg::Init(InitSession {
+                    job_id,
+                    argv: vec!["true".into()],
+                    user: "testuser".into(),
+                    container: Some(spur_proto::proto::ContainerSpec {
+                        image: "/images/bogus.sqsh".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }]))
+            .await;
+        server.abort();
+
+        let err = result.expect_err("the step's image cannot be honoured, so no terminal opens");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("differs from"), "{}", err.message());
     }
 
     /// Without a container_image and without namespaces, the step runs directly
@@ -19121,17 +21847,18 @@ mod tests {
     }
 
     fn unwrapped_test_reporter(device_ids: &[u32]) -> NodeReporter {
-        use spur_core::resource::{GpuLinkType, GpuResource};
+        use spur_core::device::Device;
         let gpus = device_ids
             .iter()
-            .map(|&device_id| GpuResource {
-                device_id,
-                gpu_type: "mi300x".into(),
-                memory_mb: 192_000,
-                peer_gpus: vec![],
-                link_type: GpuLinkType::XGMI,
-                topology: None,
+            .map(|&device_id| Device {
+                gres_name: "gpu".into(),
+                device_type: "mi300x".into(),
                 stable_id: device_id as u64,
+                numa_node: None,
+                affinity_cpus: Vec::new(),
+
+                index: device_id,
+                topology: None,
             })
             .collect();
         NodeReporter::new(
@@ -19140,7 +21867,7 @@ mod tests {
             ResourceSet {
                 cpus: 4,
                 memory_mb: 8192,
-                gpus,
+                devices: gpus,
                 ..Default::default()
             },
             spur_net::NodeAddress {
@@ -19202,6 +21929,7 @@ mod tests {
                 memory_mb: 0,
                 devices,
                 generation: 0,
+                reserved_cpus: 0,
             }),
             ..Default::default()
         });
@@ -19231,7 +21959,7 @@ mod tests {
         let mut inventory = reporter.snapshot_resources();
         inventory.generation = 7;
         inventory.fabric_binding_version = 1;
-        inventory.gpus[0].topology = Some(spur_core::resource::DeviceTopology {
+        inventory.devices[0].topology = Some(spur_core::resource::DeviceTopology {
             pci_bdf: Some("0001:04:00.0".into()),
             fabric: Some(spur_devices::topology::FabricObservation {
                 source: "test".into(),
@@ -19304,8 +22032,8 @@ mod tests {
         let (service, _, mut allocation) = fabric_dispatch_fixture();
         let mut inventory = service.reporter.snapshot_resources();
         inventory.fabric_binding_version = spur_core::gpu_binding::GPU_PROPERTIES_CAPABILITY;
-        inventory.gpus[0].gpu_type = "test".into();
-        let t = inventory.gpus[0].topology.as_mut().unwrap();
+        inventory.devices[0].device_type = "test".into();
+        let t = inventory.devices[0].topology.as_mut().unwrap();
         t.pci_root = Some("pci0001:00".into());
         t.numa_node = Some(0);
         t.vram_bytes = Some(192 * 1024_u64.pow(3));
@@ -19337,12 +22065,14 @@ mod tests {
             service.allocation.lock().await.release_job(501);
             let mut live = service.reporter.snapshot_resources();
             match property {
-                0 => live.gpus[0].gpu_type = "changed".into(),
-                1 => live.gpus[0].topology.as_mut().unwrap().vram_bytes = None,
-                2 => live.gpus[0].topology.as_mut().unwrap().numa_node = Some(1),
-                3 => live.gpus[0].topology.as_mut().unwrap().pci_root = Some("pci0002:00".into()),
+                0 => live.devices[0].device_type = "changed".into(),
+                1 => live.devices[0].topology.as_mut().unwrap().vram_bytes = None,
+                2 => live.devices[0].topology.as_mut().unwrap().numa_node = Some(1),
+                3 => {
+                    live.devices[0].topology.as_mut().unwrap().pci_root = Some("pci0002:00".into())
+                }
                 4 => {
-                    live.gpus[0]
+                    live.devices[0]
                         .topology
                         .as_mut()
                         .unwrap()
@@ -19352,7 +22082,7 @@ mod tests {
                         .physical_domain_id = Some("other".into())
                 }
                 5 => {
-                    live.gpus[0]
+                    live.devices[0]
                         .topology
                         .as_mut()
                         .unwrap()
@@ -19361,7 +22091,7 @@ mod tests {
                         .unwrap()
                         .fabric_domain_id = Some("other".into())
                 }
-                6 => live.gpus.clear(),
+                6 => live.devices.clear(),
                 _ => live.generation += 1,
             }
             service.reporter.update_resources(live);
@@ -19402,7 +22132,7 @@ mod tests {
             .await
             .insert(stepd_key(&descriptor), descriptor);
         let mut live = service.reporter.snapshot_resources();
-        live.gpus[0].topology.as_mut().unwrap().numa_node = Some(1);
+        live.devices[0].topology.as_mut().unwrap().numa_node = Some(1);
         service.reporter.update_resources(live);
         let error = service
             .start_job(controller_start(501, 1))
@@ -19443,7 +22173,7 @@ mod tests {
             .await
             .unwrap();
         assert!(service.check_dispatch_allocation(&tracked).await.is_err());
-        live.gpus[0].topology.as_mut().unwrap().numa_node = Some(1);
+        live.devices[0].topology.as_mut().unwrap().numa_node = Some(1);
         service.reporter.update_resources(live);
         assert!(service
             .check_step_allocation(&tracked, "test-node")
@@ -19462,7 +22192,7 @@ mod tests {
             .unwrap();
         service.allocation.lock().await.release_job(501);
         let mut live = service.reporter.snapshot_resources();
-        live.gpus[0]
+        live.devices[0]
             .topology
             .as_mut()
             .unwrap()
@@ -19557,7 +22287,7 @@ mod tests {
         let mut live = service.reporter.snapshot_resources();
         live.fabric_binding_version = 2;
         live.block_file_revision = Some(file.revision.clone());
-        live.gpus[0].topology = None;
+        live.devices[0].topology = None;
         service.reporter.update_resources(live);
         let endpoint = spur_core::block_file::declared_endpoint("test-node", 42);
         binding.version = 2;
@@ -19641,7 +22371,7 @@ mod tests {
         let (service, mut binding, _) = fabric_dispatch_fixture();
         *service.device_registry.lock().await = test_gpu_registry();
         let mut live = service.reporter.snapshot_resources();
-        live.gpus[0].stable_id = 1;
+        live.devices[0].stable_id = 1;
         service.reporter.update_resources(live.clone());
         binding.members[0].device.stable_id = 1;
         let mut tracked = TrackedJob::dummy(0);
@@ -19664,7 +22394,7 @@ mod tests {
                 .exit_code,
             0
         );
-        let fabric = live.gpus[0]
+        let fabric = live.devices[0]
             .topology
             .as_mut()
             .unwrap()
@@ -19770,7 +22500,7 @@ mod tests {
         let (service, binding, _) = fabric_dispatch_fixture();
         let bound = binding.members.iter().map(|m| m.device.stable_id).collect();
         let mut inventory = service.reporter.snapshot_resources();
-        inventory.gpus[0]
+        inventory.devices[0]
             .topology
             .as_mut()
             .unwrap()
@@ -19796,7 +22526,7 @@ mod tests {
         }
         refresh_bound_fabric(&mut inventory, &bound, false, directory.path()).unwrap();
         assert_eq!(
-            inventory.gpus[0]
+            inventory.devices[0]
                 .topology
                 .as_ref()
                 .unwrap()
@@ -19810,7 +22540,7 @@ mod tests {
         std::fs::write(ualink.join("vpod_id"), "8").unwrap();
         refresh_bound_fabric(&mut inventory, &bound, false, directory.path()).unwrap();
         assert_eq!(
-            inventory.gpus[0]
+            inventory.devices[0]
                 .topology
                 .as_ref()
                 .unwrap()
@@ -19821,7 +22551,7 @@ mod tests {
                 .as_deref(),
             Some("8")
         );
-        inventory.gpus[0].topology.as_mut().unwrap().pci_bdf = Some("../../escape".into());
+        inventory.devices[0].topology.as_mut().unwrap().pci_bdf = Some("../../escape".into());
         assert!(refresh_bound_fabric(&mut inventory, &bound, false, directory.path()).is_err());
     }
 
@@ -19911,14 +22641,15 @@ mod tests {
                 block_file_revision: None,
                 cpus: 4,
                 memory_mb: 8192,
-                gpus: vec![spur_core::resource::GpuResource {
-                    device_id: 0,
-                    gpu_type: "mi300x".into(),
-                    memory_mb: 0,
-                    peer_gpus: vec![],
-                    link_type: spur_core::resource::GpuLinkType::XGMI,
-                    topology: None,
+                devices: vec![Device {
+                    gres_name: "gpu".into(),
+                    device_type: "mi300x".into(),
                     stable_id: 128,
+                    numa_node: None,
+                    affinity_cpus: Vec::new(),
+
+                    index: 0,
+                    topology: None,
                 }],
                 generic: Default::default(),
                 generation: 7,
@@ -19969,6 +22700,7 @@ mod tests {
                 memory_mb: 0,
                 devices,
                 generation: 5,
+                reserved_cpus: 0,
             }),
             ..Default::default()
         });
@@ -20019,6 +22751,7 @@ mod tests {
                 memory_mb: 0,
                 devices: std::collections::HashMap::new(),
                 generation: 0,
+                reserved_cpus: 0,
             }),
             ..Default::default()
         });
@@ -20132,6 +22865,7 @@ mod tests {
                 memory_mb: 0,
                 devices: std::collections::HashMap::new(),
                 generation: 0,
+                reserved_cpus: 0,
             }),
             // Default (false): a genuine sbatch batch script, not an
             // explicit srun task fan-out.
@@ -20191,6 +22925,7 @@ mod tests {
                 memory_mb: 0,
                 devices: std::collections::HashMap::new(),
                 generation: 0,
+                reserved_cpus: 0,
             }),
             task_fanout: true,
             ..Default::default()
@@ -20240,6 +22975,7 @@ mod tests {
                 memory_mb: 0,
                 devices: std::collections::HashMap::new(),
                 generation: 0,
+                reserved_cpus: 0,
             }),
             // Default (false): a genuine sbatch job, not a routed srun
             // request — no pmix_plan is supplied either, so if this reached
@@ -20291,6 +23027,7 @@ mod tests {
                 memory_mb: 0,
                 devices: std::collections::HashMap::new(),
                 generation: 0,
+                reserved_cpus: 0,
             }),
             ..Default::default()
         });
@@ -20337,7 +23074,11 @@ mod tests {
 
         {
             let jobs = svc.running.lock().await;
-            reconcile_orphaned_allocations(&jobs, &mut *svc.allocation.lock().await);
+            reconcile_orphaned_allocations(
+                &jobs,
+                &svc.launch_holds,
+                &mut *svc.allocation.lock().await,
+            );
         }
 
         // Orphan (job 2) reclaimed; live job 1 still holds its GPU.
@@ -20346,6 +23087,37 @@ mod tests {
             1,
             "exactly the orphan's GPU must be reclaimed; the tracked job's is spared"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_spares_a_held_launch() {
+        let svc = AgentService::new(
+            test_reporter_with_gpus(&[0]),
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        );
+        {
+            let mut alloc = svc.allocation.lock().await;
+            alloc.allocate_for_job(3, 1, 2, 0, &[0]).unwrap();
+            alloc.commit_job(3, 1);
+        }
+        let reconcile = || async {
+            let jobs = svc.running.lock().await;
+            reconcile_orphaned_allocations(
+                &jobs,
+                &svc.launch_holds,
+                &mut *svc.allocation.lock().await,
+            );
+        };
+
+        let hold = svc.launch_holds.begin(3, 1);
+        reconcile().await;
+        assert_eq!(svc.free_gpu_count().await, 0);
+
+        drop(hold);
+        reconcile().await;
+        assert_eq!(svc.free_gpu_count().await, 1);
     }
 
     #[derive(Clone, Default)]
@@ -20460,6 +23232,7 @@ mod tests {
             memory_mb: 0,
             devices,
             generation: 0,
+            reserved_cpus: 0,
         };
 
         let res = svc
@@ -20512,6 +23285,7 @@ mod tests {
             memory_mb: 0,
             devices,
             generation: 0,
+            reserved_cpus: 0,
         };
 
         let res = svc
@@ -20554,6 +23328,7 @@ mod tests {
             memory_mb: 0,
             devices,
             generation: 0,
+            reserved_cpus: 0,
         };
 
         let res = svc
@@ -20607,6 +23382,7 @@ mod tests {
             memory_mb: 0,
             devices,
             generation: 0,
+            reserved_cpus: 0,
         };
 
         let res = svc
@@ -20640,6 +23416,7 @@ mod tests {
             memory_mb: 0,
             devices: map,
             generation: 0,
+            reserved_cpus: 0,
         }
     }
 
@@ -20744,6 +23521,7 @@ mod tests {
                 memory_mb: 0,
                 devices,
                 generation: 0,
+                reserved_cpus: 0,
             }),
             ..Default::default()
         }))
@@ -20763,7 +23541,11 @@ mod tests {
                 jobs.get(&55).expect("registered job").user,
                 "allocation-owner"
             );
-            reconcile_orphaned_allocations(&jobs, &mut *svc.allocation.lock().await);
+            reconcile_orphaned_allocations(
+                &jobs,
+                &svc.launch_holds,
+                &mut *svc.allocation.lock().await,
+            );
         }
         assert_eq!(
             svc.free_gpu_count().await,
@@ -20863,8 +23645,9 @@ mod tests {
             false, // allow_root_jobs
         );
 
-        assert!(
-            reporter.held_jobs().is_empty(),
+        assert_eq!(
+            reporter.held_jobs().await,
+            Some(Vec::new()),
             "reporter sees no jobs before registration"
         );
 
@@ -20879,6 +23662,7 @@ mod tests {
                 memory_mb: 0,
                 devices: std::collections::HashMap::new(),
                 generation: 0,
+                reserved_cpus: 0,
             }),
             ..Default::default()
         }))
@@ -20886,8 +23670,8 @@ mod tests {
         .expect("register");
 
         assert_eq!(
-            reporter.held_jobs(),
-            vec![(77, 9)],
+            reporter.held_jobs().await,
+            Some(vec![(77, 9)]),
             "reporter's heartbeat must observe the agent-registered allocation-only job and its run"
         );
         assert_eq!(
@@ -21261,6 +24045,722 @@ mod tests {
             "AMD registry should not set CUDA_VISIBLE_DEVICES, got: {}",
             resp.stdout
         );
+    }
+
+    fn gpu_holding_step(
+        job_id: u32,
+        run_attempt: u32,
+        step_id: spur_core::step::StepId,
+        gpus: Vec<u64>,
+    ) -> crate::stepd::StepdDescriptor {
+        let mut descriptor = crate::stepd::StepdDescriptor::new(
+            job_id,
+            run_attempt,
+            step_id,
+            0,
+            0,
+            std::path::PathBuf::from("/nonexistent/runtime.sock"),
+            std::path::PathBuf::new(),
+        );
+        descriptor.resources.step_limits.gpus = Some(gpus);
+        descriptor
+    }
+
+    fn gpu_share(gpus: &[u64]) -> crate::step_resources::JobShare<'_> {
+        crate::step_resources::JobShare {
+            cpus: 8,
+            memory_mb: 4096,
+            memory_ceiling_mb: 0,
+            gpus,
+            gpu_types: &[],
+        }
+    }
+
+    const ONE_TASK_ONE_NODE: crate::step_resources::StepPlacement =
+        crate::step_resources::StepPlacement {
+            tasks_on_node: 1,
+            step_nodes: 1,
+        };
+
+    #[tokio::test]
+    async fn an_overlap_step_shares_held_gpus_and_holds_nothing() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        svc.stepds
+            .lock()
+            .await
+            .insert((7, 1), gpu_holding_step(7, 0, 1, vec![10, 11]));
+        let request = StepResources {
+            gpus_per_node: Some(1),
+            ..Default::default()
+        };
+
+        let (limits, reservation) = svc
+            .claim_step_share(
+                Some(&request),
+                (7, 0, 2),
+                ONE_TASK_ONE_NODE,
+                &gpu_share(&[10, 11]),
+                true,
+            )
+            .await
+            .expect("an overlap step never waits for held GPUs");
+        assert_eq!(limits.gpus, Some(vec![10]), "the first of the job's GPUs");
+        assert!(limits.overlap);
+        assert!(reservation.is_none(), "it holds nothing");
+
+        let err = svc
+            .claim_step_share(
+                Some(&request),
+                (7, 0, 3),
+                ONE_TASK_ONE_NODE,
+                &gpu_share(&[10, 11]),
+                false,
+            )
+            .await
+            .expect_err("a typed step still waits for the held GPUs");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(spur_proto::is_step_share_busy(&err));
+    }
+
+    // A pending cgroup cleanup is a node-wide gate, not a busy step share: it
+    // must never carry the busy marker, or srun would retry it forever.
+    #[tokio::test]
+    async fn run_command_cleanup_gate_is_not_a_busy_share() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = test_agent_service(test_reporter()).with_runtime_state_dir(dir.path());
+        let store = crate::stepd::StepdStore::new(dir.path());
+        let record = crate::cgroup_cleanup::PendingCleanup {
+            job_id: 1,
+            run_attempt: 0,
+            step_id: 0,
+            cgroup: std::path::PathBuf::from("/sys/fs/cgroup/spur/job_1_0"),
+            quarantine_acknowledged: false,
+            deadline_unix_ms: 0,
+        };
+        store
+            .cleanup_store()
+            .track(&record)
+            .expect("track pending cleanup");
+
+        let err = svc
+            .ensure_node_cleanup_ready()
+            .expect_err("a pending cleanup refuses new work");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(!spur_proto::is_step_share_busy(&err));
+    }
+
+    fn claim_request(job_id: u32, step_id: u32, cpus_per_task: u32) -> ClaimStepRequest {
+        ClaimStepRequest {
+            job_id,
+            step_id,
+            run_attempt: 0,
+            num_tasks: 1,
+            nodelist: String::new(),
+            resources: Some(StepResources {
+                cpus_per_task: Some(cpus_per_task),
+                ..Default::default()
+            }),
+            execution_credential: String::new(),
+            release: false,
+            ttl_secs: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_step_holds_the_share_and_run_command_consumes_it() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(7, tracked).await;
+
+        svc.claim_step(Request::new(claim_request(7, 1, 8)))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+
+        let err = svc
+            .claim_step(Request::new(claim_request(7, 2, 1)))
+            .await
+            .expect_err("step 2's share is held by step 1's claim");
+        assert!(spur_proto::is_step_share_busy(&err));
+
+        let held = svc
+            .step_claims
+            .take((7, 0, 1))
+            .expect("the claim was held, not just checked");
+        svc.step_claims.hold(
+            (7, 0, 1),
+            held,
+            std::time::Instant::now(),
+            crate::step_resources::STEP_CLAIM_TTL,
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_step_requires_the_controller() {
+        let svc = test_agent_service(test_reporter()).with_root_override(true);
+        let mut req = Request::new(claim_request(7, 1, 1));
+        req.extensions_mut().insert(user_identity("attacker"));
+        let err = svc
+            .claim_step(req)
+            .await
+            .expect_err("only the controller may claim a step");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    fn step_credential(
+        cluster_id: &str,
+        job_id: u32,
+        step_id: u32,
+        run_attempt: u32,
+        node: &str,
+        now: u64,
+    ) -> spur_core::native_cred::ExecutionCredential {
+        use spur_core::native_cred::{CredentialKind, ExecutionCredential, NodeResourceSlice};
+        ExecutionCredential {
+            kind: CredentialKind::Step,
+            cluster_id: cluster_id.into(),
+            key_id: String::new(),
+            job_id,
+            step_id,
+            run_attempt,
+            user: "fixture".into(),
+            uid: 1000,
+            gid: 1000,
+            supplementary_gids: vec![],
+            account: String::new(),
+            partition: String::new(),
+            qos: String::new(),
+            resources_by_node: vec![NodeResourceSlice {
+                node: node.into(),
+                cpus: 1,
+                memory_mb: 1,
+                devices: vec![],
+            }],
+            command_digest: [0; 32],
+            container_digest: None,
+            issued_at: now,
+            not_before: now,
+            expires_at: now + 3600,
+            credential_id: [1; 16],
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_step_rejects_a_credential_for_another_step() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        svc.cluster_id = "claim-test".into();
+        let now = spur_core::native_mint::unix_now().expect("time");
+        let (private, public) =
+            spur_core::native_jwks::generate_ed25519_jwks("fixture").expect("keys");
+        let signing =
+            spur_core::native_jwks::Ed25519SigningKeySet::from_bytes(private.as_bytes(), now)
+                .expect("signing");
+        svc.cred_keys = Some(Arc::new(
+            spur_core::native_jwks::Ed25519VerifyKeySet::from_bytes(public.as_bytes(), now)
+                .expect("verification"),
+        ));
+        let credential = step_credential(&svc.cluster_id, 7, 1, 0, &svc.reporter.hostname, now);
+        let token =
+            spur_core::native_exec::sign_execution(credential, &signing, now).expect("token");
+
+        let mut req = claim_request(7, 2, 1);
+        req.execution_credential = token;
+        let err = svc
+            .claim_step(Request::new(req))
+            .await
+            .expect_err("a credential minted for step 1 must not claim step 2");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn a_busy_claim_records_no_launch_acceptance() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        svc.cluster_id = "claim-test".into();
+        let now = spur_core::native_mint::unix_now().expect("time");
+        let (private, public) =
+            spur_core::native_jwks::generate_ed25519_jwks("fixture").expect("keys");
+        let signing =
+            spur_core::native_jwks::Ed25519SigningKeySet::from_bytes(private.as_bytes(), now)
+                .expect("signing");
+        svc.cred_keys = Some(Arc::new(
+            spur_core::native_jwks::Ed25519VerifyKeySet::from_bytes(public.as_bytes(), now)
+                .expect("verification"),
+        ));
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(7, tracked).await;
+
+        // Step 1 holds the whole share.
+        let cred1 = step_credential(&svc.cluster_id, 7, 1, 0, &svc.reporter.hostname, now);
+        let token1 = spur_core::native_exec::sign_execution(cred1, &signing, now).expect("token");
+        let mut req1 = claim_request(7, 1, 8);
+        req1.execution_credential = token1;
+        svc.claim_step(Request::new(req1))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+
+        let cred2 = step_credential(&svc.cluster_id, 7, 2, 0, &svc.reporter.hostname, now);
+        let token2 =
+            spur_core::native_exec::sign_execution(cred2.clone(), &signing, now).expect("token");
+        let mut busy_req = claim_request(7, 2, 1);
+        busy_req.execution_credential = token2.clone();
+        let err = svc
+            .claim_step(Request::new(busy_req))
+            .await
+            .expect_err("step 2's share is held by step 1's claim");
+        assert!(spur_proto::is_step_share_busy(&err));
+        assert_eq!(
+            svc.launch_acceptance.accept(&cred2),
+            Ok(true),
+            "a busy claim must never record a launch acceptance"
+        );
+
+        // Release step 1 and retry: step 2's claim now succeeds.
+        svc.step_claims.release(7, 0, 1);
+        let mut req2 = claim_request(7, 2, 1);
+        req2.execution_credential = token2;
+        svc.claim_step(Request::new(req2))
+            .await
+            .expect("step 2 claims once step 1's share is released");
+    }
+
+    #[tokio::test]
+    async fn cancel_step_releases_a_claim() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(7, tracked).await;
+
+        svc.claim_step(Request::new(claim_request(7, 1, 8)))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+
+        svc.cancel_step(Request::new(CancelStepRequest {
+            job_id: 7,
+            step_id: 1,
+            signal: 0,
+            run_attempt: 0,
+        }))
+        .await
+        .expect("cancel_step always succeeds");
+
+        svc.claim_step(Request::new(claim_request(7, 2, 8)))
+            .await
+            .expect("cancelling step 1 released its claim for step 2");
+    }
+
+    // The busy-retry path releases a step's claim without cancelling it
+    // (srun retries the same step id), so a `ClaimStep` arriving after an
+    // actual `CancelStep` must be refused instead — and must hold nothing,
+    // since a sibling step can then claim the job's whole share.
+    #[tokio::test]
+    async fn claim_step_after_cancel_step_refuses_and_holds_nothing() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(7, tracked).await;
+
+        svc.cancel_step(Request::new(CancelStepRequest {
+            job_id: 7,
+            step_id: 1,
+            signal: 0,
+            run_attempt: 0,
+        }))
+        .await
+        .expect("cancel_step always succeeds");
+
+        let err = svc
+            .claim_step(Request::new(claim_request(7, 1, 8)))
+            .await
+            .expect_err("a claim arriving after the step's own cancel must not re-hold it");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("was cancelled"), "{err}");
+
+        svc.claim_step(Request::new(claim_request(7, 2, 8)))
+            .await
+            .expect("the refused claim must have held nothing, so a sibling claims the full share");
+    }
+
+    #[tokio::test]
+    async fn a_released_claim_frees_the_share() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(7, tracked).await;
+
+        svc.claim_step(Request::new(claim_request(7, 1, 8)))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+
+        let mut release_req = claim_request(7, 1, 8);
+        release_req.release = true;
+        svc.claim_step(Request::new(release_req))
+            .await
+            .expect("an explicit release always succeeds");
+
+        svc.claim_step(Request::new(claim_request(7, 2, 8)))
+            .await
+            .expect("step 2 claims once step 1's claim is released");
+    }
+
+    #[tokio::test]
+    async fn claim_step_then_run_command_consumes_the_claim() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        svc.allow_root_jobs = true;
+        let job_id = 70001;
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(job_id, tracked).await;
+
+        svc.claim_step(Request::new(claim_request(job_id, 1, 8)))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+
+        // A typed step's own limits need a supervised stepd, which this
+        // unit-test harness has no built binary for; the RPC still runs the
+        // real admission/claim-consuming path before hitting that refusal,
+        // which is what this test exercises.
+        let err = svc
+            .run_command(Request::new(RunCommandRequest {
+                command: vec!["true".into()],
+                job_id,
+                step_id: 1,
+                claimed: true,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a supervised stepd is unavailable in this test harness");
+        assert!(err.message().contains("supervised step"), "{err}");
+
+        assert!(
+            svc.step_claims.take((job_id, 0, 1)).is_none(),
+            "run_command must consume the claim before the supervise_step refusal, not merely check it"
+        );
+
+        // The share freed by step 1's claim consumption fits a fresh typed step.
+        svc.claim_step(Request::new(claim_request(job_id, 2, 8)))
+            .await
+            .expect("step 2 claims the share step 1 gave back");
+    }
+
+    #[tokio::test]
+    async fn a_replayed_run_command_drops_its_claim() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        svc.allow_root_jobs = true;
+        let job_id = 70002;
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(job_id, tracked).await;
+
+        svc.claim_step(Request::new(claim_request(job_id, 1, 8)))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+
+        // The step already settled (e.g. the controller's first RunCommand was
+        // acknowledged but it retried anyway); the resend is answered from the
+        // memo without relaunching.
+        svc.step_completions
+            .complete(
+                job_id,
+                0,
+                1,
+                crate::step_completion::StepOutcome {
+                    exit_code: 0,
+                    signal: 0,
+                },
+            )
+            .await;
+
+        let resp = svc
+            .run_command(Request::new(RunCommandRequest {
+                command: vec!["true".into()],
+                job_id,
+                step_id: 1,
+                claimed: true,
+                ..Default::default()
+            }))
+            .await
+            .expect("a replayed RunCommand returns the settled result")
+            .into_inner();
+        assert_eq!(resp.exit_code, 0);
+
+        assert!(
+            svc.step_claims.take((job_id, 0, 1)).is_none(),
+            "the early claim take must run before the replay short-circuit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_command_without_a_claim_is_refused() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        svc.allow_root_jobs = true;
+        let job_id = 70003;
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(job_id, tracked).await;
+
+        let err = svc
+            .run_command(Request::new(RunCommandRequest {
+                command: vec!["true".into()],
+                job_id,
+                step_id: 1,
+                claimed: true,
+                resources: Some(StepResources {
+                    cpus_per_task: Some(8),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a lost claim must refuse rather than silently reserve anew");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("expired"), "{err}");
+
+        // Nothing was reserved: a fresh typed step can take the whole share.
+        svc.claim_step(Request::new(claim_request(job_id, 2, 8)))
+            .await
+            .expect("the refused call must not have reserved anything");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_step_is_refused_without_credentials() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        svc.allow_root_jobs = true;
+        let job_id = 70004;
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(job_id, tracked).await;
+        assert!(
+            svc.cred_keys.is_none(),
+            "no credential verification configured"
+        );
+
+        svc.claim_step(Request::new(claim_request(job_id, 1, 8)))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+
+        svc.cancel_step(Request::new(CancelStepRequest {
+            job_id,
+            step_id: 1,
+            signal: 0,
+            run_attempt: 0,
+        }))
+        .await
+        .expect("cancel_step always succeeds");
+
+        let err = svc
+            .run_command(Request::new(RunCommandRequest {
+                command: vec!["true".into()],
+                job_id,
+                step_id: 1,
+                claimed: true,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a cancelled step must be refused even without execution credentials");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("was cancelled"), "{err}");
+
+        // The claim taken for step 1 was dropped, not leaked: a fresh step
+        // asking for the whole share fits.
+        svc.claim_step(Request::new(claim_request(job_id, 2, 8)))
+            .await
+            .expect("the cancelled step's claim must have been freed");
+    }
+
+    #[tokio::test]
+    async fn claim_step_honours_the_controller_ttl() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        let job_id = 70005;
+        let mut tracked = TrackedJob::dummy(0);
+        tracked.cpus = 8;
+        svc.insert_test_job(job_id, tracked).await;
+
+        let before = std::time::Instant::now();
+        let mut req = claim_request(job_id, 1, 8);
+        req.ttl_secs = 630;
+        svc.claim_step(Request::new(req))
+            .await
+            .expect("step 1 claims the job's whole 8 CPUs");
+        let after = std::time::Instant::now();
+
+        let deadline = svc
+            .step_claims
+            .deadline((job_id, 0, 1))
+            .expect("the claim must be held");
+        assert!(
+            deadline >= before + std::time::Duration::from_secs(630)
+                && deadline <= after + std::time::Duration::from_secs(630),
+            "deadline should be ~630s from the claim: {:?}",
+            deadline
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_step_counts_once_while_its_launch_still_holds_its_share() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        let job = crate::step_resources::JobShare {
+            cpus: 32,
+            memory_mb: 4096,
+            memory_ceiling_mb: 0,
+            gpus: &[],
+            gpu_types: &[],
+        };
+        let cpus = |n| StepResources {
+            cpus_per_task: Some(n),
+            ..Default::default()
+        };
+        let (limits, _running) = svc
+            .claim_step_share(Some(&cpus(8)), (7, 0, 1), ONE_TASK_ONE_NODE, &job, false)
+            .await
+            .expect("the first step fits");
+        let mut descriptor = gpu_holding_step(7, 0, 1, Vec::new());
+        descriptor.resources.step_limits = limits;
+        svc.stepds.lock().await.insert((7, 1), descriptor);
+
+        let err = svc
+            .claim_step_share(Some(&cpus(25)), (7, 0, 2), ONE_TASK_ONE_NODE, &job, false)
+            .await
+            .expect_err("only 24 of the job's 32 CPUs are free");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+        let (limits, _) = svc
+            .claim_step_share(Some(&cpus(24)), (7, 0, 2), ONE_TASK_ONE_NODE, &job, false)
+            .await
+            .expect("the running step holds 8 CPUs, not 16");
+        assert_eq!(limits.cpus, Some(24));
+    }
+
+    #[tokio::test]
+    async fn a_step_takes_gpus_no_live_step_of_its_job_attempt_holds() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(true);
+        svc.cgroup = CgroupConfig::default();
+        let mut stepds = svc.stepds.lock().await;
+        stepds.insert((7, 1), gpu_holding_step(7, 0, 1, vec![10, 11]));
+        stepds.insert((7, 9), gpu_holding_step(7, 3, 9, vec![12]));
+        stepds.insert((8, 1), gpu_holding_step(8, 0, 1, vec![12, 13]));
+        drop(stepds);
+        let request = StepResources {
+            gpus_per_node: Some(2),
+            memory_mb: Some(1024),
+            ..Default::default()
+        };
+
+        let (limits, reservation) = svc
+            .claim_step_share(
+                Some(&request),
+                (7, 0, 2),
+                ONE_TASK_ONE_NODE,
+                &gpu_share(&[10, 11, 12, 13]),
+                false,
+            )
+            .await
+            .expect("two GPUs are free for job 7 attempt 0");
+        assert_eq!(limits.gpus, Some(vec![12, 13]));
+        assert_eq!(limits.memory_mb, Some(1024));
+        assert_eq!(limits.cpus, None, "an unrequested resource stays shared");
+
+        let one_more = StepResources {
+            gpus: Some(1),
+            ..Default::default()
+        };
+        let err = svc
+            .claim_step_share(
+                Some(&one_more),
+                (7, 0, 3),
+                ONE_TASK_ONE_NODE,
+                &gpu_share(&[10, 11, 12, 13]),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+
+        drop(reservation);
+        let (limits, _) = svc
+            .claim_step_share(
+                Some(&one_more),
+                (7, 0, 3),
+                ONE_TASK_ONE_NODE,
+                &gpu_share(&[10, 11, 12, 13]),
+                false,
+            )
+            .await
+            .expect("a finished launch hands its GPUs back");
+        assert_eq!(limits.gpus, Some(vec![12]));
+    }
+
+    #[tokio::test]
+    async fn a_step_without_a_request_of_its_own_shares_the_job() {
+        let svc = test_agent_service(test_reporter()).with_root_override(false);
+        for request in [None, Some(StepResources::default())] {
+            let (limits, reservation) = svc
+                .claim_step_share(
+                    request.as_ref(),
+                    (7, 0, 1),
+                    ONE_TASK_ONE_NODE,
+                    &gpu_share(&[10]),
+                    false,
+                )
+                .await
+                .expect("nothing to enforce, so nothing to refuse");
+            assert!(limits.is_empty());
+            assert!(reservation.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_enforce_a_steps_limits_refuses_the_step() {
+        let mut svc = test_agent_service(test_reporter()).with_root_override(false);
+        svc.cgroup = CgroupConfig::default();
+        let request = StepResources {
+            cpus_per_task: Some(1),
+            ..Default::default()
+        };
+        let err = svc
+            .claim_step_share(
+                Some(&request),
+                (7, 0, 1),
+                ONE_TASK_ONE_NODE,
+                &gpu_share(&[]),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("not running as root"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_command_rejects_a_step_asking_for_more_than_its_job_holds() {
+        let (svc, job_id) = run_command_test_setup().await;
+        let err = svc
+            .run_command(Request::new(RunCommandRequest {
+                command: vec!["true".into()],
+                job_id,
+                step_id: 1,
+                resources: Some(StepResources {
+                    gpus_per_node: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("holds 0"), "{err}");
     }
 
     #[tokio::test]
@@ -21717,6 +25217,7 @@ mod tests {
         let tracked = TrackedJob {
             fabric_binding: None,
             gpu_binding: None,
+            container: crate::job_entry::JobContainer::None,
             job: executor::RunningJob::Managed { child },
             rootfs_mode: crate::container::RootfsMode::Extracted,
             stdout_path: "/dev/null".into(),
@@ -21733,6 +25234,7 @@ mod tests {
             gpu_devices: Vec::new(),
             cpus: 1,
             memory_mb: 0,
+            memory_ceiling_mb: 0,
             nodelist: String::new(),
             mpi: String::new(),
             run_attempt: 0,
@@ -22912,6 +26414,194 @@ mod tests {
         );
     }
 
+    /// A wedged-stepd stand-in whose ledger says teardown began and whose
+    /// lease on it lasts `window`, tracked as a cancelled job would be.
+    async fn leased_wedged_stepd(
+        reporter: Arc<NodeReporter>,
+        state: &std::path::Path,
+        job_id: u32,
+        window: std::time::Duration,
+    ) -> (AgentService, tokio::process::Child, std::path::PathBuf) {
+        let svc = AgentService::new(
+            reporter,
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        )
+        .with_runtime_state_dir(state);
+        let (child, descriptor) = spawn_wedged_stepd_stub(job_id, 1).await;
+        let store = crate::stepd::StepdStore::new(state);
+        let session = store
+            .prepare_session_dir(job_id, 1, spur_core::step::STEP_BATCH)
+            .expect("session directory");
+        store.publish(&descriptor).expect("publish descriptor");
+        store
+            .obligations(job_id, 1, spur_core::step::STEP_BATCH)
+            .append(&crate::stepd::StepdObligation::ExitObserved {
+                exit_code: 0,
+                signal: 0,
+                synthesized: false,
+            })
+            .expect("record the exit");
+        grant_test_lease(&session, window);
+        svc.stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor.clone());
+        let mut tracked = TrackedJob::allocation_only(None);
+        tracked.run_attempt = descriptor.run_attempt;
+        svc.insert_test_job(job_id, tracked).await;
+        (svc, child, session)
+    }
+
+    fn grant_test_lease(session: &std::path::Path, window: std::time::Duration) {
+        let lease = crate::teardown_lease::TeardownLease::new(
+            crate::teardown_lease::TeardownPhase::Epilog,
+            window,
+        )
+        .expect("lease");
+        crate::teardown_lease::grant(session, &lease).expect("grant lease");
+    }
+
+    // The bug this guards: a cancelled job's node was handed back while its
+    // supervisor was still busy in the epilog, which was then orphaned.
+    #[tokio::test]
+    async fn force_reclaim_spares_a_supervisor_holding_a_teardown_lease_until_it_lapses() {
+        let _shortened = ShortenedForceReclaim::new(std::time::Duration::from_millis(200));
+        let (controller_addr, reports, _drains) = spawn_mock_controller();
+        let state = tempfile::tempdir().expect("runtime state directory");
+        // Outlasts send_explicit_signal's own 3s release wait.
+        let (svc, mut child, session) = leased_wedged_stepd(
+            test_reporter_with_controller(&controller_addr),
+            state.path(),
+            924,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+
+        svc.send_explicit_signal(924, 0, nix::sys::signal::Signal::SIGKILL as i32)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        assert!(
+            !child_has_exited(&mut child).await,
+            "a supervisor inside its leased epilog must not be force-killed"
+        );
+        assert!(svc.running.lock().await.contains_key(&924));
+
+        grant_test_lease(&session, std::time::Duration::ZERO);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !child_has_exited(&mut child).await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            child_has_exited(&mut child).await,
+            "a supervisor that overruns its lease is a wedged one and is reclaimed"
+        );
+        while tokio::time::Instant::now() < deadline && svc.running.lock().await.contains_key(&924)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!svc.running.lock().await.contains_key(&924));
+        while tokio::time::Instant::now() < deadline
+            && reports.lock().expect("completion reports").is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let reports = reports.lock().expect("completion reports").clone();
+        assert_eq!(
+            reports.len(),
+            1,
+            "the reclaim must report the job exactly once"
+        );
+        assert_eq!(
+            reports[0].drain_reason, TEARDOWN_INTERRUPTED_DRAIN_REASON,
+            "the teardown it was cut off in must drain the node"
+        );
+    }
+
+    // Dropping the lease is the supervisor finishing the phase, which happens
+    // before it reports. Reclaiming in that gap would throw the result away.
+    #[tokio::test]
+    async fn force_reclaim_lets_a_supervisor_report_after_it_drops_its_lease() {
+        // Long enough that the check below lands after the reclaim has seen the
+        // lease go, and still inside the window it then grants.
+        let _shortened = ShortenedForceReclaim::new(LEASE_POLL_INTERVAL * 4);
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let (svc, mut child, session) = leased_wedged_stepd(
+            test_reporter(),
+            state.path(),
+            926,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+
+        svc.send_explicit_signal(926, 0, nix::sys::signal::Signal::SIGKILL as i32)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(
+            !child_has_exited(&mut child).await,
+            "the lease must be deferring the reclaim before this drops it"
+        );
+
+        let store = crate::stepd::StepdStore::new(state.path());
+        store
+            .obligations(926, 1, spur_core::step::STEP_BATCH)
+            .append(&crate::stepd::StepdObligation::EpilogCompleted {
+                failed: true,
+                supervisor_lost: false,
+            })
+            .expect("record the epilog");
+        crate::teardown_lease::clear(&session).expect("drop the lease");
+
+        tokio::time::sleep(LEASE_POLL_INTERVAL * 2).await;
+        assert!(
+            !child_has_exited(&mut child).await,
+            "a supervisor that finished its lease must get the reclaim window to report"
+        );
+
+        let deadline = tokio::time::Instant::now()
+            + LEASE_POLL_INTERVAL
+            + force_reclaim_timeout()
+            + FORCE_KILL_CONFIRM_POLL;
+        while tokio::time::Instant::now() < deadline && !child_has_exited(&mut child).await {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            child_has_exited(&mut child).await,
+            "a supervisor that stays up after dropping its lease is wedged and is reclaimed"
+        );
+        assert!(store
+            .epilog_failed(926, 1, spur_core::step::STEP_BATCH)
+            .expect("epilog state"));
+    }
+
+    #[tokio::test]
+    async fn a_deferred_force_reclaim_stands_down_once_the_job_is_released() {
+        let _shortened = ShortenedForceReclaim::new(std::time::Duration::from_millis(200));
+        let state = tempfile::tempdir().expect("runtime state directory");
+        let (svc, mut child, session) = leased_wedged_stepd(
+            test_reporter(),
+            state.path(),
+            925,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+
+        svc.send_explicit_signal(925, 0, nix::sys::signal::Signal::SIGKILL as i32)
+            .await;
+        // The supervisor finishes and its completion releases the job normally.
+        svc.running.lock().await.remove(&925);
+        tokio::time::sleep(LEASE_POLL_INTERVAL * 3).await;
+        grant_test_lease(&session, std::time::Duration::ZERO);
+        tokio::time::sleep(LEASE_POLL_INTERVAL * 3).await;
+
+        assert!(
+            !child_has_exited(&mut child).await,
+            "a reclaim that outlived the job's release must not kill what is left"
+        );
+    }
+
     // The immediate shutdown needs the same epoch guard as the grace-period
     // SIGKILL, or a cancel for a superseded run tears down its replacement.
     #[tokio::test(start_paused = true)]
@@ -22978,6 +26668,7 @@ mod tests {
             let t = TrackedJob {
                 fabric_binding: None,
                 gpu_binding: None,
+                container: crate::job_entry::JobContainer::None,
                 job: executor::RunningJob::Managed { child },
                 rootfs_mode: crate::container::RootfsMode::Extracted,
                 stdout_path: "/dev/null".into(),
@@ -22994,6 +26685,7 @@ mod tests {
                 gpu_devices: Vec::new(),
                 cpus: 1,
                 memory_mb: 0,
+                memory_ceiling_mb: 0,
                 nodelist: String::new(),
                 mpi: String::new(),
                 run_attempt,
@@ -23528,6 +27220,7 @@ mod tests {
             TrackedJob {
                 fabric_binding: None,
                 gpu_binding: None,
+                container: crate::job_entry::JobContainer::None,
                 job: executor::RunningJob::AllocationOnly,
                 cgroup_path: None,
                 rootfs_mode: crate::container::RootfsMode::Extracted,
@@ -23545,6 +27238,7 @@ mod tests {
                 gpu_devices: Vec::new(),
                 cpus: 1,
                 memory_mb: 0,
+                memory_ceiling_mb: 0,
                 nodelist: String::new(),
                 mpi: String::new(),
                 run_attempt,
@@ -23616,6 +27310,7 @@ mod tests {
             TrackedJob {
                 fabric_binding: None,
                 gpu_binding: None,
+                container: crate::job_entry::JobContainer::None,
                 job: executor::RunningJob::AllocationOnly,
                 cgroup_path: None,
                 rootfs_mode: crate::container::RootfsMode::Extracted,
@@ -23633,6 +27328,7 @@ mod tests {
                 gpu_devices: Vec::new(),
                 cpus: 1,
                 memory_mb: 0,
+                memory_ceiling_mb: 0,
                 nodelist: String::new(),
                 mpi: String::new(),
                 run_attempt: 1,
@@ -24163,15 +27859,16 @@ mod tests {
         assert!(!alloc.allocated_cpus[3]);
     }
 
-    fn gpu_with_stable_id(device_id: u32, stable_id: u64) -> spur_core::resource::GpuResource {
-        spur_core::resource::GpuResource {
-            device_id,
-            gpu_type: "mi300x".into(),
-            memory_mb: 192_000,
-            peer_gpus: vec![],
-            link_type: spur_core::resource::GpuLinkType::XGMI,
-            topology: None,
+    fn gpu_with_stable_id(device_id: u32, stable_id: u64) -> Device {
+        Device {
+            gres_name: "gpu".into(),
+            device_type: "mi300x".into(),
             stable_id,
+            numa_node: None,
+            affinity_cpus: Vec::new(),
+
+            index: device_id,
+            topology: None,
         }
     }
 
@@ -24315,6 +28012,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_layout_hands_gpu_jobs_their_reserved_cpus_and_cpu_jobs_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = spec_service(dir.path().join("spur"), true);
+        svc.reporter.adopt_core_layout(
+            Some(spur_proto::proto::CoreLayout {
+                gpu_reserved: vec![spur_proto::proto::GpuReservedCpus {
+                    stable_id: 7,
+                    cpus: vec![0, 1],
+                }],
+                general_cpus: vec![2, 3],
+                ..Default::default()
+            }),
+            None,
+            crate::spec::Delivery::Launch,
+        );
+        let resources = ResourceSet {
+            cpus: 4,
+            memory_mb: 1024,
+            devices: vec![spur_core::device::Device::gpu(7, "mi300x", 0)],
+            ..Default::default()
+        };
+        let mut alloc = NodeAllocation::new("n1".into(), &resources);
+        svc.apply_spec_exclusions(&mut alloc);
+
+        let gpu_job = alloc
+            .allocate_for_job(1, 1, 2, 0, &[7])
+            .expect("its reserved CPUs");
+        assert_eq!(gpu_job.cpu_ids, vec![0, 1]);
+        assert_eq!(
+            alloc.allocate_for_job(2, 1, 3, 0, &[]),
+            Err(spur_sched::cons_tres::AllocError::CpusUnavailable),
+            "only 2 general CPUs; reserved ones are never lent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_layout_never_hands_out_cpus_its_cap_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = spec_service(dir.path().join("spur"), true);
+        svc.reporter.adopt_core_layout(
+            Some(spur_proto::proto::CoreLayout {
+                gpu_reserved: vec![spur_proto::proto::GpuReservedCpus {
+                    stable_id: 7,
+                    cpus: vec![0, 1],
+                }],
+                general_cpus: vec![2, 3],
+                trimmed_cpus: vec![4, 5],
+                ..Default::default()
+            }),
+            None,
+            crate::spec::Delivery::Launch,
+        );
+        let resources = ResourceSet {
+            cpus: 6,
+            memory_mb: 1024,
+            devices: vec![spur_core::device::Device::gpu(7, "mi300x", 0)],
+            ..Default::default()
+        };
+        let mut alloc = NodeAllocation::new("n1".into(), &resources);
+        svc.apply_spec_exclusions(&mut alloc);
+
+        assert_eq!(
+            alloc.allocate_for_job(1, 1, 3, 0, &[]),
+            Err(spur_sched::cons_tres::AllocError::CpusUnavailable),
+            "only 2 general CPUs; trimmed ones are never handed out"
+        );
+        let cpu_job = alloc.allocate_for_job(2, 1, 2, 0, &[]).expect("general");
+        assert_eq!(cpu_job.cpu_ids, vec![2, 3]);
+        let gpu_job = alloc
+            .allocate_for_job(3, 1, 2, 0, &[7])
+            .expect("its reserved CPUs");
+        assert_eq!(gpu_job.cpu_ids, vec![0, 1]);
+        assert_eq!(alloc.free_cpus(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_launch_refused_over_held_reserved_cpus_sets_the_refusal_trailer() {
+        let svc = AgentService::new(
+            test_reporter_with_gpus(&[0]),
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        );
+        {
+            // Placed first-fit on CPU 0 before the node held any layout.
+            let mut alloc = svc.allocation.lock().await;
+            assert_eq!(
+                alloc.allocate_for_job(98, 1, 1, 0, &[]).unwrap().cpu_ids,
+                vec![0]
+            );
+            alloc.commit_job(98, 1);
+        }
+        svc.reporter.adopt_core_layout(
+            Some(spur_proto::proto::CoreLayout {
+                gpu_reserved: vec![spur_proto::proto::GpuReservedCpus {
+                    stable_id: 0,
+                    cpus: vec![0, 1],
+                }],
+                general_cpus: vec![2, 3],
+                ..Default::default()
+            }),
+            None,
+            crate::spec::Delivery::Launch,
+        );
+
+        let gpu_job = JobSpec {
+            cpus_per_task: 2,
+            gres: vec!["gpu:1".into()],
+            ..Default::default()
+        };
+        let mut allocated = gpu_alloc_request(&[0]);
+        allocated.cpus = 2;
+        let err = svc
+            .allocate_local_for_test(100, &gpu_job, Some(&allocated))
+            .await
+            .expect_err("GPU 0's reserved CPU 0 is held by job 98");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(spur_proto::is_reserved_cpus_held_refusal(&err));
+
+        let cpu_job = JobSpec {
+            cpus_per_task: 3,
+            ..Default::default()
+        };
+        let err = svc
+            .allocate_local_for_test(101, &cpu_job, None)
+            .await
+            .expect_err("only CPUs 2-3 are general");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            !spur_proto::is_reserved_cpus_held_refusal(&err),
+            "a short general pool keeps today's refusal"
+        );
+    }
+
+    #[tokio::test]
     async fn spec_cores_refuse_workloads_when_this_nodes_cgroups_are_off() {
         let dir = tempfile::tempdir().unwrap();
         let svc = spec_service(dir.path().join("spur"), false);
@@ -24358,31 +28190,6 @@ mod tests {
         assert!(svc.reporter.spec_enforcement_error().is_some());
     }
 
-    #[test]
-    fn fallback_cpu_ids_returns_real_ids_on_a_sparse_online_set() {
-        use spur_core::cpu_topology::{CpuRecord, CpuTopology};
-        let records: Vec<CpuRecord> = [0, 2, 5]
-            .iter()
-            .enumerate()
-            .map(|(i, &cpu)| CpuRecord {
-                cpu,
-                socket: 0,
-                core_id: i as u32,
-                numa_node: None,
-            })
-            .collect();
-        let resources = ResourceSet {
-            cpus: 3,
-            memory_mb: 1024,
-            topology: Some(CpuTopology::from_cpus(&records)),
-            ..Default::default()
-        };
-        let mut alloc = NodeAllocation::new("n1".into(), &resources);
-        alloc.mark_cpus_unavailable(&[0]);
-
-        assert_eq!(fallback_cpu_ids(&alloc, 2), vec![2, 5]);
-    }
-
     // An empty ledger was only correct while a restart killed every job: it now
     // lets a later dispatch hand out cores and GPUs an adopted job still holds.
     #[tokio::test]
@@ -24422,6 +28229,97 @@ mod tests {
         assert_eq!(alloc.allocated_gpu_ids(), vec![1]);
         assert_eq!(alloc.free_gpus(None), 1);
         assert_eq!(alloc.free_memory_mb(), 8192 - 1024);
+    }
+
+    /// A job descriptor that recorded no CPU IDs (a non-head node, or an older
+    /// agent), replayed against a cgroup root the test controls.
+    async fn replay_without_recorded_cpus(
+        cgroup: impl FnOnce(&std::path::Path),
+    ) -> (AgentService, tempfile::TempDir) {
+        let svc = AgentService::new(
+            test_reporter_with_gpus(&[0, 1]),
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        );
+        let state = tempfile::tempdir().expect("state and cgroup root");
+        let root = state.path().join("cgroup");
+        cgroup(&root.join("job_907_1"));
+        let mut descriptor = crate::stepd::StepdDescriptor::new(
+            907,
+            1,
+            spur_core::step::STEP_BATCH,
+            0,
+            0,
+            state.path().join("adopted.sock"),
+            std::path::PathBuf::new(),
+        );
+        descriptor.resources = crate::stepd::StepdJobResources {
+            cpus: 2,
+            memory_mb: 0,
+            ..Default::default()
+        };
+        svc.adopt_stepds(std::slice::from_ref(&descriptor)).await;
+        svc.replay_adopted_allocations_in(
+            std::slice::from_ref(&descriptor),
+            &HashMap::new(),
+            &root,
+        )
+        .await;
+        (svc, state)
+    }
+
+    #[tokio::test]
+    async fn a_job_without_recorded_cpus_keeps_the_cpus_its_cgroup_runs_on() {
+        let (svc, _state) = replay_without_recorded_cpus(|job| {
+            std::fs::create_dir_all(job).unwrap();
+            std::fs::write(job.join("cpuset.cpus.effective"), "1,3\n").unwrap();
+        })
+        .await;
+        let alloc = svc.allocation.lock().await;
+        assert!(
+            alloc.allocated_cpus[1] && alloc.allocated_cpus[3],
+            "its live CPUs"
+        );
+        assert!(
+            !alloc.allocated_cpus[0] && !alloc.allocated_cpus[2],
+            "never a guess"
+        );
+    }
+
+    // The root cgroup can expose far more CPUs than the job's own budget (it
+    // inherited the whole root's cpuset before ever writing its own), so the
+    // replayed claim must still be capped at `resources.cpus`.
+    #[tokio::test]
+    async fn a_job_without_recorded_cpus_claims_at_most_its_own_budget() {
+        let (svc, _state) = replay_without_recorded_cpus(|job| {
+            std::fs::create_dir_all(job).unwrap();
+            std::fs::write(job.join("cpuset.cpus.effective"), "0-3\n").unwrap();
+        })
+        .await;
+        let alloc = svc.allocation.lock().await;
+        assert_eq!(
+            alloc.free_cpus(),
+            2,
+            "a 2-cpu job must not claim all 4 cpus its cgroup inherited from the root"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_cgroup_is_gone_is_not_placed() {
+        let (svc, _state) = replay_without_recorded_cpus(|_| {}).await;
+        let alloc = svc.allocation.lock().await;
+        assert_eq!(alloc.free_cpus(), alloc.total_cpus, "nothing left to hold");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cpuset_still_holds_the_jobs_cpu_count() {
+        let (svc, _state) = replay_without_recorded_cpus(|job| {
+            std::fs::create_dir_all(job).unwrap();
+        })
+        .await;
+        let alloc = svc.allocation.lock().await;
+        assert_eq!(alloc.free_cpus(), alloc.total_cpus - 2, "held as unknown");
     }
 
     // Only the batch descriptor records the cores, and sessions are discovered
@@ -24649,20 +28547,21 @@ mod tests {
     // set would offer the partitions of the GPU it still runs on.
     #[test]
     fn a_bound_job_fences_its_gpu_repartitioned_across_a_restart() {
-        use spur_core::resource::{GpuLinkType, GpuResource};
+        use spur_core::device::Device;
         let state = tempfile::tempdir().expect("runtime state directory");
-        let gpu = |stable_id: u64| GpuResource {
-            device_id: 0,
-            gpu_type: "mi300x".into(),
-            memory_mb: 0,
-            peer_gpus: vec![],
-            link_type: GpuLinkType::XGMI,
-            topology: None,
+        let gpu = |stable_id: u64| Device {
+            gres_name: "gpu".into(),
+            device_type: "mi300x".into(),
             stable_id,
+            numa_node: None,
+            affinity_cpus: Vec::new(),
+
+            index: 0,
+            topology: None,
         };
         let inventory = |ids: Vec<u64>| ResourceSet {
             cpus: 4,
-            gpus: ids.into_iter().map(gpu).collect(),
+            devices: ids.into_iter().map(gpu).collect(),
             ..Default::default()
         };
         let spx = inventory(vec![partition_sid(0x11, 0), partition_sid(0x12, 0)]);
@@ -24675,7 +28574,10 @@ mod tests {
             vec![partition_sid(0x11, 0)],
         ));
 
-        let held = startup_held_gpu_ids(std::slice::from_ref(&descriptor), &cpx.gpus);
+        let held = startup_held_gpu_ids(
+            std::slice::from_ref(&descriptor),
+            &cpx.gpus().cloned().collect::<Vec<_>>(),
+        );
         let startup = crate::reporter::startup_inventory(
             &cpx,
             Some(&spx),
@@ -24685,8 +28587,7 @@ mod tests {
 
         let on_gpu: Vec<u64> = startup
             .reported
-            .gpus
-            .iter()
+            .gpus()
             .map(|g| g.stable_id)
             .filter(|id| id >> 16 == 0x11)
             .collect();
@@ -24728,7 +28629,10 @@ mod tests {
             let adopted = store
                 .load_descriptor(&store.session_dir(962, 1, spur_core::step::STEP_BATCH))
                 .expect("reload descriptor");
-            let held = startup_held_gpu_ids(std::slice::from_ref(&adopted), &inventory.gpus);
+            let held = startup_held_gpu_ids(
+                std::slice::from_ref(&adopted),
+                &inventory.gpus().cloned().collect::<Vec<_>>(),
+            );
             let startup = crate::reporter::startup_inventory(
                 &inventory,
                 Some(&inventory),
@@ -24785,9 +28689,9 @@ mod tests {
         let new = partition_sid(0x11, 1);
         let inventory = ResourceSet {
             cpus: 4,
-            gpus: test_reporter_with_gpus(&[old as u32, partition_sid(0x12, 0) as u32])
+            devices: test_reporter_with_gpus(&[old as u32, partition_sid(0x12, 0) as u32])
                 .snapshot_resources()
-                .gpus,
+                .devices,
             ..Default::default()
         };
         let mut allocation = NodeAllocation::new("test-node".into(), &inventory);
@@ -24944,6 +28848,99 @@ mod tests {
             .await
             .expect("job_entry should succeed");
         assert_eq!(entry.cgroup_path, Some(cgroup));
+    }
+
+    /// A supervised batch job whose supervisor is still holding its workload at
+    /// the launch gate, as it is between the controller marking the job Running
+    /// and StartJob reaching this node.
+    async fn gated_batch_job(
+        svc: &AgentService,
+        job_id: u32,
+        dir: &tempfile::TempDir,
+    ) -> (crate::stepd::StepdDescriptor, tokio::net::UnixListener) {
+        svc.insert_test_job(job_id, TrackedJob::allocation_only(None))
+            .await;
+        let socket_path = dir.path().join("runtime.sock");
+        let descriptor = crate::stepd::StepdDescriptor::new(
+            job_id,
+            1,
+            spur_core::step::STEP_BATCH,
+            0,
+            0,
+            socket_path.clone(),
+            std::path::PathBuf::new(),
+        );
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind");
+        svc.stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor.clone());
+        (descriptor, listener)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn job_entry_waits_for_the_gated_batch_workload_and_enters_it() {
+        let _unbounded = crate::stepd::UnboundedRequests::new();
+        let svc = test_agent_service(test_reporter()).with_supervised_launch();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (descriptor, listener) = gated_batch_job(&svc, 4343, &dir).await;
+        let child = tokio::process::Command::new("sleep")
+            .arg("3600")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn dummy workload");
+        let pid = child.id().expect("pid");
+        let session = std::sync::Arc::new(crate::stepd::Stepd::new(
+            executor::RunningJob::Managed { child },
+            4343,
+            1,
+            spur_core::step::STEP_BATCH,
+        ));
+        let supervisor_descriptor = descriptor.clone();
+        let supervisor = tokio::spawn(async move {
+            crate::stepd::serve_launch_gate(&listener, &supervisor_descriptor).await;
+            let _ = crate::stepd::run_supervisor(listener, supervisor_descriptor, session).await;
+        });
+        let probe = crate::stepd::query_state(&descriptor, "probe".into())
+            .await
+            .expect("the gate answers before release");
+        assert_eq!(probe.job_pid, 0, "the workload must still be gated here");
+
+        let svc = std::sync::Arc::new(svc);
+        let entering = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.job_entry(4343).await })
+        };
+        tokio::time::sleep(BATCH_RELEASE_POLL_INTERVAL * 3).await;
+        crate::stepd::start_job(&descriptor, "release".into())
+            .await
+            .expect("release the workload");
+
+        let entry = entering
+            .await
+            .expect("join")
+            .expect("an entry made while gated must wait for the release");
+        assert_eq!(entry.pid, pid as i32);
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn job_entry_is_unavailable_when_the_batch_workload_is_never_released() {
+        let _unbounded = crate::stepd::UnboundedRequests::new();
+        let svc = test_agent_service(test_reporter()).with_supervised_launch();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (descriptor, listener) = gated_batch_job(&svc, 4344, &dir).await;
+        let gate =
+            tokio::spawn(
+                async move { crate::stepd::serve_launch_gate(&listener, &descriptor).await },
+            );
+
+        let err = svc
+            .job_entry_polling(4344, 2)
+            .await
+            .expect_err("a workload that is never released has no process to enter");
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+        gate.abort();
     }
 
     #[tokio::test]

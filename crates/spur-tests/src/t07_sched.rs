@@ -30,10 +30,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -57,10 +59,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -83,10 +87,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -105,10 +111,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -130,10 +138,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -158,10 +168,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
 
@@ -190,10 +202,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
 
@@ -216,11 +230,7 @@ mod tests {
             },
         );
         let now = Utc::now();
-        let req = ResourceSet {
-            cpus: 64,
-            memory_mb: 256_000,
-            ..Default::default()
-        };
+        let req = ResourceRequest::with_scalar(64, 256_000);
         assert!(tl.can_satisfy_at(now, &req));
     }
 
@@ -241,16 +251,8 @@ mod tests {
             spur_core::resource::ResourceAllocations::with_scalar(32, 128_000),
         );
 
-        let req32 = ResourceSet {
-            cpus: 32,
-            memory_mb: 128_000,
-            ..Default::default()
-        };
-        let req64 = ResourceSet {
-            cpus: 64,
-            memory_mb: 256_000,
-            ..Default::default()
-        };
+        let req32 = ResourceRequest::with_scalar(32, 128_000);
+        let req64 = ResourceRequest::with_scalar(64, 256_000);
         assert!(tl.can_satisfy_at(now + Duration::hours(1), &req32));
         assert!(tl.can_satisfy_at(now + Duration::hours(5), &req64));
     }
@@ -273,10 +275,7 @@ mod tests {
             spur_core::resource::ResourceAllocations::with_scalar(48, 0),
         );
 
-        let req = ResourceSet {
-            cpus: 32,
-            ..Default::default()
-        };
+        let req = ResourceRequest::with_scalar(32, 0);
         let start = tl.earliest_start(&req, Duration::hours(2), now);
         assert!(start >= now + Duration::hours(4));
     }
@@ -336,10 +335,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -365,10 +366,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         // No idle nodes available, so exclusive job cannot be scheduled
@@ -392,10 +395,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -420,10 +425,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -452,16 +459,18 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 0, "no node has 'gpu' feature");
     }
 
-    // ── T07.18–20: Federation peer config ────────────────────────
+    // ── T07.18: Federation peer config ───────────────────────────
 
     #[test]
     fn t07_18_federation_no_peers_by_default() {
@@ -471,41 +480,7 @@ mod tests {
         assert!(fed.clusters.is_empty());
     }
 
-    #[test]
-    fn t07_19_federation_forward_decision() {
-        // If local scheduler returns fewer assignments than pending jobs,
-        // and federation is configured, unscheduled jobs should be forwarded.
-        // This tests the decision logic (not the RPC call itself).
-        let pending_count = 3usize;
-        let assigned_count = 1usize;
-        let has_federation = true;
-
-        let should_forward = has_federation && assigned_count < pending_count;
-        assert!(
-            should_forward,
-            "should forward when local can't schedule all"
-        );
-
-        let should_forward_no_peers = false;
-        assert!(!should_forward_no_peers, "no peers → no forward");
-    }
-
-    #[test]
-    fn t07_20_federation_peer_address_format() {
-        use spur_core::config::ClusterPeer;
-        let peer = ClusterPeer {
-            name: "hpc-east".into(),
-            address: "http://hpc-east-ctrl:6817".into(),
-        };
-        // Address must be a valid http:// or https:// URI for tonic Connect.
-        assert!(
-            peer.address.starts_with("http://") || peer.address.starts_with("https://"),
-            "peer address must be http(s): {}",
-            peer.address
-        );
-    }
-
-    // ── T07.21–23: Power management state transitions ─────────────
+    // ── T07.21–22: Power management state transitions ────────────
 
     #[test]
     fn t07_21_suspended_node_not_schedulable() {
@@ -519,10 +494,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         // Should schedule to the non-suspended node only.
@@ -542,38 +519,15 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 0, "all nodes suspended");
-    }
-
-    #[test]
-    fn t07_23_power_config_suspend_timeout_gate() {
-        use spur_core::config::PowerConfig;
-        // When suspend_timeout_secs is None, power management is disabled.
-        let cfg_off = PowerConfig {
-            suspend_timeout_secs: None,
-            suspend_command: None,
-            resume_command: None,
-        };
-        assert!(
-            cfg_off.suspend_timeout_secs.is_none(),
-            "power mgmt disabled"
-        );
-
-        // When set, power management is enabled.
-        let cfg_on = PowerConfig {
-            suspend_timeout_secs: Some(300),
-            suspend_command: Some("systemctl suspend".into()),
-            resume_command: Some("wake-on-lan aa:bb:cc:dd:ee:ff".into()),
-        };
-        assert_eq!(cfg_on.suspend_timeout_secs, Some(300));
-        assert!(cfg_on.suspend_command.is_some());
-        assert!(cfg_on.resume_command.is_some());
     }
 
     // ── T07.24–26: Reservation enforcement ────────────────────────
@@ -596,6 +550,7 @@ mod tests {
             accounts: Vec::new(),
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         // A job with no reservation spec should NOT land on node001.
@@ -604,10 +559,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[res],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -634,6 +591,7 @@ mod tests {
             accounts: Vec::new(),
             flags: Default::default(),
             owner: String::new(),
+            partition: None,
         };
 
         let mut job = make_job_with_resources("reserved-job", 1, 1, 1, Some(60));
@@ -644,10 +602,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[res],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -668,10 +628,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -693,10 +655,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         // Must not panic — should schedule with 1 node (the minimum)
         let assignments = sched.schedule(&[job], &cluster);
@@ -717,10 +681,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(
@@ -745,10 +711,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(
@@ -774,10 +742,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(assignments.len(), 1);
@@ -804,10 +774,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         // Should NOT be scheduled — insufficient available resources
@@ -836,10 +808,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&[job], &cluster);
         assert_eq!(
@@ -888,10 +862,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -954,10 +930,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -999,10 +977,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -1044,10 +1024,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: Some(&topo),
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -1098,10 +1080,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);
@@ -1126,10 +1110,12 @@ mod tests {
             fabric: None,
             preemption_handoffs: &std::collections::HashMap::new(),
             busy_until: &std::collections::HashMap::new(),
+            partition_node_usage: &Default::default(),
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
             topology: None,
+            script_placement_default: Default::default(),
         };
 
         let assignments = sched.schedule(&pending, &cluster);

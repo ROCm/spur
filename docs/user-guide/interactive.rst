@@ -133,6 +133,17 @@ environment exported (``SPUR_JOB_ID``, ``SPUR_JOB_USER``, ``SPUR_NODELIST``,
 partition/account/QOS variables, and their ``SLURM_*`` twins). When you exit the
 shell, the allocation is released. Ctrl-C cancels it.
 
+By default that shell runs on the host where you typed ``salloc``, not on the
+allocated node, as in Slurm. Commands at its prompt run on the submit host
+unless you launch them with ``srun``. To get a shell on the node instead, see
+:ref:`salloc-interactive-step`.
+
+The allocation records the directory and environment ``salloc`` was run from:
+``SPUR_SUBMIT_DIR`` / ``SLURM_SUBMIT_DIR`` is that directory, and steps started
+in the job's environment (such as ``srun --pty``) see your variables, as with
+Slurm's default ``--export=ALL``. ``$SPUR_AUTH_TOKEN`` and
+``$SPUR_REGISTRY_PASSWORD`` are left out of the recorded environment.
+
 When JWT authentication is enabled, ``salloc`` also passes ``$SPUR_AUTH_TOKEN``
 (or ``~/.spur/token``) into the allocation shell so step commands can
 authenticate to the controller. With ``[auth] plugin = "spur"``, the shell does
@@ -152,12 +163,155 @@ nodes. A step cannot request more nodes than its allocation.
 ``--nodes`` (one task on one node) and, with ``-w``, uses only the first listed
 name.
 
+.. _step-own-share:
+
+A step's own share of the allocation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default every step shares the whole allocation on its nodes: all of the job's
+CPUs, memory, and GPUs. A buffered step can instead take a share of its own by
+typing resource flags on its ``srun`` command line. Each one is enforced on the
+step's own ``step_<n>`` cgroup, below the job's, so it can only narrow what the
+job already holds:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Flag
+     - What the step gets on each of its nodes
+   * - ``--cpus-per-task`` / ``-c``
+     - ``-c`` times its tasks on that node, held for the step. A step with GPUs
+       of its own is pinned to that many of the job's cores, its GPUs' reserved
+       cores first, then cores near its GPUs (``[cgroup] constrain_cores``);
+       pinned steps never share a core. When too few of the job's cores are
+       free near its GPUs, it still holds the count but falls back to running
+       on the job's cpuset by count, not specific cores. A CPU-time cap
+       (``cpu.max``) is added only with ``[cgroup] cpu_quota``, as for jobs.
+       The thread-count variables (``OMP_NUM_THREADS``, ``MKL_NUM_THREADS``,
+       ``OPENBLAS_NUM_THREADS``, ``VECLIB_MAXIMUM_THREADS``,
+       ``NUMEXPR_NUM_THREADS``) follow the step's own CPU count on that node
+       instead of the job's.
+   * - ``--cpus-per-gpu``
+     - That many CPUs for each of the step's GPUs on the node, held and pinned like
+       ``-c``. Needs a GPU request on the step; not with ``-c``. The
+       thread-count variables above follow this resolved CPU count too.
+   * - ``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``
+     - A memory cap, sized like a job's (``memory.max``/``memory.high``, and
+       ``memory.swap.max`` when swap is constrained): per node, per step CPU, or
+       per step GPU; at most one. It is held for the step. With ``oom_kill_job``
+       on, going over it kills that step only (it ends ``OUT_OF_MEMORY``) and
+       prints::
+
+          srun: error: Detected an oom_kill event in StepId=<job>.<step>. Some of the step tasks have been OOM Killed.
+
+       the job and its other steps keep running.
+   * - ``--gpus-per-node``, ``--gres=gpu:N``, ``--gpus-per-task``, ``--gpus``
+     - That many of the job's GPUs, kept from every other step that also asked
+       for GPUs, and a device filter of the step's own that denies the rest.
+       ``--gpus`` must split evenly across the step's nodes. ``0`` means no GPU
+       at all. A type (``--gpus-per-node=mi300x:1``) takes only the job's GPUs of
+       that type; a type the job holds none of is refused, naming the types it holds.
+
+Only flags typed on the command line count. The values an allocation exports
+into its shell (``SPUR_CPUS_PER_TASK``, ``SPUR_MEM_PER_NODE``,
+``SPUR_GPUS_PER_NODE``, and their ``SLURM_*`` twins) stay shared, so a plain
+``srun`` keeps behaving as before. A step that types none of these flags shares
+everything, exactly as above. A typed step that gives no CPU flag of its own
+takes the job's ``-c`` (or ``--cpus-per-gpu`` when it asks for GPUs), as Slurm
+does, which also sizes ``--mem-per-cpu``.
+
+.. code-block:: bash
+
+   salloc -N1 --gpus-per-node=8 --cpus-per-task=64 --mem=512G
+   # ...inside the allocation shell: eight one-GPU steps, each with its own limits
+   for i in $(seq 8); do
+     srun -c 8 --mem=64G --gpus=1 ./serve.sh "$i" &
+   done
+   wait
+
+What a step holds — CPUs, memory and GPUs — is kept from the job's other typed
+steps until it ends, including across an ``spurd`` restart. A step whose share is
+not free right now waits for one to end, printing Slurm's own messages while it
+retries with a 1-second backoff that doubles up to a 10-second cap. Each delay
+is randomly lengthened or shortened by up to 25% so parallel waiters don't
+retry in lockstep::
+
+   srun: Job <id> step creation temporarily disabled, retrying (Requested nodes are busy)
+   srun: Job <id> step creation still disabled, retrying (Requested nodes are busy)
+
+The first line prints once; the second at most every 60 seconds. ``srun``
+keeps retrying until the step fits or the job ends. A waiting step is closed
+``CANCELLED`` if ``srun`` is interrupted (Ctrl-C) or terminated (``SIGTERM``,
+``SIGHUP``) while it waits; ``srun`` then exits with 128 plus the signal
+number. A ``SIGKILL`` cannot be caught, so a step left waiting that way stays
+``RUNNING`` until the job itself ends. A request larger than the job's whole
+share on a node is refused at once, without waiting.
+
+A multi-node step waits as a whole: it starts only once every node has
+claimed its share, and a node that is busy makes the whole step wait, not
+just that one node. A node that loses its claim before launch (its ``spurd``
+restarted, or the claim expired) fails the step at once instead of leaving
+the other nodes running. The claim's lifetime is sized from the step's own
+``dispatch_timeout_secs`` rather than a fixed value, so a slow node does not
+expire a fast node's claim early.
+
+``srun --overlap`` runs a step that holds nothing: it is limited by the flags it
+types like any other step, but takes the first GPUs of the job whether other steps
+hold them or not, and never waits, as in Slurm.
+
+Inside a step with GPUs of its own, the GPU runtimes can open no other GPU, so
+they number the step's GPUs from ``0``. ``ROCR_VISIBLE_DEVICES``,
+``CUDA_VISIBLE_DEVICES`` and ``GPU_DEVICE_ORDINAL`` follow that numbering there.
+``SPUR_JOB_GPUS`` keeps the node's GPU ids, as Slurm's ``SLURM_JOB_GPUS`` does, so
+a script can still tell which physical GPUs the step holds; ``SPUR_LOCAL_GPUS``
+lists the same GPUs as the runtimes number them (``0,1,...``).
+
+The node refuses a step whose share it cannot enforce rather than run it with the
+job's: ``spurd`` must run as root with ``[cgroup] enabled``, a memory cap also
+needs ``constrain_ram_space`` or ``constrain_swap``, and GPUs need
+``constrain_devices`` (see :doc:`/admin-guide/configuration`). A ``--pty`` step
+always shares the whole job, so there is nothing to carve out: typed resource
+flags are ignored with a warning, and the step runs on the job's CPUs, memory
+and GPUs:
+
+.. code-block:: text
+
+   srun: warning: a --pty step runs with its job's CPUs, memory and GPUs; -c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored
+
+``srun --jobid <id>`` (interactive attach) also always shares the whole job,
+but refuses typed resource flags instead of ignoring them:
+
+.. code-block:: text
+
+   Error: srun --jobid attach shares the job's resources; drop -c/--mem*/--cpus-per-gpu/--gpus*/--gres
+
+``srun`` also checks the controller's capabilities before sending a typed
+step, and refuses client-side against a controller that predates this
+release's step resources rather than let it silently ignore the carve-out:
+
+.. code-block:: text
+
+   Error: the controller does not support step resources (-c/--mem*/--cpus-per-gpu/--gpus* on a step); upgrade spurctld or run the step without them
+
+.. note::
+
+   A step with GPUs of its own reaches only those and the node's shared
+   infrastructure devices; a non-GPU device allocated to the job is not part of
+   its filter. The filter governs opening a device: it does not stop two
+   cooperating processes in different steps from handing an already-open
+   descriptor to each other over a Unix socket. The controller refuses a typed
+   step on a node whose ``spurd`` predates step shares, with "upgrade spurd on
+   <node>"; a job started before its node was upgraded cannot give a step
+   GPUs of its own.
+
 The ``-N``/``-n`` defaults of 1 apply when ``srun`` submits a **new** job, not
 when it runs as a step inside ``salloc``/``sbatch``. Common options: ``--nodes``/
-``-N``, ``--ntasks``/``-n``, ``--cpus-per-task``/``-c``, ``--mem``, ``--time``/
-``-t``, ``--gres``, ``--gpus``/``-G``, ``--partition``/``-p``, ``--constraint``/
-``-C``, ``--nodelist``/``-w``, ``--exclude``/``-x``, ``--reservation``, and
-``--exclusive``.
+``-N``, ``--ntasks``/``-n``, ``--cpus-per-task``/``-c``, ``--cpus-per-gpu``,
+``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``, ``--time``/``-t``, ``--gres``,
+``--gpus``/``-G``, typed GPU requests (``--gpus-per-node``, ``--gpus-per-task``),
+``--partition``/``-p``, ``--constraint``/``-C``, ``--nodelist``/``-w``,
+``--exclude``/``-x``, ``--reservation``, and ``--exclusive``.
 
 Examples:
 
@@ -165,6 +319,62 @@ Examples:
 
    salloc -N1 --gres=gpu:2 -t 2:00:00
    spur alloc --partition gpu --exclusive
+
+.. _salloc-interactive-step:
+
+Shell on the Allocated Node
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``--interactive-step``, or when the site sets ``[salloc]
+use_interactive_step = true`` (see :ref:`salloc-config`), ``salloc`` starts your
+``$SHELL`` as an interactive step on the allocation's first node (node 0, where
+``SLURM_NODEID=0``) rather than locally. This is Slurm's
+``LaunchParameters=use_interactive_step``. ``--no-interactive-step`` keeps the
+shell local when the site default is on.
+
+.. code-block:: bash
+
+   salloc -N2 --interactive-step
+   hostname                  # the allocation's node 0
+   srun -N2 hostname         # a step across the whole allocation
+
+Node 0 is the node the scheduler placed first, which is not always the first
+name in the sorted ``NodeList`` that ``squeue`` shows.
+
+The shell runs inside the job's cgroup, with your submission directory,
+environment, and the allocation's ``SPUR_*`` / ``SLURM_*`` variables. It does
+not hold any of the allocation's resources, so ``srun`` steps started from it
+can use all of them. Once the shell is up, Ctrl-C goes to it like any other
+keystroke. Until then (while the allocation is pending or the session is being
+opened or reopened), Ctrl-C cancels the allocation as usual. Exiting the shell
+releases the allocation, and ``salloc`` exits with the shell's exit code. If the
+job ends first (time limit, ``scancel``), the node ends the shell and ``salloc``
+exits.
+
+The site default applies only when ``salloc``'s stdin is a terminal. A scripted
+``salloc`` (``salloc <<EOF``, ``cmds | salloc``) keeps its shell local, because
+a shell on the node never sees the end of piped input and would wait forever.
+``--interactive-step`` still forces the node shell; piped input must then end
+with an explicit ``exit``. The terminal you run ``salloc`` from still switches to
+raw mode for the session, so a typed Ctrl-C does not interrupt it; send SIGINT
+to ``salloc`` (``kill -INT``) to cancel the allocation instead.
+
+Limitations:
+
+- A node runs one interactive terminal per job at a time. While the ``salloc``
+  shell is open on the first node, another ``srun --pty`` (nested, or
+  ``srun --jobid <id> --overlap --pty`` from another terminal) on that node
+  warns that a session is already active and is refused after about ten
+  seconds of retries. Use ``-w`` to open it on another allocated node.
+- Under JWT authentication the shell on the node does not inherit
+  ``$SPUR_AUTH_TOKEN``, so ``srun`` from it reads ``~/.spur/token``, which must
+  be readable on the node. ``[auth] plugin = "spur"`` needs no token.
+- Nodes managed through Kubernetes do not support interactive terminals, so
+  ``salloc`` reports the error and releases the allocation.
+- The shell is the allocation's lifetime. If ``salloc`` cannot keep or regain
+  its session (for example the first node's ``spurd`` is down for longer than
+  ``salloc``'s reconnect attempts), it releases the allocation. With the shell
+  on the submit host, losing an ``srun --pty`` costs only that terminal.
 
 Attach to a Running Job — ``sattach``
 -------------------------------------
@@ -326,6 +536,9 @@ the allocated device ordinals so GPU runtimes find the right devices:
 Under ``srun``, ``--gpu-bind`` adjusts the visible set per task —
 ``--gpu-bind=closest`` binds each task to its nearest GPU, and
 ``map_gpu:...``/``mask_gpu:...`` set an explicit per-task mapping or mask.
+
+Inside an allocation, a step that asks for a GPU count takes those GPUs for itself
+and sees them numbered from ``0``; see :ref:`step-own-share`.
 
 See Also
 --------

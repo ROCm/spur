@@ -8,8 +8,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use spur_core::resource::{GpuLinkType, GpuResource, ResourceSet};
-use spur_devices::{resolve_link_type, DeviceRegistry, LinkType};
+use spur_core::device::Device;
+use spur_core::resource::ResourceSet;
+use spur_devices::DeviceRegistry;
 use spur_proto::proto::{
     RegisterAgentRequest, ResourceSet as ProtoResourceSet, RunningJobStatus, StepdRecoveryRequest,
     StepdRecoveryResponse,
@@ -59,6 +60,10 @@ fn write_recover<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// How long a heartbeat waits for the running-job set before reporting it
+/// incomplete; well inside the 30-second beat interval.
+const HELD_JOBS_READ_BUDGET: Duration = Duration::from_millis(400);
+
 /// The run a held job belongs to, so a reclaim can target that run alone.
 pub trait HeldRun {
     fn run_attempt(&self) -> u32;
@@ -66,19 +71,20 @@ pub trait HeldRun {
 
 /// Source of the (job id, run attempt) pairs this node currently holds. The
 /// controller decides from its own authoritative state whether any is stale.
+#[tonic::async_trait]
 pub trait HeldJobs: Send + Sync {
-    fn held_jobs(&self) -> Vec<(u32, u32)>;
+    async fn held_jobs(&self) -> Vec<(u32, u32)>;
 }
 
+#[tonic::async_trait]
 impl<T: HeldRun + Send> HeldJobs for Mutex<HashMap<u32, T>> {
-    fn held_jobs(&self) -> Vec<(u32, u32)> {
-        match self.try_lock() {
-            Ok(jobs) => jobs
-                .iter()
-                .map(|(job_id, job)| (*job_id, job.run_attempt()))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+    async fn held_jobs(&self) -> Vec<(u32, u32)> {
+        // lock() is FIFO-fair; a try_lock would lose to every queued waiter in a burst.
+        self.lock()
+            .await
+            .iter()
+            .map(|(job_id, job)| (*job_id, job.run_attempt()))
+            .collect()
     }
 }
 
@@ -119,7 +125,7 @@ pub struct NodeReporter {
     spec_root: std::path::PathBuf,
     /// The held layout's spec CPUs, readable without waiting on root I/O under
     /// `spec`, since allocation reads it while holding the allocation lock.
-    spec_cpus: RwLock<Vec<u32>>,
+    exclusions: RwLock<crate::spec::LedgerExclusions>,
     /// Whether spurd's threads are currently pinned off spec cores, so the mask
     /// is widened back to all online CPUs when the setting is removed.
     daemons_pinned: std::sync::atomic::AtomicBool,
@@ -127,6 +133,12 @@ pub struct NodeReporter {
     baseline_dir: Option<std::path::PathBuf>,
     /// Committed with `resources`: the repartitioned GPUs that set withholds.
     fences: RwLock<Fences>,
+    /// Random per process, so the controller can keep a deleted node out until spurd restarts.
+    agent_instance: String,
+    deleted_logged: std::sync::atomic::AtomicBool,
+    /// Wakes `heartbeat_loop` early, so blocked reserved CPUs under a changed
+    /// layout reach the controller at once rather than up to a period late.
+    heartbeat_now: tokio::sync::Notify,
 }
 
 impl NodeReporter {
@@ -170,11 +182,14 @@ impl NodeReporter {
                 true,
             )),
             spec_root: std::path::PathBuf::from(crate::executor::CGROUP_ROOT),
-            spec_cpus: RwLock::new(Vec::new()),
+            exclusions: RwLock::new(crate::spec::LedgerExclusions::default()),
             daemons_pinned: std::sync::atomic::AtomicBool::new(false),
             timeouts,
             baseline_dir: None,
             fences: RwLock::new(Fences::default()),
+            agent_instance: uuid::Uuid::new_v4().simple().to_string(),
+            deleted_logged: std::sync::atomic::AtomicBool::new(false),
+            heartbeat_now: tokio::sync::Notify::new(),
         }
     }
 
@@ -244,7 +259,8 @@ impl NodeReporter {
             delivery,
         );
         if changed {
-            *write_recover(&self.spec_cpus) = spec.spec_cpus();
+            *write_recover(&self.exclusions) = spec.ledger_exclusions();
+            self.heartbeat_now.notify_one();
         }
         changed
     }
@@ -267,25 +283,50 @@ impl NodeReporter {
     }
 
     pub fn holds_spec_cores(&self) -> bool {
-        !read_recover(&self.spec_cpus).is_empty()
+        !read_recover(&self.exclusions).spec_cpus.is_empty()
     }
 
-    /// CPU IDs reserved for node services, for the local ledger to exclude.
-    pub fn held_spec_cpus(&self) -> Vec<u32> {
-        read_recover(&self.spec_cpus).clone()
+    /// The CPUs near each reported GPU: its configured `cores=`, else its NUMA
+    /// node's CPUs; empty when neither is known.
+    pub fn gpu_near_cpus(&self) -> Vec<(u64, Vec<u32>)> {
+        let resources = read_recover(&self.resources);
+        resources
+            .gpus()
+            .map(|gpu| {
+                let near = if gpu.affinity_cpus.is_empty() {
+                    numa_cpus(resources.topology.as_ref(), gpu.numa_node)
+                } else {
+                    gpu.affinity_cpus.clone()
+                };
+                (gpu.stable_id, near)
+            })
+            .collect()
+    }
+
+    /// Each reported GPU's type, for steps that ask for one type.
+    pub fn gpu_types(&self) -> Vec<(u64, String)> {
+        read_recover(&self.resources)
+            .gpus()
+            .map(|g| (g.stable_id, g.device_type.clone()))
+            .collect()
+    }
+
+    pub fn held_exclusions(&self) -> crate::spec::LedgerExclusions {
+        read_recover(&self.exclusions).clone()
     }
 
     /// Apply the held layout to the cgroup root and pin spurd off spec cores.
     /// Blocking: cgroup writes can reclaim synchronously.
     fn apply_spec_layout(&self) {
-        let root = self.spec_root.as_path();
-        let live = read_live_job_cpusets(root);
+        let live = self.live_jobs();
         let total = read_mem_total_mb();
         let daemon_cpus = {
             let mut spec = lock_recover(&self.spec);
             match spec.apply(&live, total) {
                 Ok(crate::spec::MemReservation::Pending) => {
-                    debug!("node spec memory reservation pending: jobs still run under the root")
+                    debug!(
+                        "node spec memory reservation pending: jobs from before the layout change still run"
+                    )
                 }
                 Ok(_) => {}
                 Err(e) => warn!(
@@ -314,6 +355,71 @@ impl NodeReporter {
                     }
                 }
             }
+        }
+    }
+
+    /// Every job cgroup plus ledger-held runs not yet reflected on disk (see
+    /// crate AGENTS.md "No narrowing"). Blocking: waits for the ledger lock.
+    fn live_jobs(&self) -> Vec<crate::spec::LiveJob> {
+        let root = self.spec_root.as_path();
+        let mut live = read_live_jobs(root);
+        let Some(allocation) = self.allocation.get() else {
+            return live;
+        };
+        let ledger = allocation.blocking_lock();
+        for job_id in ledger.held_job_gpu_ids().into_keys() {
+            let Some(attempt) = ledger.owner_attempt(job_id) else {
+                continue;
+            };
+            let Some(dir) = run_dir(root, job_id, attempt) else {
+                continue;
+            };
+            match live.iter_mut().find(|j| j.dir == dir) {
+                Some(job) => job.populated = true,
+                None => live.push(crate::spec::LiveJob {
+                    dir,
+                    // No cgroup yet: report the ledger's own CPUs, so a
+                    // layout change keeps them in the root cpuset too.
+                    cpus: ledger
+                        .owner_cpu_ids(job_id, attempt)
+                        .map(<[u32]>::to_vec)
+                        .unwrap_or_default(),
+                    populated: true,
+                }),
+            }
+        }
+        live
+    }
+
+    /// Send the next heartbeat now.
+    pub fn request_heartbeat(&self) {
+        self.heartbeat_now.notify_one();
+    }
+
+    /// The held layout's fingerprint and enforcement error, with per GPU the
+    /// reserved CPUs a job not holding it occupies, all about that one layout.
+    /// Blocking: a missed ledger lock would read as nothing blocked.
+    fn layout_report(&self) -> LayoutReport {
+        let (fingerprint, enforcement_error, reserved) = {
+            let spec = lock_recover(&self.spec);
+            (
+                spec.held_fingerprint(),
+                spec.enforcement_error().unwrap_or_default(),
+                spec.ledger_exclusions().gpu_reserved,
+            )
+        };
+        let blocked = self
+            .allocation
+            .get()
+            .map(|ledger| ledger.blocking_lock().blocked_reserved_cpus(&reserved))
+            .unwrap_or_default();
+        LayoutReport {
+            fingerprint,
+            enforcement_error,
+            blocked_cpus: blocked
+                .into_iter()
+                .map(|(stable_id, cpus)| spur_proto::proto::GpuBlockedCpus { stable_id, cpus })
+                .collect(),
         }
     }
 
@@ -437,9 +543,13 @@ impl NodeReporter {
         spur_net::wireguard::interface_public_key(&self.wg_iface).unwrap_or_default()
     }
 
-    /// (job id, run attempt) pairs this heartbeat would report, from the shared running map.
-    pub fn held_jobs(&self) -> Vec<(u32, u32)> {
-        self.held_jobs.held_jobs()
+    /// (job id, run attempt) pairs this heartbeat would report, from the shared
+    /// running map. `None` when the map stayed locked for the read budget, which
+    /// must not be reported as "no jobs".
+    pub async fn held_jobs(&self) -> Option<Vec<(u32, u32)>> {
+        tokio::time::timeout(HELD_JOBS_READ_BUDGET, self.held_jobs.held_jobs())
+            .await
+            .ok()
     }
 
     pub fn snapshot_resources(&self) -> ResourceSet {
@@ -475,7 +585,7 @@ impl NodeReporter {
         let mut cur = write_recover(&self.resources);
         let changed = cur.cpus != fresh.cpus
             || cur.memory_mb != fresh.memory_mb
-            || cur.gpus != fresh.gpus
+            || cur.devices != fresh.devices
             || cur.generic != fresh.generic
             || cur.fabric_binding_version != fresh.fabric_binding_version
             || cur.block_file_revision != fresh.block_file_revision
@@ -503,7 +613,12 @@ impl NodeReporter {
             labels,
             join_token: self.join_token.clone(),
             topology: resources.topology.as_ref().map(Into::into),
-            capabilities: vec![spur_core::node::CAP_SIGNAL_JOB.into()],
+            capabilities: vec![
+                spur_core::node::CAP_SIGNAL_JOB.into(),
+                spur_core::node::CAP_STEP_RESOURCES.into(),
+                spur_core::node::CAP_SCRIPT_PLACEMENT.into(),
+            ],
+            agent_instance: self.agent_instance.clone(),
         }
     }
 
@@ -586,75 +701,115 @@ impl NodeReporter {
 
     /// Periodic heartbeat loop.
     pub async fn heartbeat_loop(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(
-            spur_core::config::HEARTBEAT_INTERVAL_SECS,
-        ));
+        let mut interval = heartbeat_interval();
 
         loop {
-            interval.tick().await;
+            next_heartbeat(&mut interval, &self.heartbeat_now).await;
 
-            let (load, free_mem) = read_system_metrics();
-            self.cpu_load.store(load as u64, Ordering::Relaxed);
-            self.free_memory_mb.store(free_mem, Ordering::Relaxed);
-            let current_token = read_recover(&self.node_token).clone();
-            let running_jobs = build_running_jobs(self.held_jobs(), &self.held_job_gpu_ids());
             let reporter = Arc::clone(&self);
-            if let Err(e) = tokio::task::spawn_blocking(move || reporter.apply_spec_layout()).await
-            {
-                warn!(error = %e, "spec layout apply task failed");
-            }
-            let (core_layout_fingerprint, spec_enforcement_error) = {
-                let spec = lock_recover(&self.spec);
-                (
-                    spec.held_fingerprint(),
-                    spec.enforcement_error().unwrap_or_default(),
-                )
-            };
-            let req = spur_proto::proto::HeartbeatRequest {
-                hostname: self.hostname.clone(),
-                cpu_load: load,
-                free_memory_mb: free_mem,
-                running_jobs,
-                node_token: current_token,
-                wg_pubkey: self.wg_pubkey(),
-                k0s_status: self.k0s_status.get().map(|s| {
-                    let (unit_active, restart_count, install_secs) = s.take_for_heartbeat();
-                    spur_proto::proto::K0sNodeStatus {
-                        unit_active,
-                        restart_count,
-                        install_duration_seconds: install_secs,
+            let applied = tokio::task::spawn_blocking(move || {
+                reporter.apply_spec_layout();
+                reporter.layout_report()
+            })
+            .await;
+            let report = match applied {
+                Ok(report) => report,
+                Err(e) => {
+                    warn!(error = %e, "spec layout apply task failed");
+                    // Sent with no counts, as an older agent does; the launch
+                    // refusal still guards the GPUs.
+                    let spec = lock_recover(&self.spec);
+                    LayoutReport {
+                        fingerprint: spec.held_fingerprint(),
+                        enforcement_error: spec.enforcement_error().unwrap_or_default(),
+                        blocked_cpus: Vec::new(),
                     }
-                }),
-                core_layout_fingerprint,
-                spec_enforcement_error,
+                }
             };
+            let req = self.heartbeat_request(report).await;
+            let (load, free_mem) = (req.cpu_load, req.free_memory_mb);
+            let result = self.send_heartbeat(req).await;
+            self.handle_heartbeat_result(result, load, free_mem).await;
+        }
+    }
 
-            match self.send_heartbeat(req).await {
-                Ok(resp) => {
-                    debug!(load, free_mem, "heartbeat sent");
-                    // The controller asks for re-registration when the layout it
-                    // expects differs from what this node reported enforcing, so
-                    // a changed spec policy is redelivered without a restart.
-                    if resp.reregister {
-                        info!("controller requested re-registration; re-registering");
-                        if let Err(e) = self.register().await {
-                            warn!(error = %e, "controller-requested re-registration failed");
-                        }
-                    }
-                }
-                Err(crate::controller_auth::ConnectAuthError::Status(status))
-                    if should_reregister(&status) =>
-                {
-                    warn!(
-                        error = %status,
-                        "controller does not recognize this node; re-registering"
-                    );
+    async fn handle_heartbeat_result(
+        &self,
+        result: Result<
+            spur_proto::proto::HeartbeatResponse,
+            crate::controller_auth::ConnectAuthError,
+        >,
+        load: u32,
+        free_mem: u64,
+    ) {
+        let deleted = matches!(
+            &result,
+            Err(crate::controller_auth::ConnectAuthError::Status(status)) if is_deleted_node(status)
+        );
+        if !deleted {
+            self.deleted_logged.store(false, Ordering::Relaxed);
+        }
+        match result {
+            Ok(resp) => {
+                debug!(load, free_mem, "heartbeat sent");
+                // Redelivers a changed spec policy, or records this process's
+                // instance, without a restart.
+                if resp.reregister {
+                    info!("controller requested re-registration; re-registering");
                     if let Err(e) = self.register().await {
-                        warn!(error = %e, "re-registration after heartbeat rejection failed");
+                        warn!(error = %e, "controller-requested re-registration failed");
                     }
                 }
-                Err(e) => warn!(error = %e, "heartbeat failed"),
             }
+            Err(crate::controller_auth::ConnectAuthError::Status(status))
+                if should_reregister(&status) =>
+            {
+                warn!(
+                    error = %status,
+                    "controller does not recognize this node; re-registering"
+                );
+                if let Err(e) = self.register().await {
+                    warn!(error = %e, "re-registration after heartbeat rejection failed");
+                }
+            }
+            Err(crate::controller_auth::ConnectAuthError::Status(status)) if deleted => {
+                if !self.deleted_logged.swap(true, Ordering::Relaxed) {
+                    warn!("{}", status.message());
+                }
+            }
+            Err(e) => warn!(error = %e, "heartbeat failed"),
+        }
+    }
+
+    /// One heartbeat's payload, taken after the spec layout was applied so
+    /// `report` reflects the fingerprint and blocked CPUs now held.
+    async fn heartbeat_request(&self, report: LayoutReport) -> spur_proto::proto::HeartbeatRequest {
+        let (load, free_mem) = read_system_metrics();
+        self.cpu_load.store(load as u64, Ordering::Relaxed);
+        self.free_memory_mb.store(free_mem, Ordering::Relaxed);
+        let held = self.held_jobs().await;
+        let running_jobs_incomplete = held.is_none();
+        let running_jobs = build_running_jobs(held.unwrap_or_default(), &self.held_job_gpu_ids());
+        spur_proto::proto::HeartbeatRequest {
+            hostname: self.hostname.clone(),
+            cpu_load: load,
+            free_memory_mb: free_mem,
+            running_jobs,
+            running_jobs_incomplete,
+            node_token: read_recover(&self.node_token).clone(),
+            wg_pubkey: self.wg_pubkey(),
+            k0s_status: self.k0s_status.get().map(|s| {
+                let (unit_active, restart_count, install_secs) = s.take_for_heartbeat();
+                spur_proto::proto::K0sNodeStatus {
+                    unit_active,
+                    restart_count,
+                    install_duration_seconds: install_secs,
+                }
+            }),
+            core_layout_fingerprint: report.fingerprint,
+            spec_enforcement_error: report.enforcement_error,
+            agent_instance: self.agent_instance.clone(),
+            layout_blocked_cpus: report.blocked_cpus,
         }
     }
 
@@ -687,6 +842,32 @@ impl NodeReporter {
     }
 }
 
+/// What a heartbeat says about the held layout.
+#[derive(Default)]
+struct LayoutReport {
+    fingerprint: u64,
+    enforcement_error: String,
+    blocked_cpus: Vec<spur_proto::proto::GpuBlockedCpus>,
+}
+
+fn heartbeat_interval() -> tokio::time::Interval {
+    tokio::time::interval(Duration::from_secs(
+        spur_core::config::HEARTBEAT_INTERVAL_SECS,
+    ))
+}
+
+/// Wait for the period, or for an early wake-up, after which the period
+/// restarts from the heartbeat it sends.
+async fn next_heartbeat(interval: &mut tokio::time::Interval, wake: &tokio::sync::Notify) {
+    tokio::select! {
+        _ = interval.tick() => {}
+        () = wake.notified() => {
+            interval.reset_immediately();
+            interval.tick().await;
+        }
+    }
+}
+
 /// The heartbeat's per-job status list. Each job carries its run and translated GPU
 /// stable_ids, so the controller can reclaim that run and converge its used-view.
 fn build_running_jobs(
@@ -709,6 +890,12 @@ fn build_running_jobs(
 /// this the agent would heartbeat into the same rejection forever.
 fn should_reregister(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::NotFound
+}
+
+/// The controller deleted this node while this process kept running; the
+/// heartbeat returns FailedPrecondition for nothing else.
+fn is_deleted_node(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
 }
 
 /// Whether a connect/RPC failure means the dialed endpoint is unreachable or wedged,
@@ -837,7 +1024,7 @@ pub fn classify(
 ) -> InventoryDelta {
     if old.cpus == new.cpus
         && old.memory_mb == new.memory_mb
-        && old.gpus == new.gpus
+        && old.devices == new.devices
         && old.generic == new.generic
         && old.fabric_binding_version == new.fabric_binding_version
         && old.block_file_revision == new.block_file_revision
@@ -845,9 +1032,9 @@ pub fn classify(
     {
         return InventoryDelta::Unchanged;
     }
-    let new_ids: std::collections::HashSet<u64> = new.gpus.iter().map(|g| g.stable_id).collect();
-    let old_ids: Vec<u64> = old.gpus.iter().map(|g| g.stable_id).collect();
-    let new_list: Vec<u64> = new.gpus.iter().map(|g| g.stable_id).collect();
+    let new_ids: std::collections::HashSet<u64> = new.gpus().map(|g| g.stable_id).collect();
+    let old_ids: Vec<u64> = old.gpus().map(|g| g.stable_id).collect();
+    let new_list: Vec<u64> = new.gpus().map(|g| g.stable_id).collect();
     // A held id that survives a repartition names different silicon now.
     let layout = spur_core::gpu_identity::diff_layout(&old_ids, &new_list);
     let lost_held = allocated_stable_ids
@@ -875,7 +1062,7 @@ pub struct RefreshPlan {
 }
 
 pub fn plan_refresh(old: &ResourceSet, fresh: &ResourceSet, held: &HashSet<u64>) -> RefreshPlan {
-    let ids = |set: &ResourceSet| set.gpus.iter().map(|g| g.stable_id).collect::<Vec<_>>();
+    let ids = |set: &ResourceSet| set.gpus().map(|g| g.stable_id).collect::<Vec<_>>();
     let renamed = spur_core::gpu_identity::diff_layout(&ids(old), &ids(fresh)).safe_renames();
     // After a failed register the ledger already holds the new id.
     let held_renamed: HashMap<u64, u64> = renamed
@@ -925,8 +1112,8 @@ pub const FENCES_FILE: &str = "inventory-fences.json";
 /// its pre-change holders still hold until they exit.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Fences {
-    #[serde(default)]
-    pub anchors: std::collections::BTreeMap<u64, Vec<GpuResource>>,
+    #[serde(default, with = "spur_core::device::legacy_gpu_serde")]
+    pub anchors: std::collections::BTreeMap<u64, Vec<Device>>,
 }
 
 impl Fences {
@@ -950,7 +1137,7 @@ impl Fences {
             .anchors
             .iter()
             .map(|(&anchor, pinned)| {
-                let kept: Vec<GpuResource> = pinned
+                let kept: Vec<Device> = pinned
                     .iter()
                     .filter(|g| held.contains(&g.stable_id))
                     .cloned()
@@ -962,7 +1149,7 @@ impl Fences {
         Fences { anchors }
     }
 
-    fn pin(&mut self, anchor: u64, gpu: &GpuResource) {
+    fn pin(&mut self, anchor: u64, gpu: &Device) {
         let pinned = self.anchors.entry(anchor).or_default();
         if !pinned.iter().any(|g| g.stable_id == gpu.stable_id) {
             pinned.push(gpu.clone());
@@ -975,14 +1162,15 @@ impl Fences {
     pub fn apply(&self, fresh: &ResourceSet) -> ResourceSet {
         let pinned_ids = self.pinned_ids();
         let mut effective = fresh.clone();
-        effective.gpus.retain(|g| {
-            !self.anchors.contains_key(&bdf_anchor(g.stable_id))
-                && !pinned_ids.contains(&g.stable_id)
+        effective.devices.retain(|g| {
+            !g.is_gpu()
+                || (!self.anchors.contains_key(&bdf_anchor(g.stable_id))
+                    && !pinned_ids.contains(&g.stable_id))
         });
-        let mut pinned: Vec<&GpuResource> = self.anchors.values().flatten().collect();
+        let mut pinned: Vec<&Device> = self.anchors.values().flatten().collect();
         pinned.sort_by_key(|g| g.stable_id);
         effective
-            .gpus
+            .devices
             .extend(pinned.into_iter().map(|g| pinned_gpu(g, fresh)));
         effective
     }
@@ -1110,7 +1298,7 @@ pub fn plan_tick(
     }
     let effective = next.apply(fresh);
     let delta = refresh_delta(old, &effective, &plan);
-    let ids = |set: &ResourceSet| set.gpus.iter().map(|g| g.stable_id).collect::<Vec<_>>();
+    let ids = |set: &ResourceSet| set.gpus().map(|g| g.stable_id).collect::<Vec<_>>();
     let layout = spur_core::gpu_identity::diff_layout(&ids(&plan.baseline), &ids(fresh));
     let fresh_ids: HashSet<u64> = ids(fresh).into_iter().collect();
     let lost_held = plan
@@ -1124,7 +1312,7 @@ pub fn plan_tick(
         fences: next,
         effective,
         delta,
-        fresh_anchors: fresh.gpus.iter().map(|g| bdf_anchor(g.stable_id)).collect(),
+        fresh_anchors: fresh.gpus().map(|g| bdf_anchor(g.stable_id)).collect(),
         lost_held,
     }
 }
@@ -1135,13 +1323,13 @@ pub fn apply_to_ledger(
     ledger: &mut NodeAllocation,
     tick: &TickPlan,
     reported: &ResourceSet,
-    spec_cpus: &[u32],
+    exclusions: &crate::spec::LedgerExclusions,
 ) -> spur_sched::cons_tres::CapacityChange {
     ledger.rename_gpus(&tick.plan.renamed);
     let change = ledger.update_capacity(reported);
-    // The rebuild resets the per-CPU allocation bitmap, so re-apply the
-    // spec-core exclusions to the current layout.
-    ledger.set_spec_exclusions(spec_cpus);
+    // The rebuild resets the per-CPU allocation bitmap and clears both, so
+    // re-apply them to the current layout.
+    exclusions.apply(ledger);
     if change == spur_sched::cons_tres::CapacityChange::Applied {
         let ids: Vec<u64> = ledger.gpus.iter().map(|g| g.stable_id).collect();
         ledger.set_fenced(tick.ledger_fenced(&tick.fences, &ids));
@@ -1154,13 +1342,12 @@ fn repartitioned_held<'a>(
     old: &ResourceSet,
     fresh: &ResourceSet,
     plan: &'a RefreshPlan,
-) -> Vec<(u64, &'a GpuResource)> {
-    let ids = |set: &ResourceSet| set.gpus.iter().map(|g| g.stable_id).collect::<Vec<_>>();
+) -> Vec<(u64, &'a Device)> {
+    let ids = |set: &ResourceSet| set.gpus().map(|g| g.stable_id).collect::<Vec<_>>();
     let layout = spur_core::gpu_identity::diff_layout(&ids(old), &ids(fresh));
-    let anchors: HashSet<u64> = fresh.gpus.iter().map(|g| bdf_anchor(g.stable_id)).collect();
+    let anchors: HashSet<u64> = fresh.gpus().map(|g| bdf_anchor(g.stable_id)).collect();
     plan.baseline
-        .gpus
-        .iter()
+        .gpus()
         .filter(|g| plan.held.contains(&g.stable_id))
         .map(|g| {
             let anchor = spur_core::gpu_identity::current_anchor(g.stable_id, &anchors);
@@ -1210,7 +1397,7 @@ fn startup_inventory_without_baseline(
 ) -> StartupInventory {
     let fences = fences.pruned(held);
     let fresh = &fences.apply(fresh);
-    let fresh_ids: HashSet<u64> = fresh.gpus.iter().map(|g| g.stable_id).collect();
+    let fresh_ids: HashSet<u64> = fresh.gpus().map(|g| g.stable_id).collect();
     let renamed: HashMap<u64, u64> = held
         .iter()
         .filter(|id| !fresh_ids.contains(id))
@@ -1222,16 +1409,15 @@ fn startup_inventory_without_baseline(
         })
         .collect();
     let current = |id: &u64| renamed.get(id).copied().unwrap_or(*id);
-    let pinned: Vec<GpuResource> = held
+    let pinned: Vec<Device> = held
         .iter()
         .map(current)
         .filter(|id| !fresh_ids.contains(id))
         .filter_map(|id| {
             let gpu = fresh
-                .gpus
-                .iter()
+                .gpus()
                 .find(|g| bdf_anchor(g.stable_id) == bdf_anchor(id))?;
-            Some(GpuResource {
+            Some(Device {
                 stable_id: id,
                 ..gpu.clone()
             })
@@ -1246,7 +1432,7 @@ fn startup_inventory_without_baseline(
     }
     let pinned_anchors: HashSet<u64> = pinned.iter().map(|g| bdf_anchor(g.stable_id)).collect();
     let mut synthetic = fresh.clone();
-    synthetic.gpus.extend(pinned);
+    synthetic.devices.extend(pinned);
     // Only GPUs with a pinned id are fenced; other held GPUs keep their siblings.
     let fenced: HashSet<u64> = held
         .iter()
@@ -1262,7 +1448,7 @@ fn startup_inventory_without_baseline(
 
 /// Plain GPUs without fabric evidence stay untouched, so a failed scan does not churn their inventory.
 pub fn mark_fabric_unavailable(resources: &mut ResourceSet, declared: bool) {
-    for gpu in &mut resources.gpus {
+    for gpu in resources.gpus_mut() {
         let observed = gpu.topology.as_ref().is_some_and(|t| t.fabric.is_some());
         if declared || observed {
             mark_gpu_fabric_unavailable(gpu);
@@ -1272,14 +1458,13 @@ pub fn mark_fabric_unavailable(resources: &mut ResourceSet, declared: bool) {
 
 pub fn retain_native_fabric_loss(old: &ResourceSet, fresh: &mut ResourceSet) {
     let observed: std::collections::HashMap<_, _> = old
-        .gpus
-        .iter()
+        .gpus()
         .filter_map(|gpu| {
             let fabric = gpu.topology.as_ref()?.fabric.as_ref()?;
             (fabric.source != "device-discovery").then_some((gpu.stable_id, fabric))
         })
         .collect();
-    for gpu in &mut fresh.gpus {
+    for gpu in fresh.gpus_mut() {
         let Some(previous) = observed.get(&gpu.stable_id) else {
             continue;
         };
@@ -1295,7 +1480,7 @@ pub fn retain_native_fabric_loss(old: &ResourceSet, fresh: &mut ResourceSet) {
     }
 }
 
-fn mark_gpu_fabric_unavailable(gpu: &mut GpuResource) {
+fn mark_gpu_fabric_unavailable(gpu: &mut Device) {
     let topology = gpu.topology.get_or_insert_with(Default::default);
     let source = topology
         .fabric
@@ -1325,15 +1510,14 @@ pub fn reconcile_free_pool(
     held_ids: &std::collections::HashSet<u64>,
 ) -> ResourceSet {
     let held_bdfs =
-        spur_core::gpu_identity::held_anchors(held_ids, fresh.gpus.iter().map(|g| g.stable_id));
+        spur_core::gpu_identity::held_anchors(held_ids, fresh.gpus().map(|g| g.stable_id));
 
     let mut reconciled = fresh.clone();
     reconciled
-        .gpus
-        .retain(|g| !held_bdfs.contains(&bdf_anchor(g.stable_id)));
+        .devices
+        .retain(|g| !g.is_gpu() || !held_bdfs.contains(&bdf_anchor(g.stable_id)));
 
-    let present: std::collections::HashSet<u64> =
-        reconciled.gpus.iter().map(|g| g.stable_id).collect();
+    let present: std::collections::HashSet<u64> = reconciled.gpus().map(|g| g.stable_id).collect();
     let mut missing: Vec<u64> = held_ids
         .iter()
         .copied()
@@ -1342,17 +1526,17 @@ pub fn reconcile_free_pool(
     missing.sort_unstable();
 
     for id in missing {
-        if let Some(gpu) = baseline.gpus.iter().find(|g| g.stable_id == id) {
-            reconciled.gpus.push(pinned_gpu(gpu, fresh));
+        if let Some(gpu) = baseline.gpus().find(|g| g.stable_id == id) {
+            reconciled.devices.push(pinned_gpu(gpu, fresh));
         }
     }
     reconciled
 }
 
 /// Accounting keeps the held identity; observations describe the current device.
-fn pinned_gpu(held: &GpuResource, fresh: &ResourceSet) -> GpuResource {
+fn pinned_gpu(held: &Device, fresh: &ResourceSet) -> Device {
     let mut pinned = held.clone();
-    match fresh.gpus.iter().find(|g| g.stable_id == held.stable_id) {
+    match fresh.gpus().find(|g| g.stable_id == held.stable_id) {
         Some(current) => pinned.topology = current.topology.clone(),
         None => mark_gpu_fabric_unavailable(&mut pinned),
     }
@@ -1363,20 +1547,20 @@ fn pinned_gpu(held: &GpuResource, fresh: &ResourceSet) -> GpuResource {
 pub fn discover_resources(registry: &DeviceRegistry) -> ResourceSet {
     let cpus = discover_cpus();
     let memory_mb = discover_memory_mb();
-    let gpus = gpus_from_registry(registry);
+    // Real online topology so the local allocation ledger indexes jobs by
+    // real CPU IDs, not a synthetic 0..cpus that can hand out offline CPUs.
+    let topology = discover_cpu_topology(Path::new("/sys"));
 
     ResourceSet {
         cpus,
         memory_mb,
-        gpus,
+        devices: devices_from_registry(registry, topology.as_ref()),
         generic: generic_from_registry(registry),
         // Bumped by the periodic refresh task on topology rebuild, not here.
         generation: 0,
         fabric_binding_version: spur_core::gpu_binding::GPU_PROPERTIES_CAPABILITY,
         block_file_revision: None,
-        // Real online topology so the local allocation ledger indexes jobs by
-        // real CPU IDs, not a synthetic 0..cpus that can hand out offline CPUs.
-        topology: discover_cpu_topology(Path::new("/sys")),
+        topology,
     }
 }
 
@@ -1395,45 +1579,69 @@ pub fn refresh_block_file(resources: &mut ResourceSet, path: Option<&std::path::
         });
 }
 
-fn build_peer_gpus(links: Option<&[i32]>, gpu_device_ids: &[u32]) -> Vec<u32> {
-    let Some(links) = links else {
-        return Vec::new();
-    };
-    links
+/// Injectable GPU registry entries as the scheduler's devices.
+fn devices_from_registry(
+    registry: &DeviceRegistry,
+    topology: Option<&spur_core::cpu_topology::CpuTopology>,
+) -> Vec<Device> {
+    registry
+        .list()
         .iter()
-        .enumerate()
-        .filter_map(|(j, &w)| {
-            if w > 0 && j < gpu_device_ids.len() {
-                Some(gpu_device_ids[j])
-            } else {
-                None
-            }
+        .filter(|e| e.is_injectable() && e.gres_name == "gpu")
+        .map(|entry| Device {
+            gres_name: entry.gres_name.clone(),
+            device_type: entry.resource_type.clone().unwrap_or_default(),
+            stable_id: entry.stable_id,
+            numa_node: entry
+                .numa_node
+                .or_else(|| entry.topology.as_ref().and_then(|t| t.numa_node)),
+            affinity_cpus: affinity_cpus_of(entry.cores.as_deref(), topology),
+            index: entry.device_id,
+            topology: entry.topology.clone(),
         })
         .collect()
 }
 
-/// Convert injectable GPU registry entries to `GpuResource` for the scheduler.
-fn gpus_from_registry(registry: &DeviceRegistry) -> Vec<GpuResource> {
-    let gpu_entries: Vec<_> = registry
-        .list()
+fn numa_cpus(
+    topology: Option<&spur_core::cpu_topology::CpuTopology>,
+    numa_node: Option<u32>,
+) -> Vec<u32> {
+    let (Some(topology), Some(node)) = (topology, numa_node) else {
+        return Vec::new();
+    };
+    let mut cpus: Vec<u32> = topology
+        .cores
         .iter()
-        .filter(|e| e.is_injectable() && e.gres_name == "gpu")
+        .filter(|core| core.numa_node == Some(node))
+        .flat_map(|core| core.cpus.iter().copied())
         .collect();
+    cpus.sort_unstable();
+    cpus
+}
 
-    let gpu_device_ids: Vec<u32> = gpu_entries.iter().map(|e| e.device_id).collect();
-
-    gpu_entries
-        .iter()
-        .map(|entry| GpuResource {
-            device_id: entry.device_id,
-            gpu_type: entry.resource_type.clone().unwrap_or_default(),
-            memory_mb: entry.memory_mb,
-            peer_gpus: build_peer_gpus(entry.links.as_deref(), &gpu_device_ids),
-            link_type: link_type_to_gpu(resolve_link_type(entry)),
-            topology: entry.topology.clone(),
-            stable_id: entry.stable_id,
-        })
-        .collect()
+/// CPU IDs of the cores a GPU's `cores=` names (Slurm core indices, in the
+/// topology's socket-major order). An index beyond the node is dropped.
+fn affinity_cpus_of(
+    cores: Option<&[u32]>,
+    topology: Option<&spur_core::cpu_topology::CpuTopology>,
+) -> Vec<u32> {
+    let (Some(cores), Some(topology)) = (cores, topology) else {
+        return Vec::new();
+    };
+    let mut cpus = Vec::new();
+    for &index in cores {
+        match topology.cores.get(index as usize) {
+            Some(core) => cpus.extend(&core.cpus),
+            None => warn!(
+                core = index,
+                cores = topology.cores.len(),
+                "cores= names a core this node does not have; ignoring it"
+            ),
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
 }
 
 fn generic_from_registry(registry: &DeviceRegistry) -> HashMap<String, u64> {
@@ -1449,14 +1657,6 @@ fn generic_from_registry(registry: &DeviceRegistry) -> HashMap<String, u64> {
         *generic.entry(key).or_insert(0) += entry.capacity;
     }
     generic
-}
-
-fn link_type_to_gpu(lt: LinkType) -> GpuLinkType {
-    match lt {
-        LinkType::Xgmi => GpuLinkType::XGMI,
-        LinkType::Nvlink => GpuLinkType::NVLink,
-        LinkType::Pcie => GpuLinkType::PCIe,
-    }
 }
 
 /// Count online CPUs from sysfs.
@@ -1509,29 +1709,52 @@ fn read_sysfs_u32(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// The `cpuset.cpus` of each live job cgroup under the spur root, for the
-/// enforcer to reconcile the root against (so a shrinking root never empties a
-/// running job's set). A job with no cpuset bound contributes nothing.
-fn read_live_job_cpusets(root: &Path) -> Vec<Vec<u32>> {
-    let mut out = Vec::new();
+/// Every job cgroup directly under the spur root, with its `cpuset.cpus` and whether
+/// it is populated (see crate AGENTS.md "No narrowing" for how this feeds the memory floor).
+fn read_live_jobs(root: &Path) -> Vec<crate::spec::LiveJob> {
     let Ok(entries) = std::fs::read_dir(root) else {
-        return out;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(n) = name.to_str() else { continue };
-        if !n.starts_with("job_") {
-            continue;
-        }
-        if let Ok(list) = std::fs::read_to_string(entry.path().join("cpuset.cpus")) {
-            if let Ok(cpus) = spur_core::cpu_topology::parse_cpu_list(list.trim()) {
-                if !cpus.is_empty() {
-                    out.push(cpus);
-                }
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.file_name().to_str()?.to_owned();
+            if !dir.starts_with("job_") {
+                return None;
             }
-        }
-    }
-    out
+            let cpus = std::fs::read_to_string(entry.path().join("cpuset.cpus"))
+                .ok()
+                .and_then(|list| spur_core::cpu_topology::parse_cpu_list(list.trim()).ok())
+                .unwrap_or_default();
+            let populated = is_populated(&entry.path());
+            Some(crate::spec::LiveJob {
+                dir,
+                cpus,
+                populated,
+            })
+        })
+        .collect()
+}
+
+/// `populated` in `cgroup.events` counts descendants; a job's processes live in
+/// `step_*` children, so its own `cgroup.procs` is empty. Unreadable counts as
+/// populated, the conservative choice.
+fn is_populated(job_dir: &Path) -> bool {
+    let Ok(events) = std::fs::read_to_string(job_dir.join("cgroup.events")) else {
+        return true;
+    };
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("populated "))
+        .is_none_or(|v| v.trim() != "0")
+}
+
+/// The directory name a run's cgroup gets under the root.
+fn run_dir(root: &Path, job_id: u32, run_attempt: u32) -> Option<String> {
+    crate::executor::cgroup_path_for(root, job_id, run_attempt)
+        .file_name()?
+        .to_str()
+        .map(str::to_owned)
 }
 
 /// Pin every thread of spurd to `cpus`. Best-effort: the caller logs a failure.
@@ -1693,33 +1916,18 @@ pub fn allocations_to_proto(
             .fabric_binding
             .as_ref()
             .map(spur_core::fabric_binding::to_proto),
+        reserved_cpus: r.reserved_cpus,
     }
 }
 
 pub fn resource_to_proto(r: &ResourceSet) -> ProtoResourceSet {
+    let (devices, legacy_gpus) = spur_core::device::devices_to_proto(&r.devices);
+    #[allow(deprecated)]
     ProtoResourceSet {
         cpus: r.cpus,
         memory_mb: r.memory_mb,
-        gpus: r
-            .gpus
-            .iter()
-            .map(|g| spur_proto::proto::GpuResource {
-                device_id: g.device_id,
-                gpu_type: g.gpu_type.clone(),
-                memory_mb: g.memory_mb,
-                peer_gpus: g.peer_gpus.clone(),
-                link_type: match g.link_type {
-                    GpuLinkType::XGMI => spur_proto::proto::GpuLinkType::GpuLinkXgmi as i32,
-                    GpuLinkType::NVLink => spur_proto::proto::GpuLinkType::GpuLinkNvlink as i32,
-                    GpuLinkType::PCIe => spur_proto::proto::GpuLinkType::GpuLinkPcie as i32,
-                },
-                topology: g
-                    .topology
-                    .as_ref()
-                    .map(spur_core::device_topology::to_proto),
-                stable_id: g.stable_id,
-            })
-            .collect(),
+        gpus: legacy_gpus,
+        devices,
         generic: r.generic.clone(),
         generation: r.generation,
         fabric_binding_version: r.fabric_binding_version,
@@ -1756,16 +1964,16 @@ mod tests {
     #[test]
     fn membership_only_refresh_is_debounced_by_the_observed_membership() {
         let mut baseline = ResourceSet {
-            gpus: vec![gpu(0, 128)],
+            devices: vec![gpu(0, 128)],
             ..Default::default()
         };
-        baseline.gpus[0].topology = Some(observed_topology("15"));
+        baseline.devices[0].topology = Some(observed_topology("15"));
         let mut first = baseline.clone();
-        first.gpus[0].topology = Some(observed_topology("16"));
+        first.devices[0].topology = Some(observed_topology("16"));
         let delta = classify(&baseline, &first, &Default::default());
         assert_eq!(delta, InventoryDelta::FreeCapacityChanged);
         let mut next = first.clone();
-        next.gpus[0].topology = Some(observed_topology("17"));
+        next.devices[0].topology = Some(observed_topology("17"));
         assert_eq!(
             next_refresh_action(
                 &delta,
@@ -1792,23 +2000,23 @@ mod tests {
     fn pinned_accounting_does_not_pin_stale_observations() {
         use spur_devices::topology::ObservationStatus;
         let mut baseline = ResourceSet {
-            gpus: vec![gpu(0, 128)],
+            devices: vec![gpu(0, 128)],
             ..Default::default()
         };
-        baseline.gpus[0].topology = Some(observed_topology("15"));
+        baseline.devices[0].topology = Some(observed_topology("15"));
         let mut fresh = baseline.clone();
-        fresh.gpus[0].topology = Some(observed_topology("16"));
+        fresh.devices[0].topology = Some(observed_topology("16"));
         let held = [128].into_iter().collect();
         let reconciled = reconcile_free_pool(&fresh, &baseline, &held);
-        assert_eq!(reconciled.gpus[0].topology, fresh.gpus[0].topology);
-        fresh.gpus[0].topology = None;
-        assert!(reconcile_free_pool(&fresh, &baseline, &held).gpus[0]
+        assert_eq!(reconciled.devices[0].topology, fresh.devices[0].topology);
+        fresh.devices[0].topology = None;
+        assert!(reconcile_free_pool(&fresh, &baseline, &held).devices[0]
             .topology
             .is_none());
-        fresh.gpus.clear();
+        fresh.devices.clear();
         let reconciled = reconcile_free_pool(&fresh, &baseline, &held);
-        assert_eq!(reconciled.gpus[0].stable_id, 128);
-        let fabric = reconciled.gpus[0]
+        assert_eq!(reconciled.devices[0].stable_id, 128);
+        let fabric = reconciled.devices[0]
             .topology
             .as_ref()
             .unwrap()
@@ -1823,19 +2031,19 @@ mod tests {
     fn full_discovery_failure_keeps_capacity_but_invalidates_fabric() {
         use spur_devices::topology::ObservationStatus;
         let mut baseline = ResourceSet {
-            gpus: vec![gpu(0, 128)],
+            devices: vec![gpu(0, 128)],
             cpus: 8,
             memory_mb: 1024,
             ..Default::default()
         };
-        baseline.gpus[0].topology = Some(observed_topology("15"));
+        baseline.devices[0].topology = Some(observed_topology("15"));
         let mut unavailable = baseline.clone();
         mark_fabric_unavailable(&mut unavailable, false);
-        assert_eq!(unavailable.gpus[0].stable_id, 128);
+        assert_eq!(unavailable.devices[0].stable_id, 128);
         assert_eq!(unavailable.cpus, 8);
         assert_eq!(unavailable.memory_mb, 1024);
         assert_eq!(
-            unavailable.gpus[0]
+            unavailable.devices[0]
                 .topology
                 .as_ref()
                 .unwrap()
@@ -1857,7 +2065,7 @@ mod tests {
     #[test]
     fn discovery_failure_leaves_plain_gpu_inventory_unchanged() {
         let baseline = ResourceSet {
-            gpus: vec![gpu(0, 128)],
+            devices: vec![gpu(0, 128)],
             cpus: 8,
             memory_mb: 1024,
             generation: 7,
@@ -1866,7 +2074,7 @@ mod tests {
         let mut retained = baseline.clone();
         retained.generation += 1;
         mark_fabric_unavailable(&mut retained, false);
-        assert!(retained.gpus[0].topology.is_none());
+        assert!(retained.devices[0].topology.is_none());
         assert_eq!(
             classify(&baseline, &retained, &Default::default()),
             InventoryDelta::Unchanged
@@ -1876,7 +2084,7 @@ mod tests {
             baseline.schedulable_fingerprint()
         );
         mark_fabric_unavailable(&mut retained, true);
-        assert!(retained.gpus[0].topology.is_some());
+        assert!(retained.devices[0].topology.is_some());
     }
 
     fn declaration_only_node(
@@ -1889,11 +2097,11 @@ mod tests {
             generation: 7,
             fabric_binding_version: 2,
             block_file_revision: Some(file.revision.clone()),
-            gpus: vec![gpu(0, 256), gpu(1, 512)],
+            devices: vec![gpu(0, 256), gpu(1, 512)],
             ..Default::default()
         };
         if with_topology {
-            for gpu in &mut inventory.gpus {
+            for gpu in inventory.gpus_mut() {
                 gpu.topology = Some(spur_core::resource::DeviceTopology {
                     numa_node: Some(1),
                     ..Default::default()
@@ -1925,8 +2133,8 @@ mod tests {
         let path = dir.path().join("topology.conf");
         let file = spur_core::block_file::BlockFile::parse("BlockName=a Nodes=n0").unwrap();
         let (_, mut node) = declaration_only_node(false);
-        node.total_resources.gpus.truncate(1);
-        node.total_resources.gpus[0].topology = Some(observed_topology("15"));
+        node.total_resources.devices.truncate(1);
+        node.total_resources.devices[0].topology = Some(observed_topology("15"));
         refresh_block_file(&mut node.total_resources, Some(&path));
         let baseline = node.total_resources.clone();
         assert!(baseline.block_file_revision.is_none());
@@ -1951,7 +2159,7 @@ mod tests {
                 node.total_resources.schedulable_fingerprint()
             );
         }
-        node.total_resources.gpus[0].topology = None;
+        node.total_resources.devices[0].topology = None;
         std::fs::write(&path, file.to_text()).unwrap();
         refresh_block_file(&mut node.total_resources, Some(&path));
         assert_eq!(
@@ -1966,9 +2174,9 @@ mod tests {
     #[test]
     fn vanished_native_source_stays_unavailable_until_discovery_recovers() {
         let (file, mut node) = declaration_only_node(true);
-        node.total_resources.gpus[0].topology = Some(observed_topology("15"));
+        node.total_resources.devices[0].topology = Some(observed_topology("15"));
         let baseline = node.total_resources.clone();
-        node.total_resources.gpus[0]
+        node.total_resources.devices[0]
             .topology
             .as_mut()
             .unwrap()
@@ -1976,7 +2184,7 @@ mod tests {
         retain_native_fabric_loss(&baseline, &mut node.total_resources);
         assert!(spur_core::fabric::has_native_fabric(&node.total_resources));
         let lost = node.total_resources.clone();
-        let fabric = lost.gpus[0]
+        let fabric = lost.devices[0]
             .topology
             .as_ref()
             .unwrap()
@@ -1987,11 +2195,11 @@ mod tests {
             fabric.status,
             spur_core::fabric::ObservationStatus::Unavailable
         );
-        assert_eq!(lost.gpus[0].stable_id, baseline.gpus[0].stable_id);
+        assert_eq!(lost.devices[0].stable_id, baseline.devices[0].stable_id);
         let view = declaration_only_view(&file, &node);
         assert!(view.blocks.is_empty());
         assert!(view.notices[0].warning);
-        node.total_resources.gpus[0]
+        node.total_resources.devices[0]
             .topology
             .as_mut()
             .unwrap()
@@ -2002,7 +2210,7 @@ mod tests {
         retain_native_fabric_loss(&lost, &mut recovered);
         assert_eq!(recovered, baseline);
         let mut declaration = baseline.clone();
-        for gpu in &mut declaration.gpus {
+        for gpu in declaration.gpus_mut() {
             gpu.topology = None;
         }
         let mut unchanged = declaration.clone();
@@ -2026,15 +2234,11 @@ mod tests {
                 InventoryDelta::FreeCapacityChanged
             );
             assert_eq!(
-                unavailable
-                    .gpus
-                    .iter()
-                    .map(|g| g.stable_id)
-                    .collect::<Vec<_>>(),
+                unavailable.gpus().map(|g| g.stable_id).collect::<Vec<_>>(),
                 [256, 512]
             );
             assert_eq!((unavailable.cpus, unavailable.memory_mb), (8, 1024));
-            for gpu in &unavailable.gpus {
+            for gpu in unavailable.gpus() {
                 let topology = gpu.topology.as_ref().unwrap();
                 assert_eq!(
                     topology.fabric.as_ref().unwrap().status,
@@ -2084,7 +2288,7 @@ mod tests {
                 .unwrap();
             let held = [256].into_iter().collect();
             let mut fresh = baseline.clone();
-            fresh.gpus.retain(|g| g.stable_id != 256);
+            fresh.devices.retain(|g| g.stable_id != 256);
             assert_eq!(
                 classify(&baseline, &fresh, &held),
                 InventoryDelta::AllocatedDevicesLost
@@ -2094,12 +2298,12 @@ mod tests {
                 reconciled.schedulable_fingerprint(),
                 baseline.schedulable_fingerprint()
             );
-            assert_eq!(reconciled.gpus.len(), 2);
+            assert_eq!(reconciled.gpus().count(), 2);
             assert_eq!(
-                reconciled.gpus.iter().find(|g| g.stable_id == 512),
-                baseline.gpus.iter().find(|g| g.stable_id == 512)
+                reconciled.gpus().find(|g| g.stable_id == 512),
+                baseline.gpus().find(|g| g.stable_id == 512)
             );
-            let missing = reconciled.gpus.iter().find(|g| g.stable_id == 256).unwrap();
+            let missing = reconciled.gpus().find(|g| g.stable_id == 256).unwrap();
             assert_eq!(
                 missing
                     .topology
@@ -2153,17 +2357,62 @@ mod tests {
         let mut registry = DeviceRegistry::new();
         registry.populate(&cache, &GresCache::from_entries(&[]));
         let inventory = ResourceSet {
-            gpus: gpus_from_registry(&registry),
+            devices: devices_from_registry(&registry, None),
             ..Default::default()
         };
-        assert_eq!(inventory.gpus[0].topology.as_ref(), Some(&expected));
+        assert_eq!(inventory.devices[0].topology.as_ref(), Some(&expected));
         let proto = resource_to_proto(&inventory);
         let restored =
-            spur_core::device_topology::from_proto(proto.gpus[0].topology.clone().unwrap());
+            spur_core::device_topology::from_proto(proto.devices[0].topology.clone().unwrap());
         assert_eq!(restored, expected);
     }
 
     use super::*;
+
+    /// 2 sockets x 2 cores x 2 threads: socket s, core c -> CPUs s*2+c and s*2+c+4.
+    fn small_topology() -> spur_core::cpu_topology::CpuTopology {
+        use spur_core::cpu_topology::{CpuRecord, CpuTopology};
+        let records: Vec<CpuRecord> = (0..2u32)
+            .flat_map(|socket| {
+                (0..2u32).flat_map(move |core| {
+                    [0u32, 4].map(|thread| CpuRecord {
+                        cpu: socket * 2 + core + thread,
+                        socket,
+                        core_id: core,
+                        numa_node: Some(socket),
+                    })
+                })
+            })
+            .collect();
+        CpuTopology::from_cpus(&records)
+    }
+
+    #[test]
+    fn a_gpu_without_cores_is_near_its_numa_nodes_cpus() {
+        let topology = small_topology();
+        assert_eq!(numa_cpus(Some(&topology), Some(1)), vec![2, 3, 6, 7]);
+        assert!(numa_cpus(Some(&topology), None).is_empty());
+        assert!(numa_cpus(None, Some(0)).is_empty());
+    }
+
+    #[test]
+    fn configured_cores_become_the_cpu_ids_of_those_cores() {
+        let topology = small_topology();
+        assert_eq!(
+            affinity_cpus_of(Some(&[0, 3]), Some(&topology)),
+            vec![0, 3, 4, 7]
+        );
+        assert_eq!(
+            affinity_cpus_of(Some(&[1, 9]), Some(&topology)),
+            vec![1, 5],
+            "a core beyond the node is dropped"
+        );
+        assert!(affinity_cpus_of(None, Some(&topology)).is_empty());
+        assert!(
+            affinity_cpus_of(Some(&[0]), None).is_empty(),
+            "no topology, no IDs"
+        );
+    }
     use spur_devices::cdi::annotations;
     use spur_devices::cdi::cache::CdiCache;
     use spur_devices::cdi::spec::{CdiDevice, CdiSpec, ContainerEdits, DeviceNode};
@@ -2213,15 +2462,278 @@ mod tests {
     }
 
     #[test]
-    fn read_live_job_cpusets_reads_each_job_dir() {
+    fn read_live_jobs_names_each_job_dir() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write_file(&root.join("job_7_0/cpuset.cpus"), "0-2");
-        write_file(&root.join("job_9_1/cpuset.cpus"), "4,5");
+        write_file(&root.join("job_7_0/cgroup.events"), "populated 1\n");
+        write_file(&root.join("job_9_1/cpuset.cpus"), "\n");
+        write_file(&root.join("job_9_1/cgroup.events"), "populated 1\n");
         write_file(&root.join("not_a_job/cpuset.cpus"), "8");
-        let mut sets = read_live_job_cpusets(root);
-        sets.sort();
-        assert_eq!(sets, vec![vec![0, 1, 2], vec![4, 5]]);
+        let mut jobs = read_live_jobs(root);
+        jobs.sort_by(|a, b| a.dir.cmp(&b.dir));
+        assert_eq!(
+            jobs,
+            vec![
+                crate::spec::LiveJob {
+                    dir: "job_7_0".into(),
+                    cpus: vec![0, 1, 2],
+                    populated: true,
+                },
+                crate::spec::LiveJob {
+                    dir: "job_9_1".into(),
+                    cpus: vec![],
+                    populated: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unpopulated_job_dir_is_returned_but_not_populated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("job_7_0/cpuset.cpus"), "0-2");
+        write_file(&root.join("job_7_0/cgroup.events"), "populated 0\n");
+        let jobs = read_live_jobs(root);
+        assert_eq!(
+            jobs,
+            vec![crate::spec::LiveJob {
+                dir: "job_7_0".into(),
+                cpus: vec![0, 1, 2],
+                populated: false,
+            }],
+            "its cpus must still widen the root, but it cannot hold the memory floor"
+        );
+    }
+
+    #[test]
+    fn a_job_with_processes_only_in_a_step_child_is_populated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("job_7_0/cpuset.cpus"), "0-2");
+        write_file(&root.join("job_7_0/cgroup.events"), "populated 1\n");
+        // The job's own cgroup.procs is empty: processes live in the step_*
+        // child. cgroup.procs must not be used as the liveness signal.
+        write_file(&root.join("job_7_0/cgroup.procs"), "");
+        write_file(&root.join("job_7_0/step_0/cgroup.procs"), "4242\n");
+        let jobs = read_live_jobs(root);
+        assert_eq!(
+            jobs,
+            vec![crate::spec::LiveJob {
+                dir: "job_7_0".into(),
+                cpus: vec![0, 1, 2],
+                populated: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_cgroup_events_counts_as_populated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // No cgroup.events file at all: conservative default is populated, so
+        // a floor never narrows out from under a job we can't read.
+        write_file(&root.join("job_7_0/cpuset.cpus"), "0-2");
+        let jobs = read_live_jobs(root);
+        assert_eq!(
+            jobs,
+            vec![crate::spec::LiveJob {
+                dir: "job_7_0".into(),
+                cpus: vec![0, 1, 2],
+                populated: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_ledger_run_without_a_cgroup_counts_as_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("spur");
+        write_file(&root.join("job_7_0/cpuset.cpus"), "0");
+        write_file(&root.join("job_7_0/cgroup.events"), "populated 1\n");
+        let reporter = test_reporter(rset(4, 0, vec![])).with_spec_enforcement(
+            root.clone(),
+            dir.path().join("marker"),
+            true,
+        );
+        let ledger = Arc::new(Mutex::new(NodeAllocation::new(
+            "n1".into(),
+            &rset(4, 0, vec![]),
+        )));
+        {
+            let mut alloc = ledger.blocking_lock();
+            alloc.allocate_for_job(3, 2, 1, 0, &[]).unwrap();
+            alloc.allocate_for_job(7, 0, 1, 0, &[]).unwrap();
+        }
+        reporter.set_allocation(ledger);
+
+        let mut live = reporter.live_jobs();
+        live.sort_by(|a, b| a.dir.cmp(&b.dir));
+        let dirs: Vec<&str> = live.iter().map(|j| j.dir.as_str()).collect();
+        assert_eq!(
+            dirs,
+            vec!["job_3_2", "job_7_0"],
+            "a launch in flight is live too"
+        );
+        assert_eq!(
+            live[0].cpus,
+            vec![0],
+            "the ledger's own cpus, so a layout change keeps them in the root cpuset"
+        );
+        assert_eq!(
+            live[1].cpus,
+            vec![0],
+            "the cgroup's cpuset, not a second entry"
+        );
+        assert!(
+            live.iter().all(|j| j.populated),
+            "both a ledger-only run and a populated cgroup hold the floor"
+        );
+    }
+
+    #[test]
+    fn a_starting_job_keeps_its_cpus_and_holds_the_floor() {
+        // setup_cgroup() writes the job's real cpuset.cpus before any
+        // process joins a step_* child, so the dir reads populated 0 for a
+        // window the ledger already covers: the merge must not drop its CPUs
+        // or treat it as unable to hold the floor.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("spur");
+        write_file(&root.join("job_7_0/cpuset.cpus"), "0-2");
+        write_file(&root.join("job_7_0/cgroup.events"), "populated 0\n");
+        let reporter = test_reporter(rset(4, 0, vec![])).with_spec_enforcement(
+            root.clone(),
+            dir.path().join("marker"),
+            true,
+        );
+        let ledger = Arc::new(Mutex::new(NodeAllocation::new(
+            "n1".into(),
+            &rset(4, 0, vec![]),
+        )));
+        {
+            let mut alloc = ledger.blocking_lock();
+            alloc.allocate_for_job(7, 0, 1, 0, &[]).unwrap();
+        }
+        reporter.set_allocation(ledger);
+
+        let live = reporter.live_jobs();
+        assert_eq!(
+            live,
+            vec![crate::spec::LiveJob {
+                dir: "job_7_0".into(),
+                cpus: vec![0, 1, 2],
+                populated: true,
+            }],
+            "the ledger holding the run must mark it populated despite the cgroup reading populated 0"
+        );
+    }
+
+    #[test]
+    fn an_orphan_keeps_its_cpus_but_cannot_hold_the_floor() {
+        // Nothing in the ledger claims this dir: a crash or teardown race
+        // left it behind. Its CPUs must still widen the root (never
+        // narrowed), but it must not count toward the memory floor.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("spur");
+        write_file(&root.join("job_9_1/cpuset.cpus"), "4-5");
+        write_file(&root.join("job_9_1/cgroup.events"), "populated 0\n");
+        let reporter = test_reporter(rset(4, 0, vec![])).with_spec_enforcement(
+            root.clone(),
+            dir.path().join("marker"),
+            true,
+        );
+        reporter.set_allocation(Arc::new(Mutex::new(NodeAllocation::new(
+            "n1".into(),
+            &rset(4, 0, vec![]),
+        ))));
+
+        let live = reporter.live_jobs();
+        assert_eq!(
+            live,
+            vec![crate::spec::LiveJob {
+                dir: "job_9_1".into(),
+                cpus: vec![4, 5],
+                populated: false,
+            }]
+        );
+        assert_eq!(
+            crate::spec::reconcile_root_cpuset(&[0, 1], &live),
+            vec![0, 1, 4, 5],
+            "an orphan's cpus still widen the root"
+        );
+    }
+
+    fn reserved_layout() -> spur_proto::proto::CoreLayout {
+        spur_proto::proto::CoreLayout {
+            gpu_reserved: vec![spur_proto::proto::GpuReservedCpus {
+                stable_id: 7,
+                cpus: vec![0, 1],
+            }],
+            general_cpus: vec![2, 3],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn heartbeat_carries_blocked_cpus_with_the_held_fingerprint() {
+        let resources = rset(4, 0, vec![gpu(0, 7)]);
+        let reporter = test_reporter(resources.clone());
+        let ledger = Arc::new(Mutex::new(NodeAllocation::new("n1".into(), &resources)));
+        {
+            // First-fit onto CPU 0 before the node held a layout.
+            let mut alloc = ledger.blocking_lock();
+            alloc.allocate_for_job(1, 1, 1, 0, &[]).unwrap();
+            alloc.commit_job(1, 1);
+        }
+        reporter.set_allocation(Arc::clone(&ledger));
+        let layout = reserved_layout();
+        let fingerprint = spur_core::core_layout::CoreLayout::from(layout.clone()).fingerprint();
+        assert!(reporter.adopt_core_layout(Some(layout), None, crate::spec::Delivery::Launch));
+
+        let report = reporter.layout_report();
+        assert_eq!(report.fingerprint, fingerprint);
+        assert_eq!(
+            report.blocked_cpus,
+            vec![spur_proto::proto::GpuBlockedCpus {
+                stable_id: 7,
+                cpus: 1,
+            }]
+        );
+
+        ledger.blocking_lock().release_job(1);
+        assert!(
+            reporter.layout_report().blocked_cpus.is_empty(),
+            "cleared once the blocker ends"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adopting_a_new_layout_triggers_an_early_heartbeat() {
+        let reporter = test_reporter(rset(4, 0, vec![gpu(0, 7)]));
+        let mut interval = heartbeat_interval();
+        interval.tick().await;
+        let start = tokio::time::Instant::now();
+
+        assert!(reporter.adopt_core_layout(
+            Some(reserved_layout()),
+            None,
+            crate::spec::Delivery::Launch
+        ));
+        next_heartbeat(&mut interval, &reporter.heartbeat_now).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "sent at once");
+
+        assert!(!reporter.adopt_core_layout(
+            Some(reserved_layout()),
+            None,
+            crate::spec::Delivery::Launch
+        ));
+        next_heartbeat(&mut interval, &reporter.heartbeat_now).await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(spur_core::config::HEARTBEAT_INTERVAL_SECS),
+            "an unchanged layout waits a full period, counted from the early beat"
+        );
     }
 
     fn stable_registry(devices: &[(u64, &str)]) -> DeviceRegistry {
@@ -2287,20 +2799,21 @@ mod tests {
             (sid(0x11, 0), "/dev/dri/renderD200"),
             (sid(0x11, 1), "/dev/dri/renderD201"),
         ]);
-        let reported: HashSet<u64> = tick.reported().gpus.iter().map(|g| g.stable_id).collect();
+        let reported: HashSet<u64> = tick.reported().gpus().map(|g| g.stable_id).collect();
         let published = candidate.with_pinned(&previous, "gpu", &reported, &tick.pinned_ids());
 
         let path = |id: u64| {
             published.resolve_by_ids("gpu", &[id]).unwrap()[0]
-                .device_paths
-                .clone()
+                .node_paths()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
         };
         assert_eq!(path(sid(0x11, 1)), vec!["/dev/dri/renderD201".to_string()]);
         assert_eq!(path(sid(0x12, 0)), vec!["/dev/dri/renderD130".to_string()]);
     }
 
     #[test]
-    fn test_gpus_from_registry_link_type() {
+    fn registry_devices_report_their_numa_node_and_configured_cores() {
         let spec = CdiSpec {
             cdi_version: "0.6.0".into(),
             kind: "amd.com/gpu".into(),
@@ -2309,7 +2822,8 @@ mod tests {
                 name: "0".into(),
                 annotations: [
                     (annotations::GPU_TYPE.into(), "mi300x".into()),
-                    (annotations::LINK_TYPE.into(), "xgmi".into()),
+                    (annotations::NUMA_NODE.into(), "1".into()),
+                    (annotations::CORES.into(), "2-3".into()),
                 ]
                 .into(),
                 container_edits: Some(ContainerEdits {
@@ -2329,15 +2843,19 @@ mod tests {
             }],
             container_edits: None,
         };
-
         let mut cache = CdiCache::new();
         cache.add_specs(&[spec]);
         let mut reg = DeviceRegistry::new();
         reg.populate(&cache, &GresCache::from_entries(&[]));
 
-        let gpus = gpus_from_registry(&reg);
-        assert_eq!(gpus.len(), 1);
-        assert_eq!(gpus[0].link_type, GpuLinkType::XGMI);
+        let topology = small_topology();
+        let gpus = devices_from_registry(&reg, Some(&topology));
+        assert_eq!(gpus[0].numa_node, Some(1));
+        assert_eq!(
+            gpus[0].affinity_cpus,
+            vec![2, 3, 6, 7],
+            "socket 1's two cores"
+        );
     }
 
     #[test]
@@ -2376,59 +2894,9 @@ mod tests {
         let mut reg = DeviceRegistry::new();
         reg.populate(&cache, &GresCache::from_entries(&[]));
 
-        let gpus = gpus_from_registry(&reg);
+        let gpus = devices_from_registry(&reg, None);
         assert_eq!(gpus.len(), 1);
         assert_eq!(gpus[0].stable_id, 129);
-    }
-
-    #[test]
-    fn test_build_peer_gpus_from_links() {
-        let gpu_device_ids = [0, 1, 2, 3];
-        let links = [-1, 4, 4, 0];
-        assert_eq!(build_peer_gpus(Some(&links), &gpu_device_ids), vec![1, 2]);
-    }
-
-    #[test]
-    fn test_build_peer_gpus_none_links() {
-        let gpu_device_ids = [0, 1, 2];
-        assert!(build_peer_gpus(None, &gpu_device_ids).is_empty());
-    }
-
-    #[test]
-    fn test_gpus_from_registry_populates_peer_gpus() {
-        let mut reg = DeviceRegistry::new();
-        let gres_cache = GresCache::from_entries(&[GresEntry {
-            name: "gpu".into(),
-            file: Some("/dev/dri/renderD[128-130]".into()),
-            links: Some("-1,4,4,0".into()),
-            flags: vec!["amd_gpu_env".into()],
-            ..Default::default()
-        }]);
-        reg.populate(&CdiCache::new(), &gres_cache);
-
-        let gpus = gpus_from_registry(&reg);
-        assert_eq!(gpus.len(), 3);
-        for gpu in &gpus {
-            assert_eq!(gpu.peer_gpus, vec![1, 2]);
-        }
-    }
-
-    #[test]
-    fn test_gpus_from_registry_link_type_inferred_from_gres_links() {
-        let mut reg = DeviceRegistry::new();
-        let gres_cache = GresCache::from_entries(&[GresEntry {
-            name: "gpu".into(),
-            file: Some("/dev/dri/renderD[128-129]".into()),
-            links: Some("-1,4,4,0".into()),
-            flags: vec!["amd_gpu_env".into()],
-            ..Default::default()
-        }]);
-        reg.populate(&CdiCache::new(), &gres_cache);
-
-        let gpus = gpus_from_registry(&reg);
-        assert_eq!(gpus.len(), 2);
-        assert_eq!(gpus[0].link_type, GpuLinkType::XGMI);
-        assert_eq!(gpus[1].link_type, GpuLinkType::XGMI);
     }
 
     #[test]
@@ -2554,19 +3022,125 @@ mod tests {
         }
     }
 
-    #[test]
-    fn held_jobs_accepts_send_but_not_sync_values() {
+    #[tokio::test]
+    async fn held_jobs_accepts_send_but_not_sync_values() {
         // Cell is Send but !Sync; this fails to compile if the bound re-tightens to Sync.
         let map: Mutex<HashMap<u32, CellRun>> =
             Mutex::new(HashMap::from([(7, CellRun(std::cell::Cell::new(2)))]));
-        assert_eq!(map.held_jobs(), vec![(7, 2)]);
+        assert_eq!(HeldJobs::held_jobs(&map).await, vec![(7, 2)]);
+    }
+
+    fn running_map(job_id: u32, run: u32) -> Arc<Mutex<HashMap<u32, CellRun>>> {
+        Arc::new(Mutex::new(HashMap::from([(
+            job_id,
+            CellRun(std::cell::Cell::new(run)),
+        )])))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_map_locked_past_the_read_budget_reads_as_unknown_not_empty() {
+        let running = running_map(7, 3);
+        let reporter = test_reporter_holding(running.clone());
+        let start = tokio::time::Instant::now();
+
+        let held = running.lock().await;
+        assert_eq!(reporter.held_jobs().await, None);
+        assert_eq!(start.elapsed(), HELD_JOBS_READ_BUDGET);
+
+        drop(held);
+        assert_eq!(reporter.held_jobs().await, Some(vec![(7, 3)]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_flags_its_job_list_incomplete_while_the_running_map_stays_locked() {
+        let running = running_map(7, 3);
+        let reporter = test_reporter_holding(running.clone());
+        let job_ids = |req: &spur_proto::proto::HeartbeatRequest| {
+            req.running_jobs
+                .iter()
+                .map(|j| j.job_id)
+                .collect::<Vec<_>>()
+        };
+
+        let held = running.lock().await;
+        let req = reporter.heartbeat_request(LayoutReport::default()).await;
+        assert!(req.running_jobs_incomplete);
+        assert!(job_ids(&req).is_empty());
+
+        drop(held);
+        let req = reporter.heartbeat_request(LayoutReport::default()).await;
+        assert!(!req.running_jobs_incomplete);
+        assert_eq!(job_ids(&req), vec![7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_waits_out_a_lock_released_within_the_read_budget() {
+        let running = running_map(7, 3);
+        let reporter = test_reporter_holding(running.clone());
+
+        let held = running.clone().lock_owned().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(HELD_JOBS_READ_BUDGET - Duration::from_millis(1)).await;
+            drop(held);
+        });
+        assert_eq!(reporter.held_jobs().await, Some(vec![(7, 3)]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_waits_its_turn_behind_a_burst_on_the_running_map() {
+        let running = running_map(7, 3);
+        let reporter = test_reporter_holding(running.clone());
+        let hold = Duration::from_millis(70);
+        let start = tokio::time::Instant::now();
+
+        // A burst that re-takes the lock back to back, plus a waiter queued
+        // before the reporter: only a fair wait is served inside the budget.
+        let first = running.clone().lock_owned().await;
+        let burster = running.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(hold).await;
+            drop(first);
+            for _ in 0..10 {
+                let _g = burster.lock().await;
+                tokio::time::sleep(hold).await;
+            }
+        });
+        let ahead = running.clone();
+        tokio::spawn(async move {
+            let _g = ahead.lock().await;
+            tokio::time::sleep(hold).await;
+        });
+        tokio::task::yield_now().await;
+
+        assert_eq!(reporter.held_jobs().await, Some(vec![(7, 3)]));
+        assert_eq!(
+            start.elapsed(),
+            hold * 2,
+            "served right after the waiter queued ahead of it"
+        );
     }
 
     fn test_reporter(resources: ResourceSet) -> NodeReporter {
         test_reporter_with_addr(resources, "http://localhost:6817".into())
     }
 
+    fn test_reporter_holding(running: Arc<Mutex<HashMap<u32, CellRun>>>) -> NodeReporter {
+        test_reporter_with(rset(8, 0, vec![]), "http://localhost:6817".into(), running)
+    }
+
     fn test_reporter_with_addr(resources: ResourceSet, controller_addr: String) -> NodeReporter {
+        test_reporter_with(
+            resources,
+            controller_addr,
+            Arc::new(Mutex::new(HashMap::<u32, CellRun>::new())),
+        )
+    }
+
+    fn test_reporter_with(
+        resources: ResourceSet,
+        controller_addr: String,
+        held_jobs: Arc<dyn HeldJobs>,
+    ) -> NodeReporter {
         NodeReporter::new(
             "test-node".into(),
             controller_addr,
@@ -2581,16 +3155,23 @@ mod tests {
             String::new(),
             String::new(),
             std::path::PathBuf::from("/etc/wireguard"),
-            Arc::new(Mutex::new(HashMap::<u32, CellRun>::new())),
+            held_jobs,
             ReporterTimeouts::default(),
         )
     }
 
     #[test]
-    fn registration_request_advertises_signal_job() {
+    fn registration_request_advertises_its_capabilities() {
         let reporter = test_reporter(rset(8, 0, vec![]));
         let req = reporter.registration_request(&rset(8, 0, vec![]));
-        assert_eq!(req.capabilities, vec!["signal-job".to_string()]);
+        assert_eq!(
+            req.capabilities,
+            vec![
+                "signal-job".to_string(),
+                "step-resources".to_string(),
+                "script-placement".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -2908,6 +3489,76 @@ mod tests {
         assert_eq!(other_calls.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn a_deleted_node_heartbeat_does_not_reregister() {
+        let (controller, calls) = controller_answering(tonic::Code::Unimplemented).await;
+        let reporter = test_reporter_with_addr(rset(8, 0, vec![]), format!("http://{controller}"));
+        let rejected = |code| {
+            Err(crate::controller_auth::ConnectAuthError::Status(
+                tonic::Status::new(code, "stand-in"),
+            ))
+        };
+
+        reporter
+            .handle_heartbeat_result(rejected(tonic::Code::FailedPrecondition), 0, 0)
+            .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a deleted node must not re-register"
+        );
+
+        reporter
+            .handle_heartbeat_result(rejected(tonic::Code::NotFound), 0, 0)
+            .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "an unknown node re-registers"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_other_heartbeat_outcome_rearms_the_deleted_warning() {
+        let reporter = test_reporter(rset(8, 0, vec![]));
+        let deleted = || {
+            Err(crate::controller_auth::ConnectAuthError::Status(
+                tonic::Status::failed_precondition("node n1 was deleted"),
+            ))
+        };
+
+        reporter.handle_heartbeat_result(deleted(), 0, 0).await;
+        assert!(reporter.deleted_logged.load(Ordering::Relaxed));
+        reporter
+            .handle_heartbeat_result(Ok(Default::default()), 0, 0)
+            .await;
+        assert!(!reporter.deleted_logged.load(Ordering::Relaxed));
+
+        reporter.handle_heartbeat_result(deleted(), 0, 0).await;
+        let unavailable = Err(crate::controller_auth::ConnectAuthError::Status(
+            tonic::Status::unavailable("controller restarting"),
+        ));
+        reporter.handle_heartbeat_result(unavailable, 0, 0).await;
+        assert!(!reporter.deleted_logged.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn each_spurd_process_reports_its_own_instance() {
+        let reporter = test_reporter(rset(8, 0, vec![]));
+        let registration = reporter.registration_request(&rset(8, 0, vec![]));
+        let heartbeat = reporter.heartbeat_request(LayoutReport::default()).await;
+        assert!(!registration.agent_instance.is_empty());
+        assert_eq!(registration.agent_instance, heartbeat.agent_instance);
+
+        let restarted = test_reporter(rset(8, 0, vec![]));
+        assert_ne!(
+            restarted
+                .registration_request(&rset(8, 0, vec![]))
+                .agent_instance,
+            registration.agent_instance
+        );
+    }
+
     /// A dead-fast entry can precede the wedged host; blame must still land on the
     /// one actually dialed, and the reorder must reach past it to the healthy third.
     #[tokio::test]
@@ -2978,24 +3629,78 @@ mod tests {
         assert_ne!(old.schedulable_fingerprint(), new.schedulable_fingerprint());
     }
 
+    /// 8 CPUs, GPUs 7 and 8 reserving CPUs 0-1 and 2-3, plus `vnics`.
+    fn reserved_gpu_and_vnic_inventory(vnics: &[u64]) -> ResourceSet {
+        ResourceSet {
+            cpus: 8,
+            memory_mb: 1024,
+            devices: [Device::gpu(7, "mi300x", 0), Device::gpu(8, "mi300x", 1)]
+                .into_iter()
+                .chain(vnics.iter().map(|&id| Device::new("vnic", "ainic", id, 0)))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn reserved_pools() -> crate::spec::LedgerExclusions {
+        use spur_core::core_layout::GpuReservedCpus;
+        crate::spec::LedgerExclusions {
+            gpu_reserved: vec![
+                GpuReservedCpus {
+                    stable_id: 7,
+                    cpus: vec![0, 1],
+                },
+                GpuReservedCpus {
+                    stable_id: 8,
+                    cpus: vec![2, 3],
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn update_capacity_keeps_reserved_pools_after_apply_to_ledger() {
+        use spur_sched::cons_tres::{AllocError, CapacityChange, NodeAllocation};
+        let old = reserved_gpu_and_vnic_inventory(&[0x900]);
+        let mut ledger = NodeAllocation::new("n1".into(), &old);
+        reserved_pools().apply(&mut ledger);
+
+        let fresh = reserved_gpu_and_vnic_inventory(&[0x900, 0x901]);
+        let tick = plan_tick(&old, &fresh, &HashSet::new(), &Fences::default());
+        assert_eq!(
+            apply_to_ledger(&mut ledger, &tick, &tick.reported(), &reserved_pools()),
+            CapacityChange::Applied
+        );
+        assert_eq!(
+            ledger.allocate_for_job(1, 1, 5, 0, &[]),
+            Err(AllocError::CpusUnavailable),
+            "only CPUs 4-7 are general"
+        );
+        assert_eq!(
+            ledger.allocate_for_job(2, 1, 2, 0, &[7]).unwrap().cpu_ids,
+            vec![0, 1]
+        );
+    }
+
     #[test]
     fn classify_detects_free_growth_and_allocated_loss() {
         use std::collections::HashSet;
-        let g = |d: u32, s: u64| GpuResource {
-            device_id: d,
-            gpu_type: "mi300x".into(),
-            memory_mb: 0,
-            peer_gpus: vec![],
-            link_type: GpuLinkType::XGMI,
-            topology: None,
+        let g = |d: u32, s: u64| Device {
+            gres_name: "gpu".into(),
+            device_type: "mi300x".into(),
             stable_id: s,
+            numa_node: None,
+            affinity_cpus: Vec::new(),
+            index: d,
+            topology: None,
         };
-        let rs = |gpus: Vec<GpuResource>| ResourceSet {
+        let rs = |gpus: Vec<Device>| ResourceSet {
             fabric_binding_version: 0,
             block_file_revision: None,
             cpus: 8,
             memory_mb: 1024,
-            gpus,
+            devices: gpus,
             generic: Default::default(),
             generation: 0,
             topology: None,
@@ -3027,25 +3732,25 @@ mod tests {
         );
     }
 
-    fn gpu(device_id: u32, stable_id: u64) -> GpuResource {
-        GpuResource {
-            device_id,
-            gpu_type: "mi300x".into(),
-            memory_mb: 0,
-            peer_gpus: vec![],
-            link_type: GpuLinkType::XGMI,
-            topology: None,
+    fn gpu(device_id: u32, stable_id: u64) -> Device {
+        Device {
+            gres_name: "gpu".into(),
+            device_type: "mi300x".into(),
             stable_id,
+            numa_node: None,
+            affinity_cpus: Vec::new(),
+            index: device_id,
+            topology: None,
         }
     }
 
-    fn rset(cpus: u32, generation: u64, gpus: Vec<GpuResource>) -> ResourceSet {
+    fn rset(cpus: u32, generation: u64, gpus: Vec<Device>) -> ResourceSet {
         ResourceSet {
             fabric_binding_version: 0,
             block_file_revision: None,
             cpus,
             memory_mb: 1024,
-            gpus,
+            devices: gpus,
             generic: Default::default(),
             generation,
             topology: None,
@@ -3056,7 +3761,7 @@ mod tests {
     /// bits) plus a low-8-bit partition rank. Two ids with the same `bus` share
     /// physical silicon.
     fn sid(bus: u64, partition: u64) -> u64 {
-        (bus << 16) | (partition & spur_devices::cdi::STABLE_ID_PARTITION_MASK)
+        (bus << 16) | (partition & spur_devices::pci::STABLE_ID_PARTITION_MASK)
     }
 
     #[test]
@@ -3088,8 +3793,8 @@ mod tests {
         let reconciled = reconcile_free_pool(&fresh, &baseline, &held);
 
         // Held device pinned back AND the fresh free devices kept; total ⊇ allocated.
-        let ids: Vec<u64> = reconciled.gpus.iter().map(|g| g.stable_id).collect();
-        assert_eq!(reconciled.gpus.len(), 3);
+        let ids: Vec<u64> = reconciled.gpus().map(|g| g.stable_id).collect();
+        assert_eq!(reconciled.gpus().count(), 3);
         assert!(ids.contains(&sid(5, 0)), "held device must be pinned");
         assert!(ids.contains(&sid(7, 0)) && ids.contains(&sid(9, 0)));
         // generation is taken from fresh, not baseline.
@@ -3113,7 +3818,7 @@ mod tests {
 
         let reconciled = reconcile_free_pool(&fresh, &baseline, &held);
 
-        let ids: Vec<u64> = reconciled.gpus.iter().map(|g| g.stable_id).collect();
+        let ids: Vec<u64> = reconciled.gpus().map(|g| g.stable_id).collect();
         assert!(ids.contains(&sid(5, 0)), "held device stays advertised");
         assert!(
             !ids.contains(&sid(5, 1)),
@@ -3123,7 +3828,7 @@ mod tests {
             ids.contains(&sid(7, 0)),
             "an unrelated free GPU still flows through"
         );
-        assert_eq!(reconciled.gpus.len(), 2);
+        assert_eq!(reconciled.gpus().count(), 2);
         // No BDF-5 device other than the pinned held one is present.
         let bdf5 = ids.iter().filter(|&&id| id & 0xFF_0000 == 5 << 16).count();
         assert_eq!(bdf5, 1);
@@ -3140,8 +3845,8 @@ mod tests {
         let held: HashSet<u64> = [sid(5, 0)].into_iter().collect();
 
         let reconciled = reconcile_free_pool(&fresh, &baseline, &held);
-        let ids: Vec<u64> = reconciled.gpus.iter().map(|g| g.stable_id).collect();
-        assert_eq!(reconciled.gpus.len(), 2);
+        let ids: Vec<u64> = reconciled.gpus().map(|g| g.stable_id).collect();
+        assert_eq!(reconciled.gpus().count(), 2);
         assert!(ids.contains(&sid(5, 0)) && ids.contains(&sid(9, 0)));
         assert!(
             !ids.contains(&sid(7, 0)),
@@ -3159,10 +3864,9 @@ mod tests {
         let held: HashSet<u64> = [sid(5, 0)].into_iter().collect();
 
         let reconciled = reconcile_free_pool(&fresh, &baseline, &held);
-        assert_eq!(reconciled.gpus.len(), 2);
+        assert_eq!(reconciled.gpus().count(), 2);
         let count_held = reconciled
-            .gpus
-            .iter()
+            .gpus()
             .filter(|g| g.stable_id == sid(5, 0))
             .count();
         assert_eq!(count_held, 1);
@@ -3191,7 +3895,7 @@ mod tests {
 
     /// One MI300X in CPX (bus 0x11, ranks 0..7) beside one SPX GPU (bus 0x12).
     fn cpx_node(generation: u64) -> ResourceSet {
-        let mut gpus: Vec<GpuResource> = (0..8).map(|r| gpu(r, sid(0x11, r as u64))).collect();
+        let mut gpus: Vec<Device> = (0..8).map(|r| gpu(r, sid(0x11, r as u64))).collect();
         gpus.push(gpu(8, sid(0x12, 0)));
         rset(8, generation, gpus)
     }
@@ -3216,7 +3920,7 @@ mod tests {
         use std::collections::HashSet;
         let baseline = cpx_node(1);
         let mut fresh = cpx_node(2);
-        fresh.gpus.retain(|g| g.stable_id != sid(0x12, 0));
+        fresh.devices.retain(|g| g.stable_id != sid(0x12, 0));
         let held: HashSet<u64> = [sid(0x11, 0)].into_iter().collect();
 
         let delta = classify(&baseline, &fresh, &held);
@@ -3240,7 +3944,7 @@ mod tests {
         // The upgrade case: the baseline carries the old encoding, where the
         // rank sat in the function bits, so rank 1 has its own BDF anchor.
         let old_rank1 = (0x11 << 16) | (1 << 8);
-        let mut legacy: Vec<GpuResource> = (0..8)
+        let mut legacy: Vec<Device> = (0..8)
             .map(|f| gpu(f as u32, (0x11 << 16) | (f << 8)))
             .collect();
         legacy.push(gpu(8, sid(0x12, 0)));
@@ -3255,11 +3959,11 @@ mod tests {
             classify(&plan.baseline, &fresh, &plan.held),
             InventoryDelta::FreeCapacityChanged
         );
-        assert_eq!(refresh_once(&baseline, &fresh, &held).gpus.len(), 9);
+        assert_eq!(refresh_once(&baseline, &fresh, &held).gpus().count(), 9);
     }
 
     fn layout_node(partitions: u64) -> ResourceSet {
-        let mut gpus: Vec<GpuResource> = (0..partitions)
+        let mut gpus: Vec<Device> = (0..partitions)
             .map(|r| gpu(r as u32, sid(0x11, r)))
             .collect();
         gpus.push(gpu(partitions as u32, sid(0x12, 0)));
@@ -3296,8 +4000,7 @@ mod tests {
                     let held: HashSet<u64> = [sid(0x11, p)].into();
                     let reported = refresh_once(&old, &fresh, &held);
                     let offered: Vec<u64> = reported
-                        .gpus
-                        .iter()
+                        .gpus()
                         .map(|g| g.stable_id)
                         .filter(|id| !held.contains(id) && id >> 16 == 0x11)
                         .collect();
@@ -3308,10 +4011,10 @@ mod tests {
                         );
                     }
                     assert!(
-                        reported.gpus.iter().any(|g| g.stable_id == sid(0x11, p)),
+                        reported.gpus().any(|g| g.stable_id == sid(0x11, p)),
                         "{a}->{b}: held device must stay reported"
                     );
-                    assert!(reported.gpus.iter().any(|g| g.stable_id == sid(0x12, 0)));
+                    assert!(reported.gpus().any(|g| g.stable_id == sid(0x12, 0)));
                 }
             }
         }
@@ -3328,7 +4031,7 @@ mod tests {
                 classify(&old, &fresh, &held),
                 InventoryDelta::FreeCapacityChanged
             );
-            assert_eq!(refresh_once(&old, &fresh, &held).gpus, fresh.gpus);
+            assert_eq!(refresh_once(&old, &fresh, &held).devices, fresh.devices);
         }
     }
 
@@ -3336,7 +4039,7 @@ mod tests {
     fn the_legacy_encoding_renames_held_partitions_and_keeps_the_free_ones() {
         use std::collections::HashSet;
         let old_rank1 = (0x11 << 16) | (1 << 8);
-        let mut legacy: Vec<GpuResource> = (0..8)
+        let mut legacy: Vec<Device> = (0..8)
             .map(|f| gpu(f as u32, (0x11 << 16) | (f << 8)))
             .collect();
         legacy.push(gpu(8, sid(0x12, 0)));
@@ -3367,14 +4070,17 @@ mod tests {
             refresh_delta(&baseline, &fresh, &plan),
             InventoryDelta::FreeCapacityChanged
         );
-        assert_eq!(refresh_once(&baseline, &fresh, &held).gpus, fresh.gpus);
+        assert_eq!(
+            refresh_once(&baseline, &fresh, &held).devices,
+            fresh.devices
+        );
     }
 
     #[test]
     fn a_legacy_held_partition_on_a_repartitioned_gpu_keeps_its_id_and_hides_the_gpu() {
         use std::collections::HashSet;
         let legacy_rank3 = (0x11 << 16) | (3 << 8);
-        let mut legacy: Vec<GpuResource> = (0..8)
+        let mut legacy: Vec<Device> = (0..8)
             .map(|f| gpu(f as u32, (0x11 << 16) | (f << 8)))
             .collect();
         legacy.push(gpu(8, sid(0x12, 0)));
@@ -3388,7 +4094,7 @@ mod tests {
 
         assert!(plan.renamed.is_empty());
         assert_eq!(plan.held, held);
-        let ids: Vec<u64> = reported.gpus.iter().map(|g| g.stable_id).collect();
+        let ids: Vec<u64> = reported.gpus().map(|g| g.stable_id).collect();
         assert!(ids.contains(&legacy_rank3), "held device stays reported");
         assert!(
             !ids.iter().any(|id| id >> 16 == 0x11 && *id != legacy_rank3),
@@ -3403,7 +4109,7 @@ mod tests {
         let baseline = cpx_node(1);
         let fresh = cpx_node(2);
         let held: HashSet<u64> = [sid(0x11, 0)].into();
-        assert_eq!(refresh_once(&baseline, &fresh, &held).gpus.len(), 9);
+        assert_eq!(refresh_once(&baseline, &fresh, &held).gpus().count(), 9);
     }
 
     /// The refresh loop with every register acked: what the controller has,
@@ -3462,7 +4168,12 @@ mod tests {
             }
             race(&mut self.ledger);
             let reported = tick.reported();
-            let change = apply_to_ledger(&mut self.ledger, &tick, &reported, &[]);
+            let change = apply_to_ledger(
+                &mut self.ledger,
+                &tick,
+                &reported,
+                &crate::spec::LedgerExclusions::default(),
+            );
             if change != spur_sched::cons_tres::CapacityChange::Applied {
                 return;
             }
@@ -3474,8 +4185,7 @@ mod tests {
         fn offered(&self, bus: u64) -> Vec<u64> {
             let held = self.held();
             self.reported
-                .gpus
-                .iter()
+                .gpus()
                 .map(|g| g.stable_id)
                 .filter(|id| id >> 16 == bus && !held.contains(id))
                 .collect()
@@ -3483,8 +4193,7 @@ mod tests {
 
         fn on_gpu(&self, bus: u64) -> Vec<u64> {
             self.reported
-                .gpus
-                .iter()
+                .gpus()
                 .map(|g| g.stable_id)
                 .filter(|id| id >> 16 == bus)
                 .collect()
@@ -3507,15 +4216,11 @@ mod tests {
             assert_eq!(agent.on_gpu(0x11), vec![sid(0x11, 1)]);
             assert!(agent.offered(0x11).is_empty());
         }
-        assert!(agent
-            .reported
-            .gpus
-            .iter()
-            .any(|g| g.stable_id == sid(0x12, 0)));
+        assert!(agent.reported.gpus().any(|g| g.stable_id == sid(0x12, 0)));
 
         assert!(agent.ledger.release_job(2));
         agent.tick(&dpx);
-        assert_eq!(agent.reported.gpus, dpx.gpus);
+        assert_eq!(agent.reported.devices, dpx.devices);
         assert_eq!(agent.fences, Fences::default());
     }
 
@@ -3604,7 +4309,7 @@ mod tests {
             .is_ok());
         assert!(agent.ledger.release_job(3));
         agent.tick(&dpx);
-        assert_eq!(agent.reported.gpus, dpx.gpus);
+        assert_eq!(agent.reported.devices, dpx.devices);
     }
 
     #[test]
@@ -3615,7 +4320,7 @@ mod tests {
         lifted.tick(&dpx);
         assert!(lifted.ledger.release_job(1));
         lifted.tick(&dpx);
-        assert_eq!(lifted.reported.gpus, dpx.gpus);
+        assert_eq!(lifted.reported.devices, dpx.devices);
         // DPX rank 0 reuses the id the fence pinned.
         for id in [sid(0x11, 0), sid(0x11, 1)] {
             assert!(
@@ -3647,7 +4352,7 @@ mod tests {
 
         // GPU 0x12 drops out while a launch takes it, so the apply defers.
         let mut without_0x12 = layout_node(2);
-        without_0x12.gpus.retain(|g| g.stable_id >> 16 != 0x12);
+        without_0x12.devices.retain(|g| g.stable_id >> 16 != 0x12);
         agent.tick_racing(&without_0x12, |ledger| {
             ledger
                 .allocate_for_job(3, 1, 0, 0, &[sid(0x12, 0)])
@@ -3715,7 +4420,7 @@ mod tests {
                         );
                     }
                     agent.tick(&fresh);
-                    assert_eq!(agent.reported.gpus, fresh.gpus, "{a}->{b}");
+                    assert_eq!(agent.reported.devices, fresh.devices, "{a}->{b}");
                 }
             }
         }
@@ -3734,8 +4439,7 @@ mod tests {
         let out = startup_inventory(&dpx, Some(&agent.reported), &held, &agent.fences);
         let on_gpu: Vec<u64> = out
             .reported
-            .gpus
-            .iter()
+            .gpus()
             .map(|g| g.stable_id)
             .filter(|id| id >> 16 == 0x11)
             .collect();
@@ -3782,7 +4486,7 @@ mod tests {
         assert_eq!(ledger.update_capacity(&reported), CapacityChange::Applied);
 
         let retried = refresh_once(&old, &fresh, &held(&ledger));
-        let ids: HashSet<u64> = retried.gpus.iter().map(|g| g.stable_id).collect();
+        let ids: HashSet<u64> = retried.gpus().map(|g| g.stable_id).collect();
         assert!(ids.contains(&sid(0x11, 1)) && ids.contains(&sid(0x12, 0)));
         assert_eq!(ledger.update_capacity(&retried), CapacityChange::Applied);
     }
@@ -3893,7 +4597,7 @@ mod tests {
             block_file_revision: None,
             cpus: 4,
             memory_mb: 512,
-            gpus: vec![],
+            devices: vec![],
             generic: Default::default(),
             generation: 1,
             topology: None,
@@ -4033,7 +4737,7 @@ mod tests {
         let held: HashSet<u64> = [(0x11 << 16) | (3 << 8)].into();
         let out = startup_inventory(&fresh, None, &held, &Fences::default());
         assert_eq!(out.renamed[&((0x11 << 16) | (3 << 8))], sid(0x11, 3));
-        assert_eq!(out.reported.gpus, fresh.gpus);
+        assert_eq!(out.reported.devices, fresh.devices);
     }
 
     #[test]
@@ -4046,8 +4750,7 @@ mod tests {
             let out = startup_inventory(&fresh, Some(&baseline), &held, &Fences::default());
             let on_gpu: Vec<u64> = out
                 .reported
-                .gpus
-                .iter()
+                .gpus()
                 .map(|g| g.stable_id)
                 .filter(|id| id >> 16 == 0x11)
                 .collect();
@@ -4063,8 +4766,7 @@ mod tests {
         let out = startup_inventory(&fresh, None, &held, &Fences::default());
         let on_gpu: Vec<u64> = out
             .reported
-            .gpus
-            .iter()
+            .gpus()
             .map(|g| g.stable_id)
             .filter(|id| id >> 16 == 0x11)
             .collect();
@@ -4075,15 +4777,12 @@ mod tests {
     fn startup_without_a_baseline_keeps_the_siblings_of_an_intact_held_gpu() {
         use std::collections::HashSet;
         let mut fresh = layout_node(8);
-        fresh.gpus.retain(|g| g.stable_id != sid(0x12, 0));
-        fresh.gpus.push(gpu(9, sid(0x13, 0)));
+        fresh.devices.retain(|g| g.stable_id != sid(0x12, 0));
+        fresh.devices.push(gpu(9, sid(0x13, 0)));
         let held: HashSet<u64> = [sid(0x11, 2), sid(0x12, 0)].into();
         let out = startup_inventory(&fresh, None, &held, &Fences::default());
-        let ids: Vec<u64> = out.reported.gpus.iter().map(|g| g.stable_id).collect();
-        assert_eq!(
-            ids,
-            fresh.gpus.iter().map(|g| g.stable_id).collect::<Vec<_>>()
-        );
+        let ids: Vec<u64> = out.reported.gpus().map(|g| g.stable_id).collect();
+        assert_eq!(ids, fresh.gpus().map(|g| g.stable_id).collect::<Vec<_>>());
         assert!(out.renamed.is_empty());
     }
 
@@ -4098,8 +4797,7 @@ mod tests {
         let out = startup_inventory(&fresh, None, &held, &fences);
         let on_gpu: Vec<u64> = out
             .reported
-            .gpus
-            .iter()
+            .gpus()
             .map(|g| g.stable_id)
             .filter(|id| id >> 16 == 0x11)
             .collect();
@@ -4113,7 +4811,7 @@ mod tests {
         let mut fences = Fences::default();
         fences.pin(bdf_anchor(sid(0x11, 0)), &gpu(0, sid(0x11, 0)));
         let out = startup_inventory(&fresh, None, &Default::default(), &fences);
-        assert_eq!(out.reported.gpus, fresh.gpus);
+        assert_eq!(out.reported.devices, fresh.devices);
         assert_eq!(out.fences, Fences::default());
     }
 
@@ -4126,7 +4824,7 @@ mod tests {
             &Default::default(),
             &Fences::default(),
         );
-        assert_eq!(out.reported.gpus, fresh.gpus);
+        assert_eq!(out.reported.devices, fresh.devices);
         assert!(out.renamed.is_empty());
     }
 
@@ -4218,5 +4916,119 @@ mod tests {
         assert_eq!(load_fences(dir.path()), fences);
         std::fs::write(dir.path().join(FENCES_FILE), b"{").unwrap();
         assert_eq!(load_fences(dir.path()), Fences::default());
+    }
+
+    /// Written by the last build before the generic device inventory. An upgraded
+    /// agent must still read it, or a restart loses its id-rename precision.
+    /// Never regenerate this: its value is that it stays at the old shape.
+    const FROZEN_BASELINE_JSON: &str = r#"{
+        "cpus": 64,
+        "memory_mb": 524288,
+        "gpus": [
+            {
+                "device_id": 0,
+                "gpu_type": "mi300x",
+                "memory_mb": 196608,
+                "peer_gpus": [1],
+                "link_type": "XGMI",
+                "stable_id": 1114112,
+                "topology": {
+                    "pci_bdf": "0000:11:00.0",
+                    "numa_node": 0,
+                    "pci_root": "pci0000:00",
+                    "vram_bytes": 206158430208,
+                    "fabric": null
+                },
+                "numa_node": 0,
+                "affinity_cpus": [0, 1, 64, 65]
+            },
+            {
+                "device_id": 1,
+                "gpu_type": "mi300x",
+                "memory_mb": 196608,
+                "peer_gpus": [0],
+                "link_type": "XGMI",
+                "stable_id": 1179648,
+                "topology": null,
+                "numa_node": 1,
+                "affinity_cpus": []
+            }
+        ],
+        "generic": {
+            "bandwidth:lustre": 4096
+        },
+        "generation": 5,
+        "fabric_binding_version": 3,
+        "block_file_revision": null
+    }"#;
+
+    /// Same build as the baseline above; a fence pins pre-repartition GPUs.
+    /// Never regenerate this: its value is that it stays at the old shape.
+    const FROZEN_FENCES_JSON: &str = r#"{
+        "anchors": {
+            "1114112": [
+                {
+                    "device_id": 0,
+                    "gpu_type": "mi300x",
+                    "memory_mb": 49152,
+                    "peer_gpus": [],
+                    "link_type": "PCIe",
+                    "stable_id": 1114113,
+                    "topology": null,
+                    "numa_node": 0,
+                    "affinity_cpus": [0, 1]
+                }
+            ]
+        }
+    }"#;
+
+    #[test]
+    fn a_baseline_from_an_older_build_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(BASELINE_FILE), FROZEN_BASELINE_JSON).unwrap();
+
+        let baseline = load_baseline(dir.path()).expect("an older baseline must load");
+        let ids: Vec<u64> = baseline.gpus().map(|g| g.stable_id).collect();
+        assert_eq!(ids, vec![0x110000, 0x120000]);
+        assert_eq!(baseline.devices[0].device_type, "mi300x");
+        assert_eq!(baseline.generation, 5);
+        assert_eq!(baseline.generic.get("bandwidth:lustre"), Some(&4096));
+        assert_eq!(baseline.devices[0].numa_node, Some(0));
+        assert_eq!(baseline.devices[0].affinity_cpus, vec![0, 1, 64, 65]);
+    }
+
+    #[test]
+    fn fences_written_now_keep_the_shape_older_agents_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = Device {
+            topology: Some(spur_core::device::DeviceTopology {
+                vram_bytes: Some(48 << 30),
+                ..Default::default()
+            }),
+            ..Device::gpu(0x110001, "mi300x", 1)
+        };
+        let fences = Fences {
+            anchors: [(0x110000, vec![gpu])].into(),
+        };
+        assert!(save_fences(dir.path(), &fences));
+
+        let raw = std::fs::read_to_string(dir.path().join(FENCES_FILE)).unwrap();
+        assert!(raw.contains("\"gpu_type\""), "{raw}");
+        assert!(!raw.contains("\"gres_name\""), "{raw}");
+        assert_eq!(load_fences(dir.path()), fences);
+    }
+
+    #[test]
+    fn fences_from_an_older_build_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FENCES_FILE), FROZEN_FENCES_JSON).unwrap();
+
+        let fences = load_fences(dir.path());
+        assert_eq!(
+            fences.pinned_by_anchor(),
+            [(0x110000, vec![0x110001])].into()
+        );
+        assert_eq!(fences.anchors[&0x110000][0].numa_node, Some(0));
+        assert_eq!(fences.anchors[&0x110000][0].affinity_cpus, vec![0, 1]);
     }
 }
