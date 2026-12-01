@@ -261,6 +261,24 @@ from the checkout's protocol definition and uses the configured test binaries.
 Containers, the temporary image, and remote build files are removed at teardown.
 The pytest temporary directory retains the result and agent log for each case.
 
+Startup spool cleanup
+~~~~~~~~~~~~~~~~~~~~~
+
+``test_startup_spool_cleanup.py`` runs a rootful ``spurd`` with real cgroups on the first
+configured native-host node, so that node needs cgroup v2 and ``sudo`` access.
+Each case plants orphaned job spools, restarts the agent, and checks that confirmed
+orphans are removed while pending jobs, held spools, mounts, symlinks, and populated
+cgroups are kept.
+
+The test writes to the node's real ``/var/spool/spur`` and ``/sys/fs/cgroup/spur`` and
+starts the controller at job id 1000. Pre-existing ``job<N>`` directories below
+that id can be treated as absent and deleted if no local owner protects them.
+Run it only on disposable nodes.
+
+.. code-block:: bash
+
+   pytest tests/native_host/e2e/test_startup_spool_cleanup.py -v
+
 End-to-End Tests (Kubernetes)
 -----------------------------
 
