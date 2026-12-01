@@ -12,6 +12,9 @@
 - **E2E Kubernetes**: `tests/k8s/e2e/` (pytest, kubeconfig). Deploys the
   operator and SpurJob CRD into a namespace.
 
+Native-host scenarios extend the existing pytest SSH harness in
+`tests/native_host/e2e/`. Do not create a separate `tests/local/e2e/` suite.
+
 Prerequisites, environment variables, and run commands for both E2E suites
 are in `docs/developer/building.rst`.
 
