@@ -86,6 +86,55 @@ impl TaskTarget {
     }
 }
 
+/// What a workload's process group held when its leader exited, pinned so that
+/// killing it later cannot hit a process that merely reused a pid.
+pub(crate) struct Leftovers {
+    pgid: i32,
+    members: Vec<TaskTarget>,
+}
+
+impl Leftovers {
+    /// Must be called while the leader is still unreaped: a zombie leader keeps
+    /// the group id from being reused. A leader that does not lead a group, or
+    /// leads the supervisor's own, leaves nothing to capture.
+    pub(crate) fn capture(leader: i32) -> Self {
+        let own_group = unsafe { libc::getpgrp() };
+        let members = if leader == own_group || leader == std::process::id() as i32 {
+            Vec::new()
+        } else {
+            crate::executor::process_group_members(leader)
+                .into_iter()
+                .filter(|member| *member != leader)
+                .filter_map(|member| {
+                    TaskTarget::capture(member, || {
+                        crate::executor::process_group_of(member) == Some(leader)
+                    })
+                })
+                .collect()
+        };
+        Self {
+            pgid: leader,
+            members,
+        }
+    }
+
+    /// SIGKILLs the group, but only while a captured member still holds its id:
+    /// once none does, the id may belong to an unrelated process.
+    pub(crate) fn kill(&self) {
+        let holder_alive = self.members.iter().any(|member| {
+            start_ticks(member.pid) == Some(member.start_ticks)
+                && crate::executor::process_group_of(member.pid) == Some(self.pgid)
+        });
+        if !holder_alive {
+            return;
+        }
+        let _ = signal::killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
+        for member in &self.members {
+            let _ = member.signal(Signal::SIGKILL);
+        }
+    }
+}
+
 fn start_ticks(pid: i32) -> Option<u64> {
     process_start_ticks(u32::try_from(pid).ok()?).ok()
 }

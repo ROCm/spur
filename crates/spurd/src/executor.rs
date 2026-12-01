@@ -621,6 +621,18 @@ impl RunningJob {
         }
     }
 
+    /// The tracked pid once it has exited but not yet been reaped, so that its
+    /// process group and pid are still held.
+    pub(crate) fn exited_unreaped_pid(&self) -> Option<i32> {
+        use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
+        let pid = self.live_pid()?;
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+        match waitid(Id::Pid(Pid::from_raw(pid)), flags) {
+            Ok(WaitStatus::StillAlive) | Err(_) => None,
+            Ok(_) => Some(pid),
+        }
+    }
+
     /// Signal the user's workload. Behind a launcher this reaches every
     /// descendant of it, and the launcher itself only for the signals it must
     /// get; otherwise it is [`Self::kill_signal`].
@@ -1944,7 +1956,7 @@ fn descendant_pids(pid: i32) -> Vec<i32> {
 
 /// Every process in the group `leader` leads. A process that merely belongs to
 /// a group does not own it, and its group may hold the supervisor and others.
-fn process_group_members(leader: i32) -> Vec<i32> {
+pub(crate) fn process_group_members(leader: i32) -> Vec<i32> {
     if process_group_of(leader) != Some(leader) {
         return Vec::new();
     }
@@ -1960,7 +1972,7 @@ fn process_group_members(leader: i32) -> Vec<i32> {
 
 /// The stat field after the state and parent pid, read past the closing paren
 /// of the command name, which may itself contain spaces.
-fn process_group_of(pid: i32) -> Option<i32> {
+pub(crate) fn process_group_of(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?
         .1

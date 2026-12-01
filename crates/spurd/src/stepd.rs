@@ -814,6 +814,12 @@ pub struct Stepd {
     task: Mutex<Option<TaskResolution>>,
     launched_at: std::time::Instant,
     task_budget: std::time::Duration,
+    /// Whether this step's supervisor tears the whole job down. Its explicit
+    /// signals reach every process of the step, not only its task.
+    owns_job_lifetime: bool,
+    /// The workload's group as it was when the workload exited, for a step with
+    /// no cgroup to reap; see [`Self::kill_leftovers`].
+    leftovers: std::sync::Mutex<Option<crate::task_target::Leftovers>>,
 }
 
 impl Stepd {
@@ -844,6 +850,8 @@ impl Stepd {
             task: Mutex::new(None),
             launched_at: std::time::Instant::now(),
             task_budget: TASK_RESOLVE_BUDGET,
+            owns_job_lifetime: spur_core::step::owns_job_lifetime(step_id),
+            leftovers: std::sync::Mutex::new(None),
         }
     }
 
@@ -879,7 +887,9 @@ impl Stepd {
             return None;
         }
         let job = self.job.lock().await;
-        let pid = job.live_pid()?;
+        let Some(pid) = job.live_pid() else {
+            return (!job.is_allocation_only()).then_some(TaskResolution::LauncherGone);
+        };
         let resolution = match self.tracked {
             // Resolved under the guard: the unreaped child cannot be reused.
             crate::executor::TrackedProcess::Workload => workload_target(pid),
@@ -998,6 +1008,7 @@ impl Stepd {
         let (allocation_only, completed) = {
             let mut job = self.job.lock().await;
             let allocation_only = job.is_allocation_only();
+            self.capture_leftovers(&job).await;
             let completed = job.try_wait().map_err(io::Error::other)?;
             (allocation_only, completed)
         };
@@ -1018,6 +1029,35 @@ impl Stepd {
         Ok(())
     }
 
+    /// Without a cgroup nothing reaps what the workload started, so its group is
+    /// recorded at the moment the leader exits, while the leader still holds the
+    /// group id.
+    async fn capture_leftovers(&self, job: &RunningJob) {
+        if self.cgroup_path.lock().await.is_some() {
+            return;
+        }
+        let Some(pid) = job.exited_unreaped_pid() else {
+            return;
+        };
+        let Ok(mut leftovers) = self.leftovers.lock() else {
+            return;
+        };
+        if leftovers.is_none() {
+            *leftovers = Some(crate::task_target::Leftovers::capture(pid));
+        }
+    }
+
+    /// SIGKILLs what a workload left running in its own process group. Only for a
+    /// step with no cgroup; a sibling step's workload is a group of its own.
+    pub fn kill_leftovers(&self) {
+        let Ok(leftovers) = self.leftovers.lock() else {
+            return;
+        };
+        if let Some(leftovers) = leftovers.as_ref() {
+            leftovers.kill();
+        }
+    }
+
     pub async fn signal(&self, signal: i32) -> io::Result<()> {
         let signal = nix::sys::signal::Signal::try_from(signal).map_err(|error| {
             io::Error::new(
@@ -1025,7 +1065,12 @@ impl Stepd {
                 format!("invalid signal: {error}"),
             )
         })?;
-        self.deliver(signal).await.map_err(io::Error::other)?;
+        let delivered = if self.owns_job_lifetime {
+            self.deliver_to(None, signal).await
+        } else {
+            self.deliver(signal).await
+        };
+        delivered.map_err(io::Error::other)?;
         if signal == nix::sys::signal::Signal::SIGKILL {
             if let Some(cgroup_path) = self.cgroup_path.lock().await.as_deref() {
                 // Atomic kernel-level SIGKILL, reaching anything a
@@ -2847,6 +2892,7 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
     let cgroup = session.cgroup().await.or(recorded_cgroup);
     let cleanup_store = store.cleanup_store();
     let cleanup_lease_dir = session_dir.clone();
+    let teardown_session = Arc::clone(&session);
     let teardown = |cgroup: Option<PathBuf>, reap_budget_secs: u32| async move {
         // TaskEpilog runs as the job user inside the step cgroup before it is
         // reaped; the extern/allocation step runs no task hooks.
@@ -2866,6 +2912,9 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
         }
         if let Some(pmix) = pmix.as_ref() {
             pmix.stop();
+        }
+        if cgroup.is_none() {
+            teardown_session.kill_leftovers();
         }
         let mut reap = None;
         if let Some(cgroup) = cgroup.as_ref() {
@@ -5581,7 +5630,7 @@ mod tests {
         command.arg("30");
         command.process_group(0);
         let job = RunningJob::managed(command.spawn().expect("spawn managed job"));
-        let session = Stepd::new(job, 86, 1, spur_core::step::STEP_BATCH);
+        let session = Stepd::new(job, 86, 1, 1);
         session
             .adopt_cgroup(Some(cgroup.path().to_path_buf()))
             .await;
@@ -5821,7 +5870,7 @@ mod tests {
             },
             92,
             1,
-            spur_core::step::STEP_BATCH,
+            1,
         )
         .tracking(crate::executor::TrackedProcess::Launcher)
     }
@@ -5850,6 +5899,97 @@ mod tests {
         assert_eq!(tree.count(grandchild, libc::SIGTERM), 0);
         assert_eq!(tree.count(tree.launcher, libc::SIGTERM), 0);
         assert_eq!(tree.count(task, libc::SIGTERM), 1);
+    }
+
+    fn workload_session_over(
+        tree: &crate::task_target::tree::Tree,
+        step_id: spur_core::step::StepId,
+    ) -> Stepd {
+        Stepd::new(
+            RunningJob::Forked {
+                pid: tree.launcher,
+                _pidfd: None,
+                reaped: false,
+            },
+            93,
+            1,
+            step_id,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_explicit_signal_to_the_batch_step_reaches_its_children() {
+        use crate::task_target::tree::{Shape, Tree};
+        let tree = Tree::spawn(Shape::full());
+        let (task, grandchild) = (tree.task(), tree.grandchild());
+        let session = workload_session_over(&tree, spur_core::step::STEP_BATCH);
+
+        session.signal(libc::SIGUSR1).await.expect("signal");
+
+        tree.wait_for(tree.launcher, libc::SIGUSR1, 1);
+        tree.wait_for(task, libc::SIGUSR1, 1);
+        tree.wait_for(grandchild, libc::SIGUSR1, 1);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_signal_to_a_numbered_step_reaches_only_its_task() {
+        use crate::task_target::tree::{Shape, Tree};
+        let tree = Tree::spawn(Shape::full());
+        let (task, grandchild) = (tree.task(), tree.grandchild());
+        let session = workload_session_over(&tree, 1);
+
+        session.signal(libc::SIGUSR1).await.expect("signal");
+
+        tree.wait_for(tree.launcher, libc::SIGUSR1, 1);
+        tree.settle(task);
+        tree.settle(grandchild);
+        assert_eq!(tree.count(task, libc::SIGUSR1), 0);
+        assert_eq!(tree.count(grandchild, libc::SIGUSR1), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stop_still_terms_only_the_batch_script() {
+        use crate::task_target::tree::{Shape, Tree};
+        let tree = Tree::spawn(Shape::full());
+        let (task, grandchild) = (tree.task(), tree.grandchild());
+        let session = workload_session_over(&tree, spur_core::step::STEP_BATCH);
+
+        session.begin_teardown(None).await;
+
+        tree.wait_for(tree.launcher, libc::SIGTERM, 1);
+        tree.settle(task);
+        tree.settle(grandchild);
+        assert_eq!(tree.count(task, libc::SIGTERM), 0);
+        assert_eq!(tree.count(grandchild, libc::SIGTERM), 0);
+    }
+
+    #[tokio::test]
+    async fn a_signal_for_a_task_that_already_exited_is_a_no_op() {
+        use crate::task_target::tree::{Shape, Tree};
+        let straggler = Tree::spawn(Shape::full().without_grandchild());
+        let cgroup = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            cgroup.path().join("cgroup.procs"),
+            format!("{}\n", straggler.launcher),
+        )
+        .expect("seed cgroup.procs");
+        let mut command = tokio::process::Command::new("/bin/true");
+        command.process_group(0);
+        let session = Stepd::new(
+            RunningJob::managed(command.spawn().expect("spawn the task")),
+            94,
+            1,
+            1,
+        );
+        session
+            .adopt_cgroup(Some(cgroup.path().to_path_buf()))
+            .await;
+        wait_until_finished(&session).await;
+
+        session.signal(libc::SIGUSR1).await.expect("signal");
+
+        straggler.settle(straggler.launcher);
+        assert_eq!(straggler.count(straggler.launcher, libc::SIGUSR1), 0);
     }
 
     #[tokio::test]
@@ -5943,6 +6083,149 @@ mod tests {
 
         assert_worker_signaled_but_step_still_running(&mut stand_in).await;
         assert_step_completes_with_the_workers_status(&stand_in).await;
+    }
+
+    /// A step with no cgroup whose task starts a long-lived child and prints its
+    /// pid on a `child` line.
+    struct LeftoverStep {
+        session: Stepd,
+        child: i32,
+        _output: tokio::io::BufReader<tokio::process::ChildStdout>,
+    }
+
+    const CHILD_AND_WAIT: &str = "sleep 300 & echo child $!; wait";
+    const CHILD_AND_EXIT: &str = "sleep 300 & echo child $!";
+    const LAUNCHED_CHILD_AND_WAIT: &str =
+        "sh -c 'sleep 300 & echo child $!; wait' & wait $!; exit $?";
+
+    async fn spawn_leftover_step(
+        script: &str,
+        tracked: crate::executor::TrackedProcess,
+        step_id: spur_core::step::StepId,
+    ) -> LeftoverStep {
+        use tokio::io::AsyncBufReadExt;
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let mut child = command.spawn().expect("spawn the step");
+        let mut output = tokio::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let session = Stepd::new(RunningJob::managed(child), 91, 1, step_id).tracking(tracked);
+        let mut line = String::new();
+        output.read_line(&mut line).await.expect("read child pid");
+        let child = line
+            .trim()
+            .strip_prefix("child ")
+            .and_then(|pid| pid.parse().ok())
+            .expect("the step announces its child");
+        LeftoverStep {
+            session,
+            child,
+            _output: output,
+        }
+    }
+
+    async fn is_gone(pid: i32) -> bool {
+        for _ in 0..400 {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat.rsplit_once(')')?.1.trim_start().chars().next());
+            if matches!(state, None | Some('Z' | 'X')) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    async fn wait_until_finished(session: &Stepd) {
+        loop {
+            session.poll_completion().await.expect("poll");
+            if !session.snapshot().await.active {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn kill_group(pid: i32) {
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+
+    #[tokio::test]
+    async fn a_step_without_a_cgroup_leaves_no_process_behind() {
+        let step =
+            spawn_leftover_step(CHILD_AND_WAIT, crate::executor::TrackedProcess::Workload, 1).await;
+        step.session.begin_teardown(None).await;
+        wait_until_finished(&step.session).await;
+
+        step.session.kill_leftovers();
+
+        assert!(is_gone(step.child).await, "the task's child outlived it");
+    }
+
+    #[tokio::test]
+    async fn a_step_without_a_cgroup_whose_task_ends_on_its_own_leaves_no_process_behind() {
+        let step =
+            spawn_leftover_step(CHILD_AND_EXIT, crate::executor::TrackedProcess::Workload, 1).await;
+        wait_until_finished(&step.session).await;
+
+        step.session.kill_leftovers();
+
+        assert!(is_gone(step.child).await, "the task's child outlived it");
+    }
+
+    #[tokio::test]
+    async fn a_launched_step_without_a_cgroup_leaves_no_process_behind() {
+        let step = spawn_leftover_step(
+            LAUNCHED_CHILD_AND_WAIT,
+            crate::executor::TrackedProcess::Launcher,
+            1,
+        )
+        .await;
+        step.session.begin_teardown(None).await;
+        wait_until_finished(&step.session).await;
+
+        step.session.kill_leftovers();
+
+        assert!(is_gone(step.child).await, "the task's child outlived it");
+    }
+
+    #[tokio::test]
+    async fn teardown_without_a_cgroup_spares_a_sibling_steps_processes() {
+        let step =
+            spawn_leftover_step(CHILD_AND_EXIT, crate::executor::TrackedProcess::Workload, 1).await;
+        let sibling =
+            spawn_leftover_step(CHILD_AND_WAIT, crate::executor::TrackedProcess::Workload, 2).await;
+        let sibling_pid = sibling.session.job.lock().await.pid().expect("pid") as i32;
+        wait_until_finished(&step.session).await;
+
+        step.session.kill_leftovers();
+
+        assert!(is_gone(step.child).await, "the step's own child must go");
+        assert!(
+            !is_gone(sibling.child).await,
+            "a sibling step's child must stay"
+        );
+        assert!(
+            std::path::Path::new(&format!("/proc/{sibling_pid}")).exists(),
+            "a sibling step's task must stay"
+        );
+        kill_group(sibling_pid);
+    }
+
+    #[tokio::test]
+    async fn a_task_still_running_leaves_the_rest_of_its_group_alone() {
+        let step =
+            spawn_leftover_step(CHILD_AND_WAIT, crate::executor::TrackedProcess::Workload, 1).await;
+        let pid = step.session.job.lock().await.pid().expect("pid") as i32;
+
+        step.session.kill_leftovers();
+
+        assert!(!is_gone(step.child).await, "nothing ended yet");
+        kill_group(pid);
     }
 
     #[tokio::test]
