@@ -776,10 +776,12 @@ fn rank_subshell(command: &str, keep_stdin: bool) -> String {
 /// The label `sed` is a process substitution so `$!` is the rank, not the
 /// filter; it ignores the forwarded signals so a stop that reaches it cannot
 /// cut the rank's final lines short, and the wrapper waits for it to drain.
+/// `sed -u` writes each line as it is read: block buffering would hold output
+/// back while the rank runs and lose it when the filter is SIGKILLed.
 fn labelled_rank_launch(indent: &str, command: &str, label: &str, keep_stdin: bool) -> String {
     [
         format!(
-            "exec {{_SPUR_FD}}> >(trap '' {}; exec sed \"s/^/[{label}] /\")",
+            "exec {{_SPUR_FD}}> >(trap '' {}; exec sed -u \"s/^/[{label}] /\")",
             forwarded_signals!()
         ),
         "_SPUR_SEDS+=($!)".to_string(),
@@ -1200,7 +1202,7 @@ mod tests {
     fn multi_task_wrapper_honors_spur_label_env() {
         let script = build_multi_task_wrapper("/tmp/work.sh", 1, None);
         assert!(script.contains("SPUR_LABEL"));
-        assert!(script.contains("sed \"s/^/[$SPUR_PROCID] /\""));
+        assert!(script.contains("sed -u \"s/^/[$SPUR_PROCID] /\""));
     }
 
     #[test]
@@ -1589,7 +1591,7 @@ mod tests {
     #[test]
     fn labeled_single_task_wrapper_applies_sed_prefix() {
         let script = build_single_task_wrapper("/tmp/step.sh", 4, None, true, false);
-        assert!(script.contains("sed \"s/^/[4] /\""));
+        assert!(script.contains("sed -u \"s/^/[4] /\""));
     }
 
     #[test]
@@ -2317,6 +2319,106 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
         rig.signal(rig.pid(), "TERM");
 
         assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        let out = rig.read("out");
+        for rank in 0..2 {
+            for line in 1..=5 {
+                let want = format!("[{rank}] line{line}\n");
+                assert!(out.contains(&want), "missing {want:?} in\n{out}");
+            }
+        }
+    }
+
+    const PRINT_THEN_WAIT_FOR_GO: &str =
+        r#"echo "live$N"; while [ ! -e "$D/go" ]; do sleep 0.02; done; exit 0"#;
+
+    fn wait_for_output(rig: &Rig, wanted: &[String]) {
+        for _ in 0..POLLS {
+            let out = rig.read("out");
+            if wanted.iter().all(|line| out.contains(line.as_str())) {
+                return;
+            }
+            sleep(TICK);
+        }
+        panic!("{wanted:?} never reached the output\n{}", rig.diagnostics());
+    }
+
+    fn assert_labelled_output_is_live(
+        rig: &mut Rig,
+        wrapper: &str,
+        env: &[(&str, &str)],
+        ranks: u32,
+    ) {
+        rig.write_rank("", PRINT_THEN_WAIT_FOR_GO);
+        rig.spawn(wrapper, env);
+        let wanted: Vec<String> = (0..ranks).map(|r| format!("[{r}] live{r}\n")).collect();
+        wait_for_output(rig, &wanted);
+        assert!(rig.alive(), "the ranks are still blocked");
+
+        rig.release();
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+    }
+
+    #[test]
+    fn labelled_output_is_live_while_the_rank_runs() {
+        let mut rig = Rig::new();
+        let wrapper = build_multi_task_wrapper(&rig.rank_path(), 1, None);
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[("SPUR_LABEL", "1")], 1);
+    }
+
+    #[test]
+    fn labelled_output_is_live_for_two_ranks() {
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[("SPUR_LABEL", "1")], 2);
+    }
+
+    #[test]
+    fn labelled_output_is_live_for_the_pmix_wrapper() {
+        let mut rig = Rig::new();
+        let envs = [HashMap::new(), HashMap::new()];
+        let wrapper =
+            build_multi_task_pmix_wrapper(&rig.rank_path(), 2, &envs, None).expect("pmix wrapper");
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[("SPUR_LABEL", "1")], 2);
+    }
+
+    #[test]
+    fn labelled_output_is_live_for_a_single_rank() {
+        let mut rig = Rig::new();
+        let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[], 1);
+    }
+
+    #[test]
+    fn labelled_output_written_before_a_kill_survives() {
+        let mut rig = Rig::new();
+        rig.write_rank(
+            "",
+            r#"for i in 1 2 3 4 5; do echo "line$i"; done; touch "$D/printed.$N"; sleep 600"#,
+        );
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        rig.wait_for("printed.0");
+        rig.wait_for("printed.1");
+        let seds = wait_for_seds(&rig, 2);
+
+        // Give a live filter time to pass the lines on; a buffering one never does.
+        let wanted: Vec<String> = (0..2).map(|r| format!("[{r}] line5\n")).collect();
+        for _ in 0..POLLS {
+            let out = rig.read("out");
+            if wanted.iter().all(|line| out.contains(line.as_str())) {
+                break;
+            }
+            sleep(TICK);
+        }
+
+        for sed in seds {
+            rig.signal(sed, "KILL");
+        }
+        for rank in 0..2 {
+            rig.signal(rig.rank_pid(rank), "KILL");
+        }
+        rig.wait_exit();
+
         let out = rig.read("out");
         for rank in 0..2 {
             for line in 1..=5 {
