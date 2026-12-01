@@ -62,6 +62,7 @@ def spool_cluster(ssh_nodes, remote_bin_dir):
     try:
         cluster.provision()
         cluster.root_agent_preflight()
+        as_root(cluster, f"mkdir -p {SPOOL} && chmod 755 {SPOOL}")
         repair_leftovers(cluster)
         cluster.start(config_overrides={"controller": {"first_job_id": FIRST_JOB_ID}}, agent_as_root=True)
         assert cluster.spurd_agent_user(0) == "root", "the startup pass needs a rootful agent"
