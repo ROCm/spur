@@ -1678,8 +1678,9 @@ SIGSTOP and SIGCONT still reach every process of the step.
   has its own wrapper process as the task. It forwards SIGTERM, SIGINT, SIGHUP,
   SIGQUIT, SIGUSR1 and SIGUSR2 to every rank, waits for all of them, and exits
   with the highest rank status (``128+N`` for a rank killed by signal N), so a
-  failed rank fails the step. These steps keep their grace and kill wait, and
-  labelled output survives a stop. Each rank is signalled once per signal the
+  failed rank fails the step. These steps keep their grace and kill wait.
+  Labelled lines are written as they are produced, so lines printed before the
+  final SIGKILL are kept. Each rank is signalled once per signal the
   wrapper receives, except that a signal arriving as a rank starts can end that
   rank or be lost, and two identical signals sent in quick succession can merge
   into one. A rank without a SIGQUIT handler ends on a forwarded SIGQUIT, as on

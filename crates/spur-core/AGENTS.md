@@ -53,6 +53,8 @@ Shared types for every other crate. General WAL schema rules are in root
   gets each receipt once, including a rank started after it. A signal arriving as a rank
   starts can end that rank or be lost. A rank without a QUIT handler ends on a forwarded
   QUIT, as on INT.
+- Each label filter is `sed -u`, so labelled lines reach the output as they are produced and
+  survive a SIGKILL of the step.
 - The wrapper waits for every rank, drains the label filters, and exits with the highest
   rank status (`128+N` for a rank killed by signal N).
 - An unlabelled single rank and the `mpirun` driver `exec` their program, unless the wrapper

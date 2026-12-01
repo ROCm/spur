@@ -1293,8 +1293,9 @@ full rule.
 - **A step that traps SIGTERM keeps its grace and kill wait.** This now holds
   for steps with several tasks per node, labelled output (``srun -l``) and
   ``--mpi``: the generated wrapper forwards SIGTERM, SIGINT, SIGHUP, SIGQUIT,
-  SIGUSR1 and SIGUSR2 to every rank and waits for all of them, and labelled
-  output survives a stop. A failed rank now fails its step: the step exits with
+  SIGUSR1 and SIGUSR2 to every rank and waits for all of them. Labelled lines are
+  written as they are produced, so lines printed before the final SIGKILL are
+  kept. A failed rank now fails its step: the step exits with
   the highest rank status (``128+N`` for a rank killed by signal N). Each rank is
   signalled once per signal the wrapper receives, except that a signal arriving as
   a rank starts can end that rank or be lost. A rank without a SIGQUIT handler
