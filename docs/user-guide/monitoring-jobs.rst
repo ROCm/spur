@@ -1638,7 +1638,9 @@ SIGSTOP and SIGCONT still reach every process of the step.
   a time limit or ``scancel``, and is killed with SIGKILL as soon as its task
   exits (at the latest at the end of the kill wait). On an agent not running as
   root a batch script with no trap dies at the SIGTERM, so its direct program is
-  killed right away. The simplest fix is to
+  killed when the job's teardown on that node runs: at once if no ``srun`` step
+  is still running there, otherwise once those steps have ended (at the latest
+  the kill wait plus 5 seconds). The simplest fix is to
   start it with ``srun``. Otherwise run it in the background and forward the
   signal from a ``trap``; bash runs a trap only after a foreground command
   returns, so ``trap`` before a foreground program forwards nothing:
@@ -1654,18 +1656,22 @@ SIGSTOP and SIGCONT still reach every process of the step.
   With ``exec prog`` instead, the program must handle SIGTERM itself on agents
   running as root and in containers, where it is PID 1 and ignores a signal it
   has no handler for.
-- A rank's own children are not signalled either, and are killed with SIGKILL as
-  soon as the rank exits. Have the rank start them in the background and forward
+- A rank's own children are not signalled either, and are killed with SIGKILL
+  when the step's task exits: the rank itself, or the wrapper of a multi-rank or
+  labelled step once its last rank has exited. Have the rank start them in the background and forward
   the signal as above, or ``exec`` its program.
 - In an interactive step (``srun --pty``) the task is the shell, which ignores
   SIGTERM, and a program run from it gets no SIGTERM on a stop, only the SIGKILL
-  when the shell exits or the kill wait ends.
+  when the shell exits or the kill wait ends. On a node without cgroup
+  enforcement it gets neither: it runs in its own job-control process group, so
+  it can outlive the job.
 - On a node without cgroup enforcement (``cgroup.enabled = false``, or an agent
   not running as root without a delegated cgroup), the end of a step's task
-  kills with SIGKILL what is left in the task's process group, so a program the script ran
-  does not outlive the job. A process that left that group, by ``setsid`` or
-  ``setpgid`` for example, can still outlive the job and keep running beside a
-  newly placed one.
+  kills with SIGKILL what is left in the task's process group, so a program the
+  script ran does not outlive the job. A process that left that group, by
+  ``setsid`` or ``setpgid`` for example, or one forked into the group only after
+  every process that was in it at the task's exit had ended, can still outlive
+  the job and keep running beside a newly placed one.
 - The ``srun`` client inside a batch script is not signalled by a job stop, so a
   foreground ``srun`` keeps waiting and its step keeps its kill wait.
 - A step with several tasks per node, labelled output (``srun -l``) or ``--mpi``
@@ -1686,8 +1692,14 @@ SIGSTOP and SIGCONT still reach every process of the step.
 - ``scancel -s`` with a signal is a signal, not a stop: it goes to every step's
   supervisor on the job's nodes, with no kill wait and no waiting for steps. A
   step's supervisor applies the rule above, but the batch step's reaches every
-  process of the batch step, the script and the programs it started, so a script
-  that does not trap the signal can be ended by it.
+  process of the batch step, the script and the programs it started. A script
+  with no trap for the signal can be ended by it, except where the script is
+  PID 1 (agents running as root, and containers), which ignores a signal it does
+  not trap: there the programs it started are ended, not the script. A
+  ``scancel -s TERM`` or ``-s KILL`` is treated as ending the job: if the job's
+  supervisor is still running 3 seconds after the signal, the agent kills it 30
+  seconds after the signal (later while it is still tearing the job down) and
+  frees the job's resources.
 
 .. _kill-wait-steps-caveat:
 

@@ -153,7 +153,6 @@ The supervisor's teardown order after the workload exits:
      until the hold ends. The agent does not settle a live supervisor with no epilog outcome
      (`StepdStore::is_tearing_down`), exit recorded or not; `owners_last` only orders
      `Shutdown`s (numbered steps first, owners last).
-   - The settle rule is stated only here; `crates/spurd/AGENTS.md` links to it.
    - The bound runs from the first `Shutdown`: its `kill_wait_secs` +
      `SIBLING_KILL_MARGIN_SECS` (5 s, `spur_core::config`), else `cleanup_timeout_secs`. On
      expiry it logs the leaves and tears down over them.
@@ -170,9 +169,12 @@ The supervisor's teardown order after the workload exits:
 4. Run `TaskEpilog` as the job user inside the still-live step cgroup.
 5. Stop the PMIx server. A step with no cgroup SIGKILLs what its workload left in its own
    process group (`Stepd::kill_leftovers`; the group is pinned when the leader exits, by
-   `Stepd::capture_leftovers` in `poll_completion`, and only while a pinned member still holds
-   the group id, so a reused id is never signalled). Processes that left the group stay. A
-   step with a cgroup reaps it instead, then the container rootfs is removed.
+   `Stepd::capture_leftovers` in `poll_completion`, and signalled only while a pinned member
+   still holds the group). Processes that left the group, and ones forked into it after every
+   captured member had ended, stay. A SIGKILL through `Stepd::signal` on a step with no
+   cgroup also calls `kill_leftovers`, since delivery finds no pid once the leader is
+   reaped. A step with a cgroup reaps it instead. A step with a container rootfs then
+   removes it.
    The lifetime-owning step also removes the job spool; a step's spool
    outlives it so the agent can still read its output.
 6. For the step owning the job's lifetime only: node epilog (`[hooks] epilog`,

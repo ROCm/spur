@@ -46,7 +46,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
     is already reaped makes it a no-op.
   - Explicit signals (`StepdRequest::SignalAllocation`, `scancel -s`) to a lifetime owner
     (`owns_job_lifetime`: the batch and extern steps) take the whole-workload path whatever
-    the signal: on a root agent the batch script is PID 1 and would drop a task-only TERM.
+    the signal: on a root agent the batch script is PID 1 and drops a TERM it does not
+    trap, but its children still get a whole-workload one (a task-only TERM reaches nothing).
     Task-only delivery applies to numbered steps for every routed signal, and to the batch
     step's stop SIGTERM (`begin_teardown`).
   - KILL/STOP/CONT, the fallback path, and callers without a supervisor (the agent's

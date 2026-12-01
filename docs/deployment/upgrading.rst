@@ -1260,9 +1260,13 @@ full rule.
 
 - **A program the batch script runs directly gets no SIGTERM.** On a time
   limit or ``scancel`` it is killed with SIGKILL as soon as its task exits (at the
-  latest at the end of the kill wait), and so are a rank's own children. On an
+  latest at the end of the kill wait), and so are a rank's own children, when the
+  step's task exits (for a multi-rank or labelled step, its wrapper, once the last
+  rank has exited). On an
   agent not running as root a batch script with no trap dies at the SIGTERM, so its
-  direct program is killed right away. Launch it with ``srun``, or run it in the background and forward the
+  direct program is killed when the job's teardown on that node runs: at once if no
+  ``srun`` step is still running there, otherwise once those steps have ended (at
+  the latest the kill wait plus 5 seconds). Launch it with ``srun``, or run it in the background and forward the
   signal from a ``trap`` followed by ``wait`` (bash runs a trap only after a
   foreground command returns, so a ``trap`` before a foreground program forwards
   nothing); the working pattern is in
@@ -1272,12 +1276,14 @@ full rule.
   foreground ``srun`` keeps waiting and its step keeps its kill wait.
 - **In an interactive step (``srun --pty``), a program run from the shell gets
   no SIGTERM on a stop**, only the SIGKILL: the task is the shell, which ignores
-  SIGTERM.
+  SIGTERM. Without cgroup enforcement it gets neither, because it runs in its own
+  job-control process group, and it can outlive the job.
 - **Without cgroup enforcement, a step's leftover processes are killed when its
   task ends.** On a node with cgroups disabled, or an agent not running as root
   without a delegated cgroup, the step's process group is killed with SIGKILL when its task
-  ends. A process that left the group (``setsid``, ``setpgid``) can still outlive
-  the job.
+  ends. A process that left the group (``setsid``, ``setpgid``), or was forked into
+  it only after every process that was in it at the task's exit had ended, can
+  still outlive the job.
 - **On agents running as root, and in container jobs on any agent, a batch
   script with no ``trap`` ignores SIGTERM** and carries on with its next command
   until it ends or the SIGKILL arrives. The script is PID 1 of its PID namespace, so a
@@ -1350,7 +1356,12 @@ Known limits that remain, all on the kill-wait and grace paths:
 - ``scancel -s`` with a signal is a signal, not a stop: it goes to every step's
   supervisor on the job's nodes, with no kill wait and no waiting for steps. A
   numbered step's supervisor signals its task only; the batch step's signals every
-  process of the batch step.
+  process of the batch step. Where the batch script is PID 1 (agents running as
+  root, containers) it ignores a signal it does not trap and only the programs it
+  started are ended. ``scancel -s TERM`` and ``-s KILL`` are treated as ending
+  the job: if the job's supervisor is still running 3 seconds after the signal,
+  the agent kills it 30 seconds after the signal (later while it is still tearing
+  the job down) and frees the job's resources.
 
 Preemption handoff
 ~~~~~~~~~~~~~~~~~~
