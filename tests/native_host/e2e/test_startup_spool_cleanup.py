@@ -914,6 +914,7 @@ check(libc.unshare(0x20000))
 check(libc.mount(None, b'/', None, (1 << 14) | (1 << 18), None))
 check(libc.mount(source.encode(), alias.encode(), None, 4096, None))
 check(libc.mount(b'tmpfs', jail.encode(), b'tmpfs', 0, None))
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 parent = os.getpid()
 child = os.fork() if full == 'True' else 0
 if full == 'True' and child == 0:
