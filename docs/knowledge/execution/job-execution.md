@@ -331,7 +331,9 @@ surviving workloads:
   and by inode (for holders on the spool's filesystem), so hardlinks and bind
   mounts are recognised; targets on recognised network and FUSE filesystems
   are not stat-ed.
-  A process that is exiting mid-scan is skipped. Reading other processes needs
+  A process that is exiting mid-scan is skipped. Only `stat` reads treat `ESRCH`
+  as disappearance; errors inspecting a task whose final `stat` is live retain
+  the inventory. Reading other processes needs
   `CAP_SYS_PTRACE`. The inventory is read once, before any job's lifecycle lock
   is taken, so a read blocked on a hung process strands no lock.
 

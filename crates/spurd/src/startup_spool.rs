@@ -695,10 +695,8 @@ fn inspect_processes(
             continue;
         }
         let path = entry.path();
-        let before = match fs::read(path.join("stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(before) = read_process_stat(&path)? else {
+            continue;
         };
         // A process in another mount namespace is judged by its own mount table; an unreadable one is doubt.
         let mounts = match mount_namespace(&path) {
@@ -722,18 +720,19 @@ fn inspect_processes(
             };
             inspect_process(&path, paths.supervisor_uid, candidates, &holders, inventory)
         });
-        match fs::read(path.join("stat")) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-            Ok(after) if process_identity(&before)? != process_identity(&after)? => {
-                return Err(io::Error::other(
-                    "process identity changed during spool inventory",
-                ));
-            }
-            // An exiting process loses its files piecemeal; it no longer holds anything.
-            Ok(after) if result.is_err() && matches!(process_state(&after)?, b"Z" | b"X") => {}
-            Ok(_) => result?,
+        let Some(after) = read_process_stat(&path)? else {
+            continue;
+        };
+        if process_identity(&before)? != process_identity(&after)? {
+            return Err(io::Error::other(
+                "process identity changed during spool inventory",
+            ));
         }
+        // An exiting process loses its files piecemeal; it no longer holds anything.
+        if result.is_err() && matches!(process_state(&after)?, b"Z" | b"X") {
+            continue;
+        }
+        result?;
     }
     protect_bound_rootfs(candidates, &host, &namespaces, &mut inventory.protected);
     Ok(())
@@ -770,6 +769,20 @@ fn protect_bound_rootfs(
         if bound {
             protected.insert(candidate.spool.job_id);
         }
+    }
+}
+
+fn read_process_stat(process: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(process.join("stat")) {
+        Ok(stat) => Ok(Some(stat)),
+        // procfs reports ESRCH when a task exits after its stat file was opened.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
