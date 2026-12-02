@@ -1279,6 +1279,24 @@ class SpurCluster:
             pid = node.exec(cmd).strip()
             logger.info("spurauthd started on %s (pid %s)", name, pid)
 
+    def job_node_indices(self, job_id: int) -> list[int]:
+        """Indices into ``self.nodes`` of the nodes the job is allocated, from its NodeList.
+
+        Empty while the job has no allocation yet. Raises if the controller names a node
+        the cluster does not know, rather than guessing.
+        """
+        show = self.scontrol("show", "job", str(job_id))
+        # Anchored: ReqNodeList=/ExcNodeList= also contain "NodeList=".
+        match = re.search(r"(?<![A-Za-z])NodeList=(\S+)", show)
+        if not match or match.group(1) == "(null)":
+            return []
+        indices = []
+        for name in expand_nodelist(match.group(1)):
+            if name not in self.node_names:
+                raise RuntimeError(f"job {job_id} NodeList names {name!r}, not one of {self.node_names}")
+            indices.append(self.node_names.index(name))
+        return sorted(indices)
+
     def debug_job(self, job_id: int) -> str:
         """Collect diagnostic info for a failed job."""
         lines = [f"=== DEBUG job {job_id} ==="]
@@ -2192,6 +2210,28 @@ for v in SPUR_CPUS_ON_NODE SPUR_CPUS_PER_GPU SLURM_CPUS_PER_GPU SPUR_MEM_PER_GPU
 done
 echo RESOURCE_PROBE_OK
 """
+
+
+def expand_nodelist(nodelist: str) -> list[str]:
+    """Expand a compressed hostlist such as ``node[1-3,5]`` into node names.
+
+    Commas inside brackets separate ranges; only top-level commas separate entries.
+    """
+    names: list[str] = []
+    for part in re.split(r",(?![^\[]*\])", nodelist):
+        part = part.strip()
+        match = re.match(r"^(.*)\[([^\]]+)\](.*)$", part)
+        if not match:
+            if part:
+                names.append(part)
+            continue
+        prefix, ranges, suffix = match.groups()
+        for token in ranges.split(","):
+            lo, _, hi = token.strip().partition("-")
+            width = len(lo)
+            for n in range(int(lo), int(hi or lo) + 1):
+                names.append(f"{prefix}{str(n).zfill(width)}{suffix}")
+    return names
 
 
 def key_values(output: str) -> dict[str, str]:
