@@ -555,8 +555,9 @@ pub enum WalOperation {
         run_attempt: u32,
         at: Option<chrono::DateTime<chrono::Utc>>,
     },
-    /// Upsert the Kubernetes cluster that belongs to a cluster job. Last write wins, so replay
-    /// is idempotent.
+    /// Upsert the Kubernetes cluster that belongs to a cluster job. Only a `Provisioning` set
+    /// creates a record, and a record in `Down` accepts only another `Down` set; every other set
+    /// is dropped. Replay is idempotent.
     K8sJobClusterSet {
         job_id: JobId,
         name: String,

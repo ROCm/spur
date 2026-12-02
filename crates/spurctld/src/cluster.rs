@@ -5902,6 +5902,19 @@ impl ClusterManager {
         Ok(())
     }
 
+    /// The persisted state of one cluster, or `None` if no such cluster exists.
+    pub fn k8s_cluster_state(
+        &self,
+        key: crate::cluster_k8s::ClusterKey,
+    ) -> Option<spur_core::k0s::K0sClusterState> {
+        match key {
+            crate::cluster_k8s::ClusterKey::Legacy => Some(self.k0s_state()),
+            crate::cluster_k8s::ClusterKey::Job(job_id) => {
+                self.k8s_job_cluster(job_id).map(|c| c.state)
+            }
+        }
+    }
+
     /// One view per k0s cluster this controller manages: the legacy cluster, then each job
     /// cluster by ascending job id.
     pub fn k8s_cluster_views(&self) -> Vec<crate::cluster_k8s::ClusterView> {
@@ -6282,6 +6295,16 @@ impl ClusterManager {
         let Some(node) = self.get_node(name) else {
             anyhow::bail!("node '{}' not found", name);
         };
+        // The systemd-owned k0s outlives the node record, so deleting it would leave k0s running on
+        // a node that re-registers as schedulable.
+        if let Some(job_id) = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some()) {
+            anyhow::bail!(
+                "node '{}' belongs to the Kubernetes cluster of job {}; it is released once the \
+                 cluster's k0s stop is confirmed on it",
+                name,
+                job_id
+            );
+        }
         if !force && self.node_has_running_jobs(name) {
             anyhow::bail!(
                 "node '{}' has running jobs; use --force to evict them",
@@ -11269,7 +11292,10 @@ impl ClusterManager {
                         reset_requested: *reset_requested,
                     },
                 };
-                self.k8s_job_clusters.write().insert(*job_id, cluster);
+                let mut clusters = self.k8s_job_clusters.write();
+                if let Some(next) = next_job_cluster(clusters.get(job_id), cluster) {
+                    clusters.insert(*job_id, next);
+                }
             }
             WalOperation::K8sJobClusterRemove { job_id } => {
                 self.k8s_job_clusters.write().remove(job_id);
@@ -13697,6 +13723,23 @@ fn extract_license_requirements(spec: &JobSpec) -> HashMap<String, u64> {
         }
     }
     licenses
+}
+
+/// What a `K8sJobClusterSet` leaves in the table. `Down` is final, so a late write from a tick that
+/// began before teardown cannot revive the cluster, and only a `Provisioning` set creates a record,
+/// so a removed record is not resurrected. `None` leaves the table as it is.
+fn next_job_cluster(
+    existing: Option<&K8sJobCluster>,
+    incoming: K8sJobCluster,
+) -> Option<K8sJobCluster> {
+    use spur_core::k0s::K0sPhase;
+    match existing {
+        Some(current) if current.state.phase == K0sPhase::Down => {
+            (incoming.state.phase == K0sPhase::Down).then_some(incoming)
+        }
+        Some(_) => Some(incoming),
+        None => (incoming.state.phase == K0sPhase::Provisioning).then_some(incoming),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -37225,6 +37268,14 @@ state = "UP"
         assert!(cm.k8s_cluster_nodes(ClusterKey::Job(7)).is_empty());
     }
 
+    /// A record is created as Provisioning, then moved to the phase the test wants.
+    fn create_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
+        let mut created = record.clone();
+        created.state.phase = spur_core::k0s::K0sPhase::Provisioning;
+        cm.set_k8s_job_cluster(&created).unwrap();
+        cm.set_k8s_job_cluster(record).unwrap();
+    }
+
     fn job_cluster(job_id: JobId, name: &str, phase: spur_core::k0s::K0sPhase) -> K8sJobCluster {
         K8sJobCluster {
             job_id,
@@ -37307,8 +37358,7 @@ state = "UP"
 
         let dir2 = TempDir::new().unwrap();
         let cm2 = test_cluster(&dir2).await;
-        cm2.set_k8s_job_cluster(&job_cluster(3, "stale", K0sPhase::Ready))
-            .unwrap();
+        create_job_cluster(&cm2, &job_cluster(3, "stale", K0sPhase::Ready));
         wait_for("stale record applied", || cm2.k8s_job_cluster(3).is_some());
         cm2.restore_from_snapshot(&old_release).unwrap();
 
@@ -37330,9 +37380,8 @@ state = "UP"
             pod_cidr: "10.42.1.0/24".to_string(),
             cluster_job: Some(7),
         });
-        cm.set_k8s_job_cluster(&cluster).unwrap();
-        cm.set_k8s_job_cluster(&job_cluster(2, "earlier", K0sPhase::Down))
-            .unwrap();
+        create_job_cluster(&cm, &cluster);
+        create_job_cluster(&cm, &job_cluster(2, "earlier", K0sPhase::Down));
         wait_for("job clusters applied", || cm.k8s_job_clusters().len() == 2);
 
         let data = cm.snapshot_state().unwrap();
@@ -37393,10 +37442,8 @@ state = "UP"
         use spur_core::k0s::K0sPhase;
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        cm.set_k8s_job_cluster(&job_cluster(9, "nine", K0sPhase::Ready))
-            .unwrap();
-        cm.set_k8s_job_cluster(&job_cluster(4, "four", K0sPhase::Provisioning))
-            .unwrap();
+        create_job_cluster(&cm, &job_cluster(9, "nine", K0sPhase::Ready));
+        create_job_cluster(&cm, &job_cluster(4, "four", K0sPhase::Provisioning));
         wait_for("both applied", || cm.k8s_job_clusters().len() == 2);
 
         let views = cm.k8s_cluster_views();
