@@ -1607,11 +1607,16 @@ impl ClusterManager {
 
         // After normalization, so the control-plane count is checked against the nodes the
         // job really gets. The guard spans the name check through the JobSubmit propose so
-        // two submits cannot both claim one cluster name; ordinary jobs never take it.
-        let _k8s_name_guard = spec
-            .k8s
-            .is_some()
-            .then(|| self.k8s_cluster_name_lock.lock());
+        // two submits cannot both claim one cluster name; ordinary jobs never take it. It is
+        // try-locked because a waiter would park a runtime worker the holder's propose needs.
+        let _k8s_name_guard = match spec.k8s {
+            Some(_) => Some(self.k8s_cluster_name_lock.try_lock().ok_or_else(|| {
+                SubmitError::unavailable(
+                    "another Kubernetes cluster job submission is in progress; retry shortly",
+                )
+            })?),
+            None => None,
+        };
         if let Some(k8s) = spec.k8s.as_ref() {
             crate::k8s_submit::k8s_submit_ruling(&spec, self.live_k8s_cluster_job(&k8s.name))
                 .map_err(|denied| SubmitError::invalid(denied.message()))?;
@@ -16345,6 +16350,31 @@ state = "UP"
         spec.num_nodes = 0;
         let id = cm.submit_job(spec).unwrap().job_id;
         assert_eq!(cm.get_job(id).unwrap().spec.num_nodes, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_is_refused_while_another_cluster_submit_is_in_flight() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let guard = cm.k8s_cluster_name_lock.try_lock().expect("lock is free");
+
+        let err = cm.submit_job(k8s_cluster_spec("a", "dev")).unwrap_err();
+        let SubmitError::Unavailable(msg) = &err else {
+            panic!("expected Unavailable, got {err:?}");
+        };
+        assert!(
+            msg.contains("in progress") && msg.contains("retry"),
+            "got: {msg}"
+        );
+        assert_eq!(cm.live_k8s_cluster_job("dev"), None);
+
+        cm.submit_job(basic_spec("plain"))
+            .expect("an ordinary job never takes the lock");
+
+        drop(guard);
+        cm.submit_job(k8s_cluster_spec("a", "dev"))
+            .expect("the cluster job submits once the lock is free");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
