@@ -1091,11 +1091,16 @@ async fn spool_holders_use_their_task_mount_namespace() {
         fs::create_dir(&aliases).unwrap();
         fs::create_dir_all(proc_root.join("self/ns")).unwrap();
         symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
-        let local_mount = "10 0 0:1 / / rw - ext4 none rw\n";
+        let local_mount = fixture_namespace_root_mount();
+        let local_id = TaskRoot::open_path(Path::new("/"))
+            .unwrap()
+            .identity
+            .mount_id;
+        let remote_id = local_id + 1;
         fs::write(
             proc_root.join("self/mountinfo"),
             format!(
-                "{local_mount}36 10 0:50 / {} rw - nfs4 server:/export rw\n",
+                "{local_mount}{remote_id} {local_id} 0:50 / {} rw - nfs4 server:/export rw\n",
                 aliases.display()
             ),
         )
@@ -1108,13 +1113,14 @@ async fn spool_holders_use_their_task_mount_namespace() {
             symlink(format!("mnt:[{pid}]"), process.join("ns/mnt")).unwrap();
             let mounts = if remote {
                 format!(
-                    "{local_mount}36 10 0:50 / {} rw - nfs4 server:/export rw\n",
+                    "{local_mount}{remote_id} {local_id} 0:50 / {} rw - nfs4 server:/export rw\n",
                     aliases.display()
                 )
             } else {
                 local_mount.to_owned()
             };
-            fs::write(process.join("mountinfo"), mounts).unwrap();
+            fs::write(process.join("mountinfo"), &mounts).unwrap();
+            fixture_complete_namespace_view(&fixture, pid + 1000, &format!("mnt:[{pid}]"), &mounts);
             if holder != "fd/9" {
                 fs::remove_file(process.join(holder)).unwrap();
             }
@@ -1123,7 +1129,7 @@ async fn spool_holders_use_their_task_mount_namespace() {
                 fs::create_dir(process.join("fdinfo")).unwrap();
                 fs::write(
                     process.join("fdinfo/9"),
-                    format!("mnt_id:\t{}\n", if remote { 36 } else { 10 }),
+                    format!("mnt_id:\t{}\n", if remote { remote_id } else { local_id }),
                 )
                 .unwrap();
             }
@@ -1191,14 +1197,14 @@ async fn exported_spool_subtrees_are_retained_without_process_holders() {
             let proc_root = fixture.paths().proc_root;
             fs::create_dir_all(proc_root.join("self/ns")).unwrap();
             symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
-            let inherited = "10 0 0:1 / / rw - ext4 none rw\n";
+            let inherited = fixture_namespace_root_mount();
             let exports = format!(
                 "{inherited}11 10 0:1 {} {} rw - ext4 none rw\n",
                 source.display(),
                 destination.display()
             );
             if foreign {
-                fs::write(proc_root.join("self/mountinfo"), inherited).unwrap();
+                fs::write(proc_root.join("self/mountinfo"), &inherited).unwrap();
                 let process = fixture.process(100, &["idle"], b"");
                 fs::create_dir(process.join("ns")).unwrap();
                 symlink("mnt:[100]", process.join("ns/mnt")).unwrap();
@@ -1231,7 +1237,7 @@ async fn spool_parent_aliases_preserve_spools_without_pinning_inherited_ancestor
             let proc_root = fixture.paths().proc_root;
             fs::create_dir_all(proc_root.join("self/ns")).unwrap();
             symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
-            let inherited = "10 0 0:1 / / rw - ext4 none rw\n";
+            let inherited = fixture_namespace_root_mount();
             let mounts = if exported {
                 format!(
                     "{inherited}11 10 0:1 {} /export rw - ext4 none rw\n",
@@ -1241,7 +1247,7 @@ async fn spool_parent_aliases_preserve_spools_without_pinning_inherited_ancestor
                 inherited.to_owned()
             };
             if foreign {
-                fs::write(proc_root.join("self/mountinfo"), inherited).unwrap();
+                fs::write(proc_root.join("self/mountinfo"), &inherited).unwrap();
                 let process = fixture.process(100, &["idle"], b"");
                 fs::create_dir(process.join("ns")).unwrap();
                 symlink("mnt:[100]", process.join("ns/mnt")).unwrap();
@@ -1289,4 +1295,160 @@ async fn an_unreadable_foreign_mount_table_retains_spools_unless_the_task_is_exi
         assert_eq!(summary.deleted, if exiting { 1 } else { 0 });
         assert_eq!(fixture.exists(1), !exiting);
     }
+}
+
+fn fixture_namespace_root_mount() -> String {
+    let root = TaskRoot::open_path(Path::new("/")).unwrap();
+    format!("{} 0 0:1 / / rw - ext4 none rw\n", root.identity.mount_id)
+}
+
+fn fixture_complete_namespace_view(
+    fixture: &SpoolFixture,
+    pid: u32,
+    namespace: &str,
+    mounts: &str,
+) {
+    let process = fixture.process(pid, &["idle"], b"");
+    fs::create_dir(process.join("ns")).unwrap();
+    symlink(namespace, process.join("ns/mnt")).unwrap();
+    fs::write(process.join("mountinfo"), mounts).unwrap();
+}
+
+#[tokio::test]
+async fn spool_cleanup_requires_a_complete_view_of_each_foreign_namespace() {
+    for full_view in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[1, 2]);
+        let source = fixture.root.join("job1/exported");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("data"), "preserved").unwrap();
+        let jail = fixture.directory.path().join("jail");
+        fs::create_dir(&jail).unwrap();
+        let proc_root = fixture.paths().proc_root;
+        fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+        symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
+        let inherited = fixture_namespace_root_mount();
+        fs::write(proc_root.join("self/mountinfo"), &inherited).unwrap();
+        let process = fixture.process(100, &["idle"], b"");
+        fs::create_dir(process.join("ns")).unwrap();
+        symlink("mnt:[100]", process.join("ns/mnt")).unwrap();
+        fs::remove_file(process.join("root")).unwrap();
+        symlink(jail, process.join("root")).unwrap();
+        fs::write(
+            process.join("mountinfo"),
+            "20 0 0:9 / / rw - tmpfs none rw\n",
+        )
+        .unwrap();
+        if full_view {
+            fixture_complete_namespace_view(
+                &fixture,
+                101,
+                "mnt:[100]",
+                &format!(
+                    "{inherited}21 0 0:1 {} /export rw - ext4 none rw\n",
+                    source.display()
+                ),
+            );
+        }
+
+        let summary = fixture.run().await;
+
+        assert_eq!(summary.retained, if full_view { 1 } else { 2 });
+        assert_eq!(summary.deleted, if full_view { 1 } else { 0 });
+        assert!(fixture.exists(1));
+        assert_eq!(fixture.exists(2), !full_view);
+        assert_eq!(
+            fs::read_to_string(source.join("data")).unwrap(),
+            "preserved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn spool_cleanup_retains_foreign_roots_missing_from_the_mount_table() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1, 2]);
+    let proc_root = fixture.paths().proc_root;
+    fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+    symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
+    fs::write(
+        proc_root.join("self/mountinfo"),
+        fixture_namespace_root_mount(),
+    )
+    .unwrap();
+    let absent_root_id = TaskRoot::open_path(Path::new("/"))
+        .unwrap()
+        .identity
+        .mount_id
+        + 1;
+    fixture_complete_namespace_view(
+        &fixture,
+        100,
+        "mnt:[100]",
+        &format!("{absent_root_id} 0 0:1 / / rw - ext4 none rw\n"),
+    );
+
+    let summary = fixture.run().await;
+
+    assert_eq!(summary.retained, 2);
+    assert_eq!(summary.deleted, 0);
+    assert!(fixture.exists(1));
+    assert!(fixture.exists(2));
+}
+
+#[tokio::test]
+async fn spool_cleanup_requires_roots_for_userspace_tasks() {
+    for kernel_thread in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[1]);
+        let process = fixture.process(100, &[], b"");
+        fs::remove_file(process.join("root")).unwrap();
+        if kernel_thread {
+            let mut fields = vec!["0".to_owned(); 20];
+            fields[0] = "S".to_owned();
+            fields[6] = (1u32 << 21).to_string();
+            fields[19] = "1234".to_owned();
+            fs::write(
+                process.join("stat"),
+                format!("100 (process) {}", fields.join(" ")),
+            )
+            .unwrap();
+        }
+
+        let summary = fixture.run().await;
+
+        assert_eq!(summary.retained, if kernel_thread { 0 } else { 1 });
+        assert_eq!(summary.deleted, if kernel_thread { 1 } else { 0 });
+        assert_eq!(fixture.exists(1), !kernel_thread);
+    }
+}
+
+#[test]
+fn task_root_identity_distinguishes_chroots_and_replacements() {
+    let directory = tempfile::tempdir().unwrap();
+    let task = directory.path().join("task");
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    for path in [&task, &first, &second] {
+        fs::create_dir(path).unwrap();
+    }
+    symlink(&first, task.join("root")).unwrap();
+    let before = TaskRoot::open_task(&task, false).unwrap().unwrap();
+    let table_path = directory.path().join("mountinfo");
+    fs::write(
+        &table_path,
+        format!("{} 0 0:1 / / rw - ext4 none rw\n", before.identity.mount_id),
+    )
+    .unwrap();
+    let table = MountTable::read(&table_path).unwrap();
+    assert!(!before.is_namespace_root(&table));
+    fs::remove_file(task.join("root")).unwrap();
+    symlink(&second, task.join("root")).unwrap();
+    let after = TaskRoot::open_task(&task, false).unwrap().unwrap();
+    assert!(before.view_identity() != after.view_identity());
+    assert!(before.identity.mount_id == after.identity.mount_id);
+    assert!(before.identity.inode != after.identity.inode);
 }
