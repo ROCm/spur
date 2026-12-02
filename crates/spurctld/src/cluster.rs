@@ -702,6 +702,8 @@ pub struct ClusterManager {
     /// Per-node locks serializing (re-)registration, so unrelated nodes don't block each other
     /// while a same-name racer can't act on a stale label diff (see `register_node`).
     node_registration_locks: parking_lot::Mutex<HashMap<String, Arc<parking_lot::Mutex<()>>>>,
+    /// Leader-local; serializes cluster-job name checks against their `JobSubmit` propose.
+    k8s_cluster_name_lock: parking_lot::Mutex<()>,
     /// Nodes `k8s remove-nodes` is taking out right now, counted so overlapping calls for one
     /// node keep it marked until the last finishes. Leader-local, like the handler that sets it.
     k0s_removals: parking_lot::Mutex<HashMap<String, usize>>,
@@ -1291,6 +1293,7 @@ impl ClusterManager {
             k0s_role_counts: K0sRoleCounts::default(),
             k0s_phase_accounting: parking_lot::Mutex::new(()),
             node_registration_locks: parking_lot::Mutex::new(HashMap::new()),
+            k8s_cluster_name_lock: parking_lot::Mutex::new(()),
             k0s_removals: parking_lot::Mutex::new(HashMap::new()),
             liveness_breaker_tripped: AtomicBool::new(false),
             silent_answering_nodes: AtomicU64::new(0),
@@ -1596,18 +1599,23 @@ impl ClusterManager {
         )?;
         self.validate_partition(&spec, &partitions)?;
 
-        // Before node-count normalization, so the control-plane count is checked
-        // against the nodes the user asked for.
-        if let Some(k8s) = spec.k8s.as_ref() {
-            crate::k8s_submit::k8s_submit_ruling(&spec, self.live_k8s_cluster_job(&k8s.name))
-                .map_err(|denied| SubmitError::invalid(denied.message()))?;
-        }
-
         // Fewer tasks than nodes cannot use the surplus nodes; cap at the task
         // count so reported node/GPU counts match the allocation (unless a
         // per-node layout is pinned).
         let requested_nodes = spec.num_nodes.max(1);
         spec.num_nodes = spec.effective_num_nodes();
+
+        // After normalization, so the control-plane count is checked against the nodes the
+        // job really gets. The guard spans the name check through the JobSubmit propose so
+        // two submits cannot both claim one cluster name; ordinary jobs never take it.
+        let _k8s_name_guard = spec
+            .k8s
+            .is_some()
+            .then(|| self.k8s_cluster_name_lock.lock());
+        if let Some(k8s) = spec.k8s.as_ref() {
+            crate::k8s_submit::k8s_submit_ruling(&spec, self.live_k8s_cluster_job(&k8s.name))
+                .map_err(|denied| SubmitError::invalid(denied.message()))?;
+        }
 
         let mut warnings = Vec::new();
         if spec.num_nodes < requested_nodes {
@@ -16277,6 +16285,27 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_k8s_cluster_job_counts_requeued_and_preempted_and_picks_lowest_id() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let first = submit_and_wait(&cm, k8s_cluster_spec("a", "dev"));
+        for state in [JobState::Requeued, JobState::Preempted] {
+            cm.jobs.write().get_mut(&first).unwrap().state = state;
+            assert_eq!(cm.live_k8s_cluster_job("dev"), Some(first), "{state:?}");
+        }
+
+        let later = first + 10;
+        cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: later,
+            spec: Box::new(k8s_cluster_spec("b", "dev")),
+        });
+        assert_eq!(cm.live_k8s_cluster_job("dev"), Some(first));
+        cm.jobs.write().get_mut(&first).unwrap().state = JobState::Completed;
+        assert_eq!(cm.live_k8s_cluster_job("dev"), Some(later));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_rejected_when_not_exclusive() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
@@ -16289,6 +16318,33 @@ state = "UP"
         };
         assert!(msg.contains("--exclusive"), "got: {msg}");
         assert_eq!(cm.live_k8s_cluster_job("dev"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_rejected_when_tasks_reduce_nodes_below_control_plane() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let mut spec = k8s_cluster_spec("a", "dev");
+        spec.num_nodes = 3;
+        spec.num_tasks = 1;
+        spec.k8s.as_mut().unwrap().control_plane = 3;
+        let err = cm.submit_job(spec).unwrap_err();
+        let SubmitError::InvalidArgument(msg) = &err else {
+            panic!("expected InvalidArgument, got {err:?}");
+        };
+        assert!(msg.contains("control-plane"), "got: {msg}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_with_zero_nodes_requested_gets_one_node() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let mut spec = k8s_cluster_spec("a", "dev");
+        spec.num_nodes = 0;
+        let id = cm.submit_job(spec).unwrap().job_id;
+        assert_eq!(cm.get_job(id).unwrap().spec.num_nodes, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

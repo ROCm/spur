@@ -8332,6 +8332,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_without_identity_allowed_for_root_owner_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let request = |user: &str| {
+            let mut spec = k8s_submit_spec("dev");
+            spec.user = user.into();
+            Request::new(SubmitJobRequest { spec: Some(spec) })
+        };
+        let status = svc
+            .submit_job(request("mallory"))
+            .await
+            .expect_err("a client-named plain owner is refused");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        svc.submit_job(request("root"))
+            .await
+            .expect("root may own a cluster job without a verified identity");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_ordinary_job_allowed_for_plain_user() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
