@@ -827,6 +827,10 @@ pub struct JobSpec {
     /// Where the batch script runs; `None` leaves it to the cluster default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_placement: Option<crate::script_placement::ScriptPlacement>,
+
+    /// Present when the job is a Kubernetes cluster rather than a batch script.
+    #[serde(default)]
+    pub k8s: Option<crate::k8s_job::K8sJobSpec>,
 }
 
 impl Default for JobSpec {
@@ -910,6 +914,7 @@ impl Default for JobSpec {
             submit_line: None,
             client_keepalive: false,
             script_placement: None,
+            k8s: None,
         }
     }
 }
@@ -2081,6 +2086,30 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_spec_without_k8s_field_deserializes() {
+        let mut json = serde_json::to_value(JobSpec::default()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("k8s").is_some());
+        let spec: JobSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(spec.k8s, None);
+    }
+
+    #[test]
+    fn job_spec_k8s_round_trips_json() {
+        let spec = JobSpec {
+            k8s: Some(crate::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: crate::k8s_job::K8sDistro::K0s,
+                control_plane: 3,
+            }),
+            ..JobSpec::default()
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#""distro":"k0s""#), "{json}");
+        let back: JobSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.k8s, spec.k8s);
+    }
 
     fn make_job() -> Job {
         Job::new(
