@@ -12,6 +12,7 @@ use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, warn};
 
 use spur_core::job::NodeCompleteError;
+use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
 use spur_core::mpi::MPI_PMIX;
 use spur_core::reservation::Reservation;
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
@@ -2099,6 +2100,7 @@ impl SlurmController for ControllerService {
             reservation,
             job_ids: &req.job_ids,
             nodes: &req.nodes,
+            k8s_only: req.k8s_only,
         });
 
         let mut proto_jobs: Vec<JobInfo> = jobs.iter().map(job_to_proto).collect();
@@ -5884,6 +5886,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
     let gpus_per_task = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_task);
     let script_placement =
         ScriptPlacement::from_wire(&spec.script_placement).map_err(Status::invalid_argument)?;
+    let k8s = spec.k8s.map(k8s_spec_from_proto).transpose()?;
 
     let job_spec = spur_core::job::JobSpec {
         submitted_at: None,
@@ -6102,6 +6105,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         client_keepalive: spec.client_keepalive,
         cpus_per_gpu: spec.cpus_per_gpu,
         script_placement,
+        k8s,
     };
 
     // GPU demand is validated in `Cluster::submit_job` after node-count
@@ -6222,6 +6226,38 @@ fn assoc_mgr_user_filter(scope: &spur_core::rbac::ReadScope, requested: &str) ->
         spur_core::rbac::ReadScope::All => (!requested.is_empty()).then(|| requested.to_string()),
         spur_core::rbac::ReadScope::Caller(user)
         | spur_core::rbac::ReadScope::Coordinated { user, .. } => Some(user.clone()),
+    }
+}
+
+fn k8s_spec_from_proto(spec: spur_proto::proto::K8sClusterSpec) -> Result<K8sJobSpec, Status> {
+    let distro = match spec.distro.as_str() {
+        "" | "k0s" => K8sDistro::K0s,
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "unknown kubernetes distro {other:?}; allowed: \"k0s\""
+            )))
+        }
+    };
+    Ok(K8sJobSpec {
+        name: spec.name,
+        distro,
+        control_plane: spec.control_plane.max(1),
+    })
+}
+
+pub(crate) fn k8s_spec_to_proto(spec: &K8sJobSpec) -> spur_proto::proto::K8sClusterSpec {
+    spur_proto::proto::K8sClusterSpec {
+        name: spec.name.clone(),
+        distro: spec.distro.as_str().to_string(),
+        control_plane: spec.control_plane,
+    }
+}
+
+fn k8s_info_from_spec(spec: &K8sJobSpec) -> spur_proto::proto::K8sClusterInfo {
+    spur_proto::proto::K8sClusterInfo {
+        name: spec.name.clone(),
+        distro: spec.distro.as_str().to_string(),
+        ..Default::default()
     }
 }
 
@@ -6391,6 +6427,7 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
         } else {
             String::new()
         },
+        k8s: job.spec.k8s.as_ref().map(k8s_info_from_spec),
     }
 }
 
@@ -18757,6 +18794,136 @@ mod tests {
             "all-nodes",
             "a run an older controller started follows its script"
         );
+    }
+
+    fn k8s_proto_spec(distro: &str, control_plane: u32) -> spur_proto::proto::JobSpec {
+        spur_proto::proto::JobSpec {
+            name: "cluster".into(),
+            k8s: Some(spur_proto::proto::K8sClusterSpec {
+                name: "dev".into(),
+                distro: distro.into(),
+                control_plane,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn proto_job_spec_round_trips_k8s() {
+        let core = proto_to_job_spec(k8s_proto_spec("k0s", 3)).expect("valid");
+        assert_eq!(
+            core.k8s,
+            Some(K8sJobSpec {
+                name: "dev".into(),
+                distro: K8sDistro::K0s,
+                control_plane: 3,
+            })
+        );
+        let empty_distro = proto_to_job_spec(k8s_proto_spec("", 3)).expect("valid");
+        assert_eq!(empty_distro.k8s, core.k8s);
+        let wire = core.k8s.as_ref().map(k8s_spec_to_proto);
+        assert_eq!(wire, k8s_proto_spec("k0s", 3).k8s);
+    }
+
+    #[test]
+    fn proto_job_spec_without_k8s_maps_to_none() {
+        let core = proto_to_job_spec(spur_proto::proto::JobSpec::default()).expect("valid");
+        assert_eq!(core.k8s, None);
+    }
+
+    #[test]
+    fn proto_job_spec_unknown_distro_is_rejected() {
+        let err = proto_to_job_spec(k8s_proto_spec("k3s", 1)).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("k0s"), "{}", err.message());
+    }
+
+    #[test]
+    fn proto_job_spec_zero_control_plane_defaults_to_one() {
+        let core = proto_to_job_spec(k8s_proto_spec("k0s", 0)).expect("valid");
+        assert_eq!(core.k8s.map(|k| k.control_plane), Some(1));
+    }
+
+    #[test]
+    fn job_info_carries_k8s_name_and_distro() {
+        use spur_core::job::{Job, JobSpec};
+
+        let k8s = K8sJobSpec {
+            name: "dev".into(),
+            distro: K8sDistro::K0s,
+            control_plane: 3,
+        };
+        let job = Job::new(
+            7,
+            JobSpec {
+                k8s: Some(k8s),
+                ..Default::default()
+            },
+        );
+        let info = job_to_proto(&job).k8s.expect("k8s info");
+        assert_eq!(info.name, "dev");
+        assert_eq!(info.distro, "k0s");
+        assert!(info.phase.is_empty() && info.api_endpoint.is_empty());
+        assert!(info.control_plane_nodes.is_empty());
+
+        let plain = Job::new(8, JobSpec::default());
+        assert_eq!(job_to_proto(&plain).k8s, None);
+    }
+
+    #[tokio::test]
+    async fn get_jobs_k8s_only_filters_out_ordinary_jobs() {
+        use crate::raft::StateMachineApply;
+        use spur_core::job::JobSpec;
+        use spur_core::wal::WalOperation;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cluster =
+            Arc::new(crate::cluster::ClusterManager::new(test_slurm_config(), dir.path()).unwrap());
+        let submit = |job_id, k8s| {
+            <crate::cluster::ClusterManager as StateMachineApply>::apply_operation(
+                cluster.as_ref(),
+                &WalOperation::JobSubmit {
+                    job_id,
+                    spec: Box::new(JobSpec {
+                        name: format!("job{job_id}"),
+                        user: "alice".into(),
+                        num_nodes: 1,
+                        num_tasks: 1,
+                        cpus_per_task: 1,
+                        work_dir: "/tmp".into(),
+                        k8s,
+                        ..Default::default()
+                    }),
+                },
+            );
+        };
+        submit(1, None);
+        submit(
+            2,
+            Some(K8sJobSpec {
+                name: "dev".into(),
+                distro: K8sDistro::K0s,
+                control_plane: 1,
+            }),
+        );
+        let service = no_leader_service(cluster, dir.path()).await;
+
+        let ids = |k8s_only| {
+            let service = &service;
+            async move {
+                let mut req = Request::new(GetJobsRequest {
+                    k8s_only,
+                    ..Default::default()
+                });
+                req.extensions_mut().insert(viewer("root", true));
+                let jobs = service.get_jobs(req).await.unwrap().into_inner().jobs;
+                let mut ids: Vec<u32> = jobs.iter().map(|j| j.job_id).collect();
+                ids.sort_unstable();
+                ids
+            }
+        };
+        assert_eq!(ids(true).await, vec![2]);
+        assert_eq!(ids(false).await, vec![1, 2]);
     }
 
     #[test]

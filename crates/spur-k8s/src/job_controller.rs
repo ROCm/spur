@@ -1048,6 +1048,14 @@ fn core_job_spec_to_proto(spec: &spur_core::job::JobSpec) -> spur_proto::proto::
         client_keepalive: false,
         cpus_per_gpu: None,
         memory_per_gpu_mb: 0,
+        k8s: spec
+            .k8s
+            .as_ref()
+            .map(|k8s| spur_proto::proto::K8sClusterSpec {
+                name: k8s.name.clone(),
+                distro: k8s.distro.as_str().to_string(),
+                control_plane: k8s.control_plane,
+            }),
         script_placement: spur_core::script_placement::ScriptPlacement::to_wire(
             spec.script_placement,
         ),

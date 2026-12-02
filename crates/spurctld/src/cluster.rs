@@ -1198,6 +1198,8 @@ pub struct JobFilter<'a> {
     /// Concrete node names (already hostlist-expanded); keeps only jobs
     /// allocated on at least one of them.
     pub nodes: &'a [String],
+    /// Keeps only jobs that request a Kubernetes cluster.
+    pub k8s_only: bool,
 }
 
 /// Result of an admin requeue: `killed` are Running/Suspended snapshots whose
@@ -2211,6 +2213,9 @@ impl ClusterManager {
                 {
                     return false;
                 }
+            }
+            if filter.k8s_only && j.spec.k8s.is_none() {
+                return false;
             }
             true
         };

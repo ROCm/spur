@@ -14,6 +14,14 @@ pub enum K8sDistro {
     K0s,
 }
 
+impl K8sDistro {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::K0s => "k0s",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct K8sJobSpec {
     pub name: String,
