@@ -24634,6 +24634,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_cancel_wait_still_finishes_teardown_and_reports() {
+        use std::os::unix::fs::PermissionsExt;
+
         let (controller_addr, reports, _drains, gate) = spawn_gated_mock_controller();
         let svc = AgentService::new(
             test_reporter_with_gpus(&[0]),
@@ -24648,8 +24650,10 @@ mod tests {
         let container_root = directory.path().join("containers");
         let rootfs = container_root.join(crate::container::job_rootfs_base(job_id));
         let cgroup = directory.path().join("job_1_1");
-        for path in [&spool, &rootfs, &cgroup] {
-            std::fs::create_dir_all(path).expect("cleanup directories");
+        for path in [&spool_root, &container_root, &spool, &rootfs, &cgroup] {
+            std::fs::create_dir(path).expect("cleanup directories");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .expect("private cleanup directories");
         }
         for path in [&spool, &rootfs] {
             std::fs::write(path.join("marker"), "owned fixture").expect("cleanup contents");
