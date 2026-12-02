@@ -675,7 +675,7 @@ fn forwarding_preamble() -> &'static str {
         "  local k v\n",
         "  while read -r k v; do\n",
         "    [ \"$k\" = Pid: ] && [ \"$v\" = \"$$\" ] && return 0\n",
-        "  done 2>/dev/null < \"/proc/$$/status\"\n",
+        "  done 2>/dev/null < /proc/self/status\n",
         "  return 1\n",
         "}\n",
         "if _spur_proc_ok; then _SPUR_PROC=1; else _SPUR_PROC=0; fi\n",
