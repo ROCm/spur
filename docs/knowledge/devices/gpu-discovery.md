@@ -63,7 +63,9 @@ This page covers the cross-crate contracts behind it.
 3. Unmerged GRES injectable entries, then GRES countable pools.
 4. `dedup_by_device_paths` drops whatever did not merge and duplicates an
    earlier entry: CDI against CDI by identical node set, a GRES entry against
-   anything that owns one of its own nodes (CDI wins).
+   anything that owns one of its own nodes (CDI wins). Then countable pools
+   named like a kind handed out by id, now or before (`populate_with_history`),
+   are dropped and recorded in `shadowed_pools()`.
 5. `assign_device_ids` assigns a sequential `device_id` per `gres_name` and
    backfills `stable_id = device_id` where it is 0 (annotation-less CDI, GRES),
    so every injectable device has a distinct id. Nonzero stable_ids are never
