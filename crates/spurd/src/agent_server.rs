@@ -30495,13 +30495,22 @@ mod tests {
         }
 
         /// The next line the stand-in printed; empty once every writer is gone.
+        /// Fails instead of hanging the test binary when no line ever comes. The
+        /// guard runs on a real clock: a paused tokio clock would expire it at once.
         async fn line(&mut self) -> String {
             use tokio::io::AsyncBufReadExt;
+            let (expired_tx, expired_rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                let _ = expired_tx.send(());
+            });
             let mut line = String::new();
-            self.output
-                .read_line(&mut line)
-                .await
-                .expect("read stand-in output");
+            tokio::select! {
+                read = self.output.read_line(&mut line) => {
+                    read.expect("read stand-in output");
+                }
+                _ = expired_rx => panic!("the stand-in printed no line within 30s"),
+            }
             line.trim().to_string()
         }
 
