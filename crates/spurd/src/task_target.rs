@@ -21,6 +21,9 @@ pub(crate) const TASK_RESOLVE_BUDGET: Duration = Duration::from_secs(2);
 
 const RESOLVE_POLL: Duration = Duration::from_millis(5);
 
+/// Bound on the enumerations `Leftovers::kill` repeats to reach members forked meanwhile.
+const KILL_PASSES: usize = 8;
+
 /// KILL, STOP and CONT must reach the whole workload: a task cannot be trusted
 /// to forward them, and a stopped or killed task cannot forward anything.
 pub(crate) fn routes_to_task(sig: Signal) -> bool {
@@ -118,21 +121,69 @@ impl Leftovers {
         }
     }
 
-    /// SIGKILLs the group, but only while a captured member still holds its id:
-    /// once none does, the id may belong to an unrelated process. Members forked
-    /// after the capture are reached only while a captured one is still alive.
+    /// SIGKILLs the group's members, each through its own pin and never by group
+    /// number: once the last member is gone the id may belong to an unrelated group.
+    ///
+    /// A process found in the group at kill time is accepted only if a previously
+    /// pinned member is still alive and still in the group after the new one was
+    /// pinned. A group id is not reused while any member is in it, so that member
+    /// proves the id named this step's group throughout, and the new one was in it
+    /// when pinned. Everything signalled is therefore a pinned process of the group.
     pub(crate) fn kill(&self) {
-        let holder_alive = self.members.iter().any(|member| {
-            start_ticks(member.pid) == Some(member.start_ticks)
-                && crate::executor::process_group_of(member.pid) == Some(self.pgid)
-        });
-        if !holder_alive {
+        let mut found = Vec::new();
+        if !self.holder_alive(&found) {
             return;
         }
-        let _ = signal::killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
-        for member in &self.members {
+        self.pin_until_settled(&mut found, false);
+        for member in self.members.iter().chain(&found) {
             let _ = member.signal(Signal::SIGKILL);
         }
+        self.pin_until_settled(&mut found, true);
+    }
+
+    fn holder_alive(&self, found: &[TaskTarget]) -> bool {
+        self.members.iter().chain(found).any(|member| {
+            start_ticks(member.pid) == Some(member.start_ticks)
+                && crate::executor::process_group_of(member.pid) == Some(self.pgid)
+        })
+    }
+
+    /// Pins members that appeared since the capture until a pass finds none, at
+    /// most `KILL_PASSES` times; `kill_new` kills each batch as it is pinned.
+    fn pin_until_settled(&self, found: &mut Vec<TaskTarget>, kill_new: bool) {
+        for _ in 0..KILL_PASSES {
+            let fresh = self.pin_new_members(found);
+            if fresh.is_empty() {
+                return;
+            }
+            if kill_new {
+                for member in &fresh {
+                    let _ = member.signal(Signal::SIGKILL);
+                }
+            }
+            found.extend(fresh);
+        }
+    }
+
+    fn pin_new_members(&self, found: &[TaskTarget]) -> Vec<TaskTarget> {
+        let fresh: Vec<TaskTarget> =
+            crate::executor::processes_in_group(self.pgid)
+                .into_iter()
+                .filter(|pid| {
+                    !self.members.iter().chain(found).any(|known| {
+                        known.pid == *pid && start_ticks(*pid) == Some(known.start_ticks)
+                    })
+                })
+                .filter_map(|pid| {
+                    TaskTarget::capture(pid, || {
+                        crate::executor::process_group_of(pid) == Some(self.pgid)
+                    })
+                })
+                .collect();
+        if fresh.is_empty() || !self.holder_alive(found) {
+            return Vec::new();
+        }
+        fresh
     }
 }
 
@@ -501,6 +552,8 @@ pub(crate) mod tree {
 mod tests {
     use std::path::Path;
 
+    use std::os::unix::process::CommandExt;
+
     use nix::sys::signal::Signal;
 
     use super::tree::{Shape, Tree};
@@ -863,5 +916,86 @@ mod tests {
             let state = await_state(pid, &[Some('Z'), None]);
             assert!(matches!(state, Some('Z') | None), "{pid}: {state:?}");
         }
+    }
+
+    struct Sleepers(Vec<std::process::Child>);
+
+    impl Sleepers {
+        /// A `sleep` in the group `pgid`, or in a new group it leads when `pgid` is 0.
+        fn start(&mut self, pgid: i32) -> i32 {
+            let child = std::process::Command::new("sleep")
+                .arg("300")
+                .process_group(pgid)
+                .spawn()
+                .expect("spawn sleep");
+            let pid = child.id() as i32;
+            self.0.push(child);
+            pid
+        }
+
+        fn reap(&mut self, pid: i32) {
+            let at = self.0.iter().position(|c| c.id() as i32 == pid);
+            let mut child = self.0.remove(at.expect("a spawned sleep"));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    impl Drop for Sleepers {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_forked_into_the_group_after_the_capture_is_killed() {
+        let mut sleepers = Sleepers(Vec::new());
+        let leader = sleepers.start(0);
+        let captured = sleepers.start(leader);
+        let leftovers = Leftovers::capture(leader);
+        assert_eq!(leftovers.members.len(), 1);
+        let late = sleepers.start(leader);
+
+        leftovers.kill();
+
+        for pid in [captured, late] {
+            let state = await_state(pid, &[Some('Z'), None]);
+            assert!(matches!(state, Some('Z') | None), "{pid}: {state:?}");
+        }
+    }
+
+    #[test]
+    fn no_member_is_signalled_once_every_captured_one_has_exited() {
+        let mut sleepers = Sleepers(Vec::new());
+        let leader = sleepers.start(0);
+        let member = sleepers.start(leader);
+        let mut leftovers = Leftovers::capture(leader);
+        sleepers.reap(member);
+        sleepers.reap(leader);
+        let bystander = sleepers.start(0);
+        leftovers.pgid = bystander;
+
+        leftovers.kill();
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(state_of(bystander), Some('S'));
+    }
+
+    #[test]
+    fn a_group_that_only_a_late_member_remains_in_is_left_alone() {
+        let mut sleepers = Sleepers(Vec::new());
+        let leader = sleepers.start(0);
+        let member = sleepers.start(leader);
+        let leftovers = Leftovers::capture(leader);
+        sleepers.reap(member);
+        let late = sleepers.start(leader);
+
+        leftovers.kill();
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(state_of(late), Some('S'));
     }
 }

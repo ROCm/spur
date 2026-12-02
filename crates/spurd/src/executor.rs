@@ -1975,13 +1975,19 @@ pub(crate) fn process_group_members(leader: i32) -> Vec<i32> {
     if process_group_of(leader) != Some(leader) {
         return Vec::new();
     }
+    processes_in_group(leader)
+}
+
+/// Every live process whose group id is `pgid`, whether or not the group's
+/// leader still exists.
+pub(crate) fn processes_in_group(pgid: i32) -> Vec<i32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     entries
         .flatten()
         .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|pid| process_group_of(*pid) == Some(leader))
+        .filter(|pid| process_group_of(*pid) == Some(pgid))
         .collect()
 }
 

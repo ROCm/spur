@@ -122,7 +122,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   holds for sibling steps before cleanup, and the agent's settle rule is
   `StepdStore::is_tearing_down` (`hold_for_siblings`;
   `docs/knowledge/execution/job-execution.md`, "Completion and teardown"). A step with no
-  cgroup SIGKILLs its workload's leftover process group at teardown (same page).
+  cgroup SIGKILLs its workload's leftover process group members at teardown, each through its
+  pin and never by group number (same page).
 - `AllocationOnly` (a companion node's slice with no user code) must NOT be PID-namespaced:
   as PID 1 its unhandled signals are dropped by the kernel.
 - `heartbeat_loop` is spawned before stepd completion replay so a slow replay never looks like
