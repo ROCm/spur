@@ -224,6 +224,145 @@ def isolate_controller(cluster: "SpurCluster", node_index: int):
             controller.exec_allow_fail(f"sudo iptables -D {rule}")
 
 
+# The product's per-job cgroup parent (CGROUP_ROOT in crates/spurd/src/executor.rs);
+# a non-root agent has no delegated location of its own, it just fails to create there.
+SPUR_CGROUP_ROOT = "/sys/fs/cgroup/spur"
+
+# Upper bounds (seconds) for the remote cleanup commands; the scripts poll for at
+# most ~10 s (cgroups) and ~5 s (processes) and the rest is ssh/sudo slack.
+CGROUP_CLEANUP_TIMEOUT = 30
+PROCESS_SWEEP_TIMEOUT = 30
+
+# Processes whose command line may mention a cluster directory but that are never
+# job workload: container/k8s runtimes, the database, sshd.
+_SWEEP_PROTECTED_COMM = (
+    "sshd|k0s|kubelet|containerd*|dockerd|docker-proxy|runc|etcd|kube-*|postgres*"
+)
+
+# Run as `bash -c SCRIPT _ ROOT`. Touches only `ROOT/job_<id>_<attempt>` trees:
+# kills what is inside, waits (bounded) for `populated 0`, then rmdir's innermost
+# first. Never rm -rf (cgroupfs control files are not removable). Prints
+# `REMOVED <dir>` / `STALE <dir>`; exits 1 when something is left.
+CGROUP_CLEANUP_SCRIPT = r"""
+root=$1
+case $root in /*) ;; *) echo "refusing non-absolute root: $root" >&2; exit 2;; esac
+[ -d "$root" ] || exit 0
+jobs=()
+for j in "$root"/job_[0-9]*_[0-9]*; do
+  if [ -d "$j" ] && [ ! -L "$j" ] && [[ ${j##*/} =~ ^job_[0-9]+_[0-9]+$ ]]; then jobs+=("$j"); fi
+done
+[ "${#jobs[@]}" -gt 0 ] || exit 0
+
+kill_job() {
+  local j=$1 d pid
+  for d in $(find "$j" -type d); do echo 0 > "$d/cgroup.freeze" 2>/dev/null; done
+  if [ -e "$j/cgroup.kill" ] && echo 1 > "$j/cgroup.kill" 2>/dev/null; then return 0; fi
+  for d in $(find "$j" -type d); do
+    for pid in $(cat "$d/cgroup.procs" 2>/dev/null); do
+      if [ "$pid" -gt 1 ] && [ "$pid" != "$$" ]; then kill -KILL "$pid" 2>/dev/null; fi
+    done
+  done
+}
+populated() {
+  local d
+  for d in $(find "$1" -type d); do
+    if grep -qs '^populated 1' "$d/cgroup.events"; then return 0; fi
+  done
+  return 1
+}
+
+i=0
+while [ "$i" -lt 100 ]; do
+  pending=0
+  for j in "${jobs[@]}"; do
+    if populated "$j"; then
+      pending=1
+      if [ $((i % 20)) -eq 0 ]; then kill_job "$j"; fi
+    fi
+  done
+  [ "$pending" -eq 0 ] && break
+  sleep 0.1
+  i=$((i + 1))
+done
+
+rc=0
+for j in "${jobs[@]}"; do
+  for d in $(find "$j" -depth -type d); do
+    case $d in "$root"/job_*) ;; *) continue;; esac
+    if err=$(rmdir "$d" 2>&1); then echo "REMOVED $d"; else echo "STALE $d: $err"; rc=1; fi
+  done
+done
+exit $rc
+"""
+
+# Run as `bash -c SCRIPT _ DIR REGEX`. Finds processes tied to the cluster dir DIR
+# by command line / environment (REGEX, bracketed so grep cannot match itself) or
+# by cwd (DIR as a glob prefix), never the collecting shell, its ancestors, their
+# direct children, pid 1 or protected runtimes. CONT+TERM, bounded wait, KILL.
+PROCESS_SWEEP_SCRIPT = r"""
+dir=$1; re=$2
+ppid_of() { local s; s=$(cat /proc/$1/stat 2>/dev/null) || return 1; s=${s##*) }; set -- $s; echo "$2"; }
+anc=" $$ "; p=$$
+while :; do
+  p=$(ppid_of "$p") || break
+  [ "${p:-0}" -gt 1 ] || break
+  anc="$anc$p "
+done
+cand=$(
+  { grep -alE -- "$re" /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null | sed 's#^/proc/\([0-9]*\)/.*#\1#'
+    find /proc/[0-9]* -maxdepth 1 -name cwd -lname "$dir*" 2>/dev/null | sed 's#^/proc/\([0-9]*\)/.*#\1#'
+  } | sort -un
+)
+pids=""
+for p in $cand; do
+  [ "$p" -gt 1 ] || continue
+  case $anc in *" $p "*) continue;; esac
+  pp=$(ppid_of "$p") || continue
+  case $anc in *" $pp "*) continue;; esac
+  comm=$(cat /proc/$p/comm 2>/dev/null) || continue
+  case $comm in @COMM@) continue;; esac
+  pids="$pids $p"
+done
+[ -n "$pids" ] || exit 0
+echo "sweeping:$pids"
+kill -CONT $pids 2>/dev/null; kill -TERM $pids 2>/dev/null
+i=0
+while [ "$i" -lt 25 ]; do
+  alive=""
+  for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+  [ -n "$alive" ] || exit 0
+  sleep 0.2
+  i=$((i + 1))
+done
+echo "killing:$alive"
+kill -KILL $alive 2>/dev/null
+exit 0
+""".replace("@COMM@", _SWEEP_PROTECTED_COMM)
+
+
+def bracket_regex(text: str) -> str:
+    """An ERE matching *text* literally whose own text cannot match itself
+    (the first character is bracketed, as is every non-word character)."""
+    out = []
+    for i, ch in enumerate(text):
+        out.append(f"[{ch}]" if (i == 0 or not (ch.isalnum() or ch == "_")) else ch)
+    return "".join(out)
+
+
+def cgroup_cleanup_command(root: str = SPUR_CGROUP_ROOT, sudo_prefix: str = "") -> str:
+    """Remote command that kills and removes every `job_*` cgroup under *root*."""
+    return f"{sudo_prefix}bash -c {shlex.quote(CGROUP_CLEANUP_SCRIPT)} _ {shlex.quote(root)}"
+
+
+def process_sweep_command(remote_dir: str, sudo_prefix: str = "") -> str:
+    """Remote command that kills job processes that belong to the cluster in *remote_dir*."""
+    return (
+        f"{sudo_prefix}bash -c {shlex.quote(PROCESS_SWEEP_SCRIPT)} _ "
+        f"{shlex.quote(remote_dir)} {shlex.quote(bracket_regex(remote_dir))}"
+    )
+
+
+
 class SshNode:
     """SSH connection to a single test node."""
 
@@ -426,6 +565,7 @@ class SpurCluster:
         self._pg_container = f"spur-e2e-pg-{os.getpid()}-{time.time_ns()}"
         self._pg_port: int | None = None
         self.cli_env: dict[str, str] = {}
+        self._cleanup_sudo: dict[str, str] = {}
         self.daemon_env: dict[str, str] = {}
         self.controller_env: dict[str, str] = {}
         # Node indices running spurctld. Only index 0 outside start_ha().
@@ -493,6 +633,7 @@ class SpurCluster:
             self._kill_controller(broad=True)
             self._kill_agents(use_sudo=False, broad=True)
             self._kill_agents(use_sudo=True, broad=True)  # best-effort for rootful
+            self._clear_job_cgroups(warn_if_left=True)
         if self.accounting_enabled:
             self._start_postgres()
         self.start_controller(config_overrides, kill_stale=False)
@@ -574,8 +715,64 @@ class SpurCluster:
         rm_prefix = self._sudo_prefix() if self.agent_as_root else ""
         for node in self.nodes:
             self._pkill(node, f"{self.bin_dir}/spurstepd", use_sudo=self.agent_as_root)
+        # Supervisors are gone, so nothing is mid-teardown on a job cgroup any more.
+        self._clear_job_cgroups(warn_if_left=True)
+        self._sweep_cluster_processes()
+        for node in self.nodes:
             node.exec_allow_fail(f"{rm_prefix}rm -rf '{self.remote_dir}'")
         logger.info("Cluster torn down")
+
+    def _cleanup_sudo_prefix(self, node: SshNode) -> str:
+        """The sudo prefix for cleanup on *node*: always for a root agent, else
+        only when non-interactive sudo works there (root-owned leftovers need it)."""
+        if self.agent_as_root:
+            return self._sudo_prefix()
+        cache = self._cleanup_sudo
+        if node.host not in cache:
+            code, _ = node.exec_with_exit(f"{self._sudo_prefix()}true", timeout=15)
+            cache[node.host] = self._sudo_prefix() if code == 0 else ""
+        return cache[node.host]
+
+    def _clear_job_cgroups(self, warn_if_left: bool = False):
+        """Kill and remove every `job_*` cgroup under the Spur cgroup root on all
+        nodes. Best effort: failures are logged, never raised."""
+        for i, node in enumerate(self.nodes):
+            name = self.node_names[i] if i < len(self.node_names) else node.host
+            try:
+                code, out = node.exec_with_exit(
+                    cgroup_cleanup_command(SPUR_CGROUP_ROOT, self._cleanup_sudo_prefix(node)),
+                    timeout=CGROUP_CLEANUP_TIMEOUT,
+                )
+            except Exception as e:  # cleanup must not mask the test's own result
+                logger.warning("job cgroup cleanup on %s failed: %s", name, e)
+                continue
+            for line in out.splitlines():
+                if line.startswith("REMOVED "):
+                    logger.info("removed stale job cgroup on %s: %s", name, line[8:])
+            if code != 0 and warn_if_left:
+                left = [l for l in out.splitlines() if l.startswith("STALE ")]
+                logger.warning(
+                    "job cgroup(s) left on %s that this harness could not remove "
+                    "(a later job 1 may run without isolation or wait out the cleanup "
+                    "bound; remove with `sudo rmdir`, innermost first): exit %s %s",
+                    name, code, left or out.strip(),
+                )
+
+    def _sweep_cluster_processes(self):
+        """Kill job processes outside any Spur cgroup that belong to this cluster
+        (command line, environment or cwd under remote_dir). Best effort."""
+        for i, node in enumerate(self.nodes):
+            name = self.node_names[i] if i < len(self.node_names) else node.host
+            try:
+                code, out = node.exec_with_exit(
+                    process_sweep_command(self.remote_dir, self._cleanup_sudo_prefix(node)),
+                    timeout=PROCESS_SWEEP_TIMEOUT,
+                )
+            except Exception as e:
+                logger.warning("process sweep on %s failed: %s", name, e)
+                continue
+            if out.strip():
+                logger.info("process sweep on %s (exit %s): %s", name, code, out.strip())
 
     # --- CLI wrappers ---
 
@@ -1725,6 +1922,7 @@ tar -C "$R" -czf '{local_tar}' .
             self._kill_controller(broad=True)
             self._kill_agents(use_sudo=False, broad=True)
             self._kill_agents(use_sudo=True, broad=True)  # best-effort for rootful
+            self._clear_job_cgroups(warn_if_left=True)
         self.config_overrides = config_overrides or {}
         # Agent-only hosts (beyond n_controllers) never get the HA rewrite
         # below, so write the shared config everywhere first.
