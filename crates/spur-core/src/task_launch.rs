@@ -650,10 +650,11 @@ macro_rules! forwarded_signals {
 /// between commands, and `_SPUR_BUSY` keeps a handler that interrupts a
 /// forwarding pass to appending, leaving the pass to deliver it before it ends.
 ///
-/// A pass signals only pids that bash's job table lists as running: bash reaps a
-/// rank the moment it exits, which can be well before the wait loop reaches it, and
-/// its pid may by then belong to an unrelated process. A rank not listed counts as
-/// fully signalled.
+/// A pass signals only ranks that are still children of the wrapper, read from
+/// `/proc` with builtins only: the signal path must not fork, since a job at its
+/// process limit could not signal at all. Bash reaps a rank from its SIGCHLD handler
+/// at any moment, so this narrows the window in which a recycled pid is signalled
+/// without closing it; without a usable `/proc` every recorded rank is signalled.
 fn forwarding_preamble() -> &'static str {
     concat!(
         "_SPUR_PIDS=()\n",
@@ -663,6 +664,21 @@ fn forwarding_preamble() -> &'static str {
         "_SPUR_BUSY=0\n",
         "_SPUR_INTR=0\n",
         "_SPUR_FAILED=0\n",
+        "_spur_is_child() {\n",
+        "  local k v\n",
+        "  while read -r k v; do\n",
+        "    [ \"$k\" = PPid: ] && [ \"$v\" = \"$$\" ] && return 0\n",
+        "  done 2>/dev/null < \"/proc/$1/status\"\n",
+        "  return 1\n",
+        "}\n",
+        "declare -F _spur_proc_ok >/dev/null 2>&1 || _spur_proc_ok() {\n",
+        "  local k v\n",
+        "  while read -r k v; do\n",
+        "    [ \"$k\" = Pid: ] && [ \"$v\" = \"$$\" ] && return 0\n",
+        "  done 2>/dev/null < \"/proc/$$/status\"\n",
+        "  return 1\n",
+        "}\n",
+        "if _spur_proc_ok; then _SPUR_PROC=1; else _SPUR_PROC=0; fi\n",
         "_spur_pending() {\n",
         "  local i\n",
         "  for i in \"${!_SPUR_PIDS[@]}\"; do\n",
@@ -671,15 +687,14 @@ fn forwarding_preamble() -> &'static str {
         "  return 1\n",
         "}\n",
         "_spur_forward_pass() {\n",
-        "  local i n running\n",
+        "  _spur_pending || return 0\n",
+        "  local i n\n",
         "  n=${#_SPUR_SIGS[@]}\n",
-        "  running=$(jobs -pr)\n",
-        "  running=\" ${running//$'\\n'/ } \"\n",
         "  for i in \"${!_SPUR_PIDS[@]}\"; do\n",
-        "    case \"$running\" in\n",
-        "      *\" ${_SPUR_PIDS[$i]} \"*) ;;\n",
-        "      *) _SPUR_SENT[$i]=$n; continue ;;\n",
-        "    esac\n",
+        "    if [ \"$_SPUR_PROC\" = 1 ] && ! _spur_is_child \"${_SPUR_PIDS[$i]}\"; then\n",
+        "      _SPUR_SENT[$i]=$n\n",
+        "      continue\n",
+        "    fi\n",
         "    while [ \"${_SPUR_SENT[$i]:-0}\" -lt \"$n\" ]; do\n",
         "      kill -s \"${_SPUR_SIGS[${_SPUR_SENT[$i]:-0}]}\" \"${_SPUR_PIDS[$i]}\" 2>/dev/null\n",
         "      _SPUR_SENT[$i]=$(( ${_SPUR_SENT[$i]:-0} + 1 ))\n",
@@ -747,13 +762,6 @@ fn forwarding_wait() -> &'static str {
         "  unset \"_SPUR_PIDS[$_SPUR_I]\"\n",
         "  [ \"$_SPUR_ST\" -le \"$_SPUR_RC\" ] || _SPUR_RC=$_SPUR_ST\n",
         "done\n",
-        "_spur_is_child() {\n",
-        "  local k v\n",
-        "  while read -r k v; do\n",
-        "    [ \"$k\" = PPid: ] && [ \"$v\" = \"$$\" ] && return 0\n",
-        "  done 2>/dev/null < \"/proc/$1/status\"\n",
-        "  return 1\n",
-        "}\n",
         "_spur_drain() {\n",
         "  local n\n",
         "  while :; do\n",
@@ -1906,6 +1914,17 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
             panic!("never waited on {pid}\n{}", self.diagnostics());
         }
 
+        fn wait_for_rank_exit(&self, rank: u32) {
+            let gone = format!("/proc/{}", self.rank_pid(rank));
+            for _ in 0..POLLS {
+                if !std::path::Path::new(&gone).exists() {
+                    return;
+                }
+                sleep(TICK);
+            }
+            panic!("rank {rank} never went away\n{}", self.diagnostics());
+        }
+
         fn write_bare_rank(&self) {
             self.put(
                 "rank.sh",
@@ -2492,6 +2511,106 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
         let mut rig = Rig::new();
         let wrapper = two_rank_wrapper(&rig);
         assert_no_signal_to_a_rank_that_exited_first(&mut rig, &wrapper, &[("SPUR_LABEL", "1")]);
+    }
+
+    /// Lowers the wrapper's process limit to one, so that any fork it attempts
+    /// fails. Not enforced for root, so the caller skips there.
+    fn forbid_forks(pid: u32) {
+        let one = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: prlimit only reads the struct it is given and passes no old limit back.
+        let set = unsafe {
+            libc::prlimit(
+                pid as libc::pid_t,
+                libc::RLIMIT_NPROC,
+                &one,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(set, 0, "prlimit: {}", std::io::Error::last_os_error());
+    }
+
+    fn assert_a_signal_needs_no_fork(env: &[(&str, &str)]) {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: RLIMIT_NPROC is not enforced for root");
+            return;
+        }
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, env);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+
+        forbid_forks(rig.pid());
+        rig.signal(rig.pid(), "TERM");
+
+        rig.wait_for_lines("got.0", 1);
+        rig.wait_for_lines("got.1", 1);
+        assert!(!rig.read("err").contains("fork"), "{}", rig.diagnostics());
+        rig.assert_sent_once("TERM", &[0, 1]);
+    }
+
+    #[test]
+    fn forwarding_a_signal_needs_no_fork() {
+        assert_a_signal_needs_no_fork(&[]);
+    }
+
+    #[test]
+    fn forwarding_a_signal_needs_no_fork_with_labelled_ranks() {
+        assert_a_signal_needs_no_fork(&[("SPUR_LABEL", "1")]);
+    }
+
+    /// The text of the shell function `name` in the forwarding preamble.
+    fn preamble_function(name: &str) -> String {
+        let preamble = forwarding_preamble();
+        let start = preamble
+            .find(&format!("{name}() {{\n"))
+            .unwrap_or_else(|| panic!("no {name} in the preamble"));
+        let rest = &preamble[start..];
+        rest[..rest.find("\n}\n").expect("function end") + 3].to_string()
+    }
+
+    #[test]
+    fn the_signal_path_runs_only_builtins() {
+        for name in [
+            "_spur_on_signal",
+            "_spur_flush",
+            "_spur_pending",
+            "_spur_forward_pass",
+            "_spur_is_child",
+        ] {
+            let body = preamble_function(name).replace("$((", "").replace("||", "");
+            for forbidden in ["$(", "`", "|", "<(", ">(", "sleep", "grep", "cat "] {
+                assert!(
+                    !body.contains(forbidden),
+                    "{name} contains {forbidden}:\n{body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_usable_proc_every_recorded_rank_is_signalled() {
+        let mut rig = Rig::new();
+        let degraded = "_spur_proc_ok() { return 1; }\n";
+        let env = rig.read("env.sh");
+        rig.put("env.sh", &format!("{env}{degraded}"));
+        rig.write_rank("", EXIT_WHEN_ITS_GO_APPEARS);
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[]);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+        rig.put("go.1", "");
+        rig.wait_for_rank_exit(1);
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.put("go.0", "");
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        rig.assert_sent_once("TERM", &[0, 1]);
     }
 
     #[test]
