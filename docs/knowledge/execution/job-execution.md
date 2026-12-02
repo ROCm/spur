@@ -168,8 +168,9 @@ The supervisor's teardown order after the workload exits:
      `cleanup_timeout_secs + MIN_REAP_BUDGET_SECS + epilog ceiling` from the stop.
 4. Run `TaskEpilog` as the job user inside the still-live step cgroup.
 5. Stop the PMIx server. A step with no cgroup SIGKILLs what its workload left in its own
-   process group (`Stepd::kill_leftovers`; the group is pinned when the leader exits, by
-   `Stepd::capture_leftovers` in `poll_completion`, and signalled only while a pinned member
+   process group (`Stepd::kill_leftovers`; the group is pinned while the exited leader is still a
+   zombie: `Stepd::reap_if_exited`, the only reap of the tracked process, peeks with
+   `waitid(WNOWAIT)` and captures before it reaps, and a running leader is never reaped; signalled only while a pinned member
    still holds the group). Processes that left the group, and ones forked into it after every
    captured member had ended, stay. A SIGKILL through `Stepd::signal` on a step with no
    cgroup also calls `kill_leftovers`, since delivery finds no pid once the leader is

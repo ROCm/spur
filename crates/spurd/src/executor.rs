@@ -453,6 +453,15 @@ pub enum TrackedProcess {
     Launcher,
 }
 
+/// What [`RunningJob::peek_exit`] found.
+pub(crate) enum ExitPeek {
+    Running,
+    /// Exited and still unreaped.
+    Exited(i32),
+    /// No live pid to ask about, or the kernel would not say.
+    Unknown,
+}
+
 impl TrackedProcess {
     /// KILL and CONT reach the launcher: `nsenter` mirrors its child's stop and
     /// resumes it only once continued itself. STOP must not, or an `nsenter`
@@ -621,15 +630,18 @@ impl RunningJob {
         }
     }
 
-    /// The tracked pid once it has exited but not yet been reaped, so that its
-    /// process group and pid are still held.
-    pub(crate) fn exited_unreaped_pid(&self) -> Option<i32> {
+    /// Whether the tracked process has exited, without reaping it: an exited one
+    /// stays a zombie that still holds its pid and process group.
+    pub(crate) fn peek_exit(&self) -> ExitPeek {
         use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
-        let pid = self.live_pid()?;
+        let Some(pid) = self.live_pid() else {
+            return ExitPeek::Unknown;
+        };
         let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
         match waitid(Id::Pid(Pid::from_raw(pid)), flags) {
-            Ok(WaitStatus::StillAlive) | Err(_) => None,
-            Ok(_) => Some(pid),
+            Ok(WaitStatus::StillAlive) => ExitPeek::Running,
+            Ok(_) => ExitPeek::Exited(pid),
+            Err(_) => ExitPeek::Unknown,
         }
     }
 

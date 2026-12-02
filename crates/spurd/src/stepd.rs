@@ -1067,8 +1067,7 @@ impl Stepd {
         let (allocation_only, completed) = {
             let mut job = self.job.lock().await;
             let allocation_only = job.is_allocation_only();
-            self.capture_leftovers(&job).await;
-            let completed = job.try_wait().map_err(io::Error::other)?;
+            let completed = self.reap_if_exited(&mut job).await?;
             (allocation_only, completed)
         };
         if let Some((exit_code, signal)) = completed {
@@ -1088,21 +1087,27 @@ impl Stepd {
         Ok(())
     }
 
-    /// Without a cgroup nothing reaps what the workload started, so its group is
-    /// recorded at the moment the leader exits, while the leader still holds the
-    /// group id.
-    async fn capture_leftovers(&self, job: &RunningJob) {
-        if self.cgroup_path.lock().await.is_some() {
-            return;
+    /// The only way the tracked process is reaped. Without a cgroup nothing reaps
+    /// what the workload started, so its group is recorded while the exited
+    /// leader is still a zombie holding the group id, and the leader is reaped
+    /// only afterwards. `None`: still running.
+    async fn reap_if_exited(&self, job: &mut RunningJob) -> io::Result<Option<(i32, i32)>> {
+        if self.cgroup_path.lock().await.is_none() {
+            match job.peek_exit() {
+                crate::executor::ExitPeek::Running => return Ok(None),
+                crate::executor::ExitPeek::Exited(pid) => self.capture_leftovers(pid),
+                crate::executor::ExitPeek::Unknown => {}
+            }
         }
-        let Some(pid) = job.exited_unreaped_pid() else {
-            return;
-        };
+        job.try_wait().map_err(io::Error::other)
+    }
+
+    fn capture_leftovers(&self, leader: i32) {
         let Ok(mut leftovers) = self.leftovers.lock() else {
             return;
         };
         if leftovers.is_none() {
-            *leftovers = Some(crate::task_target::Leftovers::capture(pid));
+            *leftovers = Some(crate::task_target::Leftovers::capture(leader));
         }
     }
 
@@ -6348,6 +6353,76 @@ mod tests {
         step.session.signal(libc::SIGKILL).await.expect("signal");
 
         assert!(is_gone(step.child).await, "the task's child outlived it");
+    }
+
+    #[tokio::test]
+    async fn the_reap_waits_for_the_capture_of_an_exited_leader() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("sleep 300 & echo child $!; read release")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let mut child = command.spawn().expect("spawn the step");
+        let group = child.id().expect("step pid") as i32;
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut output = tokio::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let session = Stepd::new(RunningJob::managed(child), 95, 1, 1);
+        let mut line = String::new();
+        output.read_line(&mut line).await.expect("read child pid");
+        let grandchild: i32 = line
+            .trim()
+            .strip_prefix("child ")
+            .and_then(|pid| pid.parse().ok())
+            .expect("the step announces its child");
+        let _cleanup = KillOnDrop(group, grandchild);
+
+        let mut job = session.job.lock().await;
+        assert!(
+            session
+                .reap_if_exited(&mut job)
+                .await
+                .expect("gate")
+                .is_none(),
+            "a running leader is not finished"
+        );
+        assert!(is_running(group), "the gate must not reap a running leader");
+
+        stdin.write_all(b"\n").await.expect("release the leader");
+        for _ in 0..2000 {
+            if matches!(job.peek_exit(), crate::executor::ExitPeek::Exited(_)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            matches!(job.peek_exit(), crate::executor::ExitPeek::Exited(_)),
+            "the leader exits once released"
+        );
+        assert!(session.leftovers.lock().expect("lock").is_none());
+
+        let status = session.reap_if_exited(&mut job).await.expect("gate");
+        drop(job);
+
+        assert!(status.is_some(), "the exited leader is reaped");
+        session.kill_leftovers();
+        assert!(
+            is_gone(grandchild).await,
+            "the group was captured before the leader was reaped"
+        );
+    }
+
+    struct KillOnDrop(i32, i32);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            unsafe {
+                libc::killpg(self.0, libc::SIGKILL);
+                libc::kill(self.1, libc::SIGKILL);
+            }
+        }
     }
 
     #[tokio::test]
