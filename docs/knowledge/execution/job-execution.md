@@ -152,7 +152,10 @@ The supervisor's teardown order after the workload exits:
      `QueryState` as after any exit. Nothing job-level runs and the agent is not notified
      until the hold ends. The agent does not settle a live supervisor with no epilog outcome
      (`StepdStore::is_tearing_down`), exit recorded or not; `owners_last` only orders
-     `Shutdown`s (numbered steps first, owners last).
+     `Shutdown`s (numbered steps first, owners last). An owner holds only once it has received
+     `Shutdown`, so if a step's end makes the batch script exit before the agent reaches the owner,
+     the owner skips `hold_for_siblings` and tears down at once, and a sibling step still
+     reacting to SIGTERM loses the rest of its kill wait.
    - The bound runs from the first `Shutdown`: its `kill_wait_secs` +
      `SIBLING_KILL_MARGIN_SECS` (5 s, `spur_core::config`), else `cleanup_timeout_secs`. On
      expiry it logs the leaves and tears down over them.
@@ -168,11 +171,14 @@ The supervisor's teardown order after the workload exits:
      `cleanup_timeout_secs + MIN_REAP_BUDGET_SECS + epilog ceiling` from the stop.
 4. Run `TaskEpilog` as the job user inside the still-live step cgroup.
 5. Stop the PMIx server. A step with no cgroup SIGKILLs what its workload left in its own
-   process group (`Stepd::kill_leftovers`; the group is pinned while the exited leader is still a
+   process group (`Stepd::kill_leftovers`; the members are pinned while the exited leader is still a
    zombie: `Stepd::reap_if_exited`, the only reap of the tracked process, peeks with
-   `waitid(WNOWAIT)` and captures before it reaps, and a running leader is never reaped; signalled only while a pinned member
-   still holds the group). Processes that left the group, and ones forked into it after every
-   captured member had ended, stay. A SIGKILL through `Stepd::signal` on a step with no
+   `waitid(WNOWAIT)` and captures before it reaps, and a running leader is never reaped).
+   `Leftovers::kill` signals each member only through its own pin, never by group number, and
+   pins members forked since the capture (up to `KILL_PASSES` enumerations) only while a
+   previously pinned member is still alive and still in the group. Processes that left the
+   group, ones forked into it after every pinned member had ended, and ones forked after the
+   last enumeration, stay. A SIGKILL through `Stepd::signal` on a step with no
    cgroup also calls `kill_leftovers`, since delivery finds no pid once the leader is
    reaped. A step with a cgroup reaps it instead. A step with a container rootfs then
    removes it.

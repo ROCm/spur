@@ -1282,8 +1282,8 @@ full rule.
   task ends.** On a node with cgroups disabled, or an agent not running as root
   without a delegated cgroup, the step's process group is killed with SIGKILL when its task
   ends. A process that left the group (``setsid``, ``setpgid``), or was forked into
-  it only after every process that was in it at the task's exit had ended, can
-  still outlive the job.
+  it only after every process that was in it at the task's exit had ended, or in the
+  instant the kill runs, can still outlive the job.
 - **On agents running as root, and in container jobs on any agent, a batch
   script with no ``trap`` ignores SIGTERM** and carries on with its next command
   until it ends or the SIGKILL arrives. The script is PID 1 of its PID namespace, so a
@@ -1348,6 +1348,12 @@ Known limits that remain, all on the kill-wait and grace paths:
 - On agents running as root, steps on the node that runs the batch script end when
   the script exits, because they share its PID namespace, so they lose the rest of
   their kill wait if the script exits first.
+- During a stop the agent tells a job's supervisors to stop one after another, the
+  batch supervisor last. If a step ends immediately and that makes the batch script
+  exit before the agent has reached the batch supervisor, that supervisor does not
+  yet know a stop is in progress, skips its wait for sibling steps and tears the job
+  down, so another step on that node that is still reacting to SIGTERM loses the
+  rest of its kill wait. This needs a job with more than one step on the node.
 - On agents running as root, a single-task step without ``-l`` or ``--mpi`` and
   with no SIGTERM handler is PID 1 and ignores SIGTERM until the SIGKILL when it
   runs outside the job's namespace: on the other nodes of a ``batch-host`` job, in

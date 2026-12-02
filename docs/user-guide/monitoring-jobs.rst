@@ -1670,8 +1670,8 @@ SIGSTOP and SIGCONT still reach every process of the step.
   kills with SIGKILL what is left in the task's process group, so a program the
   script ran does not outlive the job. A process that left that group, by
   ``setsid`` or ``setpgid`` for example, or one forked into the group only after
-  every process that was in it at the task's exit had ended, can still outlive
-  the job and keep running beside a newly placed one.
+  every process that was in it at the task's exit had ended, or in the instant
+  the kill runs, can still outlive the job and keep running beside a newly placed one.
 - The ``srun`` client inside a batch script is not signalled by a job stop, so a
   foreground ``srun`` keeps waiting and its step keeps its kill wait.
 - A step with several tasks per node, labelled output (``srun -l``) or ``--mpi``
@@ -1724,6 +1724,13 @@ SIGSTOP and SIGCONT still reach every process of the step.
    - On agents running as root, steps on the node that runs the batch script end
      when the script exits, because they share its PID namespace, so they lose the
      rest of their kill wait if the script exits first.
+   - During a stop the agent tells a job's supervisors to stop one after another,
+     the batch supervisor last. If a step ends immediately and that makes the
+     batch script exit before the agent has reached the batch supervisor, that
+     supervisor does not yet know a stop is in progress, skips its wait for
+     sibling steps and tears the job down, so another step on that node that is
+     still reacting to SIGTERM loses the rest of its kill wait. This needs a job
+     with more than one step on the node.
    - On agents running as root, a single-task step without ``-l`` or ``--mpi``
      and with no SIGTERM handler is PID 1 and ignores SIGTERM until the SIGKILL
      when it runs outside the job's namespace: on the other nodes of a
