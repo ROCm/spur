@@ -655,8 +655,7 @@ async fn a_stuck_process_read_holds_no_job_lock() {
     .await;
 }
 
-#[tokio::test]
-async fn startup_spool_distinguishes_exited_stat_from_a_live_process_read_error() {
+fn retired_task_stat() -> (fs::File, PathBuf) {
     use std::os::fd::AsRawFd;
 
     let (identity_tx, identity_rx) = std::sync::mpsc::channel();
@@ -678,10 +677,27 @@ async fn startup_spool_distinguishes_exited_stat_from_a_live_process_read_error(
             Ok(_) => std::thread::yield_now(),
         }
     }
+    (stat, retired_stat)
+}
 
+fn set_process_flags(process: &std::path::Path, flags: &str) {
+    let stat = fs::read_to_string(process.join("stat")).unwrap();
+    let end = stat.rfind(')').unwrap() + 1;
+    let mut fields: Vec<_> = stat[end..].split_whitespace().collect();
+    fields[6] = flags;
+    fs::write(
+        process.join("stat"),
+        format!("{} {}", &stat[..end], fields.join(" ")),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn startup_spool_distinguishes_exited_stat_from_a_live_process_read_error() {
+    let (_pin, retired_stat) = retired_task_stat();
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);
-    for (file, deleted) in [("stat", 1), ("cmdline", 0)] {
+    for (file, deleted) in [("stat", 1), ("cmdline", 0), ("environ", 0)] {
         let fixture = SpoolFixture::new(&controller, &[1]);
         let process = fixture.process(100, &["workload"], b"");
         fs::remove_file(process.join(file)).unwrap();
@@ -689,6 +705,73 @@ async fn startup_spool_distinguishes_exited_stat_from_a_live_process_read_error(
         assert_eq!(fixture.run().await.deleted, deleted, "ESRCH from {file}");
         assert_eq!(fixture.exists(1), deleted == 0);
     }
+}
+
+#[tokio::test]
+async fn startup_spool_kernel_threads_without_environments_still_protect_holders() {
+    let (_pin, retired_stat) = retired_task_stat();
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1, 2, 3]);
+    let process = fixture.process(100, &[], b"");
+    set_process_flags(&process, &(1_u32 << 21).to_string());
+    fs::remove_file(process.join("environ")).unwrap();
+    symlink(&retired_stat, process.join("environ")).unwrap();
+    fs::remove_file(process.join("cwd")).unwrap();
+    symlink(fixture.root.join("job1"), process.join("cwd")).unwrap();
+    symlink(fixture.root.join("job2/output"), process.join("fd/9")).unwrap();
+    assert_eq!(fixture.run().await.deleted, 1);
+    assert!(fixture.exists(1));
+    assert!(fixture.exists(2));
+    assert!(!fixture.exists(3));
+}
+
+#[tokio::test]
+async fn startup_spool_retains_candidates_when_process_flags_are_malformed() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    for flags in ["invalid", "4294967296"] {
+        let fixture = SpoolFixture::new(&controller, &[1]);
+        let process = fixture.process(100, &[], b"");
+        set_process_flags(&process, flags);
+        assert_eq!(fixture.run().await.deleted, 0, "flags={flags}");
+        assert!(fixture.exists(1));
+    }
+}
+
+#[tokio::test]
+async fn startup_spool_retains_candidates_when_a_kernel_thread_executes_userspace() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let (_pin, retired_stat) = retired_task_stat();
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1]);
+    let process = fixture.process(100, &[], b"");
+    set_process_flags(&process, &(1_u32 << 21).to_string());
+    fs::remove_file(process.join("environ")).unwrap();
+    symlink(&retired_stat, process.join("environ")).unwrap();
+    let cmdline = process.join("cmdline");
+    fs::remove_file(&cmdline).unwrap();
+    nix::unistd::mkfifo(&cmdline, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let _unblock = UnblockFifo(cmdline.clone());
+    let mut cleanup = Box::pin(fixture.run());
+    let writer = tokio::select! {
+        writer = async {
+            loop {
+                match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&cmdline) {
+                    Ok(writer) => break writer,
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => tokio::task::yield_now().await,
+                    Err(error) => panic!("process command line: {error}"),
+                }
+            }
+        } => writer,
+        summary = &mut cleanup => panic!("inventory ended before the process read: {summary:?}"),
+    };
+    set_process_flags(&process, "0");
+    drop(writer);
+    assert_eq!(cleanup.await.deleted, 0);
+    assert!(fixture.exists(1));
 }
 
 #[tokio::test]
