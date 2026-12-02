@@ -762,13 +762,14 @@ fn forwarding_wait() -> &'static str {
 
 /// The rank itself, as a subshell that execs so `$!` is the rank.
 ///
-/// The subshell form leaves INT and QUIT at their defaults; `trap - INT` guards
-/// against bash versions that start a background subshell with INT ignored. A
-/// background child also gets stdin on /dev/null, which `0<&0` undoes for the
-/// one rank that may read the step's input.
+/// A non-interactive bash starts a background command with INT and QUIT
+/// ignored, and an ignored signal survives the exec. `trap - INT QUIT` puts both
+/// back to the dispositions the wrapper itself started with. A background child
+/// also gets stdin on /dev/null, which `0<&0` undoes for the one rank that may
+/// read the step's input.
 fn rank_subshell(command: &str, keep_stdin: bool) -> String {
     let stdin = if keep_stdin { " 0<&0" } else { "" };
-    format!("( trap - INT; exec {command} ){stdin}")
+    format!("( trap - INT QUIT; exec {command} ){stdin}")
 }
 
 /// Start `command` as a background rank whose output is prefixed with `[label] `.
@@ -1767,6 +1768,9 @@ touch "$D/ready.$N"
 N=${SPUR_LOCALID:-0}
 D="@DIR@"
 echo $$ > "$D/pid.$N"
+while read -r key value; do
+  [ "$key" = "SigIgn:" ] && echo "$value" > "$D/sigign.$N"
+done < /proc/$$/status
 : > "$D/ready.$N"
 exec sleep 600
 "#;
@@ -1915,6 +1919,22 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                     Some((sig, words.next()?.parse().ok()?))
                 })
                 .collect()
+        }
+
+        /// A handler-less rank must start with neither INT nor QUIT ignored, as
+        /// seen from the rank itself.
+        fn assert_int_and_quit_not_ignored(&self, rank: u32) {
+            let ignored = u64::from_str_radix(self.read(&format!("sigign.{rank}")).trim(), 16)
+                .unwrap_or_else(|_| {
+                    panic!("rank {rank} reported no SigIgn\n{}", self.diagnostics())
+                });
+            let int_and_quit = (1 << (libc::SIGINT - 1)) | (1 << (libc::SIGQUIT - 1));
+            assert_eq!(
+                ignored & int_and_quit,
+                0,
+                "rank {rank} SigIgn {ignored:#x}\n{}",
+                self.diagnostics()
+            );
         }
 
         fn rank_pid(&self, rank: u32) -> u32 {
@@ -2842,6 +2862,7 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
             let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
             rig.spawn(&wrapper, &[]);
             rig.wait_for("ready.0");
+            rig.assert_int_and_quit_not_ignored(0);
             rig.signal(rig.pid(), signal);
             assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
         }
@@ -2874,6 +2895,8 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                 rig.spawn(&build(&rig.rank_path()), &[("SPUR_LABEL", label)]);
                 rig.wait_for("ready.0");
                 rig.wait_for("ready.1");
+                rig.assert_int_and_quit_not_ignored(0);
+                rig.assert_int_and_quit_not_ignored(1);
                 rig.signal(rig.pid(), signal);
                 assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
             }
@@ -2942,6 +2965,7 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
             let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, false, false);
             rig.spawn(&wrapper, &[]);
             rig.wait_for("ready.0");
+            rig.assert_int_and_quit_not_ignored(0);
             rig.signal(rig.pid(), signal);
             assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
         }
