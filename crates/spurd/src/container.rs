@@ -125,7 +125,13 @@ pub(crate) fn container_dir() -> PathBuf {
 
 fn container_root_available(path: &Path) -> bool {
     if path.is_dir() {
-        return nix::unistd::eaccess(path, nix::unistd::AccessFlags::W_OK).is_ok();
+        return nix::unistd::eaccess(
+            path,
+            nix::unistd::AccessFlags::R_OK
+                | nix::unistd::AccessFlags::W_OK
+                | nix::unistd::AccessFlags::X_OK,
+        )
+        .is_ok();
     }
     std::fs::DirBuilder::new()
         .recursive(true)
