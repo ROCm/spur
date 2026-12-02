@@ -1515,6 +1515,23 @@ mod tests {
     }
 
     #[test]
+    fn test_core_job_spec_to_proto_k8s_request() {
+        let spec = spur_core::job::JobSpec {
+            k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: spur_core::k8s_job::K8sDistro::K0s,
+                control_plane: 3,
+            }),
+            ..Default::default()
+        };
+        let k8s = core_job_spec_to_proto(&spec).k8s.expect("k8s request kept");
+        assert_eq!(k8s.name, "dev");
+        assert_eq!(k8s.distro, "k0s");
+        assert_eq!(k8s.control_plane, 3);
+        assert!(core_job_spec_to_proto(&Default::default()).k8s.is_none());
+    }
+
+    #[test]
     fn test_core_job_spec_to_proto_time_limit() {
         let spec = spur_core::job::JobSpec {
             time_limit: Some(chrono::Duration::seconds(7200)),

@@ -31,7 +31,7 @@ pub struct K8sJobSpec {
 }
 
 impl K8sJobSpec {
-    /// Checks the request against the job's node count.
+    /// The node count is a parameter because the job's final count is settled at submit.
     pub fn validate(&self, num_nodes: u32) -> Result<(), String> {
         validate_cluster_name(&self.name)?;
         crate::k0s::validate_control_plane_replicas(self.control_plane)?;
