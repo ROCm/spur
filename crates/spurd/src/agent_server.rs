@@ -12564,8 +12564,9 @@ impl AgentService {
     /// Refuse a controller-only RPC unless the verified caller is the cluster controller.
     ///
     /// These RPCs (launch/run/cancel/suspend, kubeconfig, join-token, cluster component and
-    /// k8s-node control, mesh apply) drive work and secrets that only the control plane may request; a valid *user* token — which verifies identically to the
-    /// controller's under the shared cluster key — must not reach them by dialing the agent directly.
+    /// k8s-node control, mesh apply) drive work and secrets that only the control plane may
+    /// request; a valid *user* token — which verifies identically to the controller's under the
+    /// shared cluster key — must not reach them by dialing the agent directly.
     /// An unauthenticated caller is tolerated only under `permissive`/`disabled` (there is no
     /// identity to check), matching the rest of the agent's no-auth behavior.
     fn require_controller<T>(request: &Request<T>) -> Result<(), Status> {
@@ -21184,6 +21185,11 @@ mod tests {
             .expect("the controller passes the gate")
             .into_inner();
         assert!(!resp.drained);
+        assert!(
+            resp.message.contains("non-empty node name"),
+            "the controller request must exit before any k0s command: {}",
+            resp.message
+        );
     }
 
     #[tokio::test]
@@ -21202,6 +21208,11 @@ mod tests {
             .expect("the controller passes the gate")
             .into_inner();
         assert!(!resp.deleted);
+        assert!(
+            resp.message.contains("non-empty node name"),
+            "the controller request must exit before any k0s command: {}",
+            resp.message
+        );
     }
 
     #[tokio::test]
