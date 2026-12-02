@@ -896,10 +896,16 @@ came from, so a ``maxwall`` limit it inherited is left alone; bound such a job w
 ``scontrol update``.
 
 The switch takes effect on ``scontrol reconfigure``, with no restart. It is off by
-default because turning it on can end live work at once. The
-lowered limit goes through the replicated log, so it survives a change of leader.
-The controller that writes it needs the new operation, so a controller older than
-this feature cannot replay a log that contains it.
+default because turning it on can end live work at once. While it is on, both the
+lowered limit and a limit set with ``scontrol update`` go through the replicated
+log, so a new leader keeps them after a change of leader. A controller older than
+this feature cannot replay a log that contains either, so upgrade every controller
+before turning the switch on.
+
+A limit set with ``scontrol update`` while the switch was off is held only by the
+controller that accepted it. After a change of leader, the new leader still sees the
+job's earlier limit and lowers it if a ``maxwall`` supplied that limit. Set such a
+limit again after turning the switch on.
 
 .. _limits-unreadable:
 

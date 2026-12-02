@@ -205,6 +205,14 @@ pub enum WalOperation {
         job_id: JobId,
         time_limit_secs: i64,
     },
+    /// Set a job's time limit to one chosen with `scontrol update`, which no `MaxWall`
+    /// replaces later. Without `may_lengthen` a raise is refused at apply, so an update
+    /// cannot overtake a shorter limit written earlier in the log.
+    JobTimeLimitSet {
+        job_id: JobId,
+        time_limit_secs: i64,
+        may_lengthen: bool,
+    },
     /// Back off a job that failed dispatch before ever leaving Pending, where
     /// `JobStateChange`'s transition-gated backoff can't apply. NoOp on replay
     /// if the job has since left Pending.
@@ -748,6 +756,7 @@ impl WalOperation {
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
             | Self::JobTimeLimitChange { .. }
+            | Self::JobTimeLimitSet { .. }
             | Self::JobDispatchBackoff { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
@@ -801,6 +810,7 @@ impl WalOperation {
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
             | Self::JobTimeLimitChange { .. }
+            | Self::JobTimeLimitSet { .. }
             | Self::JobDispatchBackoff { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
@@ -910,6 +920,29 @@ mod job_state_change_wal_tests {
             WalOperation::JobTimeLimitChange {
                 job_id: 7,
                 time_limit_secs: 3600
+            }
+        ));
+    }
+
+    #[test]
+    fn job_time_limit_set_has_a_frozen_wire_form() {
+        let op = WalOperation::JobTimeLimitSet {
+            job_id: 7,
+            time_limit_secs: 3600,
+            may_lengthen: false,
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            json,
+            r#"{"JobTimeLimitSet":{"job_id":7,"time_limit_secs":3600,"may_lengthen":false}}"#
+        );
+        let back: WalOperation = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            WalOperation::JobTimeLimitSet {
+                job_id: 7,
+                time_limit_secs: 3600,
+                may_lengthen: false
             }
         ));
     }
