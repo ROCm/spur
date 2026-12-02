@@ -2480,18 +2480,26 @@ fn spool_dir_error(
     // permission failure on the node-owned root, which sends the reader to the wrong
     // path entirely.
     let (dir, err) = failures.remove(chosen);
-    // The chosen candidate goes last and without its errno: its error is the source,
-    // which a `{:#}` render appends right after it.
-    let attempts = failures
+    let err = anyhow::Error::new(err).context(spool_failure_context(&dir, &failures));
+    classify_spool_error(&dir, owned_root.unwrap_or(&dir), err)
+}
+
+/// `chosen` goes last and without its errno: its error is the source, which a `{:#}`
+/// render appends right after it. A root agent has a single candidate, so the
+/// common case keeps the plain one-path message.
+fn spool_failure_context(chosen: &Path, others: &[(PathBuf, std::io::Error)]) -> String {
+    if others.is_empty() {
+        return format!("create job spool dir {}", chosen.display());
+    }
+    let attempts = others
         .iter()
         .map(|(dir, err)| format!("{}: {err}; ", dir.display()))
         .collect::<String>();
-    let err = anyhow::Error::new(err).context(format!(
+    format!(
         "create job spool dir, tried {} candidates: {attempts}{}",
-        failures.len() + 1,
-        dir.display()
-    ));
-    classify_spool_error(&dir, owned_root.unwrap_or(&dir), err)
+        others.len() + 1,
+        chosen.display()
+    )
 }
 
 /// Remove a job's spool directory (best-effort), mirroring Slurm purging its
@@ -3712,6 +3720,61 @@ mod tests {
                 && text.ends_with(&format!("{}: {eacces}", owned_spool().display()))
                 && text.matches(&eacces).count() == 1,
             "each candidate must carry its own errno once, got: {text}"
+        );
+    }
+
+    #[test]
+    fn a_single_spool_candidate_keeps_the_plain_message() {
+        assert_eq!(
+            spool_failure_context(&owned_spool(), &[]),
+            format!("create job spool dir {}", owned_spool().display())
+        );
+    }
+
+    #[test]
+    fn two_spool_candidates_name_the_other_first_with_its_errno() {
+        let enotdir = std::io::Error::from_raw_os_error(libc::ENOTDIR);
+        assert_eq!(
+            spool_failure_context(
+                &owned_spool(),
+                &[(
+                    fallback_spool(),
+                    std::io::Error::from_raw_os_error(libc::ENOTDIR)
+                )]
+            ),
+            format!(
+                "create job spool dir, tried 2 candidates: {}: {enotdir}; {}",
+                fallback_spool().display(),
+                owned_spool().display()
+            )
+        );
+    }
+
+    #[test]
+    fn three_spool_candidates_keep_their_order_before_the_chosen_one() {
+        let third = PathBuf::from("/scratch/spur/job1");
+        let enotdir = std::io::Error::from_raw_os_error(libc::ENOTDIR);
+        let enospc = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        assert_eq!(
+            spool_failure_context(
+                &owned_spool(),
+                &[
+                    (
+                        fallback_spool(),
+                        std::io::Error::from_raw_os_error(libc::ENOTDIR)
+                    ),
+                    (
+                        third.clone(),
+                        std::io::Error::from_raw_os_error(libc::ENOSPC)
+                    ),
+                ]
+            ),
+            format!(
+                "create job spool dir, tried 3 candidates: {}: {enotdir}; {}: {enospc}; {}",
+                fallback_spool().display(),
+                third.display(),
+                owned_spool().display()
+            )
         );
     }
 
