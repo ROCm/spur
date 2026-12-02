@@ -428,8 +428,9 @@ User keys
      - Aggregate TRES cap across the association's jobs.
    * - ``maxwall`` (alias ``maxwallduration``)
      - unset (no limit)
-     - Maximum wall-clock time per job. Also supplies the time limit for a job
-       that requests none — see :ref:`maxwall-default`.
+     - Maximum wall-clock time per job. A job that asks for more is rejected at
+       submit, whatever its QOS flags (see :ref:`deny-on-limit`). Also supplies
+       the time limit for a job that requests none — see :ref:`maxwall-default`.
 
 .. note::
 
@@ -597,8 +598,11 @@ QOS keys
      - Maximum running jobs per user under this QOS. See :ref:`limit-values`.
    * - ``maxwall``
      - unset (no limit)
-     - Maximum wall-clock time per job. Also supplies the time limit for a job
-       that requests none — see :ref:`maxwall-default`.
+     - Maximum wall-clock time per job. A job that asks for more is accepted and
+       pends with ``QOSMaxWallDurationPerJobLimit``; on a job QOS, set
+       ``DenyOnLimit`` to reject it at submit instead (see :ref:`deny-on-limit`).
+       Also supplies the time limit for a job that requests none — see
+       :ref:`maxwall-default`.
    * - ``maxtresperjob``
      - ``""``
      - TRES cap for a single job (see `TRES`_).
@@ -714,7 +718,9 @@ Three families behave differently:
 - **Submit-count limits** (``maxsubmitjobs``, ``grpsubmit``,
   ``maxsubmitjobsperuser``, ``maxsubmitjobsperaccount``) and the association
   ``maxwall`` always **reject** the submission when breached. A rejected job is
-  never queued. These count pending **and** running jobs.
+  never queued. The submit counts include pending **and** running jobs. The
+  association ``maxwall`` is stricter than Slurm here, which rejects it only
+  under ``DenyOnLimit``.
 - **Standalone resource limits** (per-job TRES on both the QOS **and** the
   association, plus QOS wall) reject at submit only when the governing QOS
   carries the ``DenyOnLimit`` flag; otherwise the job is accepted and **pends**
@@ -746,6 +752,23 @@ Set ``DenyOnLimit`` through the QOS ``flags`` key:
 .. code-block:: bash
 
    sacctmgr modify qos name=highprio set flags=DenyOnLimit
+
+With ``highprio`` at ``maxwall=1-00:00:00``, a ``-t 1-01:00:00`` job is then
+rejected at submit instead of pending:
+
+.. code-block:: console
+
+   $ sbatch -q highprio -t 1-01:00:00 job.sh
+   Error: job submission failed
+
+   Caused by:
+       code: 'Client specified an invalid argument', message: "the requested wall time exceeds the QOS per-job limit (QOSMaxWallDurationPerJobLimit)"
+
+The flag covers every standalone limit of the QOS at once. A job whose own
+request is over the QOS per-job, per-user or group TRES cap is rejected too.
+That includes a job asking for more nodes than the QOS group node cap, which
+without the flag could wait in the queue and borrow idle nodes
+(see :doc:`idle-fill-scheduling`).
 
 .. _limits-charged-at-start:
 

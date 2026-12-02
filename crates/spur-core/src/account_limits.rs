@@ -181,8 +181,8 @@ pub fn check_account_submit_limits(
     None
 }
 
-/// Association `MaxWallDurationPerJob` breach. Slurm denies this
-/// unconditionally at submission (it does not depend on `DenyOnLimit`).
+/// Association `MaxWallDurationPerJob` breach, denied at submission whatever the
+/// QOS `DenyOnLimit`. Stricter than Slurm, which denies it only under that flag.
 pub fn check_account_wall_limit(spec: &JobSpec, limits: &AccountLimits) -> Option<PendingReason> {
     match limits.max_wall_minutes {
         Some(max_wall) if wall_breach(spec, max_wall) => {

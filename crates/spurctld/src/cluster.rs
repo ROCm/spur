@@ -27385,6 +27385,39 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_denies_a_qos_max_wall_breach_only_with_deny_on_limit() {
+        let limits = spur_core::accounting::QosLimits {
+            max_wall_minutes: Some(60),
+            ..Default::default()
+        };
+        let wall_spec = |minutes| {
+            let mut spec = basic_spec("wall");
+            spec.account = Some("research".into());
+            spec.qos = Some("normal".into());
+            spec.time_limit = Some(chrono::Duration::minutes(minutes));
+            spec
+        };
+
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.association_cache()
+            .insert_allowed_qos("testuser", "research", &["normal"]);
+        cm.qos_cache()
+            .insert(qos_with_limits("normal", limits.clone(), false));
+        assert!(cm.submit_job(wall_spec(61)).is_ok());
+
+        let dir2 = TempDir::new().unwrap();
+        let cm2 = test_cluster(&dir2).await;
+        cm2.association_cache()
+            .insert_allowed_qos("testuser", "research", &["normal"]);
+        cm2.qos_cache()
+            .insert(qos_with_limits("normal", limits, true));
+        assert!(cm2.submit_job(wall_spec(60)).is_ok());
+        let err = cm2.submit_job(wall_spec(61)).unwrap_err();
+        assert_submit_denied(&err, "QOSMaxWallDurationPerJobLimit");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_admits_over_maxtime_when_enforcement_off() {
         // Default EnforcePartLimits=No: an over-MaxTime job is admitted (and
         // will pend with PartitionTimeLimit), not rejected at submit.
