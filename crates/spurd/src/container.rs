@@ -1549,6 +1549,75 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires unshare with user namespaces and setpriv"]
+    fn container_root_availability_requires_read_write_and_search() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "SPUR_CONTAINER_ROOT_ACCESS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "setpriv",
+                    "--bounding-set=-all",
+                    "--inh-caps=-all",
+                    "--ambient-caps=-all",
+                    "--no-new-privs",
+                    "--",
+                ])
+                .arg(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "container::tests::container_root_availability_requires_read_write_and_search",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("isolated directory access test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("running 1 test"),
+                "{}\n{stdout}\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        let directory = container_root_fixture();
+        let root = directory.path().join("containers");
+        std::fs::create_dir(&root).expect("container directory");
+        let sentinel = root.join("sentinel");
+        std::fs::write(&sentinel, "preserved").expect("sentinel");
+        // Namespace root also loses DAC capabilities so permissions control these checks.
+        for (mode, available) in [
+            (0o700, true),
+            (0o600, false),
+            (0o300, false),
+            (0o500, false),
+        ] {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))
+                .expect("fixture permissions");
+            let actual = container_root_available(&root);
+            let unchanged_mode = std::fs::metadata(&root)
+                .expect("directory metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("restore fixture permissions");
+            assert_eq!(actual, available, "mode {mode:o}");
+            assert_eq!(unchanged_mode, mode);
+            assert_eq!(
+                std::fs::read_to_string(&sentinel).expect("sentinel contents"),
+                "preserved"
+            );
+        }
+    }
+
+    #[test]
     fn a_named_rootfs_with_an_automatic_name_survives_normal_cleanup() {
         let directory = container_root_fixture();
         let named = directory.path().join("job_1");
