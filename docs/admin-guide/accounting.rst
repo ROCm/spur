@@ -871,6 +871,11 @@ smallest ``maxwall`` now governing it is shorter than the limit it has, lowers t
 job's time limit to that value. ``squeue`` and ``scontrol show job`` report the
 new limit.
 
+For a job submitted to several partitions (``-p gpu,cpu``), a partition QOS
+``maxwall`` counts only for the partition the job is running in. While the job is
+still pending, the smallest across all the partitions it may start in applies, as at
+submit.
+
 A job past its new limit ends ``TIMEOUT`` through the usual time-limit path:
 SIGTERM, then SIGKILL after ``timeout_kill_wait_secs``. A running job that has
 already outlived the cap is stopped on the next pass.
