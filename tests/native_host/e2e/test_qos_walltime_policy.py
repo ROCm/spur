@@ -124,3 +124,69 @@ class TestPartitionAndQosWallTimePolicy:
             _wait_pending_reason(cluster, short_job, "QOSMaxWallDurationPerJobLimit")
         finally:
             cluster.cli_allow_fail(["scancel", str(short_job)])
+
+
+class TestWallLimitsRejectedAtSubmit:
+    @pytest.fixture
+    def cluster_config_overrides(self):
+        return {
+            "scheduler": {"default_time_limit_minutes": 0},
+            "partitions": [
+                {"name": "default", "state": "UP", "default": True, "nodes": "ALL"}
+            ],
+        }
+
+    def test_deny_on_limit_rejects_a_job_over_the_qos_maxwall(self, accounting_cluster):
+        cluster = accounting_cluster
+        cluster.sacctmgr(
+            ["add", "qos", "name=deny-window", "maxwall=1", "flags=DenyOnLimit"]
+        )
+        script = cluster.write_file("deny-window.sh", "#!/bin/bash\nsleep 5\n")
+
+        within = parse_job_id(
+            cluster.sbatch_when_qos_ready(
+                ["-J", "deny-within", "-N", "1", "-q", "deny-window", "-t", "1", script],
+            )
+        )
+        assert within is not None
+        assert wait_job(cluster, within, timeout=30) == "CD"
+
+        code, out = cluster.cli_with_exit(
+            ["sbatch", "-J", "deny-over", "-N", "1", "-q", "deny-window", "-t", "2", script]
+        )
+        assert code != 0, out
+        assert "QOSMaxWallDurationPerJobLimit" in out, out
+
+    def test_association_maxwall_rejects_under_a_qos_without_deny_on_limit(
+        self, accounting_cluster
+    ):
+        cluster = accounting_cluster
+        user = cluster.nodes[0].user
+        cluster.sacctmgr(["add", "qos", "name=open-window"])
+        cluster.sacctmgr(["add", "account", "name=wallcapped"])
+        cluster.sacctmgr(
+            [
+                "add",
+                "user",
+                f"name={user}",
+                "account=wallcapped",
+                "maxwall=1",
+                "qos=open-window",
+                "defaultqos=open-window",
+            ]
+        )
+        # Past the association cache refresh floor (10s), else the cap is not loaded.
+        time.sleep(15)
+        script = cluster.write_file("assoc-wall.sh", "#!/bin/bash\nsleep 5\n")
+
+        within = parse_job_id(
+            cluster.sbatch(["-J", "assoc-within", "-N", "1", "-A", "wallcapped", "-t", "1", script])
+        )
+        assert within is not None
+        assert wait_job(cluster, within, timeout=30) == "CD"
+
+        code, out = cluster.cli_with_exit(
+            ["sbatch", "-J", "assoc-over", "-N", "1", "-A", "wallcapped", "-t", "2", script]
+        )
+        assert code != 0, out
+        assert "AssocMaxWallDurationPerJobLimit" in out, out
