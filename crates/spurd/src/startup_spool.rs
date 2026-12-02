@@ -3,8 +3,8 @@
 
 use crate::agent_server::AgentService;
 use crate::spool_fs::{
-    budget_exhausted, directory_names, inode_identity, kept_reason, open_child, open_directory,
-    read_mounts, Bound, JobSpool, Mount, SpoolKind, SpoolRoot,
+    budget_exhausted, directory_names, kept_reason, open_child, open_directory, read_mounts, Bound,
+    JobSpool, Mount, SpoolKind, SpoolRoot,
 };
 use nix::fcntl::{openat, OFlag};
 use nix::sys::stat::Mode;
@@ -1170,6 +1170,30 @@ fn process_state(stat: &[u8]) -> io::Result<&[u8]> {
     stat_field(stat, 0)
 }
 
+fn cached_inode_identity(directory: &File) -> io::Result<(u64, u64)> {
+    let mut metadata = unsafe { std::mem::zeroed::<libc::statx>() };
+    // Pinned identity must not force remote filesystem metadata to refresh.
+    let result = unsafe {
+        libc::statx(
+            directory.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_INO,
+            &mut metadata,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if metadata.stx_mask & libc::STATX_INO == 0 {
+        return Err(io::Error::other("cannot establish cached inode identity"));
+    }
+    Ok((
+        libc::makedev(metadata.stx_dev_major, metadata.stx_dev_minor),
+        metadata.stx_ino,
+    ))
+}
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct RootIdentity {
     device: u64,
@@ -1179,33 +1203,15 @@ struct RootIdentity {
 
 impl RootIdentity {
     fn read(directory: &File) -> io::Result<Self> {
-        let mut metadata = unsafe { std::mem::zeroed::<libc::statx>() };
-        // Root-view identity must not force remote filesystem metadata to refresh.
-        let result = unsafe {
-            libc::statx(
-                directory.as_raw_fd(),
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
-                libc::STATX_INO,
-                &mut metadata,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if metadata.stx_mask & libc::STATX_INO == 0 {
-            return Err(io::Error::other(
-                "cannot establish task root inode identity",
-            ));
-        }
+        let (device, inode) = cached_inode_identity(directory)?;
         let mount_id = fd_mount_id(Path::new(&format!(
             "/proc/self/fdinfo/{}",
             directory.as_raw_fd()
         )))
         .ok_or_else(|| io::Error::other("cannot establish task root mount identity"))?;
         Ok(Self {
-            device: libc::makedev(metadata.stx_dev_major, metadata.stx_dev_minor),
-            inode: metadata.stx_ino,
+            device,
+            inode,
             mount_id,
         })
     }
@@ -1511,9 +1517,14 @@ fn protect_holder(
     if !target.is_absolute() || remote {
         return Ok(());
     }
-    match fs::metadata(holder) {
-        Ok(metadata) if holders.devices.contains(&metadata.dev()) => {
-            inventory.held.insert(inode_identity(&metadata));
+    let identity = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+        .open(holder)
+        .and_then(|file| cached_inode_identity(&file));
+    match identity {
+        Ok(identity) if holders.devices.contains(&identity.0) => {
+            inventory.held.insert(identity);
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1531,5 +1542,38 @@ fn protect_target(target: &Path, candidates: &[Candidate], protected: &mut HashS
         if target.starts_with(&candidate.path) {
             protected.insert(candidate.spool.job_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn task_root_identity_distinguishes_chroots_and_replacements() {
+        let directory = tempfile::tempdir().unwrap();
+        let task = directory.path().join("task");
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        for path in [&task, &first, &second] {
+            fs::create_dir(path).unwrap();
+        }
+        symlink(&first, task.join("root")).unwrap();
+        let before = TaskRoot::open_task(&task, false).unwrap().unwrap();
+        let table_path = directory.path().join("mountinfo");
+        fs::write(
+            &table_path,
+            format!("{} 0 0:1 / / rw - ext4 none rw\n", before.identity.mount_id),
+        )
+        .unwrap();
+        let table = MountTable::read(&table_path).unwrap();
+        assert!(!before.is_namespace_root(&table));
+        fs::remove_file(task.join("root")).unwrap();
+        symlink(&second, task.join("root")).unwrap();
+        let after = TaskRoot::open_task(&task, false).unwrap().unwrap();
+        assert!(before.view_identity() != after.view_identity());
+        assert!(before.identity.mount_id == after.identity.mount_id);
+        assert!(before.identity.inode != after.identity.inode);
     }
 }
