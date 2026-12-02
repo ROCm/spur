@@ -55,6 +55,8 @@ Accounting migrations, bring-up, and outage semantics are in `docs/knowledge/acc
 - Native signing keys are `None` unless `plugin = "spur"`, and then `sign_dispatch_credential()` / `sign_step_credential()` return empty strings.
 - A handler that writes its own audit row in the same transaction must call `mark_recorded_in_band()` to suppress the audit layer's duplicate.
 
+- **Kubernetes cluster jobs (`JobSpec.k8s`) are gated twice, in `k8s_submit.rs`.** Their owner gets root on the job's nodes, so the `SlurmController::submit_job` handler (`authorize_k8s_cluster_job`) runs `k8s_submit_permitted` on the node that handles the write: after the forward-to-leader decision and `bind_spec_to_identity`, so it applies once and neither a forwarded request nor REST (`dispatch()`) can skip it. Only an Operator or Administrator (`identity_operates_jobs`, so `[auth] cluster_admins` counts) may submit, for themselves or another accounting operator; with no verified identity only `root` or an accounting operator may own one. `ClusterManager::submit_job` then applies `k8s_submit_ruling` (exclusive, no requeue/array/het/container, valid request, cluster name unused by a job for which `JobState::is_terminal` is false) before node-count normalization.
+
 ## Pitfalls
 
 - `accounting_block()` fails closed: before the first successful cache load, jobs naming a QOS or account are held in `Pending` (`AccountingUnavailable`).

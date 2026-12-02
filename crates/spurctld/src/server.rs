@@ -1408,6 +1408,30 @@ impl ControllerService {
         identity_operates_jobs(&self.cluster, identity)
     }
 
+    /// A cluster job's owner gets root on its nodes. Runs on the node that handles the
+    /// write, after `bind_spec_to_identity`, so `spec.user` is the verified caller.
+    fn authorize_k8s_cluster_job(
+        &self,
+        spec: &spur_core::job::JobSpec,
+        identity: Option<&spur_core::auth::Identity>,
+    ) -> Result<(), Status> {
+        if spec.k8s.is_none() {
+            return Ok(());
+        }
+        let permitted = crate::k8s_submit::k8s_submit_permitted(
+            identity.map(|id| id.user.as_str()),
+            self.caller_is_operator(identity),
+            &spec.user,
+            self.cluster.association_cache().is_operator(&spec.user),
+        );
+        if permitted {
+            return Ok(());
+        }
+        Err(Status::permission_denied(
+            "Kubernetes cluster jobs are limited to Spur Operators and Administrators",
+        ))
+    }
+
     /// Who may cancel a job they do not own.
     ///
     /// Verified Operators/Administrators always may. The k8s operator talks to
@@ -1997,6 +2021,7 @@ impl SlurmController for ControllerService {
 
         let mut core_spec = proto_to_job_spec(spec)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
+        self.authorize_k8s_cluster_job(&core_spec, identity.as_ref())?;
 
         // Clamp a non-privileged caller's base priority to the configured ceiling before it reaches
         // the scheduler, so one submission cannot front-run the whole queue. Non-fatal: clamp + warn.
@@ -8227,6 +8252,100 @@ mod tests {
         assert!(job.spec.srun_job);
         assert!(job.spec.script.is_none());
         assert!(job.spec.argv.is_empty());
+    }
+
+    fn identity_request(user: &str, spec: spur_proto::proto::JobSpec) -> Request<SubmitJobRequest> {
+        let mut request = Request::new(SubmitJobRequest { spec: Some(spec) });
+        request.extensions_mut().insert(spur_core::auth::Identity {
+            user: user.into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin: false,
+            trusted_unix: true,
+        });
+        request
+    }
+
+    fn k8s_submit_spec(name: &str) -> spur_proto::proto::JobSpec {
+        spur_proto::proto::JobSpec {
+            name: name.into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            exclusive: true,
+            argv: vec!["true".into()],
+            k8s: Some(spur_proto::proto::K8sClusterSpec {
+                name: name.into(),
+                control_plane: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_denied_for_plain_user() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let status = svc
+            .submit_job(identity_request("alice", k8s_submit_spec("dev")))
+            .await
+            .expect_err("a plain user may not submit a cluster job");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert_eq!(
+            status.message(),
+            "Kubernetes cluster jobs are limited to Spur Operators and Administrators"
+        );
+        assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_allowed_for_operator() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("olga", "Operator");
+        let id = svc
+            .submit_job(identity_request("olga", k8s_submit_spec("dev")))
+            .await
+            .expect("an Operator may submit a cluster job")
+            .into_inner()
+            .job_id;
+        assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), Some(id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_allowed_for_cluster_admins_identity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = step_test_config();
+        config.auth.cluster_admins = vec!["erin".into()];
+        let svc = test_service_with(&dir, config).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let id = svc
+            .submit_job(identity_request("erin", k8s_submit_spec("dev")))
+            .await
+            .expect("a cluster_admins identity may submit a cluster job")
+            .into_inner()
+            .job_id;
+        assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), Some(id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_ordinary_job_allowed_for_plain_user() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let spec = spur_proto::proto::JobSpec {
+            name: "plain".into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            argv: vec!["true".into()],
+            ..Default::default()
+        };
+        svc.submit_job(identity_request("alice", spec))
+            .await
+            .expect("a plain user may submit an ordinary job");
     }
 
     #[test]
