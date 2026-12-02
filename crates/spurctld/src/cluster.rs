@@ -5539,6 +5539,7 @@ impl ClusterManager {
             })?;
         }
 
+        let time_limit = self.log_time_limit_set(job_id, time_limit, may_raise_time_limit)?;
         self.apply_unlogged_job_fields(
             job_id,
             time_limit,
@@ -5550,6 +5551,30 @@ impl ClusterManager {
         )?;
         info!(job_id, "job updated");
         Ok(())
+    }
+
+    /// Under `reapply_max_wall`, writes a chosen limit through the log so every replica
+    /// knows no `MaxWall` may replace it; returns the limit left for the unlogged write.
+    /// With the switch off it stays leader-only as before, so a controller without
+    /// `JobTimeLimitSet` is never sent one.
+    fn log_time_limit_set(
+        &self,
+        job_id: JobId,
+        time_limit: Option<chrono::Duration>,
+        may_lengthen: bool,
+    ) -> anyhow::Result<Option<chrono::Duration>> {
+        let Some(limit) = time_limit.filter(|_| self.config().scheduler.reapply_max_wall) else {
+            return Ok(time_limit);
+        };
+        let resp = self.propose(WalOperation::JobTimeLimitSet {
+            job_id,
+            time_limit_secs: limit.num_seconds(),
+            may_lengthen,
+        })?;
+        if resp.time_limit_raise_refused {
+            return Err(time_limit_raise_refused(job_id).into());
+        }
+        Ok(None)
     }
 
     /// Lower the limit of every pending or running job whose limit came from a
@@ -10531,6 +10556,21 @@ impl ClusterManager {
                     {
                         job.spec.time_limit = Some(limit);
                         job.spec.time_limit_from_wall_cap = true;
+                    }
+                }
+            }
+            WalOperation::JobTimeLimitSet {
+                job_id,
+                time_limit_secs,
+                may_lengthen,
+            } => {
+                if let Some(job) = jobs.get_mut(job_id) {
+                    let limit = chrono::Duration::seconds(*time_limit_secs);
+                    if !may_lengthen && raises_time_limit(job.spec.time_limit, Some(limit)) {
+                        response.time_limit_raise_refused = true;
+                    } else {
+                        job.spec.time_limit = Some(limit);
+                        job.spec.time_limit_from_wall_cap = false;
                     }
                 }
             }
@@ -43898,6 +43938,120 @@ state = "UP"
             cm.get_job(id).unwrap().spec.time_limit,
             Some(chrono::Duration::minutes(30))
         );
+    }
+
+    fn reapply_max_wall_config() -> SlurmConfig {
+        let mut config = test_config();
+        config.scheduler.reapply_max_wall = true;
+        config
+    }
+
+    /// Sets the limit, then a logged priority that marks when a replay has reached it.
+    fn set_time_limit_by_hand(cm: &ClusterManager, id: JobId, limit: chrono::Duration) {
+        cm.update_job(id, Some(limit), None, None, None, None, None, None, true)
+            .unwrap();
+        cm.update_job(id, None, Some(77), None, None, None, None, None, true)
+            .unwrap();
+    }
+
+    fn replayed_past_the_hand_set_limit(cm: &ClusterManager, id: JobId) {
+        wait_for("the log replays past the hand-set limit", || {
+            cm.get_job(id).is_some_and(|j| j.priority == 77)
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_set_by_hand_reaches_a_controller_rebuilt_from_the_log() {
+        let minutes = chrono::Duration::minutes;
+        let dir = TempDir::new().unwrap();
+        let id = {
+            let cm = test_cluster_with_config(&dir, reapply_max_wall_config()).await;
+            let id = untimed_job_under_burst(&cm, Some(240)).await;
+            set_time_limit_by_hand(&cm, id, minutes(180));
+            id
+        };
+
+        let replayed = test_cluster_with_config(&dir, reapply_max_wall_config()).await;
+        replayed_past_the_hand_set_limit(&replayed, id);
+        let job = replayed.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(minutes(180)));
+        assert!(!job.spec.time_limit_from_wall_cap);
+
+        replayed
+            .association_cache()
+            .insert_allowed_qos("testuser", "research", &["burst"]);
+        set_burst_max_wall(&replayed, Some(30));
+        assert_eq!(replayed.reapply_max_wall().unwrap(), 0);
+        assert_eq!(
+            replayed.get_job(id).unwrap().spec.time_limit,
+            Some(minutes(180))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_set_by_hand_stays_off_the_log_without_reapply_max_wall() {
+        let minutes = chrono::Duration::minutes;
+        let dir = TempDir::new().unwrap();
+        let id = {
+            let cm = test_cluster(&dir).await;
+            let id = untimed_job_under_burst(&cm, Some(240)).await;
+            set_time_limit_by_hand(&cm, id, minutes(180));
+            assert_eq!(cm.get_job(id).unwrap().spec.time_limit, Some(minutes(180)));
+            id
+        };
+
+        let replayed = test_cluster(&dir).await;
+        replayed_past_the_hand_set_limit(&replayed, id);
+        assert_eq!(
+            replayed.get_job(id).unwrap().spec.time_limit,
+            Some(minutes(240))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_logged_limit_set_without_the_right_to_lengthen_cannot_raise_it() {
+        let minutes = chrono::Duration::minutes;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = untimed_job_under_burst(&cm, Some(240)).await;
+
+        let refused = cm.apply_operation(&WalOperation::JobTimeLimitSet {
+            job_id: id,
+            time_limit_secs: 300 * 60,
+            may_lengthen: false,
+        });
+        assert!(refused.time_limit_raise_refused);
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(minutes(240)));
+        assert!(job.spec.time_limit_from_wall_cap);
+
+        let shortened = cm.apply_operation(&WalOperation::JobTimeLimitSet {
+            job_id: id,
+            time_limit_secs: 120 * 60,
+            may_lengthen: false,
+        });
+        assert!(!shortened.time_limit_raise_refused);
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(minutes(120)));
+        assert!(!job.spec.time_limit_from_wall_cap);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hand_set_raise_refused_by_the_log_reaches_the_caller() {
+        let minutes = chrono::Duration::minutes;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_config(&dir, reapply_max_wall_config()).await;
+        let id = untimed_job_under_burst(&cm, Some(240)).await;
+
+        let err = cm
+            .log_time_limit_set(id, Some(minutes(300)), false)
+            .expect_err("a raise without the right to lengthen");
+
+        assert!(matches!(
+            err.downcast_ref::<JobUpdateRefusal>(),
+            Some(JobUpdateRefusal::PermissionDenied(_))
+        ));
+        assert_eq!(cm.get_job(id).unwrap().spec.time_limit, Some(minutes(240)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
