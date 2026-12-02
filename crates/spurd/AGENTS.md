@@ -114,3 +114,12 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   uncertain process inventories retain the batch.
 
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
+
+## Cleanup safety boundaries
+
+- Scan all `/proc/<pid>/task/<tid>` state after authoritative queries, outside
+  lifecycle locks. Contention keeps candidates; never wait using stale activity.
+- Fence deletion top-down through pinned directory FDs with daemon ownership and
+  `0700`, under an already protected parent. Keep attachment checks. Different-UID
+  job users cannot detach descendants; daemon-UID and host-root actors are trusted.
+- Missing task inventories or uninspected pinned mount namespaces keep candidates.

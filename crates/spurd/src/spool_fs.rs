@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use nix::fcntl::{openat, openat2, AtFlags, OFlag, OpenHow, ResolveFlag};
-use nix::sys::stat::{fstatat, Mode};
-use nix::unistd::{unlinkat, UnlinkatFlags};
+use nix::sys::stat::{fchmod, fstatat, Mode};
+use nix::unistd::{fchown, geteuid, unlinkat, UnlinkatFlags};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
@@ -320,6 +320,7 @@ impl SpoolRoot {
     }
 
     fn delete_job(&self, spool: &JobSpool, deadline: Option<Instant>) -> io::Result<()> {
+        verify_root(&self.directory)?;
         let name = job_spool_name(spool.job_id);
         let directory =
             match open_child(&self.directory, &name, OFlag::O_RDONLY | OFlag::O_DIRECTORY) {
@@ -331,7 +332,7 @@ impl SpoolRoot {
         if !same_identity(&directory.metadata()?, &spool.metadata) {
             return Err(io::Error::other("job spool changed since discovery"));
         }
-        remove_contents(&directory, deadline)?;
+        remove_contents(&self.directory, &name, &spool.metadata, directory, deadline)?;
         require_identity(&self.directory, &name, &spool.metadata)?;
         absent_is_success(
             unlinkat(&self.directory, name.as_os_str(), UnlinkatFlags::RemoveDir)
@@ -373,11 +374,35 @@ fn require_identity(parent: &File, name: &OsStr, expected: &Metadata) -> io::Res
     Ok(())
 }
 
-fn remove_contents(directory: &File, deadline: Option<Instant>) -> io::Result<()> {
-    let mut stack = vec![TraversalFrame::new(directory.try_clone()?, None)];
+fn fence_directory(directory: &File) -> io::Result<()> {
+    // The already-fenced parent prevents a job user moving this inode during takeover.
+    fchown(directory, Some(geteuid()), None)?;
+    fchmod(directory, Mode::S_IRWXU)?;
+    Ok(())
+}
+
+fn remove_contents(
+    parent: &File,
+    name: &OsStr,
+    metadata: &Metadata,
+    directory: File,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(budget_exhausted());
+    }
+    require_identity(parent, name, metadata)?;
+    fence_directory(&directory)?;
+    let mut stack = vec![TraversalFrame::new(directory, None)];
     while !stack.is_empty() {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(budget_exhausted());
+        }
+        require_identity(parent, name, metadata)?;
+        for frames in stack.windows(2) {
+            if let Some((name, metadata)) = &frames[1].entry {
+                require_identity(&frames[0].directory, name, metadata)?;
+            }
         }
         let depth = stack.len();
         let Some(frame) = stack.last_mut() else {
@@ -418,9 +443,13 @@ fn remove_contents(directory: &File, deadline: Option<Instant>) -> io::Result<()
                 &name,
                 OFlag::O_RDONLY | OFlag::O_DIRECTORY,
             )?;
+            #[cfg(test)]
+            tests::directory_opened(&name);
             if !same_identity(&child.metadata()?, &metadata) {
                 return Err(io::Error::other("spool directory changed during cleanup"));
             }
+            require_identity(&frame.directory, &name, &metadata)?;
+            fence_directory(&child)?;
             stack.push(TraversalFrame::new(child, Some((name, metadata))));
             continue;
         }
@@ -498,7 +527,6 @@ pub(crate) fn cleanup_job_spool_under(root: &Path, job_id: u32) -> io::Result<()
             "job id must be positive",
         ));
     }
-    // Completion owns this job's lifetime, so it skips startup's root ownership check.
     let root = match SpoolRoot::open_for_owned_job(root.to_owned()) {
         Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),

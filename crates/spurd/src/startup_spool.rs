@@ -9,12 +9,14 @@ use crate::spool_fs::{
 use nix::fcntl::OFlag;
 use spur_core::job::JobState;
 use spur_proto::proto::GetJobsResponse;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,41 +87,7 @@ pub(crate) async fn run(
             return summary;
         }
     };
-    // Read before any job lock is taken: a /proc read can block forever, and must not strand locks.
-    let found = candidates.len();
     let paths = Arc::new(paths);
-    let reading = tokio::task::spawn_blocking({
-        let paths = paths.clone();
-        move || {
-            let inventory = activity_inventory(&candidates, &paths, deadline);
-            (candidates, inventory)
-        }
-    });
-    let (candidates, inventory) = match tokio::time::timeout_at(deadline.into(), reading).await {
-        Ok(Ok((candidates, Ok(inventory)))) => (candidates, Arc::new(inventory)),
-        Ok(Ok((candidates, Err(error)))) => {
-            for candidate in &candidates {
-                debug!(job_id = candidate.spool.job_id, path = %candidate.path.display(), "retained job spool: activity inventory uncertain");
-            }
-            warn!(count = found, %error, "retained job spools: activity inventory uncertain");
-            summary.retained += found;
-            summary.log();
-            return summary;
-        }
-        Ok(Err(error)) => {
-            warn!(count = found, %error, "retained job spools: activity inventory failed");
-            summary.retained += found;
-            summary.errors += 1;
-            summary.log();
-            return summary;
-        }
-        Err(_) => {
-            warn!(count = found, "retained job spools: activity inventory exceeded the time budget; startup will continue");
-            summary.retained += found;
-            summary.log();
-            return summary;
-        }
-    };
     let ids: Vec<_> = candidates
         .iter()
         .map(|c| c.spool.job_id)
@@ -164,7 +132,6 @@ pub(crate) async fn run(
                 info!("retaining job spools the controller does not show: private job data hides other users' jobs from this node");
             }
         }
-        let mut guards = Vec::new();
         let mut eligible = Vec::new();
         let mut unconfirmed = 0;
         for &job_id in batch {
@@ -176,15 +143,6 @@ pub(crate) async fn run(
                 unconfirmed += job_candidates.len();
                 continue;
             }
-            let guard = service.spool_lifecycle_guard(job_id).await;
-            if let Some(reason) = service.spool_local_owner(job_id).await {
-                for candidate in &job_candidates {
-                    info!(job_id, path = %candidate.path.display(), reason, "retained locally owned job spool");
-                }
-                summary.retained += job_candidates.len();
-                continue;
-            }
-            guards.push(guard);
             eligible.extend(job_candidates);
         }
         if unconfirmed > 0 {
@@ -197,8 +155,46 @@ pub(crate) async fn run(
         if eligible.is_empty() {
             continue;
         }
+        let count = eligible.len();
+        let (eligible, inventory) = match fresh_inventory(eligible, paths.clone(), deadline).await {
+            Ok(found) => found,
+            Err(error) => {
+                summary.retained += count;
+                warn!(count, %error, "retained directories: activity inventory uncertain");
+                retain_remaining(&candidates, "activity inventory uncertain", &mut summary);
+                break;
+            }
+        };
+        let mut by_job: HashMap<u32, Vec<Candidate>> = HashMap::new();
+        for candidate in eligible {
+            by_job
+                .entry(candidate.spool.job_id)
+                .or_default()
+                .push(candidate);
+        }
+        let mut eligible = Vec::new();
+        let mut guards = Vec::new();
+        for job_id in batch {
+            let Some(job_candidates) = by_job.remove(job_id) else {
+                continue;
+            };
+            let Some(guard) = service.spool_try_lifecycle_guard(*job_id) else {
+                summary.retained += job_candidates.len();
+                info!(job_id, "retained directories: local lifecycle is busy");
+                continue;
+            };
+            if let Some(reason) = service.spool_local_owner(*job_id).await {
+                summary.retained += job_candidates.len();
+                info!(job_id, reason, "retained locally owned directories");
+                continue;
+            }
+            guards.push(guard);
+            eligible.extend(job_candidates);
+        }
+        if eligible.is_empty() {
+            continue;
+        }
         let in_flight = eligible.len();
-        let inventory = inventory.clone();
         #[cfg(test)]
         let gate = paths.worker_gate.clone();
         // Keep guards in the worker so cancellation cannot release launch exclusion
@@ -234,6 +230,22 @@ pub(crate) async fn run(
     }
     summary.log();
     summary
+}
+
+async fn fresh_inventory(
+    candidates: Vec<Candidate>,
+    paths: Arc<ActivityPaths>,
+    deadline: Instant,
+) -> io::Result<(Vec<Candidate>, Arc<Inventory>)> {
+    let worker = tokio::task::spawn_blocking(move || {
+        let inventory = activity_inventory(&candidates, &paths, deadline);
+        (candidates, inventory)
+    });
+    let (candidates, inventory) = tokio::time::timeout_at(deadline.into(), worker)
+        .await
+        .map_err(|_| budget_exhausted())?
+        .map_err(io::Error::other)?;
+    Ok((candidates, Arc::new(inventory?)))
 }
 
 fn retain_remaining(
@@ -359,6 +371,7 @@ fn clean_inactive(
 struct Inventory {
     protected: HashSet<u32>,
     held: HashSet<(u64, u64)>,
+    namespaces: HashSet<PathBuf>,
 }
 
 fn activity_inventory(
@@ -369,6 +382,7 @@ fn activity_inventory(
     let mut inventory = Inventory {
         protected: retained_sessions(&paths.runtime_root)?,
         held: HashSet::new(),
+        namespaces: HashSet::new(),
     };
     inventory
         .protected
@@ -477,51 +491,239 @@ fn inspect_processes(
     deadline: Instant,
     inventory: &mut Inventory,
 ) -> io::Result<()> {
-    let holders = HolderFilter {
-        devices: candidates.iter().map(|c| c.spool.device()).collect(),
-        remote: RemoteMounts::read(&paths.proc_root.join("self/mountinfo"))?,
-    };
+    let own_namespace = mount_namespace(&paths.proc_root.join("self"))?;
+    let mut seen_namespaces = HashSet::new();
+    seen_namespaces.extend(own_namespace.clone());
+    inspect_namespace_pins(&paths.proc_root.join("self"), inventory)?;
+    let devices: HashSet<u64> = candidates
+        .iter()
+        .map(|candidate| candidate.spool.device())
+        .collect();
+    let host = MountTable::read(&paths.proc_root.join("self/mountinfo"))?;
+    let mut namespaces = HashMap::<PathBuf, MountTable>::new();
     for entry in fs::read_dir(&paths.proc_root)? {
         if Instant::now() >= deadline {
             return Err(budget_exhausted());
         }
         let entry = entry?;
-        if entry
+        let Some(_pid) = entry
             .file_name()
             .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            .is_none()
-        {
-            continue;
-        }
-        let path = entry.path();
-        let Some(before) = read_process_stat(&path)? else {
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
             continue;
         };
-        let kernel_thread = is_kernel_thread(&before)?;
-        let result = inspect_process(
-            &path,
-            paths.supervisor_uid,
-            kernel_thread,
-            candidates,
-            &holders,
-            inventory,
-        );
-        let Some(after) = read_process_stat(&path)? else {
+        let process = entry.path();
+        let Some(before) = read_process_stat(&process)? else {
             continue;
         };
-        if process_identity(&before)? != process_identity(&after)?
-            || kernel_thread != is_kernel_thread(&after)?
-        {
+        let result = (|| {
+            let mut found = false;
+            for task in fs::read_dir(process.join("task"))? {
+                if Instant::now() >= deadline {
+                    return Err(budget_exhausted());
+                }
+                let task = task?;
+                if task
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                    .is_none()
+                {
+                    continue;
+                }
+                found = true;
+                let task = task.path();
+                let Some(before) = read_process_stat(&task)? else {
+                    continue;
+                };
+                let kernel_thread = is_kernel_thread(&before)?;
+                let namespace = mount_namespace(&task);
+                let result = (|| {
+                    let namespace = namespace
+                        .as_ref()
+                        .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+                    seen_namespaces.extend(namespace.clone());
+                    let mounts = match namespace.as_ref() {
+                        Some(namespace) if Some(namespace) != own_namespace.as_ref() => {
+                            match namespaces.entry(namespace.clone()) {
+                                Entry::Occupied(entry) => &*entry.into_mut(),
+                                Entry::Vacant(entry) => {
+                                    let table = MountTable::read(&task.join("mountinfo"))?;
+                                    inspect_namespace_pins(&task, inventory)?;
+                                    if table.mounts.is_empty() {
+                                        return Err(io::Error::other("empty mount table"));
+                                    }
+                                    &*entry.insert(table)
+                                }
+                            }
+                        }
+                        _ => &host,
+                    };
+                    let holders = HolderFilter {
+                        devices: &devices,
+                        mounts,
+                    };
+                    inspect_process(
+                        &task,
+                        paths.supervisor_uid,
+                        kernel_thread,
+                        candidates,
+                        &holders,
+                        inventory,
+                    )
+                })();
+                let Some(after) = read_process_stat(&task)? else {
+                    continue;
+                };
+                if process_identity(&before)? != process_identity(&after)?
+                    || kernel_thread != is_kernel_thread(&after)?
+                {
+                    return Err(io::Error::other(
+                        "task identity changed during spool inventory",
+                    ));
+                }
+                if result.is_err() && matches!(process_state(&after)?, b"Z" | b"X") {
+                    continue;
+                }
+                if namespace? != mount_namespace(&task)? {
+                    return Err(io::Error::other(
+                        "task namespace changed during spool inventory",
+                    ));
+                }
+                result?;
+            }
+            if !found {
+                return Err(io::Error::other("empty task inventory for a live process"));
+            }
+            Ok(())
+        })();
+        let Some(after) = read_process_stat(&process)? else {
+            continue;
+        };
+        if process_identity(&before)? != process_identity(&after)? {
             return Err(io::Error::other(
                 "process identity changed during spool inventory",
             ));
         }
-        // An exiting process loses its files piecemeal; it no longer holds anything.
-        if result.is_err() && matches!(process_state(&after)?, b"Z" | b"X") {
+        result?;
+    }
+    if !inventory.namespaces.is_subset(&seen_namespaces) {
+        return Err(io::Error::other(
+            "an uninspected mount namespace is held open",
+        ));
+    }
+    protect_bound_candidates(candidates, &host, &namespaces, &mut inventory.protected);
+    Ok(())
+}
+
+// An exported subtree can stay mounted without any process holding a path or inode in it.
+fn protect_bound_candidates(
+    candidates: &[Candidate],
+    host: &MountTable,
+    namespaces: &HashMap<PathBuf, MountTable>,
+    protected: &mut HashSet<u32>,
+) {
+    for candidate in candidates {
+        let (Some(parent), Some(name)) = (candidate.path.parent(), candidate.path.file_name())
+        else {
+            continue;
+        };
+        let Some((device, inside)) = host.locate(parent) else {
+            continue;
+        };
+        let inside = inside.join(name);
+        // Foreign namespaces can reuse this path spelling without sharing our mount point.
+        let bound = host
+            .mounts
+            .iter()
+            .filter(|mount| !mount.point.starts_with(&candidate.path))
+            .chain(namespaces.values().flat_map(|table| &table.mounts))
+            .any(|mount| {
+                if mount.device != device {
+                    return false;
+                }
+                if mount.root.starts_with(&inside) {
+                    return true;
+                }
+                if !inside.starts_with(&mount.root) {
+                    return false;
+                }
+                // An inherited ancestor at its original address exports no additional alias.
+                !candidate.path.starts_with(&mount.point)
+                    || !host.mounts.iter().any(|original| {
+                        original.device == mount.device
+                            && original.root == mount.root
+                            && original.point == mount.point
+                    })
+            });
+        if bound {
+            protected.insert(candidate.spool.job_id);
+        }
+    }
+}
+
+fn mount_namespace(process: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::read_link(process.join("ns/mnt")) {
+        Ok(namespace) => Ok(Some(namespace)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn inspect_namespace_pins(process: &Path, inventory: &mut Inventory) -> io::Result<()> {
+    let table = match fs::read_to_string(process.join("mountinfo")) {
+        Ok(table) => table,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for line in table.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        if right.split_whitespace().next() != Some("nsfs") {
             continue;
         }
-        result?;
+        let fields: Vec<_> = left.split_whitespace().collect();
+        let id = fields
+            .first()
+            .and_then(|field| field.parse::<u64>().ok())
+            .ok_or_else(|| io::Error::other("invalid namespace mount id"))?;
+        let point = fields
+            .get(4)
+            .ok_or_else(|| io::Error::other("invalid namespace mount point"))?;
+        let point = point
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        let point = Path::new(&point)
+            .strip_prefix("/")
+            .map_err(|_| io::Error::other("relative namespace mount point"))?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(process.join("root").join(point))?;
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+        let opened_id = info
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .and_then(|id| id.trim().parse::<u64>().ok());
+        if opened_id != Some(id) {
+            return Err(io::Error::other(
+                "namespace mount changed during inspection",
+            ));
+        }
+        // NS_GET_NSTYPE distinguishes mount namespaces from ordinary network namespace pins.
+        let kind = unsafe { libc::ioctl(file.as_raw_fd(), 0xb703) };
+        if kind < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if kind == libc::CLONE_NEWNS {
+            inventory
+                .namespaces
+                .insert(PathBuf::from(format!("mnt:[{}]", file.metadata()?.ino())));
+        }
     }
     Ok(())
 }
@@ -569,43 +771,84 @@ fn process_state(stat: &[u8]) -> io::Result<&[u8]> {
     stat_field(stat, 0)
 }
 
-struct HolderFilter {
-    devices: HashSet<u64>,
-    remote: RemoteMounts,
+struct HolderFilter<'a> {
+    devices: &'a HashSet<u64>,
+    mounts: &'a MountTable,
 }
 
-/// Network and FUSE mounts, whose stat can block indefinitely; spools never live on them.
-#[derive(Default)]
-struct RemoteMounts {
-    mounts: Vec<(PathBuf, bool)>,
+struct Mount {
+    id: u64,
+    device: String,
+    root: PathBuf,
+    point: PathBuf,
+    kind: String,
 }
 
-impl RemoteMounts {
+struct MountTable {
+    mounts: Vec<Mount>,
+}
+
+impl MountTable {
     fn read(path: &Path) -> io::Result<Self> {
         let info = match fs::read_to_string(path) {
             Ok(info) => info,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self { mounts: Vec::new() })
+            }
             Err(error) => return Err(error),
         };
         let mounts = info
             .lines()
             .filter_map(|line| {
                 let (left, right) = line.split_once(" - ")?;
-                let point = left.split(' ').nth(4)?;
-                let kind = right.split(' ').next()?;
-                Some((PathBuf::from(unescape_mount_path(point)), is_remote(kind)))
+                let fields: Vec<_> = left.split(' ').collect();
+                Some(Mount {
+                    id: fields.first()?.parse().ok()?,
+                    device: (*fields.get(2)?).to_owned(),
+                    root: PathBuf::from(unescape_mount_path(fields.get(3)?)),
+                    point: PathBuf::from(unescape_mount_path(fields.get(4)?)),
+                    kind: right.split(' ').next()?.to_owned(),
+                })
             })
             .collect();
         Ok(Self { mounts })
     }
 
-    fn contains(&self, path: &Path) -> bool {
+    fn containing(&self, path: &Path) -> Option<&Mount> {
         self.mounts
             .iter()
-            .filter(|(point, _)| path.starts_with(point))
-            .max_by_key(|(point, _)| point.as_os_str().len())
-            .is_some_and(|(_, remote)| *remote)
+            .filter(|mount| path.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.as_os_str().len())
     }
+
+    fn is_remote(&self, path: &Path) -> bool {
+        self.containing(path)
+            .is_some_and(|mount| is_remote(&mount.kind))
+    }
+
+    fn is_remote_id(&self, id: u64) -> Option<bool> {
+        self.mounts
+            .iter()
+            .find(|mount| mount.id == id)
+            .map(|mount| is_remote(&mount.kind))
+    }
+
+    /// The filesystem holding `path` and the path within that filesystem.
+    fn locate(&self, path: &Path) -> Option<(String, PathBuf)> {
+        let mount = self.containing(path)?;
+        let rest = path.strip_prefix(&mount.point).ok()?;
+        Some((mount.device.clone(), mount.root.join(rest)))
+    }
+}
+
+fn fd_mount_id(fdinfo: &Path) -> Option<u64> {
+    fs::read_to_string(fdinfo)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn is_remote(kind: &str) -> bool {
@@ -730,16 +973,25 @@ fn inspect_process(
             None => debug!(process = %path.display(), "ignored unparsable job marker"),
         }
     }
-    let cwd = path.join("cwd");
-    match fs::read_link(&cwd) {
-        Ok(target) => protect_holder(&cwd, &target, candidates, holders, inventory)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound && args.is_empty() => {}
-        Err(error) => return Err(error),
+    for link in ["cwd", "root"] {
+        let link = path.join(link);
+        match fs::read_link(&link) {
+            Ok(target) => protect_holder(&link, &target, None, candidates, holders, inventory)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && args.is_empty() => {}
+            Err(error) => return Err(error),
+        }
     }
     for fd in fs::read_dir(path.join("fd"))? {
-        let fd = fd?.path();
+        let fd = fd?;
+        let mount = fd_mount_id(&path.join("fdinfo").join(fd.file_name()));
+        let fd = fd.path();
         match fs::read_link(&fd) {
-            Ok(target) => protect_holder(&fd, &target, candidates, holders, inventory)?,
+            Ok(target) => {
+                if target.as_os_str().as_bytes().starts_with(b"mnt:[") {
+                    inventory.namespaces.insert(target.clone());
+                }
+                protect_holder(&fd, &target, mount, candidates, holders, inventory)?;
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -751,12 +1003,16 @@ fn inspect_process(
 fn protect_holder(
     holder: &Path,
     target: &Path,
+    mount: Option<u64>,
     candidates: &[Candidate],
     holders: &HolderFilter,
     inventory: &mut Inventory,
 ) -> io::Result<()> {
     protect_target(target, candidates, &mut inventory.protected);
-    if !target.is_absolute() || holders.remote.contains(target) {
+    let remote = mount
+        .and_then(|id| holders.mounts.is_remote_id(id))
+        .unwrap_or_else(|| holders.mounts.is_remote(target));
+    if !target.is_absolute() || remote {
         return Ok(());
     }
     match fs::metadata(holder) {

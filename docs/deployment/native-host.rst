@@ -179,7 +179,8 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   surviving ``spurstepd`` for the job, a populated job cgroup, any process with
   ``SPUR_JOB_ID``, ``SPUR_JOBID``, ``SLURM_JOB_ID`` or ``SLURM_JOBID`` set to
   the job's id, or any process with its working directory or an open file
-  inside it.
+  inside it. Bind mounts that export a spool subtree or an alias of its parent
+  also protect the source, even without an open file or working directory there.
 * A spool root is scanned only if it is owned by the ``spurd`` user and not
   writable by group or others; otherwise ``skipped unsafe or unreadable spool
   root`` is logged and it is left alone.
@@ -189,12 +190,25 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   a launch sent to the node in that window is refused and retried later,
   possibly on the same node, and new steps of jobs already running there fail
   until the pass ends.
-* ``spurd`` reads every process's environment, working directory and open
-  files once, before it locks any job. Without ``CAP_SYS_PTRACE`` (for example
-  in a container) these reads fail and nothing is removed; the agent logs
-  ``retained job spools: activity inventory uncertain`` with the number of
-  directories kept. A read stuck on a hung process keeps everything until the
-  next start, without blocking later launches.
+* After each controller reply, ``spurd`` inspects every thread's environment,
+  working directory, root, descriptors and mount namespace before taking job
+  locks. Missing task inventories or pinned mount namespaces absent from the scan keep
+  the candidates. Without ``CAP_SYS_PTRACE`` these reads can fail and the
+  directories are retained. A stuck process read holds no job lock. Contention
+  on a job's lifecycle also keeps its directories rather than waiting with an
+  outdated activity snapshot. Network and FUSE holders are classified using
+  each thread's mount table and descriptor mount ids; their targets are not
+  inspected through filesystem metadata reads.
+* Before deleting contents, Spur takes each directory through its pinned handle
+  into daemon ownership with mode ``0700``, starting at the job directory and
+  proceeding under already protected parents. This prevents a different job
+  user moving an opened descendant outside the deletion boundary. Attachment
+  checks stop traversal when a directory has moved. A failed fence retains the
+  remaining tree, which can already be partly removed or have changed directory
+  permissions. Completion cleanup also refuses unsafe parent roots.
+  These permission fences protect against different user identities; processes
+  with the daemon's identity or host administration privileges remain trusted.
+  Do not modify Spur's internal directories while cleanup is running.
 * Symlinks in the spool path (for example ``/var/spool`` on another disk) are
   followed. A ``job<id>`` entry that is itself a symlink, a spool containing a
   mount point, or a tree deeper than 256 levels is logged with ``kept job
