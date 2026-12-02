@@ -327,6 +327,10 @@ surviving workloads:
   job id retains every candidate;
 - a valid `SPUR_JOB_ID`, `SPUR_JOBID`, `SLURM_JOB_ID` or `SLURM_JOBID` in a
   process environment protects that job id; unparsable values are ignored;
+- kernel threads are recognized only by `PF_KTHREAD` in `stat` and skip
+  userspace-environment reads, which can return `ESRCH` on newer kernels.
+  Their directories and descriptors are still inspected; a classification
+  change during the scan invalidates the inventory;
 - a working directory or open file inside a spool protects it, matched by path
   and by inode (for holders on the spool's filesystem), so hardlinks and bind
   mounts are recognised; targets on recognised network and FUSE filesystems

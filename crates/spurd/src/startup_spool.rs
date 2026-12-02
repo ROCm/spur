@@ -698,6 +698,7 @@ fn inspect_processes(
         let Some(before) = read_process_stat(&path)? else {
             continue;
         };
+        let kernel_thread = is_kernel_thread(&before)?;
         // A process in another mount namespace is judged by its own mount table; an unreadable one is doubt.
         let mounts = match mount_namespace(&path) {
             Ok(Some(namespace)) if Some(&namespace) != own_namespace.as_ref() => {
@@ -718,12 +719,21 @@ fn inspect_processes(
                 devices: &devices,
                 mounts,
             };
-            inspect_process(&path, paths.supervisor_uid, candidates, &holders, inventory)
+            inspect_process(
+                &path,
+                paths.supervisor_uid,
+                kernel_thread,
+                candidates,
+                &holders,
+                inventory,
+            )
         });
         let Some(after) = read_process_stat(&path)? else {
             continue;
         };
-        if process_identity(&before)? != process_identity(&after)? {
+        if process_identity(&before)? != process_identity(&after)?
+            || kernel_thread != is_kernel_thread(&after)?
+        {
             return Err(io::Error::other(
                 "process identity changed during spool inventory",
             ));
@@ -796,6 +806,15 @@ fn stat_field(stat: &[u8], index: usize) -> io::Result<&[u8]> {
         .filter(|s| !s.is_empty())
         .nth(index)
         .ok_or_else(|| io::Error::other("truncated process stat"))
+}
+
+fn is_kernel_thread(stat: &[u8]) -> io::Result<bool> {
+    const PF_KTHREAD: u32 = 1 << 21;
+    let flags = std::str::from_utf8(stat_field(stat, 6)?)
+        .map_err(|_| io::Error::other("invalid process flags"))?
+        .parse::<u32>()
+        .map_err(|_| io::Error::other("invalid process flags"))?;
+    Ok(flags & PF_KTHREAD != 0)
 }
 
 fn process_identity(stat: &[u8]) -> io::Result<&[u8]> {
@@ -937,6 +956,7 @@ fn is_supervisor(
 fn inspect_process(
     path: &Path,
     supervisor_uid: u32,
+    kernel_thread: bool,
     candidates: &[Candidate],
     holders: &HolderFilter,
     inventory: &mut Inventory,
@@ -953,7 +973,13 @@ fn inspect_process(
         };
         inventory.protected.insert(id);
     }
-    for variable in fs::read(path.join("environ"))?.split(|b| *b == 0) {
+    // Kernel threads have no userspace environment; newer kernels return ESRCH for it.
+    let environment = if kernel_thread {
+        Vec::new()
+    } else {
+        fs::read(path.join("environ"))?
+    };
+    for variable in environment.split(|b| *b == 0) {
         let Some(separator) = variable.iter().position(|b| *b == b'=') else {
             continue;
         };
