@@ -250,7 +250,7 @@ to be owned by the ``spurd`` user and not writable by group or others.
   This applies to job-end cleanup as well as startup. Legacy directories are
   not classified as automatic from their names during an upgrade.
 * Automatic roots use overlay mounts only when their parent mount has private
-  propagation and the guarded cleanup syscalls are available. Otherwise Spur
+  propagation and the guarded cleanup system calls are available. Otherwise Spur
   extracts the image before creating any layer mounts. Extraction uses more
   disk space than a mounted image; the same ownership and cleanup checks apply.
 * A new automatic launch requires a fresh directory. It refuses to reuse an
