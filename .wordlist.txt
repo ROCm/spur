@@ -102,6 +102,7 @@ failovers
 fairshare
 FFI
 filesystem
+filesystem's
 filesystems
 forgeable
 forks
@@ -140,6 +141,7 @@ idempotency
 InfiniBand
 init
 injectable
+inode
 InternalIPs
 IPIP
 IPs
@@ -200,6 +202,7 @@ NICs
 NNodes
 nodelist
 NODELIST
+nonrecursive
 NSS
 NUMA
 OCI
@@ -365,6 +368,7 @@ strigger
 subcommand
 subcommands
 subdirectory
+subtrees
 submitter's
 submitters
 subnet
@@ -405,6 +409,9 @@ uninstall
 uninstallation
 unioned
 unlaunched
+unmount
+unmounting
+unmounts
 unoptimized
 Unplaceable
 unschedulable
