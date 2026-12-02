@@ -1385,6 +1385,16 @@ fn reset_on_new_term(term: u64, tracker: &mut DriftTracker, correction: &mut Cor
     };
 }
 
+/// The nodes a cluster's drift check looks at: un-roled nodes (possible strays) and its own roled
+/// nodes. A node roled in another cluster is that cluster's to check.
+fn drift_scope(
+    mut nodes: Vec<spur_core::node::Node>,
+    key: ClusterKey,
+) -> Vec<spur_core::node::Node> {
+    nodes.retain(|n| n.k0s_role.is_none() || n.k0s_cluster_job == key.owner_job());
+    nodes
+}
+
 /// Probe one slice of the fleet, report drift two successive readings agree on, and stop a
 /// confirmed stray when every guard allows it.
 async fn detect_drift(
@@ -1400,10 +1410,7 @@ async fn detect_drift(
     let Some(state) = cluster_state(cluster, key) else {
         return;
     };
-    let mut nodes = cluster.get_nodes();
-    if key == ClusterKey::Legacy {
-        nodes.retain(|n| n.k0s_cluster_job.is_none());
-    }
+    let nodes = drift_scope(cluster.get_nodes(), key);
     correction.retain_nodes(&nodes);
     let slice = tracker.next_probe(&state, &nodes, &cluster.k0s_removals_in_flight());
     let statuses = fetch_component_statuses(&slice).await;
@@ -3418,6 +3425,51 @@ mod tests {
             classify_drift(None, false, Some(("", "active"))),
             Drift::Unknown
         );
+    }
+
+    fn scoped_node(name: &str, role: Option<K0sRole>, job: Option<JobId>) -> spur_core::node::Node {
+        let mut n = drift_node(name, role);
+        n.k0s_cluster_job = job;
+        n
+    }
+
+    fn scope_names(nodes: Vec<spur_core::node::Node>, key: ClusterKey) -> Vec<String> {
+        drift_scope(nodes, key)
+            .into_iter()
+            .map(|n| n.name)
+            .collect()
+    }
+
+    #[test]
+    fn drift_scope_excludes_nodes_of_other_clusters() {
+        let nodes = vec![
+            scoped_node("legacy", Some(K0sRole::Worker), None),
+            scoped_node("job7", Some(K0sRole::Worker), Some(7)),
+            scoped_node("job8", Some(K0sRole::Worker), Some(8)),
+            scoped_node("plain", None, None),
+        ];
+        assert_eq!(
+            scope_names(nodes.clone(), ClusterKey::Legacy),
+            vec!["legacy", "plain"]
+        );
+        assert_eq!(
+            scope_names(nodes.clone(), ClusterKey::Job(7)),
+            vec!["job7", "plain"]
+        );
+        assert_eq!(
+            scope_names(nodes, ClusterKey::Job(8)),
+            vec!["job8", "plain"]
+        );
+    }
+
+    #[test]
+    fn drift_scope_of_legacy_is_the_whole_inventory_without_job_clusters() {
+        let nodes = vec![
+            scoped_node("a", Some(K0sRole::Controller), None),
+            scoped_node("b", None, None),
+            scoped_node("c", Some(K0sRole::Worker), None),
+        ];
+        assert_eq!(scope_names(nodes, ClusterKey::Legacy), vec!["a", "b", "c"]);
     }
 
     fn drift_node(name: &str, role: Option<K0sRole>) -> spur_core::node::Node {

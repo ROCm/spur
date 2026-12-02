@@ -37276,6 +37276,7 @@ state = "UP"
         assert_eq!(cm.k8s_job_cluster(7), Some(cluster.clone()));
         cm.set_k8s_job_cluster(&cluster).unwrap();
         cm.remove_k8s_job_cluster(8).unwrap();
+        assert_eq!(cm.k8s_job_cluster(7), Some(cluster));
         let ready = job_cluster(7, "train", K0sPhase::Ready);
         cm.set_k8s_job_cluster(&ready).unwrap();
         wait_for("second set applied", || {
@@ -37299,6 +37300,9 @@ state = "UP"
         let snap = cm.snapshot_state().unwrap();
         let mut json: serde_json::Value = serde_json::from_slice(&snap).unwrap();
         json.as_object_mut().unwrap().remove("k8s_job_clusters");
+        for node in json["nodes"].as_array_mut().unwrap() {
+            node.as_object_mut().unwrap().remove("k0s_cluster_job");
+        }
         let old_release = serde_json::to_vec(&json).unwrap();
 
         let dir2 = TempDir::new().unwrap();
@@ -37404,6 +37408,33 @@ state = "UP"
         assert_eq!(views[0].state, cm.k0s_state());
         assert_eq!(views[1].state.phase, K0sPhase::Provisioning);
         assert_eq!(views[2].state.phase, K0sPhase::Ready);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_bootstrap_fallback_skips_a_job_cluster_controller() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "a-legacy", 4, 8000);
+        register_node(&cm, "z-job", 4, 8000);
+        cm.apply_operation(&WalOperation::NodeK0sAssign {
+            name: "z-job".to_string(),
+            role: spur_core::k0s::K0sRole::Controller,
+            mesh_ip: "10.44.0.9".to_string(),
+            pod_cidr: "10.42.9.0/24".to_string(),
+            cluster_job: Some(7),
+        });
+        assert_eq!(cm.k0s_state().control_plane_node, None);
+
+        crate::cluster_k8s::provision_assignments(&cm, &k0s_test_net(), &cm.k8s_cluster_views()[0])
+            .unwrap();
+        wait_for("bootstrap recorded", || {
+            cm.k0s_state().control_plane_node.is_some()
+        });
+
+        assert_eq!(
+            cm.k0s_state().control_plane_node.as_deref(),
+            Some("a-legacy")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

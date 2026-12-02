@@ -17799,6 +17799,70 @@ mod tests {
         );
     }
 
+    async fn assign_job_cluster_node(svc: &ControllerService, name: &str) {
+        <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
+            &svc.cluster,
+            &spur_core::wal::WalOperation::NodeK0sAssign {
+                name: name.to_string(),
+                role: spur_core::k0s::K0sRole::Controller,
+                mesh_ip: "10.44.0.9".to_string(),
+                pod_cidr: "10.42.9.0/24".to_string(),
+                cluster_job: Some(7),
+            },
+        );
+        assert!(svc.cluster.get_node(name).unwrap().k0s_role.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_ignores_job_cluster_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+
+        let resp = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("a job cluster's role is not a legacy teardown in progress")
+            .into_inner();
+        assert!(resp.accepted);
+        assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_ignores_job_cluster_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        assign_job_cluster_node(&svc, "job-node").await;
+
+        svc.cluster_down(Request::new(ClusterDownRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("no legacy node holds a role, so recording Down is the whole teardown");
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Down
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_down_clears_a_stuck_provisioning_without_the_reconcile_loop() {
         let dir = tempfile::TempDir::new().unwrap();
