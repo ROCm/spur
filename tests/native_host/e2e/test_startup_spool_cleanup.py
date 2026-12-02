@@ -56,24 +56,43 @@ def repair_leftovers(cluster):
     )
 
 
+def container_mount_id(cluster):
+    script = f'exec 3< {CONTAINERS}; awk \'$1 == "mnt_id:" {{print $2}}\' /proc/self/fdinfo/3'
+    return int(cluster.nodes[0].exec(f"{cluster._sudo_prefix()}bash -c {shlex.quote(script)}").strip())
+
+
 @pytest.fixture(scope="module")
 def spool_cluster(ssh_nodes, remote_bin_dir):
     node = ssh_nodes[0]
     if "cgroup2fs" not in node.exec_allow_fail("stat -fc %T /sys/fs/cgroup"):
         pytest.skip("startup spool cleanup needs cgroup v2 on node 0")
     cluster = SpurCluster(ssh_nodes[:1], make_remote_dir(), remote_bin_dir)
+    mounted_containers = False
+    containers_mount_id = None
     try:
         cluster.provision()
         cluster.root_agent_preflight()
         as_root(cluster, f"mkdir -p {SPOOL} && chmod 755 {SPOOL}")
         repair_leftovers(cluster)
+        node.exec(f"{cluster._sudo_prefix()}mkdir -p {CONTAINERS}")
+        node.exec(f"{cluster._sudo_prefix()}mount --bind {CONTAINERS} {CONTAINERS}")
+        mounted_containers = True
+        containers_mount_id = container_mount_id(cluster)
+        # Mount relocation needs a private parent; binding only containers preserves spool renames.
+        node.exec(f"{cluster._sudo_prefix()}mount --make-private {CONTAINERS}")
         cluster.start(config_overrides={"controller": {"first_job_id": FIRST_JOB_ID}}, agent_as_root=True)
         assert cluster.spurd_agent_user(0) == "root", "the startup pass needs a rootful agent"
         cluster.spool_mode = as_root(cluster, f"stat -c %a {SPOOL}").strip()
         assert cluster.spool_mode.isdigit() and cluster.spool_mode != "777", cluster.spool_mode
         yield cluster
     finally:
-        cluster.teardown()
+        try:
+            cluster.teardown()
+        finally:
+            if mounted_containers:
+                if containers_mount_id is not None:
+                    assert container_mount_id(cluster) == containers_mount_id, "container fixture mount changed"
+                node.exec(f"{cluster._sudo_prefix()}umount {CONTAINERS}")
 
 
 class Host:

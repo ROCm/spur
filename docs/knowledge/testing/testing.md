@@ -91,6 +91,11 @@ deterministic and independent.
 - **Rootful agents**: cgroup, k0s, and WireGuard tests need spurd as root
   (`agent_as_root=True` wraps it in sudo). Call `root_agent_preflight()` first
   so missing sudo skips instead of failing.
+- **Startup rootfs mounts**: mounted-orphan cleanup needs a private parent;
+  shared-parent mount moves are deliberately refused. `spool_cluster` binds
+  only the containers directory privately because binding the spool itself
+  prevents its rename tests. Teardown stops daemons, checks the binding's
+  recorded mount ID, and removes that binding.
 - **Container images**: `build_container_image()` needs `mksquashfs` on the
   runner; `build_imported_container_image()` goes through the real
   `spur image import` path. Both skip when prerequisites are missing.
