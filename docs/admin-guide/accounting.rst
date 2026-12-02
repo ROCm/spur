@@ -904,8 +904,11 @@ before turning the switch on.
 
 A limit set with ``scontrol update`` while the switch was off is held only by the
 controller that accepted it. After a change of leader, the new leader still sees the
-job's earlier limit and lowers it if a ``maxwall`` supplied that limit. Set such a
-limit again after turning the switch on.
+job's earlier limit and lowers it if a ``maxwall`` supplied that limit. An operator
+should set such a limit again after turning the switch on; an owner's update can be
+refused by controllers that still hold the earlier, shorter limit. A job's QOS,
+account or partition changed with ``scontrol update`` is likewise held only by the
+leader, so after a change of leader the caps of the earlier values apply.
 
 .. _limits-unreadable:
 
