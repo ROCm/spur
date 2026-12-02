@@ -1690,6 +1690,13 @@ SIGSTOP and SIGCONT still reach every process of the step.
   and carries on with its next command until it ends or the SIGKILL arrives. A job
   with no ``srun`` steps and no trap therefore runs to the SIGKILL at the end of
   the kill wait, and its ``scancel`` or time limit takes the full wait.
+  ``scancel`` uses ``scheduler.kill_wait_secs`` (5 seconds by default) and a time
+  or inactivity limit uses ``scheduler.timeout_kill_wait_secs`` (30 seconds by
+  default); both have a 5 second floor. An administrator can lower
+  ``timeout_kill_wait_secs`` to shorten the wait, at the cost of shortening every
+  job's window to react to SIGTERM (see :doc:`/admin-guide/configuration`). For
+  one job, a ``trap`` in the script, or running the work through ``srun``, avoids
+  the wait.
 - ``scancel -s`` (``--signal``) does not deliver its signal in this release. The
   controller cancels the job as a plain ``scancel`` does, with SIGTERM and then
   SIGKILL after the kill wait, whatever signal was named, ``KILL`` included, and

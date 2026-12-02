@@ -1290,6 +1290,13 @@ full rule.
   job with no ``srun`` steps and no ``trap`` runs until the SIGKILL at the end of
   the kill wait: ``scancel`` or a time limit of such a job now takes the full
   wait.
+  ``scancel`` uses ``scheduler.kill_wait_secs`` (5 seconds by default) and a time
+  or inactivity limit uses ``scheduler.timeout_kill_wait_secs`` (30 seconds by
+  default); both have a 5 second floor. An administrator can lower
+  ``timeout_kill_wait_secs`` to shorten the wait, at the cost of shortening every
+  job's window to react to SIGTERM (see :doc:`/admin-guide/configuration`). For
+  one job, a ``trap`` in the script, or running the work through ``srun``, avoids
+  the wait.
 - **A step that traps SIGTERM keeps its grace and kill wait.** This now holds
   for steps with several tasks per node, labelled output (``srun -l``) and
   ``--mpi``: the generated wrapper forwards SIGTERM, SIGINT, SIGHUP, SIGQUIT,
