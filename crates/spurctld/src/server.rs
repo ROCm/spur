@@ -4969,7 +4969,9 @@ impl SlurmController for ControllerService {
         self.require_k0s_reconcile("k0s cluster up")?;
         let state = self.cluster.k0s_state();
         let nodes = self.cluster.get_nodes();
-        let assigned = nodes.iter().any(|n| n.k0s_role.is_some());
+        let assigned = nodes
+            .iter()
+            .any(|n| n.k0s_role.is_some() && n.k0s_cluster_job.is_none());
 
         // Teardown clears the recorded scope/CP but roles drain on later reconcile ticks; block a
         // re-up in that window so it can't reuse the emptied scope and silently enroll every node.
@@ -5335,7 +5337,7 @@ impl SlurmController for ControllerService {
             .cluster
             .get_nodes()
             .iter()
-            .any(|n| n.k0s_role.is_some());
+            .any(|n| n.k0s_role.is_some() && n.k0s_cluster_job.is_none());
         if role_held {
             self.require_k0s_reconcile("k0s cluster down")?;
         }
@@ -17250,6 +17252,7 @@ mod tests {
                     K0sRole::Controller,
                     &format!("10.44.0.{}", i + 1),
                     "10.42.0.0/24",
+                    None,
                 )
                 .unwrap();
         }
@@ -17779,6 +17782,7 @@ mod tests {
                 spur_core::k0s::K0sRole::Single,
                 "10.44.0.1",
                 "10.42.0.0/24",
+                None,
             )
             .unwrap();
         let err = svc
@@ -17956,6 +17960,7 @@ mod tests {
                 spur_core::k0s::K0sRole::Single,
                 "10.44.0.1",
                 "10.42.0.0/24",
+                None,
             )
             .unwrap();
     }

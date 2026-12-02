@@ -78,6 +78,16 @@ pub enum ClusterKey {
     Job(JobId),
 }
 
+impl ClusterKey {
+    /// The value of `Node.k0s_cluster_job` for a node that belongs to this cluster.
+    pub fn owner_job(self) -> Option<JobId> {
+        match self {
+            ClusterKey::Legacy => None,
+            ClusterKey::Job(id) => Some(id),
+        }
+    }
+}
+
 /// A k0s cluster and its persisted state as of one reconcile tick.
 pub struct ClusterView {
     pub key: ClusterKey,
@@ -238,7 +248,7 @@ fn write_assign_node(
     pod_cidr: &str,
 ) -> anyhow::Result<()> {
     match key {
-        ClusterKey::Legacy => cluster.assign_node_k0s(node, role, mesh_ip, pod_cidr),
+        ClusterKey::Legacy => cluster.assign_node_k0s(node, role, mesh_ip, pod_cidr, None),
         ClusterKey::Job(job_id) => {
             warn!(job_id, node = %node, "job clusters have no persisted node roles; not assigning");
             Ok(())
@@ -359,7 +369,10 @@ pub(crate) fn provision_assignments(
         .or_else(|| {
             nodes
                 .iter()
-                .find(|n| matches!(n.k0s_role, Some(K0sRole::Single | K0sRole::Controller)))
+                .find(|n| {
+                    n.k0s_cluster_job == key.owner_job()
+                        && matches!(n.k0s_role, Some(K0sRole::Single | K0sRole::Controller))
+                })
                 .map(|n| n.name.clone())
         })
         .or_else(|| net.control_plane_node.clone())
@@ -1387,7 +1400,10 @@ async fn detect_drift(
     let Some(state) = cluster_state(cluster, key) else {
         return;
     };
-    let nodes = cluster.get_nodes();
+    let mut nodes = cluster.get_nodes();
+    if key == ClusterKey::Legacy {
+        nodes.retain(|n| n.k0s_cluster_job.is_none());
+    }
     correction.retain_nodes(&nodes);
     let slice = tracker.next_probe(&state, &nodes, &cluster.k0s_removals_in_flight());
     let statuses = fetch_component_statuses(&slice).await;

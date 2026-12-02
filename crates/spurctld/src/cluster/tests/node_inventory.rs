@@ -861,7 +861,7 @@ async fn reconfigure_node_inventory_preserves_kubernetes_then_retries() {
         try_register_node(&cm, "n1", 4, 8000).unwrap();
         try_register_node(&cm, "n2", 4, 8000).unwrap();
         if assigned_role {
-            cm.assign_node_k0s("n2", K0sRole::Worker, "192.0.2.2", "192.0.2.0/24")
+            cm.assign_node_k0s("n2", K0sRole::Worker, "192.0.2.2", "192.0.2.0/24", None)
                 .unwrap();
         } else {
             cm.set_k0s_phase(
