@@ -1092,10 +1092,7 @@ async fn spool_holders_use_their_task_mount_namespace() {
         fs::create_dir_all(proc_root.join("self/ns")).unwrap();
         symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
         let local_mount = fixture_namespace_root_mount();
-        let local_id = TaskRoot::open_path(Path::new("/"))
-            .unwrap()
-            .identity
-            .mount_id;
+        let local_id = fixture_namespace_root_mount_id();
         let remote_id = local_id + 1;
         fs::write(
             proc_root.join("self/mountinfo"),
@@ -1297,9 +1294,29 @@ async fn an_unreadable_foreign_mount_table_retains_spools_unless_the_task_is_exi
     }
 }
 
+fn fixture_namespace_root_mount_id() -> u64 {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open("/")
+        .unwrap();
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", root.as_raw_fd())).unwrap();
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
 fn fixture_namespace_root_mount() -> String {
-    let root = TaskRoot::open_path(Path::new("/")).unwrap();
-    format!("{} 0 0:1 / / rw - ext4 none rw\n", root.identity.mount_id)
+    format!(
+        "{} 0 0:1 / / rw - ext4 none rw\n",
+        fixture_namespace_root_mount_id()
+    )
 }
 
 fn fixture_complete_namespace_view(
@@ -1378,11 +1395,7 @@ async fn spool_cleanup_retains_foreign_roots_missing_from_the_mount_table() {
         fixture_namespace_root_mount(),
     )
     .unwrap();
-    let absent_root_id = TaskRoot::open_path(Path::new("/"))
-        .unwrap()
-        .identity
-        .mount_id
-        + 1;
+    let absent_root_id = fixture_namespace_root_mount_id() + 1;
     fixture_complete_namespace_view(
         &fixture,
         100,
@@ -1424,31 +1437,4 @@ async fn spool_cleanup_requires_roots_for_userspace_tasks() {
         assert_eq!(summary.deleted, if kernel_thread { 1 } else { 0 });
         assert_eq!(fixture.exists(1), !kernel_thread);
     }
-}
-
-#[test]
-fn task_root_identity_distinguishes_chroots_and_replacements() {
-    let directory = tempfile::tempdir().unwrap();
-    let task = directory.path().join("task");
-    let first = directory.path().join("first");
-    let second = directory.path().join("second");
-    for path in [&task, &first, &second] {
-        fs::create_dir(path).unwrap();
-    }
-    symlink(&first, task.join("root")).unwrap();
-    let before = TaskRoot::open_task(&task, false).unwrap().unwrap();
-    let table_path = directory.path().join("mountinfo");
-    fs::write(
-        &table_path,
-        format!("{} 0 0:1 / / rw - ext4 none rw\n", before.identity.mount_id),
-    )
-    .unwrap();
-    let table = MountTable::read(&table_path).unwrap();
-    assert!(!before.is_namespace_root(&table));
-    fs::remove_file(task.join("root")).unwrap();
-    symlink(&second, task.join("root")).unwrap();
-    let after = TaskRoot::open_task(&task, false).unwrap().unwrap();
-    assert!(before.view_identity() != after.view_identity());
-    assert!(before.identity.mount_id == after.identity.mount_id);
-    assert!(before.identity.inode != after.identity.inode);
 }

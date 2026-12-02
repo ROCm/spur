@@ -198,13 +198,16 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   on a job's lifecycle also keeps its directories rather than waiting with an
   outdated activity snapshot. Network and FUSE holders are classified using
   each thread's mount table and descriptor mount ids; their file targets are
-  skipped. Root-view identity reads cached metadata without requesting a
-  remote filesystem refresh.
+  skipped. Pinned inode identities use cached metadata without requesting a
+  remote filesystem refresh, including descriptors absent from a chroot view.
   Tasks sharing a mount namespace can have different chroot views. Cleanup
   inspects each distinct root view and retains candidates if a complete view
   of a foreign namespace cannot be established. An unprivileged agent can
   retain data when another process with the same user identity denies these
   reads; private storage alone does not prove that process holds no files.
+* Newly created spool roots use mode ``0755`` regardless of the daemon's
+  umask. Existing roots retain their permissions; an unsafe parent requires
+  an administrator to correct it before cleanup can proceed.
 * Before deleting contents, Spur takes each directory through its pinned handle
   into daemon ownership with mode ``0700``, starting at the job directory and
   proceeding under already protected parents. This prevents a different job
