@@ -50,7 +50,8 @@ Shared types for every other crate. General WAL schema rules are in root
   `crates/spurd/AGENTS.md`), so the wrapper forwards TERM, INT, HUP, QUIT, USR1 and USR2 to
   every rank itself.
 - Forwarding: received signals go into a log and each rank keeps a cursor into it, so a rank
-  gets each receipt once, including a rank started after it. A signal arriving as a rank
+  gets each receipt once, including a rank started after it. Only ranks that bash's job table
+  lists as running are signalled; a rank bash has already reaped counts as fully signalled. A signal arriving as a rank
   starts can end that rank or be lost. A rank without a QUIT handler ends on a forwarded
   QUIT, as on INT.
 - Each label filter is `sed -u`, so labelled lines reach the output as they are produced and

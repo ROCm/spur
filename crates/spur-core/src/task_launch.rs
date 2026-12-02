@@ -649,6 +649,11 @@ macro_rules! forwarded_signals {
 /// rank was already running or starts later. Bash runs a trap handler only
 /// between commands, and `_SPUR_BUSY` keeps a handler that interrupts a
 /// forwarding pass to appending, leaving the pass to deliver it before it ends.
+///
+/// A pass signals only pids that bash's job table lists as running: bash reaps a
+/// rank the moment it exits, which can be well before the wait loop reaches it, and
+/// its pid may by then belong to an unrelated process. A rank not listed counts as
+/// fully signalled.
 fn forwarding_preamble() -> &'static str {
     concat!(
         "_SPUR_PIDS=()\n",
@@ -666,9 +671,16 @@ fn forwarding_preamble() -> &'static str {
         "  return 1\n",
         "}\n",
         "_spur_forward_pass() {\n",
-        "  local i\n",
+        "  local i n running\n",
+        "  n=${#_SPUR_SIGS[@]}\n",
+        "  running=$(jobs -pr)\n",
+        "  running=\" ${running//$'\\n'/ } \"\n",
         "  for i in \"${!_SPUR_PIDS[@]}\"; do\n",
-        "    while [ \"${_SPUR_SENT[$i]:-0}\" -lt \"${#_SPUR_SIGS[@]}\" ]; do\n",
+        "    case \"$running\" in\n",
+        "      *\" ${_SPUR_PIDS[$i]} \"*) ;;\n",
+        "      *) _SPUR_SENT[$i]=$n; continue ;;\n",
+        "    esac\n",
+        "    while [ \"${_SPUR_SENT[$i]:-0}\" -lt \"$n\" ]; do\n",
         "      kill -s \"${_SPUR_SIGS[${_SPUR_SENT[$i]:-0}]}\" \"${_SPUR_PIDS[$i]}\" 2>/dev/null\n",
         "      _SPUR_SENT[$i]=$(( ${_SPUR_SENT[$i]:-0} + 1 ))\n",
         "    done\n",
@@ -2409,6 +2421,77 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
         assert_eq!(to_dead, 1, "{:?}", rig.sent());
         rig.release();
         assert_eq!(rig.wait_exit(), 0);
+    }
+
+    /// Each rank leaves when its own `go.<rank>` appears, with `code.<rank>`.
+    const EXIT_WHEN_ITS_GO_APPEARS: &str = r#"while [ ! -e "$D/go.$N" ]; do sleep 0.02; done
+exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
+
+    /// Rank 1 exits with 3 while rank 0 keeps running; a TERM then reaches only
+    /// rank 0, and the wrapper still reports the worst status.
+    fn assert_no_signal_to_a_rank_that_exited_first(
+        rig: &mut Rig,
+        wrapper: &str,
+        env: &[(&str, &str)],
+    ) {
+        rig.write_rank("", EXIT_WHEN_ITS_GO_APPEARS);
+        rig.put("code.1", "3");
+        rig.spawn(wrapper, env);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+
+        let exited = rig.rank_pid(1);
+        rig.put("go.1", "");
+        let gone = format!("/proc/{exited}");
+        for _ in 0..POLLS {
+            if !std::path::Path::new(&gone).exists() {
+                break;
+            }
+            sleep(TICK);
+        }
+        assert!(
+            !std::path::Path::new(&gone).exists(),
+            "{}",
+            rig.diagnostics()
+        );
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.put("go.0", "");
+        assert_eq!(rig.wait_exit(), 3, "{}", rig.diagnostics());
+
+        let sent = rig.sent();
+        assert!(
+            sent.contains(&("TERM".to_string(), rig.rank_pid(0))),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().all(|(_, pid)| *pid != exited),
+            "signalled the exited rank {exited}: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_rank_that_exited_first_out_of_order_is_not_signalled_again() {
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        assert_no_signal_to_a_rank_that_exited_first(&mut rig, &wrapper, &[]);
+    }
+
+    #[test]
+    fn a_pmix_rank_that_exited_first_is_not_signalled_again() {
+        let mut rig = Rig::new();
+        let envs = [HashMap::new(), HashMap::new()];
+        let wrapper =
+            build_multi_task_pmix_wrapper(&rig.rank_path(), 2, &envs, None).expect("pmix wrapper");
+        assert_no_signal_to_a_rank_that_exited_first(&mut rig, &wrapper, &[]);
+    }
+
+    #[test]
+    fn a_labelled_rank_that_exited_first_is_not_signalled_again() {
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        assert_no_signal_to_a_rank_that_exited_first(&mut rig, &wrapper, &[("SPUR_LABEL", "1")]);
     }
 
     #[test]
