@@ -362,7 +362,6 @@ def process_sweep_command(remote_dir: str, sudo_prefix: str = "") -> str:
     )
 
 
-
 class SshNode:
     """SSH connection to a single test node."""
 
@@ -750,7 +749,7 @@ class SpurCluster:
                 if line.startswith("REMOVED "):
                     logger.info("removed stale job cgroup on %s: %s", name, line[8:])
             if code != 0 and warn_if_left:
-                left = [l for l in out.splitlines() if l.startswith("STALE ")]
+                left = [ln for ln in out.splitlines() if ln.startswith("STALE ")]
                 logger.warning(
                     "job cgroup(s) left on %s that this harness could not remove "
                     "(a later job 1 may run without isolation or wait out the cleanup "
