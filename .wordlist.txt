@@ -445,3 +445,4 @@ zstd
 nsfs
 subtree
 chroot
+umask

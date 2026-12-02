@@ -442,14 +442,12 @@ use guarded retirement; holder checks run before background deletion. An unsafe
 unmount or changed identity stops overlay fallback. Successful retirement frees
 the original path for extraction while holders can keep the retired tree intact.
 
-
 Mount inventories are scoped by both namespace and task root: `mountinfo` is
 filtered through the task's chroot. The cached `RootIdentity` includes the mount
 ID; stable views are combined and a foreign namespace needs a complete root
 view before deletion. A namespace visible only through partial chroots cannot
 prove the absence of exported sources or namespace pins. Unreadable same-UID
 processes remain possible holders even when automatic rootfs storage is private.
-
 
 `claim_job_spool_dir` creates a missing spool root through its pinned parent
 with explicit safe permissions. The new root stays attached and daemon-owned
