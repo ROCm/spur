@@ -56,6 +56,31 @@ impl<K: Eq + Hash + Clone> KeyedLifecycle<K> {
         }
     }
 
+    pub(crate) fn try_acquire(&self, key: K) -> Option<KeyedLifecycleGuard<K>> {
+        let entry = lock_registry(&self.entries)
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let held = match entry.try_lock_owned() {
+            Ok(held) => held,
+            Err(_) => {
+                let mut entries = lock_registry(&self.entries);
+                if entries
+                    .get(&key)
+                    .is_some_and(|entry| Arc::strong_count(entry) == 1)
+                {
+                    entries.remove(&key);
+                }
+                return None;
+            }
+        };
+        Some(KeyedLifecycleGuard {
+            key,
+            entries: Arc::clone(&self.entries),
+            held: Some(held),
+        })
+    }
+
     /// Whether an acquire of `key` is queued behind its holder: the map, the
     /// holder and each waiter all keep the entry alive.
     #[cfg(test)]

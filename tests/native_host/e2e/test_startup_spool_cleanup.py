@@ -161,6 +161,48 @@ class Host:
         assert pid.isdigit(), pid
         return pid
 
+    def hold_thread(self, mode, source, destination=""):
+        self.holders += 1
+        pidfile = f"{self.cluster.remote_dir}/thread-holder-{self.holders}.pid"
+        ready = f"{pidfile}.ready"
+        log = f"{pidfile}.log"
+        self.cleanup_later(f"kill $(cat {pidfile}) 2>/dev/null; rm -f {pidfile} {ready} {log}")
+        script = """
+import ctypes, os, pathlib, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+pidfile, mode, source, destination = sys.argv[1:]
+pathlib.Path(pidfile).write_text(str(os.getpid()))
+def check(result):
+    if result != 0:
+        raise OSError(ctypes.get_errno(), 'namespace operation failed')
+def worker():
+    try:
+        check(libc.unshare(0x400 if mode == 'fd' else 0x200))
+        if mode == 'cwd':
+            os.chdir(source)
+        elif mode == 'fd':
+            os.open(source, os.O_RDONLY)
+        else:
+            check(libc.unshare(0x20000))
+            check(libc.mount(None, b'/', None, (1 << 14) | (1 << 18), None))
+            check(libc.mount(source.encode(), destination.encode(), None, 4096, None))
+        pathlib.Path(pidfile + '.ready').write_text('ready')
+        threading.Event().wait()
+    except Exception as error:
+        pathlib.Path(pidfile + '.ready').write_text(str(error))
+thread = threading.Thread(target=worker)
+thread.start()
+thread.join()
+"""
+        args = " ".join(shlex.quote(value) for value in (pidfile, mode, source, destination))
+        self.root(f"setsid -f python3 -c {shlex.quote(script)} {args} </dev/null >{log} 2>&1")
+        wait_until(lambda: self.exists(ready), 15, 1, "thread holder ready")
+        assert self.read(ready) == "ready", self.read(log)
+        pid = self.read(pidfile).strip()
+        assert pid.isdigit(), pid
+        return pid
+
     def release(self, pid):
         self.root(f"kill {pid}")
         wait_until(lambda: not self.alive(pid), 15, 1, "holder exit")
@@ -736,3 +778,120 @@ def test_unsafe_container_trash_keeps_rootfs_and_outside_sentinels(host, fault):
     host.restart()
     wait_until(lambda: not host.exists(kept), 60, 1, "orphan rootfs removed after trash repair")
     assert host.read(marker) == "OUTSIDE_SURVIVED\n"
+
+
+@pytest.mark.parametrize("holder", ["cwd", "fd"])
+def test_nonleader_threads_keep_their_spool_until_they_exit(host, holder):
+    kept = host.plant(ABSENT)
+    gone = host.plant(502)
+    source = kept if holder == "cwd" else f"{kept}/sentinel"
+    pid = host.hold_thread(holder, source)
+    log = host.restart()
+    assert host.exists(kept) and host.alive(pid), log
+    assert not host.exists(gone), log
+    assert host.read(f"{kept}/sentinel") == f"job {ABSENT}\n"
+    host.release(pid)
+    log = host.restart()
+    assert not host.exists(kept), log
+
+
+def test_user_owned_spool_trees_are_fenced_and_removed_without_touching_outside_data(host):
+    orphan = host.plant(ABSENT)
+    uid = host.node.exec("id -u").strip()
+    gid = host.node.exec("id -g").strip()
+    host.root(f"mkdir -p {orphan}/tmp/home {OUTSIDE} && echo outside > {OUTSIDE}/sentinel; "
+              f"chmod 1777 {orphan}/tmp && chown -R {uid}:{gid} {orphan}; "
+              f"echo orphan > {orphan}/tmp/home/data")
+    host.cleanup_later(f"rm -rf --one-file-system {OUTSIDE}")
+    log = host.restart()
+    assert not host.exists(orphan), log
+    assert host.read(f"{OUTSIDE}/sentinel") == "outside\n"
+
+
+@pytest.mark.parametrize("holder", ["cwd", "fd", "bind"])
+def test_nonleader_threads_keep_automatic_rootfs_and_private_bind_sources(host, holder):
+    kept = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+    gone = make_rootfs(host, f"{CONTAINERS}/job_502")
+    alias = f"{host.cluster.remote_dir}/thread-bind-alias"
+    host.root(f"mkdir -p {alias}")
+    host.cleanup_later(f"rm -rf --one-file-system {alias}")
+    source = kept if holder == "cwd" else (f"{kept}/usr" if holder == "bind" else f"{kept}/usr/lib/site.py")
+    pid = host.hold_thread(holder, source, alias)
+    log = host.restart()
+    assert host.alive(pid) and host.exists(kept), log
+    assert host.read(f"{kept}/usr/lib/site.py") == "image\n", log
+    wait_until(lambda: not host.exists(gone), 60, 1, "unrelated rootfs removed")
+    host.release(pid)
+    host.restart()
+    wait_until(lambda: not host.exists(kept), 60, 1, "rootfs removed after all threads exit")
+
+
+def test_unmarked_and_mismatched_trash_is_preserved_across_restarts(host):
+    trash = f"{CONTAINERS}/spur:trash"
+    host.root(f"mkdir -p {trash} && chmod 700 {trash}")
+    for marked in (False, True):
+        name = f"job_502.1.{int(marked)}"
+        entry = f"{trash}/{name}"
+        record_path = f"{OWNERS}/spur:retired:{name}"
+        host.cleanup_later(f"rm -rf --one-file-system {entry}; rm -f {shlex.quote(record_path)}")
+        host.root(f"mkdir -p {entry} && echo user-data > {entry}/sentinel")
+        if marked:
+            record = json.dumps({"version": 1, "kind": "automatic", "device": 0, "inode": 0})
+            host.root(f"mkdir -p {OWNERS} && chmod 700 {OWNERS}; "
+                      f"(umask 077; printf %s {shlex.quote(record)} > {shlex.quote(record_path)})")
+    for _ in range(2):
+        host.restart()
+        for marked in (False, True):
+            assert host.read(f"{trash}/job_502.1.{int(marked)}/sentinel") == "user-data\n"
+
+
+def test_a_private_bind_of_the_container_parent_preserves_all_reachable_rootfs(host):
+    first = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+    second = make_rootfs(host, f"{CONTAINERS}/job_502")
+    alias = f"{host.cluster.remote_dir}/container-parent-alias"
+    host.root(f"mkdir -p {alias}")
+    host.cleanup_later(f"rm -rf --one-file-system {alias}")
+    pid = host.hold_thread("bind", CONTAINERS, alias)
+    log = host.restart()
+    assert host.alive(pid), log
+    assert host.read(f"{first}/usr/lib/site.py") == "image\n", log
+    assert host.read(f"{second}/usr/lib/site.py") == "image\n", log
+    host.release(pid)
+    host.restart()
+    wait_until(
+        lambda: not host.exists(first) and not host.exists(second), 60, 1,
+        "rootfs removed after parent alias exits",
+    )
+
+
+@pytest.mark.parametrize("export", ["local-subtree", "thread-subtree", "thread-parent"])
+def test_exported_spool_binds_preserve_source_data_until_the_export_is_released(host, export):
+    kept = host.plant(ABSENT)
+    unrelated = host.plant(502)
+    alias = f"{host.cluster.remote_dir}/spool-export"
+    host.root(f"mkdir -p {kept}/subdir {alias} {OUTSIDE}; "
+              f"echo exported > {kept}/subdir/sentinel; echo outside > {OUTSIDE}/sentinel")
+    host.cleanup_later(f"rm -rf --one-file-system {OUTSIDE} {alias}")
+    source = SPOOL if export == "thread-parent" else f"{kept}/subdir"
+    if export == "local-subtree":
+        host.root(f"mount --bind {source} {alias}")
+        host.cleanup_later(f"umount {alias}")
+        pid = None
+    else:
+        pid = host.hold_thread("bind", source, alias)
+    log = host.restart()
+    assert host.read(f"{kept}/subdir/sentinel") == "exported\n", log
+    assert host.read(f"{OUTSIDE}/sentinel") == "outside\n", log
+    if export == "thread-parent":
+        assert host.read(f"{unrelated}/sentinel") == "job 502\n", log
+    else:
+        assert not host.exists(unrelated), log
+    if pid is None:
+        assert host.read(f"{alias}/sentinel") == "exported\n", log
+        host.root(f"umount {alias}")
+    else:
+        assert host.alive(pid), log
+        host.release(pid)
+    log = host.restart()
+    assert not host.exists(kept) and not host.exists(unrelated), log
+    assert host.read(f"{OUTSIDE}/sentinel") == "outside\n", log

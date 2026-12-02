@@ -129,7 +129,11 @@ fn container_root_available(path: &Path) -> bool {
     }
     std::fs::DirBuilder::new()
         .recursive(true)
-        .mode(0o755)
+        .mode(if nix::unistd::geteuid().is_root() {
+            0o755
+        } else {
+            0o700
+        })
         .create(path)
         .is_ok()
 }
@@ -396,7 +400,11 @@ fn setup_rootfs_under(
 ) -> anyhow::Result<(PathBuf, RootfsMode)> {
     std::fs::DirBuilder::new()
         .recursive(true)
-        .mode(0o755)
+        .mode(if nix::unistd::geteuid().is_root() {
+            0o755
+        } else {
+            0o700
+        })
         .create(cdir)
         .context("create container root")?;
     let root = crate::spool_fs::open_directory(cdir).context("open container root")?;
@@ -432,7 +440,11 @@ fn setup_rootfs_under(
             return Ok((merged, RootfsMode::Overlay));
         }
         debug!("overlayfs mount failed, falling back to extraction");
-        // A failed overlay setup removes the base, so fallback needs its new inode recorded.
+        drop(prepared);
+        let cleanup = crate::spool_fs::SpoolRoot::open(cdir.to_owned())?;
+        cleanup
+            .retire_owned_rootfs(&entry)
+            .context("safely roll back partial overlay setup")?;
         crate::rootfs_owner::prepare(&root, &entry, kind)
             .context("establish fallback rootfs ownership")?;
     }
@@ -446,16 +458,17 @@ fn setup_rootfs_under(
 ///
 /// Layout:
 ///   base_dir/lower   — squashfs mounted read-only
-///   base_dir/upper   — tmpfs for writes
-///   base_dir/work    — overlayfs workdir
+///   base_dir/upper/data — overlayfs writes on tmpfs
+///   base_dir/upper/work — workdir on the same tmpfs
 ///   base_dir/merged  — the merged rootfs (this is what gets chrooted)
 fn setup_rootfs_overlay(image_path: &Path, base_dir: &Path) -> anyhow::Result<PathBuf> {
     let lower = base_dir.join("lower");
-    let upper = base_dir.join("upper");
-    let work = base_dir.join("work");
+    let writable = base_dir.join("upper");
+    let upper = writable.join("data");
+    let work = writable.join("work");
     let merged = base_dir.join("merged");
 
-    for dir in [&lower, &upper, &work, &merged] {
+    for dir in [&lower, &writable, &merged] {
         std::fs::create_dir_all(dir)?;
     }
 
@@ -471,19 +484,19 @@ fn setup_rootfs_overlay(image_path: &Path, base_dir: &Path) -> anyhow::Result<Pa
         ])
         .output()?;
     if !status.status.success() {
-        let _ = std::fs::remove_dir_all(base_dir);
         bail!("failed to mount squashfs");
     }
 
     // Mount tmpfs for upper layer
     let status = std::process::Command::new("mount")
-        .args(["-t", "tmpfs", "tmpfs", upper.to_str().unwrap()])
+        .args(["-t", "tmpfs", "tmpfs", writable.to_str().unwrap()])
         .output()?;
     if !status.status.success() {
-        let _ = std::process::Command::new("umount").arg(&lower).output();
-        let _ = std::fs::remove_dir_all(base_dir);
         bail!("failed to mount tmpfs for overlay upper");
     }
+
+    std::fs::create_dir(&upper)?;
+    std::fs::create_dir(&work)?;
 
     // Mount overlayfs
     let overlay_opts = format!(
@@ -503,9 +516,6 @@ fn setup_rootfs_overlay(image_path: &Path, base_dir: &Path) -> anyhow::Result<Pa
         ])
         .output()?;
     if !status.status.success() {
-        let _ = std::process::Command::new("umount").arg(&upper).output();
-        let _ = std::process::Command::new("umount").arg(&lower).output();
-        let _ = std::fs::remove_dir_all(base_dir);
         bail!("failed to mount overlayfs");
     }
 
@@ -583,7 +593,7 @@ pub fn cleanup_rootfs(base: &str, mode: &RootfsMode) {
     cleanup_rootfs_under(&container_dir(), base, mode);
 }
 
-fn cleanup_rootfs_under(cdir: &Path, base: &str, _mode: &RootfsMode) {
+pub(crate) fn cleanup_rootfs_under(cdir: &Path, base: &str, _mode: &RootfsMode) {
     let root = match crate::spool_fs::SpoolRoot::open(cdir.to_owned()) {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -592,7 +602,7 @@ fn cleanup_rootfs_under(cdir: &Path, base: &str, _mode: &RootfsMode) {
             return;
         }
     };
-    match root.cleanup_owned_rootfs(std::ffi::OsStr::new(base)) {
+    match root.retire_owned_rootfs(std::ffi::OsStr::new(base)) {
         Ok(()) => debug!(base, root = %cdir.display(), "container rootfs cleanup finished"),
         Err(error) => match crate::spool_fs::kept_reason(&error) {
             Some(reason) => warn!(base, root = %cdir.display(), reason, "kept container rootfs"),
@@ -1502,6 +1512,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("container root");
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("private container root");
+        std::fs::create_dir(directory.path().join("proc")).expect("process fixture");
         directory
     }
 

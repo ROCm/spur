@@ -293,8 +293,8 @@ Symlinks in a root's path are followed, as for normal completion cleanup; nothin
 beneath the root is followed. A `job<id>` entry that is itself a symlink, or a
 spool containing a mount point, is kept and logged so an admin can clean it by
 hand. Startup only scans roots whose resolved directory is owned by the daemon
-and not group- or world-writable. Normal completion cleanup of a known job
-folder skips that ownership check, so it also cleans user-owned fallback roots.
+and not group- or world-writable. Normal completion cleanup uses the same safe-parent requirement; unsafe
+shared or foreign roots are retained.
 
 The agent queries the controller in sorted batches of 128 job IDs without other
 filters and with `GetJobsRequest.require_authoritative` enabled. These strict
@@ -333,13 +333,15 @@ surviving workloads:
   change during the scan invalidates the inventory;
 - a working directory or open file inside a spool protects it, matched by path
   and by inode (for holders on the spool's filesystem), so hardlinks and bind
-  mounts are recognised; targets on recognised network and FUSE filesystems
-  are not stat-ed.
+  mounts are recognised. Bind exports of spool subtrees and aliases of their
+  parent directories protect the source even without cwd/fd holders. Network
+  and FUSE holders are classified against each task's own mount table, using
+  `fdinfo` `mnt_id` for descriptors, and their targets are not stat-ed.
   A process that is exiting mid-scan is skipped. Only `stat` reads treat `ESRCH`
   as disappearance; errors inspecting a task whose final `stat` is live retain
   the inventory. Reading other processes needs
-  `CAP_SYS_PTRACE`. The inventory is read once, before any job's lifecycle lock
-  is taken, so a read blocked on a hung process strands no lock.
+  `CAP_SYS_PTRACE`. The inventory is refreshed after controller replies, before any job's
+  lifecycle lock is taken, so a read blocked on a hung process strands no lock.
 
 Unsafe or unreadable roots, uncertain activity information, unknown job states,
 non-authoritative responses and restricted missing-job responses cause folders
@@ -394,10 +396,11 @@ only when its original uncovered directory still matches; otherwise the mount
 stays in the private stage and is logged for administrator recovery. Restart
 cleanup refuses to cross a still-mounted stage.
 
-Normal completion uses the same guarded unmount and descriptor deletion for
-the rootfs whose lifetime it owns, stopping on an unmount or identity error.
-It does not query the controller again and keeps its existing unbounded
-rootfs-removal policy.
+Normal completion uses the same guarded unmount and retirement for the rootfs
+whose lifetime it owns, stopping on an unmount or identity error. Normal and
+recovered container completions schedule background trash cleanup, which checks
+holders before descriptor deletion. Retirement does not query the controller
+again, and background rootfs deletion has no removal time limit.
 
 For a mount on the rootfs base, a nonrecursive `open_tree` clone of its parent
 exposes the covered inode without unmounting. Discovery checks that inode
@@ -417,3 +420,24 @@ error is logged and it remains in the trash.
 
 This pass does not roll back failed launches or run epilogs. Deleting a spool
 does not establish epilog completion or change node-drain policy.
+
+### Cleanup retirement safeguards
+
+Activity is refreshed after controller queries and inspects all task directories,
+not only process leaders. Incomplete task scans or uninspected mount namespaces
+held through descriptors or nsfs mounts retain candidates. Proc scans hold no job
+lifecycle lock; lock contention retains candidates instead of aging the snapshot.
+Deletion takes directories top-down into daemon ownership with mode `0700` and
+checks captured attachments. This fences different-UID users; daemon-UID and
+host-root mutations are outside that permission boundary. Unsafe completion
+parents are retained too. A stopped walk may leave partially removed or fenced
+internal directories for the next safe attempt.
+
+Rootfs retirement persists expected identity in the existing private owner store
+using `spur:retired:<trash-name>` keys before rename. Only matching records authorize
+trash recovery. Fresh filesystem-only task/alias checks apply after retirement and
+before each deletion, independently of a same-ID new run's markers and cgroups.
+Unmarked/mismatched trash is quarantined. Normal completion and overlay rollback
+use guarded retirement; holder checks run before background deletion. An unsafe
+unmount or changed identity stops overlay fallback. Successful retirement frees
+the original path for extraction while holders can keep the retired tree intact.

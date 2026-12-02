@@ -29,15 +29,18 @@ pub(crate) struct Owner {
     pub(crate) kind: Kind,
     device: u64,
     inode: u64,
+    #[serde(default)]
+    pub(crate) private_lifetime: bool,
 }
 
 impl Owner {
-    fn new(kind: Kind, metadata: &Metadata) -> Self {
+    fn new(kind: Kind, metadata: &Metadata, private_lifetime: bool) -> Self {
         Self {
             version: 1,
             kind,
             device: metadata.dev(),
             inode: metadata.ino(),
+            private_lifetime,
         }
     }
 
@@ -230,7 +233,105 @@ pub(crate) fn record(root: &File, name: &OsStr, kind: Kind, metadata: &Metadata)
         }
         return Ok(());
     }
-    write_owner(&owners, name, &Owner::new(kind, metadata), None)
+    write_owner(
+        &owners,
+        name,
+        &Owner::new(kind, metadata, private_parent(root)?),
+        None,
+    )
+}
+
+pub(crate) fn record_retirement(
+    root: &File,
+    name: &OsStr,
+    metadata: &Metadata,
+    private_lifetime: bool,
+) -> io::Result<()> {
+    validate_name(name)?;
+    let name = retirement_name(name);
+    let owners = owners_directory(root, true)?
+        .ok_or_else(|| io::Error::other("container ownership directory is missing"))?;
+    // Persist the expected source identity before a crash or a rename can replace it.
+    write_owner(
+        &owners,
+        &name,
+        &Owner::new(Kind::Automatic, metadata, private_lifetime),
+        None,
+    )
+}
+
+fn private_parent(root: &File) -> io::Result<bool> {
+    let metadata = root.metadata()?;
+    Ok(metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 0o077 == 0)
+}
+
+pub(crate) fn private_automatic_lifetime(
+    root: &File,
+    name: &OsStr,
+    metadata: &Metadata,
+) -> io::Result<bool> {
+    Ok(read(root, name)?.is_some_and(|owner| {
+        owner.kind == Kind::Automatic && owner.matches(metadata) && owner.private_lifetime
+    }))
+}
+
+pub(crate) fn private_retirement_lifetime(
+    root: &File,
+    name: &OsStr,
+    metadata: &Metadata,
+) -> io::Result<bool> {
+    let Some(owners) = owners_directory(root, false)? else {
+        return Ok(false);
+    };
+    Ok(
+        read_stored(&owners, &retirement_name(name))?.is_some_and(|stored| {
+            stored.owner.kind == Kind::Automatic
+                && stored.owner.matches(metadata)
+                && stored.owner.private_lifetime
+        }),
+    )
+}
+
+fn retirement_name(name: &OsStr) -> std::ffi::OsString {
+    let mut key = std::ffi::OsString::from("spur:retired:");
+    key.push(name);
+    key
+}
+
+pub(crate) fn matches_retirement(
+    root: &File,
+    name: &OsStr,
+    metadata: &Metadata,
+) -> io::Result<bool> {
+    validate_name(name)?;
+    let Some(owners) = owners_directory(root, false)? else {
+        return Ok(false);
+    };
+    Ok(
+        read_stored(&owners, &retirement_name(name))?.is_some_and(|stored| {
+            stored.owner.kind == Kind::Automatic && stored.owner.matches(metadata)
+        }),
+    )
+}
+
+pub(crate) fn forget_retirement(root: &File, name: &OsStr, metadata: &Metadata) -> io::Result<()> {
+    validate_name(name)?;
+    let Some(owners) = owners_directory(root, false)? else {
+        return Ok(());
+    };
+    let name = retirement_name(name);
+    let Some(stored) = read_stored(&owners, &name)? else {
+        return Ok(());
+    };
+    if stored.owner.kind != Kind::Automatic || !stored.owner.matches(metadata) {
+        return Ok(());
+    }
+    let current = fstatat(&owners, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    if current.st_dev != stored.metadata.dev() || current.st_ino != stored.metadata.ino() {
+        return Err(io::Error::other("container retirement record changed"));
+    }
+    unlinkat(&owners, name.as_os_str(), UnlinkatFlags::NoRemoveDir)?;
+    owners.sync_all()
 }
 
 pub(crate) fn prepare(root: &File, name: &OsStr, kind: Kind) -> io::Result<Prepared> {
@@ -279,7 +380,12 @@ pub(crate) fn prepare(root: &File, name: &OsStr, kind: Kind) -> io::Result<Prepa
     let metadata = directory.metadata()?;
     require_entry(root, name, &metadata)?;
     if let Some(previous) = &previous {
-        write_owner(&owners, name, &Owner::new(kind, &metadata), Some(previous))?;
+        write_owner(
+            &owners,
+            name,
+            &Owner::new(kind, &metadata, private_parent(root)?),
+            Some(previous),
+        )?;
     } else {
         record(root, name, kind, &metadata)?;
     }
@@ -445,5 +551,16 @@ mod tests {
         assert!(read(&root, OsStr::new("job_1"))
             .expect("owner absent")
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    #[test]
+    fn old_ownership_records_do_not_claim_a_private_lifetime() {
+        let owner: super::Owner =
+            serde_json::from_str(r#"{"version":1,"kind":"automatic","device":1,"inode":2}"#)
+                .expect("released ownership record");
+        assert!(!owner.private_lifetime);
     }
 }

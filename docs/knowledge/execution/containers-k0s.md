@@ -14,7 +14,7 @@ a controller-driven k0s layer whose k0s process is owned by systemd, not by
 
 - `setup_rootfs` attempts a read-only squashfs mount with a writable overlay
   only for a root agent and an unnamed container. A non-root agent, a named
-  container, or an overlay preparation failure uses `unsquashfs` extraction.
+  container, or a safely rolled-back overlay preparation failure uses `unsquashfs` extraction.
 - Named containers preserve their rootfs across jobs and agent restarts, even
   when their names resemble automatic job/step roots. Normal teardown and the
   startup orphan pass require matching automatic provenance; legacy unmarked
@@ -194,3 +194,8 @@ replicated; the provisioning clock is leader-local (see
   control-plane nodes write the provisioner manifest into k0s's
   manifest-deployer directory (`K0S_MANIFESTS_DIR`), which k0s applies and
   reconciles, giving PVC support.
+
+Overlay upper data and work are siblings on the same tmpfs under `upper/`.
+Failed setup delegates rollback to guarded rootfs retirement; unsafe unmounts
+or changed identities stop fallback. Successful retirement frees the original
+path for extraction, and background deletion checks holders of the retired tree.

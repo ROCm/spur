@@ -4,8 +4,8 @@
 use nix::errno::Errno;
 use nix::fcntl::{openat, openat2, renameat2, AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag};
 use nix::mount::{umount2, MntFlags};
-use nix::sys::stat::{fstatat, mkdirat, Mode};
-use nix::unistd::{unlinkat, UnlinkatFlags};
+use nix::sys::stat::{fchmod, fstatat, mkdirat, Mode};
+use nix::unistd::{fchown, geteuid, unlinkat, UnlinkatFlags};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
@@ -294,6 +294,7 @@ pub(crate) struct SpoolRoot {
     pub(crate) path: PathBuf,
     real_path: PathBuf,
     directory: File,
+    retirement_owner: Option<Arc<File>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -507,6 +508,7 @@ pub(crate) struct JobSpool {
     top_mount_id: Option<u64>,
     // A rebound mount can keep its visible inode while changing the directory it covers.
     base_pin: Option<Arc<File>>,
+    pub(crate) private_lifetime: bool,
 }
 
 impl JobSpool {
@@ -548,12 +550,31 @@ impl SpoolRoot {
             path,
             real_path,
             directory,
+            retirement_owner: None,
         })
     }
 
     /// The entry's path with root symlinks resolved, matching how /proc and mountinfo report it.
     pub(crate) fn entry_path(&self, spool: &JobSpool) -> PathBuf {
         self.real_path.join(&spool.name)
+    }
+
+    pub(crate) fn private_owner_root(&self) -> io::Result<bool> {
+        let metadata = match &self.retirement_owner {
+            Some(owner) => owner.metadata()?,
+            None => self.directory.metadata()?,
+        };
+        Ok(metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o077 == 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            path: self.path.clone(),
+            real_path: self.real_path.clone(),
+            directory: self.directory.try_clone()?,
+            retirement_owner: self.retirement_owner.clone(),
+        })
     }
 
     pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
@@ -749,6 +770,7 @@ impl SpoolRoot {
             } else {
                 None
             };
+        let mut private_lifetime = false;
         if kind == SpoolKind::Rootfs {
             let underlying = match &base_pin {
                 Some(pin) => pin.metadata()?,
@@ -757,6 +779,11 @@ impl SpoolRoot {
             if !crate::rootfs_owner::matches_automatic(&self.directory, name, &underlying)? {
                 return Err(io::Error::other(Kept("automatic ownership is unconfirmed")));
             }
+            private_lifetime = crate::rootfs_owner::private_automatic_lifetime(
+                &self.directory,
+                name,
+                &underlying,
+            )?;
             let current = self.open_entry(kind, name)?;
             if !same_identity(&current.metadata()?, &metadata)
                 || Some(mount_id(&current)?) != top_mount_id
@@ -772,10 +799,11 @@ impl SpoolRoot {
             roots,
             top_mount_id,
             base_pin,
+            private_lifetime,
         })
     }
 
-    pub(crate) fn cleanup_owned_rootfs(&self, name: &OsStr) -> io::Result<()> {
+    pub(crate) fn retire_owned_rootfs(&self, name: &OsStr) -> io::Result<()> {
         if canonical_rootfs_job_id(name).is_none() {
             return Err(io::Error::other(Kept("automatic ownership is unconfirmed")));
         }
@@ -795,9 +823,26 @@ impl SpoolRoot {
         let unmounted = self.unmount_beneath(&spool, Path::new("/proc/self/mountinfo"))?;
         let uncovered = self.reopen(&spool, &unmounted)?;
         let trash = self.trash()?;
-        let moved = self.move_to(&uncovered, &trash)?;
+        self.move_to(&uncovered, &trash)?;
         self.forget_rootfs_owner(&uncovered)?;
-        trash.delete(&moved, &Bound::default())
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cleanup_owned_rootfs(&self, name: &OsStr, proc_root: &Path) -> io::Result<()> {
+        self.retire_owned_rootfs(name)?;
+        let Some((trash, entries)) = self.trash_leftovers()? else {
+            return Ok(());
+        };
+        for entry in entries {
+            if crate::startup_spool::rootfs_is_held(&trash, &entry, proc_root)? {
+                return Err(io::Error::other(Kept(
+                    "a process or bind still holds the retired rootfs",
+                )));
+            }
+            trash.delete(&entry, &Bound::default())?;
+        }
+        Ok(())
     }
 
     // A rootfs base may itself be a mount point; it is unmounted before anything is deleted.
@@ -847,6 +892,7 @@ impl SpoolRoot {
             metadata,
             top_mount_id: Some(mount_id(&directory)?),
             base_pin: None,
+            private_lifetime: spool.private_lifetime,
             ..spool.clone()
         })
     }
@@ -874,6 +920,7 @@ impl SpoolRoot {
             path: self.path.join(name),
             real_path: self.real_path.join(name),
             directory,
+            retirement_owner: Some(Arc::new(self.directory.try_clone()?)),
         })
     }
 
@@ -881,7 +928,14 @@ impl SpoolRoot {
         if spool.kind != SpoolKind::Rootfs {
             return Ok(());
         }
-        crate::rootfs_owner::forget_automatic(&self.directory, &spool.name, &spool.metadata)
+        match &self.retirement_owner {
+            Some(owner) => {
+                crate::rootfs_owner::forget_retirement(owner, &spool.name, &spool.metadata)
+            }
+            None => {
+                crate::rootfs_owner::forget_automatic(&self.directory, &spool.name, &spool.metadata)
+            }
+        }
     }
 
     /// Moves the entry into `trash` under a fresh name; the moved entry keeps its identity.
@@ -898,13 +952,26 @@ impl SpoolRoot {
             ".{now}.{}",
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        renameat2(
+        let owner = trash
+            .retirement_owner
+            .as_ref()
+            .ok_or_else(|| io::Error::other("container retirement has no ownership root"))?;
+        crate::rootfs_owner::record_retirement(
+            owner,
+            &name,
+            &spool.metadata,
+            spool.private_lifetime,
+        )?;
+        if let Err(error) = renameat2(
             &self.directory,
             spool.name.as_os_str(),
             &trash.directory,
             name.as_os_str(),
             RenameFlags::RENAME_NOREPLACE,
-        )?;
+        ) {
+            crate::rootfs_owner::forget_retirement(owner, &name, &spool.metadata)?;
+            return Err(error.into());
+        }
         if require_identity(&trash.directory, &name, &spool.metadata).is_err() {
             if let Err(error) = renameat2(
                 &trash.directory,
@@ -914,8 +981,9 @@ impl SpoolRoot {
                 RenameFlags::RENAME_NOREPLACE,
             ) {
                 tracing::error!(job_id = spool.job_id, entry = ?name, root = %trash.path.display(), %error,
-                    "a changed entry could not be moved back out of the trash; the next start deletes it");
+                    "a changed entry could not be moved back out of the trash; kept quarantined");
             }
+            crate::rootfs_owner::forget_retirement(owner, &name, &spool.metadata)?;
             return Err(io::Error::other(Kept(CHANGED)));
         }
         Ok(JobSpool {
@@ -933,11 +1001,13 @@ impl SpoolRoot {
         };
         let mut leftovers = Vec::new();
         for name in directory_names(&trash.directory)? {
-            let job_id = name
+            let Some(job_id) = name
                 .to_str()
                 .and_then(|name| name.split_once('.'))
                 .and_then(|(original, _)| canonical_rootfs_job_id(OsStr::new(original)))
-                .unwrap_or(0);
+            else {
+                continue;
+            };
             let opened = open_child(
                 &trash.directory,
                 &name,
@@ -952,6 +1022,19 @@ impl SpoolRoot {
                     continue;
                 }
             };
+            match crate::rootfs_owner::matches_retirement(&self.directory, &name, &metadata) {
+                Ok(true) => {}
+                result => {
+                    tracing::warn!(root = %trash.path.display(), entry = ?name, ?result,
+                        "kept unproven container trash entry");
+                    continue;
+                }
+            }
+            let private_lifetime = crate::rootfs_owner::private_retirement_lifetime(
+                &self.directory,
+                &name,
+                &metadata,
+            )?;
             leftovers.push(JobSpool {
                 job_id,
                 kind: SpoolKind::Rootfs,
@@ -959,6 +1042,7 @@ impl SpoolRoot {
                 roots: Vec::new(),
                 top_mount_id: None,
                 base_pin: None,
+                private_lifetime,
                 name,
             });
         }
@@ -974,7 +1058,23 @@ impl SpoolRoot {
         if Self::open(self.path.clone())?.identity()? != self.identity()? {
             return Err(io::Error::other(Kept(CHANGED)));
         }
-        self.delete_job(spool, bound)
+        if spool.kind == SpoolKind::Rootfs {
+            let proven = match &self.retirement_owner {
+                Some(owner) => {
+                    crate::rootfs_owner::matches_retirement(owner, &spool.name, &spool.metadata)?
+                }
+                None => crate::rootfs_owner::matches_automatic(
+                    &self.directory,
+                    &spool.name,
+                    &spool.metadata,
+                )?,
+            };
+            if !proven {
+                return Err(io::Error::other(Kept("automatic ownership is unconfirmed")));
+            }
+        }
+        self.delete_job(spool, bound)?;
+        self.forget_rootfs_owner(spool)
     }
 
     /// Whether any entry in the job's spool is one of `held`, the inodes live processes keep open.
@@ -1040,6 +1140,7 @@ impl SpoolRoot {
     }
 
     fn delete_job(&self, spool: &JobSpool, bound: &Bound) -> io::Result<()> {
+        verify_root(&self.directory)?;
         let name = spool.name.clone();
         let directory =
             match open_child(&self.directory, &name, OFlag::O_RDONLY | OFlag::O_DIRECTORY) {
@@ -1051,7 +1152,7 @@ impl SpoolRoot {
         if !same_identity(&directory.metadata()?, &spool.metadata) {
             return Err(io::Error::other(Kept(CHANGED)));
         }
-        remove_contents(&directory, bound)?;
+        remove_contents(&self.directory, &name, &spool.metadata, directory, bound)?;
         require_identity(&self.directory, &name, &spool.metadata)?;
         absent_is_success(
             unlinkat(&self.directory, name.as_os_str(), UnlinkatFlags::RemoveDir)
@@ -1093,10 +1194,32 @@ fn require_identity(parent: &File, name: &OsStr, expected: &Metadata) -> io::Res
     Ok(())
 }
 
-fn remove_contents(directory: &File, bound: &Bound) -> io::Result<()> {
-    let mut stack = vec![TraversalFrame::new(directory.try_clone()?, None)];
+fn fence_directory(directory: &File) -> io::Result<()> {
+    // The already-fenced parent prevents a job user moving this inode during takeover.
+    fchown(directory, Some(geteuid()), None)?;
+    fchmod(directory, Mode::S_IRWXU)?;
+    Ok(())
+}
+
+fn remove_contents(
+    parent: &File,
+    name: &OsStr,
+    metadata: &Metadata,
+    directory: File,
+    bound: &Bound,
+) -> io::Result<()> {
+    bound.check()?;
+    require_identity(parent, name, metadata)?;
+    fence_directory(&directory)?;
+    let mut stack = vec![TraversalFrame::new(directory, None)];
     while !stack.is_empty() {
         bound.check()?;
+        require_identity(parent, name, metadata)?;
+        for frames in stack.windows(2) {
+            if let Some((name, metadata)) = &frames[1].entry {
+                require_identity(&frames[0].directory, name, metadata)?;
+            }
+        }
         let depth = stack.len();
         let Some(frame) = stack.last_mut() else {
             break;
@@ -1136,9 +1259,13 @@ fn remove_contents(directory: &File, bound: &Bound) -> io::Result<()> {
                 &name,
                 OFlag::O_RDONLY | OFlag::O_DIRECTORY,
             )?;
+            #[cfg(test)]
+            tests::directory_opened(&name);
             if !same_identity(&child.metadata()?, &metadata) {
                 return Err(io::Error::other("spool directory changed during cleanup"));
             }
+            require_identity(&frame.directory, &name, &metadata)?;
+            fence_directory(&child)?;
             stack.push(TraversalFrame::new(child, Some((name, metadata))));
             continue;
         }
@@ -1216,7 +1343,6 @@ pub(crate) fn cleanup_job_spool_under(root: &Path, job_id: u32) -> io::Result<()
             "job id must be positive",
         ));
     }
-    // Completion owns this job's lifetime, so it skips startup's root ownership check.
     let root = match SpoolRoot::open_for_owned_job(root.to_owned()) {
         Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1246,6 +1372,7 @@ pub(crate) fn cleanup_job_spool_under(root: &Path, job_id: u32) -> io::Result<()
             roots: Vec::new(),
             top_mount_id: None,
             base_pin: None,
+            private_lifetime: false,
             name,
         },
         &Bound::until(Instant::now() + COMPLETION_BUDGET),

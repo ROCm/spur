@@ -1454,15 +1454,48 @@ async fn cleanup_completed_job_mpi(job_id: u32, mpi: &str, mpi_host: &MpiPluginH
     }
 }
 
-/// Removal can take long (the rootfs has no time bound), so it stays off the async workers.
+#[derive(Clone)]
+struct JobCleanupPaths {
+    spool_roots: Vec<std::path::PathBuf>,
+    container_root: std::path::PathBuf,
+    job_cgroup: std::path::PathBuf,
+}
+
+impl JobCleanupPaths {
+    fn system(job_id: u32, run_attempt: u32) -> Self {
+        Self {
+            spool_roots: crate::executor::default_job_spool_candidates(),
+            container_root: crate::container::container_dir(),
+            job_cgroup: crate::executor::expected_cgroup_path(job_id, run_attempt),
+        }
+    }
+}
+
+/// Filesystem cleanup stays off async workers because kernel operations can block.
 async fn remove_job_files(
     job_id: u32,
     rootfs_mode: crate::container::RootfsMode,
     cgroups: Vec<std::path::PathBuf>,
+    paths: JobCleanupPaths,
 ) {
     let removal = tokio::task::spawn_blocking(move || {
-        crate::container::cleanup_rootfs(&crate::container::job_rootfs_base(job_id), &rootfs_mode);
-        crate::executor::cleanup_job_spool(job_id);
+        crate::container::cleanup_rootfs_under(
+            &paths.container_root,
+            &crate::container::job_rootfs_base(job_id),
+            &rootfs_mode,
+        );
+        for root in paths.spool_roots {
+            if let Err(error) = crate::spool_fs::cleanup_job_spool_under(&root, job_id) {
+                match crate::spool_fs::kept_reason(&error) {
+                    Some(reason) => {
+                        warn!(job_id, root = %root.display(), "kept job spool: {reason}")
+                    }
+                    None => {
+                        warn!(job_id, root = %root.display(), %error, "failed to clean job spool")
+                    }
+                }
+            }
+        }
         for cgroup in &cgroups {
             crate::executor::cleanup_cgroup(cgroup);
         }
@@ -1480,6 +1513,7 @@ async fn teardown_completed_job(
     running: &RunningJobs,
     allocation: &Arc<Mutex<NodeAllocation>>,
     mpi_host: &MpiPluginHost,
+    cleanup_paths: &JobCleanupPaths,
 ) {
     let job_id = completed.job_id;
     // Held across the check below and every release under it, so a re-dispatch either
@@ -1498,11 +1532,14 @@ async fn teardown_completed_job(
     // The node above whatever was recorded: an allocation's is a step's leaf,
     // and nothing else removes the job's own. Derived from identity because the
     // recorded path is a leaf in one shape and absent in another.
-    cgroups.push(crate::executor::expected_cgroup_path(
+    cgroups.push(cleanup_paths.job_cgroup.clone());
+    remove_job_files(
         job_id,
-        completed.run_attempt,
-    ));
-    remove_job_files(job_id, completed.rootfs_mode.clone(), cgroups).await;
+        completed.rootfs_mode.clone(),
+        cgroups,
+        cleanup_paths.clone(),
+    )
+    .await;
     allocation.lock().await.release_job(job_id);
     cleanup_completed_job_mpi(job_id, &completed.mpi, mpi_host).await;
 }
@@ -1620,6 +1657,7 @@ async fn wait_for_exit_and_teardown(
     spank: Arc<Option<SpankHost>>,
     controller_addr: String,
     node_token: String,
+    cleanup_paths: JobCleanupPaths,
 ) {
     let deadline = tokio::time::Instant::now() + CANCEL_REAP_TIMEOUT;
     loop {
@@ -1675,7 +1713,15 @@ async fn wait_for_exit_and_teardown(
             let (running, lifecycle) = (running.clone(), lifecycle.clone());
             let (allocation, mpi_host) = (allocation.clone(), mpi_host.clone());
             tokio::spawn(async move {
-                teardown_completed_job(&c, &lifecycle, &running, &allocation, &mpi_host).await;
+                teardown_completed_job(
+                    &c,
+                    &lifecycle,
+                    &running,
+                    &allocation,
+                    &mpi_host,
+                    &cleanup_paths,
+                )
+                .await;
                 let _ = torn_down.send(());
                 run_completion_hooks_and_report(
                     &[c],
@@ -2157,6 +2203,7 @@ pub struct StepdRecoveryCleanup {
 
 #[derive(Clone)]
 pub struct CompletionListenerContext {
+    rootfs_reclaimer: RootfsReclaimer,
     running: RunningJobs,
     step_completions: crate::step_completion::StepCompletions,
     allocation: Arc<Mutex<NodeAllocation>>,
@@ -2466,15 +2513,20 @@ async fn settle_recovered_stepd(
     })
 }
 
-pub(crate) fn monitor_recovered_stepds(
-    running: RunningJobs,
-    allocation: Arc<Mutex<NodeAllocation>>,
-    stepds: Arc<Mutex<StepdMap>>,
-    completions: crate::step_completion::StepCompletions,
+fn monitor_recovered_stepds(
+    context: CompletionListenerContext,
     descriptors: Vec<crate::stepd::StepdDescriptor>,
-    store: crate::stepd::StepdStore,
-    reporter: Arc<NodeReporter>,
 ) {
+    let CompletionListenerContext {
+        running,
+        allocation,
+        stepds,
+        step_completions: completions,
+        stepds_store: store,
+        reporter,
+        rootfs_reclaimer,
+        ..
+    } = context;
     tokio::spawn(async move {
         let controller_addr = reporter.controller_addr.clone();
         let mut pending: StepdMap = descriptors
@@ -2593,6 +2645,9 @@ pub(crate) fn monitor_recovered_stepds(
                             "recovered completion",
                         )
                         .await;
+                        if descriptor.container_rootfs_mode.is_some() {
+                            rootfs_reclaimer.schedule();
+                        }
                         deliver_runtime_completion(
                             &store,
                             &completions,
@@ -2874,6 +2929,7 @@ async fn fence_dead_stepd(
         controller_addr,
         hostname,
         reporter,
+        ..
     } = context;
     if !claim_stepd(stepds, &descriptor).await {
         return;
@@ -3114,6 +3170,9 @@ async fn handle_completion_notification(
                 crate::step_completion::StepOutcome { exit_code, signal },
             )
             .await;
+            if descriptor.container_rootfs_mode.is_some() {
+                context.rootfs_reclaimer.schedule();
+            }
             if reported {
                 crate::stepd::AgentNotificationResponse::Acknowledged
             } else {
@@ -4690,19 +4749,81 @@ async fn run_containerized_step(
     }
 }
 
+#[derive(Clone)]
+struct RootfsEpoch {
+    paths: Arc<crate::startup_spool::ActivityPaths>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Default)]
+struct RootfsReclaimer {
+    epoch: Arc<std::sync::Mutex<Option<RootfsEpoch>>>,
+    serial: Arc<Mutex<()>>,
+}
+
+impl RootfsReclaimer {
+    fn configure(&self, paths: crate::startup_spool::ActivityPaths) {
+        let mut epoch = self.epoch.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(old) = epoch.as_ref() {
+            old.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        *epoch = Some(RootfsEpoch {
+            paths: Arc::new(paths),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+    }
+
+    fn current(&self) -> Option<RootfsEpoch> {
+        self.epoch
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn schedule(&self) {
+        let Some(epoch) = self.current() else {
+            return;
+        };
+        let serial = self.serial.clone();
+        tokio::spawn(async move {
+            let _serial = serial.lock().await;
+            if epoch.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let paths = epoch.paths.clone();
+            let pending =
+                tokio::task::spawn_blocking(move || crate::startup_spool::resumed_rootfs(paths))
+                    .await;
+            match pending {
+                Ok(pending) => {
+                    crate::startup_spool::delete_pending_rootfs(pending, epoch.stop).await
+                }
+                Err(error) => warn!(%error, "retired rootfs discovery failed"),
+            }
+        });
+    }
+}
+
 /// Background deletion of orphan container rootfs dirs, started after the agent serves.
 pub struct RootfsCleanup {
+    reclaimer: RootfsReclaimer,
     pending: Vec<crate::startup_spool::PendingRootfs>,
 }
 
 impl RootfsCleanup {
     /// Starts the deletions; dropping the returned handle stops them, mid-walk included.
     pub fn spawn(self) -> RootfsCleanupHandle {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let task = tokio::spawn(crate::startup_spool::delete_pending_rootfs(
-            self.pending,
-            stop.clone(),
-        ));
+        let stop = self
+            .reclaimer
+            .current()
+            .map(|epoch| epoch.stop)
+            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let serial = self.reclaimer.serial.clone();
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            let _serial = serial.lock().await;
+            crate::startup_spool::delete_pending_rootfs(self.pending, task_stop).await;
+        });
         #[cfg(not(test))]
         drop(task);
         RootfsCleanupHandle {
@@ -4735,11 +4856,11 @@ pub(crate) struct SpoolOwnership {
 }
 
 impl SpoolOwnership {
-    pub(crate) async fn guard(
+    pub(crate) fn try_guard(
         &self,
         job_id: u32,
-    ) -> crate::job_lifecycle::KeyedLifecycleGuard<u32> {
-        self.lifecycle.acquire(job_id).await
+    ) -> Option<crate::job_lifecycle::KeyedLifecycleGuard<u32>> {
+        self.lifecycle.try_acquire(job_id)
     }
 
     pub(crate) async fn local_owner(&self, job_id: u32) -> Option<&'static str> {
@@ -4808,6 +4929,7 @@ pub struct AgentService {
     stepd_state_dir: std::path::PathBuf,
     /// Candidate roots `RunCommand`'s job spool is created under, in order.
     job_spool_roots: Vec<std::path::PathBuf>,
+    rootfs_reclaimer: RootfsReclaimer,
     /// Unit tests exercise launch mechanics without a built `spurstepd`, so they
     /// keep the legacy path. Production always supervises.
     #[cfg(test)]
@@ -4957,6 +5079,7 @@ impl AgentService {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| std::path::PathBuf::from("/var/spool/spur")),
             job_spool_roots: executor::default_job_spool_candidates(),
+            rootfs_reclaimer: RootfsReclaimer::default(),
             allow_root_jobs,
             spurd_is_root: crate::privdrop::spurd_runs_as_root(),
             auth_audience: String::new(),
@@ -5293,15 +5416,7 @@ impl AgentService {
     }
 
     pub fn monitor_recovered_stepds(&self, descriptors: &[crate::stepd::StepdDescriptor]) {
-        monitor_recovered_stepds(
-            self.running.clone(),
-            self.allocation.clone(),
-            self.stepds.clone(),
-            self.step_completions.clone(),
-            descriptors.to_vec(),
-            crate::stepd::StepdStore::new(&self.stepd_state_dir),
-            self.reporter.clone(),
-        );
+        monitor_recovered_stepds(self.completion_listener_context(), descriptors.to_vec());
     }
 
     pub fn monitor_stepd_liveness(&self) {
@@ -5365,6 +5480,7 @@ impl AgentService {
             })
             .await;
         RootfsCleanup {
+            reclaimer: self.rootfs_reclaimer.clone(),
             pending: summary.pending_rootfs,
         }
     }
@@ -5373,6 +5489,7 @@ impl AgentService {
         &self,
         paths: crate::startup_spool::ActivityPaths,
     ) -> crate::startup_spool::CleanupSummary {
+        self.rootfs_reclaimer.configure(paths.clone());
         crate::startup_spool::run(self, self.job_spool_roots.clone(), paths).await
     }
 
@@ -5892,6 +6009,7 @@ impl AgentService {
 
     pub fn completion_listener_context(&self) -> CompletionListenerContext {
         CompletionListenerContext {
+            rootfs_reclaimer: self.rootfs_reclaimer.clone(),
             running: self.running.clone(),
             step_completions: self.step_completions.clone(),
             allocation: self.allocation.clone(),
@@ -5994,7 +6112,15 @@ impl AgentService {
                 drop(jobs);
 
                 for c in &completed {
-                    teardown_completed_job(c, &lifecycle, &running, &allocation, &mpi_host).await;
+                    teardown_completed_job(
+                        c,
+                        &lifecycle,
+                        &running,
+                        &allocation,
+                        &mpi_host,
+                        &JobCleanupPaths::system(c.job_id, c.run_attempt),
+                    )
+                    .await;
                 }
 
                 // Self-heal backstop: reclaim allocations with no tracked,
@@ -8213,8 +8339,13 @@ impl SlurmAgent for AgentService {
                         // job_id, so a re-dispatch of that id reuses them: tearing
                         // any of them down now would destroy the live run.
                         if !running.lock().await.contains_key(&job_id) {
-                            remove_job_files(job_id, rootfs_mode, cgroup.into_iter().collect())
-                                .await;
+                            remove_job_files(
+                                job_id,
+                                rootfs_mode,
+                                cgroup.into_iter().collect(),
+                                JobCleanupPaths::system(job_id, run_attempt),
+                            )
+                            .await;
                         }
                     });
                     return Ok(Response::new(LaunchJobResponse {
@@ -12225,6 +12356,7 @@ impl AgentService {
                 self.spank.clone(),
                 self.reporter.controller_addr.clone(),
                 self.reporter.node_token(),
+                JobCleanupPaths::system(job_id, tracked_attempt),
             )
             .await;
         }
@@ -12610,6 +12742,7 @@ impl AgentService {
             self.spank.clone(),
             self.reporter.controller_addr.clone(),
             self.reporter.node_token(),
+            JobCleanupPaths::system(job_id, cancel_attempt),
         )
         .await;
 
@@ -12649,6 +12782,7 @@ impl AgentService {
                     spank,
                     controller_addr,
                     reporter.node_token(),
+                    JobCleanupPaths::system(job_id, cancel_attempt),
                 )
                 .await;
             }
@@ -16140,6 +16274,7 @@ mod tests {
             .await
             .insert(stepd_key(&descriptor), descriptor);
         let context = CompletionListenerContext {
+            rootfs_reclaimer: RootfsReclaimer::default(),
             running: running.clone(),
             step_completions: completions.clone(),
             allocation,
@@ -21348,8 +21483,15 @@ mod tests {
             );
             let flag = Arc::clone(&torn_down);
             async move {
-                teardown_completed_job(&completed, &lifecycle, &running, &allocation, &mpi_host)
-                    .await;
+                teardown_completed_job(
+                    &completed,
+                    &lifecycle,
+                    &running,
+                    &allocation,
+                    &mpi_host,
+                    &JobCleanupPaths::system(completed.job_id, completed.run_attempt),
+                )
+                .await;
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         });
@@ -24611,6 +24753,7 @@ mod tests {
             svc.spank.clone(),
             svc.reporter.controller_addr.clone(),
             svc.reporter.node_token(),
+            JobCleanupPaths::system(job_id, 1),
         )
         .await;
 
@@ -24634,8 +24777,32 @@ mod tests {
             Arc::new(Mutex::new(DeviceRegistry::new())),
             spur_core::config::MemlockLimit::Unlimited,
         );
-        // Teardown removes this id's host spool, rootfs and cgroup, so use one no real job has.
-        let job_id = 4_000_000_906;
+        let directory = tempfile::tempdir().expect("cleanup fixture");
+        let job_id = 1;
+        let spool_root = directory.path().join("spool");
+        let spool = spool_root.join(format!("job{job_id}"));
+        let container_root = directory.path().join("containers");
+        let rootfs = container_root.join(crate::container::job_rootfs_base(job_id));
+        let cgroup = directory.path().join("job_1_1");
+        for path in [&spool, &rootfs, &cgroup] {
+            std::fs::create_dir_all(path).expect("cleanup directories");
+        }
+        for path in [&spool, &rootfs] {
+            std::fs::write(path.join("marker"), "owned fixture").expect("cleanup contents");
+        }
+        let root = std::fs::File::open(&container_root).expect("container root");
+        crate::rootfs_owner::record(
+            &root,
+            std::ffi::OsStr::new("job_1"),
+            crate::rootfs_owner::Kind::Automatic,
+            &std::fs::metadata(&rootfs).expect("rootfs identity"),
+        )
+        .expect("automatic provenance");
+        let cleanup_paths = JobCleanupPaths {
+            spool_roots: vec![spool_root],
+            container_root,
+            job_cgroup: cgroup.clone(),
+        };
         let child = tokio::process::Command::new("/bin/true")
             .process_group(0)
             .spawn()
@@ -24643,6 +24810,7 @@ mod tests {
         let mut tracked = TrackedJob::dummy(0);
         tracked.job = executor::RunningJob::Managed { child };
         tracked.run_attempt = 1;
+        tracked.cgroup_path = Some(cgroup.clone());
         svc.insert_test_job(job_id, tracked).await;
         {
             let mut alloc = svc.allocation.lock().await;
@@ -24670,18 +24838,19 @@ mod tests {
                     spank,
                     controller_addr,
                     token,
+                    cleanup_paths,
                 )
                 .await
             }
         });
-        while svc.running.lock().await.contains_key(&job_id) {
+        while !svc.lifecycle.has_waiter(&job_id) {
             assert!(
                 !wait.is_finished(),
-                "the cancel wait gave up before the job exited"
+                "the cancel wait ended before teardown acquired the lifecycle"
             );
             tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
+        assert!(!svc.running.lock().await.contains_key(&job_id));
         // Teardown now waits on the held lock; dropping the wait models a timed-out cancel RPC.
         wait.abort();
         let _ = wait.await;
@@ -24689,6 +24858,18 @@ mod tests {
         // The lock is fair, so this is granted only after a queued teardown releases it.
         drop(svc.lifecycle.acquire(job_id).await);
         assert_eq!(svc.free_gpu_count().await, 1);
+        assert!(
+            !spool.exists(),
+            "the detached teardown removes its fixture spool"
+        );
+        assert!(
+            !rootfs.exists(),
+            "the detached teardown retires its fixture rootfs"
+        );
+        assert!(
+            !cgroup.exists(),
+            "the detached teardown removes its fixture cgroup"
+        );
         gate.started.notified().await;
         gate.release.notify_one();
         assert_eq!(reports.lock().unwrap()[0].job_id, job_id);
@@ -25995,6 +26176,7 @@ mod tests {
         store: &crate::stepd::StepdStore,
     ) -> CompletionListenerContext {
         CompletionListenerContext {
+            rootfs_reclaimer: RootfsReclaimer::default(),
             running: running.clone(),
             step_completions: completions.clone(),
             allocation: allocation.clone(),
@@ -28504,6 +28686,7 @@ mod tests {
             &svc.running,
             &svc.allocation,
             &svc.mpi_host,
+            &JobCleanupPaths::system(completed.job_id, completed.run_attempt),
         )
         .await;
 
@@ -28547,6 +28730,7 @@ mod tests {
             &svc.running,
             &svc.allocation,
             &svc.mpi_host,
+            &JobCleanupPaths::system(completed.job_id, completed.run_attempt),
         )
         .await;
 

@@ -102,6 +102,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("spool");
     std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join(".proc")).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     (directory, root)
 }
@@ -189,27 +190,27 @@ fn cleanup_stops_at_its_deadline_and_keeps_the_spool() {
 }
 
 #[test]
-fn completion_cleans_writable_roots_that_startup_cannot_trust() {
+fn completion_keeps_writable_roots_that_cannot_fence_deletion() {
     let (_directory, root) = fixture();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
     std::fs::create_dir(root.join("job1")).unwrap();
     std::fs::write(root.join("job1/step0.out"), "stale output").unwrap();
     assert!(SpoolRoot::open(root.clone()).is_err());
-    cleanup_job_spool_under(&root, 1).unwrap();
-    assert!(!root.join("job1").exists());
+    assert!(cleanup_job_spool_under(&root, 1).is_err());
+    assert!(root.join("job1/step0.out").is_file());
 }
 
 #[test]
 #[ignore = "requires root to create a spool root owned by another UID"]
-fn completion_cleans_foreign_roots_that_startup_cannot_trust() {
+fn completion_keeps_foreign_roots_that_cannot_fence_deletion() {
     assert_eq!(nix::unistd::geteuid().as_raw(), 0);
     let (_directory, root) = fixture();
     std::fs::create_dir(root.join("job1")).unwrap();
     std::fs::write(root.join("job1/step0.out"), "stale output").unwrap();
     nix::unistd::chown(&root, Some(nix::unistd::Uid::from_raw(1)), None).unwrap();
     assert!(SpoolRoot::open(root.clone()).is_err());
-    cleanup_job_spool_under(&root, 1).unwrap();
-    assert!(!root.join("job1").exists());
+    assert!(cleanup_job_spool_under(&root, 1).is_err());
+    assert!(root.join("job1/step0.out").is_file());
 }
 
 #[test]
@@ -676,17 +677,17 @@ fn owned_rootfs_cleanup_preserves_named_unknown_replaced_and_linked_entries() {
     std::fs::write(root.join("job_5/sentinel"), "replacement").unwrap();
     let spool_root = SpoolRoot::open(root.clone()).unwrap();
     spool_root
-        .cleanup_owned_rootfs(OsStr::new("job_1"))
+        .cleanup_owned_rootfs(OsStr::new("job_1"), &root.join(".proc"))
         .unwrap();
     spool_root
-        .cleanup_owned_rootfs(OsStr::new("job_99"))
+        .cleanup_owned_rootfs(OsStr::new("job_99"), &root.join(".proc"))
         .unwrap();
     assert!(!root.join("job_1").exists());
     for name in ["job_2", "job_3", "job_5"] {
         assert_eq!(
             kept_reason(
                 &spool_root
-                    .cleanup_owned_rootfs(OsStr::new(name))
+                    .cleanup_owned_rootfs(OsStr::new(name), &root.join(".proc"))
                     .unwrap_err()
             ),
             Some("automatic ownership is unconfirmed")
@@ -696,7 +697,7 @@ fn owned_rootfs_cleanup_preserves_named_unknown_replaced_and_linked_entries() {
     assert_eq!(
         kept_reason(
             &spool_root
-                .cleanup_owned_rootfs(OsStr::new("job_4"))
+                .cleanup_owned_rootfs(OsStr::new("job_4"), &root.join(".proc"))
                 .unwrap_err()
         ),
         Some("entry is a symlink, not followed")
@@ -740,7 +741,7 @@ fn owned_rootfs_cleanup_unmounts_a_bind_without_deleting_its_source() {
     let _mounts = MountedPaths(vec![layer]);
     let spool_root = SpoolRoot::open(root.clone()).unwrap();
     spool_root
-        .cleanup_owned_rootfs(OsStr::new("job_1"))
+        .cleanup_owned_rootfs(OsStr::new("job_1"), &root.join(".proc"))
         .unwrap();
     assert!(!root.join("job_1").exists());
     assert_eq!(
@@ -771,7 +772,7 @@ fn owned_rootfs_cleanup_keeps_a_busy_mount_and_its_record() {
     assert_eq!(
         kept_reason(
             &spool_root
-                .cleanup_owned_rootfs(OsStr::new("job_1"))
+                .cleanup_owned_rootfs(OsStr::new("job_1"), &root.join(".proc"))
                 .unwrap_err()
         ),
         Some(UNMOUNT_FAILED)
@@ -787,7 +788,7 @@ fn owned_rootfs_cleanup_keeps_a_busy_mount_and_its_record() {
     );
     drop(busy);
     spool_root
-        .cleanup_owned_rootfs(OsStr::new("job_1"))
+        .cleanup_owned_rootfs(OsStr::new("job_1"), &root.join(".proc"))
         .unwrap();
     assert!(!root.join("job_1").exists());
 }
@@ -1228,4 +1229,106 @@ fn a_stop_request_halts_deletion_and_keeps_the_rest() {
         .unwrap_err();
     assert_eq!(kept_reason(&error), Some("stopped for agent shutdown"));
     assert!(root.join("job1/output").is_file());
+}
+
+type DirectoryOpenHook = Option<Box<dyn FnMut(&OsStr)>>;
+
+thread_local! {
+    static DIRECTORY_OPEN: std::cell::RefCell<DirectoryOpenHook> =
+        std::cell::RefCell::new(None);
+}
+
+pub(super) fn directory_opened(name: &OsStr) {
+    DIRECTORY_OPEN.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(name);
+        }
+    });
+}
+
+#[test]
+fn an_opened_descendant_moved_outside_cleanup_keeps_new_contents_and_permissions() {
+    let (directory, root) = fixture();
+    let victim = root.join("job1/victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let outside = directory.path().join("outside");
+    let moved = outside.clone();
+    DIRECTORY_OPEN.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move |name| {
+            if name == OsStr::new("victim") {
+                std::fs::rename(&victim, &moved).unwrap();
+                std::fs::write(moved.join("new-user-data"), "preserved").unwrap();
+            }
+        }));
+    });
+    let result = cleanup_job_spool_under(&root, 1);
+    DIRECTORY_OPEN.with_borrow_mut(|hook| *hook = None);
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("new-user-data")).unwrap(),
+        "preserved"
+    );
+    assert_eq!(std::fs::metadata(outside).unwrap().mode() & 0o777, 0o755);
+}
+
+#[test]
+fn cleanup_fences_mutable_descendants_without_retaining_the_whole_tree() {
+    let (_directory, root) = fixture();
+    std::fs::create_dir_all(root.join("job1/tmp/user-home")).unwrap();
+    std::fs::set_permissions(
+        root.join("job1/tmp"),
+        std::fs::Permissions::from_mode(0o1777),
+    )
+    .unwrap();
+    std::fs::write(root.join("job1/tmp/user-home/data"), "orphan").unwrap();
+    cleanup_job_spool_under(&root, 1).unwrap();
+    assert!(!root.join("job1").exists());
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn normal_rootfs_cleanup_keeps_a_rootfs_exported_through_a_bind() {
+    const CHILD: &str = "SPUR_SPOOL_FS_EXPORTED_BIND_CHILD";
+    if enter_private_mount_namespace(
+        "normal_rootfs_cleanup_keeps_a_rootfs_exported_through_a_bind",
+        CHILD,
+    ) {
+        return;
+    }
+    let (directory, root) = fixture();
+    let source = root.join("job_1/usr");
+    let alias = directory.path().join("alias");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir(&alias).unwrap();
+    std::fs::write(source.join("data"), "preserved").unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    symlink("/proc/self", root.join(".proc/self")).unwrap();
+    nix::mount::mount(
+        Some(&source),
+        &alias,
+        None::<&str>,
+        nix::mount::MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let mut mounts = MountedPaths(vec![alias.clone()]);
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let error = spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_1"), &root.join(".proc"))
+        .unwrap_err();
+    assert_eq!(
+        kept_reason(&error),
+        Some("a process or bind still holds the retired rootfs")
+    );
+    assert_eq!(
+        std::fs::read_to_string(alias.join("data")).unwrap(),
+        "preserved"
+    );
+    nix::mount::umount(&alias).unwrap();
+    mounts.0.clear();
+    spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_1"), &root.join(".proc"))
+        .unwrap();
+    assert!(!root.join("job_1").exists());
 }

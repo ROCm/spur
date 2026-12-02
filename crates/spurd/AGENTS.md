@@ -128,15 +128,16 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   kernel cannot provide this isolation. A busy mount is restored only onto its
   unchanged covered directory; an unsafe restoration keeps it mounted in the
   stage, where later deletion must not cross it.
-- Normal completion uses the same guarded unmount and descriptor deletion for
-  a known rootfs. An unmount or identity error must stop deletion, not fall back
-  to recursive path removal. Rootfs removal keeps its existing unbounded policy.
+- Normal completion uses the same guarded unmount and retirement for a known
+  rootfs. An unmount or identity error stops retirement. Normal and recovered
+  container completions schedule background holder checks and descriptor deletion,
+  which has no removal time limit.
 - Bind sources in foreign process mount namespaces protect a rootfs regardless
   of destination spelling. Only the agent's own mounts beneath the rootfs can
   be excluded as layers it will unmount.
 - Startup rootfs renaming into the trash holds the job lock so relaunch sees a free
-  original path. Background deletion holds no job lock; dropping `RootfsCleanup`
-  stops it at agent exit, and the next startup resumes ordinary trash entries.
+  original path. Background deletion holds no job lock; dropping `RootfsCleanupHandle`
+  stops it at agent exit, and the next startup resumes only identity-proven trash entries.
 
 ## Testing
 
@@ -151,3 +152,20 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - Native-host rootfs mount cases need `open_tree`/`move_mount` and mount
   privileges. Without safe proof, production retains the mounted candidate.
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
+
+## Cleanup safety boundaries
+
+- Scan all `/proc/<pid>/task/<tid>` state after authoritative queries, outside
+  lifecycle locks. Contention keeps candidates; never wait using stale activity.
+- Fence deletion top-down through pinned directory FDs with daemon ownership and
+  `0700`, under an already protected parent. Keep attachment checks. Different-UID
+  job users cannot detach descendants; daemon-UID and host-root actors are trusted.
+- Missing task inventories or uninspected pinned mount namespaces keep candidates.
+- Before rootfs retirement persist the expected inode under
+  `spur:owners/spur:retired:<trash-name>`; never adopt changed or unmarked trash.
+- Retired trees get filesystem-only holder/bind checks before each deletion;
+  new runs with the same job ID must not pin unrelated retired trees.
+- Overlay rollback uses guarded ownership/mount cleanup. Upper data and work
+  share one tmpfs; unsafe partial mounts stop setup instead of being overwritten.
+  Successful retirement frees the original path for extraction; holder checks
+  apply to the retired tree before background deletion.

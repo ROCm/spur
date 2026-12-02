@@ -188,6 +188,8 @@ impl SpoolFixture {
     fn process(&self, pid: u32, command: &[&str], environment: &[u8]) -> PathBuf {
         let path = self.directory.path().join("proc").join(pid.to_string());
         fs::create_dir_all(path.join("fd")).unwrap();
+        fs::create_dir(path.join("task")).unwrap();
+        symlink("..", path.join("task").join(pid.to_string())).unwrap();
         let mut fields = vec!["0"; 20];
         fields[0] = "S";
         fields[19] = "1234";
@@ -1292,6 +1294,7 @@ async fn dropping_the_cleanup_handle_stops_the_running_task() {
     fixture.rootfs("job_2");
     let summary = fixture.run().await;
     let mut handle = RootfsCleanup {
+        reclaimer: fixture.agent.rootfs_reclaimer.clone(),
         pending: summary.pending_rootfs,
     }
     .spawn();
@@ -1335,6 +1338,14 @@ async fn trash_left_by_an_interrupted_run_is_deleted_without_the_controller() {
     let trash = fixture.containers().join(TRASH_NAME);
     fs::create_dir(&trash).unwrap();
     fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = fs::File::open(fixture.containers()).unwrap();
+    crate::rootfs_owner::record_retirement(
+        &owner,
+        std::ffi::OsStr::new("job_1.7.0"),
+        &fs::metadata(fixture.containers().join("job_1")).unwrap(),
+        false,
+    )
+    .unwrap();
     fs::rename(fixture.containers().join("job_1"), trash.join("job_1.7.0")).unwrap();
     fixture.rootfs("job_2");
     fixture.run_and_drain().await;
@@ -1481,4 +1492,464 @@ async fn orphan_rootfs_mounts_are_unmounted_before_deletion_and_kept_if_one_stay
         "a base that was itself a mount point is removed too"
     );
     assert!(layers[1].join("upper/data").is_file());
+}
+
+#[tokio::test]
+async fn nonleader_working_directories_and_private_descriptors_preserve_spools() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1, 2]);
+    let leader = fixture.process(100, &["reader"], b"");
+    let task = fixture.process(101, &["reader"], b"");
+    fs::remove_file(task.join("cwd")).unwrap();
+    symlink(fixture.root.join("job1"), task.join("cwd")).unwrap();
+    symlink(fixture.root.join("job2/output"), task.join("fd/9")).unwrap();
+    fs::rename(task, leader.join("task/101")).unwrap();
+    let summary = fixture.run().await;
+    assert_eq!(summary.retained, 2);
+    assert!(fixture.exists(1) && fixture.exists(2));
+}
+
+#[tokio::test]
+async fn a_live_process_without_a_complete_task_inventory_keeps_candidates() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1]);
+    let process = fixture.process(100, &["reader"], b"");
+    fs::remove_file(process.join("task/100")).unwrap();
+    fs::remove_dir(process.join("task")).unwrap();
+    assert_eq!(fixture.run().await.retained, 1);
+    assert!(fixture.exists(1));
+}
+
+#[tokio::test]
+async fn an_uninspected_mount_namespace_descriptor_keeps_candidates() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1]);
+    let process = fixture.process(100, &["reader"], b"");
+    symlink("mnt:[999]", process.join("fd/9")).unwrap();
+    assert_eq!(fixture.run().await.retained, 1);
+    assert!(fixture.exists(1));
+}
+
+#[tokio::test]
+async fn a_holder_created_during_the_controller_query_keeps_its_spool() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = Arc::new(SpoolFixture::new(&controller, &[1]));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *controller.state.spool_query_barrier.lock().unwrap() =
+        Some((entered.clone(), release.clone()));
+    let cleanup = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.run().await }
+    });
+    entered.notified().await;
+    let process = fixture.process(100, &["reader"], b"");
+    symlink(fixture.root.join("job1/output"), process.join("fd/9")).unwrap();
+    release.notify_one();
+    assert_eq!(cleanup.await.unwrap().retained, 1);
+    assert!(fixture.exists(1));
+}
+
+#[tokio::test]
+async fn a_busy_job_lifecycle_does_not_delay_a_fresh_activity_snapshot() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1]);
+    let _guard = fixture.agent.lifecycle.acquire(1).await;
+    assert_eq!(fixture.run().await.retained, 1);
+    assert!(fixture.exists(1));
+}
+
+#[tokio::test]
+async fn a_nonleader_task_holds_an_automatic_rootfs() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let rootfs = fixture.rootfs("job_1");
+    let leader = fixture.process(100, &["reader"], b"");
+    let task = fixture.process(101, &["reader"], b"");
+    fs::remove_file(task.join("cwd")).unwrap();
+    symlink(&rootfs, task.join("cwd")).unwrap();
+    fs::rename(task, leader.join("task/101")).unwrap();
+    assert_eq!(fixture.run_and_drain().await.retained, 1);
+    assert!(rootfs.join("usr/lib/python3/site.py").is_file());
+}
+
+#[tokio::test]
+async fn a_retired_rootfs_is_rechecked_for_new_holders_before_deletion() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let summary = fixture.run().await;
+    let path = summary.pending_rootfs[0].path().to_owned();
+    let process = fixture.process(100, &["reader"], b"");
+    fs::remove_file(process.join("cwd")).unwrap();
+    symlink(&path, process.join("cwd")).unwrap();
+    delete_pending_rootfs(summary.pending_rootfs, no_stop()).await;
+    assert!(path.join("usr/lib/python3/site.py").is_file());
+}
+
+#[tokio::test]
+async fn a_new_same_id_run_does_not_pin_its_unrelated_retired_rootfs() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let summary = fixture.run().await;
+    let retired = summary.pending_rootfs[0].path().to_owned();
+    let fresh = fixture.rootfs("job_1");
+    fixture.process(100, &["new-run"], b"SPUR_JOB_ID=1\0");
+    delete_pending_rootfs(summary.pending_rootfs, no_stop()).await;
+    assert!(!retired.exists());
+    assert!(fresh.join("usr/lib/python3/site.py").is_file());
+}
+
+#[tokio::test]
+async fn unmarked_and_mismatched_trash_never_acquire_deletion_authority() {
+    for marked in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[]);
+        let rootfs = fixture.rootfs("job_1");
+        let trash = fixture.containers().join(TRASH_NAME);
+        fs::create_dir(&trash).unwrap();
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+        let name = std::ffi::OsStr::new("job_1.1.0");
+        if marked {
+            let owner = fs::File::open(fixture.containers()).unwrap();
+            crate::rootfs_owner::record_retirement(
+                &owner,
+                name,
+                &fs::metadata(&rootfs).unwrap(),
+                false,
+            )
+            .unwrap();
+        }
+        fs::create_dir(trash.join(name)).unwrap();
+        fs::write(trash.join(name).join("user-data"), "preserved").unwrap();
+        fixture.run_and_drain().await;
+        assert_eq!(
+            fs::read_to_string(trash.join(name).join("user-data")).unwrap(),
+            "preserved"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires unshare with user and mount namespaces"]
+async fn a_bind_created_during_the_query_retains_rootfs_source() {
+    const CHILD: &str = "SPUR_QUERY_GATED_BIND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        run_in_namespaces(
+            "a_bind_created_during_the_query_retains_rootfs_source",
+            CHILD,
+            &[
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--pid",
+                "--fork",
+                "--propagation",
+                "private",
+            ],
+        );
+        return;
+    }
+    for late in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = Arc::new(SpoolFixture::new(&controller, &[]));
+        let rootfs = fixture.rootfs("job_1");
+        let source = rootfs.join("usr");
+        let alias = fixture.directory.path().join("user-alias");
+        fs::create_dir(&alias).unwrap();
+        symlink("/proc/self", fixture.paths().proc_root.join("self")).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *controller.state.spool_query_barrier.lock().unwrap() =
+            Some((entered.clone(), release.clone()));
+        if !late {
+            nix::mount::mount(
+                Some(&source),
+                &alias,
+                None::<&str>,
+                nix::mount::MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        let cleanup = tokio::spawn({
+            let fixture = fixture.clone();
+            async move { fixture.run().await }
+        });
+        entered.notified().await;
+        if late {
+            nix::mount::mount(
+                Some(&source),
+                &alias,
+                None::<&str>,
+                nix::mount::MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(alias.join("lib/python3/site.py")).unwrap(),
+            "image"
+        );
+        release.notify_one();
+        let summary = cleanup.await.unwrap();
+        let pending = summary.pending_rootfs.len();
+        delete_pending_rootfs(summary.pending_rootfs, no_stop()).await;
+        let contents = fs::read_to_string(alias.join("lib/python3/site.py"));
+        let rootfs_retained = rootfs.is_dir();
+        nix::mount::umount(&alias).unwrap();
+        eprintln!("late={late}, pending={pending}, source_retained={rootfs_retained}, alias_contents={contents:?}");
+        assert_eq!(
+            contents.unwrap_or_default(),
+            "image",
+            "query-gated bind data must survive, late={late}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_alias_of_the_container_parent_keeps_roots_without_treating_normal_ancestors_as_aliases()
+{
+    for alias in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[]);
+        let first = fixture.rootfs("job_1");
+        let second = fixture.rootfs("job_2");
+        fs::create_dir(fixture.paths().proc_root.join("self")).unwrap();
+        let mut mounts = "1 0 0:1 / / rw - ext4 none rw\n".to_owned();
+        if alias {
+            mounts.push_str(&format!(
+                "2 1 0:1 {} /alias rw - ext4 none rw\n",
+                fixture.containers().display()
+            ));
+        }
+        fs::write(fixture.paths().proc_root.join("self/mountinfo"), mounts).unwrap();
+        let summary = fixture.run_and_drain().await;
+        assert_eq!(summary.retained, if alias { 2 } else { 0 });
+        assert_eq!(first.is_dir(), alias);
+        assert_eq!(second.is_dir(), alias);
+    }
+}
+
+#[tokio::test]
+async fn spool_holders_use_their_task_mount_namespace() {
+    for holder in ["cwd", "root", "fd/9"] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[1, 2]);
+        let proc_root = fixture.paths().proc_root;
+        let aliases = fixture.directory.path().join("aliases");
+        fs::create_dir(&aliases).unwrap();
+        fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+        symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
+        let local_mount = "10 0 0:1 / / rw - ext4 none rw\n";
+        fs::write(
+            proc_root.join("self/mountinfo"),
+            format!(
+                "{local_mount}36 10 0:50 / {} rw - nfs4 server:/export rw\n",
+                aliases.display()
+            ),
+        )
+        .unwrap();
+        for (pid, job_id, remote) in [(100, 1, false), (101, 2, true)] {
+            let alias = aliases.join(format!("spool-{job_id}"));
+            symlink(fixture.root.join(format!("job{job_id}")), &alias).unwrap();
+            let process = fixture.process(pid, &["reader"], b"");
+            fs::create_dir(process.join("ns")).unwrap();
+            symlink(format!("mnt:[{pid}]"), process.join("ns/mnt")).unwrap();
+            let mounts = if remote {
+                format!(
+                    "{local_mount}36 10 0:50 / {} rw - nfs4 server:/export rw\n",
+                    aliases.display()
+                )
+            } else {
+                local_mount.to_owned()
+            };
+            fs::write(process.join("mountinfo"), mounts).unwrap();
+            if holder != "fd/9" {
+                fs::remove_file(process.join(holder)).unwrap();
+            }
+            symlink(&alias, process.join(holder)).unwrap();
+            if holder == "fd/9" {
+                fs::create_dir(process.join("fdinfo")).unwrap();
+                fs::write(
+                    process.join("fdinfo/9"),
+                    format!("mnt_id:\t{}\n", if remote { 36 } else { 10 }),
+                )
+                .unwrap();
+            }
+        }
+
+        let summary = fixture.run().await;
+
+        assert_eq!(summary.retained, 1, "holder={holder}");
+        assert_eq!(summary.deleted, 1, "holder={holder}");
+        assert!(fixture.exists(1), "holder={holder}");
+        assert!(!fixture.exists(2), "holder={holder}");
+    }
+}
+
+#[tokio::test]
+async fn spool_descriptor_mount_identity_overrides_remote_path_spelling() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[1, 2]);
+    let proc_root = fixture.paths().proc_root;
+    let aliases = fixture.directory.path().join("aliases");
+    fs::create_dir(&aliases).unwrap();
+    fs::create_dir(proc_root.join("self")).unwrap();
+    fs::write(
+        proc_root.join("self/mountinfo"),
+        format!(
+            "10 0 0:1 / / rw - ext4 none rw\n36 10 0:50 / {} rw - nfs4 server:/export rw\n",
+            aliases.display()
+        ),
+    )
+    .unwrap();
+    let alias = aliases.join("output");
+    fs::hard_link(fixture.root.join("job1/output"), &alias).unwrap();
+    let process = fixture.process(100, &["reader"], b"");
+    symlink(alias, process.join("fd/9")).unwrap();
+    fs::create_dir(process.join("fdinfo")).unwrap();
+    fs::write(process.join("fdinfo/9"), "mnt_id:\t10\n").unwrap();
+
+    let summary = fixture.run().await;
+
+    assert_eq!(summary.retained, 1);
+    assert_eq!(summary.deleted, 1);
+    assert!(fixture.exists(1));
+    assert!(!fixture.exists(2));
+}
+
+#[tokio::test]
+async fn exported_spool_subtrees_are_retained_without_process_holders() {
+    for foreign in [false, true] {
+        for destination_under_candidate in [false, true] {
+            if !foreign && destination_under_candidate {
+                continue;
+            }
+            let controller = ControllerFixture::new(true);
+            spool_response(&controller, true, &[]);
+            let fixture = SpoolFixture::new(&controller, &[1, 2]);
+            let source = fixture.root.join("job1/exported");
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("data"), "preserved").unwrap();
+            let destination = if destination_under_candidate {
+                fixture.root.join("job1/imported")
+            } else {
+                fixture.directory.path().join("export")
+            };
+            let proc_root = fixture.paths().proc_root;
+            fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+            symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
+            let inherited = "10 0 0:1 / / rw - ext4 none rw\n";
+            let exports = format!(
+                "{inherited}11 10 0:1 {} {} rw - ext4 none rw\n",
+                source.display(),
+                destination.display()
+            );
+            if foreign {
+                fs::write(proc_root.join("self/mountinfo"), inherited).unwrap();
+                let process = fixture.process(100, &["idle"], b"");
+                fs::create_dir(process.join("ns")).unwrap();
+                symlink("mnt:[100]", process.join("ns/mnt")).unwrap();
+                fs::write(process.join("mountinfo"), exports).unwrap();
+            } else {
+                fs::write(proc_root.join("self/mountinfo"), exports).unwrap();
+            }
+
+            let summary = fixture.run().await;
+
+            assert_eq!(summary.retained, 1);
+            assert_eq!(summary.deleted, 1);
+            assert!(fixture.exists(1));
+            assert!(!fixture.exists(2));
+            assert_eq!(
+                fs::read_to_string(source.join("data")).unwrap(),
+                "preserved"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn spool_parent_aliases_preserve_spools_without_pinning_inherited_ancestors() {
+    for foreign in [false, true] {
+        for exported in [false, true] {
+            let controller = ControllerFixture::new(true);
+            spool_response(&controller, true, &[]);
+            let fixture = SpoolFixture::new(&controller, &[1, 2]);
+            let proc_root = fixture.paths().proc_root;
+            fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+            symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
+            let inherited = "10 0 0:1 / / rw - ext4 none rw\n";
+            let mounts = if exported {
+                format!(
+                    "{inherited}11 10 0:1 {} /export rw - ext4 none rw\n",
+                    fixture.root.display()
+                )
+            } else {
+                inherited.to_owned()
+            };
+            if foreign {
+                fs::write(proc_root.join("self/mountinfo"), inherited).unwrap();
+                let process = fixture.process(100, &["idle"], b"");
+                fs::create_dir(process.join("ns")).unwrap();
+                symlink("mnt:[100]", process.join("ns/mnt")).unwrap();
+                fs::write(process.join("mountinfo"), mounts).unwrap();
+            } else {
+                fs::write(proc_root.join("self/mountinfo"), mounts).unwrap();
+            }
+
+            let summary = fixture.run().await;
+
+            assert_eq!(summary.retained, if exported { 2 } else { 0 });
+            assert_eq!(summary.deleted, if exported { 0 } else { 2 });
+            assert_eq!(fixture.exists(1), exported);
+            assert_eq!(fixture.exists(2), exported);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_foreign_mount_table_retains_spools_unless_the_task_is_exiting() {
+    for exiting in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[1]);
+        let proc_root = fixture.paths().proc_root;
+        fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+        symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
+        fs::write(
+            proc_root.join("self/mountinfo"),
+            "10 0 0:1 / / rw - ext4 none rw\n",
+        )
+        .unwrap();
+        let process = fixture.process(100, &["reader"], b"");
+        fs::create_dir(process.join("ns")).unwrap();
+        symlink("mnt:[100]", process.join("ns/mnt")).unwrap();
+        fs::create_dir(process.join("mountinfo")).unwrap();
+        if exiting {
+            let stat = fs::read_to_string(process.join("stat")).unwrap();
+            fs::write(process.join("stat"), stat.replace(") S ", ") Z ")).unwrap();
+        }
+
+        let summary = fixture.run().await;
+
+        assert_eq!(summary.retained, if exiting { 0 } else { 1 });
+        assert_eq!(summary.deleted, if exiting { 1 } else { 0 });
+        assert_eq!(fixture.exists(1), !exiting);
+    }
 }
