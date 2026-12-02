@@ -656,6 +656,42 @@ async fn a_stuck_process_read_holds_no_job_lock() {
 }
 
 #[tokio::test]
+async fn startup_spool_distinguishes_exited_stat_from_a_live_process_read_error() {
+    use std::os::fd::AsRawFd;
+
+    let (identity_tx, identity_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let task = std::thread::spawn(move || {
+        identity_tx.send(nix::unistd::gettid().as_raw()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    let tid = identity_rx.recv().unwrap();
+    let stat = fs::File::open(format!("/proc/self/task/{tid}/stat")).unwrap();
+    release_tx.send(()).unwrap();
+    task.join().unwrap();
+    let retired_stat = PathBuf::from(format!("/proc/self/fd/{}", stat.as_raw_fd()));
+    // pthread_join can return before the kernel releases the task's proc inode.
+    loop {
+        match fs::read(&retired_stat) {
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => break,
+            Err(error) => panic!("retired task stat: {error}"),
+            Ok(_) => std::thread::yield_now(),
+        }
+    }
+
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    for (file, deleted) in [("stat", 1), ("cmdline", 0)] {
+        let fixture = SpoolFixture::new(&controller, &[1]);
+        let process = fixture.process(100, &["workload"], b"");
+        fs::remove_file(process.join(file)).unwrap();
+        symlink(&retired_stat, process.join(file)).unwrap();
+        assert_eq!(fixture.run().await.deleted, deleted, "ESRCH from {file}");
+        assert_eq!(fixture.exists(1), deleted == 0);
+    }
+}
+
+#[tokio::test]
 async fn startup_spool_skips_processes_that_exit_mid_inventory() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);
