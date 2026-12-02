@@ -1335,6 +1335,26 @@ class TestQosMaxWallReapplied(_UnboundedPartition):
 
         _assert_limit_holds(c, job_id, "30:00", secs=20)
 
+    def test_a_hand_set_limit_survives_a_controller_restart(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+        by_hand = _submit_untimed(c, "reapply-byhand-restart", "wallcap")
+        follows = _submit_untimed(c, "reapply-follows-restart", "wallcap")
+        for job_id in (by_hand, follows):
+            assert _wait_time_limit(c, job_id) == "4:00:00"
+            wait_job_state(c, job_id, "R", timeout=30)
+        c.scontrol("update", f"JobId={by_hand}", "TimeLimit=03:00:00")
+        assert _wait_limit(c, by_hand, "3:00:00") == "3:00:00"
+
+        # A restarted controller rebuilds jobs from the replicated log, as a new
+        # leader does, so the override survives only if it went through the log.
+        c.restart_controller()
+        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+
+        assert _wait_limit(c, follows, "1:00") == "1:00", "the control job never followed the MaxWall"
+        _assert_limit_holds(c, by_hand, "3:00:00", secs=20)
+
 
 class TestPartitionQosMaxWallReapplied:
     """A partition QOS MaxWall is one of the caps a job inherits, so lowering it
@@ -1372,6 +1392,46 @@ class TestPartitionQosMaxWallReapplied:
 
         limit = _wait_limit(c, job_id, "1:00")
         assert limit == "1:00", f"a lowered partition QOS MaxWall must reach the job, got {limit!r}"
+
+
+class TestTwoPartitionQosMaxWallReapplied:
+    """A job submitted to two partitions answers, once running, only to the QOS
+    MaxWall of the partition it was placed in."""
+
+    @pytest.fixture
+    def cluster_config_overrides(self):
+        return {
+            "partitions": [
+                {"name": "default", "state": "UP", "default": True, "nodes": "ALL"},
+                {"name": "gpu", "state": "UP", "nodes": "ALL", "qos": "gpucap"},
+                {"name": "cpu", "state": "UP", "nodes": "ALL", "qos": "cpucap"},
+            ],
+            "scheduler": {"reapply_max_wall": True},
+        }
+
+    def test_only_the_placed_partitions_maxwall_reaches_a_running_job(self, accounting_cluster):
+        c = accounting_cluster
+        for qos in ("gpucap", "cpucap"):
+            c.sacctmgr(["add", "qos", f"name={qos}", "maxwall=240"])
+        time.sleep(15)
+
+        script = c.write_file("reapply-two.sh", "#!/bin/bash\nsleep 3000\n")
+        job_id = parse_job_id(c.sbatch(["-J", "reapply-two", "-N", "1", "-p", "gpu,cpu", script]))
+        assert job_id is not None
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+        placed = re.search(r"EffectivePartition=(\w+)", c.scontrol("show", "job", str(job_id)))
+        assert placed, c.debug_job(job_id)
+        placed = placed.group(1)
+        other = "cpu" if placed == "gpu" else "gpu"
+        print(f"job {job_id} placed in {placed}, other partition {other}")
+
+        c.sacctmgr(["modify", "qos", f"name={other}cap", "set", "maxwall=1"])
+        _assert_limit_holds(c, job_id, "4:00:00")
+
+        c.sacctmgr(["modify", "qos", f"name={placed}cap", "set", "maxwall=1"])
+        limit = _wait_limit(c, job_id, "1:00")
+        assert limit == "1:00", f"the placed partition's lowered MaxWall must reach the job, got {limit!r}"
 
 
 class TestQosMaxWallNotReappliedByDefault:
