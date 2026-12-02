@@ -6,7 +6,8 @@ use crate::spool_fs::{
     budget_exhausted, directory_names, inode_identity, kept_reason, open_child, open_directory,
     read_mounts, Bound, JobSpool, Mount, SpoolKind, SpoolRoot,
 };
-use nix::fcntl::OFlag;
+use nix::fcntl::{openat, OFlag};
+use nix::sys::stat::Mode;
 use spur_core::job::JobState;
 use spur_proto::proto::GetJobsResponse;
 use std::collections::hash_map::Entry;
@@ -834,6 +835,7 @@ fn inspect_processes(
     inventory: &mut Inventory,
 ) -> io::Result<()> {
     let own_namespace = mount_namespace(&paths.proc_root.join("self"))?;
+    let own_root = TaskRoot::open_path(Path::new("/"))?;
     let own_pid = fs::read_link(paths.proc_root.join("self"))
         .ok()
         .and_then(|target| target.file_name()?.to_str()?.parse::<u32>().ok());
@@ -848,7 +850,9 @@ fn inspect_processes(
         devices.insert(candidate.root.device()?);
     }
     let host = MountTable::read(&paths.proc_root.join("self/mountinfo"))?;
-    let mut namespaces = HashMap::<PathBuf, MountTable>::new();
+    let mut namespaces = HashMap::<(PathBuf, RootIdentity), MountView>::new();
+    let mut complete_namespaces = HashSet::new();
+    let mut required_namespaces = HashSet::new();
     for entry in fs::read_dir(&paths.proc_root)? {
         if Instant::now() >= deadline {
             return Err(budget_exhausted());
@@ -894,14 +898,21 @@ fn inspect_processes(
                 };
                 let kernel_thread = is_kernel_thread(&before)?;
                 let namespace = mount_namespace(&task);
+                let root = TaskRoot::open_task(&task, kernel_thread);
                 let result = (|| {
                     let namespace = namespace
                         .as_ref()
                         .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
                     seen_namespaces.extend(namespace.clone());
-                    let mounts = match namespace.as_ref() {
-                        Some(namespace) if Some(namespace) != own_namespace.as_ref() => {
-                            match namespaces.entry(namespace.clone()) {
+                    let root = root
+                        .as_ref()
+                        .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+                    let mounts = match (namespace.as_ref(), root.as_ref()) {
+                        (Some(namespace), Some(root))
+                            if Some(namespace) != own_namespace.as_ref()
+                                || root.identity != own_root.identity =>
+                        {
+                            let view = match namespaces.entry((namespace.clone(), root.identity)) {
                                 Entry::Occupied(entry) => &*entry.into_mut(),
                                 Entry::Vacant(entry) => {
                                     let table = MountTable::read(&task.join("mountinfo"))?;
@@ -909,9 +920,16 @@ fn inspect_processes(
                                     if table.mounts.is_empty() {
                                         return Err(io::Error::other("empty mount table"));
                                     }
-                                    &*entry.insert(table)
+                                    &*entry.insert(MountView {
+                                        _root: root.directory.try_clone()?,
+                                        table,
+                                    })
                                 }
+                            };
+                            if root.is_namespace_root(&view.table) {
+                                complete_namespaces.insert(namespace.clone());
                             }
+                            &view.table
                         }
                         _ => &host,
                     };
@@ -943,12 +961,21 @@ fn inspect_processes(
                 if result.is_err() && matches!(process_state(&after)?, b"Z" | b"X") {
                     continue;
                 }
-                if namespace? != mount_namespace(&task)? {
+                let namespace = namespace?;
+                if namespace != mount_namespace(&task)? {
                     return Err(io::Error::other(
                         "task namespace changed during spool inventory",
                     ));
                 }
+                if root?.as_ref().map(TaskRoot::view_identity)
+                    != TaskRoot::open_task(&task, kernel_thread)?
+                        .as_ref()
+                        .map(TaskRoot::view_identity)
+                {
+                    return Err(io::Error::other("task root changed during spool inventory"));
+                }
                 result?;
+                required_namespaces.extend(namespace);
             }
             if !found {
                 return Err(io::Error::other("empty task inventory for a live process"));
@@ -970,6 +997,17 @@ fn inspect_processes(
             "an uninspected mount namespace is held open",
         ));
     }
+    if required_namespaces
+        .iter()
+        .chain(&inventory.namespaces)
+        .any(|namespace| {
+            Some(namespace) != own_namespace.as_ref() && !complete_namespaces.contains(namespace)
+        })
+    {
+        return Err(io::Error::other(
+            "a mount namespace has no complete root view",
+        ));
+    }
     protect_bound_candidates(candidates, &host, &namespaces, &mut inventory.protected);
     Ok(())
 }
@@ -978,7 +1016,7 @@ fn inspect_processes(
 fn protect_bound_candidates(
     candidates: &[Candidate],
     host: &MountTable,
-    namespaces: &HashMap<PathBuf, MountTable>,
+    namespaces: &HashMap<(PathBuf, RootIdentity), MountView>,
     protected: &mut HashSet<u32>,
 ) {
     for candidate in candidates {
@@ -996,7 +1034,7 @@ fn protect_bound_candidates(
             .mounts
             .iter()
             .filter(|mount| !mount.point.starts_with(&candidate.path))
-            .chain(namespaces.values().flat_map(|table| &table.mounts))
+            .chain(namespaces.values().flat_map(|view| &view.table.mounts))
             .any(|mount| {
                 if mount.device != device {
                     return false;
@@ -1130,6 +1168,100 @@ fn process_identity(stat: &[u8]) -> io::Result<&[u8]> {
 
 fn process_state(stat: &[u8]) -> io::Result<&[u8]> {
     stat_field(stat, 0)
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct RootIdentity {
+    device: u64,
+    inode: u64,
+    mount_id: u64,
+}
+
+impl RootIdentity {
+    fn read(directory: &File) -> io::Result<Self> {
+        let mut metadata = unsafe { std::mem::zeroed::<libc::statx>() };
+        // Root-view identity must not force remote filesystem metadata to refresh.
+        let result = unsafe {
+            libc::statx(
+                directory.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+                libc::STATX_INO,
+                &mut metadata,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if metadata.stx_mask & libc::STATX_INO == 0 {
+            return Err(io::Error::other(
+                "cannot establish task root inode identity",
+            ));
+        }
+        let mount_id = fd_mount_id(Path::new(&format!(
+            "/proc/self/fdinfo/{}",
+            directory.as_raw_fd()
+        )))
+        .ok_or_else(|| io::Error::other("cannot establish task root mount identity"))?;
+        Ok(Self {
+            device: libc::makedev(metadata.stx_dev_major, metadata.stx_dev_minor),
+            inode: metadata.stx_ino,
+            mount_id,
+        })
+    }
+}
+
+struct TaskRoot {
+    directory: File,
+    identity: RootIdentity,
+    parent: RootIdentity,
+}
+
+impl TaskRoot {
+    fn open_path(path: &Path) -> io::Result<Self> {
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)?;
+        // The agent's lookup boundary lets a foreign task's chroot reveal its actual parent.
+        let parent: File = openat(
+            &directory,
+            "..",
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
+        Ok(Self {
+            identity: RootIdentity::read(&directory)?,
+            parent: RootIdentity::read(&parent)?,
+            directory,
+        })
+    }
+
+    fn open_task(task: &Path, kernel_thread: bool) -> io::Result<Option<Self>> {
+        match Self::open_path(&task.join("root")) {
+            Ok(root) => Ok(Some(root)),
+            Err(error) if kernel_thread && error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn view_identity(&self) -> (RootIdentity, RootIdentity) {
+        (self.identity, self.parent)
+    }
+
+    fn is_namespace_root(&self, table: &MountTable) -> bool {
+        self.identity == self.parent
+            && table
+                .mounts
+                .iter()
+                .any(|mount| mount.id == self.identity.mount_id && mount.point == Path::new("/"))
+    }
+}
+
+struct MountView {
+    _root: File,
+    table: MountTable,
 }
 
 struct HolderFilter<'a> {

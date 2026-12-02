@@ -895,3 +895,90 @@ def test_exported_spool_binds_preserve_source_data_until_the_export_is_released(
     log = host.restart()
     assert not host.exists(kept) and not host.exists(unrelated), log
     assert host.read(f"{OUTSIDE}/sentinel") == "outside\n", log
+
+
+def hold_chrooted_export(host, source, full_view):
+    remote = host.cluster.remote_dir
+    alias, jail, ready = (f"{remote}/{name}" for name in ("chroot-export", "chroot-jail", "chroot-ready"))
+    host.root(f"mkdir -p {alias} {jail}")
+    host.cleanup_later(f"rm -rf --one-file-system {alias} {jail} {ready}")
+    script = """
+import ctypes, json, os, signal, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+source, alias, jail, ready, full = sys.argv[1:]
+def check(result):
+    if result != 0:
+        raise OSError(ctypes.get_errno(), 'namespace setup failed')
+check(libc.unshare(0x20000))
+check(libc.mount(None, b'/', None, (1 << 14) | (1 << 18), None))
+check(libc.mount(source.encode(), alias.encode(), None, 4096, None))
+check(libc.mount(b'tmpfs', jail.encode(), b'tmpfs', 0, None))
+parent = os.getpid()
+child = os.fork() if full == 'True' else 0
+if full == 'True' and child == 0:
+    os.chdir('/')
+    while True:
+        signal.pause()
+fd = os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.chroot(jail)
+os.chdir('/')
+os.write(fd, json.dumps([parent, child]).encode())
+os.close(fd)
+while True:
+    signal.pause()
+"""
+    args = " ".join(shlex.quote(value) for value in (source, alias, jail, ready, str(full_view)))
+    host.root(f"setsid -f python3 -c {shlex.quote(script)} {args} </dev/null >/dev/null 2>&1")
+    pids = wait_until(
+        lambda: json.loads(host.read(ready)) if host.exists(ready) and host.read(ready) else None,
+        15, 1, "chrooted export ready",
+    )
+    pids = [str(pid) for pid in pids if pid]
+    host.cleanup_later("kill " + " ".join(pids) + " 2>/dev/null")
+    return pids
+
+
+@pytest.mark.parametrize("full_view", [False, True])
+def test_chrooted_mount_namespace_views_cannot_hide_exported_spool_sources(host, full_view):
+    kept = host.plant(ABSENT)
+    unrelated = host.plant(502)
+    host.root(f"mkdir -p {kept}/subdir {OUTSIDE}; "
+              f"echo exported > {kept}/subdir/sentinel; echo outside > {OUTSIDE}/sentinel")
+    host.cleanup_later(f"rm -rf --one-file-system {OUTSIDE}")
+    pids = hold_chrooted_export(host, f"{kept}/subdir", full_view)
+    log = host.restart()
+    assert host.read(f"{kept}/subdir/sentinel") == "exported\n", log
+    assert host.read(f"{OUTSIDE}/sentinel") == "outside\n", log
+    assert all(host.alive(pid) for pid in pids), log
+    if full_view:
+        assert not host.exists(unrelated), log
+    else:
+        assert host.read(f"{unrelated}/sentinel") == "job 502\n", log
+    for pid in reversed(pids):
+        host.release(pid)
+    log = host.restart()
+    assert not host.exists(kept) and not host.exists(unrelated), log
+    assert host.read(f"{OUTSIDE}/sentinel") == "outside\n", log
+
+
+@pytest.mark.parametrize("full_view", [False, True])
+def test_chrooted_namespace_views_cannot_hide_exported_automatic_rootfs(host, full_view):
+    kept = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+    unrelated = make_rootfs(host, f"{CONTAINERS}/job_502")
+    host.root(f"mkdir -p {OUTSIDE}; echo outside > {OUTSIDE}/sentinel")
+    host.cleanup_later(f"rm -rf --one-file-system {OUTSIDE}")
+    pids = hold_chrooted_export(host, f"{kept}/usr", full_view)
+    log = host.restart()
+    assert host.read(f"{kept}/usr/lib/site.py") == "image\n", log
+    assert host.read(f"{OUTSIDE}/sentinel") == "outside\n", log
+    assert all(host.alive(pid) for pid in pids), log
+    if full_view:
+        wait_until(lambda: not host.exists(unrelated), 60, 1, "unrelated rootfs removed")
+    else:
+        assert host.read(f"{unrelated}/usr/lib/site.py") == "image\n", log
+    for pid in reversed(pids):
+        host.release(pid)
+    host.restart()
+    wait_until(lambda: not host.exists(kept) and not host.exists(unrelated), 60, 1, "exported rootfs removed")
+    assert host.read(f"{OUTSIDE}/sentinel") == "outside\n"
