@@ -985,7 +985,6 @@ def test_chrooted_namespace_views_cannot_hide_exported_automatic_rootfs(host, fu
     assert host.read(f"{OUTSIDE}/sentinel") == "outside\n"
 
 
-
 def test_shared_parent_uses_extraction_and_allows_same_job_id_reuse(host, spool_container_image):
     cluster = host.cluster
     host.root(f"mount --make-shared {CONTAINERS}")
