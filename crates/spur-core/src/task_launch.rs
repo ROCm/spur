@@ -1761,8 +1761,9 @@ touch "$D/ready.$N"
     /// Rank stand-in with no handlers at all: it only reports ready and then
     /// becomes `sleep`, so a signal it was not given a handler for ends it.
     /// No child runs between the two, or bash would defer the signal until it ended.
+    /// It must not run `ulimit -c 0`: that replaces the rig's `RLIMIT_CORE` of 1,
+    /// which is the only value that stops a piped `core_pattern` helper.
     const BARE_RANK_SCRIPT: &str = r#"#!/bin/bash
-ulimit -c 0
 N=${SPUR_LOCALID:-0}
 D="@DIR@"
 echo $$ > "$D/pid.$N"
@@ -1776,9 +1777,70 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
 
     const EXIT_ON_SIGNAL_FILE: &str = r#"[ -e "$D/onsig.$N" ] && exit $(cat "$D/onsig.$N")"#;
 
+    fn proc_text(path: &str) -> String {
+        fs::read_to_string(path)
+            .map(|text| text.trim().to_string())
+            .unwrap_or_else(|error| format!("<{error}>"))
+    }
+
+    fn children_of(pid: u32) -> Vec<u32> {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        tasks
+            .flatten()
+            .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+            .flat_map(|children| {
+                children
+                    .split_whitespace()
+                    .filter_map(|child| child.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .collect()
+    }
+
+    /// One line per process: state, parent and signal masks from `status`, the
+    /// soft core limit from `limits`, and the command line.
+    fn describe_process(pid: u32) -> String {
+        let status = proc_text(&format!("/proc/{pid}/status"));
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        let core_limit = proc_text(&format!("/proc/{pid}/limits"))
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .map(|line| {
+                line.split_whitespace()
+                    .skip(4)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+            .unwrap_or_default();
+        format!(
+            "pid {pid} ppid {} state {} SigBlk {} SigIgn {} SigCgt {} SigPnd {} ShdPnd {} core {core_limit} cmd {}\n",
+            field("PPid"),
+            field("State"),
+            field("SigBlk"),
+            field("SigIgn"),
+            field("SigCgt"),
+            field("SigPnd"),
+            field("ShdPnd"),
+            cmdline.trim()
+        )
+    }
+
     struct Rig {
         dir: tempfile::TempDir,
         child: Option<Child>,
+        /// Which iteration of a looping test this rig serves, for failure output.
+        context: String,
     }
 
     impl Rig {
@@ -1786,6 +1848,7 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
             let rig = Rig {
                 dir: tempfile::tempdir().expect("tempdir"),
                 child: None,
+                context: String::new(),
             };
             rig.write_rank(EXIT_ON_SIGNAL_FILE, WAIT_FOR_GO);
             // Sourced by every bash the wrapper starts: records each kill the
@@ -1927,7 +1990,7 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                 .stdout(out)
                 .stderr(err)
                 .process_group(0);
-            default_dispositions(&mut cmd);
+            start_like_the_agent(&mut cmd);
             self.child = Some(cmd.spawn().expect("spawn wrapper"));
         }
 
@@ -2005,7 +2068,10 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                 }
                 sleep(TICK);
             }
-            panic!("wrapper never exited\n{}", self.diagnostics());
+            panic!(
+                "wrapper never exited after {POLLS} polls\n{}",
+                self.diagnostics()
+            );
         }
 
         fn release(&self) {
@@ -2014,10 +2080,48 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
 
         fn diagnostics(&self) -> String {
             format!(
-                "stderr:\n{}\nstdout:\n{}",
+                "{}\nstderr:\n{}\nstdout:\n{}\nkills: {:?}\nmarkers: {}\n{}",
+                self.context,
                 self.read("err"),
-                self.read("out")
+                self.read("out"),
+                self.sent(),
+                self.markers(),
+                self.process_report()
             )
+        }
+
+        fn markers(&self) -> String {
+            let mut names: Vec<String> = fs::read_dir(self.dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names.join(" ")
+        }
+
+        /// The wrapper's process tree with the signal masks and core-dump settings
+        /// that tell a rank that never got a signal from one stuck dumping core.
+        fn process_report(&self) -> String {
+            let mut out = String::new();
+            let mut pending = vec![self.pid()];
+            let mut seen = Vec::new();
+            while let Some(pid) = pending.pop() {
+                if seen.contains(&pid) {
+                    continue;
+                }
+                seen.push(pid);
+                out.push_str(&describe_process(pid));
+                pending.extend(children_of(pid));
+            }
+            out.push_str(&format!(
+                "test process: {}\ncore_pattern: {} core_pipe_limit: {}\n",
+                describe_process(std::process::id()),
+                proc_text("/proc/sys/kernel/core_pattern"),
+                proc_text("/proc/sys/kernel/core_pipe_limit"),
+            ));
+            out
         }
 
         /// Processes in the wrapper's group other than the wrapper itself.
@@ -2067,11 +2171,14 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
         build_multi_task_wrapper(&rig.rank_path(), 2, None)
     }
 
-    /// The agent resets these to default before exec; bash cannot undo a signal
-    /// ignored at its start, so a runner that ignores them must not leak in.
-    fn default_dispositions(cmd: &mut Command) {
+    /// Starts the wrapper the way the agent does: it resets these to default
+    /// before exec, and bash cannot undo a signal ignored at its start, so a
+    /// runner that ignores them must not leak in. `RLIMIT_CORE` of exactly 1 is
+    /// the one value that also stops a piped `core_pattern` helper, which would
+    /// otherwise hold a QUIT-killed rank alive until it has taken the dump.
+    fn start_like_the_agent(cmd: &mut Command) {
         use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-        // SAFETY: only async-signal-safe sigaction calls run between fork and exec.
+        // SAFETY: only async-signal-safe sigaction and setrlimit calls run between fork and exec.
         unsafe {
             cmd.pre_exec(|| {
                 let dfl = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
@@ -2083,6 +2190,11 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                 ] {
                     let _ = sigaction(sig, &dfl);
                 }
+                let one = libc::rlimit {
+                    rlim_cur: 1,
+                    rlim_max: 1,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &one);
                 Ok(())
             });
         }
@@ -2726,11 +2838,12 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
         for (signal, status) in HANDLERLESS_ENDS {
             let mut rig = Rig::new();
             rig.write_bare_rank();
+            rig.context = format!("single labelled rank, {signal}");
             let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
             rig.spawn(&wrapper, &[]);
             rig.wait_for("ready.0");
             rig.signal(rig.pid(), signal);
-            assert_eq!(rig.wait_exit(), status, "{signal}\n{}", rig.diagnostics());
+            assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
         }
     }
 
@@ -2753,20 +2866,16 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                 }),
             ),
         ];
-        for (label, build) in &wrappers {
+        for (index, (label, build)) in wrappers.iter().enumerate() {
             for (signal, status) in HANDLERLESS_ENDS {
                 let mut rig = Rig::new();
                 rig.write_bare_rank();
+                rig.context = format!("multi-rank wrapper #{index}, {signal}, label={label}");
                 rig.spawn(&build(&rig.rank_path()), &[("SPUR_LABEL", label)]);
                 rig.wait_for("ready.0");
                 rig.wait_for("ready.1");
                 rig.signal(rig.pid(), signal);
-                assert_eq!(
-                    rig.wait_exit(),
-                    status,
-                    "{signal} label={label}\n{}",
-                    rig.diagnostics()
-                );
+                assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
             }
         }
     }
@@ -2829,11 +2938,12 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
             let mut rig = Rig::new();
             rig.pose_as_init();
             rig.write_bare_rank();
+            rig.context = format!("single rank as init, {signal}");
             let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, false, false);
             rig.spawn(&wrapper, &[]);
             rig.wait_for("ready.0");
             rig.signal(rig.pid(), signal);
-            assert_eq!(rig.wait_exit(), status, "{signal}\n{}", rig.diagnostics());
+            assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
         }
     }
 }
