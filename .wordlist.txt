@@ -448,3 +448,5 @@ HCA
 nsfs
 subtree
 chroot
+inode
+umask
