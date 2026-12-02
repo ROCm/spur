@@ -75,6 +75,7 @@ def spool_cluster(ssh_nodes, remote_bin_dir):
         as_root(cluster, f"mkdir -p {SPOOL} && chmod 755 {SPOOL}")
         repair_leftovers(cluster)
         node.exec(f"{cluster._sudo_prefix()}mkdir -p {CONTAINERS}")
+        node.exec(f"{cluster._sudo_prefix()}chmod 755 {CONTAINERS}")
         node.exec(f"{cluster._sudo_prefix()}mount --bind {CONTAINERS} {CONTAINERS}")
         mounted_containers = True
         containers_mount_id = container_mount_id(cluster)
