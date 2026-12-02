@@ -1927,6 +1927,7 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                 .stdout(out)
                 .stderr(err)
                 .process_group(0);
+            default_dispositions(&mut cmd);
             self.child = Some(cmd.spawn().expect("spawn wrapper"));
         }
 
@@ -2064,6 +2065,27 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
 
     fn two_rank_wrapper(rig: &Rig) -> String {
         build_multi_task_wrapper(&rig.rank_path(), 2, None)
+    }
+
+    /// The agent resets these to default before exec; bash cannot undo a signal
+    /// ignored at its start, so a runner that ignores them must not leak in.
+    fn default_dispositions(cmd: &mut Command) {
+        use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+        // SAFETY: only async-signal-safe sigaction calls run between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let dfl = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+                for sig in [
+                    Signal::SIGINT,
+                    Signal::SIGQUIT,
+                    Signal::SIGHUP,
+                    Signal::SIGPIPE,
+                ] {
+                    let _ = sigaction(sig, &dfl);
+                }
+                Ok(())
+            });
+        }
     }
 
     fn start_two_ranks(rig: &mut Rig) {
@@ -2233,6 +2255,8 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
         rig.signal(rig.pid(), "TERM");
         // The wrapper only waits on rank 1 once rank 0 is reaped and dropped.
         rig.wait_for_wait_on(rig.rank_pid(1));
+        // Two TERMs arriving before the rank's trap runs would coalesce into one.
+        rig.wait_for_lines("got.1", 1);
         rig.signal(rig.pid(), "TERM");
         rig.wait_for_lines("got.1", 2);
 
