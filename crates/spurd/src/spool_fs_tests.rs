@@ -37,7 +37,7 @@ fn isolate(test: &str, marker: &str, value: &str, ignored: bool) {
     );
 }
 
-fn deny_openat2(errno: i32) {
+fn deny_syscall(syscall: libc::c_long, errno: i32) {
     let mut filter = [
         libc::sock_filter {
             code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
@@ -49,7 +49,7 @@ fn deny_openat2(errno: i32) {
             code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
             jt: 0,
             jf: 1,
-            k: libc::SYS_openat2 as u32,
+            k: syscall as u32,
         },
         libc::sock_filter {
             code: (libc::BPF_RET | libc::BPF_K) as u16,
@@ -88,6 +88,10 @@ fn deny_openat2(errno: i32) {
         "{}",
         io::Error::last_os_error()
     );
+}
+
+fn deny_openat2(errno: i32) {
+    deny_syscall(libc::SYS_openat2, errno);
     let anchor = File::open("/").unwrap();
     let denied = nix::fcntl::openat2(
         &anchor,
@@ -853,6 +857,121 @@ fn mount_tmpfs(path: &Path, mounts: &mut MountedPaths) {
     )
     .unwrap();
     mounts.0.push(path.to_owned());
+}
+
+#[test]
+fn overlay_cleanup_requires_a_known_private_parent_mount() {
+    let (directory, root) = fixture();
+    let base = File::open(&root).unwrap();
+    let id = mount_id(&base).unwrap();
+    let mountinfo = directory.path().join("mountinfo");
+    for propagation in [
+        "shared:1",
+        "master:1",
+        "propagate_from:1",
+        "unbindable",
+        "unknown:1",
+    ] {
+        std::fs::write(
+            &mountinfo,
+            format!("{id} 0 0:1 / / rw {propagation} - ext4 none rw\n"),
+        )
+        .unwrap();
+        assert!(!overlay_cleanup_available_with_mountinfo(&base, &mountinfo).unwrap());
+    }
+    std::fs::write(
+        &mountinfo,
+        format!("{} 0 0:1 / / rw - ext4 none rw\n", id + 1),
+    )
+    .unwrap();
+    assert!(overlay_cleanup_available_with_mountinfo(&base, &mountinfo).is_err());
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn overlay_cleanup_capability_tracks_the_pinned_parent_without_changing_mounts() {
+    const CHILD: &str = "SPUR_SPOOL_FS_OVERLAY_CAPABILITY_CHILD";
+    if enter_private_mount_namespace(
+        "overlay_cleanup_capability_tracks_the_pinned_parent_without_changing_mounts",
+        CHILD,
+    ) {
+        return;
+    }
+    let (_directory, root) = fixture();
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&root, &mut mounts);
+    let entry = root.join("job_1");
+    std::fs::create_dir(&entry).unwrap();
+    std::fs::write(entry.join("sentinel"), "preserved").unwrap();
+    let base = File::open(&entry).unwrap();
+    let before = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(overlay_cleanup_available(&base).unwrap());
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        before
+    );
+    nix::mount::mount(
+        None::<&str>,
+        &root,
+        None::<&str>,
+        nix::mount::MsFlags::MS_SHARED,
+        None::<&str>,
+    )
+    .unwrap();
+    let shared = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(!overlay_cleanup_available(&base).unwrap());
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        shared
+    );
+    assert_eq!(
+        std::fs::read_to_string(entry.join("sentinel")).unwrap(),
+        "preserved"
+    );
+}
+
+#[test]
+#[ignore = "requires unshare with user and mount namespaces"]
+fn overlay_cleanup_capability_refuses_independently_denied_syscalls() {
+    const CHILD: &str = "SPUR_SPOOL_FS_OVERLAY_DENIED_CHILD";
+    let Some(value) = std::env::var_os(CHILD) else {
+        for syscall in [libc::SYS_open_tree, libc::SYS_move_mount, libc::SYS_umount2] {
+            for errno in [libc::ENOSYS, libc::EPERM] {
+                let mut command = Command::new("unshare");
+                command
+                    .args([
+                        "--user",
+                        "--map-root-user",
+                        "--mount",
+                        "--propagation",
+                        "private",
+                    ])
+                    .arg(std::env::current_exe().unwrap());
+                run_child(
+                    command,
+                    "overlay_cleanup_capability_refuses_independently_denied_syscalls",
+                    CHILD,
+                    &format!("{syscall}:{errno}"),
+                    true,
+                );
+            }
+        }
+        return;
+    };
+    let (syscall, errno) = value.to_str().unwrap().split_once(':').unwrap();
+    let syscall = syscall.parse().unwrap();
+    let errno = errno.parse().unwrap();
+    let (_directory, root) = fixture();
+    let base = File::open(&root).unwrap();
+    assert!(overlay_cleanup_available(&base).unwrap());
+    let before = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    deny_syscall(syscall, errno);
+    let error = overlay_cleanup_available(&base).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(errno));
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        before
+    );
 }
 
 #[test]

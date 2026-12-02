@@ -983,3 +983,37 @@ def test_chrooted_namespace_views_cannot_hide_exported_automatic_rootfs(host, fu
     host.restart()
     wait_until(lambda: not host.exists(kept) and not host.exists(unrelated), 60, 1, "exported rootfs removed")
     assert host.read(f"{OUTSIDE}/sentinel") == "outside\n"
+
+
+
+def test_shared_parent_uses_extraction_and_allows_same_job_id_reuse(host, spool_container_image):
+    cluster = host.cluster
+    host.root(f"mount --make-shared {CONTAINERS}")
+    host.cleanup_later(f"mount --make-private {CONTAINERS}")
+    legacy = f"{CONTAINERS}/nhe2e-shared-parent-legacy"
+    host.root(f"mkdir -p {legacy} {OUTSIDE}; "
+              f"echo legacy > {legacy}/sentinel; echo outside > {OUTSIDE}/sentinel")
+    host.cleanup_later(f"rm -rf --one-file-system {legacy} {OUTSIDE}")
+    job = parse_job_id(cluster.sbatch([
+        f"--container-image={spool_container_image}", "--wrap", "echo READY; sleep 3600",
+    ]))
+    host.jobs.append(job)
+    base = f"{CONTAINERS}/job_{job}"
+    marker = f"{base}/nhe2e-run-marker"
+    for run in range(2):
+        wait_job_state(cluster, job, "R")
+        descriptor = job_descriptor(host, job)
+        assert descriptor["container_rootfs_mode"] == "Extracted", descriptor
+        assert not host.exists(marker)
+        host.root(f"echo {run} > {marker}")
+        mounts = host.root("cat /proc/self/mountinfo")
+        assert not any(line.split()[4].startswith(base + "/") for line in mounts.splitlines()), mounts
+        cluster.scancel(str(job))
+        assert wait_job(cluster, job) == "CA"
+        wait_until(lambda: not host.exists(base), 60, 1, "shared-parent rootfs retired")
+        assert host.read(f"{legacy}/sentinel") == "legacy\n"
+        assert host.read(f"{OUTSIDE}/sentinel") == "outside\n"
+        if run == 0:
+            cluster.scontrol("requeuehold", str(job))
+            wait_job_state(cluster, job, "PD")
+            cluster.scontrol("release", str(job))

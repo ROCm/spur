@@ -199,3 +199,9 @@ Overlay upper data and work are siblings on the same tmpfs under `upper/`.
 Failed setup delegates rollback to guarded rootfs retirement; unsafe unmounts
 or changed identities stop fallback. Successful retirement frees the original
 path for extraction, and background deletion checks holders of the retired tree.
+
+`setup_rootfs_under` chooses overlay only after `overlay_cleanup_available`
+checks the pinned base directory's mount propagation and cleanup syscalls.
+Shared or uncertain parents select extraction before layer creation, so normal
+completion can retire the root without unsafe unmounts. Guarded rollback still
+handles policy or mount changes after the capability probe.

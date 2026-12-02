@@ -205,6 +205,7 @@ pub(crate) struct Mount {
     pub(crate) root: PathBuf,
     pub(crate) point: PathBuf,
     pub(crate) kind: String,
+    propagation: Vec<String>,
 }
 
 /// Mounts listed in a mountinfo file; a missing file lists none.
@@ -226,7 +227,42 @@ fn parse_mount_line(line: &str) -> Option<Mount> {
         root: PathBuf::from(unescape_mount_path(fields.get(3)?)),
         point: PathBuf::from(unescape_mount_path(fields.get(4)?)),
         kind: right.split(' ').next()?.to_owned(),
+        propagation: fields
+            .get(6..)?
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect(),
     })
+}
+
+pub(crate) fn overlay_cleanup_available(base: &File) -> io::Result<bool> {
+    overlay_cleanup_available_with_mountinfo(base, Path::new("/proc/self/mountinfo"))
+}
+
+fn overlay_cleanup_available_with_mountinfo(base: &File, mountinfo: &Path) -> io::Result<bool> {
+    let id = mount_id(base)?;
+    let mounts = read_mounts(mountinfo)?;
+    let parent = mounts
+        .iter()
+        .find(|mount| mount.id == id)
+        .ok_or_else(|| io::Error::other("container parent mount is absent from mountinfo"))?;
+    if !parent.propagation.is_empty() {
+        return Ok(false);
+    }
+    let _clone = clone_mount(base)?;
+    // Invalid descriptors and an empty path probe syscall admission without touching live mounts.
+    match move_mount_descriptors(-1, -1) {
+        Err(error) if error.raw_os_error() == Some(libc::EBADF) => {}
+        Err(error) => return Err(error),
+        Ok(()) => return Err(io::Error::other("unexpected mount capability probe result")),
+    }
+    match umount2("", MntFlags::UMOUNT_NOFOLLOW) {
+        Err(Errno::ENOENT) => Ok(true),
+        Err(error) => Err(error.into()),
+        Ok(()) => Err(io::Error::other(
+            "unexpected unmount capability probe result",
+        )),
+    }
 }
 
 fn unescape_mount_path(point: &str) -> String {
@@ -437,14 +473,21 @@ impl Drop for MountStage {
 }
 
 fn move_pinned_mount(source: &File, destination: &File) -> io::Result<()> {
+    move_mount_descriptors(source.as_raw_fd(), destination.as_raw_fd())
+}
+
+fn move_mount_descriptors(
+    source: std::os::fd::RawFd,
+    destination: std::os::fd::RawFd,
+) -> io::Result<()> {
     const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
     const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
     let result = unsafe {
         libc::syscall(
             libc::SYS_move_mount,
-            source.as_raw_fd(),
+            source,
             c"".as_ptr(),
-            destination.as_raw_fd(),
+            destination,
             c"".as_ptr(),
             MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
         )
@@ -478,11 +521,20 @@ fn open_mount_parent(root: &File, relative: &Path) -> io::Result<File> {
 
 fn pin_underlying_directory(parent: &File, name: &OsStr) -> io::Result<Arc<File>> {
     // A nonrecursive clone omits child mounts, exposing the covered inode without unmounting it.
+    let clone = clone_mount(parent)?;
+    Ok(Arc::new(open_child(
+        &clone,
+        name,
+        OFlag::O_PATH | OFlag::O_DIRECTORY,
+    )?))
+}
+
+fn clone_mount(directory: &File) -> io::Result<File> {
     const OPEN_TREE_CLONE: libc::c_uint = 1;
     let descriptor = unsafe {
         libc::syscall(
             libc::SYS_open_tree,
-            parent.as_raw_fd(),
+            directory.as_raw_fd(),
             c"".as_ptr(),
             libc::AT_EMPTY_PATH as libc::c_uint | OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint,
         )
@@ -490,12 +542,7 @@ fn pin_underlying_directory(parent: &File, name: &OsStr) -> io::Result<Arc<File>
     if descriptor < 0 {
         return Err(io::Error::last_os_error());
     }
-    let clone = unsafe { File::from_raw_fd(descriptor as std::os::fd::RawFd) };
-    Ok(Arc::new(open_child(
-        &clone,
-        name,
-        OFlag::O_PATH | OFlag::O_DIRECTORY,
-    )?))
+    Ok(unsafe { File::from_raw_fd(descriptor as std::os::fd::RawFd) })
 }
 
 #[derive(Clone, Debug)]

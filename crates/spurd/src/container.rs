@@ -365,12 +365,6 @@ pub enum RootfsMode {
     Overlay,
 }
 
-/// Create a container rootfs from a squashfs image.
-///
-/// Tries overlayfs mount first (fast, no disk copy) and falls back to
-/// unsquashfs extraction if not root or mount fails.
-///
-/// Named containers always use extraction (they persist across jobs).
 /// Rootfs directory base name for a batch job's container.
 pub fn job_rootfs_base(job_id: u32) -> String {
     format!("job_{job_id}")
@@ -383,6 +377,8 @@ pub fn step_rootfs_base(job_id: u32, step_id: u32) -> String {
     format!("step_{job_id}_{step_id}")
 }
 
+/// Overlay avoids copying an image only when guarded mounted cleanup is available.
+/// Named containers use extraction so their filesystem can persist across jobs.
 pub fn setup_rootfs(
     image_path: &Path,
     base: &str,
@@ -434,8 +430,22 @@ fn setup_rootfs_under(
         return Ok((base_dir, RootfsMode::Extracted));
     }
 
-    // Try overlayfs mount first (unnamed containers only, requires root)
-    if name.is_none() && nix::unistd::geteuid().is_root() {
+    let overlay_available = if name.is_none() && nix::unistd::geteuid().is_root() {
+        match crate::spool_fs::overlay_cleanup_available(&prepared.directory) {
+            Ok(true) => true,
+            Ok(false) => {
+                debug!(path = %base_dir.display(), "using extraction: container parent mount propagation prevents guarded overlay cleanup");
+                false
+            }
+            Err(error) => {
+                debug!(path = %base_dir.display(), %error, "using extraction: guarded overlay cleanup is unavailable");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if overlay_available {
         if let Ok(merged) = setup_rootfs_overlay(image_path, &base_dir) {
             return Ok((merged, RootfsMode::Overlay));
         }

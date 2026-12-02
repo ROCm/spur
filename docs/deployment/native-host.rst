@@ -249,6 +249,10 @@ to be owned by the ``spurd`` user and not writable by group or others.
   with unreadable, malformed, unsupported or mismatched records, are retained.
   This applies to job-end cleanup as well as startup. Legacy directories are
   not classified as automatic from their names during an upgrade.
+* Automatic roots use overlay mounts only when their parent mount has private
+  propagation and the guarded cleanup syscalls are available. Otherwise Spur
+  extracts the image before creating any layer mounts. Extraction uses more
+  disk space than a mounted image; the same ownership and cleanup checks apply.
 * A new automatic launch requires a fresh directory. It refuses to reuse an
   existing rootfs, including a proven automatic root that cleanup retained
   because it was busy or unsafe. Explicit named-container reuse can record a
