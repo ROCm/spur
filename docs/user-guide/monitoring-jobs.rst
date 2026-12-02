@@ -1670,8 +1670,9 @@ SIGSTOP and SIGCONT still reach every process of the step.
   kills with SIGKILL what is left in the task's process group, so a program the
   script ran does not outlive the job. A process that left that group, by
   ``setsid`` or ``setpgid`` for example, or one forked into the group only after
-  every process that was in it at the task's exit had ended, or in the instant
-  the kill runs, can still outlive the job and keep running beside a newly placed one.
+  every process that was in it at the task's exit had ended, or while the kill
+  runs (a group that keeps forking can outlast its bounded passes), can still outlive
+  the job and keep running beside a newly placed one.
 - The ``srun`` client inside a batch script is not signalled by a job stop, so a
   foreground ``srun`` keeps waiting and its step keeps its kill wait.
 - A step with several tasks per node, labelled output (``srun -l``) or ``--mpi``

@@ -1282,8 +1282,9 @@ full rule.
   task ends.** On a node with cgroups disabled, or an agent not running as root
   without a delegated cgroup, the step's process group is killed with SIGKILL when its task
   ends. A process that left the group (``setsid``, ``setpgid``), or was forked into
-  it only after every process that was in it at the task's exit had ended, or in the
-  instant the kill runs, can still outlive the job.
+  it only after every process that was in it at the task's exit had ended, or while the kill
+  runs (a group that keeps forking can outlast its bounded passes), can still outlive
+  the job.
 - **On agents running as root, and in container jobs on any agent, a batch
   script with no ``trap`` ignores SIGTERM** and carries on with its next command
   until it ends or the SIGKILL arrives. The script is PID 1 of its PID namespace, so a

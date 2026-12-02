@@ -122,13 +122,7 @@ impl Leftovers {
     }
 
     /// SIGKILLs the group's members, each through its own pin and never by group
-    /// number: once the last member is gone the id may belong to an unrelated group.
-    ///
-    /// A process found in the group at kill time is accepted only if a previously
-    /// pinned member is still alive and still in the group after the new one was
-    /// pinned. A group id is not reused while any member is in it, so that member
-    /// proves the id named this step's group throughout, and the new one was in it
-    /// when pinned. Everything signalled is therefore a pinned process of the group.
+    /// number, which another group may hold once the last member is gone.
     pub(crate) fn kill(&self) {
         let mut found = Vec::new();
         if !self.holder_alive(&found) {
@@ -165,6 +159,9 @@ impl Leftovers {
         }
     }
 
+    /// A process found in the group is kept only if a previously pinned member is still
+    /// alive and in the group after it was pinned: a group id is not reused while any
+    /// member is in it, so the new process was in this step's group.
     fn pin_new_members(&self, found: &[TaskTarget]) -> Vec<TaskTarget> {
         let fresh: Vec<TaskTarget> =
             crate::executor::processes_in_group(self.pgid)
