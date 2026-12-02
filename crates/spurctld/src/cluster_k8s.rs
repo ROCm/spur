@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use tracing::{info, warn};
 
+use spur_core::job::JobId;
 use spur_core::k0s::{K0sClusterState, K0sPhase, K0sRole};
 use spur_net::address::AddressPool;
 use spur_net::mesh::{MeshMembership, MeshNode};
@@ -70,36 +71,45 @@ impl ClusterNetworking {
     }
 }
 
+/// Which k0s cluster a reconcile step acts on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ClusterKey {
+    Legacy,
+    Job(JobId),
+}
+
+/// A k0s cluster and its persisted state as of one reconcile tick.
+pub struct ClusterView {
+    pub key: ClusterKey,
+    pub state: K0sClusterState,
+}
+
+/// Leader-local state of one cluster. A leader flip or restart resets it, so the provisioning
+/// timeout re-arms on the new leader rather than tripping instantly off a persisted start time.
+#[derive(Default)]
+struct ClusterRuntime {
+    provisioning_since: Option<Instant>,
+    starts: StartTracker,
+    drift: DriftTracker,
+    correction: Correction,
+}
+
 /// Leader-gated k0s reconcile loop. Spawned from `main.rs` when `[cluster].enabled`; it still
 /// re-checks leadership every tick because leadership can flip at any time.
 pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: ClusterNetworking) {
     info!(mesh = %net.mesh_cidr, pod = %net.pod_cidr, "k0s cluster reconcile loop started");
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     let mut last_mesh: Vec<MeshNode> = Vec::new();
-    let mut starts = StartTracker::default();
-    // Leader-local provisioning clock: a leader-flip or restart resets it, so the timeout re-arms
-    // on the new leader rather than tripping instantly off a persisted start time.
-    let mut provisioning_since: Option<Instant> = None;
-    let mut drift = DriftTracker::default();
-    let mut correction = Correction::default();
+    let mut runtimes: HashMap<ClusterKey, ClusterRuntime> = HashMap::new();
     loop {
         interval.tick().await;
         if !raft.is_leader() {
             last_mesh.clear(); // forget on leadership loss so a new term re-logs the membership
-            provisioning_since = None;
-            starts = StartTracker::default();
-            drift = DriftTracker::default();
-            correction = Correction::default();
+            runtimes.clear();
             continue; // only the leader reconciles
         }
-        let state = cluster.k0s_state();
-
-        let timed_out = update_provisioning_clock(
-            state.phase,
-            &mut provisioning_since,
-            Instant::now(),
-            net.provisioning_timeout,
-        );
+        let views = cluster.k8s_cluster_views();
+        let now = Instant::now();
 
         // Mesh: derive the authoritative full-mesh membership (pubkey + mesh IP + pod /24) from
         // live inventory and push it to every meshed node's agent (ApplyMesh) so a native-routing
@@ -141,17 +151,123 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
         }
         last_mesh = mesh.nodes.clone();
 
-        let started = Instant::now();
-        let errored = reconcile_phase(&cluster, &net, &state, &mut starts, timed_out).await;
-        let cluster_name = cluster.config().cluster_name.clone();
-        cluster
-            .k8s_metrics()
-            .observe_reconcile_duration(&cluster_name, started.elapsed().as_secs_f64());
-        if errored {
-            cluster.k8s_metrics().record_reconcile_error(&cluster_name);
+        for view in &views {
+            let runtime = runtimes.entry(view.key).or_default();
+            reconcile_cluster(&cluster, &raft, &net, view, runtime, now).await;
         }
+        retain_live_clusters(&mut runtimes, &views);
+    }
+}
 
-        detect_drift(&cluster, &raft, &mut drift, &mut correction).await;
+/// One tick for one cluster: reconcile its phase, record the metrics, then check it for drift.
+async fn reconcile_cluster(
+    cluster: &ClusterManager,
+    raft: &RaftHandle,
+    net: &ClusterNetworking,
+    view: &ClusterView,
+    runtime: &mut ClusterRuntime,
+    now: Instant,
+) {
+    let timed_out = update_provisioning_clock(
+        view.state.phase,
+        &mut runtime.provisioning_since,
+        now,
+        net.provisioning_timeout,
+    );
+    let started = Instant::now();
+    let errored = reconcile_phase(cluster, net, view, &mut runtime.starts, timed_out).await;
+    let cluster_name = cluster.config().cluster_name.clone();
+    cluster
+        .k8s_metrics()
+        .observe_reconcile_duration(&cluster_name, started.elapsed().as_secs_f64());
+    if errored {
+        cluster.k8s_metrics().record_reconcile_error(&cluster_name);
+    }
+
+    detect_drift(
+        cluster,
+        raft,
+        view.key,
+        &mut runtime.drift,
+        &mut runtime.correction,
+    )
+    .await;
+}
+
+/// Forget the leader-local state of clusters that no longer exist.
+fn retain_live_clusters(runtimes: &mut HashMap<ClusterKey, ClusterRuntime>, views: &[ClusterView]) {
+    runtimes.retain(|key, _| views.iter().any(|v| v.key == *key));
+}
+
+/// The persisted state of one cluster right now, or `None` if this controller has no such cluster.
+fn cluster_state(cluster: &ClusterManager, key: ClusterKey) -> Option<K0sClusterState> {
+    cluster
+        .k8s_cluster_views()
+        .into_iter()
+        .find(|v| v.key == key)
+        .map(|v| v.state)
+}
+
+fn write_phase(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    phase: K0sPhase,
+    control_plane_node: Option<String>,
+) -> anyhow::Result<()> {
+    match key {
+        ClusterKey::Legacy => {
+            cluster.set_k0s_phase(phase, control_plane_node, Vec::new(), Vec::new(), false)
+        }
+        ClusterKey::Job(job_id) => {
+            warn!(
+                job_id,
+                ?phase,
+                "job clusters have no persisted phase; not writing"
+            );
+            Ok(())
+        }
+    }
+}
+
+fn write_assign_node(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+    role: K0sRole,
+    mesh_ip: &str,
+    pod_cidr: &str,
+) -> anyhow::Result<()> {
+    match key {
+        ClusterKey::Legacy => cluster.assign_node_k0s(node, role, mesh_ip, pod_cidr),
+        ClusterKey::Job(job_id) => {
+            warn!(job_id, node = %node, "job clusters have no persisted node roles; not assigning");
+            Ok(())
+        }
+    }
+}
+
+fn write_clear_node(cluster: &ClusterManager, key: ClusterKey, node: &str) -> anyhow::Result<()> {
+    match key {
+        ClusterKey::Legacy => cluster.clear_node_k0s(node),
+        ClusterKey::Job(job_id) => {
+            warn!(job_id, node = %node, "job clusters have no persisted node roles; not clearing");
+            Ok(())
+        }
+    }
+}
+
+fn write_node_error(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+    error: Option<String>,
+) -> anyhow::Result<()> {
+    match key {
+        ClusterKey::Legacy => cluster.set_node_k0s_error(node, error),
+        ClusterKey::Job(job_id) => {
+            warn!(job_id, node = %node, "job clusters have no persisted node errors; not recording");
+            Ok(())
+        }
     }
 }
 
@@ -182,22 +298,25 @@ fn update_provisioning_clock(
 pub(crate) async fn reconcile_phase(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
-    state: &K0sClusterState,
+    view: &ClusterView,
     starts: &mut StartTracker,
     timed_out: bool,
 ) -> bool {
-    match state.phase {
+    let key = view.key;
+    match view.state.phase {
         K0sPhase::Ready | K0sPhase::Provisioning => {
-            if let Err(e) = provision_assignments(cluster, net, state) {
+            if let Err(e) = provision_assignments(cluster, net, view) {
                 warn!(error = %e, "k0s provisioning assignment failed; will retry next tick");
                 return true;
             }
-            let (errors, active_cp) = converge_provisioning(cluster, net, starts).await;
+            let (errors, active_cp) = converge_provisioning(cluster, net, key, starts).await;
             // converge may have flipped us to Ready this tick; only degrade a still-provisioning
             // cluster that has blown its deadline. Reuse converge's control-plane liveness (no second
             // per-node status sweep).
-            if timed_out && cluster.k0s_state().phase == K0sPhase::Provisioning {
-                degrade_stuck_cluster(cluster, net, &mut starts.join_tokens, &active_cp).await;
+            let still_provisioning = cluster_state(cluster, key)
+                .is_some_and(|state| state.phase == K0sPhase::Provisioning);
+            if timed_out && still_provisioning {
+                degrade_stuck_cluster(cluster, net, key, &mut starts.join_tokens, &active_cp).await;
             }
             errors > 0
         }
@@ -206,7 +325,7 @@ pub(crate) async fn reconcile_phase(
             // rebuild regenerates. Keeping them would hand a worker a stale-CA token on the next
             // `up` (roles are re-assigned before converge runs, so its empty-set clear never fires).
             *starts = StartTracker::default();
-            stop_all_components(cluster, state.reset_requested).await;
+            stop_all_components(cluster, key, view.state.reset_requested).await;
             false
         }
         K0sPhase::Degraded => {
@@ -223,8 +342,9 @@ pub(crate) async fn reconcile_phase(
 pub(crate) fn provision_assignments(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
-    state: &K0sClusterState,
+    view: &ClusterView,
 ) -> anyhow::Result<()> {
+    let ClusterView { key, state } = view;
     let mut nodes = cluster.get_nodes();
     nodes.retain(|n| state.is_member(&n.name));
     if nodes.is_empty() {
@@ -301,7 +421,7 @@ pub(crate) fn provision_assignments(
             for name in &names {
                 let reason =
                     format!("network mismatch: mesh address {addr} already owned by {owner}");
-                record_node_k0s_error(cluster, name, &reason);
+                record_node_k0s_error(cluster, *key, name, &reason);
                 refused.insert(name.clone());
             }
             continue;
@@ -315,7 +435,7 @@ pub(crate) fn provision_assignments(
                 names.join(", ")
             );
             for name in &names {
-                record_node_k0s_error(cluster, name, &reason);
+                record_node_k0s_error(cluster, *key, name, &reason);
                 refused.insert(name.clone());
             }
             continue;
@@ -369,19 +489,20 @@ pub(crate) fn provision_assignments(
         let ordinal = next_free_ordinal(&used_ordinals);
         used_ordinals.insert(ordinal);
         let pod_cidr = carve_pod_cidr(&net.pod_cidr, ordinal)?;
-        cluster.assign_node_k0s(&node.name, role, &mesh_ip.to_string(), &pod_cidr)?;
+        write_assign_node(
+            cluster,
+            *key,
+            &node.name,
+            role,
+            &mesh_ip.to_string(),
+            &pod_cidr,
+        )?;
     }
 
     // Persist the bootstrap choice if not already recorded (legacy single-CP path; `cluster_up`
     // records the full set up front for HA).
     if state.control_plane_node.as_deref() != Some(bootstrap.as_str()) {
-        cluster.set_k0s_phase(
-            K0sPhase::Provisioning,
-            Some(bootstrap),
-            Vec::new(),
-            Vec::new(),
-            false,
-        )?;
+        write_phase(cluster, *key, K0sPhase::Provisioning, Some(bootstrap))?;
     }
     Ok(())
 }
@@ -1256,13 +1377,16 @@ fn reset_on_new_term(term: u64, tracker: &mut DriftTracker, correction: &mut Cor
 async fn detect_drift(
     cluster: &ClusterManager,
     raft: &RaftHandle,
+    key: ClusterKey,
     tracker: &mut DriftTracker,
     correction: &mut Correction,
 ) {
     let term = raft.current_term();
     reset_on_new_term(term, tracker, correction);
     let enabled = cluster.config().cluster.k8s_drift_correction;
-    let state = cluster.k0s_state();
+    let Some(state) = cluster_state(cluster, key) else {
+        return;
+    };
     let nodes = cluster.get_nodes();
     correction.retain_nodes(&nodes);
     let slice = tracker.next_probe(&state, &nodes, &cluster.k0s_removals_in_flight());
@@ -1299,7 +1423,9 @@ async fn detect_drift(
             }
             Decision::Stop(node) => {
                 let fresh = cluster.get_node(&node);
-                let fresh_state = cluster.k0s_state();
+                let Some(fresh_state) = cluster_state(cluster, key) else {
+                    continue;
+                };
                 let removing = cluster.k0s_removals_in_flight();
                 let record = StopRecord {
                     node: fresh.as_ref(),
@@ -1341,9 +1467,9 @@ fn role_str(r: K0sRole) -> String {
 }
 
 /// Per-node status list from persisted (Raft-replicated) k0s state only (no agent round-trip).
-pub fn node_statuses(cluster: &ClusterManager) -> Vec<ClusterNodeStatus> {
+pub fn node_statuses(cluster: &ClusterManager, key: ClusterKey) -> Vec<ClusterNodeStatus> {
     cluster
-        .get_nodes()
+        .k8s_cluster_nodes(key)
         .into_iter()
         .filter_map(|n| {
             let role = n.k0s_role?;
@@ -1446,8 +1572,9 @@ fn node_endpoint(node: &spur_core::node::Node) -> Option<String> {
 /// control-plane node is assigned yet or none is reachable.
 async fn connect_control_plane(
     cluster: &ClusterManager,
+    key: ClusterKey,
 ) -> anyhow::Result<SlurmAgentClient<crate::agent_client::AgentChannel>> {
-    let state = cluster.k0s_state();
+    let state = cluster_state(cluster, key).unwrap_or_default();
     let mut candidates = state.controllers();
     if candidates.is_empty() {
         anyhow::bail!("no control-plane node assigned yet");
@@ -1476,8 +1603,12 @@ async fn connect_control_plane(
 /// Mint a join token of `role` ("worker" | "controller") from a control-plane agent (`k0s token
 /// create --role <role>`). Errors until a control-plane component is up (its k0s API must answer);
 /// the caller retries. A controller token lets a secondary CP join the bootstrap's etcd quorum.
-async fn mint_join_token(cluster: &ClusterManager, role: &str) -> anyhow::Result<String> {
-    let mut client = connect_control_plane(cluster).await?;
+async fn mint_join_token(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    role: &str,
+) -> anyhow::Result<String> {
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
         .create_k0s_join_token(CreateK0sJoinTokenRequest {
             role: role.to_string(),
@@ -1490,8 +1621,11 @@ async fn mint_join_token(cluster: &ClusterManager, role: &str) -> anyhow::Result
 
 /// Fetch the admin kubeconfig from the control-plane node's agent (`k0s kubeconfig admin`), for the
 /// ClusterKubeconfig RPC. Errors if there is no control-plane node yet or it is unreachable.
-pub async fn fetch_admin_kubeconfig(cluster: &ClusterManager) -> anyhow::Result<String> {
-    let mut client = connect_control_plane(cluster).await?;
+pub async fn fetch_admin_kubeconfig(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+) -> anyhow::Result<String> {
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
         .get_kubeconfig(GetKubeconfigRequest::default())
         .await
@@ -1504,11 +1638,12 @@ pub async fn fetch_admin_kubeconfig(cluster: &ClusterManager) -> anyhow::Result<
 /// derived by the caller from the user's account via `spur_core::quota_names`.
 pub async fn fetch_user_kubeconfig(
     cluster: &ClusterManager,
+    key: ClusterKey,
     user: &str,
     namespace: &str,
     service_account: &str,
 ) -> anyhow::Result<String> {
-    let mut client = connect_control_plane(cluster).await?;
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
         .get_kubeconfig(GetKubeconfigRequest {
             user: user.to_string(),
@@ -1650,17 +1785,16 @@ fn controller_k0s_config(
 async fn converge_provisioning(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
+    key: ClusterKey,
     starts: &mut StartTracker,
 ) -> (u64, HashSet<String>) {
     let mut errors = 0u64;
-    let phase = cluster.k0s_state().phase;
+    let Some(phase) = cluster_state(cluster, key).map(|state| state.phase) else {
+        return (errors, HashSet::new());
+    };
     let now = Instant::now();
-    starts.absorb_outcomes(cluster, phase, now);
-    let assigned: Vec<_> = cluster
-        .get_nodes()
-        .into_iter()
-        .filter(|n| n.k0s_role.is_some())
-        .collect();
+    starts.absorb_outcomes(cluster, key, phase, now);
+    let assigned = cluster.k8s_cluster_nodes(key);
     starts
         .backoff
         .retain(|name, _| assigned.iter().any(|n| &n.name == name));
@@ -1668,8 +1802,12 @@ async fn converge_provisioning(
         starts.join_tokens.clear();
         return (errors, HashSet::new());
     }
-    let bootstrap = cluster.k0s_state().bootstrap();
-    let cp_count = cluster.k0s_state().controllers().len();
+    let Some(bootstrap) = cluster_state(cluster, key).map(|state| state.bootstrap()) else {
+        return (errors, HashSet::new());
+    };
+    let Some(cp_count) = cluster_state(cluster, key).map(|state| state.controllers().len()) else {
+        return (errors, HashSet::new());
+    };
     let mut bootstrap_active = false;
     // Active control-plane nodes this tick: Ready is gated on their quorum (partial-Ready), not on
     // every worker being up.
@@ -1690,7 +1828,7 @@ async fn converge_provisioning(
             bootstrap_active = true;
             active_cp.insert(node.name.clone());
             starts.on_active(&node.name);
-            clear_node_error(cluster, node);
+            clear_node_error(cluster, key, node);
             continue;
         }
         if !starts.may_start(node, phase, now) {
@@ -1707,7 +1845,7 @@ async fn converge_provisioning(
     // control planes is already active (e.g. the bootstrap died after secondaries joined), the cluster
     // is still usable — flip it Ready before returning rather than pinning it in Provisioning forever.
     if !bootstrap_active {
-        maybe_mark_ready(cluster, &active_cp);
+        maybe_mark_ready(cluster, key, &active_cp);
         return (errors, active_cp);
     }
     // Secondary CPs join the etcd quorum with a `controller` token, then workers with a `worker`
@@ -1725,7 +1863,7 @@ async fn converge_provisioning(
                 active_cp.insert(node.name.clone());
             }
             starts.on_active(&node.name);
-            clear_node_error(cluster, node);
+            clear_node_error(cluster, key, node);
             continue;
         }
         if !starts.may_start(node, phase, now) {
@@ -1753,7 +1891,7 @@ async fn converge_provisioning(
         // races the join. Reuse the cached token on later ticks until the node joins.
         let token = match starts.join_tokens.get(&node.name) {
             Some(cached) => cached.clone(),
-            None => match mint_join_token(cluster, token_role).await {
+            None => match mint_join_token(cluster, key, token_role).await {
                 Ok(token) => {
                     starts.join_tokens.insert(node.name.clone(), token.clone());
                     token
@@ -1776,7 +1914,7 @@ async fn converge_provisioning(
             node_ip,
         );
     }
-    maybe_mark_ready(cluster, &active_cp);
+    maybe_mark_ready(cluster, key, &active_cp);
     (errors, active_cp)
 }
 
@@ -1785,11 +1923,14 @@ async fn converge_provisioning(
 /// reconcile loop also runs while Ready). Only transitions on the edge, so an already-Ready cluster
 /// does not churn a WAL write + log line each tick. Shared by both the bootstrap-down early return
 /// and the end of `converge_provisioning` so the quorum decision lives in one place.
-fn maybe_mark_ready(cluster: &ClusterManager, active_cp: &HashSet<String>) {
-    let cp_set = cluster.k0s_state().controllers();
-    if control_plane_quorum_met(&cp_set, active_cp) && cluster.k0s_state().phase != K0sPhase::Ready
+fn maybe_mark_ready(cluster: &ClusterManager, key: ClusterKey, active_cp: &HashSet<String>) {
+    let Some(cp_set) = cluster_state(cluster, key).map(|state| state.controllers()) else {
+        return;
+    };
+    if control_plane_quorum_met(&cp_set, active_cp)
+        && cluster_state(cluster, key).is_some_and(|state| state.phase != K0sPhase::Ready)
     {
-        match cluster.set_k0s_phase(K0sPhase::Ready, None, Vec::new(), Vec::new(), false) {
+        match write_phase(cluster, key, K0sPhase::Ready, None) {
             Ok(()) => info!(
                 control_planes_active = active_cp.len(),
                 "k0s control-plane quorum reached -> Ready (workers converge in background)"
@@ -1842,11 +1983,11 @@ pub(crate) fn subtract_member_nodes(current: &[String], drop: &[String]) -> Vec<
 
 /// Drop a node's stale degrade reason once it is healthy again, so status reports honestly on retry.
 /// Guarded so a converged cluster does not churn a WAL write per tick.
-fn clear_node_error(cluster: &ClusterManager, node: &spur_core::node::Node) {
+fn clear_node_error(cluster: &ClusterManager, key: ClusterKey, node: &spur_core::node::Node) {
     if node.k0s_last_error.is_none() {
         return;
     }
-    if let Err(e) = cluster.set_node_k0s_error(&node.name, None) {
+    if let Err(e) = write_node_error(cluster, key, &node.name, None) {
         warn!(node = %node.name, error = %e, "failed to clear k0s node error");
     }
 }
@@ -1854,8 +1995,8 @@ fn clear_node_error(cluster: &ClusterManager, node: &spur_core::node::Node) {
 /// Record a node's k0s error reason so it surfaces in `spur k8s status`. A failed WAL write is logged
 /// rather than dropped silently — otherwise the reason for a fail-loud abort would vanish on a Raft
 /// write error, leaving status with no explanation.
-fn record_node_k0s_error(cluster: &ClusterManager, node: &str, reason: &str) {
-    if let Err(e) = cluster.set_node_k0s_error(node, Some(reason.to_string())) {
+fn record_node_k0s_error(cluster: &ClusterManager, key: ClusterKey, node: &str, reason: &str) {
+    if let Err(e) = write_node_error(cluster, key, node, Some(reason.to_string())) {
         warn!(node = %node, error = %e, "failed to record k0s node error");
     }
 }
@@ -1869,6 +2010,7 @@ fn record_node_k0s_error(cluster: &ClusterManager, node: &str, reason: &str) {
 async fn degrade_stuck_cluster(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
+    key: ClusterKey,
     join_tokens: &mut HashMap<String, String>,
     active_cp: &HashSet<String>,
 ) {
@@ -1876,9 +2018,11 @@ async fn degrade_stuck_cluster(
 
     // Partial-Ready: a control-plane quorum means the cluster is usable. Flip Ready (idempotent on
     // the edge) instead of degrading, and leave the stragglers converging.
-    let cp_set = cluster.k0s_state().controllers();
+    let cp_set = cluster_state(cluster, key)
+        .map(|state| state.controllers())
+        .unwrap_or_default();
     if control_plane_quorum_met(&cp_set, active_cp) {
-        maybe_mark_ready(cluster, active_cp);
+        maybe_mark_ready(cluster, key, active_cp);
         warn!(
             timeout_secs,
             "k0s provisioning past deadline but control-plane quorum holds; \
@@ -1889,24 +2033,21 @@ async fn degrade_stuck_cluster(
 
     // Control-plane quorum is unmet: the cluster genuinely cannot come up. Record why each non-active
     // node blocked convergence, stop its half-started unit (keep the role for a retry), and degrade.
-    for node in cluster.get_nodes() {
-        if node.k0s_role.is_none() {
-            continue;
-        }
+    for node in cluster.k8s_cluster_nodes(key) {
         let state = fetch_component_state(cluster, &node.name).await;
         if state.as_deref() == Some("active") {
-            clear_node_error(cluster, &node);
+            clear_node_error(cluster, key, &node);
             continue;
         }
         let observed = state.as_deref().unwrap_or("unreachable");
         let reason = format!("not active after {timeout_secs}s (component {observed})");
-        if let Err(e) = cluster.set_node_k0s_error(&node.name, Some(reason)) {
+        if let Err(e) = write_node_error(cluster, key, &node.name, Some(reason)) {
             warn!(node = %node.name, error = %e, "failed to record k0s node error");
         }
         spawn_stop_component(cluster, &node.name, false);
     }
     join_tokens.clear();
-    match cluster.set_k0s_phase(K0sPhase::Degraded, None, Vec::new(), Vec::new(), false) {
+    match write_phase(cluster, key, K0sPhase::Degraded, None) {
         Ok(()) => warn!(
             timeout_secs,
             "k0s provisioning timed out with no control-plane quorum -> Degraded; \
@@ -1927,11 +2068,12 @@ const DRAIN_RPC_SLACK: Duration = Duration::from_secs(30);
 /// hung agent can't stall the serial removal loop.
 pub(crate) async fn drain_via_control_plane(
     cluster: &ClusterManager,
+    key: ClusterKey,
     node: &str,
     timeout_secs: u32,
     force: bool,
 ) -> anyhow::Result<()> {
-    let mut client = connect_control_plane(cluster).await?;
+    let mut client = connect_control_plane(cluster, key).await?;
     let agent_default = 120u32;
     let bound = Duration::from_secs(u64::from(if timeout_secs == 0 {
         agent_default
@@ -1958,8 +2100,12 @@ pub(crate) async fn drain_via_control_plane(
 
 /// Delete a drained+stopped worker's k8s Node object via a control-plane agent. Runs AFTER the
 /// component is stopped so the kubelet can't re-register a fresh (uncordoned) node in the gap.
-async fn delete_node_via_control_plane(cluster: &ClusterManager, node: &str) -> anyhow::Result<()> {
-    let mut client = connect_control_plane(cluster).await?;
+async fn delete_node_via_control_plane(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+) -> anyhow::Result<()> {
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = tokio::time::timeout(
         AGENT_TIMEOUT,
         client.delete_k8s_node(DeleteK8sNodeRequest {
@@ -2036,13 +2182,14 @@ async fn send_stop(endpoint: String, node: String, reset: bool) -> Result<(), St
 /// first (re-adding on failure) so the reconcile loop never re-enrolls a mid-removal node.
 pub(crate) async fn remove_worker(
     cluster: &ClusterManager,
+    key: ClusterKey,
     node: &str,
     drain_timeout_secs: u32,
     force: bool,
 ) -> anyhow::Result<()> {
-    if let Err(e) = drain_via_control_plane(cluster, node, drain_timeout_secs, force).await {
+    if let Err(e) = drain_via_control_plane(cluster, key, node, drain_timeout_secs, force).await {
         if !force {
-            record_remove_error(cluster, node, &format!("drain failed: {e}"));
+            record_remove_error(cluster, key, node, &format!("drain failed: {e}"));
             return Err(e);
         }
         warn!(node = %node, error = %e, "drain did not complete; proceeding under --force");
@@ -2050,15 +2197,15 @@ pub(crate) async fn remove_worker(
     // Stop+reset before deleting the Node object: a delete while the kubelet still runs lets it
     // re-register an uncordoned node.
     if let Err(e) = stop_component_now(cluster, node, true).await {
-        record_remove_error(cluster, node, &format!("stop/reset failed: {e}"));
+        record_remove_error(cluster, key, node, &format!("stop/reset failed: {e}"));
         return Err(e);
     }
-    if let Err(e) = delete_node_via_control_plane(cluster, node).await {
-        record_remove_error(cluster, node, &format!("node delete failed: {e}"));
+    if let Err(e) = delete_node_via_control_plane(cluster, key, node).await {
+        record_remove_error(cluster, key, node, &format!("node delete failed: {e}"));
         return Err(e);
     }
-    cluster.clear_node_k0s(node).map_err(|e| {
-        record_remove_error(cluster, node, &format!("declassify failed: {e}"));
+    write_clear_node(cluster, key, node).map_err(|e| {
+        record_remove_error(cluster, key, node, &format!("declassify failed: {e}"));
         anyhow::anyhow!("clear k0s role for {node}: {e}")
     })?;
     info!(node = %node, "worker removed from k0s cluster (drained + reset + deleted + declassified)");
@@ -2067,19 +2214,16 @@ pub(crate) async fn remove_worker(
 
 /// Record why a worker removal did not finish, so `spur k8s status` shows the reason instead of the
 /// node silently sitting in a half-removed state. Best-effort — a failed write is only logged.
-fn record_remove_error(cluster: &ClusterManager, node: &str, reason: &str) {
-    if let Err(e) = cluster.set_node_k0s_error(node, Some(reason.to_string())) {
+fn record_remove_error(cluster: &ClusterManager, key: ClusterKey, node: &str, reason: &str) {
+    if let Err(e) = write_node_error(cluster, key, node, Some(reason.to_string())) {
         warn!(node = %node, error = %e, "failed to record k0s remove error");
     }
 }
 
 /// Cluster teardown: keep stopping a node's component while k0s still runs, else
 /// (stopped/failed/unreachable) clear its role so it is never stranded out of scheduling.
-async fn stop_all_components(cluster: &ClusterManager, reset: bool) {
-    for node in cluster.get_nodes() {
-        if node.k0s_role.is_none() {
-            continue;
-        }
+async fn stop_all_components(cluster: &ClusterManager, key: ClusterKey, reset: bool) {
+    for node in cluster.k8s_cluster_nodes(key) {
         let state = fetch_component_state(cluster, &node.name).await;
         let still_running = matches!(
             state.as_deref(),
@@ -2089,7 +2233,7 @@ async fn stop_all_components(cluster: &ClusterManager, reset: bool) {
             spawn_stop_component(cluster, &node.name, reset);
             continue;
         }
-        if let Err(e) = cluster.clear_node_k0s(&node.name) {
+        if let Err(e) = write_clear_node(cluster, key, &node.name) {
             warn!(node = %node.name, error = %e, "failed to clear k0s role after teardown");
         }
     }
@@ -2135,6 +2279,7 @@ impl StartTracker {
     pub(crate) fn absorb_outcomes(
         &mut self,
         cluster: &ClusterManager,
+        key: ClusterKey,
         phase: K0sPhase,
         now: Instant,
     ) {
@@ -2146,7 +2291,7 @@ impl StartTracker {
                 StartOutcome::Failed(detail) => format!("start failed: {detail}"),
                 StartOutcome::TimedOut => "start timed out".to_string(),
             };
-            self.record_failure(cluster, &node, &reason, phase, now);
+            self.record_failure(cluster, key, &node, &reason, phase, now);
         }
     }
 
@@ -2170,13 +2315,14 @@ impl StartTracker {
     fn record_failure(
         &mut self,
         cluster: &ClusterManager,
+        key: ClusterKey,
         node: &str,
         reason: &str,
         phase: K0sPhase,
         now: Instant,
     ) {
         self.join_tokens.remove(node);
-        if set_reason_if_changed(cluster, node, reason) {
+        if set_reason_if_changed(cluster, key, node, reason) {
             cluster
                 .k8s_metrics()
                 .record_start_failure(&cluster.config().cluster_name);
@@ -2265,12 +2411,17 @@ impl StartTracker {
 
 /// Writes only on a change, so a node that keeps failing the same way costs one Raft write
 /// rather than one per tick.
-pub(crate) fn set_reason_if_changed(cluster: &ClusterManager, node: &str, reason: &str) -> bool {
+pub(crate) fn set_reason_if_changed(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+    reason: &str,
+) -> bool {
     let current = cluster.get_node(node).and_then(|n| n.k0s_last_error);
     if current.as_deref() == Some(reason) {
         return false;
     }
-    record_node_k0s_error(cluster, node, reason);
+    record_node_k0s_error(cluster, key, node, reason);
     true
 }
 
@@ -2417,9 +2568,12 @@ fn spawn_apply_mesh(cluster: &ClusterManager, node: &str, mesh: &MeshMembership)
 }
 
 /// Per-node status with LIVE component_state fetched from each agent (for the ClusterStatus RPC).
-pub async fn live_node_statuses(cluster: &ClusterManager) -> Vec<ClusterNodeStatus> {
+pub async fn live_node_statuses(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+) -> Vec<ClusterNodeStatus> {
     let mut out = Vec::new();
-    for n in cluster.get_nodes() {
+    for n in cluster.k8s_cluster_nodes(key) {
         let Some(role) = n.k0s_role else { continue };
         // Report the agent's real (state, enabled) — not a hard-coded enabled=true.
         let live = fetch_component_status(cluster, &n.name)
@@ -2442,6 +2596,32 @@ pub async fn live_node_statuses(cluster: &ClusterManager) -> Vec<ClusterNodeStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_state_is_dropped_for_clusters_that_no_longer_exist() {
+        let mut runtimes: HashMap<ClusterKey, ClusterRuntime> = HashMap::new();
+        runtimes.insert(ClusterKey::Legacy, ClusterRuntime::default());
+        runtimes.insert(ClusterKey::Job(7), ClusterRuntime::default());
+        runtimes.insert(ClusterKey::Job(8), ClusterRuntime::default());
+        let views = vec![
+            ClusterView {
+                key: ClusterKey::Legacy,
+                state: K0sClusterState::default(),
+            },
+            ClusterView {
+                key: ClusterKey::Job(8),
+                state: K0sClusterState::default(),
+            },
+        ];
+
+        retain_live_clusters(&mut runtimes, &views);
+
+        let kept: HashSet<ClusterKey> = runtimes.keys().copied().collect();
+        assert_eq!(
+            kept,
+            HashSet::from([ClusterKey::Job(8), ClusterKey::Legacy])
+        );
+    }
 
     fn active_set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()

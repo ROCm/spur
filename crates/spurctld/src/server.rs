@@ -5053,7 +5053,10 @@ impl SlurmController for ControllerService {
             return Ok(Response::new(ClusterUpResponse {
                 accepted: true,
                 message: "k0s cluster already up with this control plane and scope".to_string(),
-                nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+                nodes: crate::cluster_k8s::node_statuses(
+                    &self.cluster,
+                    crate::cluster_k8s::ClusterKey::Legacy,
+                ),
             }));
         }
 
@@ -5070,7 +5073,10 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterUpResponse {
             accepted: true,
             message: "k0s cluster provisioning requested".to_string(),
-            nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+            nodes: crate::cluster_k8s::node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            ),
         }))
     }
 
@@ -5157,7 +5163,10 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterAddNodesResponse {
             accepted: true,
             message: format!("added {} node(s) to the cluster", requested.len()),
-            nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+            nodes: crate::cluster_k8s::node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            ),
         }))
     }
 
@@ -5267,7 +5276,15 @@ impl SlurmController for ControllerService {
                 failures.push(format!("{n}: could not update membership: {e}"));
                 continue;
             }
-            match crate::cluster_k8s::remove_worker(&self.cluster, n, timeout, force).await {
+            match crate::cluster_k8s::remove_worker(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+                n,
+                timeout,
+                force,
+            )
+            .await
+            {
                 Ok(()) => removed.push(n.clone()),
                 Err(e) => {
                     // Removal failed — put it back in scope so the reconcile loop keeps managing it
@@ -5293,7 +5310,11 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterRemoveNodesResponse {
             accepted: failures.is_empty(),
             message,
-            nodes: crate::cluster_k8s::live_node_statuses(&self.cluster).await,
+            nodes: crate::cluster_k8s::live_node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await,
         }))
     }
 
@@ -5347,7 +5368,11 @@ impl SlurmController for ControllerService {
             control_plane_node: state.control_plane_node.unwrap_or_default(),
             control_plane_nodes,
             member_nodes: state.member_nodes,
-            nodes: crate::cluster_k8s::live_node_statuses(&self.cluster).await,
+            nodes: crate::cluster_k8s::live_node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await,
         }))
     }
 
@@ -5396,7 +5421,12 @@ impl SlurmController for ControllerService {
                 ));
             }
             // Cluster-admin kubeconfig (`k0s kubeconfig admin` on the control-plane agent).
-            return match crate::cluster_k8s::fetch_admin_kubeconfig(&self.cluster).await {
+            return match crate::cluster_k8s::fetch_admin_kubeconfig(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await
+            {
                 Ok(kubeconfig) => Ok(Response::new(ClusterKubeconfigResponse { kubeconfig })),
                 Err(e) => Err(Status::unavailable(format!(
                     "could not fetch admin kubeconfig from the control-plane agent: {e}"
@@ -5426,8 +5456,14 @@ impl SlurmController for ControllerService {
         // Scoped kubeconfig: resolve the target's account -> its namespace + per-user ServiceAccount,
         // then have the control-plane agent mint a bound token there.
         let (namespace, sa) = resolve_user_namespace_sa(self.cluster.association_cache(), &target)?;
-        match crate::cluster_k8s::fetch_user_kubeconfig(&self.cluster, &target, &namespace, &sa)
-            .await
+        match crate::cluster_k8s::fetch_user_kubeconfig(
+            &self.cluster,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            &target,
+            &namespace,
+            &sa,
+        )
+        .await
         {
             Ok(kubeconfig) => Ok(Response::new(ClusterKubeconfigResponse { kubeconfig })),
             Err(e) => Err(Status::unavailable(format!(

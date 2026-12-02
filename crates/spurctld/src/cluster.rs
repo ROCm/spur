@@ -5869,6 +5869,26 @@ impl ClusterManager {
         self.k0s.read().clone()
     }
 
+    /// One view per k0s cluster this controller manages.
+    pub fn k8s_cluster_views(&self) -> Vec<crate::cluster_k8s::ClusterView> {
+        vec![crate::cluster_k8s::ClusterView {
+            key: crate::cluster_k8s::ClusterKey::Legacy,
+            state: self.k0s_state(),
+        }]
+    }
+
+    /// Nodes whose k0s role belongs to this cluster.
+    pub fn k8s_cluster_nodes(&self, key: crate::cluster_k8s::ClusterKey) -> Vec<Node> {
+        match key {
+            crate::cluster_k8s::ClusterKey::Legacy => self
+                .get_nodes()
+                .into_iter()
+                .filter(|n| n.k0s_role.is_some())
+                .collect(),
+            crate::cluster_k8s::ClusterKey::Job(_) => Vec::new(),
+        }
+    }
+
     /// The long-lived k0s lifecycle/node metric accumulator.
     pub fn k8s_metrics(&self) -> Arc<spur_metrics::K8sMetrics> {
         self.k8s_metrics.clone()
@@ -37064,6 +37084,74 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_cluster_views_has_only_the_legacy_cluster() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.set_k0s_phase(
+            K0sPhase::Provisioning,
+            Some("n1".to_string()),
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        wait_for("provisioning", || {
+            cm.k0s_state().phase == K0sPhase::Provisioning
+        });
+
+        let views = cm.k8s_cluster_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].key, ClusterKey::Legacy);
+        assert_eq!(views[0].state.phase, K0sPhase::Provisioning);
+        assert_eq!(views[0].state.control_plane_node.as_deref(), Some("n1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_cluster_nodes_of_legacy_is_every_roled_node() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sRole;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "cp", 4, 8000);
+        register_node(&cm, "worker", 4, 8000);
+        register_node(&cm, "plain", 4, 8000);
+        cm.assign_node_k0s("cp", K0sRole::Controller, "10.44.0.1", "10.42.1.0/24")
+            .unwrap();
+        cm.assign_node_k0s("worker", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24")
+            .unwrap();
+        wait_for("roles assigned", || {
+            cm.get_node("cp").is_some_and(|n| n.k0s_role.is_some())
+                && cm.get_node("worker").is_some_and(|n| n.k0s_role.is_some())
+        });
+
+        let mut names: Vec<String> = cm
+            .k8s_cluster_nodes(ClusterKey::Legacy)
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["cp", "worker"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_cluster_nodes_of_a_job_key_is_empty() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sRole;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker", 4, 8000);
+        cm.assign_node_k0s("worker", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24")
+            .unwrap();
+        wait_for("role assigned", || {
+            cm.get_node("worker").is_some_and(|n| n.k0s_role.is_some())
+        });
+
+        assert!(cm.k8s_cluster_nodes(ClusterKey::Job(7)).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provision_reassigns_a_readded_node() {
         // The Ready-phase self-heal: a spurd restart deregisters on SIGTERM (the node is REMOVED),
         // then re-registers as a fresh node with no k0s role. Re-running provisioning (which the
@@ -37087,7 +37175,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("both assigned", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -37109,7 +37197,7 @@ state = "UP"
         });
 
         // The Ready-phase reconcile re-runs provisioning and heals the un-roled node.
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("node-b re-assigned", || {
             cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
         });
@@ -37175,8 +37263,12 @@ state = "UP"
         // Adversarial: CP set is the middle three, bootstrap 006 (whose real addr is .2, not .1).
         record_cp_set(&cm, "n006", &["n006", "n007", "n008"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("all assigned", || {
             reals
                 .iter()
@@ -37212,8 +37304,12 @@ state = "UP"
         }
         record_cp_set(&cm, "n005", &["n005", "n006", "n007"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("all assigned", || {
             reals
                 .iter()
@@ -37242,8 +37338,12 @@ state = "UP"
         register_meshed_node(&cm, "n006", "10.44.0.3"); // in-mesh -> adopted
         record_cp_set(&cm, "n005", &["n005"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("both assigned", || {
             cm.get_node("n005").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("n006").and_then(|n| n.k0s_role).is_some()
@@ -37274,8 +37374,12 @@ state = "UP"
         register_meshed_node(&cm, "n007", "10.44.0.9"); // healthy bystander
         record_cp_set(&cm, "n005", &["n005"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
 
         // The healthy node adopts its real address and provisions despite the conflicting pair.
         wait_for("healthy bystander provisions", || {
@@ -37312,15 +37416,23 @@ state = "UP"
         let cm = test_cluster(&dir).await;
         register_meshed_node(&cm, "n005", "10.44.0.7");
         record_cp_set(&cm, "n005", &["n005"]);
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("incumbent assigned", || {
             cm.get_node("n005").and_then(|n| n.k0s_role).is_some()
         });
 
         register_meshed_node(&cm, "n006", "10.44.0.7"); // collides with the incumbent's owned address
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
 
         // Incumbent untouched; newcomer refused and told who owns the address.
         assert_eq!(
@@ -37347,8 +37459,12 @@ state = "UP"
         register_node(&cm, "node-b", 4, 8000);
         record_cp_set(&cm, "node-a", &["node-a"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("assigned", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -37397,7 +37513,14 @@ state = "UP"
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
         let mut tokens = crate::cluster_k8s::StartTracker::default();
-        crate::cluster_k8s::reconcile_phase(&cm, &net, &cm.k0s_state(), &mut tokens, false).await;
+        crate::cluster_k8s::reconcile_phase(
+            &cm,
+            &net,
+            &cm.k8s_cluster_views()[0],
+            &mut tokens,
+            false,
+        )
+        .await;
 
         wait_for("un-roled node assigned by a Ready-phase tick", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
@@ -37440,7 +37563,14 @@ state = "UP"
 
         let net = k0s_test_net();
         let mut tokens = crate::cluster_k8s::StartTracker::default();
-        crate::cluster_k8s::reconcile_phase(&cm, &net, &cm.k0s_state(), &mut tokens, true).await;
+        crate::cluster_k8s::reconcile_phase(
+            &cm,
+            &net,
+            &cm.k8s_cluster_views()[0],
+            &mut tokens,
+            true,
+        )
+        .await;
 
         wait_for("degraded", || cm.k0s_state().phase == K0sPhase::Degraded);
         let node = cm.get_node("node-a").unwrap();
@@ -37470,7 +37600,14 @@ state = "UP"
 
         let net = k0s_test_net();
         let mut tokens = crate::cluster_k8s::StartTracker::default();
-        crate::cluster_k8s::reconcile_phase(&cm, &net, &cm.k0s_state(), &mut tokens, false).await;
+        crate::cluster_k8s::reconcile_phase(
+            &cm,
+            &net,
+            &cm.k8s_cluster_views()[0],
+            &mut tokens,
+            false,
+        )
+        .await;
 
         assert_eq!(cm.k0s_state().phase, K0sPhase::Provisioning);
         assert!(cm.get_node("node-a").unwrap().k0s_last_error.is_none());
@@ -37512,7 +37649,12 @@ state = "UP"
         let mut ready = StartTracker::default();
         ready.join_tokens.insert("node-a".into(), "tok".into());
         ready.push_outcome("node-a", StartOutcome::Failed("boom".into()));
-        ready.absorb_outcomes(&cm, K0sPhase::Ready, now);
+        ready.absorb_outcomes(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            K0sPhase::Ready,
+            now,
+        );
         wait_for("failure recorded", || {
             reason("node-a").as_deref() == Some("start failed: boom")
         });
@@ -37522,7 +37664,12 @@ state = "UP"
         let mut provisioning = StartTracker::default();
         provisioning.push_outcome("node-b", StartOutcome::TimedOut);
         provisioning.push_outcome("node-a", StartOutcome::Started);
-        provisioning.absorb_outcomes(&cm, K0sPhase::Provisioning, now);
+        provisioning.absorb_outcomes(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            K0sPhase::Provisioning,
+            now,
+        );
         wait_for("timeout recorded", || {
             reason("node-b").as_deref() == Some("start timed out")
         });
@@ -37565,7 +37712,12 @@ state = "UP"
         );
         assert!(starts.is_in_flight("node-a"));
         wait_for("start reported back", || starts.has_outcome());
-        starts.absorb_outcomes(&cm, K0sPhase::Ready, std::time::Instant::now());
+        starts.absorb_outcomes(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            K0sPhase::Ready,
+            std::time::Instant::now(),
+        );
         assert!(!starts.is_in_flight("node-a"));
         assert!(starts.has_backoff("node-a"));
         wait_for("reason recorded", || {
@@ -37616,12 +37768,27 @@ state = "UP"
         wait_for("registered", || cm.get_node("node-a").is_some());
         let reason = |cm: &ClusterManager| cm.get_node("node-a").and_then(|n| n.k0s_last_error);
 
-        assert!(set_reason_if_changed(&cm, "node-a", "start failed: boom"));
+        assert!(set_reason_if_changed(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            "node-a",
+            "start failed: boom"
+        ));
         wait_for("reason recorded", || {
             reason(&cm).as_deref() == Some("start failed: boom")
         });
-        assert!(!set_reason_if_changed(&cm, "node-a", "start failed: boom"));
-        assert!(set_reason_if_changed(&cm, "node-a", "start timed out"));
+        assert!(!set_reason_if_changed(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            "node-a",
+            "start failed: boom"
+        ));
+        assert!(set_reason_if_changed(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            "node-a",
+            "start timed out"
+        ));
         wait_for("reason replaced", || {
             reason(&cm).as_deref() == Some("start timed out")
         });
@@ -37654,7 +37821,19 @@ state = "UP"
             phase: K0sPhase::Down,
             ..Default::default()
         };
-        assert!(!crate::cluster_k8s::reconcile_phase(&cm, &net, &down, &mut tokens, false).await);
+        assert!(
+            !crate::cluster_k8s::reconcile_phase(
+                &cm,
+                &net,
+                &crate::cluster_k8s::ClusterView {
+                    key: crate::cluster_k8s::ClusterKey::Legacy,
+                    state: down,
+                },
+                &mut tokens,
+                false,
+            )
+            .await
+        );
         assert!(
             tokens.join_tokens.is_empty(),
             "Down reconcile must clear cached join tokens so a rebuild mints fresh ones"
@@ -37665,7 +37844,17 @@ state = "UP"
             ..Default::default()
         };
         assert!(
-            !crate::cluster_k8s::reconcile_phase(&cm, &net, &degraded, &mut tokens, false).await
+            !crate::cluster_k8s::reconcile_phase(
+                &cm,
+                &net,
+                &crate::cluster_k8s::ClusterView {
+                    key: crate::cluster_k8s::ClusterKey::Legacy,
+                    state: degraded,
+                },
+                &mut tokens,
+                false,
+            )
+            .await
         );
     }
 
@@ -37825,7 +38014,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("both nodes assigned k0s roles", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -37879,7 +38068,7 @@ state = "UP"
             control_plane_node: Some("node-a".into()),
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("scoped nodes assigned", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -38023,7 +38212,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("all four assigned", || {
             ["cp-a", "cp-b", "cp-c", "w-d"]
                 .iter()
@@ -38090,7 +38279,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("all assigned", || {
             ["cp-a", "cp-b", "cp-c"]
                 .iter()
