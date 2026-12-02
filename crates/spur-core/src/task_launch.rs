@@ -1768,9 +1768,6 @@ touch "$D/ready.$N"
 N=${SPUR_LOCALID:-0}
 D="@DIR@"
 echo $$ > "$D/pid.$N"
-while read -r key value; do
-  [ "$key" = "SigIgn:" ] && echo "$value" > "$D/sigign.$N"
-done < /proc/$$/status
 : > "$D/ready.$N"
 exec sleep 600
 "#;
@@ -1921,18 +1918,30 @@ exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
                 .collect()
         }
 
-        /// A handler-less rank must start with neither INT nor QUIT ignored, as
-        /// seen from the rank itself.
+        /// A handler-less rank must start with neither INT nor QUIT ignored. Read
+        /// from the program the rank execs into: bash always ignores QUIT for
+        /// itself and only restores the original disposition in what it execs.
         fn assert_int_and_quit_not_ignored(&self, rank: u32) {
-            let ignored = u64::from_str_radix(self.read(&format!("sigign.{rank}")).trim(), 16)
-                .unwrap_or_else(|_| {
-                    panic!("rank {rank} reported no SigIgn\n{}", self.diagnostics())
-                });
+            let pid = self.rank_pid(rank);
+            let comm = format!("/proc/{pid}/comm");
+            for _ in 0..POLLS {
+                if proc_text(&comm) == "sleep" {
+                    break;
+                }
+                sleep(TICK);
+            }
+            let status = proc_text(&format!("/proc/{pid}/status"));
+            let ignored = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigIgn:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .unwrap_or_else(|| panic!("rank {rank} has no SigIgn\n{}", self.diagnostics()));
             let int_and_quit = (1 << (libc::SIGINT - 1)) | (1 << (libc::SIGQUIT - 1));
             assert_eq!(
                 ignored & int_and_quit,
                 0,
-                "rank {rank} SigIgn {ignored:#x}\n{}",
+                "rank {rank} (pid {pid}, comm {}) SigIgn {ignored:#x}\n{}",
+                proc_text(&comm),
                 self.diagnostics()
             );
         }
