@@ -1034,6 +1034,105 @@ fn start_and_stop_requests_carry_the_cluster_job_id() {
     assert!(!stop_request(ClusterKey::Legacy, false).reset);
 }
 
+#[test]
+fn job_cluster_requests_carry_the_job_id() {
+    let token = join_token_request(ClusterKey::Job(7), "worker");
+    assert_eq!((token.cluster_job_id, token.role.as_str()), (7, "worker"));
+    assert_eq!(
+        join_token_request(ClusterKey::Legacy, "worker").cluster_job_id,
+        0
+    );
+
+    assert_eq!(
+        admin_kubeconfig_request(ClusterKey::Job(7)).cluster_job_id,
+        7
+    );
+    assert_eq!(
+        admin_kubeconfig_request(ClusterKey::Legacy).cluster_job_id,
+        0
+    );
+
+    let scoped = user_kubeconfig_request(ClusterKey::Job(7), "alice", "ns", "sa");
+    assert_eq!(scoped.cluster_job_id, 7);
+    assert_eq!(
+        (
+            scoped.user.as_str(),
+            scoped.namespace.as_str(),
+            scoped.service_account.as_str()
+        ),
+        ("alice", "ns", "sa")
+    );
+    assert_eq!(
+        user_kubeconfig_request(ClusterKey::Legacy, "alice", "ns", "sa").cluster_job_id,
+        0
+    );
+}
+
+fn reported(state: &str, owner: JobId) -> ComponentStatus {
+    ComponentStatus {
+        role: "controller".into(),
+        state: state.into(),
+        cluster_job_id: owner,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_member_running_another_clusters_component_is_not_counted_as_up() {
+    let statuses = HashMap::from([
+        ("mine".to_string(), reported("active", 7)),
+        ("theirs".to_string(), reported("active", 8)),
+        ("nobodys".to_string(), reported("active", 0)),
+        ("down".to_string(), reported("inactive", 7)),
+    ]);
+    let key = ClusterKey::Job(7);
+
+    let active = active_members(&statuses, key);
+    assert_eq!(active, HashSet::from(["mine".to_string()]));
+
+    let state = |node: &str| state_for_cluster(Some(&statuses[node]), key);
+    assert_eq!(state("mine").as_deref(), Some("active"));
+    assert_ne!(state("theirs").as_deref(), Some("active"));
+    assert_ne!(state("nobodys").as_deref(), Some("active"));
+    assert_eq!(state("down").as_deref(), Some("inactive"));
+    assert_eq!(state_for_cluster(None, key), None);
+
+    let members = [JoinMember::new("theirs", Some(K0sRole::Controller), "")];
+    assert!(joined_members(&members, &active, None).is_empty());
+}
+
+#[test]
+fn the_legacy_cluster_ignores_the_reported_job() {
+    let statuses = HashMap::from([
+        ("a".to_string(), reported("active", 0)),
+        ("b".to_string(), reported("active", 8)),
+    ]);
+    assert_eq!(
+        active_members(&statuses, ClusterKey::Legacy),
+        HashSet::from(["a".to_string(), "b".to_string()])
+    );
+    assert_eq!(
+        state_for_cluster(Some(&statuses["b"]), ClusterKey::Legacy).as_deref(),
+        Some("active")
+    );
+}
+
+#[test]
+fn a_status_row_does_not_show_another_clusters_component_as_up() {
+    let mut node = spur_core::node::Node::new("n1".into(), Default::default());
+    node.k0s_role = Some(K0sRole::Controller);
+    let theirs = reported("active", 8);
+
+    let job = status_row(node.clone(), ClusterKey::Job(7), Some(&theirs)).unwrap();
+    assert_eq!(job.component_state, "inactive");
+    let legacy = status_row(node.clone(), ClusterKey::Legacy, Some(&theirs)).unwrap();
+    assert_eq!(legacy.component_state, "active");
+    let silent = status_row(node.clone(), ClusterKey::Job(7), None).unwrap();
+    assert_eq!(silent.component_state, "unknown");
+    node.k0s_role = None;
+    assert!(status_row(node, ClusterKey::Job(7), Some(&theirs)).is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_the_agent_refuses_as_another_clusters_keeps_the_role() {
     let (_dir, cm) = cluster_with_nodes(&["j1"]).await;

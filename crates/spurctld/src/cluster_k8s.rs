@@ -1883,6 +1883,35 @@ fn control_plane_nodes_of(cluster: &ClusterManager, key: ClusterKey) -> HashSet<
         .collect()
 }
 
+fn join_token_request(key: ClusterKey, role: &str) -> CreateK0sJoinTokenRequest {
+    CreateK0sJoinTokenRequest {
+        role: role.to_string(),
+        expiry_seconds: 0, // k0s default lifetime
+        cluster_job_id: key.agent_job_id(),
+    }
+}
+
+fn admin_kubeconfig_request(key: ClusterKey) -> GetKubeconfigRequest {
+    GetKubeconfigRequest {
+        cluster_job_id: key.agent_job_id(),
+        ..Default::default()
+    }
+}
+
+fn user_kubeconfig_request(
+    key: ClusterKey,
+    user: &str,
+    namespace: &str,
+    service_account: &str,
+) -> GetKubeconfigRequest {
+    GetKubeconfigRequest {
+        user: user.to_string(),
+        namespace: namespace.to_string(),
+        service_account: service_account.to_string(),
+        cluster_job_id: key.agent_job_id(),
+    }
+}
+
 /// Mint a join token of `role` ("worker" | "controller") from a control-plane agent (`k0s token
 /// create --role <role>`). Errors until a control-plane component is up (its k0s API must answer);
 /// the caller retries. A controller token lets a secondary CP join the bootstrap's etcd quorum.
@@ -1893,11 +1922,7 @@ async fn mint_join_token(
 ) -> anyhow::Result<String> {
     let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
-        .create_k0s_join_token(CreateK0sJoinTokenRequest {
-            role: role.to_string(),
-            expiry_seconds: 0, // k0s default lifetime
-            cluster_job_id: 0,
-        })
+        .create_k0s_join_token(join_token_request(key, role))
         .await
         .map_err(|e| anyhow::anyhow!("create_k0s_join_token RPC failed: {e}"))?;
     Ok(resp.into_inner().join_token)
@@ -1911,7 +1936,7 @@ pub async fn fetch_admin_kubeconfig(
 ) -> anyhow::Result<String> {
     let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
-        .get_kubeconfig(GetKubeconfigRequest::default())
+        .get_kubeconfig(admin_kubeconfig_request(key))
         .await
         .map_err(|e| anyhow::anyhow!("get_kubeconfig RPC failed: {e}"))?;
     Ok(resp.into_inner().kubeconfig)
@@ -1929,12 +1954,12 @@ pub async fn fetch_user_kubeconfig(
 ) -> anyhow::Result<String> {
     let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
-        .get_kubeconfig(GetKubeconfigRequest {
-            user: user.to_string(),
-            namespace: namespace.to_string(),
-            service_account: service_account.to_string(),
-            cluster_job_id: 0,
-        })
+        .get_kubeconfig(user_kubeconfig_request(
+            key,
+            user,
+            namespace,
+            service_account,
+        ))
         .await
         .map_err(|e| anyhow::anyhow!("get_kubeconfig (scoped) RPC failed: {e}"))?;
     Ok(resp.into_inner().kubeconfig)
@@ -1950,6 +1975,37 @@ struct ComponentStatus {
     spurd_owned: bool,
     /// The name the node's kubelet registers under; empty from agents that predate the field.
     kubernetes_node_name: String,
+    /// The cluster job the agent's component belongs to; 0 when none is recorded, and from
+    /// agents that predate the field.
+    cluster_job_id: JobId,
+}
+
+impl ComponentStatus {
+    /// Whether the component is up for cluster `key`. A job cluster counts only its own
+    /// component: an agent active for another owner, or none, is not hosting this cluster.
+    fn is_active_for(&self, key: ClusterKey) -> bool {
+        self.state == "active"
+            && (key == ClusterKey::Legacy || self.cluster_job_id == key.agent_job_id())
+    }
+}
+
+/// The members whose component is up for cluster `key`.
+fn active_members(statuses: &HashMap<String, ComponentStatus>, key: ClusterKey) -> HashSet<String> {
+    statuses
+        .iter()
+        .filter(|(_, status)| status.is_active_for(key))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The component state as cluster `key` sees it: a component active for another owner reads as
+/// `inactive`, so the member is started and the agent's refusal, if any, is recorded.
+fn state_for_cluster(status: Option<&ComponentStatus>, key: ClusterKey) -> Option<String> {
+    let status = status?;
+    if status.state == "active" && !status.is_active_for(key) {
+        return Some("inactive".to_string());
+    }
+    Some(status.state.clone())
 }
 
 /// Query a node's live k0s component via its agent, with a timeout. Returns None if the node is
@@ -2093,11 +2149,7 @@ pub(crate) async fn joined_nodes(
         names.iter().filter_map(|n| cluster.get_node(n)).collect();
     let refs: Vec<&spur_core::node::Node> = nodes.iter().collect();
     let statuses = fetch_component_statuses(&refs).await;
-    let active: HashSet<String> = statuses
-        .iter()
-        .filter(|(_, status)| status.state == "active")
-        .map(|(name, _)| name.clone())
-        .collect();
+    let active = active_members(&statuses, ClusterKey::Job(job));
     let members: Vec<JoinMember> = names
         .iter()
         .map(|name| {
@@ -2149,6 +2201,7 @@ async fn query_component_status(endpoint: String) -> Option<ComponentStatus> {
             enabled: r.enabled,
             spurd_owned: r.spurd_owned,
             kubernetes_node_name: r.kubernetes_node_name,
+            cluster_job_id: r.cluster_job_id,
         })
     };
     tokio::time::timeout(AGENT_TIMEOUT, fut)
@@ -2159,6 +2212,16 @@ async fn query_component_status(endpoint: String) -> Option<ComponentStatus> {
 
 async fn fetch_component_state(cluster: &ClusterManager, node: &str) -> Option<String> {
     fetch_component_status(cluster, node).await.map(|s| s.state)
+}
+
+/// [`fetch_component_state`] as cluster `key` sees it (see [`state_for_cluster`]).
+async fn fetch_cluster_component_state(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+) -> Option<String> {
+    let status = fetch_component_status(cluster, node).await;
+    state_for_cluster(status.as_ref(), key)
 }
 
 /// The address Calico/kubelet should use for `node`: its mesh IP when the mesh is configured
@@ -2268,7 +2331,7 @@ async fn converge_provisioning(
         if !is_bootstrap {
             continue;
         }
-        let component = fetch_component_state(cluster, &node.name).await;
+        let component = fetch_cluster_component_state(cluster, key, &node.name).await;
         if component.as_deref() == Some("active") {
             bootstrap_active = true;
             active_cp.insert(node.name.clone());
@@ -2302,7 +2365,7 @@ async fn converge_provisioning(
         if is_bootstrap {
             continue; // handled above
         }
-        let component = fetch_component_state(cluster, &node.name).await;
+        let component = fetch_cluster_component_state(cluster, key, &node.name).await;
         if component.as_deref() == Some("active") {
             starts.join_tokens.remove(&node.name); // joined — drop the cached token
             if role == K0sRole::Controller {
@@ -2485,7 +2548,7 @@ async fn degrade_stuck_cluster(
     // Control-plane quorum is unmet: the cluster genuinely cannot come up. Record why each non-active
     // node blocked convergence, stop its half-started unit (keep the role for a retry), and degrade.
     for node in cluster.k8s_cluster_nodes(key) {
-        let state = fetch_component_state(cluster, &node.name).await;
+        let state = fetch_cluster_component_state(cluster, key, &node.name).await;
         if state.as_deref() == Some("active") {
             clear_node_error(cluster, key, &node);
             continue;
@@ -3291,29 +3354,50 @@ fn spawn_apply_mesh(cluster: &ClusterManager, node: &str, mesh: &MeshMembership)
 }
 
 /// Per-node status with LIVE component_state fetched from each agent (for the ClusterStatus RPC).
+/// Probes the nodes one after another; a job cluster uses [`live_job_node_statuses`].
 pub async fn live_node_statuses(
     cluster: &ClusterManager,
     key: ClusterKey,
 ) -> Vec<ClusterNodeStatus> {
     let mut out = Vec::new();
     for n in cluster.k8s_cluster_nodes(key) {
-        let Some(role) = n.k0s_role else { continue };
-        // Report the agent's real (state, enabled) — not a hard-coded enabled=true.
-        let live = fetch_component_status(cluster, &n.name)
-            .await
-            .unwrap_or_else(|| ComponentStatus {
-                state: "unknown".to_string(),
-                ..Default::default()
-            });
-        out.push(ClusterNodeStatus {
-            node: n.name,
-            role: role_str(role),
-            component_state: live.state,
-            enabled: live.enabled,
-            reason: n.k0s_last_error.unwrap_or_default(),
-        });
+        let live = fetch_component_status(cluster, &n.name).await;
+        out.extend(status_row(n, key, live.as_ref()));
     }
     out
+}
+
+/// [`live_node_statuses`] for a job cluster, probing every node at once so the answer takes one
+/// `AGENT_TIMEOUT` however many agents are unreachable.
+pub async fn live_job_node_statuses(
+    cluster: &ClusterManager,
+    job: JobId,
+) -> Vec<ClusterNodeStatus> {
+    let key = ClusterKey::Job(job);
+    let nodes = cluster.k8s_cluster_nodes(key);
+    let refs: Vec<&spur_core::node::Node> = nodes.iter().collect();
+    let statuses = fetch_component_statuses(&refs).await;
+    nodes
+        .iter()
+        .filter_map(|n| status_row(n.clone(), key, statuses.get(&n.name)))
+        .collect()
+}
+
+/// One node's row, or none for a node without a role. The agent's real (state, enabled) is
+/// reported, not a hard-coded `enabled`; a node whose agent did not answer reads `unknown`.
+fn status_row(
+    node: spur_core::node::Node,
+    key: ClusterKey,
+    live: Option<&ComponentStatus>,
+) -> Option<ClusterNodeStatus> {
+    let role = node.k0s_role?;
+    Some(ClusterNodeStatus {
+        node: node.name,
+        role: role_str(role),
+        component_state: state_for_cluster(live, key).unwrap_or_else(|| "unknown".to_string()),
+        enabled: live.is_some_and(|l| l.enabled),
+        reason: node.k0s_last_error.unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -4396,6 +4480,7 @@ mod tests {
             enabled: state == "active",
             spurd_owned,
             kubernetes_node_name: String::new(),
+            cluster_job_id: 0,
         }
     }
 

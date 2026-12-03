@@ -1614,11 +1614,7 @@ impl ControllerService {
             return Err(cluster_not_found(job_id, name));
         }
         let record = job_cluster_record(&self.cluster, &job)?;
-        let nodes = crate::cluster_k8s::live_node_statuses(
-            &self.cluster,
-            crate::cluster_k8s::ClusterKey::Job(job.job_id),
-        )
-        .await;
+        let nodes = crate::cluster_k8s::live_job_node_statuses(&self.cluster, job.job_id).await;
         let control_plane_nodes = record.state.controllers();
         Ok(Response::new(ClusterStatusResponse {
             phase: crate::cluster_k8s::phase_str(record.state.phase),

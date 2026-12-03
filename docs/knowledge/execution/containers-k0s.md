@@ -190,6 +190,13 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   legacy cluster and the mesh push keep the plain `is_leader()` gate. A non-`Down` job cluster
   is skipped unless its job is `Running` or `Suspended` (`owner_job_is_alive`): between the job's
   end and the record going `Down` its nodes can already belong to another job.
+- **A job cluster counts a member's component only when its agent reports that job.** The agent's
+  component status carries the recorded owner (`ComponentStatus.cluster_job_id`, 0 = none);
+  `active_members` and `state_for_cluster` (used by `converge_provisioning`, the provisioning
+  timeout, the joined rule and `job_cluster_status`) read a component active for another owner or
+  none as `inactive`, so the member is sent a start and the agent's refusal becomes its start error.
+  `ClusterKey::Legacy` ignores the reported job. Join-token and kubeconfig requests carry
+  `ClusterKey::agent_job_id` (0 for legacy), which an agent refuses on a mismatch.
 - **Neither cluster claims the other's nodes.** Legacy role assignment skips
   every node a job cluster lists or already roles (`split_inventory`), and a
   job cluster with an empty member list assigns nothing (empty means whole
