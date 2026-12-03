@@ -112,10 +112,15 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 
 ## Testing
 
-- Cluster job tests drive `stop_job_with` / `commit_start` / `run_detached` / `adopt_untracked_job_unit` with closures and a temp state dir and
-  kubeconfig root, and build the agent with `with_host_double`; `K0sAgent::start`, `stop` and the
-  host probe reach systemctl without it, including a zero-id stop with nothing running.
-- `list_k8s_nodes_with` takes the unit lookup and the kubectl run as closures; tests never reach the `k0s` binary or systemd.
+- Cluster job tests drive `stop_job_with`, `commit_start`, `run_detached` and
+  `adopt_untracked_job_unit` with closures and a temp state dir and kubeconfig root, and build the
+  agent with `with_host_double`. The double makes `start` and `stop` fail at `host_guard`, answers
+  the live-unit probe, and makes `observe_units` (so `find_running_unit`) and `status` report no
+  unit (`host_probes_blocked`). Without it they reach systemctl, including a zero-id stop with
+  nothing running. The `k0s` binary calls (token, kubeconfig, drain, delete) are not covered.
+- `list_k8s_nodes_with` and `status_with` take the unit lookup as a closure (and the kubectl run
+  for the first); list and status skip adoption while the fence is held, so a test of that holds
+  `K0sAgent.fence`.
   `StepdSnapshot::at_gate` is the one definition of the gate's `QueryState` answer, shared by the
   gate and `awaiting_release`.
 - A test that can reach `release_stepd_tracking` places the socket at

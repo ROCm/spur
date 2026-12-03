@@ -286,11 +286,15 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   out of the download and `k0s reset`.
 - A job cluster's start runs detached from `admit_start` on (`run_detached`): the controller's
   connection going away must not cut it between the unit start and recording the tracked
-  component. The legacy start (job id 0) is not detached.
+  component. At most one detached start is in flight: a repeated start for the same job waits on
+  its outcome, a start for another job is refused like another owner, and the marker clears when
+  the task ends however it ends. The unit start (reconcile and probes) is bounded by
+  `UNIT_START_TIMEOUT`, so a hung `systemctl` cannot pin the fence; a unit that came up anyway is
+  adopted. The legacy start (job id 0) is neither detached nor bounded.
 - An untracked live spurd unit of the recorded job that is not stopped here is adopted by the
   heal tick, and by `ListK8sNodes`, `GetClusterComponentStatus` and `InstallK8sKubeconfig`
   (`adoption_wanted`); a missing or unparseable unit never drops the record there (only startup
-  adoption does).
+  adoption does). `ListK8sNodes` and status skip it while the fence is held.
 - "A component is present" means a tracked supervisor or a live spurd unit (`unit_is_live`):
   enabled, or in any active state other than `inactive`/`failed`. A disabled, stopped unit
   file (what `disable --now` leaves) is not live, a `systemctl` failure counts as live (fail

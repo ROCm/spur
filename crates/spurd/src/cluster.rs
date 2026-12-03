@@ -1162,6 +1162,21 @@ impl K0sNodeState {
 
 /// Upper bound on one `kubectl get nodes`. The request timeout inside it is shorter so kubectl
 /// reports its own failure first, and both stay under the controller's wait for this call.
+/// A job cluster's start holds the fence while it enables and starts the unit, and nothing can
+/// cancel it, so a hung `systemctl` must not pin the fence.
+const UNIT_START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `step` for at most `limit`; a timeout fails naming `what`.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    step: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(limit, step)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out after {}s trying to {what}", limit.as_secs()))?
+}
+
 const LIST_NODES_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A node registered in the cluster's API.
@@ -1308,11 +1323,15 @@ pub struct K0sAgent {
     /// Held across a stop's fence write and a start's final check plus unit start, so the two
     /// cannot interleave. Never held across a download or `k0s reset`.
     fence: Mutex<()>,
-    /// Test double: `Some(presence)` is the answer to the live-unit probe, and `host_guard`
-    /// makes `start` and `stop` fail before they reach systemd, `k0s` or `/etc`. Status and
-    /// adoption probes are read-only and not answered by it.
+    /// The one job cluster start in flight on this agent.
+    start_slot: std::sync::Mutex<Option<InFlightStart>>,
+    /// Test double: `Some(presence)` answers the live-unit probe, `host_guard` makes `start` and
+    /// `stop` fail before they reach systemd, `k0s` or `/etc`, and `host_probes_blocked` makes
+    /// `status` and the unit lookups (`observe_units`, so `find_running_unit`) report no unit.
     #[cfg(test)]
     host_double: Option<UnitPresence>,
+    #[cfg(test)]
+    blocked_host_probes: AtomicU64,
 }
 
 /// What `adopt_running_unit` found on the host.
@@ -1322,6 +1341,86 @@ enum AdoptOutcome {
     /// its recorded job still applies.
     OwnedUnitPresent,
     NoUnit,
+}
+
+/// How a start ended, in a form every caller waiting on it can receive.
+#[derive(Clone)]
+enum StartOutcome {
+    Started(String),
+    Refused(String),
+    Undetermined,
+    Failed(String),
+}
+
+impl StartOutcome {
+    fn from_result(result: anyhow::Result<String>) -> Self {
+        let err = match result {
+            Ok(state) => return Self::Started(state),
+            Err(err) => err,
+        };
+        if err.downcast_ref::<JobRefused>().is_some() {
+            return Self::Refused(err.to_string());
+        }
+        if err.downcast_ref::<UnitStateUndetermined>().is_some() {
+            return Self::Undetermined;
+        }
+        Self::Failed(format!("{err:#}"))
+    }
+
+    fn into_result(self) -> anyhow::Result<String> {
+        match self {
+            Self::Started(state) => Ok(state),
+            Self::Refused(message) => Err(JobRefused(message).into()),
+            Self::Undetermined => Err(UnitStateUndetermined.into()),
+            Self::Failed(message) => Err(anyhow::anyhow!(message)),
+        }
+    }
+}
+
+/// Receives the outcome of the start task. The sender is dropped without a value if the task
+/// panics, which the waiters report as an ended task.
+#[derive(Clone)]
+struct StartWatch(tokio::sync::watch::Receiver<Option<StartOutcome>>);
+
+impl StartWatch {
+    fn channel() -> (tokio::sync::watch::Sender<Option<StartOutcome>>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (tx, Self(rx))
+    }
+
+    async fn await_outcome(mut self) -> anyhow::Result<String> {
+        let ended = || anyhow::anyhow!("the cluster start task ended unexpectedly");
+        let outcome = self
+            .0
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| ended())?;
+        outcome.clone().ok_or_else(ended)?.into_result()
+    }
+}
+
+struct InFlightStart {
+    job: u32,
+    watch: StartWatch,
+}
+
+/// Clears the in-flight marker when the start task ends, including by panic.
+struct ClearInFlight(Arc<K0sAgent>);
+
+impl Drop for ClearInFlight {
+    fn drop(&mut self) {
+        *self
+            .0
+            .start_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+fn other_job_refusal(other: u32) -> JobRefused {
+    JobRefused(format!(
+        "this node's k0s component belongs to cluster job {other}"
+    ))
 }
 
 impl K0sAgent {
@@ -1342,8 +1441,11 @@ impl K0sAgent {
             ))),
             kubeconfig_root: PathBuf::from(spur_core::k8s_job::K8S_JOB_RUN_DIR),
             fence: Mutex::new(()),
+            start_slot: std::sync::Mutex::new(None),
             #[cfg(test)]
             host_double: None,
+            #[cfg(test)]
+            blocked_host_probes: AtomicU64::new(0),
         }
     }
 
@@ -1396,14 +1498,25 @@ impl K0sAgent {
     }
 
     /// Test builds only: with a host double installed, `start` and `stop` fail here before they
-    /// reach systemd, `k0s` or `/etc`, and the live-unit probe is answered by the double. Status
-    /// and adoption probes are read-only and not guarded.
+    /// reach systemd, `k0s` or `/etc`.
     fn host_guard(&self) -> anyhow::Result<()> {
         #[cfg(test)]
         if self.host_double.is_some() {
             anyhow::bail!("a test double is installed; refusing to reach the host");
         }
         Ok(())
+    }
+
+    /// True when a host double is installed: the read-only unit probes (`observe_units`,
+    /// `status`) then report nothing instead of asking systemd, and the count lets a test see
+    /// that a request path reached them.
+    fn host_probes_blocked(&self) -> bool {
+        #[cfg(test)]
+        if self.host_double.is_some() {
+            self.blocked_host_probes.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -1464,6 +1577,9 @@ impl K0sAgent {
 
     async fn observe_units(&self) -> Vec<UnitObservation> {
         let mut units = Vec::new();
+        if self.host_probes_blocked() {
+            return units;
+        }
         // Controller & Single share k0scontroller.service; the ExecStart disambiguates them.
         for role in [ClusterRole::Controller, ClusterRole::Worker] {
             let probe = self.probe_supervisor(role);
@@ -1534,7 +1650,9 @@ impl K0sAgent {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = AdoptOutcome>,
     {
-        let tracked = self.active.lock().await.is_some();
+        if self.active.lock().await.is_some() {
+            return;
+        }
         let jobs = self.jobs();
         let (recorded, stopped) = match (jobs.owner(), jobs.stopped()) {
             (Ok(recorded), Ok(stopped)) => (recorded, stopped),
@@ -1543,7 +1661,7 @@ impl K0sAgent {
                 return;
             }
         };
-        if !adoption_wanted(tracked, recorded, &stopped, asked) {
+        if !adoption_wanted(false, recorded, &stopped, asked) {
             return;
         }
         // A missing or unparseable unit is not stale here: only startup adoption drops a record.
@@ -1594,8 +1712,11 @@ impl K0sAgent {
                 .start_admitted(role, join_token, k0s_config, node_ip, 0)
                 .await;
         }
+        if let Some(joined) = self.in_flight_start(cluster_job_id)? {
+            return joined.await_outcome().await;
+        }
         self.admit_start(cluster_job_id).await?;
-        self.run_detached(move |agent| async move {
+        self.run_detached(cluster_job_id, move |agent| async move {
             agent
                 .start_admitted(role, join_token, k0s_config, node_ip, cluster_job_id)
                 .await
@@ -1603,18 +1724,57 @@ impl K0sAgent {
         .await
     }
 
-    /// Runs `work` as its own task and waits for it. Dropping the caller (the controller's
-    /// connection going away) leaves the task running to its end, so a unit started here is never
-    /// left untracked. The task ends when `work` does; the downloads inside it have timeouts.
-    async fn run_detached<T, F, Fut>(self: &Arc<Self>, work: F) -> anyhow::Result<T>
+    /// The start already in flight for `job`, to wait on instead of starting again. A start in
+    /// flight for another job refuses like any other owner does.
+    fn in_flight_start(&self, job: u32) -> anyhow::Result<Option<StartWatch>> {
+        let slot = self
+            .start_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            None => Ok(None),
+            Some(flight) if flight.job == job => Ok(Some(flight.watch.clone())),
+            Some(flight) => Err(other_job_refusal(flight.job).into()),
+        }
+    }
+
+    /// Runs `work` for `job` as its own task and waits for it, so the controller's connection
+    /// going away cannot leave a started unit untracked. One start is in flight at a time: a
+    /// second caller for the same job waits on the first one's outcome. The task ends when `work`
+    /// does, and its in-flight marker is cleared however it ends; `work` bounds its own unit
+    /// start (`UNIT_START_TIMEOUT`) and its downloads have timeouts.
+    async fn run_detached<F, Fut>(self: &Arc<Self>, job: u32, work: F) -> anyhow::Result<String>
     where
-        T: Send + 'static,
         F: FnOnce(Arc<Self>) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
     {
-        tokio::spawn(work(Arc::clone(self)))
-            .await
-            .context("the cluster start task ended unexpectedly")?
+        let watch = {
+            let mut slot = self
+                .start_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match slot.as_ref() {
+                Some(flight) if flight.job == job => flight.watch.clone(),
+                Some(flight) => return Err(other_job_refusal(flight.job).into()),
+                None => {
+                    let (tx, watch) = StartWatch::channel();
+                    *slot = Some(InFlightStart {
+                        job,
+                        watch: watch.clone(),
+                    });
+                    let agent = Arc::clone(self);
+                    let work = work(Arc::clone(self));
+                    tokio::spawn(async move {
+                        let cleared = ClearInFlight(agent);
+                        let outcome = StartOutcome::from_result(work.await);
+                        drop(cleared);
+                        let _ = tx.send(Some(outcome));
+                    });
+                    watch
+                }
+            }
+        };
+        watch.await_outcome().await
     }
 
     /// Everything a start does once it is admitted.
@@ -1694,8 +1854,12 @@ impl K0sAgent {
             }
         }
         let sup = ClusterSupervisor::new(cfg);
-        self.commit_start(cluster_job_id, &written, || {
-            self.bring_up(sup, did_install.then_some(start_began))
+        self.commit_start(cluster_job_id, &written, || async {
+            let up = self.bring_up(sup, did_install.then_some(start_began));
+            if cluster_job_id == 0 {
+                return up.await;
+            }
+            within(UNIT_START_TIMEOUT, "enable and start the k0s unit", up).await
         })
         .await
     }
@@ -2271,8 +2435,21 @@ impl K0sAgent {
     /// names so a restarted spurd (before/without adoption) still reports the truth instead of a
     /// false `inactive`; `spurd_owned` says whether that unit is one spurd wrote.
     pub async fn status(&self) -> ComponentStatus {
-        self.adopt_untracked_job_unit_for(None, || self.find_running_unit())
-            .await;
+        self.status_with(|| self.find_running_unit()).await
+    }
+
+    async fn status_with<F, Fut>(&self, find: F) -> ComponentStatus
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AdoptOutcome>,
+    {
+        self.adopt_untracked_job_unit_for(None, find).await;
+        if self.host_probes_blocked() {
+            return ComponentStatus {
+                state: "inactive".to_string(),
+                ..Default::default()
+            };
+        }
         // Snapshot out of the lock, then query systemctl OUTSIDE it (avoids serializing RPCs).
         let tracked = self.active.lock().await.clone();
         if let Some(sup) = tracked {
@@ -4020,7 +4197,7 @@ mod tests {
         let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut call = Box::pin(agent.run_detached(move |agent| async move {
+        let mut call = Box::pin(agent.run_detached(7, move |agent| async move {
             let _ = reached_tx.send(());
             let _ = go_rx.await;
             let tracked = agent.clone();
@@ -4105,6 +4282,185 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = job_agent(dir.path());
         agent.adopt_untracked_job_unit(None, live_unit).await;
+        assert!(agent.active.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_paths_never_probe_the_host_under_the_double() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        let (uid, gid) = own_ids();
+
+        agent.install_kubeconfig(7, uid, gid, "kc").await.unwrap();
+        let status = agent.status().await;
+        assert_eq!(status.state, "inactive");
+        assert!(status.role.is_empty());
+        let err = agent
+            .list_k8s_nodes(7)
+            .await
+            .expect_err("nothing is tracked and no unit is reported");
+        assert!(was_refused(&err), "{err:#}");
+        agent
+            .adopt_untracked_job_unit(None, || agent.find_running_unit())
+            .await;
+
+        assert!(agent.active.lock().await.is_none());
+        assert!(
+            agent.blocked_host_probes.load(Ordering::SeqCst) >= 4,
+            "each path reached the guard instead of the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_adopts_an_untracked_unit_of_the_recorded_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+
+        agent.status_with(live_unit).await;
+        assert!(agent.active.lock().await.is_some());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn adoption_is_skipped_while_the_fence_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        let ran = AtomicBool::new(false);
+        let run = || async {
+            ran.store(true, Ordering::SeqCst);
+            Ok(NODES_JSON.to_string())
+        };
+
+        let fence = agent.fence.lock().await;
+        agent.status_with(live_unit).await;
+        let err = agent
+            .list_k8s_nodes_with(7, live_unit, run)
+            .await
+            .expect_err("a start or stop holds the fence, so nothing is adopted");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(agent.active.lock().await.is_none());
+        drop(fence);
+
+        agent.list_k8s_nodes_with(7, live_unit, run).await.unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_joins_the_one_in_flight() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = Arc::new(job_agent(dir.path()));
+        let entered = Arc::new(AtomicU64::new(0));
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let counter = entered.clone();
+        let first = agent.run_detached(7, move |_| async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = reached_tx.send(());
+            let _ = go_rx.await;
+            Ok("active".to_string())
+        });
+        let counter = entered.clone();
+        let repeated = async {
+            let _ = reached_rx.await;
+            let joined = agent.run_detached(7, move |_| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok("never run".to_string())
+            });
+            let release = async {
+                tokio::task::yield_now().await;
+                let _ = go_tx.send(());
+            };
+            tokio::join!(joined, release).0
+        };
+        let (first, repeated) = tokio::join!(first, repeated);
+
+        assert_eq!(first.unwrap(), "active");
+        assert_eq!(repeated.unwrap(), "active");
+        assert_eq!(entered.load(Ordering::SeqCst), 1, "one start body ran");
+    }
+
+    #[tokio::test]
+    async fn a_start_for_another_job_is_refused_while_one_is_in_flight() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = Arc::new(job_agent(dir.path()));
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let first = agent.run_detached(7, move |_| async move {
+            let _ = reached_tx.send(());
+            let _ = go_rx.await;
+            Ok("active".to_string())
+        });
+        let other = async {
+            let _ = reached_rx.await;
+            let err = agent
+                .run_detached(8, |_| async { Ok("never run".to_string()) })
+                .await
+                .expect_err("job 7's start is in flight");
+            assert!(was_refused(&err), "{err:#}");
+            assert!(agent.in_flight_start(8).is_err());
+            let _ = go_tx.send(());
+        };
+        let (first, ()) = tokio::join!(first, other);
+        assert_eq!(first.unwrap(), "active");
+    }
+
+    #[tokio::test]
+    async fn the_in_flight_marker_is_cleared_when_the_start_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = Arc::new(job_agent(dir.path()));
+
+        let err = agent
+            .run_detached(7, |_| async { anyhow::bail!("no space left") })
+            .await
+            .expect_err("the start fails");
+        assert!(err.to_string().contains("no space left"), "{err:#}");
+        assert!(agent.in_flight_start(7).unwrap().is_none());
+
+        let err = agent
+            .run_detached(7, |_| async {
+                if true {
+                    panic!("start body panicked");
+                }
+                Ok(String::new())
+            })
+            .await
+            .expect_err("the start panics");
+        assert!(err.to_string().contains("ended unexpectedly"), "{err:#}");
+        assert!(agent.in_flight_start(7).unwrap().is_none());
+
+        let state = agent
+            .run_detached(7, |_| async { Ok("active".to_string()) })
+            .await
+            .unwrap();
+        assert_eq!(state, "active");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_unit_start_releases_the_fence() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+
+        let err = agent
+            .commit_start(7, &[], || {
+                within(
+                    UNIT_START_TIMEOUT,
+                    "enable and start the k0s unit",
+                    std::future::pending::<anyhow::Result<String>>(),
+                )
+            })
+            .await
+            .expect_err("the unit start never returns");
+        assert!(
+            err.to_string().contains("enable and start the k0s unit"),
+            "{err:#}"
+        );
+        assert!(agent.fence.try_lock().is_ok(), "the fence is free again");
         assert!(agent.active.lock().await.is_none());
     }
 }
