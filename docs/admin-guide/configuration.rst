@@ -405,7 +405,8 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - Where a batch script runs when its job does not say: ``"auto"`` (on the
        first allocated node when the script itself calls ``srun``, ``mpirun``, or
        ``mpiexec``, otherwise on every node), ``"batch-host"`` (on the first
-       allocated node only, as in Slurm), or ``"all-nodes"``. Users override it
+       allocated node only, as in Slurm), or ``"all-nodes"``. For a Kubernetes
+       cluster job ``"auto"`` means ``"batch-host"``. Users override it
        per job with ``sbatch --script-placement`` or ``SBATCH_SCRIPT_PLACEMENT``.
        Applied when a job is dispatched, so a reconfigure reaches every job that
        has not started yet. Batch jobs never run on Kubernetes operator nodes.

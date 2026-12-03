@@ -112,8 +112,10 @@ prints it as ``Reason=``.
 
 Your script runs once, on the first node of the job, which is the cluster's first
 control-plane node. The other nodes hold their share of the allocation while the
-cluster runs. To run the script on every node instead, submit with
-``--script-placement all-nodes``.
+cluster runs. An explicit ``--script-placement`` is honoured, so
+``--script-placement all-nodes`` runs the script on every node, and so is a
+``[controller] script_placement`` other than ``auto`` that the administrator
+configured.
 
 Your script's environment
 ~~~~~~~~~~~~~~~~~~~~~~~~~
