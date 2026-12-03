@@ -118,6 +118,7 @@ pub enum LaunchGate {
     Failed(String),
 }
 
+/// `start_errors`: each node's last recorded k0s start error, to say why a node did not join.
 /// `joined`: member nodes that have joined the cluster, which for a worker or single node means
 /// its Kubernetes node is Ready in the cluster's API, not only that its k0s component is active.
 pub fn launch_gate(
@@ -125,11 +126,12 @@ pub fn launch_gate(
     joined: &HashSet<String>,
     waited: Duration,
     timeout: Duration,
+    start_errors: &HashMap<String, String>,
 ) -> LaunchGate {
-    let missing: Vec<&str> = members
+    let missing: Vec<String> = members
         .iter()
         .filter(|node| !joined.contains(*node))
-        .map(String::as_str)
+        .map(|node| describe_missing(node, start_errors.get(node)))
         .collect();
     if missing.is_empty() {
         return LaunchGate::Ready;
@@ -142,6 +144,28 @@ pub fn launch_gate(
         waited.as_secs(),
         missing.join(", ")
     ))
+}
+
+/// Bound on a node's start error in the failure reason: the text comes from the agent's reply.
+const START_ERROR_REASON_MAX_CHARS: usize = 200;
+
+/// `node`, followed by the first line of its last start error, cut to `START_ERROR_REASON_MAX_CHARS`.
+fn describe_missing(node: &str, start_error: Option<&String>) -> String {
+    let Some(first_line) = start_error
+        .and_then(|error| error.lines().next())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    else {
+        return node.to_string();
+    };
+    if first_line.chars().count() <= START_ERROR_REASON_MAX_CHARS {
+        return format!("{node} ({first_line})");
+    }
+    let cut: String = first_line
+        .chars()
+        .take(START_ERROR_REASON_MAX_CHARS)
+        .collect();
+    format!("{node} ({cut}...)")
 }
 
 /// Why members that look up are still not part of the cluster, to append to the gate's failure.
@@ -453,7 +477,19 @@ async fn await_join(
     }
     let waited = waited_since_start(job, now);
     let report = ops.joined(record).await;
-    match launch_gate(&record.state.member_nodes, &report.joined, waited, timeout) {
+    let start_errors: HashMap<String, String> = record
+        .state
+        .member_nodes
+        .iter()
+        .filter_map(|name| Some((name.clone(), cluster.get_node(name)?.k0s_last_error?)))
+        .collect();
+    match launch_gate(
+        &record.state.member_nodes,
+        &report.joined,
+        waited,
+        timeout,
+        &start_errors,
+    ) {
         LaunchGate::Wait => {}
         LaunchGate::Failed(reason) => {
             let detail = join_detail(&report.not_ready, report.list_error.as_deref());
@@ -1023,11 +1059,23 @@ mod tests {
     fn launch_gate_waits_for_every_member() {
         let members = names(&["a", "b", "c"]);
         assert_eq!(
-            launch_gate(&members, &set(&["a", "b"]), MINUTE, 10 * MINUTE),
+            launch_gate(
+                &members,
+                &set(&["a", "b"]),
+                MINUTE,
+                10 * MINUTE,
+                &HashMap::new()
+            ),
             LaunchGate::Wait
         );
         assert_eq!(
-            launch_gate(&members, &set(&[]), Duration::ZERO, 10 * MINUTE),
+            launch_gate(
+                &members,
+                &set(&[]),
+                Duration::ZERO,
+                10 * MINUTE,
+                &HashMap::new()
+            ),
             LaunchGate::Wait
         );
     }
@@ -1036,7 +1084,13 @@ mod tests {
     fn launch_gate_is_ready_when_all_members_joined() {
         let members = names(&["a", "b"]);
         assert_eq!(
-            launch_gate(&members, &set(&["a", "b", "x"]), MINUTE, 10 * MINUTE),
+            launch_gate(
+                &members,
+                &set(&["a", "b", "x"]),
+                MINUTE,
+                10 * MINUTE,
+                &HashMap::new()
+            ),
             LaunchGate::Ready
         );
     }
@@ -1044,9 +1098,13 @@ mod tests {
     #[test]
     fn launch_gate_fails_after_timeout() {
         let members = names(&["a", "b", "c"]);
-        let LaunchGate::Failed(reason) =
-            launch_gate(&members, &set(&["a"]), 10 * MINUTE, 10 * MINUTE)
-        else {
+        let LaunchGate::Failed(reason) = launch_gate(
+            &members,
+            &set(&["a"]),
+            10 * MINUTE,
+            10 * MINUTE,
+            &HashMap::new(),
+        ) else {
             panic!("expected a failure");
         };
         assert!(
@@ -1055,6 +1113,59 @@ mod tests {
         );
         assert!(reason.contains("b, c"), "{reason}");
         assert!(!reason.contains("a,"), "{reason}");
+    }
+
+    fn failure_for(members: &[&str], errors: &[(&str, &str)]) -> String {
+        let errors: HashMap<String, String> = errors
+            .iter()
+            .map(|(n, e)| (n.to_string(), e.to_string()))
+            .collect();
+        match launch_gate(
+            &names(members),
+            &set(&[]),
+            10 * MINUTE,
+            10 * MINUTE,
+            &errors,
+        ) {
+            LaunchGate::Failed(reason) => reason,
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_failure_reason_carries_a_nodes_last_start_error() {
+        let reason = failure_for(
+            &["a", "b"],
+            &[(
+                "b",
+                "start failed: Permission denied (os error 13)\nsecond line",
+            )],
+        );
+        assert!(
+            reason.ends_with("a, b (start failed: Permission denied (os error 13))"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_long_start_error_is_truncated_in_the_failure_reason() {
+        let long = "x".repeat(5000);
+        let reason = failure_for(&["a"], &[("a", &long)]);
+        assert!(reason.len() < 600, "{}", reason.len());
+        assert!(reason.contains("a (xxx"), "{reason}");
+        assert!(reason.ends_with("...)"), "{reason}");
+    }
+
+    #[test]
+    fn nodes_without_a_recorded_error_are_listed_as_before() {
+        let reason = failure_for(&["a", "b", "c"], &[("c", "boom")]);
+        assert!(
+            reason.ends_with("nodes that did not join: a, b, c (boom)"),
+            "{reason}"
+        );
+        assert!(reason.contains("a, b, c"), "{reason}");
+        let plain = failure_for(&["a", "b"], &[]);
+        assert!(plain.ends_with("nodes that did not join: a, b"), "{plain}");
     }
 
     #[test]
@@ -1139,7 +1250,13 @@ mod tests {
     fn launch_gate_is_ready_even_after_the_timeout_when_all_joined() {
         let members = names(&["a"]);
         assert_eq!(
-            launch_gate(&members, &set(&["a"]), 20 * MINUTE, 10 * MINUTE),
+            launch_gate(
+                &members,
+                &set(&["a"]),
+                20 * MINUTE,
+                10 * MINUTE,
+                &HashMap::new()
+            ),
             LaunchGate::Ready
         );
     }
