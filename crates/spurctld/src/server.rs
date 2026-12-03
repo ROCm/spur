@@ -240,9 +240,6 @@ pub struct ControllerService {
     /// Default HA control-plane count (`[cluster] control_plane_replicas`) when `spur k8s up`
     /// requests neither `--replicas` nor an explicit node set.
     control_plane_replicas: u32,
-    /// Whether `main` started the k0s reconcile loop. Captured at startup, not read from the live
-    /// config: the loop is spawned once, and `scontrol reconfigure` can neither start nor stop it.
-    k0s_reconcile_running: bool,
     /// JWT signing key for node tokens, captured at startup. Deliberately NOT
     /// re-read on `scontrol reconfigure`: swapping it live would instantly fail
     /// verification of every outstanding node token (7-day TTL), silently
@@ -1412,7 +1409,7 @@ impl ControllerService {
 
     /// `up`, `down` and `add-nodes` only record intent; the reconcile loop is what acts on it.
     fn require_k0s_reconcile(&self, op: &str) -> Result<(), Status> {
-        if self.k0s_reconcile_running {
+        if self.cluster.cluster_loops_started() {
             return Ok(());
         }
         Err(Status::failed_precondition(format!(
@@ -5559,7 +5556,6 @@ pub fn build_service(
         rpc_stats,
         sched_stats,
         control_plane_replicas: startup_cluster.control_plane_replicas,
-        k0s_reconcile_running: startup_cluster.enabled,
         jwt_key,
         node_identity_key_configured,
         incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -7363,7 +7359,6 @@ pub(crate) mod test_support {
             rpc_stats: Arc::new(RpcStatsCollector::new()),
             sched_stats: Arc::new(SchedStatsCollector::new("sched/backfill")),
             control_plane_replicas: 1,
-            k0s_reconcile_running: false,
             jwt_key: String::new(),
             node_identity_key_configured: false,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -8386,7 +8381,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_allowed_for_operator() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service_with(&dir, cluster_jobs_config()).await;
+        let svc = test_service_with(&dir, k0s_test_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         svc.cluster
             .association_cache()
@@ -8403,7 +8398,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_allowed_for_cluster_admins_identity() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = cluster_jobs_config();
+        let mut config = k0s_test_config();
         config.auth.cluster_admins = vec!["erin".into()];
         let svc = test_service_with(&dir, config).await;
         register_plain_node(&svc, "n1", 6818).await;
@@ -8427,7 +8422,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cluster_job_starts_for_an_owner_admitted_by_credential() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service_with(&dir, cluster_jobs_config()).await;
+        let svc = test_service_with(&dir, k0s_test_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         let mut request = identity_request("carol", k8s_submit_spec("dev"));
         request.extensions_mut().insert(spur_core::auth::Identity {
@@ -8473,7 +8468,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_group_lookup_does_not_make_a_grant_unverifiable() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = cluster_jobs_config();
+        let mut config = k0s_test_config();
         // The user is unknown to the host, so the group lookup fails.
         config.auth.operator_groups = vec!["ops".into()];
         let svc = test_service_with(&dir, config).await;
@@ -8500,7 +8495,7 @@ mod tests {
         );
 
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service_with(&dir, cluster_jobs_config()).await;
+        let svc = test_service_with(&dir, k0s_test_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         svc.cluster
             .association_cache()
@@ -8517,7 +8512,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_without_identity_allowed_for_root_owner_only() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service_with(&dir, cluster_jobs_config()).await;
+        let svc = test_service_with(&dir, k0s_test_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         let request = |user: &str| {
             let mut spec = k8s_submit_spec("dev");
@@ -9889,12 +9884,6 @@ mod tests {
         .unwrap()
     }
 
-    fn cluster_jobs_config() -> spur_core::config::SlurmConfig {
-        let mut config = step_test_config();
-        config.cluster.enabled = true;
-        config
-    }
-
     async fn test_service(dir: &tempfile::TempDir) -> ControllerService {
         test_service_with(dir, step_test_config()).await
     }
@@ -9952,7 +9941,6 @@ mod tests {
         // key/mode pairing that the config it was built from would never produce.
         let jwt_key = resolve_startup_jwt_key(&cluster.config()).expect("resolve signing key");
         let node_identity_key_configured = cluster.config().auth.has_jwt_key();
-        let k0s_reconcile_running = cluster.config().cluster.enabled;
         ControllerService {
             cluster,
             raft: raft.clone(),
@@ -9961,7 +9949,6 @@ mod tests {
             rpc_stats: std::sync::Arc::new(RpcStatsCollector::new()),
             sched_stats: std::sync::Arc::new(SchedStatsCollector::new("backfill")),
             control_plane_replicas: 1,
-            k0s_reconcile_running,
             jwt_key,
             node_identity_key_configured,
             incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
@@ -12400,7 +12387,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fencing_a_cluster_job_ends_it() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let mut config = cluster_jobs_config();
+        let mut config = k0s_test_config();
         config.auth.jwt_key = Some("test-node-identity-key".into());
         let svc = test_service_with(&dir, config).await;
         let ordinary = running_job_owned_by(&svc, "alice").await;

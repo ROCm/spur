@@ -230,9 +230,9 @@ pub(crate) trait LifecycleOps: Send + Sync {
     async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()>;
     /// Let the held script go on every node.
     async fn start_script(&self, job: &Job) -> anyhow::Result<()>;
-    /// Commit the end of the running job as failed with `reason`. `false`: the job was no longer
-    /// running, so nothing was committed.
-    async fn fail(&self, job: &Job, reason: String) -> bool;
+    /// Commit the end of the running job as failed with `reason`. `Ok(false)`: the job was no
+    /// longer running, so nothing was committed.
+    async fn fail(&self, job: &Job, reason: String) -> anyhow::Result<bool>;
     /// Stop the held launch on the agents.
     async fn cancel_launch(&self, job: &Job);
 }
@@ -354,14 +354,18 @@ async fn await_join(
 /// The reason is committed before the agents are told, so a report of the cancelled launch cannot
 /// end the job first and leave it without the reason.
 async fn end_job(ops: &dyn LifecycleOps, job: &Job, reason: String) {
-    if !ops.fail(job, reason).await {
-        debug!(
+    match ops.fail(job, reason).await {
+        Ok(true) => ops.cancel_launch(job).await,
+        Ok(false) => debug!(
             job_id = job.job_id,
             "the job is no longer running; its launch is left alone"
-        );
-        return;
+        ),
+        Err(e) => warn!(
+            job_id = job.job_id,
+            error = %e,
+            "could not record why the cluster job failed; the launch is left alone until the next tick"
+        ),
     }
-    ops.cancel_launch(job).await;
 }
 
 fn waited_since_start(job: &Job, now: DateTime<Utc>) -> Duration {
@@ -385,12 +389,22 @@ async fn release(
     waited: Duration,
     timeout: Duration,
 ) {
-    if let Err(e) = hand_over(cluster, ops, job, record).await {
-        warn!(job_id = job.job_id, error = %e, "could not hand the cluster to the job; will retry");
-        if let Some(reason) = release_failure_verdict(waited, timeout, &e.to_string()) {
-            end_job(ops, job, reason).await;
+    match hand_over(cluster, ops, job, record).await {
+        Ok(HandOver::Released) => {}
+        Ok(HandOver::JobEnded) => {
+            debug!(
+                job_id = job.job_id,
+                "the job ended before its script was released"
+            );
+            return;
         }
-        return;
+        Err(e) => {
+            warn!(job_id = job.job_id, error = %e, "could not hand the cluster to the job; will retry");
+            if let Some(reason) = release_failure_verdict(waited, timeout, &e.to_string()) {
+                end_job(ops, job, reason).await;
+            }
+            return;
+        }
     }
     // Read again: the reconcile loop may have moved the phase while the release was under way.
     let Some(mut fresh) = cluster.k8s_job_cluster(job.job_id) else {
@@ -405,6 +419,11 @@ async fn release(
     }
 }
 
+enum HandOver {
+    Released,
+    JobEnded,
+}
+
 /// Installs the kubeconfig, then lets the script go unless the job or its cluster changed while
 /// the install ran: a script started against a dead cluster only fails later and slower.
 async fn hand_over(
@@ -412,22 +431,27 @@ async fn hand_over(
     ops: &dyn LifecycleOps,
     job: &Job,
     record: &K8sJobCluster,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HandOver> {
     ops.install_kubeconfig(job, record).await?;
     // An interactive allocation has no held script to let go.
     if job.srun_step_dispatch {
-        return Ok(());
+        return Ok(HandOver::Released);
     }
     let still_running = cluster
         .get_job(job.job_id)
         .is_some_and(|j| j.state == JobState::Running);
+    if !still_running {
+        return Ok(HandOver::JobEnded);
+    }
     let cluster_usable = cluster
         .k8s_job_cluster(job.job_id)
         .is_some_and(|r| !matches!(r.state.phase, K0sPhase::Down | K0sPhase::Degraded));
-    if !still_running || !cluster_usable {
-        anyhow::bail!("the job or its cluster changed while the kubeconfig was installed");
-    }
-    ops.start_script(job).await
+    anyhow::ensure!(
+        cluster_usable,
+        "the cluster went down or degraded while the kubeconfig was installed"
+    );
+    ops.start_script(job).await?;
+    Ok(HandOver::Released)
 }
 
 /// The real probes and actions: agent RPCs and the replicated job table.
@@ -531,14 +555,8 @@ impl LifecycleOps for LiveOps {
         Ok(())
     }
 
-    async fn fail(&self, job: &Job, reason: String) -> bool {
-        match self.cluster.fail_cluster_job(job.job_id, reason) {
-            Ok(committed) => committed,
-            Err(e) => {
-                error!(job_id = job.job_id, error = %e, "failed to end a cluster job whose cluster did not come up");
-                false
-            }
-        }
+    async fn fail(&self, job: &Job, reason: String) -> anyhow::Result<bool> {
+        Ok(self.cluster.fail_cluster_job(job.job_id, reason)?)
     }
 
     async fn cancel_launch(&self, job: &Job) {
@@ -654,9 +672,9 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        async fn fail(&self, _job: &Job, reason: String) -> bool {
+        async fn fail(&self, _job: &Job, reason: String) -> anyhow::Result<bool> {
             self.calls.lock().unwrap().push(format!("fail: {reason}"));
-            *self.fail_commits.lock().unwrap()
+            Ok(*self.fail_commits.lock().unwrap())
         }
 
         async fn cancel_launch(&self, _job: &Job) {
@@ -1054,14 +1072,14 @@ mod tests {
         use spur_core::wal::WalOperation;
         use tempfile::TempDir;
 
-        use crate::cluster::tests::{register_node, test_cluster, wait_for};
+        use crate::cluster::tests::{register_node, test_cluster_with_cluster_jobs, wait_for};
         use crate::raft::StateMachineApply;
 
         const TIMEOUT: Duration = Duration::from_secs(600);
 
         async fn cluster_with(nodes: &[&str]) -> (TempDir, Arc<ClusterManager>) {
             let dir = TempDir::new().unwrap();
-            let cm = test_cluster(&dir).await;
+            let cm = test_cluster_with_cluster_jobs(&dir).await;
             for name in nodes {
                 register_node(&cm, name, 4, 8000);
             }
@@ -1418,7 +1436,8 @@ mod tests {
             let live = LiveOps::new(cm.clone());
             let job = cm.get_job(id).unwrap();
             live.fail(&job, "Kubernetes cluster provisioning timed out".into())
-                .await;
+                .await
+                .expect("the job was running");
 
             wait_for("job failed", || {
                 cm.get_job(id).is_some_and(|j| j.state == JobState::Failed)

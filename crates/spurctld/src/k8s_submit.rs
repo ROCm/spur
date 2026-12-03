@@ -48,7 +48,7 @@ impl K8sSubmitDenied {
 
 /// Structural rules. `Ok(())` when `spec.k8s` is `None`.
 /// `name_owner` is the id of a job that has not ended and already uses this cluster name, if any.
-/// `cluster_enabled` is whether `[cluster] enabled` is set on this controller.
+/// `cluster_enabled` is whether this controller booted with the cluster loops running.
 pub fn k8s_submit_ruling(
     spec: &JobSpec,
     name_owner: Option<JobId>,

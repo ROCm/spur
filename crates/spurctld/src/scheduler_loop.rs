@@ -3725,9 +3725,9 @@ where
     F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
 {
     spec.k8s.as_ref()?;
-    // Checked here as well as at submit: a reload or a failover can leave a controller whose
-    // lifecycle loop is not running.
-    if !cluster.config().cluster.enabled {
+    // Checked here as well as at submit: a failover can leave a controller that booted without
+    // the lifecycle loop.
+    if !cluster.cluster_loops_started() {
         return Some(crate::k8s_submit::K8sStartRefusal::FeatureOff(
             crate::k8s_submit::FEATURE_OFF_MESSAGE.to_string(),
         ));
@@ -3793,7 +3793,7 @@ fn refuse_cluster_job_start(
         error!(job_id, error = %e, "failed to record why a cluster job was refused");
     }
     if let Err(e) = cluster.cancel_job_as_system(job_id) {
-        error!(job_id, error = %e, "failed to cancel a cluster job whose owner is no longer permitted");
+        error!(job_id, error = %e, reason = %detail, "failed to cancel a refused cluster job");
     }
 }
 
@@ -8582,10 +8582,7 @@ pub(crate) mod tests {
                 network: Default::default(),
                 logging: Default::default(),
                 kubernetes: Default::default(),
-                cluster: spur_core::config::ClusterConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
+                cluster: Default::default(),
                 notifications: Default::default(),
                 power: Default::default(),
                 federation: Default::default(),
@@ -11083,6 +11080,12 @@ pub(crate) mod tests {
             );
         }
 
+        fn cluster_jobs_config() -> SlurmConfig {
+            let mut config = test_config();
+            config.cluster.enabled = true;
+            config
+        }
+
         fn cluster_job_spec(name: &str, owner: &str) -> JobSpec {
             JobSpec {
                 user: owner.into(),
@@ -11106,7 +11109,7 @@ pub(crate) mod tests {
             use spur_core::job::JobState;
 
             let dir = TempDir::new().unwrap();
-            let mut config = test_config();
+            let mut config = cluster_jobs_config();
             config.auth.cluster_admins = vec!["erin".into()];
             let cm = test_cluster_with_config(&dir, config).await;
             let (addr, _) = spawn_mock_agent().await;
@@ -11142,7 +11145,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_cluster_job_starts_for_a_cached_operator() {
             let dir = TempDir::new().unwrap();
-            let cm = test_cluster(&dir).await;
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
             let (addr, _) = spawn_mock_agent().await;
             register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
             cm.association_cache()
@@ -11158,7 +11161,7 @@ pub(crate) mod tests {
             use spur_core::job::JobState;
 
             let dir = TempDir::new().unwrap();
-            let cm = test_cluster(&dir).await;
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
             let (addr, launches, starts) = spawn_mock_agent_counting_starts().await;
             register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
             cm.association_cache()
@@ -11217,7 +11220,7 @@ pub(crate) mod tests {
             use spur_core::job::{JobState, PendingReason};
 
             let dir = TempDir::new().unwrap();
-            let mut config = test_config();
+            let mut config = cluster_jobs_config();
             config.accounting.database_url = "postgres://unused".into();
             let cm = test_cluster_with_config(&dir, config).await;
             let (addr, launches) = spawn_mock_agent_capturing_launches().await;
@@ -11252,7 +11255,7 @@ pub(crate) mod tests {
             assert_eq!(prompt.await, Ok(vec!["ops".to_string()]));
 
             let dir = TempDir::new().unwrap();
-            let mut config = test_config();
+            let mut config = cluster_jobs_config();
             config.auth.operator_groups = vec!["ops".into()];
             let cm = test_cluster_with_config(&dir, config).await;
             let spec = cluster_job_spec("hung", "gina");
@@ -11268,7 +11271,7 @@ pub(crate) mod tests {
             use spur_core::job::{JobState, PendingReason};
 
             let dir = TempDir::new().unwrap();
-            let mut config = test_config();
+            let mut config = cluster_jobs_config();
             config.accounting.database_url = "postgres://unused".into();
             let cm = test_cluster_with_config(&dir, config).await;
             let (addr, _) = spawn_mock_agent().await;
@@ -11293,7 +11296,7 @@ pub(crate) mod tests {
             use crate::k8s_submit::K8sStartRefusal;
 
             let dir = TempDir::new().unwrap();
-            let mut config = test_config();
+            let mut config = cluster_jobs_config();
             config.auth.operator_groups = vec!["ops".into()];
             let cm = test_cluster_with_config(&dir, config).await;
             let spec = cluster_job_spec("grp", "gina");
@@ -11355,7 +11358,7 @@ pub(crate) mod tests {
             use crate::k8s_submit::K8sStartRefusal;
 
             let dir = TempDir::new().unwrap();
-            let mut config = test_config();
+            let mut config = cluster_jobs_config();
             config.auth.operator_groups = vec!["ops".into()];
             let cm = test_cluster_with_config(&dir, config).await;
             let spec = cluster_job_spec("hung", "gina");
@@ -11379,7 +11382,7 @@ pub(crate) mod tests {
             use spur_core::job::{JobState, PendingReason};
 
             let dir = TempDir::new().unwrap();
-            let cm = test_cluster(&dir).await;
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
             let (old, old_launches) = spawn_mock_agent_capturing_launches().await;
             let (current, _) = spawn_mock_agent_capturing_launches().await;
             register_node_with_capabilities(&cm, "n1", old, Vec::new());
