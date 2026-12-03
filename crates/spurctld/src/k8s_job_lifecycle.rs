@@ -70,6 +70,16 @@ pub(crate) fn node_api_host(cluster: &ClusterManager, node: &str) -> String {
         .unwrap_or_else(|| node.to_string())
 }
 
+/// The API host of a job cluster: its first control-plane node's, empty before one is chosen.
+pub(crate) fn cluster_api_host(cluster: &ClusterManager, record: &K8sJobCluster) -> String {
+    record
+        .state
+        .control_plane_nodes
+        .first()
+        .map(|name| node_api_host(cluster, name))
+        .unwrap_or_default()
+}
+
 /// Seconds the agent holds a launched script at its start gate; 0 keeps the agent's default.
 pub(crate) fn start_gate_timeout_for(spec: &JobSpec, provisioning_timeout_secs: u64) -> u32 {
     if spec.k8s.is_none() {
@@ -488,12 +498,7 @@ impl LiveOps {
     }
 
     fn control_plane_host(&self, record: &K8sJobCluster) -> String {
-        record
-            .state
-            .control_plane_nodes
-            .first()
-            .map(|name| node_api_host(&self.cluster, name))
-            .unwrap_or_default()
+        cluster_api_host(&self.cluster, record)
     }
 }
 

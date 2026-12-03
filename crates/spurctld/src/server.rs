@@ -1639,6 +1639,7 @@ impl ControllerService {
         req: &ClusterKubeconfigRequest,
         identity: Option<&spur_core::auth::Identity>,
         is_admin: bool,
+        audit: &Option<std::sync::Arc<crate::audit::AuditSlot>>,
     ) -> Result<Response<ClusterKubeconfigResponse>, Status> {
         if !req.user.is_empty() {
             return Err(Status::invalid_argument(
@@ -1646,14 +1647,37 @@ impl ControllerService {
             ));
         }
         let job = find_cluster_job(&self.cluster, req.job_id, &req.cluster_name)?;
-        authorize_job_kubeconfig(
-            &job.spec.user,
-            &req.caller,
+        annotate(
+            audit,
+            Annotation::new(
+                &job.spec.user,
+                txn::requested(&[
+                    ("job_id", Some(job.job_id.into())),
+                    (
+                        "cluster_name",
+                        (!req.cluster_name.is_empty()).then(|| req.cluster_name.clone().into()),
+                    ),
+                ]),
+            )
+            .asserted_actor(&req.caller),
+        );
+        if !self.caller_may_see_job(&job.spec.user, identity) {
+            return Err(cluster_not_found(req.job_id, &req.cluster_name));
+        }
+        authorize_job_kubeconfig(&JobKubeconfigAsk {
+            owner: &job.spec.user,
+            caller: &req.caller,
             is_admin,
-            identity.is_some(),
-            self.cluster.config().cluster.allow_admin_kubeconfig,
-        )?;
+            verified: identity.is_some(),
+            unverified_allowed: self.cluster.config().cluster.allow_admin_kubeconfig,
+        })?;
         let record = job_cluster_record(&self.cluster, &job)?;
+        if record.state.phase == spur_core::k0s::K0sPhase::Down {
+            return Err(Status::failed_precondition(format!(
+                "the cluster of job {} is being torn down",
+                job.job_id
+            )));
+        }
         let fetched = tokio::time::timeout(
             crate::k8s_job_lifecycle::KUBECONFIG_FETCH_TIMEOUT,
             crate::cluster_k8s::fetch_admin_kubeconfig(
@@ -1675,12 +1699,7 @@ impl ControllerService {
                 ));
             }
         };
-        let host = record
-            .state
-            .controllers()
-            .first()
-            .map(|node| crate::k8s_job_lifecycle::node_api_host(&self.cluster, node))
-            .unwrap_or_default();
+        let host = crate::k8s_job_lifecycle::cluster_api_host(&self.cluster, &record);
         Ok(Response::new(ClusterKubeconfigResponse {
             kubeconfig: crate::k8s_job_lifecycle::reachable_kubeconfig(&kubeconfig, &host),
         }))
@@ -5544,7 +5563,7 @@ impl SlurmController for ControllerService {
         let is_admin = self.k0s_caller_is_admin(__identity.as_ref(), &req.caller);
         if req.job_id != 0 || !req.cluster_name.is_empty() {
             return self
-                .job_cluster_kubeconfig(&req, __identity.as_ref(), is_admin)
+                .job_cluster_kubeconfig(&req, __identity.as_ref(), is_admin, &audit)
                 .await;
         }
 
@@ -7170,8 +7189,6 @@ fn annotate_nodes_with_reservations(
     }
 }
 
-/// Surface the future slot the scheduler is holding for a pending job, so
-/// `StartTime` answers "when" instead of staying N/A while the job waits.
 fn cluster_not_found(job_id: u32, name: &str) -> Status {
     if job_id != 0 {
         return Status::not_found(format!("job {job_id} has no kubernetes cluster"));
@@ -7208,23 +7225,26 @@ fn job_cluster_record(
     })
 }
 
-/// The kubeconfig is the cluster's admin credential: the owner (who has root on its nodes) or an
-/// Administrator. Without a verified identity the caller name is client-asserted, so, as for the
-/// legacy admin kubeconfig, it is served only when `allow_admin_kubeconfig` is on.
-fn authorize_job_kubeconfig(
-    owner: &str,
-    caller: &str,
+/// Named fields: these are security inputs, and three adjacent bools are easy to transpose.
+struct JobKubeconfigAsk<'a> {
+    owner: &'a str,
+    caller: &'a str,
     is_admin: bool,
     verified: bool,
     unverified_allowed: bool,
-) -> Result<(), Status> {
-    let entitled = is_admin || (!caller.is_empty() && caller == owner);
+}
+
+/// The kubeconfig is the cluster's admin credential: the owner (who has root on its nodes) or an
+/// Administrator. Without a verified identity the caller name is client-asserted, so, as for the
+/// legacy admin kubeconfig, it is served only when `allow_admin_kubeconfig` is on.
+fn authorize_job_kubeconfig(ask: &JobKubeconfigAsk) -> Result<(), Status> {
+    let entitled = ask.is_admin || (!ask.caller.is_empty() && ask.caller == ask.owner);
     if !entitled {
         return Err(Status::permission_denied(
             "the cluster's kubeconfig is available to the job's owner or a cluster admin",
         ));
     }
-    if !verified && !unverified_allowed {
+    if !ask.verified && !ask.unverified_allowed {
         return Err(Status::permission_denied(
             "serving a cluster's admin kubeconfig to a caller without a verified identity is \
              disabled ([cluster] allow_admin_kubeconfig = false)",
@@ -7242,19 +7262,19 @@ fn annotate_jobs_with_clusters(jobs: &mut [JobInfo], cm: &ClusterManager) {
         let Some(record) = cm.k8s_job_cluster(job.job_id) else {
             continue;
         };
-        let control_plane_nodes = record.state.controllers();
+        let host = crate::k8s_job_lifecycle::cluster_api_host(cm, &record);
         info.phase = crate::cluster_k8s::phase_str(record.state.phase);
-        info.api_endpoint = control_plane_nodes
-            .first()
-            .map(|node| {
-                let host = crate::k8s_job_lifecycle::node_api_host(cm, node);
-                crate::k8s_job_lifecycle::api_endpoint(&host)
-            })
-            .unwrap_or_default();
-        info.control_plane_nodes = control_plane_nodes;
+        info.api_endpoint = if host.is_empty() {
+            String::new()
+        } else {
+            crate::k8s_job_lifecycle::api_endpoint(&host)
+        };
+        info.control_plane_nodes = record.state.controllers();
     }
 }
 
+/// Surface the future slot the scheduler is holding for a pending job, so
+/// `StartTime` answers "when" instead of staying N/A while the job waits.
 fn annotate_jobs_with_planned_reservations(jobs: &mut [JobInfo], cluster: &ClusterManager) {
     if jobs.is_empty() {
         return;
@@ -19186,6 +19206,142 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_denied_by_name_for_other_user() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let request = as_caller(
+            Request::new(job_kubeconfig_request(0, "dev")),
+            "mallory",
+            false,
+        );
+        let err = svc.cluster_kubeconfig(request).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_a_job_cluster_without_a_record_is_denied_before_it_is_reported_missing()
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        let ask = |user: &'static str| {
+            let svc = &svc;
+            async move {
+                svc.cluster_kubeconfig(as_caller(
+                    Request::new(job_kubeconfig_request(5, "")),
+                    user,
+                    false,
+                ))
+                .await
+                .unwrap_err()
+            }
+        };
+        assert_eq!(ask("mallory").await.code(), Code::PermissionDenied);
+        assert_eq!(ask("alice").await.code(), Code::FailedPrecondition);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_a_hidden_job_cluster_is_not_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service_with(&dir, test_slurm_config_private(&["jobs"])).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("olga", "Operator");
+        let ask = |req: ClusterKubeconfigRequest, user: &'static str| {
+            let svc = &svc;
+            async move {
+                svc.cluster_kubeconfig(as_caller(Request::new(req), user, false))
+                    .await
+                    .unwrap_err()
+            }
+        };
+
+        let hidden_by_id = ask(job_kubeconfig_request(5, ""), "mallory").await;
+        let missing_by_id = ask(job_kubeconfig_request(99, ""), "mallory").await;
+        assert_eq!(hidden_by_id.code(), Code::NotFound);
+        assert_eq!(
+            hidden_by_id.message(),
+            missing_by_id.message().replace("99", "5")
+        );
+
+        let hidden_by_name = ask(job_kubeconfig_request(0, "dev"), "mallory").await;
+        let missing_by_name = ask(job_kubeconfig_request(0, "nope"), "mallory").await;
+        assert_eq!(hidden_by_name.code(), Code::NotFound);
+        assert_eq!(
+            hidden_by_name.message(),
+            missing_by_name.message().replace("nope", "dev")
+        );
+
+        // An Operator sees the job, so the refusal is the authorization one.
+        let operator = ask(job_kubeconfig_request(5, ""), "olga").await;
+        assert_eq!(operator.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forged_caller_field_does_not_grant_the_job_kubeconfig() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        for (job_id, name) in [(5, ""), (0, "dev")] {
+            let mut req = job_kubeconfig_request(job_id, name);
+            req.caller = "alice".into();
+            let err = svc
+                .cluster_kubeconfig(as_caller(Request::new(req), "mallory", false))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{job_id}/{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_a_cluster_being_torn_down_is_failed_precondition() {
+        use crate::raft::StateMachineApply;
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        svc.cluster
+            .apply_operation(&spur_core::wal::WalOperation::K8sJobClusterSet {
+                job_id: 5,
+                name: "dev".into(),
+                phase: spur_core::k0s::K0sPhase::Down,
+                control_plane_nodes: Vec::new(),
+                member_nodes: Vec::new(),
+                reset_requested: false,
+                script_released: false,
+            });
+        let err = svc
+            .cluster_kubeconfig(as_caller(
+                Request::new(job_kubeconfig_request(5, "")),
+                "alice",
+                false,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("torn down"),
+            "got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_cluster_kubeconfig_fetch_audits_the_resolved_job_and_owner() {
+        use std::sync::Arc;
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let slot = Arc::new(crate::audit::AuditSlot::default());
+        let mut request = as_caller(
+            Request::new(job_kubeconfig_request(0, "dev")),
+            "alice",
+            false,
+        );
+        request.extensions_mut().insert(slot.clone());
+        let _ = svc.cluster_kubeconfig(request).await;
+        let annotation = crate::audit::take_for_test(&slot).expect("annotated");
+        assert_eq!(annotation.target, "alice");
+        assert_eq!(annotation.details["job_id"], 5);
+        assert_eq!(annotation.details["cluster_name"], "dev");
+        assert!(!annotation.details.to_string().contains("apiVersion"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn kubeconfig_for_job_cluster_without_identity_needs_the_admin_kubeconfig_opt_in() {
         let (_dir, svc) = kubeconfig_service_with_job("alice").await;
         let mut req = job_kubeconfig_request(5, "");
@@ -19214,8 +19370,15 @@ mod tests {
 
     #[test]
     fn job_kubeconfig_authorization_takes_plain_inputs() {
-        let denied = |owner, caller, admin, verified, opt_in| {
-            authorize_job_kubeconfig(owner, caller, admin, verified, opt_in).is_err()
+        let denied = |owner, caller, is_admin, verified, unverified_allowed| {
+            authorize_job_kubeconfig(&JobKubeconfigAsk {
+                owner,
+                caller,
+                is_admin,
+                verified,
+                unverified_allowed,
+            })
+            .is_err()
         };
         assert!(!denied("alice", "alice", false, true, false));
         assert!(!denied("alice", "root", true, true, false));

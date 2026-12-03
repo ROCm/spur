@@ -114,7 +114,8 @@ The per-mode outcomes are in `docs/admin-guide/configuration.rst`
   no-auth deployments working and makes the check inert for anonymous callers.
 - **A job cluster's kubeconfig** (`ClusterKubeconfig` with `job_id`/`cluster_name`) is the cluster's
   admin credential: the job's owner or an Administrator (an Operator who is not the owner is denied), and
-  never a scoped one. Without a verified identity the caller name is client-asserted, so it is served only
+  never a scoped one. A caller who cannot see the job (`private_data` `jobs`) gets the same `NotFound`
+  as for a missing job, before any authorization, so existence is not revealed. Without a verified identity the caller name is client-asserted, so it is served only
   under `[cluster] allow_admin_kubeconfig`, as the legacy admin kubeconfig. `ClusterStatus` for a job
   cluster follows job visibility (`caller_may_see_job`) and answers `NotFound` to a hidden job. A bare
   request takes the legacy path unchanged.
