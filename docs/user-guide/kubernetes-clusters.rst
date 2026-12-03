@@ -18,8 +18,7 @@ Before you submit, you need:
   root (or is too old), the job stays pending with a reason that names the
   node, for as long as that holds, and it starts by itself once an
   administrator fixes the agent. The scheduler does not steer clear of such
-  nodes, so in a pool where some agents are not ready, exclude those nodes with
-  ``--exclude`` or choose the good ones with ``-w``.
+  nodes; see :ref:`k8s-job-admin` for how to keep a job off them.
 - ``kubectl``, to use the cluster. Your script runs on the job's nodes. To use the
   cluster from another machine, that machine must reach the control-plane node
   on port 6443.
@@ -72,8 +71,9 @@ no script from there, close standard input:
        Default 1. It cannot exceed the job's node count.
 
 A cluster job gets one node per task. If you give ``-n``/``--ntasks``, it must be
-at least the node count ``-N``; otherwise ``sbatch`` refuses the job and asks you
-to drop ``-n`` or raise it.
+at least the node count ``-N`` unless ``--ntasks-per-node`` is also given;
+otherwise ``sbatch`` and ``salloc`` refuse the job and ask you to drop ``-n`` or
+raise it.
 
 ``salloc`` accepts the same three options. ``--k8s-name`` and
 ``--k8s-control-plane`` without ``--k8s`` are errors.
@@ -268,7 +268,6 @@ A node returns to the pool only after k0s is stopped and its cluster data is
 removed; see :ref:`k8s-job-nodes-after`. ``sinfo`` can show a node ``idle``
 while its k0s is still being stopped. A job pinned to that node shows
 ``Reserved for Kubernetes cluster`` as its reason until the node returns.
-k0s's configuration files under ``/etc/k0s`` stay on the node after teardown.
 
 A cluster job is never requeued or suspended. ``scontrol requeue`` and
 ``scontrol suspend`` are refused. A preemption that would requeue or suspend
@@ -290,10 +289,9 @@ Limitations
 - k0s is the only distribution.
 - No command lists or deletes clusters. Use ``squeue`` to list cluster jobs and
   ``scancel`` to delete a cluster.
-- A node that still holds Kubernetes data from another cluster, for example
-  after ``spur k8s down`` without ``--reset``, cannot start a cluster job. The
-  job fails at the provisioning timeout unless an administrator cleans the node
-  first with ``spur k8s down --reset``.
+- A node that still holds Kubernetes data from another cluster cannot start a
+  cluster job, and the job fails at the provisioning timeout. An administrator
+  must clear the node; see :ref:`k8s-job-admin`.
 - ``spur k8s add-nodes`` and ``remove-nodes`` apply only to the ``spur k8s up``
   cluster.
 - A cluster job cannot be a job array or heterogeneous job, use a container

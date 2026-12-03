@@ -547,9 +547,10 @@ Prerequisites
 - Upgrade every controller before the first cluster job is submitted. An older
   controller cannot read the log entries a cluster job writes.
 - Every node of a cluster job must run a ``spurd`` that supports cluster jobs.
-  If a node's agent does not, the job stays pending with the reason ``the spurd
-  on <nodes> does not support Kubernetes cluster jobs: it must be a version that
-  supports them and run as root``, for as long as that holds. It is never held
+  If a node's agent does not, the job stays pending with the reason
+  ``JobLaunchFailure (the spurd on <nodes> does not support Kubernetes cluster
+  jobs: it must be a version that supports them and run as root)``, for as long
+  as that holds. It is never held
   and starts by itself once the agents are fixed. Upgrade those agents.
 - ``spurd`` must run as root on the job's nodes: k0s needs root, and the
   kubeconfig is installed owned by the job's user. A ``spurd`` that is not
@@ -559,16 +560,19 @@ Prerequisites
 - The scheduler does not avoid nodes whose agent cannot run cluster jobs. In a
   pool that mixes them with good nodes, tell users to exclude those nodes
   (``--exclude`` or ``-w``).
-- ``spurd``'s state directory (``state_dir``, default ``/var/spool/spur``) on a
-  node that hosts cluster jobs must survive reboots, so not a tmpfs: the record
-  of which job a node's k0s belongs to is kept under ``<state dir>/k8s-cluster/``.
+- ``spurd``'s state directory (``--state-dir``, falling back to ``[controller]
+  state_dir``, default ``/var/spool/spur``) on a node that hosts cluster jobs
+  must survive reboots, so not a tmpfs: the record of which job a node's k0s
+  belongs to is kept under ``<state dir>/k8s-cluster/``.
   If that record is damaged, the node refuses cluster jobs until you remove the
   file there.
 - A node must hold no Kubernetes data from another cluster. A cluster job is not
   started on a node left that way, for example by ``spur k8s down`` without
   ``--reset``; the node's start is refused and the job fails at the provisioning
-  timeout. Run ``spur k8s down --reset``, or remove the leftover cluster data,
-  on that node first.
+  timeout. On that node, as root, run ``k0s reset`` or remove ``/var/lib/k0s``.
+  A second ``spur k8s down --reset`` does not help, because it reaches only
+  nodes that still hold a role; run with ``--reset`` the first time to avoid
+  the situation.
 - Without verified identities, an owner can fetch a job cluster's kubeconfig
   with ``spur k8s kubeconfig`` only if ``[cluster] allow_admin_kubeconfig =
   true``. The ``KUBECONFIG`` inside the job works either way.
