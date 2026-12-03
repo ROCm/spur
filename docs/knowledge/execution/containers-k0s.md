@@ -246,7 +246,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - "A component is present" means a tracked supervisor or a live spurd unit (`unit_is_live`):
   enabled, or in any active state other than `inactive`/`failed`. A disabled, stopped unit
   file (what `disable --now` leaves) is not live, a `systemctl` failure counts as live (fail
-  closed), a host without `systemctl` has none. Adoption, stop and both start checks use it.
+  closed), a host without `systemctl` or not booted with systemd (`/run/systemd/system`) has
+  none. A failed probe is `UnitPresence::Undetermined`: a start or ownerless stop for a job then
+  fails retryably (`UnitStateUndetermined`, `Unavailable` on start) instead of claiming the
+  component is another job's. Adoption, stop and both start checks use it.
 - A stop for N is decided by `plan_stop` from the recorded job and whether a component is
   present. Another job recorded: refused. N recorded: stopped if present, and its record and
   kubeconfig are released either way. Nothing recorded: a present component is the
@@ -265,7 +268,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   list; with no recorded job it heals as before.
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
   or stop for a non-zero job fail with an error naming the file (no repair, no
-  `FailedPrecondition`); zero-id start and stop ignore an unreadable owner file. The
+  `FailedPrecondition`); zero-id start and stop ignore an unreadable owner file, but a zero-id
+  stop with a recorded owner fails before stopping when the stopped-job file is unreadable
+  (it must fence that job first). The
   kubeconfig root's existing directory and its parent must be owned by the agent's user and
   not group- or world-writable.
 - A recorded job is stale only when no live spurd unit exists (`adoption_plan`): a unit that is

@@ -11157,10 +11157,16 @@ impl SlurmAgent for AgentService {
             Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
                 Err(Status::failed_precondition(e.to_string()))
             }
+            Err(e)
+                if e.downcast_ref::<crate::cluster::UnitStateUndetermined>()
+                    .is_some() =>
+            {
+                Err(Status::unavailable(e.to_string()))
+            }
             Err(e) => Ok(Response::new(StartClusterComponentResponse {
                 started: false,
                 component_state: "failed".to_string(),
-                message: e.to_string(),
+                message: format!("{e:#}"),
             })),
         }
     }
@@ -11181,7 +11187,7 @@ impl SlurmAgent for AgentService {
             }
             Err(e) => Ok(Response::new(StopClusterComponentResponse {
                 stopped: false,
-                message: e.to_string(),
+                message: format!("{e:#}"),
             })),
         }
     }
@@ -21327,6 +21333,31 @@ mod tests {
             err.message().contains("already stopped"),
             "{}",
             err.message()
+        );
+    }
+
+    // The reply carries the whole error chain, so an unreadable record is named for the operator.
+    #[tokio::test]
+    async fn stop_cluster_component_reports_the_file_behind_an_unreadable_record() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+        let job_file = dir.path().join("k8s-cluster").join("job");
+        std::fs::create_dir_all(job_file.parent().expect("has a parent")).expect("record dir");
+        std::fs::write(&job_file, "seven").expect("damaged record");
+
+        let resp = svc
+            .stop_cluster_component(as_controller(StopClusterComponentRequest {
+                reset: false,
+                cluster_job_id: 8,
+            }))
+            .await
+            .expect("a failed stop is a reply, not a status")
+            .into_inner();
+        assert!(!resp.stopped);
+        assert!(
+            resp.message.contains(&job_file.display().to_string()),
+            "{}",
+            resp.message
         );
     }
 
