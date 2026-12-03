@@ -322,7 +322,7 @@ to be owned by the ``spurd`` user and not writable by group or others.
   Overlay writes and the work directory share one tmpfs.
 
 Container rootfs decisions are logged as ``retained container rootfs:
-<reason>``, ``retained locally owned container rootfs``, ``kept container
+<reason>``, ``retained locally owned directories``, ``kept container
 rootfs: <reason>``, ``queued orphan container rootfs for background deletion``,
 ``deleting orphan container rootfs``, ``deleted orphan container rootfs`` or
 ``failed to delete orphan container rootfs; will reconsider on next startup``. A
@@ -336,7 +336,7 @@ Directories kept because the activity inventory was uncertain, or the
 controller did not confirm them (per batch of 128 job ids), are logged with a
 count (``retained directories: <reason>``); directories left when the time runs out
 log ``retained remaining directories`` with the reason. Each path is logged at
-debug level. Directories still in use log ``retained locally owned job spool``
+debug level. Directories still in use log ``retained locally owned directories``
 or ``retained job spool: runtime session, cgroup or process still holds it``;
 removals log ``deleted orphan job spool``. The pass ends with ``startup job
 spool cleanup finished deleted=<n> retained=<n> errors=<n> queued_rootfs=<n>``,

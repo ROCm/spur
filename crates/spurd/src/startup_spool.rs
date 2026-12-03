@@ -1620,4 +1620,136 @@ mod tests {
         protect_holder(&path, &[], &holders, &mut inventory).unwrap();
         assert_eq!(inventory.namespaces, HashSet::from([expected]));
     }
+
+    #[tokio::test]
+    #[ignore = "requires unshare with user and mount namespaces"]
+    async fn orphan_rootfs_mounts_are_unmounted_before_deletion_and_kept_if_one_stays() {
+        const CHILD: &str = "SPUR_ROOTFS_MOUNT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!(
+                "{module}::orphan_rootfs_mounts_are_unmounted_before_deletion_and_kept_if_one_stays"
+            );
+            let output = std::process::Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "--propagation",
+                    "private",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--ignored", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "{output:?}"
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let containers = directory.path().join("containers");
+        let empty_proc = directory.path().join("proc");
+        for path in [&containers, &empty_proc] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let paths = ActivityPaths {
+            proc_root: "/proc".into(),
+            cgroup_root: PathBuf::new(),
+            runtime_root: PathBuf::new(),
+            cgroups_enabled: true,
+            supervisor_uid: nix::unistd::geteuid().as_raw(),
+            budget: STARTUP_CLEANUP_BUDGET,
+            container_root: Some(containers.clone()),
+            worker_gate: None,
+        };
+        // Mount teardown needs the kernel table, but unrelated host namespace pins are not fixtures.
+        let inventory = Inventory {
+            protected: HashSet::new(),
+            held: HashSet::new(),
+            namespaces: HashSet::new(),
+            unlisted_mounts: HashSet::new(),
+        };
+        let mut layers = Vec::new();
+        for name in ["job_1", "job_2"] {
+            let base = containers.join(name);
+            for layer in ["lower", "upper", "merged"] {
+                fs::create_dir_all(base.join(layer)).unwrap();
+                nix::mount::mount(
+                    Some("tmpfs"),
+                    &base.join(layer),
+                    Some("tmpfs"),
+                    nix::mount::MsFlags::empty(),
+                    None::<&str>,
+                )
+                .unwrap();
+                fs::write(base.join(layer).join("data"), layer).unwrap();
+            }
+            crate::rootfs_owner::record(
+                &fs::File::open(&containers).unwrap(),
+                std::ffi::OsStr::new(name),
+                crate::rootfs_owner::Kind::Automatic,
+                &fs::metadata(&base).unwrap(),
+            )
+            .unwrap();
+            layers.push(base);
+        }
+        let mounted_base = containers.join("job_3");
+        fs::create_dir_all(mounted_base.join("underneath")).unwrap();
+        crate::rootfs_owner::record(
+            &fs::File::open(&containers).unwrap(),
+            std::ffi::OsStr::new("job_3"),
+            crate::rootfs_owner::Kind::Automatic,
+            &fs::metadata(&mounted_base).unwrap(),
+        )
+        .unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &mounted_base,
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        fs::write(mounted_base.join("on-the-mount"), "layer").unwrap();
+        let _busy = fs::File::open(layers[1].join("upper/data")).unwrap();
+        let (candidates, leftovers) = discover(vec![(containers, SpoolKind::Rootfs)]);
+        assert!(leftovers.is_empty());
+        let mut summary = clean_inactive(
+            candidates,
+            &paths,
+            &inventory,
+            Instant::now() + STARTUP_CLEANUP_BUDGET,
+        );
+        assert_eq!(summary.pending_rootfs.len(), 2, "{summary:?}");
+        assert_eq!(summary.retained, 1);
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!mounts.contains(layers[0].to_str().unwrap()));
+        assert!(mounts.contains(layers[1].join("upper").to_str().unwrap()));
+        let retired: Vec<_> = summary
+            .pending_rootfs
+            .iter()
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        for pending in &mut summary.pending_rootfs {
+            pending.1 = Arc::new(ActivityPaths {
+                proc_root: empty_proc.clone(),
+                ..paths.clone()
+            });
+        }
+        delete_pending_rootfs(summary.pending_rootfs, Arc::new(AtomicBool::new(false))).await;
+        assert!(retired.iter().all(|path| !path.exists()));
+        assert!(!layers[0].exists());
+        assert!(
+            !mounted_base.exists(),
+            "a base that was itself a mount point is removed too"
+        );
+        assert!(layers[1].join("upper/data").is_file());
+    }
 }
