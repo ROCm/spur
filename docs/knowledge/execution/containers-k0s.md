@@ -172,9 +172,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   `Down`, and `script_released` never returns to false and never changes once
   `Down`, so the loop's read-modify-write of the phase cannot undo them. A
   `Down` tick aborts in-flight starts, since one landing after the stop would
-  leave k0s on a freed node, and does not remove the record that tick. The record is removed once no node holds a role
-  and no stop or start is in flight. `remove_node` refuses a node a job cluster
-  holds, because the systemd-owned k0s outlives the node record.
+  leave k0s on a freed node, and does not remove the record that tick. The
+  record is removed once no node holds a role and no stop or start is in
+  flight. `remove_node` refuses a node a job cluster holds, because the
+  systemd-owned k0s outlives the node record.
 - **Neither cluster claims the other's nodes.** Legacy role assignment skips
   every node a job cluster lists or already roles (`split_inventory`), and a
   job cluster with an empty member list assigns nothing (empty means whole

@@ -3683,6 +3683,19 @@ fn refuse_run_placement(
     }
 }
 
+/// Assignments are handled one after another, so a hung directory lookup would stall every job's
+/// start; past this bound the owner's groups count as unreadable and the job waits.
+const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn group_lookup_within<F>(bound: Duration, lookup: F) -> Result<Vec<String>, String>
+where
+    F: std::future::Future<Output = Result<Vec<String>, String>>,
+{
+    tokio::time::timeout(bound, lookup)
+        .await
+        .unwrap_or_else(|_| Err("the group lookup did not answer in time".to_string()))
+}
+
 /// Re-checked at start: the owner's permission may have been revoked since submit, and an agent
 /// that cannot run a cluster job must not be charged for one.
 pub(crate) async fn cluster_job_start_refusal<F>(
@@ -3698,9 +3711,12 @@ where
     let groups = if crate::k8s_submit::owner_groups_wanted(&cluster.config().auth) {
         let user = spec.user.clone();
         // An NSS lookup can block on the network; keep it off the scheduler's runtime threads.
-        tokio::task::spawn_blocking(move || lookup_groups(user))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()))
+        let lookup = async {
+            tokio::task::spawn_blocking(move || lookup_groups(user))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        };
+        group_lookup_within(OWNER_GROUP_LOOKUP_TIMEOUT, lookup).await
     } else {
         Ok(Vec::new())
     };
@@ -3708,8 +3724,24 @@ where
     crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence)
 }
 
-/// An owner who may no longer run a cluster job ends the job. An old agent or a permission that
-/// cannot be read yet only delays it, the way an agent without script placement does.
+/// Waits for a source that is not readable yet. It never spends the requeue budget, so the job
+/// resumes on its own once the source answers instead of parking at `max_batch_requeue`.
+fn defer_job_without_spending_requeues(
+    cluster: &ClusterManager,
+    job: &spur_core::job::Job,
+    detail: String,
+) {
+    let job_id = job.job_id;
+    warn!(job_id, "{detail}");
+    let _ = cluster.set_job_launch_failure_detail(job_id, detail);
+    let run_attempt = job.run_attempt.saturating_add(1);
+    if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(job_id, run_attempt, true) {
+        error!(job_id, error = %e, "failed to defer a job whose owner could not be checked");
+    }
+}
+
+/// An owner who may no longer run a cluster job ends the job. An old agent only delays it, the
+/// way an agent without script placement does.
 fn refuse_cluster_job_start(
     cluster: &ClusterManager,
     job: &spur_core::job::Job,
@@ -3719,7 +3751,10 @@ fn refuse_cluster_job_start(
 
     let job_id = job.job_id;
     let detail = match refusal {
-        K8sStartRefusal::AgentsTooOld(detail) | K8sStartRefusal::OwnerUndetermined(detail) => {
+        K8sStartRefusal::OwnerUndetermined(detail) => {
+            return defer_job_without_spending_requeues(cluster, job, detail);
+        }
+        K8sStartRefusal::AgentsTooOld(detail) => {
             return refuse_run_placement(
                 cluster,
                 job,
@@ -11206,6 +11241,53 @@ pub(crate) mod tests {
                 job.state_reason()
             );
             assert!(launches.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_group_lookup_that_does_not_answer_is_undetermined() {
+            use crate::k8s_submit::K8sStartRefusal;
+
+            let answer = group_lookup_within(Duration::ZERO, std::future::pending()).await;
+            assert!(answer.is_err());
+            let prompt =
+                group_lookup_within(Duration::from_secs(5), async { Ok(vec!["ops".into()]) });
+            assert_eq!(prompt.await, Ok(vec!["ops".to_string()]));
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let spec = cluster_job_spec("hung", "gina");
+            let lookup = |_user: String| Err("the group lookup did not answer in time".to_string());
+            assert!(matches!(
+                cluster_job_start_refusal(&cm, &spec, &[], lookup).await,
+                Some(K8sStartRefusal::OwnerUndetermined(_))
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_undetermined_owner_never_spends_the_requeue_budget() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.accounting.database_url = "postgres://unused".into();
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("patient", "olga"));
+            let refusals = crate::cluster::MAX_SPARED_DISPATCHES + 4;
+            for attempt in 1..=refusals {
+                assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                wait_for("deferral recorded", || {
+                    cm.get_job(id).is_some_and(|j| j.run_attempt >= attempt)
+                });
+            }
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.requeue_count, 0);
+            assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

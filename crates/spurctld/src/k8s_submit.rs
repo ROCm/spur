@@ -117,9 +117,25 @@ pub fn owner_evidence(
     groups: Result<Vec<String>, String>,
 ) -> OwnerEvidence {
     let identity = Identity::posix(spec.user.clone(), spec.uid, spec.gid, false);
+    evidence_for(
+        &identity,
+        auth,
+        accounting_level,
+        accounting_readable,
+        groups,
+    )
+}
+
+fn evidence_for(
+    identity: &Identity,
+    auth: &AuthConfig,
+    accounting_level: Option<&str>,
+    accounting_readable: bool,
+    groups: Result<Vec<String>, String>,
+) -> OwnerEvidence {
     let groups_read = groups.is_ok();
     let role = resolve_role(
-        &identity,
+        identity,
         auth,
         accounting_level,
         accounting_readable,
@@ -153,15 +169,72 @@ pub fn read_owner_evidence(
     )
 }
 
-/// Whether the owner's permission rests on something the start cannot re-read, which is the case
-/// when the sources the controller can read would not have granted it on their own.
-pub fn submit_grant_unverifiable(
-    cluster: &crate::cluster::ClusterManager,
-    spec: &JobSpec,
-    groups: Result<Vec<String>, String>,
-) -> bool {
-    let evidence = read_owner_evidence(cluster, spec, groups);
-    k8s_start_grant(&spec.user, evidence, false) != StartGrant::Permitted
+/// Everything the submit gate reads, gathered once so the verdict and the recorded flag cannot
+/// come from two different reads.
+pub struct SubmitInputs<'a> {
+    pub caller: Option<&'a Identity>,
+    pub owner: &'a str,
+    /// Accounting says the owner is an Operator or Administrator.
+    pub owner_operates: bool,
+    /// The caller's accounting level; `None` when unset or not loaded.
+    pub accounting_level: Option<String>,
+    pub accounting_readable: bool,
+    /// The caller's NSS groups; an `Err` is read as no groups, as the role resolver does.
+    pub groups: Result<Vec<String>, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitGrant {
+    pub permitted: bool,
+    /// The grant rests on the caller's credential alone, which a start cannot re-read.
+    pub unverifiable: bool,
+}
+
+/// The submit verdict plus whether the grant is unverifiable. The flag needs positive evidence:
+/// the credential granted the caller and every source a start can read was read and says no.
+/// An unreadable source never sets it, since that would make a revocable grant permanent.
+pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGrant {
+    let SubmitInputs {
+        caller,
+        owner,
+        owner_operates,
+        accounting_level,
+        accounting_readable,
+        groups,
+    } = inputs;
+    let Some(caller) = caller else {
+        return SubmitGrant {
+            permitted: k8s_submit_permitted(None, false, owner, owner_operates),
+            unverifiable: false,
+        };
+    };
+    let level = accounting_level.as_deref();
+    let role = resolve_role(
+        caller,
+        auth,
+        level,
+        accounting_readable,
+        &groups.clone().unwrap_or_default(),
+        false,
+    );
+    let permitted = k8s_submit_permitted(
+        Some(&caller.user),
+        role.operates_jobs(),
+        owner,
+        owner_operates,
+    );
+    let credential_granted = caller.is_admin
+        || (auth.allow_uid_zero_administrator && caller.uid == 0 && caller.trusted_unix);
+    let rebuildable = Identity::posix(caller.user.clone(), caller.uid, caller.gid, false);
+    let evidence = evidence_for(&rebuildable, auth, level, accounting_readable, groups);
+    let unverifiable = permitted
+        && caller.user == owner
+        && credential_granted
+        && k8s_start_grant(owner, evidence, false) == StartGrant::Refused;
+    SubmitGrant {
+        permitted,
+        unverifiable,
+    }
 }
 
 /// The start-time decision: the check exists to catch a revoked owner, so a grant that came from
@@ -328,6 +401,156 @@ mod tests {
             k8s_start_grant("alice", UNREAD, true),
             StartGrant::Permitted
         );
+    }
+
+    fn caller(user: &str, is_admin: bool) -> Identity {
+        Identity {
+            user: user.into(),
+            uid: 1000,
+            gid: 1000,
+            is_admin,
+            trusted_unix: true,
+        }
+    }
+
+    fn submit_inputs<'a>(
+        caller: &'a Identity,
+        level: Option<&str>,
+        readable: bool,
+        groups: Result<Vec<String>, String>,
+    ) -> SubmitInputs<'a> {
+        SubmitInputs {
+            caller: Some(caller),
+            owner: &caller.user,
+            owner_operates: level.is_some_and(|l| l == "Operator"),
+            accounting_level: level.map(str::to_string),
+            accounting_readable: readable,
+            groups,
+        }
+    }
+
+    fn grant_auth() -> AuthConfig {
+        AuthConfig {
+            cluster_admins: vec!["erin".into()],
+            operator_groups: vec!["ops".into()],
+            ..Default::default()
+        }
+    }
+
+    const GRANTED: SubmitGrant = SubmitGrant {
+        permitted: true,
+        unverifiable: false,
+    };
+
+    #[test]
+    fn submit_grant_from_a_rebuildable_source_is_not_flagged() {
+        let auth = grant_auth();
+        let alice = caller("alice", false);
+        let by_accounting = submit_inputs(&alice, Some("Operator"), true, groups(&[]));
+        assert_eq!(k8s_submit_grant(&auth, by_accounting), GRANTED);
+        let by_group = submit_inputs(&alice, None, true, groups(&["ops"]));
+        assert_eq!(k8s_submit_grant(&auth, by_group), GRANTED);
+        let erin = caller("erin", false);
+        let listed = submit_inputs(&erin, None, true, groups(&[]));
+        assert_eq!(k8s_submit_grant(&auth, listed), GRANTED);
+    }
+
+    #[test]
+    fn submit_grant_by_credential_alone_is_flagged_when_everything_was_read() {
+        let auth = grant_auth();
+        let carol = caller("carol", true);
+        let inputs = submit_inputs(&carol, Some("None"), true, groups(&["users"]));
+        assert_eq!(
+            k8s_submit_grant(&auth, inputs),
+            SubmitGrant {
+                permitted: true,
+                unverifiable: true
+            }
+        );
+    }
+
+    #[test]
+    fn submit_grant_by_native_uid_zero_is_flagged() {
+        let auth = AuthConfig {
+            allow_uid_zero_administrator: true,
+            ..Default::default()
+        };
+        let mut zero = caller("zed", false);
+        zero.uid = 0;
+        let inputs = submit_inputs(&zero, None, true, groups(&[]));
+        assert!(k8s_submit_grant(&auth, inputs).unverifiable);
+    }
+
+    #[test]
+    fn submit_grant_by_credential_and_a_group_is_not_flagged() {
+        let auth = grant_auth();
+        let carol = caller("carol", true);
+        let inputs = submit_inputs(&carol, None, true, groups(&["ops"]));
+        assert_eq!(k8s_submit_grant(&auth, inputs), GRANTED);
+    }
+
+    #[test]
+    fn submit_grant_with_a_failed_group_lookup_is_never_flagged() {
+        let auth = grant_auth();
+        let alice = caller("alice", false);
+        let by_accounting = submit_inputs(&alice, Some("Operator"), true, Err("nss".into()));
+        assert_eq!(k8s_submit_grant(&auth, by_accounting), GRANTED);
+        let nothing = submit_inputs(&alice, None, true, Err("nss".into()));
+        assert!(!k8s_submit_grant(&auth, nothing).permitted);
+
+        let carol = caller("carol", true);
+        let credential = submit_inputs(&carol, None, true, Err("nss".into()));
+        let grant = k8s_submit_grant(&auth, credential);
+        assert!(grant.permitted && !grant.unverifiable);
+    }
+
+    #[test]
+    fn submit_grant_by_credential_during_a_cold_cache_is_not_flagged() {
+        let auth = grant_auth();
+        let carol = caller("carol", true);
+        let inputs = submit_inputs(&carol, None, false, groups(&[]));
+        let grant = k8s_submit_grant(&auth, inputs);
+        assert!(grant.permitted && !grant.unverifiable);
+    }
+
+    #[test]
+    fn submit_grant_is_denied_when_nothing_grants_the_caller() {
+        let auth = grant_auth();
+        let alice = caller("alice", false);
+        let inputs = submit_inputs(&alice, Some("None"), true, groups(&["users"]));
+        assert_eq!(
+            k8s_submit_grant(&auth, inputs),
+            SubmitGrant {
+                permitted: false,
+                unverifiable: false
+            }
+        );
+    }
+
+    #[test]
+    fn submit_grant_without_a_caller_follows_the_owner_rule() {
+        let auth = grant_auth();
+        let inputs = |owner: &'static str, owner_operates| SubmitInputs {
+            caller: None,
+            owner,
+            owner_operates,
+            accounting_level: None,
+            accounting_readable: true,
+            groups: Ok(Vec::new()),
+        };
+        assert!(k8s_submit_grant(&auth, inputs("root", false)).permitted);
+        assert!(k8s_submit_grant(&auth, inputs("bob", true)).permitted);
+        assert!(!k8s_submit_grant(&auth, inputs("bob", false)).permitted);
+    }
+
+    #[test]
+    fn submit_grant_for_another_owner_is_not_flagged() {
+        let auth = grant_auth();
+        let carol = caller("carol", true);
+        let mut inputs = submit_inputs(&carol, None, true, groups(&[]));
+        inputs.owner = "olga";
+        inputs.owner_operates = true;
+        assert_eq!(k8s_submit_grant(&auth, inputs), GRANTED);
     }
 
     #[test]
