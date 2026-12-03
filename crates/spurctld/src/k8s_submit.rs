@@ -4,6 +4,7 @@
 //! Submit-time rules for Kubernetes cluster jobs (`JobSpec.k8s`).
 
 use spur_core::job::{JobId, JobSpec};
+use spur_core::node::{Node, CAP_K8S_JOB_CLUSTER};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum K8sSubmitDenied {
@@ -80,6 +81,54 @@ pub fn k8s_submit_permitted(
     }
 }
 
+/// Whether `owner` may still run a cluster job when it starts, by user name: the submit gate
+/// was checked at submit time, and an operator level or admin listing can be revoked since.
+pub fn k8s_start_permitted(owner: &str, owner_operates: bool, cluster_admins: &[String]) -> bool {
+    owner_operates || owner == "root" || cluster_admins.iter().any(|admin| admin == owner)
+}
+
+/// Why a cluster job cannot start on its placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum K8sStartRefusal {
+    /// The owner may no longer run a cluster job; the job ends.
+    OwnerNotPermitted(String),
+    /// Some agent is too old to run a cluster job; retry once it is upgraded.
+    AgentsTooOld(String),
+}
+
+/// Names of the nodes whose agent does not advertise `CAP_K8S_JOB_CLUSTER`.
+fn nodes_without_cluster_capability(nodes: &[Node]) -> Vec<&str> {
+    nodes
+        .iter()
+        .filter(|node| !node.supports(CAP_K8S_JOB_CLUSTER))
+        .map(|node| node.name.as_str())
+        .collect()
+}
+
+/// The refusal that stops a cluster job from starting on `nodes`, if any. `None` for any other job.
+pub fn k8s_start_refusal(
+    spec: &JobSpec,
+    nodes: &[Node],
+    owner_operates: bool,
+    cluster_admins: &[String],
+) -> Option<K8sStartRefusal> {
+    spec.k8s.as_ref()?;
+    if !k8s_start_permitted(&spec.user, owner_operates, cluster_admins) {
+        return Some(K8sStartRefusal::OwnerNotPermitted(format!(
+            "{} is no longer permitted to run a Kubernetes cluster job",
+            spec.user
+        )));
+    }
+    let outdated = nodes_without_cluster_capability(nodes);
+    if outdated.is_empty() {
+        return None;
+    }
+    Some(K8sStartRefusal::AgentsTooOld(format!(
+        "a Kubernetes cluster job needs a newer spurd on {}",
+        outdated.join(",")
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +149,74 @@ mod tests {
             k8s: k8s("dev", 1),
             ..Default::default()
         }
+    }
+
+    fn node_with(name: &str, capabilities: &[&str]) -> Node {
+        let mut node = Node::new(name.into(), Default::default());
+        node.capabilities = capabilities.iter().map(|c| c.to_string()).collect();
+        node
+    }
+
+    #[test]
+    fn k8s_start_permitted_for_an_operator_root_or_a_listed_admin() {
+        let admins = vec!["erin".to_string()];
+        assert!(k8s_start_permitted("alice", true, &admins));
+        assert!(k8s_start_permitted("root", false, &admins));
+        assert!(k8s_start_permitted("erin", false, &admins));
+    }
+
+    #[test]
+    fn k8s_start_permitted_refuses_anyone_else() {
+        let admins = vec!["erin".to_string()];
+        assert!(!k8s_start_permitted("alice", false, &admins));
+        assert!(!k8s_start_permitted("", false, &[]));
+        assert!(!k8s_start_permitted("erin2", false, &admins));
+    }
+
+    #[test]
+    fn start_refusal_ignores_ordinary_jobs() {
+        let spec = JobSpec {
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let nodes = [node_with("n1", &[])];
+        assert_eq!(k8s_start_refusal(&spec, &nodes, false, &[]), None);
+    }
+
+    #[test]
+    fn start_refusal_names_the_agents_without_the_capability() {
+        let spec = JobSpec {
+            user: "root".into(),
+            ..cluster_spec()
+        };
+        let nodes = [
+            node_with("n1", &[CAP_K8S_JOB_CLUSTER]),
+            node_with("n2", &[]),
+            node_with("n3", &[]),
+        ];
+        let Some(K8sStartRefusal::AgentsTooOld(detail)) =
+            k8s_start_refusal(&spec, &nodes, false, &[])
+        else {
+            panic!("expected an agent refusal");
+        };
+        assert!(
+            detail.contains("n2,n3") && !detail.contains("n1"),
+            "{detail}"
+        );
+        assert_eq!(k8s_start_refusal(&spec, &nodes[..1], false, &[]), None);
+    }
+
+    #[test]
+    fn start_refusal_puts_the_owner_before_the_agents() {
+        let spec = JobSpec {
+            user: "alice".into(),
+            ..cluster_spec()
+        };
+        let nodes = [node_with("n1", &[])];
+        assert!(matches!(
+            k8s_start_refusal(&spec, &nodes, false, &[]),
+            Some(K8sStartRefusal::OwnerNotPermitted(_))
+        ));
     }
 
     #[test]

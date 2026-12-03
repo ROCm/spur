@@ -923,6 +923,7 @@ impl ControllerService {
             spur_core::node::CAP_STEP_RESOURCES.to_string(),
             spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
             spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
+            spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
         ]
     }
 
@@ -10794,6 +10795,13 @@ mod tests {
             vec![spur_core::node::CAP_STEP_RESOURCES.to_string()],
             "only the overlap survives"
         );
+    }
+
+    #[test]
+    fn the_controller_advertises_the_cluster_job_capability() {
+        assert!(ControllerService::own_capabilities()
+            .iter()
+            .any(|c| c == spur_core::node::CAP_K8S_JOB_CLUSTER));
     }
 
     /// The write side already fails closed with no leader
