@@ -86,6 +86,35 @@ impl ClusterKey {
             ClusterKey::Job(id) => Some(id),
         }
     }
+
+    /// The `cluster_job_id` an agent request carries: `0` for the legacy cluster, so its
+    /// requests are what they were before job clusters.
+    pub fn agent_job_id(self) -> JobId {
+        self.owner_job().unwrap_or(0)
+    }
+}
+
+pub(crate) fn start_request(
+    key: ClusterKey,
+    role: String,
+    join_token: Option<String>,
+    k0s_config: Option<String>,
+    node_ip: Option<String>,
+) -> StartClusterComponentRequest {
+    StartClusterComponentRequest {
+        role,
+        join_token,
+        k0s_config,
+        node_ip,
+        cluster_job_id: key.agent_job_id(),
+    }
+}
+
+fn stop_request(key: ClusterKey, reset: bool) -> StopClusterComponentRequest {
+    StopClusterComponentRequest {
+        reset,
+        cluster_job_id: key.agent_job_id(),
+    }
 }
 
 /// A k0s cluster and its persisted state as of one reconcile tick.
@@ -390,7 +419,7 @@ pub(crate) fn provision_assignments(
         warn!(cluster = ?key, "job cluster lists no member or control-plane nodes; assigning nothing");
         return Ok(());
     }
-    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
+    let job_members = job_listed_nodes(&cluster.k8s_job_clusters());
     let (mut nodes, foreign) = split_inventory(cluster.get_nodes(), *key, state, &job_members);
     if nodes.is_empty() {
         return Ok(());
@@ -565,22 +594,37 @@ pub(crate) fn provision_assignments(
     Ok(())
 }
 
-/// The nodes listed by any job cluster. A job cluster owns its listed nodes from the moment it
-/// exists, before any of them carries a role.
-fn job_member_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
+/// The nodes listed by any job cluster (`K8sJobCluster::listed_nodes`). A job cluster owns its
+/// listed nodes from the moment it exists, before any of them carries a role.
+fn job_listed_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
     clusters
         .iter()
-        .flat_map(|c| c.state.member_nodes.iter().cloned())
+        .flat_map(|c| c.listed_nodes().cloned())
         .collect()
+}
+
+/// Every node of `nodes` that some job cluster claims, listed or roled, read once.
+pub(crate) fn nodes_held_by_job_clusters(
+    cluster: &ClusterManager,
+    nodes: &[spur_core::node::Node],
+) -> HashSet<String> {
+    let mut held = job_listed_nodes(&cluster.k8s_job_clusters());
+    held.extend(
+        nodes
+            .iter()
+            .filter(|n| n.k0s_cluster_job.is_some())
+            .map(|n| n.name.clone()),
+    );
+    held
 }
 
 /// The job whose cluster claims `node`, by listing it or by the role it carries. The legacy admin
 /// paths use it to keep a job cluster's nodes out of the legacy cluster.
 pub(crate) fn job_cluster_holding(cluster: &ClusterManager, node: &str) -> Option<JobId> {
-    let listed = cluster.k8s_job_clusters().into_iter().find(|c| {
-        c.state.member_nodes.iter().any(|n| n == node)
-            || c.state.control_plane_nodes.iter().any(|n| n == node)
-    });
+    let listed = cluster
+        .k8s_job_clusters()
+        .into_iter()
+        .find(|c| c.lists(node));
     listed
         .map(|c| c.job_id)
         .or_else(|| cluster.get_node(node).and_then(|n| n.k0s_cluster_job))
@@ -1437,7 +1481,7 @@ fn nodes_to_leave_alone(
     removing: &HashSet<String>,
     job_clusters: &[K8sJobCluster],
 ) -> HashSet<String> {
-    let mut out = job_member_nodes(job_clusters);
+    let mut out = job_listed_nodes(job_clusters);
     out.extend(removing.iter().cloned());
     out
 }
@@ -1538,7 +1582,7 @@ async fn detect_drift(
     let Some(state) = cluster.k8s_cluster_state(key) else {
         return;
     };
-    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
+    let job_members = job_listed_nodes(&cluster.k8s_job_clusters());
     let nodes = scope_for_drift(cluster.get_nodes(), key, &job_members);
     correction.retain_nodes(&nodes);
     let slice = tracker.next_probe(&state, &nodes, &cluster.k0s_removals_in_flight());
@@ -1587,7 +1631,7 @@ async fn detect_drift(
                     state: &fresh_state,
                     removing: &removing,
                 };
-                let send = |endpoint| send_stop(endpoint, node.clone(), false);
+                let send = |endpoint| send_stop(key, endpoint, node.clone(), false);
                 match stop_stray(raft, term, record, correction, Instant::now(), send).await {
                     Ok(()) => info!(node = %node, "stopping stray k0s worker outside the cluster"),
                     Err(reason) => {
@@ -2029,7 +2073,8 @@ async fn converge_provisioning(
         // The bootstrap seeds etcd — no join token. Its k0s config pins the CIDRs and CNI mode for
         // the whole cluster.
         let k0s_config = Some(controller_k0s_config(net, node, cp_count));
-        spawn_start_component(cluster, starts, &node.name, role, None, k0s_config, None);
+        let request = start_request(key, role_str(role), None, k0s_config, None);
+        spawn_start_component(cluster, starts, &node.name, request);
     }
     // Don't mint join tokens for secondary CPs / workers until the bootstrap's etcd is seeded and its
     // API answers: a controller token minted before then would race the quorum. But if a quorum of
@@ -2095,15 +2140,8 @@ async fn converge_provisioning(
             },
         };
         starts.note_failed_unit(cluster, node, component.as_deref(), phase, now);
-        spawn_start_component(
-            cluster,
-            starts,
-            &node.name,
-            role,
-            Some(token),
-            k0s_config,
-            node_ip,
-        );
+        let request = start_request(key, role_str(role), Some(token), k0s_config, node_ip);
+        spawn_start_component(cluster, starts, &node.name, request);
     }
     maybe_mark_ready(cluster, key, &active_cp);
     (errors, active_cp)
@@ -2247,7 +2285,7 @@ async fn degrade_stuck_cluster(
         if let Err(e) = write_node_error(cluster, key, &node.name, Some(reason)) {
             warn!(node = %node.name, error = %e, "failed to record k0s node error");
         }
-        spawn_stop_component(cluster, &node.name, false);
+        spawn_stop_component(cluster, key, &node.name, false);
     }
     join_tokens.clear();
     if !cluster
@@ -2337,10 +2375,11 @@ async fn delete_node_via_control_plane(
 /// the RPC fails or the agent reports the stop/reset did not complete.
 async fn stop_component_now(
     cluster: &ClusterManager,
+    key: ClusterKey,
     node: &str,
     reset: bool,
 ) -> anyhow::Result<()> {
-    request_stop(cluster, node, reset)
+    request_stop(cluster, key, node, reset)
         .await
         .map_err(|e| match e {
             StopError::TimedOut => anyhow::anyhow!(stop_timed_out_reason(node)),
@@ -2359,18 +2398,29 @@ enum StopError {
     Failed(String),
 }
 
-async fn request_stop(cluster: &ClusterManager, node: &str, reset: bool) -> Result<(), StopError> {
+async fn request_stop(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+    reset: bool,
+) -> Result<(), StopError> {
     let endpoint = agent_endpoint(cluster, node)
         .ok_or_else(|| StopError::Failed(format!("{node} has no agent address")))?;
-    send_stop(endpoint, node.to_string(), reset).await
+    send_stop(key, endpoint, node.to_string(), reset).await
 }
 
 /// One bounded StopClusterComponent, keeping a timeout distinct from a failure.
-async fn send_stop(endpoint: String, node: String, reset: bool) -> Result<(), StopError> {
-    send_stop_within(endpoint, node, reset, AGENT_TIMEOUT).await
+async fn send_stop(
+    key: ClusterKey,
+    endpoint: String,
+    node: String,
+    reset: bool,
+) -> Result<(), StopError> {
+    send_stop_within(key, endpoint, node, reset, AGENT_TIMEOUT).await
 }
 
 async fn send_stop_within(
+    key: ClusterKey,
     endpoint: String,
     node: String,
     reset: bool,
@@ -2381,10 +2431,7 @@ async fn send_stop_within(
             .await
             .map_err(|e| format!("connect to agent {node} failed: {e}"))?;
         client
-            .stop_cluster_component(StopClusterComponentRequest {
-                reset,
-                cluster_job_id: 0,
-            })
+            .stop_cluster_component(stop_request(key, reset))
             .await
             .map_err(|e| format!("stop_cluster_component {node} failed: {e}"))
     };
@@ -2422,7 +2469,7 @@ pub(crate) async fn remove_worker(
     }
     // Stop+reset before deleting the Node object: a delete while the kubelet still runs lets it
     // re-register an uncordoned node.
-    if let Err(e) = stop_component_now(cluster, node, true).await {
+    if let Err(e) = stop_component_now(cluster, key, node, true).await {
         record_remove_error(cluster, key, node, &format!("stop/reset failed: {e}"));
         return Err(e);
     }
@@ -2456,7 +2503,7 @@ async fn stop_all_components(cluster: &ClusterManager, key: ClusterKey, reset: b
             Some("active") | Some("activating") | Some("deactivating")
         );
         if still_running {
-            spawn_stop_component(cluster, &node.name, reset);
+            spawn_stop_component(cluster, key, &node.name, reset);
             continue;
         }
         if let Err(e) = write_clear_node(cluster, key, &node.name) {
@@ -2485,7 +2532,13 @@ fn advance_job_teardown(
         aborted_starts,
         &|node| write_clear_node(cluster, key, node),
         &|endpoint, node, reset| {
-            Box::pin(send_stop_within(endpoint, node, reset, JOB_STOP_TIMEOUT))
+            Box::pin(send_stop_within(
+                key,
+                endpoint,
+                node,
+                reset,
+                JOB_STOP_TIMEOUT,
+            ))
         },
     );
 }
@@ -2911,10 +2964,7 @@ pub(crate) fn spawn_start_component(
     cluster: &ClusterManager,
     starts: &mut StartTracker,
     node: &str,
-    role: K0sRole,
-    join_token: Option<String>,
-    k0s_config: Option<String>,
-    node_ip: Option<String>,
+    request: StartClusterComponentRequest,
 ) {
     let Some(endpoint) = agent_endpoint(cluster, node) else {
         warn!(node = %node, "no agent address; cannot start k0s component");
@@ -2923,21 +2973,13 @@ pub(crate) fn spawn_start_component(
     let outcomes = starts.outcomes.clone();
     let task_node = node.to_string();
     let node = node.to_string();
-    let role = role_str(role);
     let task = tokio::spawn(async move {
         let fut = async {
             let mut client = crate::agent_client::connect(endpoint)
                 .await
                 .map_err(|e| format!("connect to agent failed: {e}"))?;
-            let req = StartClusterComponentRequest {
-                role,
-                join_token,
-                k0s_config,
-                node_ip,
-                cluster_job_id: 0,
-            };
             client
-                .start_cluster_component(req)
+                .start_cluster_component(request)
                 .await
                 .map_err(|e| format!("start_cluster_component failed: {}", e.message()))
         };
@@ -2956,7 +2998,7 @@ pub(crate) fn spawn_start_component(
 }
 
 /// Fire-and-forget StopClusterComponent to a node's agent.
-fn spawn_stop_component(cluster: &ClusterManager, node: &str, reset: bool) {
+fn spawn_stop_component(cluster: &ClusterManager, key: ClusterKey, node: &str, reset: bool) {
     let Some(endpoint) = agent_endpoint(cluster, node) else {
         return;
     };
@@ -2965,10 +3007,7 @@ fn spawn_stop_component(cluster: &ClusterManager, node: &str, reset: bool) {
         match crate::agent_client::connect(endpoint).await {
             Ok(mut client) => {
                 match client
-                    .stop_cluster_component(StopClusterComponentRequest {
-                        reset,
-                        cluster_job_id: 0,
-                    })
+                    .stop_cluster_component(stop_request(key, reset))
                     .await
                 {
                     Ok(resp) => {
@@ -4809,18 +4848,19 @@ mod tests {
                 member_nodes: members.iter().map(|m| m.to_string()).collect(),
                 ..Default::default()
             },
+            script_released: false,
         }
     }
 
     #[test]
-    fn job_member_nodes_unions_every_job_clusters_members() {
+    fn job_listed_nodes_unions_every_job_clusters_members() {
         let records = [job_record(1, &["a", "b"]), job_record(2, &["b", "c"])];
-        let got = job_member_nodes(&records);
+        let got = job_listed_nodes(&records);
         assert_eq!(
             got,
             HashSet::from(["a".to_string(), "b".to_string(), "c".to_string()])
         );
-        assert!(job_member_nodes(&[]).is_empty());
+        assert!(job_listed_nodes(&[]).is_empty());
     }
 
     #[test]
@@ -4868,6 +4908,29 @@ mod tests {
 
     fn names_of(nodes: &[spur_core::node::Node]) -> Vec<&str> {
         nodes.iter().map(|n| n.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_node_named_only_as_job_control_plane_is_left_alone_by_legacy() {
+        let mut record = job_record(7, &["worker"]);
+        record.state.control_plane_nodes = vec!["cp".into()];
+        let claimed = job_listed_nodes(&[record]);
+        assert_eq!(
+            claimed,
+            HashSet::from(["worker".to_string(), "cp".to_string()])
+        );
+
+        let all = vec![
+            scoped_node("cp", None, None),
+            scoped_node("plain", None, None),
+        ];
+        let (members, _) = split_inventory(
+            all,
+            ClusterKey::Legacy,
+            &K0sClusterState::default(),
+            &claimed,
+        );
+        assert_eq!(names_of(&members), ["plain"]);
     }
 
     #[test]

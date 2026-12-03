@@ -42,6 +42,11 @@ pub struct K8sJobSpec {
     #[serde(default)]
     pub distro: K8sDistro,
     pub control_plane: u32,
+    /// Set only by the controller at submit, never from a client: the caller's authorization came
+    /// from their credential (an admin claim or a native uid-0 mint), which the controller cannot
+    /// re-read when the job starts.
+    #[serde(default)]
+    pub submit_grant_unverifiable: bool,
 }
 
 impl K8sJobSpec {
@@ -84,6 +89,7 @@ mod tests {
             name: name.into(),
             distro: K8sDistro::K0s,
             control_plane,
+            submit_grant_unverifiable: false,
         }
     }
 
@@ -127,5 +133,12 @@ mod tests {
     #[test]
     fn validate_accepts_control_plane_equal_to_node_count() {
         assert_eq!(spec("dev", 3).validate(3), Ok(()));
+    }
+
+    #[test]
+    fn a_spec_written_without_the_unverifiable_grant_flag_reads_false() {
+        let spec: K8sJobSpec =
+            serde_json::from_str(r#"{"name":"dev","distro":"k0s","control_plane":1}"#).unwrap();
+        assert!(!spec.submit_grant_unverifiable);
     }
 }

@@ -1521,6 +1521,7 @@ mod tests {
                 name: "dev".into(),
                 distro: spur_core::k8s_job::K8sDistro::K0s,
                 control_plane: 3,
+                submit_grant_unverifiable: false,
             }),
             ..Default::default()
         };

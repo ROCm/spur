@@ -638,6 +638,15 @@ async fn process_assignment_inner(
         }
     }
 
+    if let Some(refusal) = cluster_job_start_refusal(&cluster, &spec, &placement_nodes, |user| {
+        crate::k8s_submit::lookup_owner_groups(&user)
+    })
+    .await
+    {
+        refuse_cluster_job_start(&cluster, &job, refusal);
+        return false;
+    }
+
     // Run PrologSlurmctld before any node is touched. In Slurm it gates node
     // access: a failure must abort admission before allocations are registered,
     // the node prolog (prolog_slurmd) runs, or anything launches. The job is
@@ -2289,13 +2298,19 @@ fn reclaimers<'j>(
 }
 
 /// The unscheduled jobs to forward to federated peers: those still within their
-/// limits after this pass's starts and the evictions in flight.
+/// limits after this pass's starts and the evictions in flight. A cluster job stays
+/// home: an older peer drops the cluster request and would run it as an ordinary job.
 pub(crate) fn federation_candidates(
     limits: &LimitAdmission<'_>,
     unscheduled: &[&spur_core::job::Job],
 ) -> Vec<spur_core::job::Job> {
     limits
-        .fitting(unscheduled.iter().copied())
+        .fitting(
+            unscheduled
+                .iter()
+                .copied()
+                .filter(|job| job.spec.k8s.is_none()),
+        )
         .into_iter()
         .cloned()
         .collect()
@@ -3647,9 +3662,64 @@ fn refuse_run_placement(
                 run_attempt,
                 spare_requeue_budget,
             ) {
-                error!(job_id, error = %e, "failed to back off for an agent without script placement");
+                error!(job_id, error = %e, "failed to back off a job whose placement was refused");
             }
         }
+    }
+}
+
+/// Re-checked at start: the owner's permission may have been revoked since submit, and an agent
+/// that cannot run a cluster job must not be charged for one.
+pub(crate) async fn cluster_job_start_refusal<F>(
+    cluster: &ClusterManager,
+    spec: &spur_core::job::JobSpec,
+    nodes: &[Node],
+    lookup_groups: F,
+) -> Option<crate::k8s_submit::K8sStartRefusal>
+where
+    F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
+{
+    spec.k8s.as_ref()?;
+    let groups = if crate::k8s_submit::owner_groups_wanted(&cluster.config().auth) {
+        let user = spec.user.clone();
+        // An NSS lookup can block on the network; keep it off the scheduler's runtime threads.
+        tokio::task::spawn_blocking(move || lookup_groups(user))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    } else {
+        Ok(Vec::new())
+    };
+    let evidence = crate::k8s_submit::read_owner_evidence(cluster, spec, groups);
+    crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence)
+}
+
+/// An owner who may no longer run a cluster job ends the job. An old agent or a permission that
+/// cannot be read yet only delays it, the way an agent without script placement does.
+fn refuse_cluster_job_start(
+    cluster: &ClusterManager,
+    job: &spur_core::job::Job,
+    refusal: crate::k8s_submit::K8sStartRefusal,
+) {
+    use crate::k8s_submit::K8sStartRefusal;
+
+    let job_id = job.job_id;
+    let detail = match refusal {
+        K8sStartRefusal::AgentsTooOld(detail) | K8sStartRefusal::OwnerUndetermined(detail) => {
+            return refuse_run_placement(
+                cluster,
+                job,
+                crate::script_placement::PlacementRefusal::Backoff(detail),
+            );
+        }
+        K8sStartRefusal::OwnerNotPermitted(detail) => detail,
+    };
+    warn!(job_id, "{detail}");
+    let run_attempt = job.run_attempt.saturating_add(1);
+    if let Err(e) = cluster.hold_job_for_launch_failure(job_id, Some(&detail), run_attempt) {
+        error!(job_id, error = %e, "failed to record why a cluster job was refused");
+    }
+    if let Err(e) = cluster.cancel_job_as_system(job_id) {
+        error!(job_id, error = %e, "failed to cancel a cluster job whose owner is no longer permitted");
     }
 }
 
@@ -5149,6 +5219,7 @@ pub(crate) mod tests {
                 name: "dev".into(),
                 distro: spur_core::k8s_job::K8sDistro::K0s,
                 control_plane: 3,
+                submit_grant_unverifiable: false,
             }),
             ..Default::default()
         };
@@ -10906,6 +10977,160 @@ pub(crate) mod tests {
                 vec![true],
                 "the srun-as-batch-fallback path must dispatch with task_fanout=true"
             );
+        }
+
+        fn cluster_job_spec(name: &str, owner: &str) -> JobSpec {
+            JobSpec {
+                user: owner.into(),
+                exclusive: true,
+                k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                    name: name.into(),
+                    distro: spur_core::k8s_job::K8sDistro::K0s,
+                    control_plane: 1,
+                    submit_grant_unverifiable: false,
+                }),
+                ..batch_spec(name, 1)
+            }
+        }
+
+        fn cluster_capable() -> Vec<String> {
+            vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn job_start_fails_when_owner_is_no_longer_an_operator() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.auth.cluster_admins = vec!["erin".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("alice", "Operator");
+
+            let revoked = submit_and_wait(&cm, cluster_job_spec("revoked", "alice"));
+            cm.association_cache().insert_admin_level("alice", "None");
+            assert!(
+                !process_assignment(cm.clone(), assignment(revoked, &["n1"]), false).await,
+                "the loaded accounting cache no longer grants the owner an operator level"
+            );
+            wait_for("cluster job cancelled", || {
+                cm.get_job(revoked)
+                    .is_some_and(|j| j.state == JobState::Cancelled)
+            });
+            let job = cm.get_job(revoked).unwrap();
+            assert!(
+                job.state_reason().contains("no longer permitted"),
+                "{}",
+                job.state_reason()
+            );
+            assert!(!job.holds_a_placement());
+
+            for owner in ["root", "erin"] {
+                let id = submit_and_wait(&cm, cluster_job_spec(&format!("ok-{owner}"), owner));
+                assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                cm.cancel_job_as_system(id).unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_starts_for_a_cached_operator() {
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("olga", "Operator");
+
+            let id = submit_and_wait(&cm, cluster_job_spec("op", "olga"));
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(cm.get_job(id).unwrap().holds_a_placement());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_waits_while_the_accounting_cache_is_cold() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.accounting.database_url = "postgres://unused".into();
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, launches) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            assert!(!cm.association_cache().is_loaded());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("cold", "olga"));
+            assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            wait_for("back-off applied", || {
+                cm.get_job(id)
+                    .is_some_and(|j| j.pending_reason == PendingReason::JobLaunchFailure)
+            });
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert!(!job.holds_a_placement());
+            assert!(
+                job.state_reason().contains("waiting to check"),
+                "{}",
+                job.state_reason()
+            );
+            assert!(launches.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_starts_for_a_group_based_operator() {
+            use crate::k8s_submit::K8sStartRefusal;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let spec = cluster_job_spec("grp", "gina");
+            let refusal = |lookup: fn(String) -> Result<Vec<String>, String>| {
+                cluster_job_start_refusal(&cm, &spec, &[], lookup)
+            };
+
+            assert_eq!(refusal(|_| Ok(vec!["ops".into()])).await, None);
+            assert!(matches!(
+                refusal(|_| Ok(vec!["users".into()])).await,
+                Some(K8sStartRefusal::OwnerNotPermitted(_))
+            ));
+            assert!(matches!(
+                refusal(|_| Err("nss unreachable".into())).await,
+                Some(K8sStartRefusal::OwnerUndetermined(_))
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_is_not_started_on_an_agent_without_the_capability() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (old, old_launches) = spawn_mock_agent_capturing_launches().await;
+            let (current, _) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", old, Vec::new());
+            register_node_with_capabilities(&cm, "n2", current, cluster_capable());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("needs-agent", "root"));
+            assert!(!process_assignment(cm.clone(), assignment(id, &["n1", "n2"]), false).await);
+            wait_for("back-off applied", || {
+                cm.get_job(id)
+                    .is_some_and(|j| j.pending_reason == PendingReason::JobLaunchFailure)
+            });
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert!(!job.holds_a_placement());
+            assert!(
+                job.state_reason().contains("newer spurd on n1"),
+                "{}",
+                job.state_reason()
+            );
+            assert!(old_launches.lock().unwrap().is_empty());
+
+            let ordinary = submit_and_wait(&cm, batch_spec("ordinary", 1));
+            assert!(process_assignment(cm.clone(), assignment(ordinary, &["n1"]), false).await);
         }
 
         fn placement_capable() -> Vec<String> {

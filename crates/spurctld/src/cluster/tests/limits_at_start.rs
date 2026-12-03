@@ -486,6 +486,35 @@ async fn a_job_that_fits_only_on_a_node_a_start_just_filled_neither_evicts_nor_i
     assert_eq!(cm.get_job(victim).unwrap().state, JobState::Running);
 }
 
+/// An older peer drops the cluster request and would run the job as an ordinary one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_job_is_not_a_federation_candidate() {
+    let dir = TempDir::new().unwrap();
+    let cm = test_cluster(&dir).await;
+    let mut cluster_spec = basic_spec("cluster");
+    cluster_spec.exclusive = true;
+    cluster_spec.k8s = Some(spur_core::k8s_job::K8sJobSpec {
+        name: "fed".into(),
+        distro: spur_core::k8s_job::K8sDistro::K0s,
+        control_plane: 1,
+        submit_grant_unverifiable: false,
+    });
+    let cluster = submit_and_wait(&cm, cluster_spec);
+    let ordinary = submit_and_wait(&cm, basic_spec("ordinary"));
+
+    let pass = one_pass(&cm);
+    let forwarded: Vec<JobId> =
+        crate::scheduler_loop::federation_candidates(&pass.limits, &pass.unstarted())
+            .iter()
+            .map(|job| job.job_id)
+            .collect();
+    assert_eq!(
+        forwarded,
+        vec![ordinary],
+        "cluster job {cluster} stays home"
+    );
+}
+
 /// Three idle 8-CPU nodes with idle-fill on and `pool` known.
 async fn idle_fill_cluster(dir: &TempDir, pool: Qos) -> Arc<ClusterManager> {
     let mut config = test_config();
