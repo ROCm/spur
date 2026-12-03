@@ -5403,7 +5403,7 @@ impl ClusterManager {
         may_raise_time_limit: bool,
     ) -> anyhow::Result<()> {
         let exclude = exclude.map(parse_exclude_update).transpose()?;
-        let (job_user, job_account, job_state, placed) = {
+        let (job_user, job_account, job_state, placed, time_limit_writes) = {
             let jobs = self.jobs.read();
             let job = jobs
                 .get(&job_id)
@@ -5416,6 +5416,7 @@ impl ClusterManager {
                 job.spec.account.clone(),
                 job.state,
                 job.holds_a_placement(),
+                job.time_limit_writes,
             )
         };
 
@@ -5539,7 +5540,8 @@ impl ClusterManager {
             })?;
         }
 
-        let time_limit = self.log_time_limit_set(job_id, time_limit, may_raise_time_limit)?;
+        let time_limit =
+            self.log_time_limit_set(job_id, time_limit, may_raise_time_limit, time_limit_writes)?;
         self.apply_unlogged_job_fields(
             job_id,
             time_limit,
@@ -5555,6 +5557,7 @@ impl ClusterManager {
 
     /// Under `reapply_max_wall`, writes a chosen limit through the log so every replica
     /// knows no `MaxWall` may replace it; returns the limit left for the unlogged write.
+    /// `writes_seen` is the job's logged write count when the raise rule was checked.
     /// With the switch off it stays leader-only as before, so a controller without
     /// `JobTimeLimitSet` is never sent one.
     fn log_time_limit_set(
@@ -5562,6 +5565,7 @@ impl ClusterManager {
         job_id: JobId,
         time_limit: Option<chrono::Duration>,
         may_lengthen: bool,
+        writes_seen: u64,
     ) -> anyhow::Result<Option<chrono::Duration>> {
         let Some(limit) = time_limit.filter(|_| self.config().scheduler.reapply_max_wall) else {
             return Ok(time_limit);
@@ -5570,6 +5574,7 @@ impl ClusterManager {
             job_id,
             time_limit_secs: limit.num_seconds(),
             may_lengthen,
+            writes_seen,
         })?;
         if resp.time_limit_raise_refused {
             return Err(time_limit_raise_refused(job_id).into());
@@ -5583,7 +5588,7 @@ impl ClusterManager {
     /// watchdog on its next pass.
     pub fn reapply_max_wall(&self) -> anyhow::Result<usize> {
         let partitions = self.get_partitions();
-        let lowered: Vec<(JobId, chrono::Duration)> = {
+        let lowered: Vec<(JobId, chrono::Duration, u64)> = {
             let jobs = self.jobs.read();
             jobs.values()
                 .filter(|j| matches!(j.state, JobState::Pending | JobState::Running))
@@ -5591,14 +5596,16 @@ impl ClusterManager {
                 .filter_map(|j| {
                     let governing = partitions_governing(j, &partitions);
                     let caps = self.wall_caps(&j.spec, &governing);
-                    Some((j.job_id, lowered_wall_limit(&j.spec, &governing, caps)?))
+                    let limit = lowered_wall_limit(&j.spec, &governing, caps)?;
+                    Some((j.job_id, limit, j.time_limit_writes))
                 })
                 .collect()
         };
-        for (job_id, limit) in &lowered {
+        for (job_id, limit, writes_seen) in &lowered {
             self.propose(WalOperation::JobTimeLimitChange {
                 job_id: *job_id,
                 time_limit_secs: limit.num_seconds(),
+                writes_seen: *writes_seen,
             })?;
             info!(
                 job_id,
@@ -10538,13 +10545,15 @@ impl ClusterManager {
             WalOperation::JobTimeLimitChange {
                 job_id,
                 time_limit_secs,
+                writes_seen,
             } => {
                 if let Some(job) = jobs.get_mut(job_id) {
                     let limit = chrono::Duration::seconds(*time_limit_secs);
+                    let unchanged = job.time_limit_writes == *writes_seen;
                     let lowers = job.spec.time_limit.is_none_or(|current| limit < current);
+                    job.time_limit_writes += 1;
                     if matches!(job.state, JobState::Pending | JobState::Running)
-                        && wall_limit_is_replaceable(&job.spec)
-                        && lowers
+                        && (unchanged || (wall_limit_is_replaceable(&job.spec) && lowers))
                     {
                         job.spec.time_limit = Some(limit);
                         job.spec.time_limit_from_wall_cap = true;
@@ -10555,10 +10564,16 @@ impl ClusterManager {
                 job_id,
                 time_limit_secs,
                 may_lengthen,
+                writes_seen,
             } => {
                 if let Some(job) = jobs.get_mut(job_id) {
                     let limit = chrono::Duration::seconds(*time_limit_secs);
-                    if !may_lengthen && raises_time_limit(job.spec.time_limit, Some(limit)) {
+                    let unchanged = job.time_limit_writes == *writes_seen;
+                    job.time_limit_writes += 1;
+                    if !unchanged
+                        && !may_lengthen
+                        && raises_time_limit(job.spec.time_limit, Some(limit))
+                    {
                         response.time_limit_raise_refused = true;
                     } else {
                         job.spec.time_limit = Some(limit);
@@ -14317,14 +14332,11 @@ fn wall_limit_is_replaceable(spec: &JobSpec) -> bool {
 }
 
 /// The partitions whose caps hold `job` now: the one it was placed in, or every
-/// partition it may still start in while it waits.
+/// partition it may still start in while it waits. A placed job whose partition has
+/// since been deleted is held by none, never by another partition it requested.
 fn partitions_governing<'a>(job: &Job, partitions: &'a [Partition]) -> Vec<&'a Partition> {
-    let placed = job
-        .effective_partition
-        .as_deref()
-        .and_then(|name| partitions.iter().find(|p| p.name == name));
-    match placed {
-        Some(partition) => vec![partition],
+    match job.effective_partition.as_deref() {
+        Some(name) => partitions.iter().filter(|p| p.name == name).collect(),
         None => partitions_for_defaulting(&job.spec, partitions),
     }
 }
@@ -14336,7 +14348,7 @@ fn lowered_wall_limit(
     governing: &[&Partition],
     caps: WallCaps,
 ) -> Option<chrono::Duration> {
-    if !wall_limit_is_replaceable(spec) || governing.is_empty() {
+    if !wall_limit_is_replaceable(spec) {
         return None;
     }
     let cap = chrono::Duration::minutes(i64::from(wall_cap_default(governing, caps)?));
@@ -43677,6 +43689,15 @@ state = "UP"
     }
 
     #[test]
+    fn lowered_wall_limit_without_a_governing_partition_takes_the_job_cap() {
+        let (spec, _) = capped_job(None, false);
+        assert_eq!(
+            super::lowered_wall_limit(&spec, &[], qos_wall(30)),
+            Some(chrono::Duration::minutes(30))
+        );
+    }
+
+    #[test]
     fn lowered_wall_limit_needs_a_cap() {
         let (spec, partitions) = capped_job(None, false);
         assert_eq!(
@@ -43929,6 +43950,23 @@ state = "UP"
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_holds_a_job_whose_partition_was_deleted_to_no_other_partition() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = job_offered_gpu_and_cpu(&cm, true).await;
+        cm.delete_partition("cpu").unwrap();
+        wait_for("cpu deleted", || cm.get_partitions().len() == 2);
+
+        set_partition_max_wall(&cm, "gpucap", 30);
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 0);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(720))
+        );
+    }
+
     fn reapply_max_wall_config() -> SlurmConfig {
         let mut config = test_config();
         config.scheduler.reapply_max_wall = true;
@@ -43998,30 +44036,91 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_logged_limit_set_without_the_right_to_lengthen_cannot_raise_it() {
+    async fn a_raise_checked_before_a_shorter_logged_limit_cannot_overtake_it() {
         let minutes = chrono::Duration::minutes;
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         let id = untimed_job_under_burst(&cm, Some(240)).await;
 
-        let refused = cm.apply_operation(&WalOperation::JobTimeLimitSet {
-            job_id: id,
-            time_limit_secs: 300 * 60,
-            may_lengthen: false,
-        });
-        assert!(refused.time_limit_raise_refused);
-        let job = cm.get_job(id).unwrap();
-        assert_eq!(job.spec.time_limit, Some(minutes(240)));
-        assert!(job.spec.time_limit_from_wall_cap);
-
-        let shortened = cm.apply_operation(&WalOperation::JobTimeLimitSet {
+        let operator = cm.apply_operation(&WalOperation::JobTimeLimitSet {
             job_id: id,
             time_limit_secs: 120 * 60,
-            may_lengthen: false,
+            may_lengthen: true,
+            writes_seen: 0,
         });
-        assert!(!shortened.time_limit_raise_refused);
+        assert!(!operator.time_limit_raise_refused);
+
+        let owner = cm.apply_operation(&WalOperation::JobTimeLimitSet {
+            job_id: id,
+            time_limit_secs: 180 * 60,
+            may_lengthen: false,
+            writes_seen: 0,
+        });
+        assert!(owner.time_limit_raise_refused);
         let job = cm.get_job(id).unwrap();
         assert_eq!(job.spec.time_limit, Some(minutes(120)));
+        assert!(!job.spec.time_limit_from_wall_cap);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_logged_limit_lands_as_the_leader_allowed_it_on_a_replica_holding_a_shorter_one() {
+        let minutes = chrono::Duration::minutes;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = untimed_job_under_burst(&cm, Some(60)).await;
+
+        let owner = cm.apply_operation(&WalOperation::JobTimeLimitSet {
+            job_id: id,
+            time_limit_secs: 180 * 60,
+            may_lengthen: false,
+            writes_seen: 0,
+        });
+
+        assert!(!owner.time_limit_raise_refused);
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(minutes(180)));
+        assert!(!job.spec.time_limit_from_wall_cap);
+        assert_eq!(job.time_limit_writes, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_shortening_an_unlogged_raise_replays_to_the_limit_it_was_given() {
+        let hours = chrono::Duration::hours;
+        let dir = TempDir::new().unwrap();
+        let base = "cluster_name = \"test\"\n\n[[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n";
+        let id = {
+            let (cm, conf_path) = test_cluster_with_conf_file(&dir, base).await;
+            let id = untimed_job_under_burst(&cm, Some(60)).await;
+            cm.update_job(id, Some(hours(4)), None, None, None, None, None, None, true)
+                .unwrap();
+            std::fs::write(
+                &conf_path,
+                format!("{base}\n[scheduler]\nreapply_max_wall = true\n"),
+            )
+            .unwrap();
+            cm.reconfigure().unwrap();
+            cm.update_job(
+                id,
+                Some(hours(3)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            cm.update_job(id, None, Some(77), None, None, None, None, None, true)
+                .unwrap();
+            assert_eq!(cm.get_job(id).unwrap().spec.time_limit, Some(hours(3)));
+            id
+        };
+
+        let replayed = test_cluster_with_config(&dir, reapply_max_wall_config()).await;
+        replayed_past_the_hand_set_limit(&replayed, id);
+        let job = replayed.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(hours(3)));
         assert!(!job.spec.time_limit_from_wall_cap);
     }
 
@@ -44032,8 +44131,15 @@ state = "UP"
         let cm = test_cluster_with_config(&dir, reapply_max_wall_config()).await;
         let id = untimed_job_under_burst(&cm, Some(240)).await;
 
+        cm.apply_operation(&WalOperation::JobTimeLimitSet {
+            job_id: id,
+            time_limit_secs: 240 * 60,
+            may_lengthen: true,
+            writes_seen: 0,
+        });
+
         let err = cm
-            .log_time_limit_set(id, Some(minutes(300)), false)
+            .log_time_limit_set(id, Some(minutes(300)), false, 0)
             .expect_err("a raise without the right to lengthen");
 
         assert!(matches!(
@@ -44044,16 +44150,21 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn replaying_a_time_limit_change_skips_a_limit_someone_chose() {
+    async fn a_time_limit_change_behind_a_later_write_skips_a_limit_someone_chose() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        let mut spec = basic_spec("explicit");
-        spec.time_limit = Some(chrono::Duration::minutes(600));
-        let id = submit_and_wait(&cm, spec);
+        let id = untimed_job_under_burst(&cm, Some(720)).await;
+        cm.apply_operation(&WalOperation::JobTimeLimitSet {
+            job_id: id,
+            time_limit_secs: 600 * 60,
+            may_lengthen: true,
+            writes_seen: 0,
+        });
 
         cm.apply_operation(&WalOperation::JobTimeLimitChange {
             job_id: id,
             time_limit_secs: 60 * 60,
+            writes_seen: 0,
         });
 
         assert_eq!(
