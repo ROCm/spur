@@ -11481,6 +11481,12 @@ fn inventory_removals(
                 "node '{name}' belongs to reservation '{reservation}'; remove that reference first"
             );
         }
+        if let Some(job_id) = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some()) {
+            anyhow::bail!(
+                "node '{name}' belongs to the Kubernetes cluster of job {job_id}; it is released \
+                 once the cluster's k0s stop is confirmed on it"
+            );
+        }
         let k0s_up = k0s.phase != spur_core::k0s::K0sPhase::Down;
         if node.k0s_role.is_some() || (k0s_up && k0s.is_member(name)) {
             use spur_core::k0s::K0sRole;

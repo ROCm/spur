@@ -582,6 +582,18 @@ fn job_member_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
         .collect()
 }
 
+/// The job whose cluster claims `node`, by listing it or by the role it carries. The legacy admin
+/// paths use it to keep a job cluster's nodes out of the legacy cluster.
+pub(crate) fn job_cluster_holding(cluster: &ClusterManager, node: &str) -> Option<JobId> {
+    let listed = cluster.k8s_job_clusters().into_iter().find(|c| {
+        c.state.member_nodes.iter().any(|n| n == node)
+            || c.state.control_plane_nodes.iter().any(|n| n == node)
+    });
+    listed
+        .map(|c| c.job_id)
+        .or_else(|| cluster.get_node(node).and_then(|n| n.k0s_cluster_job))
+}
+
 /// Split the inventory for assigning roles to `key`: the nodes it may assign (its members, with no
 /// other cluster's role) and the roled nodes of other clusters, which only constrain addresses.
 fn split_inventory(
@@ -2370,6 +2382,7 @@ pub(crate) async fn remove_worker(
     drain_timeout_secs: u32,
     force: bool,
 ) -> anyhow::Result<()> {
+    ensure_node_owned(cluster, key, node)?;
     if let Err(e) = drain_via_control_plane(cluster, key, node, drain_timeout_secs, force).await {
         if !force {
             record_remove_error(cluster, key, node, &format!("drain failed: {e}"));

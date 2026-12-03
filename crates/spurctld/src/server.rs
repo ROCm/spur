@@ -50,6 +50,22 @@ enum ForwardAuth<'a> {
     Preserve,
 }
 
+/// Refuse to put a node of a job's Kubernetes cluster into the legacy cluster, where the legacy
+/// reconcile would assign it a role and a later removal would reset the job's k0s.
+fn refuse_job_cluster_nodes(
+    cluster: &crate::cluster::ClusterManager,
+    nodes: &[String],
+) -> Result<(), Status> {
+    for node in nodes {
+        if let Some(job_id) = crate::cluster_k8s::job_cluster_holding(cluster, node) {
+            return Err(Status::failed_precondition(format!(
+                "node {node} belongs to the Kubernetes cluster of job {job_id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Pick the forwarding auth mode. Split out so the anonymous-vs-identity choice
 /// is unit-testable without the process-wide signing key.
 fn forward_auth_decision(
@@ -4997,6 +5013,7 @@ impl SlurmController for ControllerService {
             )
             .map_err(Status::invalid_argument)?
         };
+        refuse_job_cluster_nodes(&self.cluster, &member_nodes)?;
         let candidates: Vec<String> = if member_nodes.is_empty() {
             nodes.iter().map(|n| n.name.clone()).collect()
         } else {
@@ -5147,6 +5164,7 @@ impl SlurmController for ControllerService {
                 "no nodes selected; pass --nodes, --partition, or --selector",
             ));
         }
+        refuse_job_cluster_nodes(&self.cluster, &requested)?;
         // Adding a control-plane node would change the etcd quorum topology — out of scope here.
         let controller_set = state.controllers();
         let controllers: std::collections::HashSet<&String> = controller_set.iter().collect();
@@ -17832,6 +17850,76 @@ mod tests {
             .into_inner();
         assert!(resp.accepted);
         assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
+    }
+
+    async fn list_in_job_cluster(svc: &ControllerService, node: &str) {
+        <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
+            &svc.cluster,
+            &spur_core::wal::WalOperation::K8sJobClusterSet {
+                job_id: 7,
+                name: "job-7".to_string(),
+                phase: spur_core::k0s::K0sPhase::Provisioning,
+                control_plane_nodes: vec![node.to_string()],
+                member_nodes: vec![node.to_string()],
+                reset_requested: false,
+            },
+        );
+        assert!(svc.cluster.k8s_job_cluster(7).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_refuses_a_job_cluster_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        register_plain_node(&svc, "listed-node", 6820).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+        list_in_job_cluster(&svc, "listed-node").await;
+
+        for node in ["job-node", "listed-node"] {
+            let err = svc
+                .cluster_up(Request::new(ClusterUpRequest {
+                    caller: "root".into(),
+                    nodes: format!("node-a,{node}"),
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a job cluster's node cannot join the legacy cluster");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains(node), "{}", err.message());
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert!(svc.cluster.k0s_state().member_nodes.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_add_nodes_refuses_a_job_cluster_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        scoped_assigned_cluster(&svc).await;
+        register_plain_node(&svc, "job-node", 6830).await;
+        register_plain_node(&svc, "listed-node", 6831).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+        list_in_job_cluster(&svc, "listed-node").await;
+
+        for node in ["job-node", "listed-node"] {
+            let err = svc
+                .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
+                    caller: "root".into(),
+                    nodes: node.into(),
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a job cluster's node cannot join the legacy cluster");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains(node), "{}", err.message());
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert_eq!(
+            svc.cluster.k0s_state().member_nodes,
+            vec!["node-a", "node-b"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

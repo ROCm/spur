@@ -737,3 +737,25 @@ async fn reregistered_job_cluster_node_keeps_its_role() {
     assert_eq!(after.k0s_pod_cidr, before.k0s_pod_cidr);
     assert_eq!(after.k0s_cluster_job, Some(7));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_worker_refuses_a_node_of_another_cluster() {
+    let (_dir, cm) = cluster_with_nodes(&[]).await;
+    register_addressed(&cm, "j1");
+    put_job_cluster(&cm, &job_cluster(7, K0sPhase::Ready, &["j1"], &["j1"]));
+    assign(&cm, "j1", K0sRole::Worker, "10.44.0.2", Some(7));
+
+    let err = remove_worker(&cm, ClusterKey::Legacy, "j1", 0, true)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    // A stop, a drain or a delete would each have recorded a reason on the node when it failed
+    // against the unreachable agent; the refusal comes first and records nothing.
+    assert!(err.contains("belongs to another k0s cluster"), "{err}");
+    let node = cm.get_node("j1").unwrap();
+    assert!(node.k0s_last_error.is_none(), "{:?}", node.k0s_last_error);
+    assert_eq!(node.k0s_role, Some(K0sRole::Worker));
+    assert_eq!(node.k0s_cluster_job, Some(7));
+}
+
