@@ -11481,6 +11481,12 @@ fn inventory_removals(
                 "node '{name}' belongs to reservation '{reservation}'; remove that reference first"
             );
         }
+        if let Some(job_id) = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some()) {
+            anyhow::bail!(
+                "node '{name}' belongs to the Kubernetes cluster of job {job_id}; it is released \
+                 once the cluster's k0s stop is confirmed on it"
+            );
+        }
         let k0s_up = k0s.phase != spur_core::k0s::K0sPhase::Down;
         if node.k0s_role.is_some() || (k0s_up && k0s.is_member(name)) {
             use spur_core::k0s::K0sRole;
@@ -37201,7 +37207,7 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn k8s_cluster_views_has_only_the_legacy_cluster() {
+    async fn k8s_cluster_views_without_job_clusters_is_the_legacy_cluster() {
         use crate::cluster_k8s::ClusterKey;
         use spur_core::k0s::K0sPhase;
         let dir = TempDir::new().unwrap();
@@ -37226,7 +37232,7 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn k8s_cluster_nodes_of_legacy_is_every_roled_node() {
+    async fn k8s_cluster_nodes_of_legacy_is_every_node_with_an_unowned_role() {
         use crate::cluster_k8s::ClusterKey;
         use spur_core::k0s::K0sRole;
         let dir = TempDir::new().unwrap();
@@ -37253,7 +37259,7 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn k8s_cluster_nodes_of_a_job_key_is_empty() {
+    async fn k8s_cluster_nodes_of_a_job_with_no_nodes_is_empty() {
         use crate::cluster_k8s::ClusterKey;
         use spur_core::k0s::K0sRole;
         let dir = TempDir::new().unwrap();
@@ -37291,7 +37297,7 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn wal_replay_of_pre_change_k0s_ops() {
+    async fn k0s_ops_without_a_cluster_job_field_apply() {
         // Serialised from the operations' shape before `cluster_job` existed. Never regenerate.
         const OLD_ASSIGN: &str = r#"{"NodeK0sAssign":{"name":"n1","role":"controller","mesh_ip":"10.44.0.1","pod_cidr":"10.244.1.0/24"}}"#;
         const OLD_PHASE: &str = r#"{"K0sSetPhase":{"phase":"provisioning","control_plane_node":"n1","control_plane_nodes":["n1"],"member_nodes":["n1","n2"],"reset_requested":false}}"#;

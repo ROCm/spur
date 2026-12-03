@@ -154,13 +154,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   `write_node_error`) refuse a roled node another cluster owns.
 - **A job cluster's node is freed only after its stop is confirmed.** Legacy
   teardown clears a role even when the stop could not be delivered. A job
-  cluster spawns one tracked stop task per roled node (always with reset,
-  bounded by `JOB_STOP_TIMEOUT` because a reset must not be cut short; the
-  tick never awaits it) and clears a role only on an agent-confirmed success
+  cluster spawns one tracked stop task per roled node (resetting when the
+  record's `reset_requested` is set, which the job lifecycle does; bounded by
+  `JOB_STOP_TIMEOUT` because a reset must not be cut short; the tick never
+  awaits it) and clears a role only on an agent-confirmed success
   (`settle_stops`); an unreachable, timed out or failing agent keeps the role
   (the node stays `is_k0s_reserved`), records the reason and is retried. At
-  most one stop per node is in flight. A stop task started by a previous
-  leader runs to its bound and its result is ignored; the new leader re-sends.
+  most one stop per node is in flight. After a confirmed stop only the role
+  clear is retried, never a second stop (`StopTracker.confirmed`), so a failed
+  clear cannot reset a node that may already be schedulable. A stop task
+  started by a previous leader runs to its bound and its result is ignored;
+  the new leader re-sends.
 - **A `Down` job cluster is final and its starts are cancelled first.** The
   `K8sJobClusterSet` apply keeps `Down` against any other set and creates a
   record only from `Provisioning`. A `Down` tick aborts in-flight starts, since
@@ -178,7 +182,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   entry is the bootstrap) is fixed when the record is created, a job record
   with none assigns nothing, and the loop writes only `Ready` or `Degraded`
   to it. `connect_control_plane` dials only roled controllers of the job's own
-  cluster; for the legacy cluster it still dials the recorded set.
+  cluster (`control_plane_candidates`); the legacy cluster dials its recorded
+  set.
+- **The legacy admin paths refuse a job cluster's node.** `cluster_up` and
+  `cluster_add_nodes` reject a node a job cluster lists or whose
+  `k0s_cluster_job` is set, and `remove_worker` checks ownership before it
+  drains or stops anything, since a stop with reset would wipe the job's k0s.
+  `inventory_removals` names the holding job instead of pointing at `spur k8s`
+  commands that do nothing for it.
+- **Upgrade every controller before the first cluster job runs.** A controller
+  from before job clusters cannot deserialize `K8sJobClusterSet` or
+  `K8sJobClusterRemove` and fails replaying them.
 - `register_agent_node` proposes `NodeRegister` (whose apply replaces the node
   entry) only for an unknown node, so a re-registering agent never drops a
   role. Keep it that way, or add a carry-over of the k0s fields to the apply.
