@@ -422,9 +422,10 @@ may export a descendant while reporting `/` as its path. Such references retain
 rootfs candidates on the underlying filesystem that deletion modifies; references
 on a different filesystem do not. This check uses the cached descriptor identity,
 without traversing the exported filesystem.
-The container PID namespace reaper anchors its own cwd at `/` before waiting.
-The workload's pivot then reanchors the reaper, avoiding an inherited host cwd
-that pins the detached old root. The workload still chooses its configured cwd.
+The container PID namespace reaper anchors its own cwd at `/` and signals a
+readiness pipe before the child can pivot. The pivot then reanchors the reaper,
+avoiding an inherited host cwd that pins the detached old root. The child keeps
+its inherited cwd until setup finishes, then chooses its configured workdir.
 
 During startup, under the job's lifecycle lock, the confirmed unmounted rootfs
 is renamed into owner-only `spur:trash` and its matching automatic record is released. This

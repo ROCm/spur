@@ -1425,11 +1425,27 @@ fn set_mount_propagation_private() -> anyhow::Result<()> {
 /// Fork to enter a new PID namespace. The child (PID 1 inside the
 /// namespace) returns Ok(()); the parent waits for the child and exits.
 fn fork_into_pid_namespace() -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+
+    let (reader, writer) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+        .context("create container reaper readiness pipe")?;
     match unsafe { nix::unistd::fork().context("fork for PID namespace")? } {
-        nix::unistd::ForkResult::Child => Ok(()),
+        nix::unistd::ForkResult::Child => {
+            drop(writer);
+            let mut ready = [0];
+            std::fs::File::from(reader)
+                .read_exact(&mut ready)
+                .context("wait for container PID namespace reaper anchor")?;
+            Ok(())
+        }
         nix::unistd::ForkResult::Parent { child } => {
+            drop(reader);
             // pivot_root reanchors a cwd at the old root; an inherited subdirectory pins it.
-            if let Err(error) = std::env::set_current_dir("/") {
+            let anchored = (|| -> std::io::Result<()> {
+                std::env::set_current_dir("/")?;
+                std::fs::File::from(writer).write_all(&[1])
+            })();
+            if let Err(error) = anchored {
                 let _ = nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGKILL);
                 let _ = nix::sys::wait::waitpid(child, None);
                 return Err(error).context("anchor container PID namespace reaper at root");
@@ -1536,6 +1552,83 @@ mod tests {
             .expect("private container root");
         std::fs::create_dir(directory.path().join("proc")).expect("process fixture");
         directory
+    }
+
+    #[test]
+    #[ignore = "requires unshare with user, mount, and PID namespaces"]
+    fn pid_reaper_anchors_before_pivot_without_changing_the_child_workdir() {
+        const CHILD: &str = "SPUR_CONTAINER_REAPER_ANCHOR_CHILD";
+        const FIXTURE: &str = "SPUR_CONTAINER_REAPER_ANCHOR_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let directory = container_root_fixture();
+            let output = std::process::Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                    "--propagation",
+                    "private",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "container::tests::pid_reaper_anchors_before_pivot_without_changing_the_child_workdir",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env(FIXTURE, directory.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+            return;
+        }
+        let directory = PathBuf::from(std::env::var_os(FIXTURE).unwrap());
+        let outside = directory.join("outside");
+        let rootfs = directory.join("rootfs");
+        std::fs::create_dir(&outside).unwrap();
+        for name in ["proc", "work"] {
+            std::fs::create_dir_all(rootfs.join(name)).unwrap();
+        }
+        nix::mount::mount(
+            Some("/proc"),
+            &rootfs.join("proc"),
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        std::env::set_current_dir(&outside).unwrap();
+        let parent = std::process::id();
+        nix::sched::unshare(CloneFlags::CLONE_NEWPID).unwrap();
+        fork_into_pid_namespace().unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), outside);
+        let parent_root = std::fs::File::open(format!("/proc/{parent}/root")).unwrap();
+        let parent_cwd = std::fs::File::open(format!("/proc/{parent}/cwd")).unwrap();
+        assert_eq!(
+            crate::spool_fs::inode_identity(&parent_cwd.metadata().unwrap()),
+            crate::spool_fs::inode_identity(&parent_root.metadata().unwrap())
+        );
+        drop(parent_cwd);
+        drop(parent_root);
+        pivot_into_rootfs(&rootfs, "/work").unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), Path::new("/work"));
+        let parent_root = std::fs::File::open(format!("/proc/{parent}/root")).unwrap();
+        let parent_cwd = std::fs::File::open(format!("/proc/{parent}/cwd")).unwrap();
+        assert_eq!(
+            crate::spool_fs::inode_identity(&parent_cwd.metadata().unwrap()),
+            crate::spool_fs::inode_identity(&parent_root.metadata().unwrap())
+        );
+        assert_eq!(
+            crate::spool_fs::mount_id(&parent_cwd).unwrap(),
+            crate::spool_fs::mount_id(&parent_root).unwrap()
+        );
+        drop(parent_cwd);
+        drop(parent_root);
     }
 
     #[test]
