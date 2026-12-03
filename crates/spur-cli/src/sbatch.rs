@@ -298,6 +298,9 @@ pub struct SbatchArgs {
     /// Arguments passed to the batch script as $1, $2, etc.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub script_args: Vec<String>,
+
+    #[command(flatten)]
+    pub k8s_job: crate::k8s_job_opts::K8sJobArgs,
 }
 
 #[derive(Debug, PartialEq)]
@@ -305,19 +308,23 @@ enum BodySource {
     Wrap(String),
     File(String),
     Stdin,
+    K8sWait,
 }
 
 /// Decide where the batch script body comes from.
 ///
-/// `--wrap` wins; else a script file; else stdin (when piped); else error.
+/// `--wrap` wins; else a script file; else a cluster job's built-in wait script; else stdin
+/// (when piped); else error. A cluster job never reads stdin: it has no script to give.
 fn choose_body_source(
     wrap: Option<String>,
     script: Option<String>,
+    k8s: bool,
     stdin_is_terminal: bool,
 ) -> Result<BodySource> {
     match (wrap, script) {
         (Some(cmd), _) => Ok(BodySource::Wrap(cmd)),
         (None, Some(path)) => Ok(BodySource::File(path)),
+        (None, None) if k8s => Ok(BodySource::K8sWait),
         (None, None) if stdin_is_terminal => bail!("sbatch: no script file specified"),
         (None, None) => Ok(BodySource::Stdin),
     }
@@ -379,6 +386,10 @@ pub fn resolve_sbatch_args(
     let mut resolved = merge_resolved(&cli_matches, cli, dir);
     resolve_sbatch_env(&cli_matches, &mut resolved)?;
     resolve_option_conflicts(&cli_matches, &mut resolved)
+        .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+    resolved
+        .k8s_job
+        .to_spec(resolved.nodes)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     Ok(resolved)
 }
@@ -654,6 +665,8 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(wait, "wait");
     fallback!(controller, "controller");
     fallback!(script, "script");
+    out.k8s_job
+        .merge_under(|id| !is_default(cli_matches, id), dir.k8s_job);
     // gres replaces rather than accumulates, so it merges like the scalars.
     fallback!(gres, "gres");
 
@@ -926,9 +939,15 @@ pub(crate) fn build_sbatch_job_spec(
         args.container_auth_socket,
     )?;
     let stdin_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let script = match choose_body_source(args.wrap.take(), args.script.clone(), stdin_is_terminal)?
-    {
+    let k8s = args.k8s_job.to_spec(args.nodes)?;
+    let script = match choose_body_source(
+        args.wrap.take(),
+        args.script.clone(),
+        k8s.is_some(),
+        stdin_is_terminal,
+    )? {
         BodySource::Wrap(cmd) => wrap_command_body(&cmd),
+        BodySource::K8sWait => crate::k8s_job_opts::WAIT_SCRIPT.to_string(),
         BodySource::File(path) => std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read script: {}", path))?,
         BodySource::Stdin => {
@@ -1118,7 +1137,7 @@ pub(crate) fn build_sbatch_job_spec(
         cpus_per_gpu: args.cpus_per_gpu,
         memory_per_gpu_mb: memory_per_gpu.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(args.script_placement),
-        k8s: None,
+        k8s,
     })
 }
 
@@ -1163,6 +1182,7 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
         job_spec.memory_per_gpu_mb,
     )
     .await?;
+    crate::resource_opts::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
 
     let response = client
         .submit_job(SubmitJobRequest {
@@ -2248,7 +2268,7 @@ echo "hello world"
     #[test]
     fn test_choose_body_source_wrap_wins() {
         assert_eq!(
-            choose_body_source(Some("srun x".into()), None, true).unwrap(),
+            choose_body_source(Some("srun x".into()), None, false, true).unwrap(),
             BodySource::Wrap("srun x".into())
         );
     }
@@ -2256,7 +2276,7 @@ echo "hello world"
     #[test]
     fn test_choose_body_source_file() {
         assert_eq!(
-            choose_body_source(None, Some("job.sh".into()), true).unwrap(),
+            choose_body_source(None, Some("job.sh".into()), false, true).unwrap(),
             BodySource::File("job.sh".into())
         );
     }
@@ -2264,14 +2284,14 @@ echo "hello world"
     #[test]
     fn test_choose_body_source_stdin_when_piped() {
         assert_eq!(
-            choose_body_source(None, None, false).unwrap(),
+            choose_body_source(None, None, false, false).unwrap(),
             BodySource::Stdin
         );
     }
 
     #[test]
     fn test_choose_body_source_errors_on_tty_with_no_input() {
-        assert!(choose_body_source(None, None, true).is_err());
+        assert!(choose_body_source(None, None, false, true).is_err());
     }
 
     #[test]
@@ -2583,5 +2603,226 @@ echo "hello world"
         let mut client = crate::mock_controller::client(addr).await;
         let code = wait_for_job(&mut client, 1, "testuser").await;
         assert_eq!(code, 1);
+    }
+
+    // --- Kubernetes cluster jobs ---
+
+    fn k8s_argv(extra: &[&str]) -> Vec<String> {
+        let mut argv = vec!["sbatch".to_string()];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        argv
+    }
+
+    fn k8s_spec(directives: &[&str], extra: &[&str]) -> Result<JobSpec> {
+        let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
+        let argv = k8s_argv(extra);
+        let args = resolve_sbatch_args(&directives, &argv).map_err(anyhow::Error::from)?;
+        build_sbatch_job_spec(args, None, "sbatch")
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_flags_build_spec() {
+        let _env = EnvGuard::new();
+        let spec = k8s_spec(&[], &["--k8s", "--k8s-name", "dev", "--wrap", "x"]).unwrap();
+        let k8s = spec.k8s.expect("cluster request");
+        assert_eq!(
+            (k8s.name.as_str(), k8s.distro.as_str(), k8s.control_plane),
+            ("dev", "k0s", 1)
+        );
+
+        let argv = ["--k8s=k0s", "--k8s-name=dev", "--k8s-control-plane", "3"];
+        let spec = k8s_spec(&[], &[&argv[..], &["-N", "3", "--wrap", "x"]].concat()).unwrap();
+        let k8s = spec.k8s.expect("cluster request");
+        assert_eq!((k8s.distro.as_str(), k8s.control_plane), ("k0s", 3));
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_requires_name() {
+        let _env = EnvGuard::new();
+        let err = k8s_spec(&[], &["--k8s", "--wrap", "x"]).unwrap_err();
+        assert!(
+            err.to_string().contains("--k8s requires --k8s-name NAME"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("job id is not known"), "{err}");
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_name_without_k8s_is_rejected() {
+        let _env = EnvGuard::new();
+        let err = k8s_spec(&[], &["--k8s-name", "dev", "--wrap", "x"]).unwrap_err();
+        assert!(
+            err.to_string().contains("--k8s-name requires --k8s"),
+            "{err}"
+        );
+        let err = k8s_spec(&[], &["--k8s-control-plane", "3", "--wrap", "x"]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--k8s-control-plane requires --k8s"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_rejects_an_unknown_distro() {
+        let _env = EnvGuard::new();
+        let err = k8s_spec(&[], &["--k8s=kind", "--k8s-name", "dev", "--wrap", "x"]).unwrap_err();
+        assert!(
+            err.to_string().contains("the only accepted value is k0s"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_rejects_an_invalid_name() {
+        let _env = EnvGuard::new();
+        for name in ["Dev", "-dev", "dev-", "a_b", &"a".repeat(64)] {
+            let flag = format!("--k8s-name={name}");
+            let err = k8s_spec(&[], &["--k8s", &flag, "--wrap", "x"]).unwrap_err();
+            assert!(
+                err.to_string().contains("lowercase letters"),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_without_script_uses_wait_script() {
+        let _env = EnvGuard::new();
+        let spec = k8s_spec(&[], &["--k8s", "--k8s-name", "dev"]).unwrap();
+        assert_eq!(spec.script, "#!/bin/sh\nexec sleep infinity\n");
+    }
+
+    #[test]
+    fn sbatch_without_script_still_fails_without_k8s() {
+        let err = choose_body_source(None, None, false, true).unwrap_err();
+        assert!(
+            err.to_string().contains("no script file specified"),
+            "{err}"
+        );
+        assert_eq!(
+            choose_body_source(None, None, true, true).unwrap(),
+            BodySource::K8sWait
+        );
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_with_a_script_submits_it_unchanged() {
+        let _env = EnvGuard::new();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("job.sh");
+        let body = "#!/bin/sh\necho hello\n";
+        std::fs::write(&path, body).expect("write script");
+        let path = path.to_string_lossy().into_owned();
+        // `--k8s` right before the script: the script must not become the flag's value.
+        let spec = k8s_spec(&[], &["--k8s-name", "dev", "--k8s", &path]).unwrap();
+        assert_eq!(spec.script, body);
+        assert_eq!(spec.k8s.expect("cluster request").distro, "k0s");
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_directives_in_the_script_are_read() {
+        let _env = EnvGuard::new();
+        let directives = parse_sbatch_directives(
+            "#!/bin/sh\n#SBATCH --k8s\n#SBATCH --k8s-name=fromscript\n#SBATCH --k8s-control-plane=3\n#SBATCH -N 3\n",
+        );
+        let spec = k8s_spec(
+            &directives.iter().map(String::as_str).collect::<Vec<_>>(),
+            &["--wrap", "x"],
+        )
+        .unwrap();
+        let k8s = spec.k8s.expect("cluster request");
+        assert_eq!(
+            (k8s.name.as_str(), k8s.distro.as_str(), k8s.control_plane),
+            ("fromscript", "k0s", 3)
+        );
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_command_line_overrides_the_directive() {
+        let _env = EnvGuard::new();
+        let spec = k8s_spec(
+            &[
+                "--k8s",
+                "--k8s-name=fromscript",
+                "--k8s-control-plane=3",
+                "-N",
+                "3",
+            ],
+            &[
+                "--k8s-name",
+                "fromcli",
+                "--k8s-control-plane",
+                "1",
+                "--wrap",
+                "x",
+            ],
+        )
+        .unwrap();
+        let k8s = spec.k8s.expect("cluster request");
+        assert_eq!((k8s.name.as_str(), k8s.control_plane), ("fromcli", 1));
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_does_not_add_exclusive() {
+        let _env = EnvGuard::new();
+        let spec = k8s_spec(&[], &["--k8s", "--k8s-name", "dev", "-N", "2"]).unwrap();
+        assert!(!spec.exclusive);
+        assert_eq!(spec.num_nodes, 2);
+    }
+
+    fn k8s_submit_argv(addr: std::net::SocketAddr, extra: &[&str]) -> Vec<String> {
+        let mut argv = k8s_argv(&["--controller", &format!("http://{addr}")]);
+        argv.extend(["--export", "NONE", "--wrap", "x"].map(String::from));
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        argv
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn sbatch_k8s_needs_the_controller_capability() {
+        let _env = EnvGuard::new();
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        let err = main_with_args(k8s_submit_argv(addr, &["--k8s", "--k8s-name", "dev"]))
+            .await
+            .expect_err("an old controller must refuse a cluster job");
+        assert!(
+            err.to_string()
+                .contains("does not support Kubernetes cluster jobs yet"),
+            "{err}"
+        );
+        assert_eq!(capture.submit_job_calls(), 0);
+
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]);
+        main_with_args(k8s_submit_argv(addr, &["--k8s", "--k8s-name", "dev"]))
+            .await
+            .expect("a controller with the capability accepts it");
+        let specs = capture.submitted_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].k8s.as_ref().map(|k| k.name.as_str()), Some("dev"));
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn sbatch_without_k8s_does_not_check_the_capability() {
+        let _env = EnvGuard::new();
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_error(tonic::Code::Unavailable);
+        main_with_args(k8s_submit_argv(addr, &[]))
+            .await
+            .expect("an ordinary job never pings for the capability");
+        assert_eq!(capture.submit_job_calls(), 1);
+        assert!(capture.submitted_specs()[0].k8s.is_none());
     }
 }

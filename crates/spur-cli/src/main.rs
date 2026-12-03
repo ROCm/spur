@@ -17,6 +17,7 @@ mod interactive;
 mod job_id_arg;
 mod jobtime;
 mod k8s;
+mod k8s_job_opts;
 #[cfg(test)]
 mod mock_agent;
 #[cfg(test)]

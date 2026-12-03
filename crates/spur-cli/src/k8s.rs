@@ -14,7 +14,12 @@ use spur_proto::proto::{
 
 /// Manage the SPUR-provisioned k0s cluster.
 #[derive(Parser, Debug)]
-#[command(name = "k8s", about = "Manage the SPUR-provisioned k0s cluster")]
+#[command(
+    name = "k8s",
+    about = "Manage the SPUR-provisioned k0s cluster",
+    after_help = "A cluster can also run as a job: sbatch --k8s --k8s-name NAME --exclusive ...\n\
+                  Fetch its kubeconfig with `spur k8s kubeconfig NAME`."
+)]
 pub struct K8sArgs {
     /// Controller address
     #[arg(
@@ -87,11 +92,24 @@ pub enum K8sCommand {
         #[arg(long)]
         reset: bool,
     },
-    /// Show cluster phase + per-node component status.
-    Status,
+    /// Show cluster phase + per-node component status. With a job id or cluster name, show that
+    /// cluster job's instead.
+    Status {
+        /// A cluster job's id (digits) or cluster name; omit for the `spur k8s up` cluster.
+        #[arg(value_name = "JOB_OR_NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        target: Option<String>,
+    },
     /// Print a kubeconfig to stdout. Default: your own scope. `--admin`: cluster-admin (admins only).
-    /// `--user X`: another user's scope (admins only).
+    /// `--user X`: another user's scope (admins only). With a job id or cluster name, print that
+    /// cluster job's kubeconfig instead.
     Kubeconfig {
+        /// A cluster job's id (digits) or cluster name; omit for the `spur k8s up` cluster.
+        #[arg(
+            value_name = "JOB_OR_NAME",
+            conflicts_with_all = ["user", "admin"],
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        target: Option<String>,
         /// Mint a scoped kubeconfig for this SPUR user; targeting anyone but yourself needs admin.
         #[arg(long)]
         user: Option<String>,
@@ -152,8 +170,12 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             force,
         } => cmd_remove_nodes(&controller, nodes, drain_timeout, force).await,
         K8sCommand::Down { reset } => cmd_down(&controller, reset).await,
-        K8sCommand::Status => cmd_status(&controller).await,
-        K8sCommand::Kubeconfig { user, admin } => cmd_kubeconfig(&controller, user, admin).await,
+        K8sCommand::Status { target } => cmd_status(&controller, target.as_deref()).await,
+        K8sCommand::Kubeconfig {
+            target,
+            user,
+            admin,
+        } => cmd_kubeconfig(&controller, target.as_deref(), user, admin).await,
         K8sCommand::InstallK0s {
             version,
             path,
@@ -318,12 +340,52 @@ async fn cmd_down(controller: &str, reset: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_status(controller: &str) -> Result<()> {
+/// All digits is a job id, anything else a cluster name.
+fn cluster_target(target: Option<&str>) -> Result<(u32, String)> {
+    let Some(target) = target else {
+        return Ok((0, String::new()));
+    };
+    if !target.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok((0, target.to_string()));
+    }
+    let job_id = target
+        .parse()
+        .map_err(|_| anyhow::anyhow!("job id {target} is out of range"))?;
+    Ok((job_id, String::new()))
+}
+
+fn status_request(target: Option<&str>) -> Result<ClusterStatusRequest> {
+    let (job_id, cluster_name) = cluster_target(target)?;
+    Ok(ClusterStatusRequest {
+        job_id,
+        cluster_name,
+    })
+}
+
+fn kubeconfig_request(
+    target: Option<&str>,
+    user: Option<String>,
+    admin: bool,
+) -> Result<ClusterKubeconfigRequest> {
+    let (job_id, cluster_name) = cluster_target(target)?;
+    if target.is_some() && (user.is_some() || admin) {
+        anyhow::bail!(
+            "--user and --admin apply to the `spur k8s up` cluster, not to a job's cluster"
+        );
+    }
+    Ok(ClusterKubeconfigRequest {
+        user: user.unwrap_or_default(),
+        caller: effective_user(),
+        admin,
+        job_id,
+        cluster_name,
+    })
+}
+
+async fn cmd_status(controller: &str, target: Option<&str>) -> Result<()> {
+    let request = status_request(target)?;
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
-    let resp = client
-        .cluster_status(ClusterStatusRequest::default())
-        .await?
-        .into_inner();
+    let resp = client.cluster_status(request).await?.into_inner();
     println!("phase: {}", resp.phase);
     if !resp.control_plane_nodes.is_empty() {
         println!("control-plane: {}", resp.control_plane_nodes.join(", "));
@@ -352,17 +414,15 @@ async fn cmd_status(controller: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_kubeconfig(controller: &str, user: Option<String>, admin: bool) -> Result<()> {
+async fn cmd_kubeconfig(
+    controller: &str,
+    target: Option<&str>,
+    user: Option<String>,
+    admin: bool,
+) -> Result<()> {
+    let request = kubeconfig_request(target, user, admin)?;
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
-    let resp = client
-        .cluster_kubeconfig(ClusterKubeconfigRequest {
-            user: user.unwrap_or_default(),
-            caller: effective_user(),
-            admin,
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
+    let resp = client.cluster_kubeconfig(request).await?.into_inner();
     // stdout = data (the YAML), so it can be redirected to a kubeconfig file.
     print!("{}", resp.kubeconfig);
     Ok(())
@@ -477,7 +537,7 @@ mod tests {
         let args = K8sArgs::try_parse_from(["k8s", "down", "--reset"]).unwrap();
         assert!(matches!(args.command, K8sCommand::Down { reset: true }));
         let args = K8sArgs::try_parse_from(["k8s", "status"]).unwrap();
-        assert!(matches!(args.command, K8sCommand::Status));
+        assert!(matches!(args.command, K8sCommand::Status { target: None }));
     }
 
     #[test]
@@ -531,7 +591,7 @@ mod tests {
     fn kubeconfig_bare_is_self_scoped() {
         let args = K8sArgs::try_parse_from(["k8s", "kubeconfig"]).unwrap();
         match args.command {
-            K8sCommand::Kubeconfig { user, admin } => {
+            K8sCommand::Kubeconfig { user, admin, .. } => {
                 assert_eq!(user, None);
                 assert!(!admin);
             }
@@ -557,5 +617,124 @@ mod tests {
             clap::error::ErrorKind::ArgumentConflict,
             "--admin and --user must be mutually exclusive"
         );
+    }
+
+    fn parse_kubeconfig(args: &[&str]) -> Result<ClusterKubeconfigRequest> {
+        let mut argv = vec!["k8s", "kubeconfig"];
+        argv.extend_from_slice(args);
+        match K8sArgs::try_parse_from(argv)?.command {
+            K8sCommand::Kubeconfig {
+                target,
+                user,
+                admin,
+            } => kubeconfig_request(target.as_deref(), user, admin),
+            _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn k8s_kubeconfig_accepts_job_id_or_name() {
+        let by_id = parse_kubeconfig(&["42"]).unwrap();
+        assert_eq!((by_id.job_id, by_id.cluster_name.as_str()), (42, ""));
+        let by_name = parse_kubeconfig(&["train"]).unwrap();
+        assert_eq!(
+            (by_name.job_id, by_name.cluster_name.as_str()),
+            (0, "train")
+        );
+        let neither = parse_kubeconfig(&[]).unwrap();
+        assert_eq!((neither.job_id, neither.cluster_name.as_str()), (0, ""));
+        let name_with_digits = parse_kubeconfig(&["4x4"]).unwrap();
+        assert_eq!(name_with_digits.cluster_name, "4x4");
+        assert!(parse_kubeconfig(&["99999999999"]).is_err());
+    }
+
+    #[test]
+    fn k8s_kubeconfig_rejects_a_scoped_request_for_a_job_cluster() {
+        for flags in [&["train", "--admin"][..], &["train", "--user", "bob"][..]] {
+            let err = parse_kubeconfig(flags).unwrap_err();
+            let clap_err = err.downcast::<clap::Error>().expect("a usage error");
+            assert_eq!(clap_err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        let err = kubeconfig_request(Some("train"), Some("bob".into()), false).unwrap_err();
+        assert!(err.to_string().contains("not to a job's cluster"), "{err}");
+    }
+
+    #[test]
+    fn k8s_status_accepts_job_id_or_name() {
+        let status = |args: &[&str]| {
+            let mut argv = vec!["k8s", "status"];
+            argv.extend_from_slice(args);
+            match K8sArgs::try_parse_from(argv).unwrap().command {
+                K8sCommand::Status { target } => status_request(target.as_deref()).unwrap(),
+                _ => panic!("wrong command"),
+            }
+        };
+        let by_id = status(&["7"]);
+        assert_eq!((by_id.job_id, by_id.cluster_name.as_str()), (7, ""));
+        let by_name = status(&["train"]);
+        assert_eq!(
+            (by_name.job_id, by_name.cluster_name.as_str()),
+            (0, "train")
+        );
+        assert_eq!(status(&[]), ClusterStatusRequest::default());
+    }
+
+    #[test]
+    fn existing_k8s_subcommands_unchanged() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["k8s"];
+            argv.extend_from_slice(args);
+            K8sArgs::try_parse_from(argv).unwrap().command
+        };
+        assert!(matches!(
+            parse(&["up", "--replicas", "3", "--nodes", "n[1-3]"]),
+            K8sCommand::Up {
+                replicas: Some(3),
+                nodes: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["down", "--reset"]),
+            K8sCommand::Down { reset: true }
+        ));
+        assert!(matches!(
+            parse(&["status"]),
+            K8sCommand::Status { target: None }
+        ));
+        assert!(matches!(
+            parse(&["add-nodes", "--nodes", "n4"]),
+            K8sCommand::AddNodes { .. }
+        ));
+        assert!(matches!(
+            parse(&["remove-nodes", "--nodes", "n4", "--force"]),
+            K8sCommand::RemoveNodes { force: true, .. }
+        ));
+        let request = match parse(&["kubeconfig", "--user", "bob"]) {
+            K8sCommand::Kubeconfig {
+                target,
+                user,
+                admin,
+            } => kubeconfig_request(target.as_deref(), user, admin).unwrap(),
+            _ => panic!("wrong command"),
+        };
+        assert_eq!(
+            (
+                request.user.as_str(),
+                request.admin,
+                request.job_id,
+                request.cluster_name.as_str()
+            ),
+            ("bob", false, 0, "")
+        );
+        let admin = match parse(&["kubeconfig", "--admin"]) {
+            K8sCommand::Kubeconfig {
+                target,
+                user,
+                admin,
+            } => kubeconfig_request(target.as_deref(), user, admin).unwrap(),
+            _ => panic!("wrong command"),
+        };
+        assert!(admin.admin && admin.user.is_empty());
     }
 }
