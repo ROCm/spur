@@ -21437,6 +21437,33 @@ mod tests {
         );
     }
 
+    // The controller does not retry a FailedPrecondition, so a request for a job that does not own
+    // the node must come back with that code, and before any k0s command (the node owns no job).
+    #[tokio::test]
+    async fn kubeconfig_and_join_token_for_another_job_are_failed_precondition() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+
+        let err = svc
+            .get_kubeconfig(as_controller(GetKubeconfigRequest {
+                cluster_job_id: 8,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("job 8 does not own this node");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        let err = svc
+            .create_k0s_join_token(as_controller(CreateK0sJoinTokenRequest {
+                cluster_job_id: 8,
+                role: "worker".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("job 8 does not own this node");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
     // The reply carries the whole error chain, so an unreadable record is named for the operator.
     #[tokio::test]
     async fn stop_cluster_component_reports_the_file_behind_an_unreadable_record() {

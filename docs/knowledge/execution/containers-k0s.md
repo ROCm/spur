@@ -330,8 +330,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   component is another job's. Adoption, stop and both start checks use it.
 - A stop for N is decided by `plan_stop` from the recorded job and whether a component is
   present, and the request's `reset`. Another job recorded: refused. N recorded: stopped if
-  present or if `reset` is set (a reset that failed leaves the record, so the retry runs it
-  again), and its record and kubeconfig are released once that succeeded. Nothing recorded: a present component is the
+  present or if `reset` is set and data is left in the k0s data directory (a reset that failed
+  leaves the record, so the retry runs it again; with no data there is nothing to reset, which
+  covers a node where k0s never installed), and its record and kubeconfig are released once that
+  succeeded. Nothing recorded: a present component is the
   `spur k8s up` cluster's, so the stop is refused (`JobRefused`, `FailedPrecondition`) and
   stops nothing; with none it succeeds, so a retry converges. N is fenced in every case.
   Release failures (kubeconfig directory first, record last) make the stop report failure.
@@ -349,8 +351,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   first), and a zero-id start ignores one too (with a warning), and is refused only by a readable record. The
   kubeconfig root's existing directory and its parent must be owned by the agent's user and
   not group- or world-writable.
-- A recorded job is stale only when no live spurd unit exists (`adoption_plan`): a unit that is
-  restarting, enabled but not started yet or unparseable keeps its record. A zero-id stop drops
+- A recorded job is stale at startup only when no live spurd unit exists (`adoption_plan`) and
+  the k0s data directory is empty (`cluster_data_left`): a unit that is restarting, enabled but not
+  started yet or unparseable keeps its record, and so does left data, which a reset may still owe. A zero-id stop drops
   the record and kubeconfig of whatever it stopped, so a stale record cannot block the next job.
 - The agent's kubelet name is the lowercased OS hostname (`kubernetes_node_name`): k0s passes no
   `--hostname-override`, and spurd's own node name may be set with `--hostname`.

@@ -784,11 +784,15 @@ enum StopPlan {
     Stop,
 }
 
-/// What a stop for `job` does. `component_present` is a tracked component or a spurd-owned unit
-/// on the host. Job 0 is the legacy stop and always goes ahead. A component with no recorded job
-/// is the `spur k8s up` cluster's, never a job's, so a job's stop leaves it alone. A reset for the
-/// recorded job runs even with nothing present: the record outlives a reset that failed.
-fn plan_stop(job: u32, recorded: Option<u32>, component_present: bool, reset: bool) -> StopPlan {
+/// What a stop for `job` does. Job 0 always stops. A component with no recorded job is the legacy
+/// cluster's, so a job's stop leaves it alone. `rerun_reset` (reset asked, data left) makes the
+/// recorded job's stop run with no component: the record outlives a failed reset.
+fn plan_stop(
+    job: u32,
+    recorded: Option<u32>,
+    component_present: bool,
+    rerun_reset: bool,
+) -> StopPlan {
     if job == 0 {
         return StopPlan::Stop;
     }
@@ -796,7 +800,7 @@ fn plan_stop(job: u32, recorded: Option<u32>, component_present: bool, reset: bo
         Some(other) if other != job => StopPlan::Refuse(JobRefused(format!(
             "this node's k0s component belongs to cluster job {other}, not job {job}"
         ))),
-        Some(_) if component_present || reset => StopPlan::Stop,
+        Some(_) if component_present || rerun_reset => StopPlan::Stop,
         Some(_) => StopPlan::NothingToStop,
         None if component_present => StopPlan::Refuse(foreign_component_refusal(job)),
         None => StopPlan::NothingToStop,
@@ -1592,6 +1596,15 @@ impl K0sAgent {
             }
             AdoptOutcome::OwnedUnitPresent => {}
             AdoptOutcome::NoUnit => {
+                // Data left means a reset may still be owed; the job's retried stop releases it.
+                match self.cluster_data_left().await {
+                    Ok(false) => {}
+                    Ok(true) => return,
+                    Err(e) => {
+                        warn!(error = %e, "keeping the cluster job record: cannot tell whether data is left");
+                        return;
+                    }
+                }
                 if let Err(e) = self.forget_owner().await {
                     warn!(error = %e, "could not drop the stale cluster job record");
                 }
@@ -1950,19 +1963,22 @@ impl K0sAgent {
     /// No record means no cluster of this agent's is on the node, so data under the k0s data
     /// directory belongs to an earlier cluster whose etcd and CA the job's control plane would adopt.
     async fn refuse_leftover_cluster_data(&self) -> anyhow::Result<()> {
-        let dir = &self.k0s_data_dir;
-        let found = dir_is_non_empty(dir)
-            .await
-            .with_context(|| format!("read the k0s data directory {}", dir.display()))?;
-        if !found {
+        if !self.cluster_data_left().await? {
             return Ok(());
         }
         Err(JobRefused(format!(
-            "{} holds cluster data left by an earlier cluster; run `spur k8s down --reset` on \
-             this node (or remove the directory) before starting a cluster job",
-            dir.display()
+            "{dir} holds cluster data left by an earlier cluster; on this node, as root, run \
+             `k0s reset` (or remove {dir}) before starting a cluster job",
+            dir = self.k0s_data_dir.display()
         ))
         .into())
+    }
+
+    async fn cluster_data_left(&self) -> anyhow::Result<bool> {
+        let dir = &self.k0s_data_dir;
+        dir_is_non_empty(dir)
+            .await
+            .with_context(|| format!("read the k0s data directory {}", dir.display()))
     }
 
     /// Second check, immediately before the unit starts, under the fence a stop's record write
@@ -2204,7 +2220,9 @@ impl K0sAgent {
             return Err(UnitStateUndetermined.into());
         }
         let present = presence != UnitPresence::None;
-        match plan_stop(job, recorded, present, reset) {
+        let rerun_reset =
+            reset && recorded == Some(job) && !present && self.cluster_data_left().await?;
+        match plan_stop(job, recorded, present, rerun_reset) {
             StopPlan::Refuse(refusal) => return Err(refusal.into()),
             StopPlan::NothingToStop => {}
             StopPlan::Stop => stop().await?,
@@ -2965,11 +2983,13 @@ mod tests {
     }
 
     fn job_agent(dir: &Path) -> K0sAgent {
-        K0sAgent::from_config(&spur_core::config::ClusterConfig::default())
+        let mut agent = K0sAgent::from_config(&spur_core::config::ClusterConfig::default())
             .with_state_dir(dir.join("state"))
             .with_kubeconfig_root(dir.join("run").join("k8s"))
             .with_k0s_data_dir(dir.join("k0s-data"))
-            .with_host_double(false)
+            .with_host_double(false);
+        agent.k0s_binary = dir.join("no-k0s");
+        agent
     }
 
     fn marker_supervisor() -> ClusterSupervisor {
@@ -4505,6 +4525,7 @@ mod tests {
             .await;
         assert!(failed.is_err());
         assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        leave_cluster_data(dir.path());
 
         let reset_again = AtomicBool::new(false);
         agent
@@ -4521,6 +4542,67 @@ mod tests {
             .unwrap();
         assert!(reset_again.load(Ordering::SeqCst), "the reset ran again");
         assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_with_reset_succeeds_where_k0s_was_never_installed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+
+        let ran = AtomicBool::new(false);
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async {
+                    ran.store(true, Ordering::SeqCst);
+                    anyhow::bail!("failed to run `k0s reset`")
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!ran.load(Ordering::SeqCst), "there was nothing to reset");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_restart_after_a_failed_reset_keeps_the_owner_until_the_reset_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        leave_cluster_data(dir.path());
+        let failed = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async { anyhow::bail!("k0s reset failed") },
+            )
+            .await;
+        assert!(failed.is_err());
+
+        let restarted = job_agent(dir.path());
+        restarted.adopt(AdoptOutcome::NoUnit).await;
+        assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
+
+        let reset_ran = AtomicBool::new(false);
+        restarted
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async {
+                    reset_ran.store(true, Ordering::SeqCst);
+                    std::fs::remove_dir_all(dir.path().join("k0s-data")).unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reset_ran.load(Ordering::SeqCst), "the retried stop reset");
+        assert_eq!(restarted.cluster_job().await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -4674,7 +4756,8 @@ mod tests {
             text.contains(&dir.path().join("k0s-data").display().to_string()),
             "{text}"
         );
-        assert!(text.contains("spur k8s down --reset"), "{text}");
+        assert!(text.contains("as root, run `k0s reset`"), "{text}");
+        assert!(!text.contains("spur k8s down"), "{text}");
         assert_eq!(agent.cluster_job().await.unwrap(), None);
     }
 
