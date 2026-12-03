@@ -1426,45 +1426,44 @@ impl ControllerService {
     }
 
     /// A cluster job's owner gets root on its nodes. Runs on the node that handles the
-    /// write, after `bind_spec_to_identity`, so `spec.user` is the verified caller.
+    /// write, after `bind_spec_to_identity`, so `spec.user` is the verified caller. It also sets
+    /// `submit_grant_unverifiable` from the same single read, never from the client.
     fn authorize_k8s_cluster_job(
         &self,
-        spec: &spur_core::job::JobSpec,
+        spec: &mut spur_core::job::JobSpec,
         identity: Option<&spur_core::auth::Identity>,
     ) -> Result<(), Status> {
         if spec.k8s.is_none() {
             return Ok(());
         }
-        let permitted = crate::k8s_submit::k8s_submit_permitted(
-            identity.map(|id| id.user.as_str()),
-            self.caller_is_operator(identity),
-            &spec.user,
-            self.cluster.association_cache().is_operator(&spec.user),
-        );
-        if permitted {
-            return Ok(());
-        }
-        Err(Status::permission_denied(
-            "Kubernetes cluster jobs are limited to Spur Operators and Administrators",
-        ))
-    }
-
-    /// Sets `submit_grant_unverifiable` from what this controller can see, never from the client,
-    /// so a start can tell a revoked owner from one admitted by a credential it cannot re-read.
-    fn record_unverifiable_grant(&self, spec: &mut spur_core::job::JobSpec) {
-        if spec.k8s.is_none() {
-            return;
-        }
-        let groups = if crate::k8s_submit::owner_groups_wanted(&self.cluster.config().auth) {
-            crate::k8s_submit::lookup_owner_groups(&spec.user)
-        } else {
-            Ok(Vec::new())
+        let auth = &self.cluster.config().auth;
+        let cache = self.cluster.association_cache();
+        let groups = match identity {
+            Some(id) if crate::k8s_submit::owner_groups_wanted(auth) => {
+                crate::k8s_submit::lookup_owner_groups(&id.user)
+            }
+            _ => Ok(Vec::new()),
         };
-        let unverifiable =
-            crate::k8s_submit::submit_grant_unverifiable(&self.cluster, spec, groups);
-        if let Some(k8s) = spec.k8s.as_mut() {
-            k8s.submit_grant_unverifiable = unverifiable;
+        let grant = crate::k8s_submit::k8s_submit_grant(
+            auth,
+            crate::k8s_submit::SubmitInputs {
+                caller: identity,
+                owner: &spec.user,
+                owner_operates: cache.is_operator(&spec.user),
+                accounting_level: identity.and_then(|id| cache.admin_level(&id.user)),
+                accounting_readable: self.cluster.association_limits_readable(),
+                groups,
+            },
+        );
+        if !grant.permitted {
+            return Err(Status::permission_denied(
+                "Kubernetes cluster jobs are limited to Spur Operators and Administrators",
+            ));
         }
+        if let Some(k8s) = spec.k8s.as_mut() {
+            k8s.submit_grant_unverifiable = grant.unverifiable;
+        }
+        Ok(())
     }
 
     /// Who may cancel a job they do not own.
@@ -2056,8 +2055,7 @@ impl SlurmController for ControllerService {
 
         let mut core_spec = proto_to_job_spec(spec)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
-        self.authorize_k8s_cluster_job(&core_spec, identity.as_ref())?;
-        self.record_unverifiable_grant(&mut core_spec);
+        self.authorize_k8s_cluster_job(&mut core_spec, identity.as_ref())?;
 
         // Clamp a non-privileged caller's base priority to the configured ceiling before it reaches
         // the scheduler, so one submission cannot front-run the whole queue. Non-fatal: clamp + warn.
@@ -8467,6 +8465,26 @@ mod tests {
             ),
             "without the recorded grant nothing the controller can read permits carol"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_group_lookup_does_not_make_a_grant_unverifiable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = step_test_config();
+        // The user is unknown to the host, so the group lookup fails.
+        config.auth.operator_groups = vec!["ops".into()];
+        let svc = test_service_with(&dir, config).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("olga", "Operator");
+        let id = svc
+            .submit_job(identity_request("olga", k8s_submit_spec("dev")))
+            .await
+            .expect("accounting grants olga whatever the group lookup says")
+            .into_inner()
+            .job_id;
+        assert!(!stored_grant_flag(&svc, id));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
