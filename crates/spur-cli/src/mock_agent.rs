@@ -231,6 +231,7 @@ mock_agent_impl! {
             -> proto::CreateK0sJoinTokenResponse;
         drain_k8s_node(proto::DrainK8sNodeRequest) -> proto::DrainK8sNodeResponse;
         delete_k8s_node(proto::DeleteK8sNodeRequest) -> proto::DeleteK8sNodeResponse;
+        list_k8s_nodes(proto::ListK8sNodesRequest) -> proto::ListK8sNodesResponse;
         get_kubeconfig(proto::GetKubeconfigRequest) -> proto::GetKubeconfigResponse;
         apply_mesh(proto::MeshMembership) -> proto::ApplyMeshResponse;
     }

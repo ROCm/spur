@@ -975,6 +975,15 @@ impl SlurmAgent for VirtualAgent {
         ))
     }
 
+    async fn list_k8s_nodes(
+        &self,
+        _request: Request<spur_proto::proto::ListK8sNodesRequest>,
+    ) -> Result<Response<spur_proto::proto::ListK8sNodesResponse>, Status> {
+        Err(Status::unimplemented(
+            "cluster components not supported for K8s agent",
+        ))
+    }
+
     async fn get_kubeconfig(
         &self,
         _request: Request<GetKubeconfigRequest>,

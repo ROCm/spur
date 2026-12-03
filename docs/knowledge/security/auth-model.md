@@ -122,7 +122,7 @@ The per-mode outcomes are in `docs/admin-guide/configuration.rst`
   client-supplied value, so `user = "root"` passes. This is a boundary only
   under `required`.
 - **Agent**: controller-only RPCs (launch, run, cancel, suspend, kubeconfig,
-  join token, start/stop cluster component, install k8s kubeconfig, drain/delete
+  join token, start/stop cluster component, install k8s kubeconfig, list/drain/delete
   k8s node, apply mesh)
   require `Identity::is_controller()` (subject `CONTROLLER_SUBJECT`).
   A valid user credential authenticates but cannot drive them. An anonymous

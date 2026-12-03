@@ -10332,6 +10332,12 @@ mod tests {
         ) -> Result<Response<spur_proto::proto::DeleteK8sNodeResponse>, Status> {
             Err(Status::unimplemented("not used in tests"))
         }
+        async fn list_k8s_nodes(
+            &self,
+            _request: Request<spur_proto::proto::ListK8sNodesRequest>,
+        ) -> Result<Response<spur_proto::proto::ListK8sNodesResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
         async fn get_kubeconfig(
             &self,
             _request: Request<spur_proto::proto::GetKubeconfigRequest>,

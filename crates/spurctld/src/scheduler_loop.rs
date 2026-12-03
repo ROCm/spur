@@ -8110,6 +8110,14 @@ pub(crate) mod tests {
                 Err(tonic::Status::unimplemented("not used in tests"))
             }
 
+            async fn list_k8s_nodes(
+                &self,
+                _request: tonic::Request<spur_proto::proto::ListK8sNodesRequest>,
+            ) -> Result<tonic::Response<spur_proto::proto::ListK8sNodesResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used in tests"))
+            }
+
             async fn get_kubeconfig(
                 &self,
                 _request: tonic::Request<spur_proto::proto::GetKubeconfigRequest>,

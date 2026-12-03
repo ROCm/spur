@@ -435,6 +435,12 @@ mod tests {
         ) -> Result<tonic::Response<spur_proto::proto::DeleteK8sNodeResponse>, Status> {
             Err(Status::unimplemented("not used in this test"))
         }
+        async fn list_k8s_nodes(
+            &self,
+            _request: tonic::Request<spur_proto::proto::ListK8sNodesRequest>,
+        ) -> Result<tonic::Response<spur_proto::proto::ListK8sNodesResponse>, Status> {
+            Err(Status::unimplemented("not used in this test"))
+        }
         async fn get_kubeconfig(
             &self,
             _request: tonic::Request<spur_proto::proto::GetKubeconfigRequest>,

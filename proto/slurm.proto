@@ -847,6 +847,10 @@ service SlurmAgent {
   // Delete a (drained, stopped) k8s Node object by name (shells `k0s kubectl delete node`).
   // Control-plane-only. Called after the component is stopped so the kubelet can't re-register.
   rpc DeleteK8sNode(DeleteK8sNodeRequest) returns (DeleteK8sNodeResponse);
+  // Controller-only: the cluster's registered Kubernetes nodes and whether each is Ready, read
+  // through `k0s kubectl` on a control-plane node. Refused unless this node runs a control-plane
+  // component of the cluster (`cluster_job_id`).
+  rpc ListK8sNodes(ListK8sNodesRequest) returns (ListK8sNodesResponse);
   rpc GetKubeconfig(GetKubeconfigRequest) returns (GetKubeconfigResponse);
 
   // Apply the full-mesh WireGuard membership on this node: the controller pushes the
@@ -1763,6 +1767,17 @@ message DeleteK8sNodeRequest {
 message DeleteK8sNodeResponse {
   bool deleted = 1;                 // true if the Node object was deleted (or already absent)
   string message = 2;               // detail on failure
+}
+
+message ListK8sNodesRequest {
+  uint32 cluster_job_id = 1;        // the job the cluster belongs to; 0 = the cluster brought up with `spur k8s up`
+}
+message K8sNodeCondition {
+  string name = 1;                  // the Kubernetes node name
+  bool ready = 2;                   // its Ready condition is True
+}
+message ListK8sNodesResponse {
+  repeated K8sNodeCondition nodes = 1;
 }
 
 message GetKubeconfigRequest {
