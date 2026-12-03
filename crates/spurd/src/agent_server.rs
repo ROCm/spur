@@ -11178,6 +11178,16 @@ impl SlurmAgent for AgentService {
         }))
     }
 
+    async fn install_k8s_kubeconfig(
+        &self,
+        request: Request<InstallK8sKubeconfigRequest>,
+    ) -> Result<Response<InstallK8sKubeconfigResponse>, Status> {
+        Self::require_controller(&request)?;
+        Err(Status::unimplemented(
+            "InstallK8sKubeconfig is not supported yet",
+        ))
+    }
+
     async fn create_k0s_join_token(
         &self,
         request: Request<CreateK0sJoinTokenRequest>,
@@ -21160,7 +21170,10 @@ mod tests {
         let svc = cluster_test_service();
 
         let err = svc
-            .stop_cluster_component(as_user(StopClusterComponentRequest { reset: true }))
+            .stop_cluster_component(as_user(StopClusterComponentRequest {
+                reset: true,
+                ..Default::default()
+            }))
             .await
             .expect_err("a user token must not stop the cluster component");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);

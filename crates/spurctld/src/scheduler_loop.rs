@@ -3266,6 +3266,7 @@ async fn dispatch_to_agent(
             layout_revision: Some(params.layout_revision),
             node_memory_ceiling_mb: params.node_memory_ceiling_mb,
             script_placement: params.script_placement.to_string(),
+            start_gate_timeout_secs: 0,
         })
         .await
         .map_err(dispatch_error_from_status)?;
@@ -7916,6 +7917,16 @@ pub(crate) mod tests {
                 _request: tonic::Request<spur_proto::proto::GetClusterComponentStatusRequest>,
             ) -> Result<
                 tonic::Response<spur_proto::proto::GetClusterComponentStatusResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used in tests"))
+            }
+
+            async fn install_k8s_kubeconfig(
+                &self,
+                _request: tonic::Request<spur_proto::proto::InstallK8sKubeconfigRequest>,
+            ) -> Result<
+                tonic::Response<spur_proto::proto::InstallK8sKubeconfigResponse>,
                 tonic::Status,
             > {
                 Err(tonic::Status::unimplemented("not used in tests"))

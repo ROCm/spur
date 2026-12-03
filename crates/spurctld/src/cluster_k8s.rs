@@ -2342,7 +2342,10 @@ async fn send_stop_within(
             .await
             .map_err(|e| format!("connect to agent {node} failed: {e}"))?;
         client
-            .stop_cluster_component(StopClusterComponentRequest { reset })
+            .stop_cluster_component(StopClusterComponentRequest {
+                reset,
+                cluster_job_id: 0,
+            })
             .await
             .map_err(|e| format!("stop_cluster_component {node} failed: {e}"))
     };
@@ -2880,6 +2883,7 @@ pub(crate) fn spawn_start_component(
                 join_token,
                 k0s_config,
                 node_ip,
+                cluster_job_id: 0,
             };
             client
                 .start_cluster_component(req)
@@ -2910,7 +2914,10 @@ fn spawn_stop_component(cluster: &ClusterManager, node: &str, reset: bool) {
         match crate::agent_client::connect(endpoint).await {
             Ok(mut client) => {
                 match client
-                    .stop_cluster_component(StopClusterComponentRequest { reset })
+                    .stop_cluster_component(StopClusterComponentRequest {
+                        reset,
+                        cluster_job_id: 0,
+                    })
                     .await
                 {
                     Ok(resp) => {

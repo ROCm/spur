@@ -10156,6 +10156,12 @@ mod tests {
         {
             Err(Status::unimplemented("not used in tests"))
         }
+        async fn install_k8s_kubeconfig(
+            &self,
+            _request: Request<spur_proto::proto::InstallK8sKubeconfigRequest>,
+        ) -> Result<Response<spur_proto::proto::InstallK8sKubeconfigResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
         async fn create_k0s_join_token(
             &self,
             _request: Request<spur_proto::proto::CreateK0sJoinTokenRequest>,

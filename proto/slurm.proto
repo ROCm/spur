@@ -832,6 +832,9 @@ service SlurmAgent {
   rpc StartClusterComponent(StartClusterComponentRequest) returns (StartClusterComponentResponse);
   rpc StopClusterComponent(StopClusterComponentRequest) returns (StopClusterComponentResponse);
   rpc GetClusterComponentStatus(GetClusterComponentStatusRequest) returns (GetClusterComponentStatusResponse);
+  // Controller-only: write the job's kubeconfig where the job's user can read it. Refused unless
+  // the agent's cluster component belongs to `cluster_job_id`.
+  rpc InstallK8sKubeconfig(InstallK8sKubeconfigRequest) returns (InstallK8sKubeconfigResponse);
 
   // -- Control-plane-only cluster admin: the controller calls these on
   //    the control-plane node's agent, which shells `k0s` against the running
@@ -1396,6 +1399,9 @@ message LaunchJobRequest {
   // Where the batch script runs, as the controller resolved it: "batch-host" (task_offset 0
   // only) or "all-nodes". Empty from older controllers; the agent then reads it off the script.
   string script_placement = 17;
+  // How long the supervisor holds the job at its start gate before giving up, in seconds.
+  // 0 = the agent's default.
+  uint32 start_gate_timeout_secs = 18;
 }
 
 // Why a launch was rejected, when the controller's response depends on it.
@@ -1682,6 +1688,8 @@ message StartClusterComponentRequest {
   optional string k0s_config = 3;
   // Worker kubelet --node-ip (its mesh IP) for native-routing CNIs. Empty = k0s picks the default.
   optional string node_ip = 4;
+  // The job this cluster belongs to. 0 = the cluster brought up with `spur k8s up`.
+  uint32 cluster_job_id = 5;
 }
 message StartClusterComponentResponse {
   bool started = 1;
@@ -1691,9 +1699,23 @@ message StartClusterComponentResponse {
 
 message StopClusterComponentRequest {
   bool reset = 1;              // also `k0s reset` (destructive)
+  // The job this cluster belongs to. 0 = the cluster brought up with `spur k8s up`.
+  uint32 cluster_job_id = 2;
 }
 message StopClusterComponentResponse {
   bool stopped = 1;
+  string message = 2;
+}
+
+// Installs the job's admin kubeconfig on the node hosting its cluster, owned by the job's user.
+message InstallK8sKubeconfigRequest {
+  uint32 cluster_job_id = 1;
+  uint32 uid = 2;            // owner of the file: the job's user
+  uint32 gid = 3;
+  string kubeconfig = 4;     // admin credential: never log
+}
+message InstallK8sKubeconfigResponse {
+  bool installed = 1;
   string message = 2;
 }
 

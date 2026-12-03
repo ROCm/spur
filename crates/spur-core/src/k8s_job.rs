@@ -3,9 +3,23 @@
 
 //! A job's request to be a Kubernetes cluster rather than a batch script.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
+use crate::job::JobId;
+
 const MAX_NAME_LEN: usize = 63;
+
+/// Where each cluster job's kubeconfig lives on the node hosting its cluster, one directory per
+/// job. `/run` so a credential never survives a reboot.
+pub const K8S_JOB_RUN_DIR: &str = "/run/spur/k8s";
+
+pub fn kubeconfig_path(job_id: JobId) -> PathBuf {
+    PathBuf::from(K8S_JOB_RUN_DIR)
+        .join(job_id.to_string())
+        .join("kubeconfig")
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +85,14 @@ mod tests {
             distro: K8sDistro::K0s,
             control_plane,
         }
+    }
+
+    #[test]
+    fn kubeconfig_path_is_one_directory_per_job() {
+        assert_eq!(
+            kubeconfig_path(42),
+            PathBuf::from("/run/spur/k8s/42/kubeconfig")
+        );
     }
 
     #[test]

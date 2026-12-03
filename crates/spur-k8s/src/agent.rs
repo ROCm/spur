@@ -939,6 +939,15 @@ impl SlurmAgent for VirtualAgent {
         ))
     }
 
+    async fn install_k8s_kubeconfig(
+        &self,
+        _request: Request<InstallK8sKubeconfigRequest>,
+    ) -> Result<Response<InstallK8sKubeconfigResponse>, Status> {
+        Err(Status::unimplemented(
+            "cluster components not supported for K8s agent",
+        ))
+    }
+
     async fn create_k0s_join_token(
         &self,
         _request: Request<CreateK0sJoinTokenRequest>,
