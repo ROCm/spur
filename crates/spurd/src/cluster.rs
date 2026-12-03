@@ -95,6 +95,8 @@ enum UnitOwner {
     Spurd,
     Foreign,
     Unknown,
+    /// The host has no `systemctl`, so there is no unit to speak of.
+    NoSystemd,
 }
 
 /// A stop that left its unit running, as opposed to one that failed later, e.g. in `k0s reset`
@@ -345,12 +347,13 @@ impl ClusterSupervisor {
     /// so a same-named unit installed elsewhere is judged by its own file.
     async fn unit_owner(&self) -> UnitOwner {
         let unit = self.unit_file_name();
-        let Ok(out) = Command::new("systemctl")
+        let out = match Command::new("systemctl")
             .args(["show", &unit, "-p", "FragmentPath", "--value"])
             .output()
             .await
-        else {
-            return UnitOwner::Unknown;
+        {
+            Ok(out) => out,
+            Err(e) => return probe_failure_owner(&e),
         };
         if !out.status.success() {
             return UnitOwner::Unknown;
@@ -630,15 +633,29 @@ impl ClusterJobStore {
         match std::fs::read_to_string(self.dir.join(name)) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", self.dir.join(name).display()),
+            )),
         }
     }
 
+    /// An unparseable file is an error: "no owner" means "not a job's component", so a damaged
+    /// record must not read as one.
     fn owner(&self) -> std::io::Result<Option<u32>> {
-        let text = self.read(OWNER_FILE)?;
-        Ok(text
-            .and_then(|t| t.trim().parse().ok())
-            .filter(|&job| job != 0))
+        let Some(text) = self.read(OWNER_FILE)? else {
+            return Ok(None);
+        };
+        let job: u32 = text.trim().parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} does not hold a job id",
+                    self.dir.join(OWNER_FILE).display()
+                ),
+            )
+        })?;
+        Ok((job != 0).then_some(job))
     }
 
     fn set_owner(&self, job: u32) -> std::io::Result<()> {
@@ -675,18 +692,9 @@ impl ClusterJobStore {
         Ok(self.stopped()?.contains(&job))
     }
 
-    /// A stop must still be recorded when the file is damaged, so the readable ids are kept and
-    /// the file is rewritten whole.
+    /// Fails on a damaged file rather than rewriting it: the ids it held are the fence.
     fn record_stopped(&self, job: u32) -> std::io::Result<()> {
-        let mut jobs = match self.stopped() {
-            Ok(jobs) => jobs,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                warn!(error = %e, "rewriting a damaged stopped-job record");
-                let text = self.read(STOPPED_FILE)?.unwrap_or_default();
-                text.lines().filter_map(|l| l.trim().parse().ok()).collect()
-            }
-            Err(e) => return Err(e),
-        };
+        let mut jobs = self.stopped()?;
         jobs.retain(|&j| j != job);
         jobs.push(job);
         let excess = jobs.len().saturating_sub(STOPPED_JOBS_KEPT);
@@ -738,9 +746,9 @@ fn start_refusal(
         Some(other) if other != job => Some(JobRefused(format!(
             "this node's k0s component belongs to cluster job {other}"
         ))),
-        None if component_running => Some(JobRefused(
-            "a k0s component not tied to a job is running on this node".into(),
-        )),
+        None if component_running => Some(JobRefused(format!(
+            "this node runs a k0s component that does not belong to cluster job {job}"
+        ))),
         _ => None,
     }
 }
@@ -771,16 +779,38 @@ fn plan_stop(job: u32, recorded: Option<u32>, component_present: bool) -> StopPl
     }
 }
 
-/// A unit spurd wrote, or one whose writer cannot be told (fail closed, as `stop_untracked`).
-fn is_owned_unit(owner: UnitOwner) -> bool {
-    matches!(owner, UnitOwner::Spurd | UnitOwner::Unknown)
+/// What a failed `systemctl` spawn says about the host: no binary means no systemd units; any
+/// other failure may be transient, so the unit's owner is unknown.
+fn probe_failure_owner(e: &std::io::Error) -> UnitOwner {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => UnitOwner::NoSystemd,
+        _ => UnitOwner::Unknown,
+    }
+}
+
+/// Whether a k0s unit is a component on the node: spurd's and enabled or not stopped. A unit file
+/// that is disabled and inactive/failed is what `systemctl disable --now` leaves behind and is
+/// not one. A unit whose writer could not be told counts (fail closed; a retry converges).
+fn unit_is_live(owner: UnitOwner, enabled: bool, active_state: &str) -> bool {
+    match owner {
+        UnitOwner::Absent | UnitOwner::Foreign | UnitOwner::NoSystemd => false,
+        UnitOwner::Unknown => true,
+        UnitOwner::Spurd => enabled || !matches!(active_state, "inactive" | "failed"),
+    }
 }
 
 /// One k0s unit as the host reports it.
 struct UnitObservation {
     role: ClusterRole,
-    active: bool,
     owner: UnitOwner,
+    enabled: bool,
+    state: String,
+}
+
+impl UnitObservation {
+    fn is_live(&self) -> bool {
+        unit_is_live(self.owner, self.enabled, &self.state)
+    }
 }
 
 enum AdoptPlan {
@@ -789,16 +819,16 @@ enum AdoptPlan {
     NoUnit,
 }
 
-/// A recorded job is stale only when no spurd-owned unit exists at all: a unit that is
-/// restarting, not started yet, or not adoptable still belongs to its job.
+/// A recorded job is stale only when no live spurd unit exists at all: a unit that is
+/// restarting, enabled but not started yet, or not adoptable still belongs to its job.
 fn adoption_plan(units: &[UnitObservation]) -> AdoptPlan {
     if let Some(unit) = units
         .iter()
-        .find(|u| u.active && u.owner == UnitOwner::Spurd)
+        .find(|u| u.state == "active" && u.owner == UnitOwner::Spurd)
     {
         return AdoptPlan::Adopt(unit.role);
     }
-    if units.iter().any(|u| is_owned_unit(u.owner)) {
+    if units.iter().any(UnitObservation::is_live) {
         return AdoptPlan::KeepOwner;
     }
     AdoptPlan::NoUnit
@@ -979,11 +1009,11 @@ const CDI_SPEC_PATH: &str = "/etc/cdi/amd.json";
 /// a device-empty spec. Atomic (temp + rename). NOTE: `amd.com/gpu` is also claimed by the ROCm
 /// k8s-device-plugin; acceptable for Phase-2 containerd injection — a native spur-device-plugin is
 /// a later milestone.
-async fn write_cdi_spec() -> anyhow::Result<()> {
+async fn write_cdi_spec() -> anyhow::Result<bool> {
     let specs = spur_devices::discovery::discover_gpu_cdi();
     if specs.is_empty() {
         info!("no AMD GPUs discovered; not writing a CDI spec");
-        return Ok(());
+        return Ok(false);
     }
     let count = specs.len();
     tokio::task::spawn_blocking(move || {
@@ -992,7 +1022,16 @@ async fn write_cdi_spec() -> anyhow::Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("write CDI spec task failed: {e}"))??;
     info!(count, "wrote AMD GPU CDI spec(s) to /etc/cdi");
-    Ok(())
+    Ok(true)
+}
+
+/// Records `spec` as written by this start only when `outcome` says a file was written.
+fn record_cdi_write(written: &mut Vec<PathBuf>, outcome: anyhow::Result<bool>, spec: &Path) {
+    match outcome {
+        Ok(true) => written.push(spec.to_path_buf()),
+        Ok(false) => {}
+        Err(e) => warn!(error = %e, "failed to write GPU CDI spec (continuing)"),
+    }
 }
 
 /// Remove the CDI spec on teardown (best-effort).
@@ -1137,6 +1176,11 @@ impl K0sAgent {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_kubeconfig_root(&mut self, root: PathBuf) {
+        self.kubeconfig_root = root;
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_host_double(&mut self, owned_unit_present: bool) {
         self.host_double = Some(owned_unit_present);
     }
@@ -1147,7 +1191,9 @@ impl K0sAgent {
         self
     }
 
-    /// Every step that would reach systemd, `k0s` or `/etc` passes through here first.
+    /// Test builds only: with a host double installed, `start` and `stop` fail here before they
+    /// reach systemd, `k0s` or `/etc`, and the live-unit probe is answered by the double. Status
+    /// and adoption probes are read-only and not guarded.
     fn host_guard(&self) -> anyhow::Result<()> {
         #[cfg(test)]
         if self.host_double.is_some() {
@@ -1217,17 +1263,27 @@ impl K0sAgent {
         // Controller & Single share k0scontroller.service; the ExecStart disambiguates them.
         for role in [ClusterRole::Controller, ClusterRole::Worker] {
             let probe = self.probe_supervisor(role);
+            let owner = probe.unit_owner().await;
+            let (enabled, state) = if owner == UnitOwner::Spurd {
+                (
+                    probe.unit_status_is(&["is-enabled"], "enabled").await,
+                    probe.component_state().await,
+                )
+            } else {
+                (false, "inactive".to_string())
+            };
             units.push(UnitObservation {
                 role,
-                active: probe.unit_status_is(&["is-active"], "active").await,
-                owner: probe.unit_owner().await,
+                owner,
+                enabled,
+                state,
             });
         }
         units
     }
 
-    /// Whether the host has a unit spurd wrote, running or not.
-    async fn owned_unit_present(&self) -> bool {
+    /// Whether the host has a live spurd-owned k0s unit, tracked or not.
+    async fn live_unit_present(&self) -> bool {
         #[cfg(test)]
         if let Some(present) = self.host_double {
             return present;
@@ -1235,14 +1291,14 @@ impl K0sAgent {
         self.observe_units()
             .await
             .iter()
-            .any(|u| is_owned_unit(u.owner))
+            .any(UnitObservation::is_live)
     }
 
     async fn find_running_unit(&self) -> AdoptOutcome {
         let units = self.observe_units().await;
         for unit in units
             .iter()
-            .filter(|u| u.active && u.owner == UnitOwner::Foreign)
+            .filter(|u| u.state == "active" && u.owner == UnitOwner::Foreign)
         {
             // Adopting rewrites the unit as spurd's on the next heal, so an operator's own k0s
             // would silently become spurd's and stoppable.
@@ -1346,10 +1402,8 @@ impl K0sAgent {
         };
         // Worker/single nodes run pods, so write the GPU CDI spec before k0s starts (best-effort).
         if role != ClusterRole::Controller {
-            match write_cdi_spec().await {
-                Ok(()) => written.push(PathBuf::from(CDI_SPEC_PATH)),
-                Err(e) => warn!(error = %e, "failed to write GPU CDI spec (continuing)"),
-            }
+            let outcome = write_cdi_spec().await;
+            record_cdi_write(&mut written, outcome, Path::new(CDI_SPEC_PATH));
         }
         // Control-plane nodes (controller/single) run k0s's manifest deployer, so ship the storage
         // addon by writing its manifest there for k0s to apply (best-effort — a bad write must not
@@ -1394,12 +1448,12 @@ impl K0sAgent {
     /// belongs to someone else, otherwise record the job before anything is downloaded or started.
     async fn admit_start(&self, job: u32) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
-        let running = self.active.lock().await.is_some();
         let jobs = self.jobs();
         let stopped = jobs
             .is_stopped(job)
             .context("read the stopped-job record")?;
         let recorded = jobs.owner().context("read the cluster job record")?;
+        let running = self.component_present(recorded).await;
         if let Some(refusal) = start_refusal(job, stopped, recorded, running) {
             return Err(refusal.into());
         }
@@ -1431,11 +1485,13 @@ impl K0sAgent {
             .is_stopped(job)
             .context("read the stopped-job record")?
         {
+            // Only job `job`'s own files: a start for another job or a legacy cluster is refused
+            // before it writes anything (`admit_start`).
             discard_files(written).await;
             return Err(stopped_refusal(job).into());
         }
         let recorded = jobs.owner().context("read the cluster job record")?;
-        let running = self.active.lock().await.is_some();
+        let running = self.component_present(recorded).await;
         if let Some(refusal) = start_refusal(job, false, recorded, running) {
             return Err(refusal.into());
         }
@@ -1443,6 +1499,15 @@ impl K0sAgent {
             jobs.set_owner(job).context("record the cluster job")?;
         }
         launch().await
+    }
+
+    /// A component is on the node when one is tracked or a live spurd unit exists. A start or
+    /// stop for the recorded job needs no probe: the component is that job's.
+    async fn component_present(&self, recorded: Option<u32>) -> bool {
+        if self.active.lock().await.is_some() {
+            return true;
+        }
+        recorded.is_none() && self.live_unit_present().await
     }
 
     /// The cluster job this node's component belongs to; `None` for a legacy component.
@@ -1453,9 +1518,13 @@ impl K0sAgent {
     /// Forget the recorded job and remove its kubeconfig: its component is gone.
     async fn forget_owner(&self) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
-        match self.jobs().owner().context("read the cluster job record")? {
-            Some(job) => self.release_job(job),
-            None => Ok(()),
+        match self.jobs().owner() {
+            Ok(Some(job)) => self.release_job(job),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                warn!(error = %e, "not releasing a cluster job: its record is unreadable");
+                Ok(())
+            }
         }
     }
 
@@ -1529,14 +1598,30 @@ impl K0sAgent {
     }
 
     pub async fn stop_for_job(&self, reset: bool, job: u32) -> anyhow::Result<()> {
-        self.stop_job_with(job, || self.owned_unit_present(), || self.stop(reset))
+        self.stop_job_with(job, || self.live_unit_present(), || self.stop(reset))
             .await
+    }
+
+    /// A stop with job id 0 on a node with a recorded job is that job's stop: fencing it first
+    /// makes an in-flight `bring_up` finish before the stop proceeds, and keeps a late start out.
+    /// With no recorded job (or an unreadable record) nothing is taken before the stop.
+    async fn fence_recorded_job(&self) -> anyhow::Result<()> {
+        let _fence = self.fence.lock().await;
+        let jobs = self.jobs();
+        match jobs.owner() {
+            Ok(Some(job)) => jobs.record_stopped(job).context("record the stopped job"),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                warn!(error = %e, "stopping without fencing: the cluster job record is unreadable");
+                Ok(())
+            }
+        }
     }
 
     /// A stop for a cluster job first records that the job is stopped here, so a start still on its
     /// way cannot bring the unit back afterwards, then stops the component only if it is the
     /// job's (`plan_stop`). The job's record and kubeconfig go once nothing of it is left. A job
-    /// id of 0 is the legacy stop: whatever runs is stopped, and nothing is fenced.
+    /// id of 0 stops whatever runs; it fences only a recorded job (`fence_recorded_job`).
     async fn stop_job_with<P, PFut, F, Fut>(
         &self,
         job: u32,
@@ -1550,6 +1635,7 @@ impl K0sAgent {
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
         if job == 0 {
+            self.fence_recorded_job().await?;
             stop().await?;
             return self.forget_owner().await;
         }
@@ -1615,7 +1701,7 @@ impl K0sAgent {
                 UnitOwner::Foreign => {
                     foreign_running |= probe.unit_status_is(&["is-active"], "active").await;
                 }
-                UnitOwner::Absent => {}
+                UnitOwner::Absent | UnitOwner::NoSystemd => {}
             }
         }
         for probe in &ours {
@@ -2348,7 +2434,10 @@ mod tests {
             .await
             .expect_err("a legacy cluster runs");
         assert!(was_refused(&err), "{err:#}");
-        assert!(err.to_string().contains("not tied to a job"), "{err:#}");
+        assert!(
+            err.to_string().contains("does not belong to cluster job 9"),
+            "{err:#}"
+        );
         assert_eq!(legacy.cluster_job().await.unwrap(), None);
     }
 
@@ -2411,7 +2500,11 @@ mod tests {
             .await
             .expect("a zero job id stops whatever is recorded");
         assert!(stopped_anything.load(Ordering::SeqCst));
-        assert!(agent.jobs().stopped().unwrap().is_empty());
+        assert_eq!(
+            agent.jobs().stopped().unwrap(),
+            vec![7],
+            "a zero-id stop of a recorded job fences that job"
+        );
         assert_eq!(
             agent.cluster_job().await.unwrap(),
             None,
@@ -2708,12 +2801,117 @@ mod tests {
         assert_eq!(plan_name(plan_stop(5, Some(6), false)), "refuse");
     }
 
-    fn observation(role: ClusterRole, active: bool, owner: UnitOwner) -> UnitObservation {
+    fn observation(
+        role: ClusterRole,
+        state: &str,
+        enabled: bool,
+        owner: UnitOwner,
+    ) -> UnitObservation {
         UnitObservation {
             role,
-            active,
             owner,
+            enabled,
+            state: state.to_string(),
         }
+    }
+
+    #[test]
+    fn a_disabled_stopped_unit_file_is_not_a_live_component() {
+        // `systemctl disable --now` leaves the unit file behind.
+        assert!(!unit_is_live(UnitOwner::Spurd, false, "inactive"));
+        assert!(!unit_is_live(UnitOwner::Spurd, false, "failed"));
+        assert!(!unit_is_live(UnitOwner::Absent, true, "active"));
+        assert!(!unit_is_live(UnitOwner::Foreign, true, "active"));
+    }
+
+    #[test]
+    fn an_enabled_unit_is_live_even_when_not_active() {
+        assert!(unit_is_live(UnitOwner::Spurd, true, "inactive"));
+        assert!(unit_is_live(UnitOwner::Spurd, true, "failed"));
+    }
+
+    #[test]
+    fn an_activating_unit_is_live() {
+        for state in ["active", "activating", "reloading", "deactivating"] {
+            assert!(unit_is_live(UnitOwner::Spurd, false, state), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_transient_probe_failure_counts_as_live() {
+        assert!(unit_is_live(UnitOwner::Unknown, false, "inactive"));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(probe_failure_owner(&denied), UnitOwner::Unknown);
+    }
+
+    #[test]
+    fn no_systemctl_means_no_live_component() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let owner = probe_failure_owner(&missing);
+        assert_eq!(owner, UnitOwner::NoSystemd);
+        assert!(!unit_is_live(owner, true, "active"));
+    }
+
+    #[test]
+    fn a_cdi_spec_is_recorded_only_when_this_start_wrote_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let spec = dir.path().join("amd.json");
+        let mut written = Vec::new();
+        record_cdi_write(&mut written, Ok(false), &spec);
+        record_cdi_write(&mut written, Err(anyhow::anyhow!("boom")), &spec);
+        assert!(
+            written.is_empty(),
+            "no GPUs, or a failed write: nothing written"
+        );
+        record_cdi_write(&mut written, Ok(true), &spec);
+        assert_eq!(written, vec![spec]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_stop_for_a_job_converges_after_a_non_reset_stop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+
+        let stops = std::sync::atomic::AtomicU32::new(0);
+        // While the unit is enabled and running the first stop stops it; afterwards the unit file
+        // stays behind but is disabled and inactive, which is what the probe then reports.
+        agent
+            .stop_job_with(
+                7,
+                || async { unit_is_live(UnitOwner::Spurd, true, "active") },
+                || async {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            agent
+                .stop_job_with(
+                    7,
+                    || async { unit_is_live(UnitOwner::Spurd, false, "inactive") },
+                    || async {
+                        stops.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("a retry after a successful stop converges");
+        }
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+        let fresh_dir = tempfile::TempDir::new().unwrap();
+        let fresh = job_agent(fresh_dir.path());
+        fresh
+            .stop_job_with(
+                9,
+                || async { unit_is_live(UnitOwner::Spurd, false, "inactive") },
+                || async { Ok(()) },
+            )
+            .await
+            .expect("a never-started job on a node that once hosted k0s");
     }
 
     #[tokio::test]
@@ -2721,13 +2919,18 @@ mod tests {
         // `activating (auto-restart)`, a unit not started yet at boot, a spurd killed just after
         // `systemctl start`: the unit exists, so the job still owns it.
         let units = [
-            observation(ClusterRole::Controller, false, UnitOwner::Spurd),
-            observation(ClusterRole::Worker, false, UnitOwner::Absent),
+            observation(ClusterRole::Controller, "inactive", true, UnitOwner::Spurd),
+            observation(ClusterRole::Worker, "inactive", false, UnitOwner::Absent),
         ];
         assert!(matches!(adoption_plan(&units), AdoptPlan::KeepOwner));
         let unknown = [
-            observation(ClusterRole::Controller, false, UnitOwner::Unknown),
-            observation(ClusterRole::Worker, false, UnitOwner::Absent),
+            observation(
+                ClusterRole::Controller,
+                "inactive",
+                true,
+                UnitOwner::Unknown,
+            ),
+            observation(ClusterRole::Worker, "inactive", false, UnitOwner::Absent),
         ];
         assert!(matches!(adoption_plan(&unknown), AdoptPlan::KeepOwner));
 
@@ -2742,19 +2945,29 @@ mod tests {
     async fn adoption_drops_the_owner_only_when_no_owned_unit_exists() {
         for units in [
             [
-                observation(ClusterRole::Controller, false, UnitOwner::Absent),
-                observation(ClusterRole::Worker, false, UnitOwner::Absent),
+                observation(
+                    ClusterRole::Controller,
+                    "inactive",
+                    false,
+                    UnitOwner::Absent,
+                ),
+                observation(ClusterRole::Worker, "inactive", false, UnitOwner::Absent),
             ],
             [
-                observation(ClusterRole::Controller, true, UnitOwner::Foreign),
-                observation(ClusterRole::Worker, false, UnitOwner::Foreign),
+                observation(ClusterRole::Controller, "active", true, UnitOwner::Foreign),
+                observation(ClusterRole::Worker, "inactive", false, UnitOwner::Foreign),
             ],
         ] {
             assert!(matches!(adoption_plan(&units), AdoptPlan::NoUnit));
         }
         let running = [
-            observation(ClusterRole::Controller, false, UnitOwner::Absent),
-            observation(ClusterRole::Worker, true, UnitOwner::Spurd),
+            observation(
+                ClusterRole::Controller,
+                "inactive",
+                false,
+                UnitOwner::Absent,
+            ),
+            observation(ClusterRole::Worker, "active", true, UnitOwner::Spurd),
         ];
         assert!(matches!(
             adoption_plan(&running),
@@ -2990,11 +3203,156 @@ mod tests {
         let ran = agent.commit_start(0, &[], || async { Ok(1) }).await;
         assert_eq!(ran.unwrap(), 1, "a zero-id start does not read the file");
 
-        agent
+        let err = agent
             .stop_job_with(8, || async { false }, || async { Ok(()) })
             .await
-            .expect("a stop is still recorded");
-        assert_eq!(agent.jobs().stopped().unwrap(), vec![3, 8]);
+            .expect_err("a stop fails closed too; the file is repaired by hand");
+        assert!(!was_refused(&err));
+        assert!(
+            format!("{err:#}").contains(&file.display().to_string()),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"3\nnot-a-job\n");
+
+        std::fs::write(&file, [0xff, 0xfe, b'\n']).unwrap();
+        let err = agent
+            .stop_job_with(8, || async { false }, || async { Ok(()) })
+            .await
+            .expect_err("a file that is not UTF-8 is just as unreadable");
+        assert!(
+            format!("{err:#}").contains(&file.display().to_string()),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_for_a_job_is_refused_on_a_node_with_an_untracked_live_component() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path()).with_host_double(true);
+        let token = dir.path().join("token");
+        std::fs::write(&token, "legacy-token").unwrap();
+
+        let err = agent
+            .admit_start(7)
+            .await
+            .expect_err("a legacy unit is live");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(
+            err.to_string().contains("does not belong to cluster job 7"),
+            "{err:#}"
+        );
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+
+        let started = AtomicBool::new(false);
+        let err = agent
+            .commit_start(7, std::slice::from_ref(&token), || async {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect_err("the second check refuses it too");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(token.exists(), "files a legacy unit uses are left alone");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn start_for_the_recorded_job_is_allowed_when_its_unit_is_untracked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        // A restarted spurd that did not adopt job 7's live unit.
+        agent.set_host_double(true);
+
+        agent.admit_start(7).await.expect("the same job again");
+        let started = AtomicBool::new(false);
+        agent
+            .commit_start(7, &[], || async {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect("idempotent");
+        assert!(started.load(Ordering::SeqCst));
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_zero_id_stop_fences_the_recorded_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (uid, gid) = own_ids();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        agent.install_kubeconfig(7, uid, gid, "kc").await.unwrap();
+
+        let jobs = agent.jobs();
+        agent
+            .stop_job_with(
+                0,
+                || async { false },
+                || async {
+                    assert!(jobs.is_stopped(7).unwrap(), "fenced before the stop runs");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert!(!dir.path().join("run/k8s/7").exists());
+        let err = agent.admit_start(7).await.expect_err("job 7 is fenced");
+        assert!(was_refused(&err), "{err:#}");
+
+        let legacy_dir = tempfile::TempDir::new().unwrap();
+        let legacy = job_agent(legacy_dir.path());
+        let jobs = legacy.jobs();
+        legacy
+            .stop_job_with(
+                0,
+                || async { false },
+                || async {
+                    assert!(jobs.stopped().unwrap().is_empty(), "nothing to fence");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(legacy.jobs().stopped().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_owner_file_fails_job_starts_and_stops_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        let file = dir.path().join("state/k8s-cluster/job");
+        std::fs::write(&file, "seven").unwrap();
+        let names_file =
+            |err: &anyhow::Error| format!("{err:#}").contains(&file.display().to_string());
+
+        let err = agent.admit_start(8).await.expect_err("fails closed");
+        assert!(!was_refused(&err) && names_file(&err), "{err:#}");
+        let err = agent
+            .stop_job_with(8, || async { false }, || async { Ok(()) })
+            .await
+            .expect_err("fails closed");
+        assert!(!was_refused(&err) && names_file(&err), "{err:#}");
+
+        let stopped = AtomicBool::new(false);
+        agent
+            .stop_job_with(
+                0,
+                || async { false },
+                || async {
+                    stopped.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("a zero-id stop behaves as before");
+        assert!(stopped.load(Ordering::SeqCst));
+        let ran = agent.commit_start(0, &[], || async { Ok(1) }).await;
+        assert_eq!(ran.unwrap(), 1);
     }
 
     #[tokio::test]
