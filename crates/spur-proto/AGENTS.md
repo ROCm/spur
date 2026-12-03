@@ -16,7 +16,6 @@ them with explicit `cargo:rerun-if-changed`.
 - `JobSpec.k8s` (`K8sClusterSpec`), `JobInfo.k8s` (`K8sClusterInfo`) and `GetJobsRequest.k8s_only` carry the
   Kubernetes-cluster job request. An empty `distro` means `k0s` and `control_plane` 0 means 1; `spurctld`'s
   `proto_to_job_spec` applies both and rejects other distros.
-
 - `cluster_job_id` on `StartClusterComponentRequest`/`StopClusterComponentRequest` is 0 for the
   legacy cluster (`spur k8s up`). `InstallK8sKubeconfig` and `LaunchJobRequest.start_gate_timeout_secs`
   (0 = agent default) belong to agents advertising `CAP_K8S_JOB_CLUSTER`; an older agent ignores

@@ -811,11 +811,8 @@ async fn process_assignment_inner(
     let dispatched = dispatch_spec.is_some();
     if let Some(mut dspec) = dispatch_spec {
         // The stored spec keeps the user's environment; only what reaches the agent is rewritten.
-        if dspec.k8s.is_some() {
-            let api_host = all_nodes
-                .first()
-                .map(|name| crate::k8s_job_lifecycle::node_api_host(&cluster, name))
-                .unwrap_or_default();
+        if let Some(k8s) = dspec.k8s.clone() {
+            let api_host = crate::k8s_job_lifecycle::planned_api_host(&cluster, &k8s, &all_nodes);
             crate::k8s_job_lifecycle::apply_k8s_job_env(&mut dspec, job_id, &api_host);
         }
         match confirm_dispatch_on_nodes(
@@ -11202,6 +11199,12 @@ pub(crate) mod tests {
             assert_eq!(env["SPUR_K8S_NAME"], "dev");
             assert!(env["SPUR_K8S_API"].starts_with("https://"));
             assert!(env["SPUR_K8S_API"].ends_with(":6443"));
+            let k8s = job.spec.k8s.as_ref().unwrap();
+            let planned = crate::k8s_job_lifecycle::planned_api_host(&cm, k8s, &["n1".into()]);
+            assert_eq!(
+                env["SPUR_K8S_API"],
+                crate::k8s_job_lifecycle::api_endpoint(&planned)
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

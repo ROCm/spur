@@ -213,15 +213,19 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
     component status, `kubernetes_node_name`, falling back to the lowercased Spur name; drain and
     delete still send the Spur name); with the list unavailable no such member has joined
     (`joined_members`). The gate's failure reason names the Spur and Kubernetes node of each
-    worker that is up but not Ready, and the last list error, which `LiveOps` also logs once per
-    change of message. The release is re-sent
-    after a failover or a partly failed attempt; the agent makes that harmless (agent side below).
+    worker that is up but not Ready, and the first line of the last list error, which `LiveOps`
+    also logs once per change of `list_error_key` (code and first line, leading timestamp
+    dropped) and forgets once the cluster no longer awaits its join. The release is re-sent after
+    a failover or a partly failed attempt; the agent makes that harmless (agent side below).
   - Failing a job commits the reason first (`ClusterManager::fail_cluster_job`), then cancels the
     held launch on the agents, so an agent's report cannot end the job without the reason.
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
     (`next_job_cluster`).
   - Both `SPUR_K8S_API` and the kubeconfig `server:` use `node_api_host`.
-  - Cluster jobs are refused at submit and cancelled at start when the cluster loops were not started at boot, not when the live config says so; see the feature-gate invariant in `crates/spurctld/AGENTS.md`.
+  - Every controller must be started with the same `[cluster] enabled` value. After a failover to
+    one started with it off, cluster-job submits are refused, a pending cluster job is cancelled
+    at start, and a running one is neither released nor torn down there. The gate keys on boot,
+    not the live config; see the feature-gate invariant in `crates/spurctld/AGENTS.md`.
   The script's hold itself: `docs/knowledge/execution/job-execution.md` section 3.
 - **Upgrade every controller before the first cluster job runs.** A controller
   from before job clusters cannot deserialize `K8sJobClusterSet` or

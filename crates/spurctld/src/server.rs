@@ -19266,6 +19266,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_administrator_can_fetch_a_job_kubeconfig_when_jobs_are_private() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service_with(&dir, test_slurm_config_private(&["jobs"])).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        let request = as_caller(Request::new(job_kubeconfig_request(5, "")), "olga", true);
+        let err = svc
+            .cluster_kubeconfig(request)
+            .await
+            .expect_err("no control-plane agent is running in this test");
+        assert_eq!(err.code(), Code::Unavailable);
+        assert!(
+            err.message().contains("coming up"),
+            "got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hidden_job_cluster_without_a_record_is_not_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service_with(&dir, test_slurm_config_private(&["jobs"])).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        let ask = |job_id: u32, user: &'static str| {
+            let svc = &svc;
+            async move {
+                svc.cluster_kubeconfig(as_caller(
+                    Request::new(job_kubeconfig_request(job_id, "")),
+                    user,
+                    false,
+                ))
+                .await
+                .unwrap_err()
+            }
+        };
+
+        let hidden = ask(5, "mallory").await;
+        let missing = ask(99, "mallory").await;
+        assert_eq!(hidden.code(), Code::NotFound);
+        assert_eq!(hidden.message(), missing.message().replace("99", "5"));
+        assert_eq!(ask(5, "alice").await.code(), Code::FailedPrecondition);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_forged_caller_field_does_not_grant_the_job_kubeconfig() {
         let (_dir, svc) = kubeconfig_service_with_job("alice").await;
         for (job_id, name) in [(5, ""), (0, "dev")] {

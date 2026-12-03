@@ -3,7 +3,7 @@
 
 //! Ties a Kubernetes cluster to the life of the job it belongs to.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -72,9 +72,22 @@ pub(crate) fn node_api_host(cluster: &ClusterManager, node: &str) -> String {
 
 /// The API host of a job cluster: its first control-plane node's, empty before one is chosen.
 pub(crate) fn cluster_api_host(cluster: &ClusterManager, record: &K8sJobCluster) -> String {
-    record
-        .state
-        .control_plane_nodes
+    first_node_api_host(cluster, &record.state.control_plane_nodes)
+}
+
+/// The API host the cluster will have once the job's `allocated_nodes` start it, chosen by the
+/// same role plan the record is created from.
+pub(crate) fn planned_api_host(
+    cluster: &ClusterManager,
+    spec: &K8sJobSpec,
+    allocated_nodes: &[String],
+) -> String {
+    let (control_plane, _) = plan_roles(spec, allocated_nodes);
+    first_node_api_host(cluster, &control_plane)
+}
+
+fn first_node_api_host(cluster: &ClusterManager, control_plane: &[String]) -> String {
+    control_plane
         .first()
         .map(|name| node_api_host(cluster, name))
         .unwrap_or_default()
@@ -145,19 +158,56 @@ pub(crate) fn join_detail(not_ready: &[(String, String)], list_error: Option<&st
         ));
     }
     if let Some(error) = list_error {
+        let first_line = error.lines().next().unwrap_or_default();
         detail.push_str(&format!(
-            "; the cluster's node list was unavailable: {error}"
+            "; the cluster's node list was unavailable: {first_line}"
         ));
     }
     detail
 }
 
-/// Whether a node-list failure is worth a log line: only when its message differs from the last
-/// one logged for the cluster, so a cluster stuck on one error logs it once. Records `current`.
+/// What makes two node-list failures the same one: the first line, without a leading timestamp,
+/// since kubectl stderr can stamp every attempt differently.
+pub(crate) fn list_error_key(error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or_default();
+    let (code, message) = first_line.split_once(": ").unwrap_or(("", first_line));
+    let mut rest = message.trim_start();
+    while let Some((token, after)) = rest.split_once(' ') {
+        if !is_timestamp_token(token) {
+            break;
+        }
+        rest = after.trim_start();
+    }
+    format!("{code}: {rest}")
+}
+
+fn is_timestamp_token(token: &str) -> bool {
+    let token = token.trim_matches(|c| c == '[' || c == ']');
+    let is_clock_char =
+        |c: char| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | '/' | 'T' | 'Z' | '+');
+    if let Some(klog_date) = token.strip_prefix(['E', 'I', 'W', 'F']) {
+        if klog_date.len() == 4 && klog_date.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    token.starts_with(|c: char| c.is_ascii_digit())
+        && token.contains(|c| matches!(c, '-' | ':' | '/'))
+        && token.chars().all(is_clock_char)
+}
+
+/// Whether a node-list failure is worth a log line: only when it differs, by `list_error_key`,
+/// from the last one logged for the cluster, so a cluster stuck on one error logs it once.
+/// Records `current`.
 pub(crate) fn should_log_list_error(last: &mut Option<String>, current: Option<&str>) -> bool {
-    let changed = last.as_deref() != current;
-    *last = current.map(str::to_string);
+    let key = current.map(list_error_key);
+    let changed = *last != key;
+    *last = key;
     changed && current.is_some()
+}
+
+/// Drops the log-once state of clusters that are no longer waiting for their nodes to join.
+pub(crate) fn retain_awaiting<V>(errors: &mut HashMap<JobId, V>, awaiting: &BTreeSet<JobId>) {
+    errors.retain(|job_id, _| awaiting.contains(job_id));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -279,6 +329,8 @@ pub(crate) trait LifecycleOps: Send + Sync {
     async fn fail(&self, job: &Job, reason: String) -> anyhow::Result<bool>;
     /// Stop the held launch on the agents.
     async fn cancel_launch(&self, job: &Job);
+    /// The clusters still waiting for their nodes to join; anything remembered about others goes.
+    fn retain_awaiting(&self, awaiting: &BTreeSet<JobId>);
 }
 
 pub(crate) async fn tick(
@@ -294,6 +346,19 @@ pub(crate) async fn tick(
     });
     let mut ids: BTreeSet<JobId> = running.iter().map(|j| j.job_id).collect();
     ids.extend(cluster.k8s_job_clusters().iter().map(|r| r.job_id));
+
+    let awaiting: BTreeSet<JobId> = ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            let step = next_step(
+                cluster.get_job(*id).as_ref(),
+                cluster.k8s_job_cluster(*id).as_ref(),
+            );
+            step == Step::AwaitJoin
+        })
+        .collect();
+    ops.retain_awaiting(&awaiting);
 
     // One task per cluster so a slow node of one job cannot hold up the others.
     let mut tasks = tokio::task::JoinSet::new();
@@ -505,7 +570,7 @@ async fn hand_over(
 pub(crate) struct LiveOps {
     cluster: Arc<ClusterManager>,
     /// The last node-list failure logged per cluster. Leader-local: a new leader logs it again.
-    list_errors: std::sync::Mutex<std::collections::HashMap<JobId, String>>,
+    list_errors: std::sync::Mutex<HashMap<JobId, String>>,
 }
 
 impl LiveOps {
@@ -631,6 +696,14 @@ impl LifecycleOps for LiveOps {
         Ok(self.cluster.fail_cluster_job(job.job_id, reason)?)
     }
 
+    fn retain_awaiting(&self, awaiting: &BTreeSet<JobId>) {
+        let mut errors = self
+            .list_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        retain_awaiting(&mut errors, awaiting);
+    }
+
     async fn cancel_launch(&self, job: &Job) {
         crate::scheduler_loop::cancel_job_on_nodes(
             &self.cluster,
@@ -661,7 +734,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, timeout: D
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::sync::{Arc, Mutex};
 
     use spur_core::job::{JobId, JobSpec};
@@ -683,6 +756,8 @@ pub(crate) mod test_support {
         calls: Mutex<Vec<String>>,
         release_fails: Mutex<bool>,
         fail_commits: Mutex<bool>,
+        fail_errors: Mutex<bool>,
+        awaiting: Mutex<BTreeSet<JobId>>,
         after_install: Mutex<Option<Hook>>,
     }
 
@@ -695,6 +770,8 @@ pub(crate) mod test_support {
                 calls: Mutex::default(),
                 release_fails: Mutex::default(),
                 fail_commits: Mutex::new(true),
+                fail_errors: Mutex::default(),
+                awaiting: Mutex::default(),
                 after_install: Mutex::default(),
             })
         }
@@ -721,9 +798,19 @@ pub(crate) mod test_support {
             *self.fail_commits.lock().unwrap() = commits;
         }
 
+        /// Whether `fail` errors, as when the proposal cannot be committed.
+        pub(crate) fn error_on_failure(&self, errors: bool) {
+            *self.fail_errors.lock().unwrap() = errors;
+        }
+
         /// Runs once the kubeconfig is installed, to change the world before the script starts.
         pub(crate) fn after_install(&self, hook: impl Fn() + Send + Sync + 'static) {
             *self.after_install.lock().unwrap() = Some(Box::new(hook));
+        }
+
+        /// The clusters the last tick reported as still waiting to join.
+        pub(crate) fn awaiting(&self) -> BTreeSet<JobId> {
+            self.awaiting.lock().unwrap().clone()
         }
 
         pub(crate) fn calls(&self) -> Vec<String> {
@@ -763,11 +850,18 @@ pub(crate) mod test_support {
 
         async fn fail(&self, _job: &Job, reason: String) -> anyhow::Result<bool> {
             self.calls.lock().unwrap().push(format!("fail: {reason}"));
+            if *self.fail_errors.lock().unwrap() {
+                anyhow::bail!("scripted propose failure");
+            }
             Ok(*self.fail_commits.lock().unwrap())
         }
 
         async fn cancel_launch(&self, _job: &Job) {
             self.calls.lock().unwrap().push("cancel".into());
+        }
+
+        fn retain_awaiting(&self, awaiting: &BTreeSet<JobId>) {
+            *self.awaiting.lock().unwrap() = awaiting.clone();
         }
     }
 
@@ -982,6 +1076,50 @@ mod tests {
             "{detail}"
         );
         assert_eq!(join_detail(&[], None), "");
+    }
+
+    #[test]
+    fn the_failure_keeps_only_the_first_line_of_the_node_list_error() {
+        let detail = join_detail(&[], Some("Unknown: first\nsecond\nthird"));
+        assert!(detail.ends_with("unavailable: Unknown: first"), "{detail}");
+    }
+
+    #[test]
+    fn list_errors_that_differ_only_by_a_timestamp_are_logged_once() {
+        let mut last = None;
+        let at = |stamp: &str| format!("Unknown: {stamp} error: connection refused\nmore");
+        assert!(should_log_list_error(
+            &mut last,
+            Some(&at("2026-12-03T12:00:00Z"))
+        ));
+        assert!(!should_log_list_error(
+            &mut last,
+            Some(&at("2026-12-03T12:00:05Z"))
+        ));
+        assert!(!should_log_list_error(
+            &mut last,
+            Some(&at("E1203 12:00:09.123456"))
+        ));
+        assert!(should_log_list_error(
+            &mut last,
+            Some("Unavailable: error: connection refused")
+        ));
+        assert_eq!(
+            list_error_key("Unknown: 12:00:01 refused"),
+            list_error_key("Unknown: 12:00:02 refused")
+        );
+        assert_ne!(
+            list_error_key("Unknown: 12 apples"),
+            list_error_key("Unknown: 13 apples"),
+            "a number that is not a timestamp stays part of the message"
+        );
+    }
+
+    #[test]
+    fn log_once_state_is_dropped_for_clusters_not_awaiting_a_join() {
+        let mut errors: HashMap<JobId, &str> = [(1, "a"), (2, "b"), (3, "c")].into();
+        retain_awaiting(&mut errors, &BTreeSet::from([2]));
+        assert_eq!(errors, HashMap::from([(2, "b")]));
     }
 
     #[test]
@@ -1254,6 +1392,24 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn only_a_cluster_waiting_to_join_is_reported_as_awaiting() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            assert!(fake.awaiting().is_empty(), "no record yet");
+
+            tick_now(&cm, &fake).await;
+            assert_eq!(fake.awaiting(), BTreeSet::from([id]));
+
+            let mut record = cm.k8s_job_cluster(id).unwrap();
+            record.script_released = true;
+            cm.set_k8s_job_cluster(&record).unwrap();
+            tick_now(&cm, &fake).await;
+            assert!(fake.awaiting().is_empty(), "released");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_second_tick_does_not_recreate_the_record() {
             let (_dir, cm, id) = three_node_job().await;
             let fake = FakeOps::new(&[]);
@@ -1431,6 +1587,30 @@ mod tests {
             let calls = fake.calls();
             assert_eq!(calls.len(), 1, "{calls:?}");
             assert!(calls[0].starts_with("fail: "), "{calls:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_failure_that_cannot_be_committed_is_retried_without_cancelling() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1"]);
+            fake.error_on_failure(true);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let late = cm.get_job(id).unwrap().start_time.unwrap()
+                + chrono::Duration::from_std(TIMEOUT).unwrap()
+                + chrono::Duration::seconds(1);
+            tick_at(&cm, &fake, late).await;
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].starts_with("fail: "), "{calls:?}");
+
+            fake.error_on_failure(false);
+            tick_at(&cm, &fake, late).await;
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 3, "{calls:?}");
+            assert!(calls[1].starts_with("fail: "), "{calls:?}");
+            assert_eq!(calls[2], "cancel");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
