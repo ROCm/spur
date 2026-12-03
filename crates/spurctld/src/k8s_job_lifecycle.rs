@@ -191,7 +191,7 @@ fn is_timestamp_token(token: &str) -> bool {
         }
     }
     token.starts_with(|c: char| c.is_ascii_digit())
-        && token.contains(|c| matches!(c, '-' | ':' | '/'))
+        && token.contains(['-', ':', '/'])
         && token.chars().all(is_clock_char)
 }
 
