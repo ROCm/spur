@@ -115,4 +115,7 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - Cluster job tests drive `stop_job_with` / `commit_start` with closures and a temp state dir and
   kubeconfig root, and build the agent with `with_host_double`; `K0sAgent::start`, `stop` and the
   host probe reach systemctl without it, including a zero-id stop with nothing running.
+- `list_k8s_nodes_with` takes the kubectl run as a closure; tests never reach the `k0s` binary.
+  `StepdSnapshot::at_gate` is the one definition of the gate's `QueryState` answer, shared by the
+  gate and `awaiting_release`.
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.

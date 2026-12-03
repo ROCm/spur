@@ -1146,6 +1146,113 @@ impl K0sNodeState {
     }
 }
 
+/// Upper bound on one `kubectl get nodes`, so an unreachable API server cannot pin the RPC.
+const LIST_NODES_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A node registered in the cluster's API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct K8sNode {
+    pub name: String,
+    pub ready: bool,
+}
+
+fn list_nodes_args() -> Vec<String> {
+    [
+        "kubectl",
+        "get",
+        "nodes",
+        "-o",
+        "json",
+        "--request-timeout=20s",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+async fn run_list_nodes(k0s_binary: PathBuf) -> anyhow::Result<String> {
+    let output = tokio::time::timeout(
+        LIST_NODES_TIMEOUT,
+        Command::new(&k0s_binary).args(list_nodes_args()).output(),
+    )
+    .await
+    .context("k0s kubectl get nodes timed out")??;
+    if !output.status.success() {
+        anyhow::bail!(
+            "k0s kubectl get nodes failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Why a node listing for `job` must not be served, given what the node records and runs.
+fn list_nodes_refusal(
+    job: u32,
+    recorded: Option<u32>,
+    role: Option<ClusterRole>,
+) -> Option<JobRefused> {
+    let expected = (job != 0).then_some(job);
+    if recorded != expected {
+        return Some(JobRefused(format!(
+            "this node's k0s component does not belong to cluster job {job}"
+        )));
+    }
+    match role {
+        Some(ClusterRole::Controller | ClusterRole::Single) => None,
+        _ => Some(JobRefused(
+            "this node does not run a control-plane component".into(),
+        )),
+    }
+}
+
+/// Parses `kubectl get nodes -o json`. A node counts as Ready only when its `Ready` condition
+/// is exactly `True`; blank output is an empty list.
+fn parse_k8s_nodes(output: &str) -> anyhow::Result<Vec<K8sNode>> {
+    #[derive(serde::Deserialize)]
+    struct List {
+        #[serde(default)]
+        items: Vec<Item>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Item {
+        metadata: Meta,
+        #[serde(default)]
+        status: Status,
+    }
+    #[derive(serde::Deserialize)]
+    struct Meta {
+        name: String,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct Status {
+        #[serde(default)]
+        conditions: Vec<Condition>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Condition {
+        #[serde(rename = "type")]
+        kind: String,
+        status: String,
+    }
+
+    if output.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let list: List = serde_json::from_str(output).context("parse kubectl node list")?;
+    Ok(list
+        .items
+        .into_iter()
+        .map(|item| K8sNode {
+            ready: item
+                .status
+                .conditions
+                .iter()
+                .any(|c| c.kind == "Ready" && c.status == "True"),
+            name: item.metadata.name,
+        })
+        .collect())
+}
+
 /// RPC-driven owner of this node's k0s component. The spurctld controller
 /// (`cluster_k8s`) drives it via the SlurmAgent Start/Stop/GetClusterComponentStatus RPCs. It
 /// holds the currently-desired `ClusterSupervisor` and heals its unit from a background loop.
@@ -2015,6 +2122,28 @@ impl K0sAgent {
         }
         info!(node, "k8s node object deleted");
         Ok(())
+    }
+
+    /// The cluster's registered Kubernetes nodes and their Ready state, read through `k0s kubectl`
+    /// on this control-plane node. Refused unless this node runs a control-plane component of the
+    /// cluster `job` (0 = the legacy cluster). A kubectl failure (API server not up yet) is an error.
+    pub async fn list_k8s_nodes(&self, job: u32) -> anyhow::Result<Vec<K8sNode>> {
+        let binary = self.k0s_binary.clone();
+        self.list_k8s_nodes_with(job, || run_list_nodes(binary))
+            .await
+    }
+
+    async fn list_k8s_nodes_with<F, Fut>(&self, job: u32, run: F) -> anyhow::Result<Vec<K8sNode>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<String>>,
+    {
+        let role = self.active.lock().await.as_ref().map(|sup| sup.role());
+        let recorded = self.jobs().owner().context("read the cluster job record")?;
+        if let Some(refusal) = list_nodes_refusal(job, recorded, role) {
+            return Err(refusal.into());
+        }
+        parse_k8s_nodes(&run().await?)
     }
 
     /// The node's k0s component. When there is no tracked component, it probes the k0s unit
@@ -3587,5 +3716,139 @@ mod tests {
             .await
             .unwrap();
         assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    const NODES_JSON: &str = r#"{"items":[
+        {"metadata":{"name":"w1"},"status":{"conditions":[
+            {"type":"MemoryPressure","status":"False"},
+            {"type":"Ready","status":"True"}]}},
+        {"metadata":{"name":"w2"},"status":{"conditions":[
+            {"type":"Ready","status":"False"}]}},
+        {"metadata":{"name":"w3"},"status":{"conditions":[
+            {"type":"Ready","status":"Unknown"}]}}
+    ]}"#;
+
+    #[test]
+    fn parses_ready_and_not_ready_nodes() {
+        let nodes = parse_k8s_nodes(NODES_JSON).unwrap();
+        let summary: Vec<(&str, bool)> = nodes.iter().map(|n| (n.name.as_str(), n.ready)).collect();
+        assert_eq!(summary, [("w1", true), ("w2", false), ("w3", false)]);
+    }
+
+    #[test]
+    fn a_node_without_a_ready_condition_is_not_ready() {
+        let json = r#"{"items":[
+            {"metadata":{"name":"fresh"},"status":{}},
+            {"metadata":{"name":"other"},"status":{"conditions":[{"type":"DiskPressure","status":"True"}]}}
+        ]}"#;
+        let nodes = parse_k8s_nodes(json).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.iter().all(|n| !n.ready));
+    }
+
+    #[test]
+    fn empty_output_is_no_nodes() {
+        assert!(parse_k8s_nodes("").unwrap().is_empty());
+        assert!(parse_k8s_nodes("  \n").unwrap().is_empty());
+        assert!(parse_k8s_nodes(r#"{"items":[]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unparseable_output_is_an_error() {
+        assert!(parse_k8s_nodes("error: the server is unavailable").is_err());
+    }
+
+    #[test]
+    fn list_nodes_asks_for_json_with_a_bounded_request() {
+        let args = list_nodes_args();
+        assert_eq!(&args[..5], ["kubectl", "get", "nodes", "-o", "json"]);
+        assert!(args.iter().any(|a| a.starts_with("--request-timeout=")));
+    }
+
+    fn marker_with_role(role: ClusterRole) -> ClusterSupervisor {
+        ClusterSupervisor::new(ClusterConfig {
+            role,
+            k0s_binary: PathBuf::from("/nonexistent/k0s"),
+            k0s_config: None,
+            join_token_file: None,
+            node_ip: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn list_k8s_nodes_runs_on_a_control_plane_component_of_the_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        *agent.active.lock().await = Some(marker_with_role(ClusterRole::Controller));
+
+        let nodes = agent
+            .list_k8s_nodes_with(7, || async { Ok(NODES_JSON.to_string()) })
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn list_k8s_nodes_is_refused_for_another_job_or_without_a_control_plane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        let ran = AtomicBool::new(false);
+        let run = || async {
+            ran.store(true, Ordering::SeqCst);
+            Ok(NODES_JSON.to_string())
+        };
+
+        let err = agent
+            .list_k8s_nodes_with(7, run)
+            .await
+            .expect_err("no component");
+        assert!(was_refused(&err), "{err:#}");
+
+        agent.admit_start(7).await.unwrap();
+        *agent.active.lock().await = Some(marker_with_role(ClusterRole::Worker));
+        let err = agent
+            .list_k8s_nodes_with(7, run)
+            .await
+            .expect_err("a worker");
+        assert!(was_refused(&err), "{err:#}");
+
+        *agent.active.lock().await = Some(marker_with_role(ClusterRole::Single));
+        let err = agent
+            .list_k8s_nodes_with(8, run)
+            .await
+            .expect_err("job 7 owns it");
+        assert!(was_refused(&err), "{err:#}");
+        let err = agent
+            .list_k8s_nodes_with(0, run)
+            .await
+            .expect_err("not the legacy cluster");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn list_k8s_nodes_serves_the_legacy_cluster_for_job_zero() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        *agent.active.lock().await = Some(marker_with_role(ClusterRole::Controller));
+        let nodes = agent
+            .list_k8s_nodes_with(0, || async { Ok(NODES_JSON.to_string()) })
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failing_kubectl_is_not_a_refusal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        *agent.active.lock().await = Some(marker_with_role(ClusterRole::Controller));
+        let err = agent
+            .list_k8s_nodes_with(7, || async { anyhow::bail!("connection refused") })
+            .await
+            .expect_err("kubectl failed");
+        assert!(!was_refused(&err), "{err:#}");
     }
 }

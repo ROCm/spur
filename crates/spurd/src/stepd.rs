@@ -1003,6 +1003,26 @@ impl Stepd {
 }
 
 impl StepdSnapshot {
+    /// What a supervisor reports while it still holds its workload at the launch gate.
+    fn at_gate(descriptor: &StepdDescriptor) -> Self {
+        Self {
+            job_id: descriptor.job_id,
+            run_attempt: descriptor.run_attempt,
+            step_id: descriptor.step_id,
+            active: true,
+            exit_code: None,
+            signal: None,
+            job_pid: 0,
+            cgroup_path: String::new(),
+        }
+    }
+
+    /// Whether the supervisor has not yet been released: a released workload has a pid, and a
+    /// finished one is no longer active. The gate answers with [`Self::at_gate`].
+    pub fn awaiting_release(&self) -> bool {
+        self.active && self.job_pid == 0 && self.exit_code.is_none() && self.signal.is_none()
+    }
+
     pub fn response(&self) -> StepdResponse {
         StepdResponse::State {
             job_id: self.job_id,
@@ -2077,16 +2097,7 @@ async fn serve_until_start(
             (StepdRequest::Shutdown, Some(GateOutcome::Released)) => StepdResponse::Acknowledged,
             // The agent probes readiness with QueryState before releasing the
             // job, so refusing it here would deadlock the launch.
-            (StepdRequest::QueryState, _) => StepdResponse::State {
-                job_id: descriptor.job_id,
-                run_attempt: descriptor.run_attempt,
-                step_id: descriptor.step_id,
-                active: true,
-                exit_code: None,
-                signal: None,
-                job_pid: 0,
-                cgroup_path: String::new(),
-            },
+            (StepdRequest::QueryState, _) => StepdSnapshot::at_gate(descriptor).response(),
             _ => StepdResponse::Rejected {
                 message: "job has not been started yet".into(),
             },

@@ -205,9 +205,13 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
     is refused (`preemption_mode_for` turns it into Cancel), since k0s runs outside the job.
   - A record whose job is not alive is set `Down` once; the reconcile loop finishes the teardown.
     A running job whose record is `Down` is failed.
-  - The script is released only after every member's k0s component is active (`launch_gate`,
-    timeout counted from the job's `start_time`) and the kubeconfig is installed on every member;
-    `StartJob` is skipped if the job or cluster changed during the install.
+  - The script is released only after every member has joined (`launch_gate`, timeout counted from
+    the job's `start_time`) and the kubeconfig is installed on every member; `StartJob` is skipped
+    if the job or cluster changed during the install. A controller-role member has joined when its
+    component is active; a worker or single-node member also needs its Kubernetes node Ready in
+    the cluster's API (`ListK8sNodes`, matched by the Spur node name, as drain/delete do); with
+    the list unavailable no such member has joined (`joined_members`). The release is re-sent
+    after a failover or a partly failed attempt; the agent makes that harmless (agent side below).
   - Failing a job commits the reason first (`ClusterManager::fail_cluster_job`), then cancels the
     held launch on the agents, so an agent's report cannot end the job without the reason.
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
@@ -306,6 +310,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - A recorded job is stale only when no live spurd unit exists (`adoption_plan`): a unit that is
   restarting, enabled but not started yet or unparseable keeps its record. A zero-id stop drops
   the record and kubeconfig of whatever it stopped, so a stale record cannot block the next job.
+- `ListK8sNodes` runs `k0s kubectl get nodes -o json` and is refused (`FailedPrecondition`) unless
+  this node's tracked component is a controller or single-node one that belongs to the requested
+  job (job 0: the legacy cluster, no recorded job). A kubectl failure is `Unavailable`.
+- `StartJob` for a supervisor already past its gate (`supervisor_is_released`: its `QueryState`
+  is not the gate's answer, `StepdSnapshot::awaiting_release`) is a no-op: no binding check, no
+  stop. An unreachable supervisor counts as still gated, so the existing failure paths apply.
 - `InstallK8sKubeconfig` writes `spur_core::k8s_job::kubeconfig_path(job)` under
   `/run`, owned by the job's user. It needs root (a chown to another user), refuses
   symlinked targets, and is refused unless the recorded job matches. The
