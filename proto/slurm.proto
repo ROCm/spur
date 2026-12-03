@@ -1611,7 +1611,11 @@ message ClusterDownResponse {
   string message = 2;
 }
 
-message ClusterStatusRequest {}
+message ClusterStatusRequest {
+  // Address a job's cluster by job id or cluster name; both unset = the cluster brought up with `spur k8s up`.
+  uint32 job_id = 1;
+  string cluster_name = 2;
+}
 message ClusterStatusResponse {
   // "down" | "provisioning" | "ready" | "degraded"
   string phase = 1;
@@ -1671,6 +1675,9 @@ message ClusterKubeconfigRequest {
   string user = 1;
   string caller = 2;   // For authorization; empty is treated as root (internal).
   bool admin = 3;      // Request the cluster-admin kubeconfig (cluster admin required).
+  // Address a job's cluster by job id or cluster name; both unset = the cluster brought up with `spur k8s up`.
+  uint32 job_id = 4;
+  string cluster_name = 5;
 }
 message ClusterKubeconfigResponse {
   // Admin kubeconfig YAML (server rewritten to the control-plane's mesh IP), or the scoped kubeconfig

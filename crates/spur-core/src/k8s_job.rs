@@ -71,6 +71,12 @@ fn validate_cluster_name(name: &str) -> Result<(), String> {
         && name.chars().all(allowed)
         && !name.starts_with('-')
         && !name.ends_with('-');
+    if well_formed && name.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "cluster name {name:?} is only digits, which would be taken for a job id; \
+             include a letter"
+        ));
+    }
     if well_formed {
         return Ok(());
     }
@@ -113,6 +119,14 @@ mod tests {
         for name in ["Dev", &"a".repeat(64), "", "-a", "a-", "a_b"] {
             let err = spec(name, 1).validate(1).unwrap_err();
             assert!(err.contains("lowercase"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_a_name_of_only_digits() {
+        for name in ["0", "123", "007"] {
+            let err = spec(name, 1).validate(1).unwrap_err();
+            assert!(err.contains("job id"), "{name}: {err}");
         }
     }
 

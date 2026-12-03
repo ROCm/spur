@@ -139,6 +139,9 @@ pub struct SallocArgs {
         default_value = "http://localhost:6817"
     )]
     pub controller: String,
+
+    #[command(flatten)]
+    pub k8s_job: crate::k8s_job_opts::K8sJobArgs,
 }
 
 pub async fn main() -> Result<()> {
@@ -180,6 +183,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         job_spec.memory_per_gpu_mb,
     )
     .await?;
+    crate::resource_opts::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
 
     let response = client
         .submit_job(SubmitJobRequest {
@@ -471,6 +475,7 @@ fn build_salloc_job_spec(
         exclude: args.exclude.clone().unwrap_or_default(),
         reservation: args.reservation.clone().unwrap_or_default(),
         container_auth_socket: args.container_auth_socket,
+        k8s: args.k8s_job.spec()?,
         interactive: true,
         client_keepalive: true,
         work_dir: submission.work_dir,
@@ -497,6 +502,10 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
     resolve_salloc_env(&matches, &mut args)?;
     resolve_option_conflicts(&matches, &mut args)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+    let nodes = args.nodes;
+    args.k8s_job
+        .resolve(nodes)
+        .map_err(crate::k8s_job_opts::K8sFlagError::into_clap)?;
     Ok(args)
 }
 
@@ -1163,5 +1172,71 @@ mod tests {
         assert!(!map.contains_key("SLURM_CPUS_PER_GPU"));
         assert!(!map.contains_key("SPUR_MEM_PER_GPU"));
         assert!(!map.contains_key("SLURM_MEM_PER_GPU"));
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn salloc_k8s_flags_build_spec() {
+        let _env = EnvGuard::new();
+        let args = resolve(&[
+            "salloc",
+            "--k8s=k0s",
+            "--k8s-name",
+            "dev",
+            "--k8s-control-plane",
+            "3",
+            "-N",
+            "3",
+        ])
+        .unwrap();
+        let k8s = spec_from(&args, "salloc").unwrap().k8s.expect("cluster");
+        assert_eq!(
+            (k8s.name.as_str(), k8s.distro.as_str(), k8s.control_plane),
+            ("dev", "k0s", 3)
+        );
+
+        let args = resolve(&["salloc", "--k8s", "--k8s-name", "dev"]).unwrap();
+        let k8s = spec_from(&args, "salloc").unwrap().k8s.expect("cluster");
+        assert_eq!((k8s.distro.as_str(), k8s.control_plane), ("k0s", 1));
+
+        let plain = resolve(&["salloc"]).unwrap();
+        assert!(spec_from(&plain, "salloc").unwrap().k8s.is_none());
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn salloc_k8s_needs_the_controller_capability() {
+        let _env = EnvGuard::new();
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        let mut argv: Vec<String> = ["salloc", "--controller", &format!("http://{addr}")]
+            .map(String::from)
+            .into();
+        argv.extend(["--k8s", "--k8s-name", "dev"].map(String::from));
+        let err = main_with_args(argv)
+            .await
+            .expect_err("an old controller must refuse a cluster allocation");
+        assert!(
+            err.to_string()
+                .contains("does not support Kubernetes cluster jobs yet"),
+            "{err}"
+        );
+        assert_eq!(capture.submit_job_calls(), 0);
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn salloc_k8s_requires_name() {
+        let _env = EnvGuard::new();
+        let err = resolve(&["salloc", "--k8s"]).unwrap_err();
+        assert!(
+            err.to_string().contains("--k8s requires --k8s-name"),
+            "{err}"
+        );
+        let err = resolve(&["salloc", "--k8s-name", "dev"]).unwrap_err();
+        assert!(
+            err.to_string().contains("--k8s-name requires --k8s"),
+            "{err}"
+        );
     }
 }

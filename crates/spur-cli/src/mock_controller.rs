@@ -72,6 +72,8 @@ pub(crate) struct StepCapture {
     /// Number of `SubmitJob` calls the mock received, so a test can assert a
     /// client-side refusal never reached the controller.
     submit_job_calls: Arc<AtomicU32>,
+    /// The `JobSpec` of every `SubmitJob` the mock received.
+    submitted_specs: Arc<Mutex<Vec<proto::JobSpec>>>,
     /// When set, `ping` fails with this code instead of answering capabilities.
     ping_error: Arc<Mutex<Option<tonic::Code>>>,
     cancel_job_calls: Arc<AtomicU32>,
@@ -341,6 +343,10 @@ impl StepCapture {
         self.submit_job_calls.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn submitted_specs(&self) -> Vec<proto::JobSpec> {
+        self.submitted_specs.lock().unwrap().clone()
+    }
+
     /// Make `ping` fail, as an unreachable or overloaded controller would.
     pub(crate) fn set_ping_error(&self, code: tonic::Code) {
         *self.ping_error.lock().unwrap() = Some(code);
@@ -501,9 +507,12 @@ mock_controller_impl! {
 
         async fn submit_job(
             &self,
-            _request: tonic::Request<proto::SubmitJobRequest>,
+            request: tonic::Request<proto::SubmitJobRequest>,
         ) -> Result<tonic::Response<proto::SubmitJobResponse>, tonic::Status> {
             self.capture.submit_job_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(spec) = request.into_inner().spec {
+                self.capture.submitted_specs.lock().unwrap().push(spec);
+            }
             Ok(tonic::Response::new(proto::SubmitJobResponse {
                 job_id: self.capture.submit_job_id.load(Ordering::SeqCst),
                 warnings: Vec::new(),
