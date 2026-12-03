@@ -9,7 +9,7 @@ use spur_core::k0s::K8sJobCluster;
 use spur_core::wal::WalOperation;
 use tempfile::TempDir;
 
-use crate::cluster::tests::{register_node, test_cluster, wait_for};
+use crate::cluster::tests::{register_node, test_cluster_with_cluster_jobs, wait_for};
 use crate::raft::StateMachineApply;
 
 fn net() -> ClusterNetworking {
@@ -67,7 +67,7 @@ fn set_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
 
 async fn cluster_with_nodes(names: &[&str]) -> (TempDir, Arc<ClusterManager>) {
     let dir = TempDir::new().unwrap();
-    let cm = test_cluster(&dir).await;
+    let cm = test_cluster_with_cluster_jobs(&dir).await;
     for name in names {
         register_node(&cm, name, 4, 8000);
     }

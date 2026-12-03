@@ -217,7 +217,7 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
     (`next_job_cluster`).
   - Both `SPUR_K8S_API` and the kubeconfig `server:` use `node_api_host`.
-  - Cluster jobs are refused at submit and cancelled at start when `[cluster] enabled` is false.
+  - Cluster jobs are refused at submit and cancelled at start when the cluster loops were not started at boot, not when the live config says so; see the feature-gate invariant in `crates/spurctld/AGENTS.md`.
   The script's hold itself: `docs/knowledge/execution/job-execution.md` section 3.
 - **Upgrade every controller before the first cluster job runs.** A controller
   from before job clusters cannot deserialize `K8sJobClusterSet` or
