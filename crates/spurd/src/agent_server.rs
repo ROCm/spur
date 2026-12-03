@@ -1354,12 +1354,31 @@ fn cleanup_unstarted_stepd(
     }
 }
 
-/// Whether the supervisor has already passed its launch gate. An unreachable supervisor is not
-/// known to be released, so the caller treats it as still gated.
-async fn supervisor_is_released(descriptor: &crate::stepd::StepdDescriptor) -> bool {
-    crate::stepd::query_state(descriptor, uuid::Uuid::new_v4().to_string())
-        .await
-        .is_ok_and(|snapshot| !snapshot.awaiting_release())
+/// What a `StartJob` learns from the supervisor before deciding whether to release it.
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseState {
+    /// The supervisor answered that it still holds its workload.
+    AtGate,
+    /// The supervisor answered and has already been released, or never had a gate.
+    Released,
+    /// The supervisor accepted the connection and did not answer: it is busy launching the
+    /// script, which a gate never is.
+    Launching,
+    /// No supervisor could be reached or understood.
+    Unreachable,
+}
+
+fn release_state(answer: &std::io::Result<crate::stepd::StepdSnapshot>) -> ReleaseState {
+    match answer {
+        Ok(snapshot) if snapshot.awaiting_release() => ReleaseState::AtGate,
+        Ok(_) => ReleaseState::Released,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => ReleaseState::Launching,
+        Err(_) => ReleaseState::Unreachable,
+    }
+}
+
+async fn supervisor_release_state(descriptor: &crate::stepd::StepdDescriptor) -> ReleaseState {
+    release_state(&crate::stepd::query_state(descriptor, uuid::Uuid::new_v4().to_string()).await)
 }
 
 async fn wait_for_stepd(descriptor: &crate::stepd::StepdDescriptor) -> std::io::Result<()> {
@@ -8278,9 +8297,16 @@ impl SlurmAgent for AgentService {
 
         for descriptor in &gated {
             // A repeated release (a controller failover, a partly failed earlier one) must not
-            // run the failure paths below against a supervisor that is already running the script.
-            if supervisor_is_released(descriptor).await {
-                continue;
+            // run the failure paths below against a supervisor that is already running the script
+            // or is still launching it.
+            match supervisor_release_state(descriptor).await {
+                ReleaseState::Released => continue,
+                ReleaseState::Launching => {
+                    return Err(Status::unavailable(format!(
+                        "job {job_id} is already launching on this node"
+                    )));
+                }
+                ReleaseState::AtGate | ReleaseState::Unreachable => {}
             }
             self.ensure_node_cleanup_ready()?;
             if descriptor.resources.fabric_binding.is_some()
@@ -17448,6 +17474,7 @@ mod tests {
             signal: None,
             job_pid,
             cgroup_path: String::new(),
+            start_acknowledged: false,
         }
     }
 
@@ -21263,7 +21290,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_k8s_nodes_requires_controller_and_a_control_plane_component() {
-        let svc = cluster_test_service();
+        let state = tempfile::TempDir::new().unwrap();
+        let svc = cluster_job_service(state.path());
         let err = svc
             .list_k8s_nodes(as_user(spur_proto::proto::ListK8sNodesRequest::default()))
             .await
@@ -21498,22 +21526,43 @@ mod tests {
         req
     }
 
-    /// A descriptor bound to a GPU the fixture's inventory no longer matches, so the binding
-    /// check in `start_job` fails whenever it runs.
-    fn stale_binding_descriptor(
+    /// A descriptor whose socket sits where `release_stepd_tracking` derives its state
+    /// directory from (`dir`) and whose cgroup is a path inside `dir`, so nothing a start
+    /// triggers can reach the host.
+    fn confined_descriptor(
+        dir: &std::path::Path,
         job_id: u32,
-        socket_path: std::path::PathBuf,
-        binding: spur_core::gpu_binding::GpuBinding,
+        step_id: spur_core::step::StepId,
     ) -> crate::stepd::StepdDescriptor {
-        let mut descriptor = crate::stepd::StepdDescriptor::new(
+        let session = dir.join("runtime").join(format!("{job_id}.1.{step_id}"));
+        std::fs::create_dir_all(&session).expect("session dir");
+        crate::stepd::StepdDescriptor::new(
             job_id,
             1,
-            spur_core::step::STEP_BATCH,
+            step_id,
             0,
             0,
-            socket_path,
-            std::path::PathBuf::new(),
-        );
+            session.join("runtime.sock"),
+            dir.join(format!("job_{job_id}_1")),
+        )
+    }
+
+    /// Tracks a numbered step of the job beside its supervisor. `release_stepd_tracking` reaps
+    /// the job's cgroup under the real cgroup root once the job's last session goes, and that
+    /// path cannot be redirected, so a sibling keeps every release in these tests from it.
+    async fn keep_job_tracked(service: &AgentService, dir: &std::path::Path, job_id: u32) {
+        let step = confined_descriptor(dir, job_id, 1);
+        service.stepds.lock().await.insert(stepd_key(&step), step);
+    }
+
+    /// A confined descriptor bound to a GPU the fixture's inventory no longer matches, so the
+    /// binding check in `start_job` fails whenever it runs.
+    fn stale_binding_descriptor(
+        dir: &std::path::Path,
+        job_id: u32,
+        binding: spur_core::gpu_binding::GpuBinding,
+    ) -> crate::stepd::StepdDescriptor {
+        let mut descriptor = confined_descriptor(dir, job_id, spur_core::step::STEP_BATCH);
         descriptor.resources.gpu_binding = Some(binding);
         descriptor.resources.devices.set("gpu", vec![42]);
         descriptor
@@ -21529,9 +21578,11 @@ mod tests {
     async fn start_job_at_the_gate_behaves_as_before() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (service, binding, _) = gpu_dispatch_fixture();
+        let service = service.with_runtime_state_dir(dir.path());
 
         // Still gated and the binding drifted: the supervisor is stopped and forgotten.
-        let drifted = stale_binding_descriptor(601, dir.path().join("a.sock"), binding);
+        keep_job_tracked(&service, dir.path(), 601).await;
+        let drifted = stale_binding_descriptor(dir.path(), 601, binding);
         let listener = tokio::net::UnixListener::bind(&drifted.socket_path).expect("bind");
         let gate_descriptor = drifted.clone();
         tokio::spawn(
@@ -21548,11 +21599,15 @@ mod tests {
             .await
             .expect_err("the drifted binding refuses the release");
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert!(service.stepds.lock().await.is_empty());
+        assert!(!service
+            .stepds
+            .lock()
+            .await
+            .contains_key(&(601, spur_core::step::STEP_BATCH)));
 
         // Still gated and nothing drifted: the gate is released.
-        let mut plain = gated_descriptor(602, 1, spur_core::step::STEP_BATCH);
-        plain.socket_path = dir.path().join("b.sock");
+        keep_job_tracked(&service, dir.path(), 602).await;
+        let plain = confined_descriptor(dir.path(), 602, spur_core::step::STEP_BATCH);
         let listener = tokio::net::UnixListener::bind(&plain.socket_path).expect("bind");
         let gate_descriptor = plain.clone();
         let gate = tokio::spawn(async move {
@@ -21570,7 +21625,9 @@ mod tests {
     async fn a_repeated_start_job_for_a_released_job_is_a_no_op() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (service, binding, _) = gpu_dispatch_fixture();
-        let descriptor = stale_binding_descriptor(603, dir.path().join("c.sock"), binding);
+        let service = service.with_runtime_state_dir(dir.path());
+        keep_job_tracked(&service, dir.path(), 603).await;
+        let descriptor = stale_binding_descriptor(dir.path(), 603, binding);
         let listener = tokio::net::UnixListener::bind(&descriptor.socket_path).expect("bind");
         let child = tokio::process::Command::new("sleep")
             .arg("3600")
@@ -21614,16 +21671,152 @@ mod tests {
             .start_job(controller_start(603, 1))
             .await
             .expect("a repeated release of a running job succeeds");
-        assert_eq!(
-            service.stepds.lock().await.len(),
-            1,
+        assert!(
+            service
+                .stepds
+                .lock()
+                .await
+                .contains_key(&(603, spur_core::step::STEP_BATCH)),
             "the running supervisor stays tracked"
         );
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_job_that_cannot_query_a_launching_supervisor_stops_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (service, binding, _) = gpu_dispatch_fixture();
+        let service = service.with_runtime_state_dir(dir.path());
+        keep_job_tracked(&service, dir.path(), 604).await;
+        let descriptor = stale_binding_descriptor(dir.path(), 604, binding);
+        let listener = tokio::net::UnixListener::bind(&descriptor.socket_path).expect("bind");
+        // Accepts and never answers, as a supervisor does while it runs its prolog.
+        tokio::spawn(async move {
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            std::future::pending::<()>().await;
+        });
+        service
+            .stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor);
+        drift_the_inventory(&service);
+
+        let error = service
+            .start_job(controller_start(604, 1))
+            .await
+            .expect_err("a supervisor that does not answer is not at its gate");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(
-            std::path::Path::new(&format!("/proc/{pid}")).exists(),
-            "the workload is not signalled"
+            service
+                .stepds
+                .lock()
+                .await
+                .contains_key(&(604, spur_core::step::STEP_BATCH)),
+            "the launching supervisor stays tracked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_job_leaves_an_allocation_only_supervisor_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (service, binding, _) = gpu_dispatch_fixture();
+        let service = service.with_runtime_state_dir(dir.path());
+        keep_job_tracked(&service, dir.path(), 605).await;
+        let mut descriptor = stale_binding_descriptor(dir.path(), 605, binding);
+        descriptor.step_id = spur_core::step::STEP_EXTERN;
+        let listener = tokio::net::UnixListener::bind(&descriptor.socket_path).expect("bind");
+        let session = Arc::new(crate::stepd::Stepd::new(
+            executor::RunningJob::AllocationOnly,
+            605,
+            1,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let supervisor_descriptor = descriptor.clone();
+        let supervisor = tokio::spawn(async move {
+            let _ = crate::stepd::run_supervisor(listener, supervisor_descriptor, session).await;
+        });
+        service
+            .stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor.clone());
+
+        // It has no gate, so the first start runs the binding check and sends `Start` as ever.
+        let before = loop {
+            match crate::stepd::query_state(&descriptor, "probe".into()).await {
+                Ok(snapshot) => break snapshot,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        };
+        assert!(before.awaiting_release());
+        service
+            .start_job(controller_start(605, 1))
+            .await
+            .expect("the first start of an allocation succeeds");
+        let after = crate::stepd::query_state(&descriptor, "probe".into())
+            .await
+            .expect("the supervisor answers");
+        assert!(!after.awaiting_release(), "the start is recorded");
+
+        drift_the_inventory(&service);
+        service
+            .start_job(controller_start(605, 1))
+            .await
+            .expect("a repeated start is left alone");
+        assert!(
+            service
+                .stepds
+                .lock()
+                .await
+                .contains_key(&(605, spur_core::step::STEP_EXTERN)),
+            "the running allocation stays tracked"
         );
         supervisor.abort();
+    }
+
+    #[test]
+    fn only_a_timeout_reads_as_a_launching_supervisor() {
+        let at_gate = crate::stepd::StepdSnapshot {
+            job_id: 1,
+            run_attempt: 1,
+            step_id: spur_core::step::STEP_BATCH,
+            active: true,
+            exit_code: None,
+            signal: None,
+            job_pid: 0,
+            cgroup_path: String::new(),
+            start_acknowledged: false,
+        };
+        let running = crate::stepd::StepdSnapshot {
+            job_pid: 4242,
+            ..at_gate.clone()
+        };
+        let started_allocation = crate::stepd::StepdSnapshot {
+            start_acknowledged: true,
+            ..at_gate.clone()
+        };
+        let io_error = |kind| Err(std::io::Error::new(kind, "x"));
+        assert_eq!(release_state(&Ok(at_gate)), ReleaseState::AtGate);
+        assert_eq!(release_state(&Ok(running)), ReleaseState::Released);
+        assert_eq!(
+            release_state(&Ok(started_allocation)),
+            ReleaseState::Released
+        );
+        assert_eq!(
+            release_state(&io_error(std::io::ErrorKind::TimedOut)),
+            ReleaseState::Launching
+        );
+        assert_eq!(
+            release_state(&io_error(std::io::ErrorKind::NotFound)),
+            ReleaseState::Unreachable
+        );
+        assert_eq!(
+            release_state(&io_error(std::io::ErrorKind::ConnectionRefused)),
+            ReleaseState::Unreachable
+        );
     }
 
     #[tokio::test]

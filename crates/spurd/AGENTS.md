@@ -118,4 +118,9 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - `list_k8s_nodes_with` takes the kubectl run as a closure; tests never reach the `k0s` binary.
   `StepdSnapshot::at_gate` is the one definition of the gate's `QueryState` answer, shared by the
   gate and `awaiting_release`.
+- A test that can reach `release_stepd_tracking` places the socket at
+  `<tmp>/runtime/<session>/runtime.sock` (the state directory is derived from it), sets the
+  descriptor's `cgroup_path` under `<tmp>`, calls `with_runtime_state_dir`, and keeps a numbered
+  step of the job tracked: with the job's last session gone it reaps the job's cgroup under the
+  real cgroup root, which no descriptor field redirects.
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
