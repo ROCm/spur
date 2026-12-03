@@ -139,6 +139,9 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   their underlying filesystem; cached O_PATH/statx identity avoids FUSE calls.
   Exempt internal ownership proofs only in this process while their actual
   handles stay pinned. Never persist exemptions by descriptor number.
+- The intermediate container PID reaper anchors its cwd at `/` so the child's
+  pivot reanchors it rather than pinning a detached host mount. Keep this
+  separate from the workload's configured cwd; do not exempt unresolved holders.
 - Startup rootfs renaming into the trash holds the job lock so relaunch sees a free
   original path. Background deletion holds no job lock; dropping `RootfsCleanupHandle`
   stops it at agent exit, and the next startup resumes only identity-proven trash entries.

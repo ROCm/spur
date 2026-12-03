@@ -1428,6 +1428,12 @@ fn fork_into_pid_namespace() -> anyhow::Result<()> {
     match unsafe { nix::unistd::fork().context("fork for PID namespace")? } {
         nix::unistd::ForkResult::Child => Ok(()),
         nix::unistd::ForkResult::Parent { child } => {
+            // pivot_root reanchors a cwd at the old root; an inherited subdirectory pins it.
+            if let Err(error) = std::env::set_current_dir("/") {
+                let _ = nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGKILL);
+                let _ = nix::sys::wait::waitpid(child, None);
+                return Err(error).context("anchor container PID namespace reaper at root");
+            }
             let code = match nix::sys::wait::waitpid(child, None) {
                 Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => code,
                 _ => 1,
