@@ -4927,10 +4927,7 @@ impl AgentService {
 
     pub fn with_runtime_state_dir(mut self, state_dir: impl Into<std::path::PathBuf>) -> Self {
         self.stepd_state_dir = state_dir.into();
-        // The cluster job record lives beside the supervisor state; the agent is not shared yet.
-        if let Some(k0s) = Arc::get_mut(&mut self.k0s) {
-            k0s.set_state_dir(&self.stepd_state_dir);
-        }
+        self.k0s.set_state_dir(&self.stepd_state_dir);
         self
     }
 
@@ -21268,13 +21265,19 @@ mod tests {
         );
     }
 
+    // The agent carries a host double: its unit probe answers "no spurd-owned unit" and any step
+    // that would reach systemctl, k0s or /etc fails, so a regression that drops the job id fails
+    // the test instead of touching the machine running it.
     fn cluster_job_service(state_dir: &std::path::Path) -> AgentService {
-        cluster_test_service().with_runtime_state_dir(state_dir)
+        let mut svc = cluster_test_service().with_runtime_state_dir(state_dir);
+        Arc::get_mut(&mut svc.k0s)
+            .expect("the agent is not shared yet")
+            .set_host_double(false);
+        svc
     }
 
-    // A node with nothing running makes a stop for a job a pure record write, so the handler can
-    // be driven for real without systemctl. The record proves the job id reached the agent and
-    // that the agent keeps its state under the supervisor state directory.
+    // With nothing running a stop for a job is a pure record write. The record proves the job id
+    // reached the agent and that the agent keeps its state under the supervisor state directory.
     #[tokio::test]
     async fn stop_cluster_component_passes_the_cluster_job_to_the_agent() {
         let dir = tempfile::tempdir().expect("state dir");
@@ -21294,8 +21297,9 @@ mod tests {
         assert_eq!(record.trim(), "9");
     }
 
-    // The job is already stopped here, so the start is refused before it downloads or touches
-    // systemd; enabling the agent is what lets the request reach that check.
+    // The job is already stopped here, so the start is refused at its first check; enabling the
+    // agent is what lets the request reach it. Without the job id the start would hit the host
+    // double and report started=false instead of this refusal.
     #[tokio::test]
     async fn start_cluster_component_passes_the_cluster_job_to_the_agent() {
         let dir = tempfile::tempdir().expect("state dir");

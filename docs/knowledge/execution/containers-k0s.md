@@ -243,11 +243,24 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the unit, or has started it and the stop that follows stops it. Keep any new
   start step that runs after `admit_start` out of the fence, and keep the fence
   out of the download and `k0s reset`.
-- A stop for N with nothing running and nothing recorded succeeds, so the
-  controller's retry converges. A stop for N while another job is recorded is
-  refused (`JobRefused`, `FailedPrecondition`) and stops nothing.
-- A recorded job with no running unit is stale: `adopt_running_unit` drops it
-  when no unit is active, but keeps it when an active unit could not be adopted.
+- A stop for N is decided by `plan_stop` from the recorded job and whether a component is
+  present (tracked, or a spurd-owned unit on the host, running or not). Another job recorded:
+  refused. N recorded: stopped if present, and its record and kubeconfig are released either
+  way. Nothing recorded: a present component is the `spur k8s up` cluster's, so the stop is
+  refused (`JobRefused`, `FailedPrecondition`) and stops nothing; with no component it
+  succeeds, so the controller's retry converges. N is fenced in every case. Release failures
+  (kubeconfig directory first, record last) make the stop report failure so a retry converges.
+- `commit_start` writes the owner again under the fence: a zero-id stop during the download may
+  have dropped it, and "no owner" must mean "not this job's". A start refused there because its
+  job was stopped removes the token, config and CDI spec it wrote.
+- The heal tick (`supervise`) takes the fence and skips a recorded job that is in the stopped
+  list; with no recorded job it heals as before.
+- The stopped-job file fails closed: a line that is not a job id makes a start for a non-zero job
+  fail (a stop still records its job). The kubeconfig root's existing directory and its parent
+  must be owned by the agent's user and not group- or world-writable.
+- A recorded job is stale only when no spurd-owned unit exists (`adoption_plan`): a unit that is
+  restarting, not started yet or unparseable keeps its record. A zero-id stop drops the record
+  and kubeconfig of whatever it stopped, so a stale record cannot block the next job.
 - `InstallK8sKubeconfig` writes `spur_core::k8s_job::kubeconfig_path(job)` under
   `/run`, owned by the job's user. It needs root (a chown to another user), refuses
   symlinked targets, and is refused unless the recorded job matches. The

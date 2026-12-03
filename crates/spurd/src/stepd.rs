@@ -799,8 +799,8 @@ where
 pub const AGENT_NOTIFY_SOCKET_NAME: &str = "agent.sock";
 const STEPD_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const CONTROL_REQUEST_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-/// Bounds the pre-launch wait so an agent that dies mid-launch cannot strand
-/// the supervisor holding the job's resources.
+/// Default bound on the pre-launch wait, so an agent that dies mid-launch cannot strand the
+/// supervisor holding the job's resources; a launch may override it per job.
 const START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Ceiling on a controller-requested gate hold, so a bad value cannot strand a supervisor and the
 /// job's resources indefinitely.
@@ -1917,7 +1917,8 @@ pub async fn serve_control(stream: UnixStream, session: &Stepd) -> io::Result<()
 }
 
 /// How the pre-launch gate ended: released to run, or cancelled before
-/// running — the only way out besides the 120s `START_GATE_TIMEOUT`.
+/// running — the only way out besides the start-gate timeout (`START_GATE_TIMEOUT` unless the
+/// launch overrides it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateOutcome {
     Released,
@@ -2478,7 +2479,7 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
         .map_err(|_| anyhow::anyhow!("timed out waiting for spurd to start the job"))
         .and_then(|result| result.map_err(anyhow::Error::from));
         // A cancel arriving before Start (a Shutdown) decides the gate directly,
-        // instead of sitting out the full START_GATE_TIMEOUT.
+        // instead of sitting out the full gate timeout.
         let error = match gate {
             Ok(GateOutcome::Released) => None,
             Ok(GateOutcome::Cancelled) => Some(anyhow::anyhow!("cancelled before start")),

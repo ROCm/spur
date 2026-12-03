@@ -105,7 +105,7 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 
 - Which job a k0s component belongs to, and the jobs stopped on this node, live in
   `ClusterJobStore` under the supervisor state directory. `AgentService::with_runtime_state_dir`
-  points the `K0sAgent` at it, so call it before the agent is shared. Fence and sidecar rules:
+  points the `K0sAgent` at it. Fence and sidecar rules:
   `docs/knowledge/execution/containers-k0s.md`.
 - `StepdLaunchSpec.start_gate_timeout_secs` is `#[serde(default)]`: a supervisor already running,
   or a spec an older spurd wrote, holds the job for `START_GATE_TIMEOUT`.
@@ -113,5 +113,6 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 ## Testing
 
 - Cluster job tests drive `stop_job_with` / `commit_start` with closures and a temp state dir and
-  kubeconfig root; `K0sAgent::start` and a stop with something running reach systemctl.
+  kubeconfig root, and build the agent with `with_host_double`; `K0sAgent::start`, `stop` and the
+  host probe reach systemctl without it, including a zero-id stop with nothing running.
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
