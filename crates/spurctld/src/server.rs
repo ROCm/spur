@@ -1606,6 +1606,86 @@ impl ControllerService {
         job_read_scope(&self.cluster, identity).permits(owner)
     }
 
+    async fn job_cluster_status(
+        &self,
+        job_id: u32,
+        name: &str,
+        identity: Option<&spur_core::auth::Identity>,
+    ) -> Result<Response<ClusterStatusResponse>, Status> {
+        let job = find_cluster_job(&self.cluster, job_id, name)?;
+        if !self.caller_may_see_job(&job.spec.user, identity) {
+            return Err(cluster_not_found(job_id, name));
+        }
+        let record = job_cluster_record(&self.cluster, &job)?;
+        let nodes = crate::cluster_k8s::live_node_statuses(
+            &self.cluster,
+            crate::cluster_k8s::ClusterKey::Job(job.job_id),
+        )
+        .await;
+        let control_plane_nodes = record.state.controllers();
+        Ok(Response::new(ClusterStatusResponse {
+            phase: crate::cluster_k8s::phase_str(record.state.phase),
+            control_plane_node: control_plane_nodes.first().cloned().unwrap_or_default(),
+            control_plane_nodes,
+            member_nodes: record.state.member_nodes,
+            nodes,
+        }))
+    }
+
+    /// The admin kubeconfig of a job's cluster. The audit row records only who asked for which
+    /// cluster, never the credential.
+    async fn job_cluster_kubeconfig(
+        &self,
+        req: &ClusterKubeconfigRequest,
+        identity: Option<&spur_core::auth::Identity>,
+        is_admin: bool,
+    ) -> Result<Response<ClusterKubeconfigResponse>, Status> {
+        if !req.user.is_empty() {
+            return Err(Status::invalid_argument(
+                "a job's cluster has no scoped kubeconfig; omit the user",
+            ));
+        }
+        let job = find_cluster_job(&self.cluster, req.job_id, &req.cluster_name)?;
+        authorize_job_kubeconfig(
+            &job.spec.user,
+            &req.caller,
+            is_admin,
+            identity.is_some(),
+            self.cluster.config().cluster.allow_admin_kubeconfig,
+        )?;
+        let record = job_cluster_record(&self.cluster, &job)?;
+        let fetched = tokio::time::timeout(
+            crate::k8s_job_lifecycle::KUBECONFIG_FETCH_TIMEOUT,
+            crate::cluster_k8s::fetch_admin_kubeconfig(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Job(job.job_id),
+            ),
+        )
+        .await;
+        let kubeconfig = match fetched {
+            Ok(Ok(kubeconfig)) => kubeconfig,
+            Ok(Err(e)) => {
+                return Err(Status::unavailable(format!(
+                    "the cluster is still coming up or its control plane is unreachable: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(Status::unavailable(
+                    "the cluster is still coming up: fetching its kubeconfig timed out",
+                ));
+            }
+        };
+        let host = record
+            .state
+            .controllers()
+            .first()
+            .map(|node| crate::k8s_job_lifecycle::node_api_host(&self.cluster, node))
+            .unwrap_or_default();
+        Ok(Response::new(ClusterKubeconfigResponse {
+            kubeconfig: crate::k8s_job_lifecycle::reachable_kubeconfig(&kubeconfig, &host),
+        }))
+    }
+
     fn scoped_job_info(
         &self,
         job: &spur_core::job::Job,
@@ -1616,6 +1696,7 @@ impl ControllerService {
         }
         let mut info = job_to_proto(job);
         annotate_jobs_with_planned_reservations(std::slice::from_mut(&mut info), &self.cluster);
+        annotate_jobs_with_clusters(std::slice::from_mut(&mut info), &self.cluster);
         if !self.caller_may_see_actors(identity) {
             hide_actors(&mut info);
         }
@@ -2167,6 +2248,7 @@ impl SlurmController for ControllerService {
 
         let mut proto_jobs: Vec<JobInfo> = jobs.iter().map(job_to_proto).collect();
         annotate_jobs_with_planned_reservations(&mut proto_jobs, &self.cluster);
+        annotate_jobs_with_clusters(&mut proto_jobs, &self.cluster);
         if !self.caller_may_see_actors(__identity.as_ref()) {
             proto_jobs.iter_mut().for_each(hide_actors);
         }
@@ -5409,6 +5491,13 @@ impl SlurmController for ControllerService {
         if let Route::Forward = self.route(&request) {
             return self.forward_to_leader(request).await;
         }
+        let identity = Self::verified_identity(&request).cloned();
+        let req = request.into_inner();
+        if req.job_id != 0 || !req.cluster_name.is_empty() {
+            return self
+                .job_cluster_status(req.job_id, &req.cluster_name, identity.as_ref())
+                .await;
+        }
         let state = self.cluster.k0s_state();
         let control_plane_nodes = state.controllers();
         Ok(Response::new(ClusterStatusResponse {
@@ -5441,11 +5530,23 @@ impl SlurmController for ControllerService {
             &audit,
             Annotation::new(
                 &req.user,
-                txn::requested(&[("admin", req.admin.then_some(true.into()))]),
+                txn::requested(&[
+                    ("admin", req.admin.then_some(true.into())),
+                    ("job_id", (req.job_id != 0).then(|| req.job_id.into())),
+                    (
+                        "cluster_name",
+                        (!req.cluster_name.is_empty()).then(|| req.cluster_name.clone().into()),
+                    ),
+                ]),
             )
             .asserted_actor(&req.caller),
         );
         let is_admin = self.k0s_caller_is_admin(__identity.as_ref(), &req.caller);
+        if req.job_id != 0 || !req.cluster_name.is_empty() {
+            return self
+                .job_cluster_kubeconfig(&req, __identity.as_ref(), is_admin)
+                .await;
+        }
 
         if req.admin {
             // Admin check first, opt-in second — deliberately in that order. Both must pass, so the
@@ -7071,6 +7172,89 @@ fn annotate_nodes_with_reservations(
 
 /// Surface the future slot the scheduler is holding for a pending job, so
 /// `StartTime` answers "when" instead of staying N/A while the job waits.
+fn cluster_not_found(job_id: u32, name: &str) -> Status {
+    if job_id != 0 {
+        return Status::not_found(format!("job {job_id} has no kubernetes cluster"));
+    }
+    Status::not_found(format!("no live kubernetes cluster named '{name}'"))
+}
+
+/// The cluster job a request addresses; `job_id` wins over `name`.
+fn find_cluster_job(
+    cm: &ClusterManager,
+    job_id: u32,
+    name: &str,
+) -> Result<spur_core::job::Job, Status> {
+    let id = match job_id {
+        0 => cm
+            .live_k8s_cluster_job(name)
+            .ok_or_else(|| cluster_not_found(0, name))?,
+        id => id,
+    };
+    cm.get_job(id)
+        .filter(|job| job.spec.k8s.is_some())
+        .ok_or_else(|| cluster_not_found(id, name))
+}
+
+fn job_cluster_record(
+    cm: &ClusterManager,
+    job: &spur_core::job::Job,
+) -> Result<spur_core::k0s::K8sJobCluster, Status> {
+    cm.k8s_job_cluster(job.job_id).ok_or_else(|| {
+        Status::failed_precondition(format!(
+            "the cluster of job {} is not up (job is {})",
+            job.job_id, job.state
+        ))
+    })
+}
+
+/// The kubeconfig is the cluster's admin credential: the owner (who has root on its nodes) or an
+/// Administrator. Without a verified identity the caller name is client-asserted, so, as for the
+/// legacy admin kubeconfig, it is served only when `allow_admin_kubeconfig` is on.
+fn authorize_job_kubeconfig(
+    owner: &str,
+    caller: &str,
+    is_admin: bool,
+    verified: bool,
+    unverified_allowed: bool,
+) -> Result<(), Status> {
+    let entitled = is_admin || (!caller.is_empty() && caller == owner);
+    if !entitled {
+        return Err(Status::permission_denied(
+            "the cluster's kubeconfig is available to the job's owner or a cluster admin",
+        ));
+    }
+    if !verified && !unverified_allowed {
+        return Err(Status::permission_denied(
+            "serving a cluster's admin kubeconfig to a caller without a verified identity is \
+             disabled ([cluster] allow_admin_kubeconfig = false)",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads only replicated state, so it does no RPC and callers hold no lock across it.
+fn annotate_jobs_with_clusters(jobs: &mut [JobInfo], cm: &ClusterManager) {
+    for job in jobs.iter_mut() {
+        let Some(info) = job.k8s.as_mut() else {
+            continue;
+        };
+        let Some(record) = cm.k8s_job_cluster(job.job_id) else {
+            continue;
+        };
+        let control_plane_nodes = record.state.controllers();
+        info.phase = crate::cluster_k8s::phase_str(record.state.phase);
+        info.api_endpoint = control_plane_nodes
+            .first()
+            .map(|node| {
+                let host = crate::k8s_job_lifecycle::node_api_host(cm, node);
+                crate::k8s_job_lifecycle::api_endpoint(&host)
+            })
+            .unwrap_or_default();
+        info.control_plane_nodes = control_plane_nodes;
+    }
+}
+
 fn annotate_jobs_with_planned_reservations(jobs: &mut [JobInfo], cluster: &ClusterManager) {
     if jobs.is_empty() {
         return;
@@ -18780,6 +18964,430 @@ mod tests {
             .await
             .expect_err("non-admin must not receive the cluster-admin kubeconfig");
         assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    fn resolve_job_cluster(
+        cm: &ClusterManager,
+        job_id: u32,
+        name: &str,
+    ) -> Result<spur_core::k0s::K8sJobCluster, Status> {
+        job_cluster_record(cm, &find_cluster_job(cm, job_id, name)?)
+    }
+
+    fn submit_cluster_job(svc: &ControllerService, job_id: u32, user: &str, name: &str) {
+        use crate::raft::StateMachineApply;
+        svc.cluster
+            .apply_operation(&spur_core::wal::WalOperation::JobSubmit {
+                job_id,
+                spec: Box::new(spur_core::job::JobSpec {
+                    name: name.into(),
+                    user: user.into(),
+                    num_nodes: 1,
+                    num_tasks: 1,
+                    cpus_per_task: 1,
+                    work_dir: "/tmp".into(),
+                    k8s: Some(K8sJobSpec {
+                        name: name.into(),
+                        distro: K8sDistro::K0s,
+                        control_plane: 1,
+                        submit_grant_unverifiable: false,
+                    }),
+                    ..Default::default()
+                }),
+            });
+    }
+
+    fn submit_plain_job(svc: &ControllerService, job_id: u32, user: &str) {
+        use crate::raft::StateMachineApply;
+        svc.cluster
+            .apply_operation(&spur_core::wal::WalOperation::JobSubmit {
+                job_id,
+                spec: Box::new(spur_core::job::JobSpec {
+                    name: "plain".into(),
+                    user: user.into(),
+                    num_nodes: 1,
+                    num_tasks: 1,
+                    cpus_per_task: 1,
+                    work_dir: "/tmp".into(),
+                    ..Default::default()
+                }),
+            });
+    }
+
+    fn create_cluster_record(svc: &ControllerService, job_id: u32, name: &str, cp: &[&str]) {
+        use crate::raft::StateMachineApply;
+        use spur_core::k0s::K0sPhase;
+        for phase in [K0sPhase::Provisioning, K0sPhase::Ready] {
+            svc.cluster
+                .apply_operation(&spur_core::wal::WalOperation::K8sJobClusterSet {
+                    job_id,
+                    name: name.into(),
+                    phase,
+                    control_plane_nodes: cp.iter().map(|n| n.to_string()).collect(),
+                    member_nodes: cp.iter().map(|n| n.to_string()).collect(),
+                    reset_requested: false,
+                    script_released: false,
+                });
+        }
+    }
+
+    fn as_caller<T>(mut request: Request<T>, user: &str, is_admin: bool) -> Request<T> {
+        request.extensions_mut().insert(viewer(user, is_admin));
+        request
+    }
+
+    fn job_kubeconfig_request(job_id: u32, cluster_name: &str) -> ClusterKubeconfigRequest {
+        ClusterKubeconfigRequest {
+            job_id,
+            cluster_name: cluster_name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_job_cluster_by_job_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        let record = resolve_job_cluster(&svc.cluster, 5, "").unwrap();
+        assert_eq!((record.job_id, record.name.as_str()), (5, "dev"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_job_cluster_by_name() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        let record = resolve_job_cluster(&svc.cluster, 0, "dev").unwrap();
+        assert_eq!(record.job_id, 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_job_cluster_prefers_the_job_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        submit_cluster_job(&svc, 6, "alice", "prod");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        create_cluster_record(&svc, 6, "prod", &["cp"]);
+        let record = resolve_job_cluster(&svc.cluster, 6, "dev").unwrap();
+        assert_eq!(record.job_id, 6);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_job_cluster_unknown_name_is_not_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        let err = resolve_job_cluster(&svc.cluster, 0, "nope").unwrap_err();
+        assert_eq!(err.code(), Code::NotFound);
+        let err = resolve_job_cluster(&svc.cluster, 99, "").unwrap_err();
+        assert_eq!(err.code(), Code::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_job_cluster_for_an_ordinary_job_is_not_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_plain_job(&svc, 4, "alice");
+        let err = resolve_job_cluster(&svc.cluster, 4, "").unwrap_err();
+        assert_eq!(err.code(), Code::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_job_cluster_before_the_cluster_exists_is_failed_precondition() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        let err = resolve_job_cluster(&svc.cluster, 5, "").unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("not up"), "got: {}", err.message());
+    }
+
+    async fn kubeconfig_service_with_job(owner: &str) -> (tempfile::TempDir, ControllerService) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, owner, "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        (dir, svc)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_allowed_for_owner() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let request = as_caller(Request::new(job_kubeconfig_request(5, "")), "alice", false);
+        let err = svc
+            .cluster_kubeconfig(request)
+            .await
+            .expect_err("no control-plane agent is running in this test");
+        assert_eq!(err.code(), Code::Unavailable);
+        assert!(
+            err.message().contains("coming up"),
+            "got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_allowed_for_admin() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let request = as_caller(Request::new(job_kubeconfig_request(0, "dev")), "root", true);
+        let err = svc.cluster_kubeconfig(request).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_denied_for_other_user() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let request = as_caller(
+            Request::new(job_kubeconfig_request(5, "")),
+            "mallory",
+            false,
+        );
+        let err = svc.cluster_kubeconfig(request).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_denied_for_an_operator_who_is_not_the_owner() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("olga", "Operator");
+        let request = as_caller(Request::new(job_kubeconfig_request(5, "")), "olga", false);
+        let err = svc.cluster_kubeconfig(request).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_not_found_for_unknown_name() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let request = as_caller(
+            Request::new(job_kubeconfig_request(0, "nope")),
+            "alice",
+            false,
+        );
+        let err = svc.cluster_kubeconfig(request).await.unwrap_err();
+        assert_eq!(err.code(), Code::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_rejects_a_scoped_request() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let mut req = job_kubeconfig_request(5, "");
+        req.user = "alice".into();
+        let err = svc
+            .cluster_kubeconfig(as_caller(Request::new(req), "alice", false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kubeconfig_for_job_cluster_without_identity_needs_the_admin_kubeconfig_opt_in() {
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        let mut req = job_kubeconfig_request(5, "");
+        req.caller = "alice".into();
+        let err = svc
+            .cluster_kubeconfig(Request::new(req.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = step_test_config();
+        config.cluster.allow_admin_kubeconfig = true;
+        let svc = test_service_with(&dir, config).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        let err = svc
+            .cluster_kubeconfig(Request::new(req.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+        req.caller = "mallory".into();
+        let err = svc.cluster_kubeconfig(Request::new(req)).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+
+    #[test]
+    fn job_kubeconfig_authorization_takes_plain_inputs() {
+        let denied = |owner, caller, admin, verified, opt_in| {
+            authorize_job_kubeconfig(owner, caller, admin, verified, opt_in).is_err()
+        };
+        assert!(!denied("alice", "alice", false, true, false));
+        assert!(!denied("alice", "root", true, true, false));
+        assert!(denied("alice", "bob", false, true, false));
+        assert!(denied("", "", false, true, false));
+        assert!(denied("alice", "alice", false, false, false));
+        assert!(!denied("alice", "alice", false, false, true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_kubeconfig_request_unchanged() {
+        // A bare request keeps the scoped path: an ordinary caller clears authz and then fails on
+        // the absent control-plane agent, even when a job cluster exists.
+        let (_dir, svc) = kubeconfig_service_with_job("alice").await;
+        svc.cluster
+            .association_cache()
+            .insert_default_account("alice", "physics");
+        let err = svc
+            .cluster_kubeconfig(Request::new(ClusterKubeconfigRequest {
+                caller: "alice".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+        assert!(
+            !err.message().contains("coming up"),
+            "got: {}",
+            err.message()
+        );
+    }
+
+    async fn status_service() -> (tempfile::TempDir, ControllerService) {
+        use spur_core::k0s::K0sRole;
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        for node in ["job-cp", "job-w", "legacy-cp"] {
+            register_plain_node(&svc, node, 1).await;
+        }
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["job-cp"]);
+        let assign = |node, role, job| {
+            svc.cluster
+                .assign_node_k0s(node, role, "10.44.0.1", "10.42.1.0/24", job)
+                .unwrap()
+        };
+        assign("job-cp", K0sRole::Controller, Some(5));
+        assign("job-w", K0sRole::Worker, Some(5));
+        assign("legacy-cp", K0sRole::Controller, None);
+        (dir, svc)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_for_job_cluster_lists_only_its_nodes() {
+        let (_dir, svc) = status_service().await;
+        let by_id = svc
+            .cluster_status(Request::new(ClusterStatusRequest {
+                job_id: 5,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut nodes: Vec<&str> = by_id.nodes.iter().map(|n| n.node.as_str()).collect();
+        nodes.sort_unstable();
+        assert_eq!(nodes, vec!["job-cp", "job-w"]);
+        assert_eq!(by_id.phase, "ready");
+        assert_eq!(by_id.control_plane_nodes, vec!["job-cp"]);
+        assert_eq!(by_id.control_plane_node, "job-cp");
+
+        let by_name = svc
+            .cluster_status(Request::new(ClusterStatusRequest {
+                cluster_name: "dev".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(by_name.nodes.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_for_job_cluster_is_hidden_from_a_user_who_cannot_see_the_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service_with(&dir, test_slurm_config_private(&["jobs"])).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp"]);
+        let ask = |user: &'static str| {
+            let svc = &svc;
+            async move {
+                svc.cluster_status(as_caller(
+                    Request::new(ClusterStatusRequest {
+                        job_id: 5,
+                        ..Default::default()
+                    }),
+                    user,
+                    false,
+                ))
+                .await
+            }
+        };
+        assert_eq!(ask("mallory").await.unwrap_err().code(), Code::NotFound);
+        assert_eq!(ask("alice").await.unwrap().into_inner().phase, "ready");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_status_request_unchanged() {
+        let (_dir, svc) = status_service().await;
+        let resp = svc
+            .cluster_status(Request::new(ClusterStatusRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.phase, "down");
+        let nodes: Vec<&str> = resp.nodes.iter().map(|n| n.node.as_str()).collect();
+        assert_eq!(nodes, vec!["legacy-cp"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_info_carries_cluster_phase_and_endpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        svc.cluster
+            .register_node(
+                "cp".into(),
+                "cp".into(),
+                spur_core::resource::ResourceSet::default(),
+                "10.9.8.7".into(),
+                6818,
+                String::new(),
+                String::new(),
+                spur_core::node::NodeSource::NativeHost,
+                std::collections::HashMap::new(),
+                Vec::new(),
+                true,
+            )
+            .unwrap();
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        create_cluster_record(&svc, 5, "dev", &["cp", "cp2"]);
+        let job = svc.cluster.get_job(5).unwrap();
+        let info = svc
+            .scoped_job_info(&job, None)
+            .and_then(|i| i.k8s)
+            .expect("k8s info");
+        assert_eq!(info.name, "dev");
+        assert_eq!(info.phase, "ready");
+        assert_eq!(info.control_plane_nodes, vec!["cp", "cp2"]);
+        assert_eq!(info.api_endpoint, "https://10.9.8.7:6443");
+
+        let listed = svc
+            .get_jobs(Request::new(GetJobsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .jobs;
+        let k8s = listed[0].k8s.clone().expect("k8s info");
+        assert_eq!(k8s.phase, "ready");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_info_for_a_cluster_job_without_a_record_has_empty_phase() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        submit_cluster_job(&svc, 5, "alice", "dev");
+        let job = svc.cluster.get_job(5).unwrap();
+        let info = svc
+            .scoped_job_info(&job, None)
+            .and_then(|i| i.k8s)
+            .expect("k8s info");
+        assert_eq!(info.name, "dev");
+        assert!(info.phase.is_empty() && info.api_endpoint.is_empty());
+        assert!(info.control_plane_nodes.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

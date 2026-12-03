@@ -21,6 +21,9 @@ them with explicit `cargo:rerun-if-changed`.
   legacy cluster (`spur k8s up`). `InstallK8sKubeconfig` and `LaunchJobRequest.start_gate_timeout_secs`
   (0 = agent default) belong to agents advertising `CAP_K8S_JOB_CLUSTER`; an older agent ignores
   the fields, so a controller must check the capability before relying on them.
+- `ClusterKubeconfigRequest` and `ClusterStatusRequest` address a job's cluster by `job_id` or `cluster_name`
+  (`job_id` wins); both unset is the legacy cluster. `JobInfo.k8s` phase, nodes and endpoint are filled by
+  `spurctld` from the replicated record, empty while the cluster has none.
 - `ListK8sNodes` is served by a control-plane agent; an agent without it answers `Unimplemented`,
   which a controller must treat as "no node Ready".
 - A cluster-job refusal (stopped job, another job's component) is `FailedPrecondition`, which

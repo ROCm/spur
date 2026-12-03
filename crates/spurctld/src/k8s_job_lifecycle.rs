@@ -19,7 +19,7 @@ use crate::cluster_k8s::ClusterKey;
 use crate::raft::RaftHandle;
 
 const LIFECYCLE_INTERVAL: Duration = Duration::from_secs(5);
-const KUBECONFIG_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const KUBECONFIG_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const KUBECONFIG_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long past the provisioning timeout a cluster job's script is held at the agent's start
@@ -33,7 +33,6 @@ pub(crate) fn apply_k8s_job_env(spec: &mut JobSpec, job_id: JobId, api_host: &st
     let Some(k8s) = &spec.k8s else {
         return;
     };
-    let host = bracketed(api_host);
     let vars = [
         (
             "KUBECONFIG",
@@ -42,11 +41,16 @@ pub(crate) fn apply_k8s_job_env(spec: &mut JobSpec, job_id: JobId, api_host: &st
                 .into_owned(),
         ),
         ("SPUR_K8S_NAME", k8s.name.clone()),
-        ("SPUR_K8S_API", format!("https://{host}:{API_PORT}")),
+        ("SPUR_K8S_API", api_endpoint(api_host)),
     ];
     for (key, value) in vars {
         spec.environment.insert(key.to_string(), value);
     }
+}
+
+/// The URL a cluster's API is reached at, as the script's `SPUR_K8S_API` and `JobInfo` report it.
+pub(crate) fn api_endpoint(api_host: &str) -> String {
+    format!("https://{}:{API_PORT}", bracketed(api_host))
 }
 
 fn bracketed(host: &str) -> String {
