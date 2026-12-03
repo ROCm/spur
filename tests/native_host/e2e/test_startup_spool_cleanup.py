@@ -596,11 +596,18 @@ def release_detached_mount(host, holder):
 import os, pathlib, signal, sys
 pid, expected = sys.argv[1:]
 try:
-    fields = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-except FileNotFoundError:
+    descriptor = os.pidfd_open(int(pid))
+except ProcessLookupError:
     sys.exit(0)
-if fields[19] == expected and fields[0] not in {'Z', 'X'}:
-    os.kill(int(pid), signal.SIGTERM)
+try:
+    try:
+        fields = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except FileNotFoundError:
+        sys.exit(0)
+    if fields[19] == expected and fields[0] not in {'Z', 'X'}:
+        signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+finally:
+    os.close(descriptor)
 """
     args = " ".join(shlex.quote(str(value)) for value in (holder["pid"], holder["start"]))
     host.root(f"python3 -c {shlex.quote(script)} {args}")
@@ -1103,13 +1110,18 @@ def test_detached_descendant_mount_preserves_retired_and_resumed_container_conte
     cluster.scancel(str(job))
     assert wait_job(cluster, job) == "CA"
     wait_until(lambda: not host.exists(base), 60, 1, "container rootfs retired")
-    finished = "background container rootfs cleanup finished"
-    wait_until(lambda: finished in cluster.spurd_log(0), 60, 1, "retired rootfs holder check")
+    held = "kept container rootfs: a process or bind still holds the retired tree"
+
+    def retired_tree_is_held():
+        return any(held in line and f"{CONTAINERS}/spur:trash/job_{job}." in line
+                   for line in cluster.spurd_log(0).splitlines())
+
+    wait_until(retired_tree_is_held, 60, 1, "retired rootfs holder check")
     assert host.read(f"{alias}/nhe2e-detached-sentinel") == "detached-preserved\n"
     retired = f"{OWNERS}/spur:retired:job_{job}.*"
     assert host.root(f"ls {retired}").strip()
     host.restart()
-    wait_until(lambda: finished in cluster.spurd_log(0), 60, 1, "resumed rootfs holder check")
+    wait_until(retired_tree_is_held, 60, 1, "resumed rootfs holder check")
     assert host.read(f"{alias}/nhe2e-detached-sentinel") == "detached-preserved\n"
     assert host.root(f"ls {retired}").strip()
     release_detached_mount(host, holder)

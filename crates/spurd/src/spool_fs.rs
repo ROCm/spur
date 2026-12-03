@@ -160,7 +160,7 @@ fn unsupported_openat2(error: nix::errno::Errno) -> bool {
     )
 }
 
-fn mount_id(file: &File) -> io::Result<u64> {
+pub(crate) fn mount_id(file: &File) -> io::Result<u64> {
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
     info.lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))
@@ -203,7 +203,6 @@ pub(crate) struct Mount {
     pub(crate) device: String,
     pub(crate) root: PathBuf,
     pub(crate) point: PathBuf,
-    pub(crate) kind: String,
     propagation: Vec<String>,
 }
 
@@ -219,13 +218,13 @@ pub(crate) fn read_mounts(path: &Path) -> io::Result<Vec<Mount>> {
 
 fn parse_mount_line(line: &str) -> Option<Mount> {
     let (left, right) = line.split_once(" - ")?;
+    right.split_whitespace().next()?;
     let fields: Vec<_> = left.split(' ').collect();
     Some(Mount {
         id: fields.first()?.parse().ok()?,
         device: (*fields.get(2)?).to_owned(),
         root: PathBuf::from(unescape_mount_path(fields.get(3)?)),
         point: PathBuf::from(unescape_mount_path(fields.get(4)?)),
-        kind: right.split(' ').next()?.to_owned(),
         propagation: fields
             .get(6..)?
             .iter()

@@ -334,9 +334,11 @@ surviving workloads:
 - a working directory or open file inside a spool protects it, matched by path
   and by inode (for holders on the spool's filesystem), so hardlinks and bind
   mounts are recognised. Bind exports of spool subtrees and aliases of their
-  parent directories protect the source even without cwd/fd holders. Network
-  and FUSE holders are classified against each task's own mount table, using
-  `fdinfo` `mnt_id` for descriptors, and their targets are not stat-ed.
+  parent directories protect the source even without cwd/fd holders. All
+  cwd, roots and descriptors use stable `O_PATH` pins for their path, `fdinfo`
+  mount ID and cached inode identity, including network/FUSE holders. No forced
+  filesystem refresh is requested. Mount tables resolve references absent from
+  a task's chroot view; displayed paths cannot classify a holder's filesystem.
   A process that is exiting mid-scan is skipped. Only `stat` reads treat `ESRCH`
   as disappearance; errors inspecting a task whose final `stat` is live retain
   the inventory. Reading other processes needs
@@ -377,9 +379,10 @@ record format and setup/cleanup coupling are in `crates/spurd/AGENTS.md`.
 
 `/proc/<pid>/root` joins the inventory. A rootfs is held when its base or
 overlay `merged` root inode is held; scanning every image file would make
-startup scale with unpacked image size. Each process's paths are classified
-against its own mount table (fds by `fdinfo` `mnt_id`), so remote/FUSE paths are
-not stat-ed and pivoted container roots are checked correctly. A bind whose
+startup scale with unpacked image size. Each holder's path, mount ID
+and cached inode identity come from the same stable `O_PATH` pin. Network/FUSE
+holders also use cached metadata without a forced refresh; a remote chroot
+cannot make a local holder disappear through pathname classification. A bind whose
 source is the underlying rootfs filesystem and its directory or a subtree
 protects it in every visible process mount namespace. Foreign destination
 spelling must not exempt it: another namespace can mount a source at a path

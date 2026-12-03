@@ -186,6 +186,11 @@ impl SpoolFixture {
     }
 
     fn process(&self, pid: u32, command: &[&str], environment: &[u8]) -> PathBuf {
+        let own = self.directory.path().join("proc/self");
+        fs::create_dir_all(&own).unwrap();
+        if !own.join("mountinfo").exists() {
+            fs::write(own.join("mountinfo"), fixture_namespace_root_mount()).unwrap();
+        }
         let path = self.directory.path().join("proc").join(pid.to_string());
         fs::create_dir_all(path.join("fd")).unwrap();
         fs::create_dir(path.join("task")).unwrap();
@@ -855,17 +860,18 @@ async fn startup_spool_skips_processes_that_exit_mid_inventory() {
 }
 
 #[tokio::test]
-async fn startup_spool_does_not_stat_holders_on_remote_mounts() {
+async fn startup_spool_uses_pinned_identity_for_remote_looking_holder_paths() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);
     let fixture = SpoolFixture::new(&controller, &[1, 2]);
     let remote = fixture.directory.path().join("remote");
     fs::create_dir(&remote).unwrap();
-    fs::create_dir(fixture.paths().proc_root.join("self")).unwrap();
+    fs::create_dir_all(fixture.paths().proc_root.join("self")).unwrap();
     fs::write(
         fixture.paths().proc_root.join("self/mountinfo"),
         format!(
-            "36 25 0:50 / {} rw - nfs4 server:/export rw\n",
+            "{}36 25 0:50 / {} rw - nfs4 server:/export rw\n",
+            fixture_namespace_root_mount(),
             remote.display()
         ),
     )
@@ -876,10 +882,10 @@ async fn startup_spool_does_not_stat_holders_on_remote_mounts() {
         fs::hard_link(fixture.root.join(format!("job{id}/output")), &alias).unwrap();
         symlink(&alias, holder.join(format!("fd/{id}"))).unwrap();
     }
-    assert_eq!(fixture.run().await.deleted, 1);
+    assert_eq!(fixture.run().await.deleted, 0);
     assert!(
-        !fixture.exists(1),
-        "a holder path on a remote mount is never stat-ed"
+        fixture.exists(1),
+        "a remote-looking path must not hide a pinned local inode"
     );
     assert!(fixture.exists(2));
 }
@@ -1128,7 +1134,7 @@ async fn container_processes_keep_their_rootfs_through_their_root() {
 }
 
 #[tokio::test]
-async fn processes_in_another_mount_namespace_are_judged_by_their_own_mounts() {
+async fn pinned_root_identity_overrides_remote_path_spelling_in_foreign_views() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);
     let fixture = SpoolFixture::new(&controller, &[]);
@@ -1151,7 +1157,6 @@ async fn processes_in_another_mount_namespace_are_judged_by_their_own_mounts() {
         format!("{inherited}{}", nfs_line(&alias_dir)),
     )
     .unwrap();
-    // Each process sees the alias dir differently: local ext4 for one, NFS for the other.
     for (pid, rootfs, own_mounts) in [
         (
             100,
@@ -1175,14 +1180,14 @@ async fn processes_in_another_mount_namespace_are_judged_by_their_own_mounts() {
         symlink(&alias, process.join("root")).unwrap();
     }
     let summary = fixture.run_and_drain().await;
-    assert_eq!(summary.retained, 1);
+    assert_eq!(summary.retained, 2);
     assert!(
         local.is_dir(),
-        "a local root is stat-ed even when the host calls the path remote"
+        "the local pinned root remains held across task views"
     );
     assert!(
-        !remote.exists(),
-        "a root on the process's own network mount is never stat-ed"
+        remote.exists(),
+        "a remote-looking alias must not override its pinned local root"
     );
 }
 
@@ -1583,7 +1588,7 @@ async fn an_uninspected_mount_namespace_descriptor_keeps_candidates() {
     spool_response(&controller, true, &[]);
     let fixture = SpoolFixture::new(&controller, &[1]);
     let process = fixture.process(100, &["reader"], b"");
-    symlink("mnt:[999]", process.join("fd/9")).unwrap();
+    symlink("/proc/self/ns/mnt", process.join("fd/9")).unwrap();
     assert_eq!(fixture.run().await.retained, 1);
     assert!(fixture.exists(1));
 }
@@ -1782,7 +1787,7 @@ async fn an_alias_of_the_container_parent_keeps_roots_without_treating_normal_an
         let fixture = SpoolFixture::new(&controller, &[]);
         let first = fixture.rootfs("job_1");
         let second = fixture.rootfs("job_2");
-        fs::create_dir(fixture.paths().proc_root.join("self")).unwrap();
+        fs::create_dir_all(fixture.paths().proc_root.join("self")).unwrap();
         let mut mounts = "1 0 0:1 / / rw - ext4 none rw\n".to_owned();
         if alias {
             mounts.push_str(&format!(
@@ -1799,7 +1804,7 @@ async fn an_alias_of_the_container_parent_keeps_roots_without_treating_normal_an
 }
 
 #[tokio::test]
-async fn spool_holders_use_their_task_mount_namespace() {
+async fn spool_holders_use_pinned_mounts_across_task_namespace_views() {
     for holder in ["cwd", "root", "fd/9"] {
         let controller = ControllerFixture::new(true);
         spool_response(&controller, true, &[]);
@@ -1852,10 +1857,10 @@ async fn spool_holders_use_their_task_mount_namespace() {
 
         let summary = fixture.run().await;
 
-        assert_eq!(summary.retained, 1, "holder={holder}");
-        assert_eq!(summary.deleted, 1, "holder={holder}");
+        assert_eq!(summary.retained, 2, "holder={holder}");
+        assert_eq!(summary.deleted, 0, "holder={holder}");
         assert!(fixture.exists(1), "holder={holder}");
-        assert!(!fixture.exists(2), "holder={holder}");
+        assert!(fixture.exists(2), "holder={holder}");
     }
 }
 
@@ -1867,7 +1872,7 @@ async fn spool_descriptor_mount_identity_overrides_remote_path_spelling() {
     let proc_root = fixture.paths().proc_root;
     let aliases = fixture.directory.path().join("aliases");
     fs::create_dir(&aliases).unwrap();
-    fs::create_dir(proc_root.join("self")).unwrap();
+    fs::create_dir_all(proc_root.join("self")).unwrap();
     fs::write(
         proc_root.join("self/mountinfo"),
         format!(

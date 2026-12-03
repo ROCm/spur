@@ -1246,11 +1246,7 @@ struct RootIdentity {
 impl RootIdentity {
     fn read(directory: &File) -> io::Result<Self> {
         let (device, inode) = cached_inode_identity(directory)?;
-        let mount_id = fd_mount_id(Path::new(&format!(
-            "/proc/self/fdinfo/{}",
-            directory.as_raw_fd()
-        )))
-        .ok_or_else(|| io::Error::other("cannot establish task root mount identity"))?;
+        let mount_id = crate::spool_fs::mount_id(directory)?;
         Ok(Self {
             device,
             inode,
@@ -1338,16 +1334,8 @@ impl MountTable {
             .max_by_key(|mount| mount.point.as_os_str().len())
     }
 
-    fn is_remote(&self, path: &Path) -> bool {
-        self.containing(path)
-            .is_some_and(|mount| is_remote(&mount.kind))
-    }
-
-    fn is_remote_id(&self, id: u64) -> Option<bool> {
-        self.mounts
-            .iter()
-            .find(|mount| mount.id == id)
-            .map(|mount| is_remote(&mount.kind))
+    fn contains_mount(&self, id: u64) -> bool {
+        self.mounts.iter().any(|mount| mount.id == id)
     }
 
     /// The filesystem holding `path` and the path within that filesystem.
@@ -1358,16 +1346,6 @@ impl MountTable {
     }
 }
 
-fn fd_mount_id(fdinfo: &Path) -> Option<u64> {
-    fs::read_to_string(fdinfo)
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))?
-        .trim()
-        .parse()
-        .ok()
-}
-
 fn mount_namespace(process: &Path) -> io::Result<Option<PathBuf>> {
     match fs::read_link(process.join("ns/mnt")) {
         Ok(namespace) => Ok(Some(namespace)),
@@ -1376,25 +1354,6 @@ fn mount_namespace(process: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-fn is_remote(kind: &str) -> bool {
-    kind.starts_with("fuse")
-        || kind.starts_with("nfs")
-        || matches!(
-            kind,
-            "cifs"
-                | "smb3"
-                | "smbfs"
-                | "9p"
-                | "ceph"
-                | "glusterfs"
-                | "lustre"
-                | "gpfs"
-                | "beegfs"
-                | "afs"
-        )
-}
-
-/// Real and effective uid from `/proc/<pid>/status`; unlike the directory owner, a process cannot fake these.
 fn process_uids(path: &Path) -> io::Result<(u32, u32)> {
     let status = fs::read_to_string(path.join("status"))?;
     let uids = status
@@ -1501,7 +1460,7 @@ fn inspect_process(
     for link in ["cwd", "root"] {
         let link = path.join(link);
         match fs::read_link(&link) {
-            Ok(target) => protect_holder(&link, &target, None, candidates, holders, inventory)?,
+            Ok(_) => protect_holder(&link, candidates, holders, inventory)?,
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
                     && (kernel_thread || (holders.job_markers && args.is_empty())) => {}
@@ -1519,18 +1478,7 @@ fn inspect_process(
         {
             continue;
         }
-        let mount = fd_mount_id(&path.join("fdinfo").join(fd.file_name()));
-        let fd = fd.path();
-        match fs::read_link(&fd) {
-            Ok(target) => {
-                if target.as_os_str().as_bytes().starts_with(b"mnt:[") {
-                    inventory.namespaces.insert(target.clone());
-                }
-                protect_holder(&fd, &target, mount, candidates, holders, inventory)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        protect_holder(&fd.path(), candidates, holders, inventory)?;
     }
     Ok(())
 }
@@ -1538,28 +1486,31 @@ fn inspect_process(
 // Inode identity catches holders that reach a spool through another path, e.g. a bind mount.
 fn protect_holder(
     holder: &Path,
-    target: &Path,
-    mount: Option<u64>,
     candidates: &[Candidate],
     holders: &HolderFilter,
     inventory: &mut Inventory,
 ) -> io::Result<()> {
-    protect_target(target, candidates, &mut inventory.protected);
-    let remote = mount
-        .and_then(|id| holders.mounts.is_remote_id(id))
-        .unwrap_or_else(|| holders.mounts.is_remote(target));
-    if !target.is_absolute() || remote {
-        return Ok(());
-    }
-    let identity = fs::OpenOptions::new()
+    let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
         .open(holder)
-        .and_then(|file| cached_inode_identity(&file));
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let target = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    protect_target(&target, candidates, &mut inventory.protected);
+    if target.as_os_str().as_bytes().starts_with(b"mnt:[") {
+        inventory.namespaces.insert(target);
+    }
+    // The pin ties path, mount and cached identity to the same object during FD replacement.
+    let mount = crate::spool_fs::mount_id(&file)?;
+    let identity = cached_inode_identity(&file);
     match identity {
         Ok(identity) if holders.devices.contains(&identity.0) => {
             inventory.held.insert(identity);
-            if let Some(mount) = mount.filter(|id| holders.mounts.is_remote_id(*id).is_none()) {
+            if !holders.mounts.contains_mount(mount) {
                 inventory.unlisted_mounts.insert((mount, identity.0));
             }
         }
@@ -1612,5 +1563,61 @@ mod tests {
         assert!(before.view_identity() != after.view_identity());
         assert!(before.identity.mount_id == after.identity.mount_id);
         assert!(before.identity.inode != after.identity.inode);
+    }
+
+    #[test]
+    fn an_unlisted_descriptor_is_not_classified_by_a_remote_root_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let sentinel = directory.path().join("sentinel");
+        fs::write(&sentinel, "held").unwrap();
+        let identity = crate::spool_fs::inode_identity(&fs::metadata(&sentinel).unwrap());
+        let table_path = directory.path().join("mountinfo");
+        let mount = crate::spool_fs::mount_id(&File::open(&sentinel).unwrap()).unwrap();
+        fs::write(
+            &table_path,
+            format!("{} 0 0:50 / / rw - fuse.fixture none rw\n", mount + 1),
+        )
+        .unwrap();
+        let table = MountTable::read(&table_path).unwrap();
+        let devices = HashSet::from([identity.0]);
+        let holders = HolderFilter {
+            devices: &devices,
+            mounts: &table,
+            job_markers: false,
+            proof_fds: None,
+        };
+        let mut inventory = Inventory {
+            protected: HashSet::new(),
+            held: HashSet::new(),
+            namespaces: HashSet::new(),
+            unlisted_mounts: HashSet::new(),
+        };
+        protect_holder(&sentinel, &[], &holders, &mut inventory).unwrap();
+        assert!(inventory.held.contains(&identity));
+        let missing = directory.path().join("missing");
+        protect_holder(&missing, &[], &holders, &mut inventory).unwrap();
+    }
+
+    #[test]
+    fn namespace_references_are_classified_from_the_pinned_holder() {
+        let namespace = File::open("/proc/self/ns/mnt").unwrap();
+        let path = PathBuf::from(format!("/proc/self/fd/{}", namespace.as_raw_fd()));
+        let expected = fs::read_link(&path).unwrap();
+        let devices = HashSet::new();
+        let table = MountTable { mounts: Vec::new() };
+        let holders = HolderFilter {
+            devices: &devices,
+            mounts: &table,
+            job_markers: false,
+            proof_fds: None,
+        };
+        let mut inventory = Inventory {
+            protected: HashSet::new(),
+            held: HashSet::new(),
+            namespaces: HashSet::new(),
+            unlisted_mounts: HashSet::new(),
+        };
+        protect_holder(&path, &[], &holders, &mut inventory).unwrap();
+        assert_eq!(inventory.namespaces, HashSet::from([expected]));
     }
 }
