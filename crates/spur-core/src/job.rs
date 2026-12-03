@@ -1280,6 +1280,12 @@ pub struct Job {
     #[serde(default)]
     pub effective_partition: Option<String>,
 
+    /// Time-limit writes applied through the log. Unlike the limit itself, which an
+    /// unlogged `scontrol update` may have changed on one controller only, every
+    /// replica agrees on it.
+    #[serde(default)]
+    pub time_limit_writes: u64,
+
     /// The request as submitted, kept while a partition's memory policy has adjusted the
     /// spec, so a requeued run is re-adjusted from it rather than another partition's result.
     #[serde(default)]
@@ -1365,6 +1371,7 @@ impl Job {
             preempt_qos: None,
             idle_fill: false,
             effective_partition: None,
+            time_limit_writes: 0,
             original_request: None,
             preferred_nodes: HashSet::new(),
             last_sched_eval: None,

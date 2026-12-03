@@ -199,19 +199,24 @@ pub enum WalOperation {
         exclude: Option<String>,
     },
     /// Lower a pending or running job's time limit to the `MaxWall` now governing
-    /// it. Applied only to a job whose limit came from a `MaxWall` (or is unset) and
-    /// only when it shortens the limit, so replay reaches the same answer.
+    /// it. Applied as the leader chose while the job's `time_limit_writes` still
+    /// equals `writes_seen`, since a replica's unlogged limit may differ from the
+    /// leader's; after a later logged write, only to a limit that came from a
+    /// `MaxWall` (or is unset) and only when it shortens it.
     JobTimeLimitChange {
         job_id: JobId,
         time_limit_secs: i64,
+        writes_seen: u64,
     },
     /// Set a job's time limit to one chosen with `scontrol update`, which no `MaxWall`
-    /// replaces later. Without `may_lengthen` a raise is refused at apply, so an update
-    /// cannot overtake a shorter limit written earlier in the log.
+    /// replaces later. Applied as the leader allowed it while `time_limit_writes`
+    /// still equals `writes_seen`; after a later logged write, a raise without
+    /// `may_lengthen` is refused, so an update cannot overtake a shorter limit.
     JobTimeLimitSet {
         job_id: JobId,
         time_limit_secs: i64,
         may_lengthen: bool,
+        writes_seen: u64,
     },
     /// Back off a job that failed dispatch before ever leaving Pending, where
     /// `JobStateChange`'s transition-gated backoff can't apply. NoOp on replay
@@ -908,18 +913,20 @@ mod job_state_change_wal_tests {
         let op = WalOperation::JobTimeLimitChange {
             job_id: 7,
             time_limit_secs: 3600,
+            writes_seen: 2,
         };
         let json = serde_json::to_string(&op).unwrap();
         assert_eq!(
             json,
-            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600}}"#
+            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600,"writes_seen":2}}"#
         );
         let back: WalOperation = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             back,
             WalOperation::JobTimeLimitChange {
                 job_id: 7,
-                time_limit_secs: 3600
+                time_limit_secs: 3600,
+                writes_seen: 2
             }
         ));
     }
@@ -930,11 +937,12 @@ mod job_state_change_wal_tests {
             job_id: 7,
             time_limit_secs: 3600,
             may_lengthen: false,
+            writes_seen: 2,
         };
         let json = serde_json::to_string(&op).unwrap();
         assert_eq!(
             json,
-            r#"{"JobTimeLimitSet":{"job_id":7,"time_limit_secs":3600,"may_lengthen":false}}"#
+            r#"{"JobTimeLimitSet":{"job_id":7,"time_limit_secs":3600,"may_lengthen":false,"writes_seen":2}}"#
         );
         let back: WalOperation = serde_json::from_str(&json).unwrap();
         assert!(matches!(
@@ -942,7 +950,8 @@ mod job_state_change_wal_tests {
             WalOperation::JobTimeLimitSet {
                 job_id: 7,
                 time_limit_secs: 3600,
-                may_lengthen: false
+                may_lengthen: false,
+                writes_seen: 2
             }
         ));
     }
