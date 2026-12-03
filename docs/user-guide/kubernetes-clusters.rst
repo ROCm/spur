@@ -270,10 +270,11 @@ while its k0s is still being stopped. A job pinned to that node shows
 ``Reserved for Kubernetes cluster`` as its reason until the node returns.
 
 A cluster job is never requeued or suspended. ``scontrol requeue`` and
-``scontrol suspend`` are refused. A preemption that would requeue or suspend
-the job ends it instead. A job that preempts a cluster job stays pending until
-the cluster is stopped on the nodes and they return to the pool, and it does
-not preempt other jobs in the meantime. A cluster job is not forwarded to
+``scontrol suspend`` are refused. A preemption that would requeue the job
+cancels it instead. Under suspend-mode preemption a cluster job is not
+preempted and keeps running. The job that preempts a cluster job starts only
+after the cluster's teardown on those nodes has finished, and it does not
+preempt other jobs in the meantime. A cluster job is not forwarded to
 federation peers.
 
 Beside ``spur k8s up``
