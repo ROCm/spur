@@ -323,7 +323,7 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   or stop for a non-zero job fail with an error naming the file (no repair, no
   `FailedPrecondition`); a zero-id stop ignores an unreadable owner file, but with a recorded
   owner it fails before stopping when the stopped-job file is unreadable (it must fence that job
-  first), and a zero-id start fails on an unreadable owner file. The
+  first), and a zero-id start ignores one too (with a warning), and is refused only by a readable record. The
   kubeconfig root's existing directory and its parent must be owned by the agent's user and
   not group- or world-writable.
 - A recorded job is stale only when no live spurd unit exists (`adoption_plan`): a unit that is
@@ -334,6 +334,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - A job's start with no recorded owner is refused (`JobRefused`) when `K0S_DATA_DIR` exists and
   is not empty (`refuse_leftover_cluster_data`): it holds an earlier cluster's etcd and CA. A
   recorded owner's own data does not block its repeated start.
+  If the owner record is dropped while the job's own data is still on disk (for example a reboot
+  before the unit existed), a repeated start for that job is refused like any leftover data and the
+  job ends at the provisioning timeout; the node then needs its cluster data removed.
 - `GetClusterComponentStatus` reports the recorded job (`cluster_job_id`, 0 for none or an
   unreadable record). `GetKubeconfig` and `CreateK0sJoinToken` with a non-zero `cluster_job_id`
   are refused (`FailedPrecondition`) unless this node's component belongs to it

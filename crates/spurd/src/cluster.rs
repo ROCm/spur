@@ -1752,10 +1752,13 @@ impl K0sAgent {
     /// A zero-id start would overwrite the job's token and config and replace its tracked component.
     async fn refuse_legacy_start_over_job(&self) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
-        let recorded = self.jobs().owner().context("read the cluster job record")?;
-        match recorded {
-            Some(job) => Err(owned_by_other_refusal(job).into()),
-            None => Ok(()),
+        match self.jobs().owner() {
+            Ok(Some(job)) => Err(owned_by_other_refusal(job).into()),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                warn!(error = %e, "starting the legacy cluster: the cluster job record is unreadable");
+                Ok(())
+            }
         }
     }
 
@@ -4628,6 +4631,28 @@ mod tests {
             .expect_err("the host double stops the start itself");
         assert!(!was_refused(&err), "{err:#}");
         assert!(err.to_string().contains("test double"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_zero_id_start_ignores_an_unreadable_owner_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = job_agent(dir.path());
+        agent.set_enabled(true);
+        let record = dir
+            .path()
+            .join("state")
+            .join(JOB_STATE_DIR)
+            .join(OWNER_FILE);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "not a job id").unwrap();
+
+        let err = Arc::new(agent)
+            .start(ClusterRole::Single, None, None, None, 0)
+            .await
+            .expect_err("the host double stops the start itself");
+        assert!(!was_refused(&err), "{err:#}");
+        assert!(err.to_string().contains("test double"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "not a job id");
     }
 
     fn leave_cluster_data(dir: &Path) {
