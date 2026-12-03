@@ -2693,6 +2693,14 @@ echo "hello world"
 
     #[test]
     #[serial(env_injection)]
+    fn sbatch_k8s_rejects_a_name_of_only_digits() {
+        let _env = EnvGuard::new();
+        let err = k8s_spec(&[], &["--k8s", "--k8s-name", "123", "--wrap", "x"]).unwrap_err();
+        assert!(err.to_string().contains("taken for a job id"), "{err}");
+    }
+
+    #[test]
+    #[serial(env_injection)]
     fn sbatch_k8s_without_script_uses_wait_script() {
         let _env = EnvGuard::new();
         let spec = k8s_spec(&[], &["--k8s", "--k8s-name", "dev"]).unwrap();
