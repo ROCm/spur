@@ -28,8 +28,10 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
   decides from the sources the controller can re-read for the owner. An owner none of
   them permits has the job held with the reason and cancelled by the system; a source
   that cannot be read yet (accounting cache cold, group lookup failed) backs the job
-  off and never cancels it. A node without `CAP_K8S_JOB_CLUSTER` backs the job off
-  exactly like a node without `CAP_SCRIPT_PLACEMENT` (`refuse_run_placement`).
+  off and never cancels it. A node without `CAP_K8S_JOB_CLUSTER` (too old, or `spurd` not
+  running as root) defers the job the same way (`defer_job_without_spending_requeues`): the
+  job stays pending with the reason naming the nodes and never spends `max_batch_requeue`,
+  so it starts by itself once the agents are fixed.
 
 ## 2. Agent-side launch
 
@@ -83,7 +85,9 @@ Every production launch runs under `spurstepd`. The agent writes the
   cluster is up. The launch carries `start_gate_timeout_secs` (provisioning timeout plus
   `START_GATE_SLACK_SECS`, so the controller's timeout fires first) and `apply_k8s_job_env`
   sets `KUBECONFIG`, `SPUR_K8S_NAME`, `SPUR_K8S_API` on the dispatched copy of the spec only.
-  An interactive allocation (`srun_step_dispatch`) has no dispatched script, so nothing is held.
+  Every job that dispatches a script holds it, `salloc --k8s` included (its script is
+  `sleep infinity`, dispatched like a batch script). Only a standalone `srun` allocation on
+  native nodes (`srun_job` with `srun_step_dispatch`) has no dispatched script and holds nothing.
   The time the cluster takes to come up counts against the job's time limit, which runs from
   `start_time`.
 

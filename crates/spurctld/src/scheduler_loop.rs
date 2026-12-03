@@ -3745,8 +3745,9 @@ where
     crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence)
 }
 
-/// Waits for a source that is not readable yet. It never spends the requeue budget, so the job
-/// resumes on its own once the source answers instead of parking at `max_batch_requeue`.
+/// Waits for a condition outside the job's control (an unreadable permission source, an agent that
+/// cannot host it). It never spends the requeue budget, so the job resumes on its own once the
+/// condition clears instead of parking at `max_batch_requeue`.
 fn defer_job_without_spending_requeues(
     cluster: &ClusterManager,
     job: &spur_core::job::Job,
@@ -3757,12 +3758,13 @@ fn defer_job_without_spending_requeues(
     let _ = cluster.set_job_launch_failure_detail(job_id, detail);
     let run_attempt = job.run_attempt.saturating_add(1);
     if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(job_id, run_attempt, true) {
-        error!(job_id, error = %e, "failed to defer a job whose owner could not be checked");
+        error!(job_id, error = %e, "failed to defer a cluster job that cannot start yet");
     }
 }
 
 /// An owner who may no longer run a cluster job, or a controller that does not run them, ends the
-/// job. An old agent only delays it, the way an agent without script placement does.
+/// job. A condition that can clear (an unreadable permission source, an unsupported agent) only
+/// delays it.
 fn refuse_cluster_job_start(
     cluster: &ClusterManager,
     job: &spur_core::job::Job,
@@ -3772,15 +3774,8 @@ fn refuse_cluster_job_start(
 
     let job_id = job.job_id;
     let detail = match refusal {
-        K8sStartRefusal::OwnerUndetermined(detail) => {
+        K8sStartRefusal::OwnerUndetermined(detail) | K8sStartRefusal::AgentsUnsupported(detail) => {
             return defer_job_without_spending_requeues(cluster, job, detail);
-        }
-        K8sStartRefusal::AgentsTooOld(detail) => {
-            return refuse_run_placement(
-                cluster,
-                job,
-                crate::script_placement::PlacementRefusal::Backoff(detail),
-            );
         }
         K8sStartRefusal::OwnerNotPermitted(detail) | K8sStartRefusal::FeatureOff(detail) => detail,
     };
@@ -11420,6 +11415,37 @@ pub(crate) mod tests {
 
             let ordinary = submit_and_wait(&cm, batch_spec("ordinary", 1));
             assert!(process_assignment(cm.clone(), assignment(ordinary, &["n1"]), false).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_on_unsupported_agents_never_spends_the_requeue_budget() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
+            let (old, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", old, Vec::new());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("needs-agent", "root"));
+            let refusals = crate::cluster::MAX_SPARED_DISPATCHES
+                + cm.config().controller.max_batch_requeue
+                + 3;
+            for attempt in 1..=refusals {
+                assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                wait_for("deferral recorded", || {
+                    cm.get_job(id).is_some_and(|j| j.run_attempt >= attempt)
+                });
+            }
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.requeue_count, 0);
+            assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
+            assert!(
+                job.state_reason()
+                    .contains("the spurd on n1 does not support"),
+                "{}",
+                job.state_reason()
+            );
         }
 
         fn placement_capable() -> Vec<String> {

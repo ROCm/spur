@@ -280,8 +280,8 @@ pub enum K8sStartRefusal {
     OwnerNotPermitted(String),
     /// The owner's permission cannot be read yet; the job waits.
     OwnerUndetermined(String),
-    /// Some agent cannot host a cluster job (too old, or not running as root); retried later.
-    AgentsTooOld(String),
+    /// Some agent cannot host a cluster job (too old, or not running as root); the job waits.
+    AgentsUnsupported(String),
 }
 
 /// Names of the nodes whose agent does not advertise `CAP_K8S_JOB_CLUSTER`.
@@ -320,7 +320,7 @@ pub fn k8s_start_refusal(
     if outdated.is_empty() {
         return None;
     }
-    Some(K8sStartRefusal::AgentsTooOld(format!(
+    Some(K8sStartRefusal::AgentsUnsupported(format!(
         "the spurd on {} does not support Kubernetes cluster jobs: \
          it must be a version that supports them and run as root",
         outdated.join(",")
@@ -651,7 +651,8 @@ mod tests {
             node_with("n2", &[]),
             node_with("n3", &[]),
         ];
-        let Some(K8sStartRefusal::AgentsTooOld(detail)) = k8s_start_refusal(&spec, &nodes, DENIED)
+        let Some(K8sStartRefusal::AgentsUnsupported(detail)) =
+            k8s_start_refusal(&spec, &nodes, DENIED)
         else {
             panic!("expected an agent refusal");
         };
