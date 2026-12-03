@@ -243,3 +243,6 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   `0700`, under an already protected parent. Keep attachment checks. Different-UID
   job users cannot detach descendants; daemon-UID and host-root actors are trusted.
 - Missing task inventories or uninspected pinned mount namespaces keep candidates.
+- Classify cwd, roots and descriptors through stable O_PATH pins and their own
+  mount IDs. Unlisted mounts need cached identity; pathname remoteness must not
+  hide local holders behind a remote chroot.
