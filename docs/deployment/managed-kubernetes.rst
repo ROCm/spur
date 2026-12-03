@@ -573,7 +573,9 @@ Prerequisites
 - A node must hold no Kubernetes data from another cluster. A cluster job is not
   started on a node left that way, for example by ``spur k8s down`` without
   ``--reset``; the node's start is refused and the job fails at the provisioning
-  timeout. On that node, as root, run ``k0s reset`` or remove ``/var/lib/k0s``.
+  timeout. On that node, as root, run ``k0s reset`` by its full path (default
+  ``/usr/local/bin/k0s``, which ``sudo`` may leave out of its ``PATH``) or
+  remove ``/var/lib/k0s``.
   A second ``spur k8s down --reset`` does not help, because it reaches only
   nodes that still hold a role; run with ``--reset`` the first time to avoid
   the situation.
@@ -606,6 +608,12 @@ reached, the node stays out of scheduling and the stop is retried until it
 succeeds. ``scontrol delete node`` is refused for the node in the meantime.
 Bring the agent back; the controller then retries the stop. The k0s
 configuration files under ``/etc/k0s`` stay on the node.
+
+A node that kept the record of a job the controller no longer knows (for
+example after the controller state was rebuilt) refuses every cluster job and
+legacy ``spur k8s up`` start, because no stop for that job arrives. Clear the
+node's cluster data as the refusal message says, then restart ``spurd``: at
+startup, with no k0s unit and an empty ``/var/lib/k0s``, it drops the record.
 
 Command reference
 -----------------

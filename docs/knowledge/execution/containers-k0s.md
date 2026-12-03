@@ -355,14 +355,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the k0s data directory is empty (`cluster_data_left`): a unit that is restarting, enabled but not
   started yet or unparseable keeps its record, and so does left data, which a reset may still owe. A zero-id stop drops
   the record and kubeconfig of whatever it stopped, so a stale record cannot block the next job.
+  A kept record of a job the controller no longer knows is released by clearing the data and
+  restarting spurd.
 - The agent's kubelet name is the lowercased OS hostname (`kubernetes_node_name`): k0s passes no
   `--hostname-override`, and spurd's own node name may be set with `--hostname`.
 - A job's start with no recorded owner is refused (`JobRefused`) when `K0S_DATA_DIR` exists and
   is not empty (`refuse_leftover_cluster_data`): it holds an earlier cluster's etcd and CA. A
   recorded owner's own data does not block its repeated start.
-  If the owner record is dropped while the job's own data is still on disk (for example a reboot
-  before the unit existed), a repeated start for that job is refused like any leftover data and the
-  job ends at the provisioning timeout; the node then needs its cluster data removed.
+  If the owner record is removed by hand while the job's own data is still on disk, a repeated
+  start for that job is refused like any leftover data and the job ends at the provisioning
+  timeout; the node then needs its cluster data removed. The refusal text names the agent's
+  configured `k0s_binary`, since `k0s` may not be on root's `PATH`.
 - `GetClusterComponentStatus` reports the recorded job (`cluster_job_id`, 0 for none or an
   unreadable record). `GetKubeconfig` and `CreateK0sJoinToken` with a non-zero `cluster_job_id`
   are refused (`FailedPrecondition`) unless this node's component belongs to it
@@ -412,5 +415,6 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   never makes a spec stale (guards against transient KFD loader failures).
 - k0s bundles no storage. With `storage_provisioner = "local-path"`,
   control-plane nodes write the provisioner manifest into k0s's
-  manifest-deployer directory (`K0S_MANIFESTS_DIR`), which k0s applies and
-  reconciles, giving PVC support.
+  manifest-deployer directory (`manifests_dir`, under the agent's `k0s_data_dir`), which k0s
+  applies and reconciles, giving PVC support. `launch_committed` writes it inside the
+  `commit_start` launch, so a start refused at commit leaves nothing under the data directory.
