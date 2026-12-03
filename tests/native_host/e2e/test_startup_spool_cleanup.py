@@ -551,6 +551,75 @@ def make_rootfs(host, base, owner="automatic"):
     return base
 
 
+def hold_detached_mount(host, source):
+    host.holders += 1
+    ready = f"{host.cluster.remote_dir}/detached-{host.holders}.json"
+    log = ready + ".log"
+    script = """
+import ctypes, errno, json, os, pathlib, platform, signal, sys
+ready, source = sys.argv[1:]
+try:
+    if platform.machine() not in {'x86_64', 'aarch64'}:
+        raise OSError(errno.ENOSYS, 'unsupported syscall architecture')
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    source_fd = os.open(source, os.O_PATH | os.O_DIRECTORY)
+    fd = libc.syscall(ctypes.c_long(428), ctypes.c_int(source_fd),
+                      ctypes.c_char_p(b''), ctypes.c_uint(0x1000 | 1 | os.O_CLOEXEC))
+    os.close(source_fd)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), 'open_tree failed')
+    mount_id = next(line.split()[1] for line in pathlib.Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+                    if line.startswith('mnt_id:'))
+    assert all(line.split()[0] != mount_id for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines())
+    start = pathlib.Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]
+    pathlib.Path(ready).write_text(json.dumps(dict(pid=os.getpid(), start=start, fd=fd)))
+    signal.pause()
+except OSError as error:
+    pathlib.Path(ready).write_text(json.dumps(dict(error=str(error), errno=error.errno)))
+"""
+    args = " ".join(shlex.quote(value) for value in (ready, source))
+    host.root(f"setsid -f python3 -c {shlex.quote(script)} {args} </dev/null >{log} 2>&1")
+    wait_until(lambda: host.exists(ready), 15, 1, "detached mount holder ready")
+    result = json.loads(host.read(ready))
+    host.cleanup_later(f"rm -f {ready} {log}")
+    if "error" in result:
+        if result["errno"] in {1, 22, 38, 95}:
+            pytest.skip(f"detached mount fixture unavailable: {result['error']}")
+        pytest.fail(result["error"])
+    host.cleanup_later(lambda: release_detached_mount(host, result))
+    return result, f"/proc/{result['pid']}/fd/{result['fd']}"
+
+
+def release_detached_mount(host, holder):
+    script = """
+import os, pathlib, signal, sys
+pid, expected = sys.argv[1:]
+try:
+    fields = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+except FileNotFoundError:
+    sys.exit(0)
+if fields[19] == expected and fields[0] not in {'Z', 'X'}:
+    os.kill(int(pid), signal.SIGTERM)
+"""
+    args = " ".join(shlex.quote(str(value)) for value in (holder["pid"], holder["start"]))
+    host.root(f"python3 -c {shlex.quote(script)} {args}")
+    path = f"/proc/{holder['pid']}/fd/{holder['fd']}"
+    wait_until(lambda: not host.exists(path), 15, 1, "detached mount released")
+
+
+def test_detached_descendant_mount_preserves_startup_rootfs_until_released(host):
+    kept = make_rootfs(host, f"{CONTAINERS}/job_{ABSENT}")
+    holder, alias = hold_detached_mount(host, f"{kept}/usr")
+    log = host.restart()
+    assert not deleted(log, "container rootfs", ABSENT), log
+    assert host.exists(kept)
+    assert host.read(f"{alias}/lib/site.py") == "image\n"
+    release_detached_mount(host, holder)
+    host.restart()
+    wait_until(lambda: not host.exists(kept), 60, 1, "rootfs removed after detached mount release")
+
+
 def test_orphan_container_rootfs_is_unmounted_and_removed_after_serving(host):
     cluster = host.cluster
     host.root(f"mkdir -p {CONTAINERS} {OUTSIDE} && chmod 755 {CONTAINERS} && echo host > {OUTSIDE}/sentinel")
@@ -1016,3 +1085,34 @@ def test_shared_parent_uses_extraction_and_allows_same_job_id_reuse(host, spool_
             cluster.scontrol("requeuehold", str(job))
             wait_job_state(cluster, job, "PD")
             cluster.scontrol("release", str(job))
+
+
+def test_detached_descendant_mount_preserves_retired_and_resumed_container_contents(host, spool_container_image):
+    cluster = host.cluster
+    host.root(f"mount --make-shared {CONTAINERS}")
+    host.cleanup_later(f"mount --make-private {CONTAINERS}")
+    job = parse_job_id(cluster.sbatch([
+        f"--container-image={spool_container_image}", "--wrap", "sleep 3600",
+    ]))
+    host.jobs.append(job)
+    wait_job_state(cluster, job, "R")
+    assert job_descriptor(host, job)["container_rootfs_mode"] == "Extracted"
+    base = f"{CONTAINERS}/job_{job}"
+    host.root(f"echo detached-preserved > {base}/usr/nhe2e-detached-sentinel")
+    holder, alias = hold_detached_mount(host, f"{base}/usr")
+    cluster.scancel(str(job))
+    assert wait_job(cluster, job) == "CA"
+    wait_until(lambda: not host.exists(base), 60, 1, "container rootfs retired")
+    finished = "background container rootfs cleanup finished"
+    wait_until(lambda: finished in cluster.spurd_log(0), 60, 1, "retired rootfs holder check")
+    assert host.read(f"{alias}/nhe2e-detached-sentinel") == "detached-preserved\n"
+    retired = f"{OWNERS}/spur:retired:job_{job}.*"
+    assert host.root(f"ls {retired}").strip()
+    host.restart()
+    wait_until(lambda: finished in cluster.spurd_log(0), 60, 1, "resumed rootfs holder check")
+    assert host.read(f"{alias}/nhe2e-detached-sentinel") == "detached-preserved\n"
+    assert host.root(f"ls {retired}").strip()
+    release_detached_mount(host, holder)
+    host.restart()
+    gone = f"if compgen -G {shlex.quote(retired)} >/dev/null; then echo n; else echo y; fi"
+    wait_until(lambda: host.root(gone).strip() == "y", 60, 1, "retired rootfs reclaimed after release")

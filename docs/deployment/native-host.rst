@@ -285,6 +285,12 @@ to be owned by the ``spurd`` user and not writable by group or others.
   Normal job-end cleanup uses the same guarded mount removal and retirement.
   Holder checks and descriptor-relative deletion run afterward in the background;
   an uncertain inventory keeps the retired tree.
+* A process can hold a detached mount descriptor for an extracted rootfs
+  descendant without listing that mount in any inspected mount namespace.
+  When its source cannot be resolved, Spur conservatively retains rootfs
+  candidates on the same underlying filesystem. References on other
+  filesystems do not retain those candidates. Releasing the descriptor lets
+  the next cleanup pass reclaim the tree.
 * The pass then renames the confirmed, unmounted rootfs into ``spur:trash``,
   still under its job's lock, freeing the job's path before the agent accepts
   work. The trash must be daemon-owned and accessible only to that owner;

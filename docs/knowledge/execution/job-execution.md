@@ -408,6 +408,13 @@ against automatic provenance, and unmount pins it so reopening must match the
 same underlying directory. An unprovable or replaced base is retained; removing
 a base mount does not authorize adoption of whatever directory appears there.
 The uncovered directory is also checked against held inodes.
+Internal ownership proofs stay pinned throughout each inventory and are excluded
+only in the agent's own process. Their descriptor numbers cannot outlive those
+handles. An unresolved mount descriptor absent from all inspected mount tables
+may export a descendant while reporting `/` as its path. Such references retain
+rootfs candidates on the underlying filesystem that deletion modifies; references
+on a different filesystem do not. This check uses the cached descriptor identity,
+without traversing the exported filesystem.
 
 During startup, under the job's lifecycle lock, the confirmed unmounted rootfs
 is renamed into owner-only `spur:trash` and its matching automatic record is released. This

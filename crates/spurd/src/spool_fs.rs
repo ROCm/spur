@@ -15,8 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 // A rootfs moved here frees its job's path at once; `:` never occurs in a container name.
@@ -522,14 +521,40 @@ fn open_mount_parent(root: &File, relative: &Path) -> io::Result<File> {
 fn pin_underlying_directory(parent: &File, name: &OsStr) -> io::Result<Arc<File>> {
     // A nonrecursive clone omits child mounts, exposing the covered inode without unmounting it.
     let clone = clone_mount(parent)?;
-    Ok(Arc::new(open_child(
+    let pin = Arc::new(open_child(
         &clone,
         name,
         OFlag::O_PATH | OFlag::O_DIRECTORY,
-    )?))
+    )?);
+    let mut pins = ownership_pin_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    pins.retain(|pin| pin.strong_count() != 0);
+    pins.push(Arc::downgrade(&pin));
+    Ok(pin)
 }
 
-fn clone_mount(directory: &File) -> io::Result<File> {
+fn ownership_pin_registry() -> &'static Mutex<Vec<Weak<File>>> {
+    static PINS: OnceLock<Mutex<Vec<Weak<File>>>> = OnceLock::new();
+    PINS.get_or_init(Mutex::default)
+}
+
+pub(crate) fn rootfs_ownership_pins() -> Vec<Arc<File>> {
+    let mut pins = ownership_pin_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut held = Vec::new();
+    pins.retain(|pin| match pin.upgrade() {
+        Some(pin) => {
+            held.push(pin);
+            true
+        }
+        None => false,
+    });
+    held
+}
+
+pub(crate) fn clone_mount(directory: &File) -> io::Result<File> {
     const OPEN_TREE_CLONE: libc::c_uint = 1;
     let descriptor = unsafe {
         libc::syscall(
@@ -559,6 +584,7 @@ pub(crate) struct JobSpool {
 }
 
 impl JobSpool {
+    #[cfg(test)]
     pub(crate) fn ownership_pin_fd(&self) -> Option<std::os::fd::RawFd> {
         self.base_pin.as_ref().map(|pin| pin.as_raw_fd())
     }

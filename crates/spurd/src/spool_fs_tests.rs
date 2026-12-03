@@ -847,6 +847,27 @@ fn enter_private_mount_namespace(test: &str, marker: &str) -> bool {
     true
 }
 
+fn enter_private_proc_namespace(test: &str, marker: &str) -> bool {
+    if std::env::var_os(marker).is_some() {
+        return false;
+    }
+    let mut command = Command::new("unshare");
+    command
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--propagation",
+            "private",
+        ])
+        .arg(std::env::current_exe().unwrap());
+    run_child(command, test, marker, "1", true);
+    true
+}
+
 fn mount_tmpfs(path: &Path, mounts: &mut MountedPaths) {
     nix::mount::mount(
         Some("tmpfs"),
@@ -1450,4 +1471,147 @@ fn normal_rootfs_cleanup_keeps_a_rootfs_exported_through_a_bind() {
         .cleanup_owned_rootfs(OsStr::new("job_1"), &root.join(".proc"))
         .unwrap();
     assert!(!root.join("job_1").exists());
+}
+
+#[test]
+#[ignore = "requires unshare with user, mount, and PID namespaces"]
+fn a_detached_rootfs_descendant_mount_keeps_its_contents() {
+    const CHILD: &str = "SPUR_SPOOL_FS_DETACHED_EXPORT_CHILD";
+    if enter_private_proc_namespace(
+        "a_detached_rootfs_descendant_mount_keeps_its_contents",
+        CHILD,
+    ) {
+        return;
+    }
+    let (directory, root) = fixture();
+    let source = root.join("job_1/usr");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("sentinel"), "preserved").unwrap();
+    record_automatic_rootfs(&root, "job_1");
+    let export = clone_mount(&File::open(&source).unwrap()).unwrap();
+    let other = directory.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let mut mounts = MountedPaths(Vec::new());
+    mount_tmpfs(&other, &mut mounts);
+    std::fs::write(other.join("sentinel"), "outside").unwrap();
+    let other_export = clone_mount(&File::open(&other).unwrap()).unwrap();
+    let other_alias = PathBuf::from(format!("/proc/self/fd/{}", other_export.as_raw_fd()));
+    let export_id = mount_id(&export).unwrap();
+    assert!(read_mounts(Path::new("/proc/self/mountinfo"))
+        .unwrap()
+        .iter()
+        .all(|mount| mount.id != export_id));
+    let alias = PathBuf::from(format!("/proc/self/fd/{}", export.as_raw_fd()));
+    assert_eq!(
+        std::fs::read_to_string(alias.join("sentinel")).unwrap(),
+        "preserved"
+    );
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let result = spool_root.cleanup_owned_rootfs(OsStr::new("job_1"), Path::new("/proc"));
+    let contents = std::fs::read_to_string(alias.join("sentinel"));
+    assert_eq!(contents.as_deref().unwrap_or_default(), "preserved");
+    assert_eq!(
+        kept_reason(&result.unwrap_err()),
+        Some("a process or bind still holds the retired rootfs")
+    );
+    let paths = Arc::new(crate::startup_spool::ActivityPaths {
+        proc_root: "/proc".into(),
+        cgroup_root: PathBuf::new(),
+        runtime_root: PathBuf::new(),
+        cgroups_enabled: false,
+        supervisor_uid: nix::unistd::geteuid().as_raw(),
+        budget: crate::startup_spool::STARTUP_CLEANUP_BUDGET,
+        container_root: Some(root.clone()),
+        worker_gate: None,
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(crate::startup_spool::delete_pending_rootfs(
+        crate::startup_spool::resumed_rootfs(paths.clone()),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    assert_eq!(
+        std::fs::read_to_string(alias.join("sentinel")).unwrap(),
+        "preserved"
+    );
+    drop(export);
+    runtime.block_on(crate::startup_spool::delete_pending_rootfs(
+        crate::startup_spool::resumed_rootfs(paths),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    assert!(spool_root.trash_leftovers().unwrap().unwrap().1.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(other_alias.join("sentinel")).unwrap(),
+        "outside"
+    );
+}
+
+#[test]
+#[ignore = "requires unshare with user, mount, and PID namespaces"]
+fn ownership_pins_keep_other_roots_free_without_hiding_reused_descriptors() {
+    const CHILD: &str = "SPUR_SPOOL_FS_PROOF_LIFETIME_CHILD";
+    if enter_private_proc_namespace(
+        "ownership_pins_keep_other_roots_free_without_hiding_reused_descriptors",
+        CHILD,
+    ) {
+        return;
+    }
+    let (_directory, root) = fixture();
+    let mut mounts = MountedPaths(Vec::new());
+    for name in ["job_1", "job_2"] {
+        let entry = root.join(name);
+        std::fs::create_dir(&entry).unwrap();
+        record_automatic_rootfs(&root, name);
+        mount_tmpfs(&entry, &mut mounts);
+        std::fs::write(entry.join("sentinel"), name).unwrap();
+    }
+    let spool_root = SpoolRoot::open(root.clone()).unwrap();
+    let proofs = spool_root.candidates(SpoolKind::Rootfs).unwrap();
+    let reused_fd = proofs
+        .iter()
+        .find(|spool| spool.job_id == 2)
+        .unwrap()
+        .ownership_pin_fd()
+        .unwrap();
+    spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_1"), Path::new("/proc"))
+        .unwrap();
+    assert!(!root.join("job_1").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("job_2/sentinel")).unwrap(),
+        "job_2"
+    );
+    drop(proofs);
+
+    let source = root.join("job_3/usr");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("sentinel"), "held").unwrap();
+    record_automatic_rootfs(&root, "job_3");
+    let original = clone_mount(&File::open(&source).unwrap()).unwrap();
+    let export = if original.as_raw_fd() == reused_fd {
+        original
+    } else {
+        assert_eq!(
+            unsafe { libc::dup2(original.as_raw_fd(), reused_fd) },
+            reused_fd
+        );
+        let export = unsafe { File::from_raw_fd(reused_fd) };
+        drop(original);
+        export
+    };
+    let alias = PathBuf::from(format!("/proc/self/fd/{reused_fd}"));
+    assert!(spool_root
+        .cleanup_owned_rootfs(OsStr::new("job_3"), Path::new("/proc"))
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(alias.join("sentinel")).unwrap(),
+        "held"
+    );
+    drop(export);
+    for name in ["job_3", "job_2"] {
+        spool_root
+            .cleanup_owned_rootfs(OsStr::new(name), Path::new("/proc"))
+            .unwrap();
+    }
+    mounts.0.clear();
+    assert!(spool_root.trash_leftovers().unwrap().unwrap().1.is_empty());
 }

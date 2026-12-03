@@ -1499,6 +1499,57 @@ async fn orphan_rootfs_mounts_are_unmounted_before_deletion_and_kept_if_one_stay
 }
 
 #[tokio::test]
+#[ignore = "requires root and unshare with mount and PID namespaces"]
+async fn a_detached_descendant_mount_keeps_startup_rootfs_until_released() {
+    use std::os::fd::AsRawFd;
+
+    const CHILD: &str = "SPUR_STARTUP_DETACHED_ROOTFS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        run_in_namespaces(
+            "a_detached_descendant_mount_keeps_startup_rootfs_until_released",
+            CHILD,
+            &[
+                "--mount",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--propagation",
+                "private",
+            ],
+        );
+        return;
+    }
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let rootfs = fixture.rootfs("job_1");
+    let export =
+        crate::spool_fs::clone_mount(&fs::File::open(rootfs.join("usr")).unwrap()).unwrap();
+    let alias = PathBuf::from(format!(
+        "/proc/self/fd/{}/lib/python3/site.py",
+        export.as_raw_fd()
+    ));
+    let run = || async {
+        let mut paths = fixture.paths();
+        paths.proc_root = "/proc".into();
+        fixture
+            .agent
+            .cleanup_startup_job_spools_with_inventory(paths)
+            .await
+    };
+    let summary = run().await;
+    assert_eq!(summary.retained, 1);
+    assert!(summary.pending_rootfs.is_empty());
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "image");
+    assert!(rootfs.exists());
+    drop(export);
+    let summary = run().await;
+    assert_eq!(summary.pending_rootfs.len(), 1, "{summary:?}");
+    delete_pending_rootfs(summary.pending_rootfs, no_stop()).await;
+    assert!(!rootfs.exists());
+}
+
+#[tokio::test]
 async fn nonleader_working_directories_and_private_descriptors_preserve_spools() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);

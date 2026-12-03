@@ -624,6 +624,7 @@ struct Inventory {
     protected: HashSet<u32>,
     held: HashSet<(u64, u64)>,
     namespaces: HashSet<PathBuf>,
+    unlisted_mounts: HashSet<(u64, u64)>,
 }
 
 fn activity_inventory(
@@ -635,6 +636,7 @@ fn activity_inventory(
         protected: retained_sessions(&paths.runtime_root)?,
         held: HashSet::new(),
         namespaces: HashSet::new(),
+        unlisted_mounts: HashSet::new(),
     };
     inventory
         .protected
@@ -720,6 +722,7 @@ fn filesystem_inventory(
         protected: HashSet::new(),
         held: HashSet::new(),
         namespaces: HashSet::new(),
+        unlisted_mounts: HashSet::new(),
     };
     inspect_processes(
         paths,
@@ -839,6 +842,9 @@ fn inspect_processes(
     let own_pid = fs::read_link(paths.proc_root.join("self"))
         .ok()
         .and_then(|target| target.file_name()?.to_str()?.parse::<u32>().ok());
+    // Keeping the actual handles alive prevents descriptor-number reuse during the scan.
+    let proof_pins = crate::spool_fs::rootfs_ownership_pins();
+    let proof_fds: HashSet<_> = proof_pins.iter().map(|pin| pin.as_raw_fd()).collect();
     let mut seen_namespaces = HashSet::new();
     seen_namespaces.extend(own_namespace.clone());
     inspect_namespace_pins(&paths.proc_root.join("self"), inventory, private_user)?;
@@ -846,8 +852,13 @@ fn inspect_processes(
         .iter()
         .flat_map(|candidate| candidate.spool.identities().map(|(device, _)| device))
         .collect();
+    let mut rootfs_devices = Vec::new();
     for candidate in candidates {
-        devices.insert(candidate.root.device()?);
+        let device = candidate.root.device()?;
+        devices.insert(device);
+        if candidate.spool.kind == SpoolKind::Rootfs {
+            rootfs_devices.push((candidate.spool.job_id, device));
+        }
     }
     let host = MountTable::read(&paths.proc_root.join("self/mountinfo"))?;
     let mut namespaces = HashMap::<(PathBuf, RootIdentity), MountView>::new();
@@ -937,12 +948,12 @@ fn inspect_processes(
                         devices: &devices,
                         mounts,
                         job_markers,
+                        proof_fds: (own_pid == Some(pid)).then_some(&proof_fds),
                     };
                     inspect_process(
                         &task,
                         paths.supervisor_uid,
                         kernel_thread,
-                        own_pid == Some(pid),
                         candidates,
                         &holders,
                         inventory,
@@ -1009,7 +1020,38 @@ fn inspect_processes(
         ));
     }
     protect_bound_candidates(candidates, &host, &namespaces, &mut inventory.protected);
+    protect_unlisted_mounts(&rootfs_devices, &host, &namespaces, inventory);
     Ok(())
+}
+
+fn protect_unlisted_mounts(
+    rootfs_devices: &[(u32, u64)],
+    host: &MountTable,
+    namespaces: &HashMap<(PathBuf, RootIdentity), MountView>,
+    inventory: &mut Inventory,
+) {
+    if rootfs_devices.is_empty() || inventory.unlisted_mounts.is_empty() {
+        return;
+    }
+    let listed: HashSet<_> = host
+        .mounts
+        .iter()
+        .chain(namespaces.values().flat_map(|view| &view.table.mounts))
+        .map(|mount| mount.id)
+        .collect();
+    let devices: HashSet<_> = inventory
+        .unlisted_mounts
+        .iter()
+        .filter(|(mount, _)| !listed.contains(mount))
+        .map(|(_, device)| *device)
+        .collect();
+    // A detached mount can hide an exported descendant on the filesystem deletion modifies.
+    inventory.protected.extend(
+        rootfs_devices
+            .iter()
+            .filter(|(_, device)| devices.contains(device))
+            .map(|(job_id, _)| *job_id),
+    );
 }
 
 // An exported subtree can stay mounted without any process holding a path or inode in it.
@@ -1274,6 +1316,7 @@ struct HolderFilter<'a> {
     devices: &'a HashSet<u64>,
     mounts: &'a MountTable,
     job_markers: bool,
+    proof_fds: Option<&'a HashSet<i32>>,
 }
 
 /// A mount namespace's mounts: which files are on network or FUSE mounts (never stat-ed), and binds.
@@ -1403,7 +1446,6 @@ fn inspect_process(
     path: &Path,
     supervisor_uid: u32,
     kernel_thread: bool,
-    own_process: bool,
     candidates: &[Candidate],
     holders: &HolderFilter,
     inventory: &mut Inventory,
@@ -1466,14 +1508,6 @@ fn inspect_process(
             Err(error) => return Err(error),
         }
     }
-    let proof_fds: HashSet<_> = if own_process {
-        candidates
-            .iter()
-            .filter_map(|candidate| candidate.spool.ownership_pin_fd())
-            .collect()
-    } else {
-        HashSet::new()
-    };
     for fd in fs::read_dir(path.join("fd"))? {
         let fd = fd?;
         // This pass's private proof handles are not workload ownership.
@@ -1481,7 +1515,7 @@ fn inspect_process(
             .file_name()
             .to_str()
             .and_then(|name| name.parse::<i32>().ok())
-            .is_some_and(|number| proof_fds.contains(&number))
+            .is_some_and(|number| holders.proof_fds.is_some_and(|fds| fds.contains(&number)))
         {
             continue;
         }
@@ -1525,6 +1559,9 @@ fn protect_holder(
     match identity {
         Ok(identity) if holders.devices.contains(&identity.0) => {
             inventory.held.insert(identity);
+            if let Some(mount) = mount.filter(|id| holders.mounts.is_remote_id(*id).is_none()) {
+                inventory.unlisted_mounts.insert((mount, identity.0));
+            }
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

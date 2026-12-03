@@ -135,6 +135,10 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - Bind sources in foreign process mount namespaces protect a rootfs regardless
   of destination spelling. Only the agent's own mounts beneath the rootfs can
   be excluded as layers it will unmount.
+- Detached mount FDs absent from all inspected mount tables retain rootfs on
+  their underlying filesystem; cached O_PATH/statx identity avoids FUSE calls.
+  Exempt internal ownership proofs only in this process while their actual
+  handles stay pinned. Never persist exemptions by descriptor number.
 - Startup rootfs renaming into the trash holds the job lock so relaunch sees a free
   original path. Background deletion holds no job lock; dropping `RootfsCleanupHandle`
   stops it at agent exit, and the next startup resumes only identity-proven trash entries.
