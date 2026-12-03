@@ -12,7 +12,7 @@ use spur_core::job::{Job, JobId, JobSpec, JobState};
 use spur_core::k0s::{K0sClusterState, K0sPhase, K8sJobCluster};
 use spur_core::k8s_job::K8sJobSpec;
 use spur_proto::proto::InstallK8sKubeconfigRequest;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::cluster::{ClusterManager, JobFilter};
 use crate::cluster_k8s::ClusterKey;
@@ -33,11 +33,7 @@ pub(crate) fn apply_k8s_job_env(spec: &mut JobSpec, job_id: JobId, api_host: &st
     let Some(k8s) = &spec.k8s else {
         return;
     };
-    let host = if api_host.contains(':') {
-        format!("[{api_host}]")
-    } else {
-        api_host.to_string()
-    };
+    let host = bracketed(api_host);
     let vars = [
         (
             "KUBECONFIG",
@@ -51,6 +47,23 @@ pub(crate) fn apply_k8s_job_env(spec: &mut JobSpec, job_id: JobId, api_host: &st
     for (key, value) in vars {
         spec.environment.insert(key.to_string(), value);
     }
+}
+
+fn bracketed(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// The address a cluster's API is reached at: the node as it registered, else its name. Both the
+/// script's `SPUR_K8S_API` and the kubeconfig's `server:` come from this.
+pub(crate) fn node_api_host(cluster: &ClusterManager, node: &str) -> String {
+    cluster
+        .get_node(node)
+        .and_then(|n| n.address)
+        .unwrap_or_else(|| node.to_string())
 }
 
 /// Seconds the agent holds a launched script at its start gate; 0 keeps the agent's default.
@@ -108,25 +121,34 @@ pub enum Step {
     CreateRecord,
     AwaitJoin,
     TearDown,
+    /// The job runs but its cluster is already gone.
+    FailJob,
     Nothing,
 }
 
-/// What to do for one cluster job this tick. Decided from replicated state only.
+/// What to do for one cluster job this tick. Decided from replicated state only. A suspended job
+/// keeps its cluster, since the cluster runs outside the job and a resume must find it.
 pub fn next_step(job: Option<&Job>, record: Option<&K8sJobCluster>) -> Step {
     if job.is_some_and(|j| j.spec.k8s.is_none()) {
         return Step::Nothing;
     }
-    let running = job.filter(|j| j.state == JobState::Running);
-    match (running, record) {
+    let state = job.map(|j| j.state);
+    let running = state == Some(JobState::Running);
+    let suspended = state == Some(JobState::Suspended);
+    match (job, record) {
+        (_, Some(r)) if r.state.phase == K0sPhase::Down && running => Step::FailJob,
         (_, Some(r)) if r.state.phase == K0sPhase::Down => Step::Nothing,
-        (Some(j), None) if j.allocated_nodes.is_empty() => Step::Nothing,
-        (Some(_), None) => Step::CreateRecord,
-        (Some(_), Some(r)) if r.script_released => Step::Nothing,
-        (Some(_), Some(_)) => Step::AwaitJoin,
-        (None, Some(_)) => Step::TearDown,
-        (None, None) => Step::Nothing,
+        (Some(_), _) if suspended => Step::Nothing,
+        (Some(j), None) if running && j.allocated_nodes.is_empty() => Step::Nothing,
+        (Some(_), None) if running => Step::CreateRecord,
+        (Some(_), Some(r)) if running && r.script_released => Step::Nothing,
+        (Some(_), Some(_)) if running => Step::AwaitJoin,
+        (_, Some(_)) => Step::TearDown,
+        (_, None) => Step::Nothing,
     }
 }
+
+const TORN_DOWN_REASON: &str = "its Kubernetes cluster was torn down";
 
 const DEGRADED_REASON: &str =
     "Kubernetes cluster provisioning failed: the cluster degraded before every node joined";
@@ -167,18 +189,14 @@ fn repoint_loopback_server(line: &str, host: &str) -> String {
         return line.to_string();
     };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let (old_host, port) = split_authority(authority);
+    let (old_host, _) = split_authority(authority);
     if !is_loopback_host(old_host) {
         return line.to_string();
     }
     let indent = &line[..line.len() - trimmed.len()];
     let ending = if line.ends_with('\n') { "\n" } else { "" };
-    let new_host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    format!("{indent}server: {scheme}://{new_host}{port}{path}{ending}")
+    let new_host = bracketed(host);
+    format!("{indent}server: {scheme}://{new_host}:{API_PORT}{path}{ending}")
 }
 
 /// Splits `host[:port]` into the bare host and the `:port` suffix (empty if none).
@@ -208,10 +226,15 @@ fn is_loopback_host(host: &str) -> bool {
 pub(crate) trait LifecycleOps: Send + Sync {
     /// Member nodes whose k0s component is active.
     async fn joined(&self, record: &K8sJobCluster) -> HashSet<String>;
-    /// Install the kubeconfig on every member, then let the held script go. Idempotent.
-    async fn release(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()>;
-    /// End the running job as failed and stop its held launch on the agents.
-    async fn fail(&self, job: &Job, reason: String);
+    /// Put the cluster's kubeconfig on every member. Idempotent.
+    async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()>;
+    /// Let the held script go on every node.
+    async fn start_script(&self, job: &Job) -> anyhow::Result<()>;
+    /// Commit the end of the running job as failed with `reason`. `false`: the job was no longer
+    /// running, so nothing was committed.
+    async fn fail(&self, job: &Job, reason: String) -> bool;
+    /// Stop the held launch on the agents.
+    async fn cancel_launch(&self, job: &Job);
 }
 
 pub(crate) async fn tick(
@@ -255,6 +278,7 @@ async fn drive(
         (Step::AwaitJoin, Some(job), Some(record)) => {
             await_join(&cluster, ops.as_ref(), &job, &record, timeout, now).await
         }
+        (Step::FailJob, Some(job), _) => end_job(ops.as_ref(), &job, TORN_DOWN_REASON.into()).await,
         _ => {}
     }
 }
@@ -315,19 +339,42 @@ async fn await_join(
     now: DateTime<Utc>,
 ) {
     if record.state.phase == K0sPhase::Degraded {
-        ops.fail(job, DEGRADED_REASON.to_string()).await;
+        end_job(ops, job, DEGRADED_REASON.to_string()).await;
         return;
     }
-    let waited = job
-        .start_time
-        .and_then(|started| (now - started).to_std().ok())
-        .unwrap_or_default();
+    let waited = waited_since_start(job, now);
     let joined = ops.joined(record).await;
     match launch_gate(&record.state.member_nodes, &joined, waited, timeout) {
         LaunchGate::Wait => {}
-        LaunchGate::Failed(reason) => ops.fail(job, reason).await,
+        LaunchGate::Failed(reason) => end_job(ops, job, reason).await,
         LaunchGate::Ready => release(cluster, ops, job, record, waited, timeout).await,
     }
+}
+
+/// The reason is committed before the agents are told, so a report of the cancelled launch cannot
+/// end the job first and leave it without the reason.
+async fn end_job(ops: &dyn LifecycleOps, job: &Job, reason: String) {
+    if !ops.fail(job, reason).await {
+        debug!(
+            job_id = job.job_id,
+            "the job is no longer running; its launch is left alone"
+        );
+        return;
+    }
+    ops.cancel_launch(job).await;
+}
+
+fn waited_since_start(job: &Job, now: DateTime<Utc>) -> Duration {
+    let waited = job
+        .start_time
+        .and_then(|started| (now - started).to_std().ok());
+    if waited.is_none() {
+        warn!(
+            job_id = job.job_id,
+            "the job has no usable start time, so its cluster wait counts as zero and cannot time out"
+        );
+    }
+    waited.unwrap_or_default()
 }
 
 async fn release(
@@ -338,10 +385,10 @@ async fn release(
     waited: Duration,
     timeout: Duration,
 ) {
-    if let Err(e) = ops.release(job, record).await {
+    if let Err(e) = hand_over(cluster, ops, job, record).await {
         warn!(job_id = job.job_id, error = %e, "could not hand the cluster to the job; will retry");
         if let Some(reason) = release_failure_verdict(waited, timeout, &e.to_string()) {
-            ops.fail(job, reason).await;
+            end_job(ops, job, reason).await;
         }
         return;
     }
@@ -358,7 +405,32 @@ async fn release(
     }
 }
 
-/// A running cluster job needs the kubeconfig on its member nodes before its script is let go.
+/// Installs the kubeconfig, then lets the script go unless the job or its cluster changed while
+/// the install ran: a script started against a dead cluster only fails later and slower.
+async fn hand_over(
+    cluster: &ClusterManager,
+    ops: &dyn LifecycleOps,
+    job: &Job,
+    record: &K8sJobCluster,
+) -> anyhow::Result<()> {
+    ops.install_kubeconfig(job, record).await?;
+    // An interactive allocation has no held script to let go.
+    if job.srun_step_dispatch {
+        return Ok(());
+    }
+    let still_running = cluster
+        .get_job(job.job_id)
+        .is_some_and(|j| j.state == JobState::Running);
+    let cluster_usable = cluster
+        .k8s_job_cluster(job.job_id)
+        .is_some_and(|r| !matches!(r.state.phase, K0sPhase::Down | K0sPhase::Degraded));
+    if !still_running || !cluster_usable {
+        anyhow::bail!("the job or its cluster changed while the kubeconfig was installed");
+    }
+    ops.start_script(job).await
+}
+
+/// The real probes and actions: agent RPCs and the replicated job table.
 pub(crate) struct LiveOps {
     cluster: Arc<ClusterManager>,
 }
@@ -368,7 +440,7 @@ impl LiveOps {
         Self { cluster }
     }
 
-    async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
+    async fn install_on_members(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
         let fetched = tokio::time::timeout(
             KUBECONFIG_FETCH_TIMEOUT,
             crate::cluster_k8s::fetch_admin_kubeconfig(&self.cluster, ClusterKey::Job(job.job_id)),
@@ -412,10 +484,11 @@ impl LiveOps {
     }
 
     fn control_plane_host(&self, record: &K8sJobCluster) -> String {
-        let first = record.state.control_plane_nodes.first();
-        first
-            .and_then(|name| self.cluster.get_node(name).and_then(|n| n.address))
-            .or_else(|| first.cloned())
+        record
+            .state
+            .control_plane_nodes
+            .first()
+            .map(|name| node_api_host(&self.cluster, name))
             .unwrap_or_default()
     }
 }
@@ -442,12 +515,11 @@ impl LifecycleOps for LiveOps {
         crate::cluster_k8s::active_component_nodes(&self.cluster, &record.state.member_nodes).await
     }
 
-    async fn release(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
-        self.install_kubeconfig(job, record).await?;
-        // An interactive allocation has no held script to let go.
-        if job.srun_step_dispatch {
-            return Ok(());
-        }
+    async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
+        self.install_on_members(job, record).await
+    }
+
+    async fn start_script(&self, job: &Job) -> anyhow::Result<()> {
         let released = crate::scheduler_loop::start_job_on_nodes(
             &self.cluster,
             job.job_id,
@@ -459,7 +531,17 @@ impl LifecycleOps for LiveOps {
         Ok(())
     }
 
-    async fn fail(&self, job: &Job, reason: String) {
+    async fn fail(&self, job: &Job, reason: String) -> bool {
+        match self.cluster.fail_cluster_job(job.job_id, reason) {
+            Ok(committed) => committed,
+            Err(e) => {
+                error!(job_id = job.job_id, error = %e, "failed to end a cluster job whose cluster did not come up");
+                false
+            }
+        }
+    }
+
+    async fn cancel_launch(&self, job: &Job) {
         crate::scheduler_loop::cancel_job_on_nodes(
             &self.cluster,
             job.job_id,
@@ -468,9 +550,6 @@ impl LifecycleOps for LiveOps {
             0,
         )
         .await;
-        if let Err(e) = self.cluster.fail_cluster_job(job.job_id, reason) {
-            error!(job_id = job.job_id, error = %e, "failed to end a cluster job whose cluster did not come up");
-        }
     }
 }
 
@@ -504,11 +583,15 @@ pub(crate) mod test_support {
     use crate::cluster::tests::wait_for;
     use crate::cluster::ClusterManager;
 
+    type Hook = Box<dyn Fn() + Send + Sync>;
+
     /// Probes and actions scripted by the test; actions are recorded, not performed.
     pub(crate) struct FakeOps {
         joined: Mutex<HashSet<String>>,
         calls: Mutex<Vec<String>>,
         release_fails: Mutex<bool>,
+        fail_commits: Mutex<bool>,
+        after_install: Mutex<Option<Hook>>,
     }
 
     impl FakeOps {
@@ -517,6 +600,8 @@ pub(crate) mod test_support {
                 joined: Mutex::new(joined.iter().map(|n| n.to_string()).collect()),
                 calls: Mutex::default(),
                 release_fails: Mutex::default(),
+                fail_commits: Mutex::new(true),
+                after_install: Mutex::default(),
             })
         }
 
@@ -526,6 +611,16 @@ pub(crate) mod test_support {
 
         pub(crate) fn fail_release(&self, fails: bool) {
             *self.release_fails.lock().unwrap() = fails;
+        }
+
+        /// Whether `fail` finds the job still running and so commits.
+        pub(crate) fn commit_failures(&self, commits: bool) {
+            *self.fail_commits.lock().unwrap() = commits;
+        }
+
+        /// Runs once the kubeconfig is installed, to change the world before the script starts.
+        pub(crate) fn after_install(&self, hook: impl Fn() + Send + Sync + 'static) {
+            *self.after_install.lock().unwrap() = Some(Box::new(hook));
         }
 
         pub(crate) fn calls(&self) -> Vec<String> {
@@ -539,16 +634,33 @@ pub(crate) mod test_support {
             self.joined.lock().unwrap().clone()
         }
 
-        async fn release(&self, _job: &Job, _record: &K8sJobCluster) -> anyhow::Result<()> {
-            self.calls.lock().unwrap().push("release".into());
+        async fn install_kubeconfig(
+            &self,
+            _job: &Job,
+            _record: &K8sJobCluster,
+        ) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push("install".into());
             if *self.release_fails.lock().unwrap() {
                 anyhow::bail!("scripted release failure");
+            }
+            if let Some(hook) = self.after_install.lock().unwrap().as_ref() {
+                hook();
             }
             Ok(())
         }
 
-        async fn fail(&self, _job: &Job, reason: String) {
+        async fn start_script(&self, _job: &Job) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push("start".into());
+            Ok(())
+        }
+
+        async fn fail(&self, _job: &Job, reason: String) -> bool {
             self.calls.lock().unwrap().push(format!("fail: {reason}"));
+            *self.fail_commits.lock().unwrap()
+        }
+
+        async fn cancel_launch(&self, _job: &Job) {
+            self.calls.lock().unwrap().push("cancel".into());
         }
     }
 
@@ -844,13 +956,44 @@ mod tests {
     #[test]
     fn next_step_leaves_a_down_record_to_the_reconcile_loop() {
         let rec = record(K0sPhase::Down, false);
-        for job in [
-            None,
-            Some(job_in(JobState::Running, &["a"])),
-            Some(job_in(JobState::Completed, &["a"])),
-        ] {
+        for job in [None, Some(job_in(JobState::Completed, &["a"]))] {
             assert_eq!(next_step(job.as_ref(), Some(&rec)), Step::Nothing);
         }
+    }
+
+    #[test]
+    fn next_step_fails_a_running_job_whose_cluster_is_down() {
+        let job = job_in(JobState::Running, &["a"]);
+        for released in [false, true] {
+            assert_eq!(
+                next_step(Some(&job), Some(&record(K0sPhase::Down, released))),
+                Step::FailJob
+            );
+        }
+    }
+
+    #[test]
+    fn next_step_keeps_the_cluster_of_a_suspended_job() {
+        let job = job_in(JobState::Suspended, &["a", "b"]);
+        for phase in [
+            K0sPhase::Provisioning,
+            K0sPhase::Ready,
+            K0sPhase::Degraded,
+            K0sPhase::Down,
+        ] {
+            for released in [false, true] {
+                assert_eq!(
+                    next_step(Some(&job), Some(&record(phase, released))),
+                    Step::Nothing,
+                    "{phase:?} {released}"
+                );
+            }
+        }
+        assert_eq!(next_step(Some(&job), None), Step::Nothing);
+
+        let mut ordinary = job_in(JobState::Suspended, &["a"]);
+        ordinary.spec.k8s = None;
+        assert_eq!(next_step(Some(&ordinary), None), Step::Nothing);
     }
 
     #[test]
@@ -997,7 +1140,7 @@ mod tests {
 
             fake.join("n3");
             tick_now(&cm, &fake).await;
-            assert_eq!(fake.calls(), ["release"]);
+            assert_eq!(fake.calls(), ["install", "start"]);
             wait_record(&cm, id, "released", |r| r.script_released);
         }
 
@@ -1010,12 +1153,12 @@ mod tests {
 
             fake.fail_release(true);
             tick_now(&cm, &fake).await;
-            assert_eq!(fake.calls(), ["release"]);
+            assert_eq!(fake.calls(), ["install"]);
             assert!(!cm.k8s_job_cluster(id).unwrap().script_released);
 
             fake.fail_release(false);
             tick_now(&cm, &fake).await;
-            assert_eq!(fake.calls(), ["release", "release"]);
+            assert_eq!(fake.calls(), ["install", "install", "start"]);
             wait_record(&cm, id, "released", |r| r.script_released);
         }
 
@@ -1032,7 +1175,7 @@ mod tests {
                 + chrono::Duration::seconds(1);
             tick_at(&cm, &fake, late).await;
             let calls = fake.calls();
-            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_eq!(calls.len(), 3, "{calls:?}");
             assert!(calls[1].starts_with("fail: "), "{calls:?}");
             assert!(calls[1].contains("Kubernetes cluster provisioning"));
         }
@@ -1050,7 +1193,7 @@ mod tests {
             tick_at(&cm, &fake, late).await;
 
             let calls = fake.calls();
-            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls.len(), 2, "{calls:?}");
             assert!(calls[0].starts_with("fail: "), "{calls:?}");
             assert!(calls[0].contains("Kubernetes cluster provisioning"));
             assert!(calls[0].contains("n2, n3"), "{calls:?}");
@@ -1087,9 +1230,130 @@ mod tests {
 
             tick_now(&cm, &fake).await;
             let calls = fake.calls();
-            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls.len(), 2, "{calls:?}");
             assert!(calls[0].starts_with("fail: "), "{calls:?}");
             assert!(calls[0].contains("degraded"), "{calls:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn fail_commits_the_reason_before_cancelling() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let late = cm.get_job(id).unwrap().start_time.unwrap()
+                + chrono::Duration::from_std(TIMEOUT).unwrap()
+                + chrono::Duration::seconds(1);
+            tick_at(&cm, &fake, late).await;
+
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert!(calls[0].starts_with("fail: "), "{calls:?}");
+            assert_eq!(calls[1], "cancel");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_job_that_ended_before_the_failure_committed_is_not_cancelled() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1"]);
+            fake.commit_failures(false);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let late = cm.get_job(id).unwrap().start_time.unwrap()
+                + chrono::Duration::from_std(TIMEOUT).unwrap()
+                + chrono::Duration::seconds(1);
+            tick_at(&cm, &fake, late).await;
+
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].starts_with("fail: "), "{calls:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_running_job_whose_cluster_is_down_is_failed() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&[]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            let mut down = cm.k8s_job_cluster(id).unwrap();
+            down.state.phase = K0sPhase::Down;
+            cm.set_k8s_job_cluster(&down).unwrap();
+            wait_record(&cm, id, "down", |r| r.state.phase == K0sPhase::Down);
+
+            tick_now(&cm, &fake).await;
+            assert_eq!(
+                fake.calls(),
+                ["fail: its Kubernetes cluster was torn down", "cancel"]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_suspended_job_keeps_its_cluster_across_ticks() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&[]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            // The refusal lives in the public suspend paths; this is the state an old
+            // WAL entry or a bypass would leave behind.
+            cm.apply_operation(&WalOperation::JobSuspend {
+                job_id: id,
+                at: Utc::now(),
+                preempted_by: None,
+                preempt_qos: None,
+                by: None,
+            });
+            assert_eq!(cm.get_job(id).unwrap().state, JobState::Suspended);
+
+            tick_now(&cm, &fake).await;
+            tick_now(&cm, &fake).await;
+            assert_ne!(cm.k8s_job_cluster(id).unwrap().state.phase, K0sPhase::Down);
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_script_is_not_started_when_the_job_ends_during_the_install() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let ender = cm.clone();
+            fake.after_install(move || {
+                ender.cancel_job_as_system(id).unwrap();
+                wait_for("job ended", || {
+                    ender
+                        .get_job(id)
+                        .is_some_and(|j| j.state != JobState::Running)
+                });
+            });
+            tick_now(&cm, &fake).await;
+            assert_eq!(fake.calls(), ["install"]);
+            assert!(!cm.k8s_job_cluster(id).unwrap().script_released);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_script_is_not_started_when_the_cluster_degrades_during_the_install() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let degrader = cm.clone();
+            fake.after_install(move || {
+                let mut record = degrader.k8s_job_cluster(id).unwrap();
+                record.state.phase = K0sPhase::Degraded;
+                degrader.set_k8s_job_cluster(&record).unwrap();
+                wait_for("degraded", || {
+                    degrader
+                        .k8s_job_cluster(id)
+                        .is_some_and(|r| r.state.phase == K0sPhase::Degraded)
+                });
+            });
+            tick_now(&cm, &fake).await;
+            assert_eq!(fake.calls(), ["install"]);
+            assert!(!cm.k8s_job_cluster(id).unwrap().script_released);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

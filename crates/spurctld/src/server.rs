@@ -1444,6 +1444,9 @@ impl ControllerService {
             }
             _ => Ok(Vec::new()),
         };
+        // Read before the level: a cache load landing in between can then only defer, never pair a
+        // stale "none" level with readable=true.
+        let accounting_readable = self.cluster.association_limits_readable();
         let grant = crate::k8s_submit::k8s_submit_grant(
             auth,
             crate::k8s_submit::SubmitInputs {
@@ -1451,7 +1454,7 @@ impl ControllerService {
                 owner: &spec.user,
                 owner_operates: cache.is_operator(&spec.user),
                 accounting_level: identity.and_then(|id| cache.admin_level(&id.user)),
-                accounting_readable: self.cluster.association_limits_readable(),
+                accounting_readable,
                 groups,
             },
         );
@@ -8383,7 +8386,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_allowed_for_operator() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = test_service_with(&dir, cluster_jobs_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         svc.cluster
             .association_cache()
@@ -8400,7 +8403,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_allowed_for_cluster_admins_identity() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = cluster_jobs_config();
         config.auth.cluster_admins = vec!["erin".into()];
         let svc = test_service_with(&dir, config).await;
         register_plain_node(&svc, "n1", 6818).await;
@@ -8424,7 +8427,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cluster_job_starts_for_an_owner_admitted_by_credential() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = test_service_with(&dir, cluster_jobs_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         let mut request = identity_request("carol", k8s_submit_spec("dev"));
         request.extensions_mut().insert(spur_core::auth::Identity {
@@ -8470,7 +8473,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_group_lookup_does_not_make_a_grant_unverifiable() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut config = step_test_config();
+        let mut config = cluster_jobs_config();
         // The user is unknown to the host, so the group lookup fails.
         config.auth.operator_groups = vec!["ops".into()];
         let svc = test_service_with(&dir, config).await;
@@ -8497,7 +8500,7 @@ mod tests {
         );
 
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = test_service_with(&dir, cluster_jobs_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         svc.cluster
             .association_cache()
@@ -8514,7 +8517,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_without_identity_allowed_for_root_owner_only() {
         let dir = tempfile::TempDir::new().unwrap();
-        let svc = test_service(&dir).await;
+        let svc = test_service_with(&dir, cluster_jobs_config()).await;
         register_plain_node(&svc, "n1", 6818).await;
         let request = |user: &str| {
             let mut spec = k8s_submit_spec("dev");
@@ -9884,6 +9887,12 @@ mod tests {
              [[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n",
         )
         .unwrap()
+    }
+
+    fn cluster_jobs_config() -> spur_core::config::SlurmConfig {
+        let mut config = step_test_config();
+        config.cluster.enabled = true;
+        config
     }
 
     async fn test_service(dir: &tempfile::TempDir) -> ControllerService {
@@ -12391,7 +12400,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fencing_a_cluster_job_ends_it() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let svc = test_service_with_node_identity(&dir).await;
+        let mut config = cluster_jobs_config();
+        config.auth.jwt_key = Some("test-node-identity-key".into());
+        let svc = test_service_with(&dir, config).await;
         let ordinary = running_job_owned_by(&svc, "alice").await;
         let job_id = running_cluster_job_owned_by(&svc, "alice").await;
         let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;

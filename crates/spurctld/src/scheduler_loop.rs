@@ -811,16 +811,13 @@ async fn process_assignment_inner(
     let dispatched = dispatch_spec.is_some();
     if let Some(mut dspec) = dispatch_spec {
         // The stored spec keeps the user's environment; only what reaches the agent is rewritten.
-        let api_host = all_nodes
-            .first()
-            .map(|name| {
-                cluster
-                    .get_node(name)
-                    .and_then(|n| n.address)
-                    .unwrap_or_else(|| name.clone())
-            })
-            .unwrap_or_default();
-        crate::k8s_job_lifecycle::apply_k8s_job_env(&mut dspec, job_id, &api_host);
+        if dspec.k8s.is_some() {
+            let api_host = all_nodes
+                .first()
+                .map(|name| crate::k8s_job_lifecycle::node_api_host(&cluster, name))
+                .unwrap_or_default();
+            crate::k8s_job_lifecycle::apply_k8s_job_env(&mut dspec, job_id, &api_host);
+        }
         match confirm_dispatch_on_nodes(
             cluster.clone(),
             job_id,
@@ -3707,7 +3704,34 @@ pub(crate) async fn cluster_job_start_refusal<F>(
 where
     F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
 {
+    cluster_job_start_refusal_within(
+        OWNER_GROUP_LOOKUP_TIMEOUT,
+        cluster,
+        spec,
+        nodes,
+        lookup_groups,
+    )
+    .await
+}
+
+async fn cluster_job_start_refusal_within<F>(
+    lookup_bound: Duration,
+    cluster: &ClusterManager,
+    spec: &spur_core::job::JobSpec,
+    nodes: &[Node],
+    lookup_groups: F,
+) -> Option<crate::k8s_submit::K8sStartRefusal>
+where
+    F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
+{
     spec.k8s.as_ref()?;
+    // Checked here as well as at submit: a reload or a failover can leave a controller whose
+    // lifecycle loop is not running.
+    if !cluster.config().cluster.enabled {
+        return Some(crate::k8s_submit::K8sStartRefusal::FeatureOff(
+            crate::k8s_submit::FEATURE_OFF_MESSAGE.to_string(),
+        ));
+    }
     let groups = if crate::k8s_submit::owner_groups_wanted(&cluster.config().auth) {
         let user = spec.user.clone();
         // An NSS lookup can block on the network; keep it off the scheduler's runtime threads.
@@ -3716,7 +3740,7 @@ where
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()))
         };
-        group_lookup_within(OWNER_GROUP_LOOKUP_TIMEOUT, lookup).await
+        group_lookup_within(lookup_bound, lookup).await
     } else {
         Ok(Vec::new())
     };
@@ -3740,8 +3764,8 @@ fn defer_job_without_spending_requeues(
     }
 }
 
-/// An owner who may no longer run a cluster job ends the job. An old agent only delays it, the
-/// way an agent without script placement does.
+/// An owner who may no longer run a cluster job, or a controller that does not run them, ends the
+/// job. An old agent only delays it, the way an agent without script placement does.
 fn refuse_cluster_job_start(
     cluster: &ClusterManager,
     job: &spur_core::job::Job,
@@ -3761,7 +3785,7 @@ fn refuse_cluster_job_start(
                 crate::script_placement::PlacementRefusal::Backoff(detail),
             );
         }
-        K8sStartRefusal::OwnerNotPermitted(detail) => detail,
+        K8sStartRefusal::OwnerNotPermitted(detail) | K8sStartRefusal::FeatureOff(detail) => detail,
     };
     warn!(job_id, "{detail}");
     let run_attempt = job.run_attempt.saturating_add(1);
@@ -8265,36 +8289,7 @@ pub(crate) mod tests {
             std::net::SocketAddr,
             Arc<std::sync::Mutex<Vec<spur_proto::proto::LaunchJobRequest>>>,
         ) {
-            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let addr = incoming.local_addr().unwrap();
-            let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let agent = MockAgent {
-                cancel_calls: Arc::new(AtomicU32::new(0)),
-                release_pmix_calls: Arc::new(AtomicU32::new(0)),
-                reject_launch_as: None,
-                launch_delay: Duration::ZERO,
-                register_delay: Duration::ZERO,
-                reject_with_status: None,
-                fanout_calls: None,
-                launch_requests: Some(launches.clone()),
-                reject_start: false,
-                start_calls: Default::default(),
-                cancel_delay: Duration::ZERO,
-                cancelled_attempts: Default::default(),
-                cancel_requests: Default::default(),
-                signal_requests: Default::default(),
-                suspend_calls: Default::default(),
-                ping_hostname: String::new(),
-                captured_node_memory_ceiling_mb: None,
-            };
-            tokio::spawn(async move {
-                let _ = Server::builder()
-                    .add_service(
-                        spur_proto::proto::slurm_agent_server::SlurmAgentServer::new(agent),
-                    )
-                    .serve_with_incoming(incoming)
-                    .await;
-            });
+            let (addr, launches, _) = spawn_mock_agent_counting_starts().await;
             (addr, launches)
         }
 
@@ -8587,7 +8582,10 @@ pub(crate) mod tests {
                 network: Default::default(),
                 logging: Default::default(),
                 kubernetes: Default::default(),
-                cluster: Default::default(),
+                cluster: spur_core::config::ClusterConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
                 notifications: Default::default(),
                 power: Default::default(),
                 federation: Default::default(),
@@ -11310,6 +11308,68 @@ pub(crate) mod tests {
             ));
             assert!(matches!(
                 refusal(|_| Err("nss unreachable".into())).await,
+                Some(K8sStartRefusal::OwnerUndetermined(_))
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_is_not_started_when_the_feature_is_off() {
+            use crate::k8s_submit::K8sStartRefusal;
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.cluster.enabled = false;
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, launches) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+
+            // A controller that never accepted the job, e.g. one reached by a failover.
+            let id = 50;
+            let spec = cluster_job_spec("off", "root");
+            crate::raft::StateMachineApply::apply_operation(
+                &*cm,
+                &spur_core::wal::WalOperation::JobSubmit {
+                    job_id: id,
+                    spec: Box::new(spec.clone()),
+                },
+            );
+            assert!(matches!(
+                cluster_job_start_refusal(&cm, &spec, &[], |_| Ok(Vec::new())).await,
+                Some(K8sStartRefusal::FeatureOff(_))
+            ));
+
+            assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            wait_for("job cancelled", || {
+                cm.get_job(id)
+                    .is_some_and(|j| j.state == JobState::Cancelled)
+            });
+            assert!(launches.lock().unwrap().is_empty());
+
+            let ordinary = submit_and_wait(&cm, batch_spec("ordinary", 1));
+            assert!(process_assignment(cm.clone(), assignment(ordinary, &["n1"]), false).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_start_check_bounds_a_group_lookup_that_never_completes() {
+            use crate::k8s_submit::K8sStartRefusal;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let spec = cluster_job_spec("hung", "gina");
+            let (release, stuck) = std::sync::mpsc::channel::<()>();
+            let lookup = move |_user: String| {
+                let _ = stuck.recv();
+                Ok(vec!["ops".to_string()])
+            };
+
+            let refusal =
+                cluster_job_start_refusal_within(Duration::ZERO, &cm, &spec, &[], lookup).await;
+            drop(release);
+            assert!(matches!(
+                refusal,
                 Some(K8sStartRefusal::OwnerUndetermined(_))
             ));
         }

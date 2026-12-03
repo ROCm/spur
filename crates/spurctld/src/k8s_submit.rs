@@ -11,6 +11,7 @@ use spur_core::rbac::resolve_role;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum K8sSubmitDenied {
+    FeatureOff,
     NotExclusive,
     Requeue,
     NameInUse(JobId),
@@ -18,10 +19,15 @@ pub enum K8sSubmitDenied {
     Invalid(String),
 }
 
+/// Cluster jobs are driven by loops that only run under `[cluster] enabled`.
+pub const FEATURE_OFF_MESSAGE: &str = "Kubernetes cluster jobs need [cluster] enabled = true in \
+     spur.conf on the controller; set it on every controller and restart spurctld";
+
 impl K8sSubmitDenied {
     /// A message that names the problem and what to change.
     pub fn message(&self) -> String {
         match self {
+            Self::FeatureOff => FEATURE_OFF_MESSAGE.into(),
             Self::NotExclusive => "a Kubernetes cluster job needs whole nodes: \
                  add --exclusive"
                 .into(),
@@ -42,10 +48,18 @@ impl K8sSubmitDenied {
 
 /// Structural rules. `Ok(())` when `spec.k8s` is `None`.
 /// `name_owner` is the id of a job that has not ended and already uses this cluster name, if any.
-pub fn k8s_submit_ruling(spec: &JobSpec, name_owner: Option<JobId>) -> Result<(), K8sSubmitDenied> {
+/// `cluster_enabled` is whether `[cluster] enabled` is set on this controller.
+pub fn k8s_submit_ruling(
+    spec: &JobSpec,
+    name_owner: Option<JobId>,
+    cluster_enabled: bool,
+) -> Result<(), K8sSubmitDenied> {
     let Some(k8s) = spec.k8s.as_ref() else {
         return Ok(());
     };
+    if !cluster_enabled {
+        return Err(K8sSubmitDenied::FeatureOff);
+    }
     k8s.validate(spec.num_nodes)
         .map_err(K8sSubmitDenied::Invalid)?;
     if !spec.exclusive {
@@ -160,11 +174,14 @@ pub fn read_owner_evidence(
     groups: Result<Vec<String>, String>,
 ) -> OwnerEvidence {
     let cache = cluster.association_cache();
+    // Read before the level: a cache load landing in between can then only defer, never pair a
+    // stale "none" level with readable=true.
+    let readable = cluster.association_limits_readable();
     owner_evidence(
         spec,
         &cluster.config().auth,
         cache.admin_level(&spec.user).as_deref(),
-        cluster.association_limits_readable(),
+        readable,
         groups,
     )
 }
@@ -256,6 +273,9 @@ pub fn k8s_start_grant(
 /// Why a cluster job cannot start on its placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum K8sStartRefusal {
+    /// Nothing on this controller drives a cluster job's cluster; the job ends rather than hold
+    /// its nodes forever.
+    FeatureOff(String),
     /// The owner may no longer run a cluster job; the job ends.
     OwnerNotPermitted(String),
     /// The owner's permission cannot be read yet; the job waits.
@@ -678,7 +698,7 @@ mod tests {
             array_spec: Some("1-3".into()),
             ..Default::default()
         };
-        assert_eq!(k8s_submit_ruling(&spec, Some(9)), Ok(()));
+        assert_eq!(k8s_submit_ruling(&spec, Some(9), true), Ok(()));
     }
 
     #[test]
@@ -688,7 +708,7 @@ mod tests {
             ..cluster_spec()
         };
         assert!(matches!(
-            k8s_submit_ruling(&bad_name, None),
+            k8s_submit_ruling(&bad_name, None, true),
             Err(K8sSubmitDenied::Invalid(_))
         ));
         let too_many_cp = JobSpec {
@@ -697,7 +717,7 @@ mod tests {
             ..cluster_spec()
         };
         assert!(matches!(
-            k8s_submit_ruling(&too_many_cp, None),
+            k8s_submit_ruling(&too_many_cp, None, true),
             Err(K8sSubmitDenied::Invalid(_))
         ));
     }
@@ -709,7 +729,7 @@ mod tests {
             ..cluster_spec()
         };
         assert_eq!(
-            k8s_submit_ruling(&spec, None),
+            k8s_submit_ruling(&spec, None, true),
             Err(K8sSubmitDenied::NotExclusive)
         );
     }
@@ -721,7 +741,7 @@ mod tests {
             ..cluster_spec()
         };
         assert_eq!(
-            k8s_submit_ruling(&spec, None),
+            k8s_submit_ruling(&spec, None, true),
             Err(K8sSubmitDenied::Requeue)
         );
     }
@@ -741,15 +761,15 @@ mod tests {
             ..cluster_spec()
         };
         assert_eq!(
-            k8s_submit_ruling(&array, None),
+            k8s_submit_ruling(&array, None, true),
             Err(K8sSubmitDenied::Unsupported("job arrays"))
         );
         assert_eq!(
-            k8s_submit_ruling(&het, None),
+            k8s_submit_ruling(&het, None, true),
             Err(K8sSubmitDenied::Unsupported("heterogeneous jobs"))
         );
         assert_eq!(
-            k8s_submit_ruling(&container, None),
+            k8s_submit_ruling(&container, None, true),
             Err(K8sSubmitDenied::Unsupported("container images"))
         );
     }
@@ -757,7 +777,7 @@ mod tests {
     #[test]
     fn ruling_rejects_name_in_use() {
         assert_eq!(
-            k8s_submit_ruling(&cluster_spec(), Some(42)),
+            k8s_submit_ruling(&cluster_spec(), Some(42), true),
             Err(K8sSubmitDenied::NameInUse(42))
         );
     }
@@ -771,19 +791,29 @@ mod tests {
             ..cluster_spec()
         };
         assert!(matches!(
-            k8s_submit_ruling(&spec, Some(1)),
+            k8s_submit_ruling(&spec, Some(1), true),
             Err(K8sSubmitDenied::Invalid(_))
         ));
     }
 
     #[test]
+    fn ruling_refuses_a_cluster_job_when_the_feature_is_off() {
+        assert_eq!(
+            k8s_submit_ruling(&cluster_spec(), None, false),
+            Err(K8sSubmitDenied::FeatureOff)
+        );
+        assert_eq!(k8s_submit_ruling(&JobSpec::default(), None, false), Ok(()));
+    }
+
+    #[test]
     fn ruling_accepts_valid_exclusive_cluster_job() {
-        assert_eq!(k8s_submit_ruling(&cluster_spec(), None), Ok(()));
+        assert_eq!(k8s_submit_ruling(&cluster_spec(), None, true), Ok(()));
     }
 
     #[test]
     fn denial_messages_name_the_fix() {
         let cases = [
+            (K8sSubmitDenied::FeatureOff, "[cluster] enabled = true"),
             (K8sSubmitDenied::NotExclusive, "--exclusive"),
             (K8sSubmitDenied::Requeue, "--requeue"),
             (K8sSubmitDenied::NameInUse(77), "77"),
