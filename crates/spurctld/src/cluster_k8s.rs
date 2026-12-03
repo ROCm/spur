@@ -235,21 +235,13 @@ fn retain_live_clusters(runtimes: &mut HashMap<ClusterKey, ClusterRuntime>, view
     runtimes.retain(|key, _| views.iter().any(|v| v.key == *key));
 }
 
-/// The persisted state of one cluster right now, or `None` if this controller has no such cluster.
-fn cluster_state(cluster: &ClusterManager, key: ClusterKey) -> Option<K0sClusterState> {
-    cluster.k8s_cluster_state(key)
-}
-
-/// A cluster that this controller has no record of, such as a job cluster removed after teardown.
+/// A job cluster this controller has no record of, such as one removed after teardown.
 #[derive(Debug)]
-pub(crate) struct NoSuchCluster(pub ClusterKey);
+pub(crate) struct NoSuchCluster(pub JobId);
 
 impl std::fmt::Display for NoSuchCluster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            ClusterKey::Legacy => write!(f, "no such cluster: legacy"),
-            ClusterKey::Job(id) => write!(f, "no such cluster: job {id}"),
-        }
+        write!(f, "no such cluster: job {}", self.0)
     }
 }
 
@@ -276,7 +268,9 @@ fn write_phase(
     let ClusterKey::Job(job_id) = key else {
         return cluster.set_k0s_phase(phase, control_plane_node, Vec::new(), Vec::new(), false);
     };
-    let mut record = cluster.k8s_job_cluster(job_id).ok_or(NoSuchCluster(key))?;
+    let mut record = cluster
+        .k8s_job_cluster(job_id)
+        .ok_or(NoSuchCluster(job_id))?;
     record.state.phase = phase;
     cluster.set_k8s_job_cluster(&record)
 }
@@ -349,7 +343,8 @@ pub(crate) async fn reconcile_phase(
             // converge may have flipped us to Ready this tick; only degrade a still-provisioning
             // cluster that has blown its deadline. Reuse converge's control-plane liveness (no second
             // per-node status sweep).
-            let still_provisioning = cluster_state(cluster, key)
+            let still_provisioning = cluster
+                .k8s_cluster_state(key)
                 .is_some_and(|state| state.phase == K0sPhase::Provisioning);
             if timed_out && still_provisioning {
                 degrade_stuck_cluster(cluster, net, key, &mut starts.join_tokens, &active_cp).await;
@@ -366,7 +361,7 @@ pub(crate) async fn reconcile_phase(
                 return false;
             };
             // A start still in flight could land after the stop below and leave k0s running on a
-            // node whose role is gone, so cancel it first and give the stop another tick to settle.
+            // node whose role is gone, so cancel it first; the record outlives the cancel by a tick.
             let aborted_starts = starts.abort_in_flight_starts();
             starts.reset_for_down();
             advance_job_teardown(cluster, key, &mut starts.stops, aborted_starts);
@@ -414,10 +409,7 @@ pub(crate) fn provision_assignments(
         .or_else(|| {
             nodes
                 .iter()
-                .find(|n| {
-                    n.k0s_cluster_job == key.owner_job()
-                        && matches!(n.k0s_role, Some(K0sRole::Single | K0sRole::Controller))
-                })
+                .find(|n| matches!(n.k0s_role, Some(K0sRole::Single | K0sRole::Controller)))
                 .map(|n| n.name.clone())
         })
         .or(configured)
@@ -1543,7 +1535,7 @@ async fn detect_drift(
     let term = raft.current_term();
     reset_on_new_term(term, tracker, correction);
     let enabled = cluster.config().cluster.k8s_drift_correction;
-    let Some(state) = cluster_state(cluster, key) else {
+    let Some(state) = cluster.k8s_cluster_state(key) else {
         return;
     };
     let job_members = job_member_nodes(&cluster.k8s_job_clusters());
@@ -1583,7 +1575,7 @@ async fn detect_drift(
             }
             Decision::Stop(node) => {
                 let fresh = cluster.get_node(&node);
-                let Some(fresh_state) = cluster_state(cluster, key) else {
+                let Some(fresh_state) = cluster.k8s_cluster_state(key) else {
                     continue;
                 };
                 let removing = nodes_to_leave_alone(
@@ -1737,13 +1729,13 @@ async fn connect_control_plane(
     cluster: &ClusterManager,
     key: ClusterKey,
 ) -> anyhow::Result<SlurmAgentClient<crate::agent_client::AgentChannel>> {
-    let state = cluster_state(cluster, key).ok_or(NoSuchCluster(key))?;
-    let mut candidates = state.controllers();
-    if matches!(key, ClusterKey::Job(_)) {
-        // A record that names another cluster's node must never lead a dial there.
-        let own = control_plane_nodes_of(cluster, key);
-        candidates.retain(|n| own.contains(n));
-    }
+    let Some(state) = cluster.k8s_cluster_state(key) else {
+        return Err(match key {
+            ClusterKey::Job(id) => NoSuchCluster(id).into(),
+            ClusterKey::Legacy => anyhow::anyhow!("no legacy cluster state"),
+        });
+    };
+    let mut candidates = control_plane_candidates(cluster, key, &state);
     if candidates.is_empty() {
         anyhow::bail!("no control-plane node assigned yet");
     }
@@ -1766,6 +1758,21 @@ async fn connect_control_plane(
         }
     }
     anyhow::bail!("no reachable control-plane agent ({last_err})")
+}
+
+/// The nodes a control-plane dial may try. A job record that names another cluster's node, or a
+/// node without a control-plane role here, must never lead a dial there.
+fn control_plane_candidates(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    state: &K0sClusterState,
+) -> Vec<String> {
+    let mut candidates = state.controllers();
+    if matches!(key, ClusterKey::Job(_)) {
+        let own = control_plane_nodes_of(cluster, key);
+        candidates.retain(|n| own.contains(n));
+    }
+    candidates
 }
 
 /// The nodes that hold a control-plane role in this cluster.
@@ -1967,7 +1974,7 @@ async fn converge_provisioning(
     starts: &mut StartTracker,
 ) -> (u64, HashSet<String>) {
     let mut errors = 0u64;
-    let Some(phase) = cluster_state(cluster, key).map(|state| state.phase) else {
+    let Some(phase) = cluster.k8s_cluster_state(key).map(|state| state.phase) else {
         return (errors, HashSet::new());
     };
     let now = Instant::now();
@@ -1980,10 +1987,16 @@ async fn converge_provisioning(
         starts.join_tokens.clear();
         return (errors, HashSet::new());
     }
-    let Some(bootstrap) = cluster_state(cluster, key).map(|state| state.bootstrap()) else {
+    let Some(bootstrap) = cluster
+        .k8s_cluster_state(key)
+        .map(|state| state.bootstrap())
+    else {
         return (errors, HashSet::new());
     };
-    let Some(cp_count) = cluster_state(cluster, key).map(|state| state.controllers().len()) else {
+    let Some(cp_count) = cluster
+        .k8s_cluster_state(key)
+        .map(|state| state.controllers().len())
+    else {
         return (errors, HashSet::new());
     };
     let mut bootstrap_active = false;
@@ -2096,21 +2109,28 @@ async fn converge_provisioning(
     (errors, active_cp)
 }
 
+/// Whether a loop write may move a cluster out of `current`. A job cluster's `Down` is final, so
+/// the write would be dropped and a log line about it false.
+fn may_write_phase(key: ClusterKey, current: K0sPhase) -> bool {
+    current != K0sPhase::Down || matches!(key, ClusterKey::Legacy)
+}
+
 /// Flip the cluster to `Ready` on the edge when the control-plane quorum is active (partial-Ready).
 /// A cluster whose control plane is up is usable; stragglers keep converging on later ticks (the
 /// reconcile loop also runs while Ready). Only transitions on the edge, so an already-Ready cluster
 /// does not churn a WAL write + log line each tick. Shared by both the bootstrap-down early return
 /// and the end of `converge_provisioning` so the quorum decision lives in one place.
 fn maybe_mark_ready(cluster: &ClusterManager, key: ClusterKey, active_cp: &HashSet<String>) {
-    let Some(cp_set) = cluster_state(cluster, key).map(|state| state.controllers()) else {
+    let Some(cp_set) = cluster
+        .k8s_cluster_state(key)
+        .map(|state| state.controllers())
+    else {
         return;
     };
-    // A job cluster's `Down` is final, so the write would be ignored and the log line false.
-    let can_become_ready = |phase: K0sPhase| {
-        phase != K0sPhase::Ready && (phase != K0sPhase::Down || matches!(key, ClusterKey::Legacy))
-    };
     if control_plane_quorum_met(&cp_set, active_cp)
-        && cluster_state(cluster, key).is_some_and(|state| can_become_ready(state.phase))
+        && cluster.k8s_cluster_state(key).is_some_and(|state| {
+            state.phase != K0sPhase::Ready && may_write_phase(key, state.phase)
+        })
     {
         match write_phase(cluster, key, K0sPhase::Ready, None) {
             Ok(()) => info!(
@@ -2200,7 +2220,8 @@ async fn degrade_stuck_cluster(
 
     // Partial-Ready: a control-plane quorum means the cluster is usable. Flip Ready (idempotent on
     // the edge) instead of degrading, and leave the stragglers converging.
-    let cp_set = cluster_state(cluster, key)
+    let cp_set = cluster
+        .k8s_cluster_state(key)
         .map(|state| state.controllers())
         .unwrap_or_default();
     if control_plane_quorum_met(&cp_set, active_cp) {
@@ -2229,6 +2250,12 @@ async fn degrade_stuck_cluster(
         spawn_stop_component(cluster, &node.name, false);
     }
     join_tokens.clear();
+    if !cluster
+        .k8s_cluster_state(key)
+        .is_some_and(|state| may_write_phase(key, state.phase))
+    {
+        return;
+    }
     match write_phase(cluster, key, K0sPhase::Degraded, None) {
         Ok(()) => warn!(
             timeout_secs,
@@ -2448,22 +2475,35 @@ fn advance_job_teardown(
     stops: &mut StopTracker,
     aborted_starts: usize,
 ) {
-    advance_job_teardown_with(cluster, key, stops, aborted_starts, &|node| {
-        write_clear_node(cluster, key, node)
-    });
+    advance_job_teardown_with(
+        cluster,
+        key,
+        stops,
+        aborted_starts,
+        &|node| write_clear_node(cluster, key, node),
+        &|endpoint, node, reset| {
+            Box::pin(send_stop_within(endpoint, node, reset, JOB_STOP_TIMEOUT))
+        },
+    );
 }
 
-/// `advance_job_teardown` with the role-clear write injectable. A node whose stop was confirmed is
-/// remembered in `StopTracker::confirmed` and never sent another stop; while it still holds the
-/// role only the clear is retried, so a failed clear cannot cause a second reset on a node that
-/// may become schedulable.
+type StopFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StopError>> + Send>>;
+
+/// `advance_job_teardown` with the role-clear write and the stop RPC injectable. A confirmed stop
+/// is remembered in `StopTracker::confirmed`; while the node holds the role only the clear is
+/// retried, so a failed clear cannot cause a second reset on a node that may become schedulable.
 fn advance_job_teardown_with(
     cluster: &ClusterManager,
     key: ClusterKey,
     stops: &mut StopTracker,
     aborted_starts: usize,
     clear: &dyn Fn(&str) -> anyhow::Result<()>,
+    send: &dyn Fn(String, String, bool) -> StopFuture,
 ) {
+    let reset = cluster
+        .k8s_cluster_state(key)
+        .is_some_and(|state| state.reset_requested);
     for node in cluster.k8s_cluster_nodes(key) {
         if stops.confirmed.contains(&node.name) {
             clear_after_confirmed_stop(&node.name, clear);
@@ -2493,9 +2533,7 @@ fn advance_job_teardown_with(
             continue;
         };
         let name = node.name.clone();
-        spawn_tracked_stop(stops, &node.name, async move {
-            send_stop_within(endpoint, name, true, JOB_STOP_TIMEOUT).await
-        });
+        spawn_tracked_stop(stops, &node.name, send(endpoint, name, reset));
     }
     apply_stop_results_with(cluster, key, unreachable, clear);
     if aborted_starts == 0 && stops.in_flight.is_empty() {
@@ -2712,8 +2750,8 @@ impl StartTracker {
         aborted
     }
 
-    /// The `Down` reset: drop cached join tokens and start bookkeeping, keep the teardown's stops.
-    /// For a legacy cluster, which never has stops, this is the same as a fresh tracker.
+    /// The `Down` reset of a job cluster: drop cached join tokens and start bookkeeping, keep the
+    /// teardown's stops.
     fn reset_for_down(&mut self) {
         let stops = std::mem::take(&mut self.stops);
         *self = StartTracker {
@@ -4979,11 +5017,8 @@ mod tests {
             scoped_node("b", None, None),
             scoped_node("c", Some(K0sRole::Worker), None),
         ];
-        let got = scope_for_drift(nodes.clone(), ClusterKey::Legacy, &HashSet::new());
-        assert_eq!(
-            names_of(&got),
-            names_of(&drift_scope(nodes, ClusterKey::Legacy))
-        );
+        let got = scope_for_drift(nodes, ClusterKey::Legacy, &HashSet::new());
+        assert_eq!(names_of(&got), ["a", "b", "c"]);
     }
 
     fn stop_results(

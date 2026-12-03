@@ -91,7 +91,8 @@ fn register_unreachable(cm: &ClusterManager, name: &str) {
 }
 
 fn assign(cm: &ClusterManager, node: &str, role: K0sRole, ip: &str, job: Option<JobId>) {
-    cm.assign_node_k0s(node, role, ip, &format!("10.42.{}.0/24", ip.len()), job)
+    let last_octet = ip.rsplit('.').next().unwrap_or("0");
+    cm.assign_node_k0s(node, role, ip, &format!("10.42.{last_octet}.0/24"), job)
         .unwrap();
     wait_for("role applied", || {
         cm.get_node(node)
@@ -129,7 +130,7 @@ fn wait_roled(cm: &ClusterManager, names: &[&str]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_teardown_behaviour_unchanged() {
+async fn legacy_teardown_clears_the_role_when_the_stop_cannot_be_delivered() {
     let (_dir, cm) = cluster_with_nodes(&[]).await;
     register_unreachable(&cm, "cp");
     assign(&cm, "cp", K0sRole::Controller, "10.44.0.1", None);
@@ -660,23 +661,24 @@ async fn a_failed_role_clear_is_retried_without_a_second_stop() {
     let key = ClusterKey::Job(7);
     let failing = |_: &str| Err(anyhow::anyhow!("propose outcome unknown"));
     let real = |node: &str| write_clear_node(&cm, key, node);
+    let no_stop = |_: String, _: String, _: bool| -> StopFuture { Box::pin(async { Ok(()) }) };
     let mut stops = StopTracker::default();
     stops.mark_in_flight("j1");
     stops.push_outcome("j1", Ok(()));
 
-    advance_job_teardown_with(&cm, key, &mut stops, 0, &failing);
+    advance_job_teardown_with(&cm, key, &mut stops, 0, &failing, &no_stop);
     assert!(stops.in_flight.is_empty(), "no stop after a confirmed one");
     assert!(cm.get_node("j1").unwrap().k0s_role.is_some());
     assert!(cm.k8s_job_cluster(7).is_some());
 
-    advance_job_teardown_with(&cm, key, &mut stops, 0, &failing);
+    advance_job_teardown_with(&cm, key, &mut stops, 0, &failing, &no_stop);
     assert!(
         stops.in_flight.is_empty(),
         "still only the clear is retried"
     );
     assert!(cm.get_node("j1").unwrap().k0s_role.is_some());
 
-    advance_job_teardown_with(&cm, key, &mut stops, 0, &real);
+    advance_job_teardown_with(&cm, key, &mut stops, 0, &real, &no_stop);
     assert!(cm.get_node("j1").unwrap().k0s_role.is_none());
     assert!(stops.in_flight.is_empty());
     assert!(
@@ -759,3 +761,83 @@ async fn remove_worker_refuses_a_node_of_another_cluster() {
     assert_eq!(node.k0s_cluster_job, Some(7));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_cluster_down_is_not_degraded_through_the_loop_functions() {
+    let (_dir, cm) = cluster_with_nodes(&["a1"]).await;
+    put_job_cluster(
+        &cm,
+        &job_cluster(1, K0sPhase::Provisioning, &["a1"], &["a1"]),
+    );
+    set_job_cluster(&cm, &job_cluster(1, K0sPhase::Down, &["a1"], &["a1"]));
+    let mut tokens = HashMap::new();
+
+    degrade_stuck_cluster(
+        &cm,
+        &net(),
+        ClusterKey::Job(1),
+        &mut tokens,
+        &HashSet::new(),
+    )
+    .await;
+
+    assert_eq!(cm.k8s_job_cluster(1).unwrap().state.phase, K0sPhase::Down);
+    assert!(!may_write_phase(ClusterKey::Job(1), K0sPhase::Down));
+    assert!(may_write_phase(ClusterKey::Legacy, K0sPhase::Down));
+    assert!(may_write_phase(ClusterKey::Job(1), K0sPhase::Provisioning));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_cluster_stop_resets_only_when_the_record_asks() {
+    for reset_requested in [false, true] {
+        let (_dir, cm) = cluster_with_nodes(&[]).await;
+        register_addressed(&cm, "j1");
+        let mut record = job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]);
+        record.state.reset_requested = reset_requested;
+        put_job_cluster(&cm, &record);
+        assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record_stop = {
+            let sent = sent.clone();
+            move |_: String, node: String, reset: bool| -> StopFuture {
+                sent.lock().push((node, reset));
+                Box::pin(async { Ok(()) })
+            }
+        };
+        let mut stops = StopTracker::default();
+
+        advance_job_teardown_with(
+            &cm,
+            ClusterKey::Job(7),
+            &mut stops,
+            0,
+            &|node: &str| write_clear_node(&cm, ClusterKey::Job(7), node),
+            &record_stop,
+        );
+
+        assert_eq!(*sent.lock(), [("j1".to_string(), reset_requested)]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_cluster_control_plane_candidates_are_its_own_controllers() {
+    let (_dir, cm) = cluster_with_nodes(&["a1", "a2", "b1", "w1"]).await;
+    put_job_cluster(
+        &cm,
+        &job_cluster(
+            1,
+            K0sPhase::Ready,
+            &["a1", "b1", "w1"],
+            &["a1", "a2", "b1", "w1"],
+        ),
+    );
+    put_job_cluster(&cm, &job_cluster(2, K0sPhase::Ready, &["b1"], &["b1"]));
+    assign(&cm, "a1", K0sRole::Controller, "10.44.0.2", Some(1));
+    assign(&cm, "a2", K0sRole::Worker, "10.44.0.3", Some(1));
+    assign(&cm, "b1", K0sRole::Controller, "10.44.0.4", Some(2));
+    assign(&cm, "w1", K0sRole::Worker, "10.44.0.5", Some(1));
+
+    let state = cm.k8s_cluster_state(ClusterKey::Job(1)).unwrap();
+    let candidates = control_plane_candidates(&cm, ClusterKey::Job(1), &state);
+
+    assert_eq!(candidates, ["a1"], "no other cluster's node, no worker");
+}
