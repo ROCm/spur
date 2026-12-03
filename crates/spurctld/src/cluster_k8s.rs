@@ -1846,6 +1846,7 @@ async fn mint_join_token(
         .create_k0s_join_token(CreateK0sJoinTokenRequest {
             role: role.to_string(),
             expiry_seconds: 0, // k0s default lifetime
+            cluster_job_id: 0,
         })
         .await
         .map_err(|e| anyhow::anyhow!("create_k0s_join_token RPC failed: {e}"))?;
@@ -1882,6 +1883,7 @@ pub async fn fetch_user_kubeconfig(
             user: user.to_string(),
             namespace: namespace.to_string(),
             service_account: service_account.to_string(),
+            cluster_job_id: 0,
         })
         .await
         .map_err(|e| anyhow::anyhow!("get_kubeconfig (scoped) RPC failed: {e}"))?;

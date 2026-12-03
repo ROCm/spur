@@ -11247,6 +11247,7 @@ impl SlurmAgent for AgentService {
             enabled: status.enabled,
             spurd_owned: status.spurd_owned,
             kubernetes_node_name,
+            cluster_job_id: 0,
         }))
     }
 

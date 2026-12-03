@@ -1742,6 +1742,9 @@ message GetClusterComponentStatusResponse {
   // hostname), set whenever a k0s component runs here. Empty from agents that predate this
   // field, and when the hostname cannot be read.
   string kubernetes_node_name = 5;
+  // The cluster job this node's component belongs to; 0 when no job owns it (the `spur k8s up`
+  // cluster, an operator's k0s, or an agent that predates this field).
+  uint32 cluster_job_id = 6;
 }
 
 // -- Control-plane-only cluster admin messages --
@@ -1749,6 +1752,9 @@ message GetClusterComponentStatusResponse {
 message CreateK0sJoinTokenRequest {
   string role = 1;             // "worker" | "controller"
   uint64 expiry_seconds = 2;   // token lifetime; 0 = k0s default
+  // The job the cluster belongs to. Non-zero: refused unless this node's component belongs to it.
+  // 0 = the cluster brought up with `spur k8s up`; the agent does not check.
+  uint32 cluster_job_id = 3;
 }
 message CreateK0sJoinTokenResponse {
   // k0s join token (bearer secret — never log).
@@ -1792,6 +1798,9 @@ message GetKubeconfigRequest {
   string user = 1;
   string namespace = 2;
   string service_account = 3;
+  // The job the cluster belongs to. Non-zero: refused unless this node's component belongs to it.
+  // 0 = the cluster brought up with `spur k8s up`; the agent does not check.
+  uint32 cluster_job_id = 4;
 }
 message GetKubeconfigResponse {
   // Admin (or scoped) kubeconfig YAML read/minted on the control-plane node.

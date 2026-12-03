@@ -27,6 +27,10 @@ them with explicit `cargo:rerun-if-changed`.
   node); an agent without it answers `Unimplemented`, which a controller must treat as "no node
   Ready". `GetClusterComponentStatusResponse.kubernetes_node_name` is the name the node's kubelet
   registers under; empty from an older agent, and the controller then falls back to the Spur name.
+- `GetClusterComponentStatusResponse.cluster_job_id` is the job the agent's component belongs to (0 =
+  none); `GetKubeconfigRequest.cluster_job_id` and `CreateK0sJoinTokenRequest.cluster_job_id` name the job
+  the caller expects (0 = no check). An agent that predates them reports 0 and ignores them, but it does not
+  advertise `CAP_K8S_JOB_CLUSTER`, so no cluster job is started on it.
 - A cluster-job refusal (stopped job, another job's component) is `FailedPrecondition`, which
   `controller_rpc_retryable()` must keep non-retryable.
 
