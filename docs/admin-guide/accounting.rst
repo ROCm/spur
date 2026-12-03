@@ -877,7 +877,8 @@ new limit.
 For a job submitted to several partitions (``-p gpu,cpu``), a partition QOS
 ``maxwall`` counts only for the partition the job is running in. While the job is
 still pending, the smallest across all the partitions it may start in applies, as at
-submit.
+submit. If the partition a job is running in is deleted, no partition QOS
+``maxwall`` applies to it any more; its QOS and association ``maxwall`` still do.
 
 A job past its new limit ends ``TIMEOUT`` through the usual time-limit path:
 SIGTERM, then SIGKILL after ``timeout_kill_wait_secs``. A running job that has
@@ -906,10 +907,11 @@ this feature cannot replay a log that contains either, so upgrade every controll
 before turning the switch on.
 
 A limit set with ``scontrol update`` while the switch was off is held only by the
-controller that accepted it. After a change of leader, the new leader still sees the
-job's earlier limit and lowers it if a ``maxwall`` supplied that limit. An operator
-should set such a limit again after turning the switch on; an owner's update can be
-refused by controllers that still hold the earlier, shorter limit. A job's QOS,
+controller that accepted it, until the job's limit next changes through the log;
+every controller then takes the limit the leader wrote. Until that happens, a new
+leader still sees the job's earlier limit and lowers it if a ``maxwall`` supplied
+that limit, so an operator should set such a limit again after turning the switch
+on. A job's QOS,
 account or partition changed with ``scontrol update`` is likewise held only by the
 leader, so after a change of leader the caps of the earlier values apply.
 
