@@ -211,6 +211,34 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   unit's `ExecStart` back into a `ClusterConfig`, so supervision resumes
   instead of reporting a false `inactive`.
 
+### Cluster job identity and the stop fence
+
+- The job a component belongs to is a sidecar (`ClusterJobStore`) in spurd's own
+  state directory (the supervisor's `stepd_state_dir`), never the unit file:
+  `reconcile_once` rewrites that from `render_unit`, and neither `k0s reset` nor
+  `stop_untracked` touches the state directory. The same directory holds the
+  newest `STOPPED_JOBS_KEPT` job ids stopped on the node.
+- `cluster_job_id = 0` on a start or stop is the legacy path, byte for byte as
+  before: nothing is recorded or fenced. A stop with 0 stops whatever runs and
+  then drops the recorded job.
+- A stop for job N records N as stopped first. A start for N checks that record
+  on arrival (`admit_start`, which also records N) and again right before the
+  unit starts (`commit_start`); that second check plus the unit start, and the
+  stop's record write, share `K0sAgent.fence`. A late start (slow download, a
+  previous leader's request) therefore either sees the record and never starts
+  the unit, or has started it and the stop that follows stops it. Keep any new
+  start step that runs after `admit_start` out of the fence, and keep the fence
+  out of the download and `k0s reset`.
+- A stop for N with nothing running and nothing recorded succeeds, so the
+  controller's retry converges. A stop for N while another job is recorded is
+  refused (`JobRefused`, `FailedPrecondition`) and stops nothing.
+- A recorded job with no running unit is stale: `adopt_running_unit` drops it
+  when no unit is active, but keeps it when an active unit could not be adopted.
+- `InstallK8sKubeconfig` writes `spur_core::k8s_job::kubeconfig_path(job)` under
+  `/run`, owned by the job's user. It needs root (a chown to another user), refuses
+  symlinked targets, and is refused unless the recorded job matches. The
+  kubeconfig is an admin credential: never log it or put it in an error.
+
 ### Pitfalls
 
 - `SPURD_UNIT_MARKER` (`"(managed by spurd)"` in the unit `Description`) is

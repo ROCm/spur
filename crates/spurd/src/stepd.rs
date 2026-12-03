@@ -101,6 +101,9 @@ pub struct StepdLaunchSpec {
     pub cred_digest: String,
     #[serde(default)]
     pub pty_step_id: Option<spur_core::step::StepId>,
+    /// Absent in a spec an older agent wrote; 0 means `START_GATE_TIMEOUT`.
+    #[serde(default)]
+    pub start_gate_timeout_secs: u32,
 }
 
 /// Everything the supervisor needs to host its own PMIx server. The agent builds
@@ -313,6 +316,7 @@ impl TryFrom<&crate::executor::JobLaunchConfig> for StepdLaunchSpec {
             cred_kid: String::new(),
             cred_digest: String::new(),
             pty_step_id: None,
+            start_gate_timeout_secs: 0,
         })
     }
 }
@@ -798,6 +802,18 @@ const CONTROL_REQUEST_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// Bounds the pre-launch wait so an agent that dies mid-launch cannot strand
 /// the supervisor holding the job's resources.
 const START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Ceiling on a controller-requested gate hold, so a bad value cannot strand a supervisor and the
+/// job's resources indefinitely.
+const MAX_START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// How long a supervisor holds a job at its start gate: the requested seconds capped at
+/// `MAX_START_GATE_TIMEOUT`, or `START_GATE_TIMEOUT` when none was requested.
+fn start_gate_timeout(requested_secs: u32) -> std::time::Duration {
+    match requested_secs {
+        0 => START_GATE_TIMEOUT,
+        secs => std::time::Duration::from_secs(u64::from(secs)).min(MAX_START_GATE_TIMEOUT),
+    }
+}
 /// Once a connection decides the gate, how long to keep accepting siblings
 /// before finalizing — so a Start and Shutdown dispatched near-simultaneously
 /// both get seen instead of losing on pure delivery order.
@@ -2454,10 +2470,13 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
     // an srun on the script's first line cannot outrun the job's start. Only the
     // launch path releases the gate; an allocation has no workload to hold.
     if !launch_spec.allocation_only {
-        let gate = tokio::time::timeout(START_GATE_TIMEOUT, await_start(&listener, &descriptor))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for spurd to start the job"))
-            .and_then(|result| result.map_err(anyhow::Error::from));
+        let gate = tokio::time::timeout(
+            start_gate_timeout(launch_spec.start_gate_timeout_secs),
+            await_start(&listener, &descriptor),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for spurd to start the job"))
+        .and_then(|result| result.map_err(anyhow::Error::from));
         // A cancel arriving before Start (a Shutdown) decides the gate directly,
         // instead of sitting out the full START_GATE_TIMEOUT.
         let error = match gate {
@@ -4733,7 +4752,36 @@ mod tests {
             cred_kid: String::new(),
             cred_digest: String::new(),
             pty_step_id: None,
+            start_gate_timeout_secs: 0,
         }
+    }
+
+    #[test]
+    fn start_gate_timeout_defaults_and_caps() {
+        use std::time::Duration;
+        assert_eq!(start_gate_timeout(0), START_GATE_TIMEOUT);
+        assert_eq!(start_gate_timeout(0), Duration::from_secs(120));
+        assert_eq!(start_gate_timeout(900), Duration::from_secs(900));
+        assert_eq!(start_gate_timeout(6 * 3600), MAX_START_GATE_TIMEOUT);
+        assert_eq!(start_gate_timeout(6 * 3600 + 1), MAX_START_GATE_TIMEOUT);
+        assert_eq!(start_gate_timeout(u32::MAX), MAX_START_GATE_TIMEOUT);
+        assert_eq!(MAX_START_GATE_TIMEOUT, Duration::from_secs(6 * 3600));
+    }
+
+    #[test]
+    fn a_launch_spec_without_a_gate_timeout_means_the_default() {
+        let mut spec = serde_json::to_value(launch_spec()).expect("serialize");
+        let field = spec
+            .as_object_mut()
+            .expect("an object")
+            .remove("start_gate_timeout_secs");
+        assert!(field.is_some(), "the field is part of the spec");
+        let older: StepdLaunchSpec = serde_json::from_value(spec).expect("older spec");
+        assert_eq!(older.start_gate_timeout_secs, 0);
+        assert_eq!(
+            start_gate_timeout(older.start_gate_timeout_secs),
+            START_GATE_TIMEOUT
+        );
     }
 
     #[test]

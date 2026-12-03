@@ -17,6 +17,13 @@ them with explicit `cargo:rerun-if-changed`.
   Kubernetes-cluster job request. An empty `distro` means `k0s` and `control_plane` 0 means 1; `spurctld`'s
   `proto_to_job_spec` applies both and rejects other distros.
 
+- `cluster_job_id` on `StartClusterComponentRequest`/`StopClusterComponentRequest` is 0 for the
+  legacy cluster (`spur k8s up`). `InstallK8sKubeconfig` and `LaunchJobRequest.start_gate_timeout_secs`
+  (0 = agent default) belong to agents advertising `CAP_K8S_JOB_CLUSTER`; an older agent ignores
+  the fields, so a controller must check the capability before relying on them.
+- A cluster-job refusal (stopped job, another job's component) is `FailedPrecondition`, which
+  `controller_rpc_retryable()` must keep non-retryable.
+
 ## Capability negotiation
 
 - `PingResponse.capabilities` lists optional controller behaviours by name

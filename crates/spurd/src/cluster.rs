@@ -82,6 +82,9 @@ impl ClusterRole {
 
 /// Written into every unit spurd renders. `k0s install` uses the same unit names, so this is
 /// the only way to tell spurd's k0s from an operator's.
+/// spurd's state directory when none is configured; the cluster job record lives under it.
+const DEFAULT_STATE_DIR: &str = "/var/spool/spur";
+
 const SPURD_UNIT_MARKER: &str = "(managed by spurd)";
 
 /// Who wrote a k0s unit. `Unknown` is any failure to tell, which each caller resolves in its own
@@ -585,6 +588,269 @@ async fn write_secret_file(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Cap on the stopped-job record. Job ids are never reused, so it only has to outlast a start
+/// request still in flight when its cluster is stopped.
+pub const STOPPED_JOBS_KEPT: usize = 64;
+const JOB_STATE_DIR: &str = "k8s-cluster";
+const OWNER_FILE: &str = "job";
+const STOPPED_FILE: &str = "stopped";
+const KUBECONFIG_FILE: &str = "kubeconfig";
+const NOT_ROOT_REFUSAL: &str = "the agent must run as root to host a cluster job";
+
+/// A start, stop or install the agent will not do because of which job the node's cluster belongs
+/// to. The handlers answer it with `FailedPrecondition`; any other error stays a failed action.
+#[derive(Debug)]
+pub struct JobRefused(String);
+
+impl std::fmt::Display for JobRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JobRefused {}
+
+/// Which cluster job this node's component belongs to, and which jobs were stopped here. Kept in
+/// spurd's own state directory: `k0s reset` and `stop_untracked` never touch it, and it outlives
+/// a spurd restart. The unit file cannot hold it, since `reconcile_once` rewrites that from
+/// `render_unit`.
+#[derive(Clone, Debug)]
+struct ClusterJobStore {
+    dir: PathBuf,
+}
+
+impl ClusterJobStore {
+    fn new(state_dir: PathBuf) -> Self {
+        Self {
+            dir: state_dir.join(JOB_STATE_DIR),
+        }
+    }
+
+    fn read(&self, name: &str) -> std::io::Result<Option<String>> {
+        match std::fs::read_to_string(self.dir.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn owner(&self) -> std::io::Result<Option<u32>> {
+        let text = self.read(OWNER_FILE)?;
+        Ok(text
+            .and_then(|t| t.trim().parse().ok())
+            .filter(|&job| job != 0))
+    }
+
+    fn set_owner(&self, job: u32) -> std::io::Result<()> {
+        self.write_durable(OWNER_FILE, &job.to_string())
+    }
+
+    fn clear_owner(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.dir.join(OWNER_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Oldest first.
+    fn stopped(&self) -> std::io::Result<Vec<u32>> {
+        let text = self.read(STOPPED_FILE)?.unwrap_or_default();
+        Ok(text.lines().filter_map(|l| l.trim().parse().ok()).collect())
+    }
+
+    fn is_stopped(&self, job: u32) -> std::io::Result<bool> {
+        Ok(self.stopped()?.contains(&job))
+    }
+
+    fn record_stopped(&self, job: u32) -> std::io::Result<()> {
+        let mut jobs = self.stopped()?;
+        jobs.retain(|&j| j != job);
+        jobs.push(job);
+        let excess = jobs.len().saturating_sub(STOPPED_JOBS_KEPT);
+        jobs.drain(..excess);
+        let body: String = jobs.iter().map(|j| format!("{j}\n")).collect();
+        self.write_durable(STOPPED_FILE, &body)
+    }
+
+    /// Temp file, fsync, rename, fsync of the directory: the fence record must survive a crash
+    /// right after the stop returns.
+    fn write_durable(&self, name: &str, body: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)?;
+        let tmp = self.dir.join(format!("{name}.tmp"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, self.dir.join(name))?;
+        std::fs::File::open(&self.dir)?.sync_all()
+    }
+}
+
+/// Why a start for `job` must not proceed, given what the node records.
+fn start_refusal(
+    job: u32,
+    stopped: bool,
+    recorded: Option<u32>,
+    component_running: bool,
+) -> Option<JobRefused> {
+    if stopped {
+        return Some(JobRefused(format!(
+            "cluster job {job} was already stopped on this node"
+        )));
+    }
+    match recorded {
+        Some(other) if other != job => Some(JobRefused(format!(
+            "this node's k0s component belongs to cluster job {other}"
+        ))),
+        None if component_running => Some(JobRefused(
+            "a k0s component not tied to a job is running on this node".into(),
+        )),
+        _ => None,
+    }
+}
+
+enum StopPlan {
+    Refuse(JobRefused),
+    NothingToStop,
+    Stop,
+}
+
+/// What a stop for `job` does. Job 0 is the legacy stop and always goes ahead.
+fn plan_stop(job: u32, recorded: Option<u32>, component_running: bool) -> StopPlan {
+    match recorded {
+        _ if job == 0 => StopPlan::Stop,
+        Some(other) if other != job => StopPlan::Refuse(JobRefused(format!(
+            "this node's k0s component belongs to cluster job {other}, not job {job}"
+        ))),
+        None if !component_running => StopPlan::NothingToStop,
+        _ => StopPlan::Stop,
+    }
+}
+
+/// `chown` to another owner needs root; handing a file to the caller's own ids does not.
+fn can_assign_owner(euid: u32, egid: u32, uid: u32, gid: u32) -> bool {
+    euid == 0 || (uid == euid && gid == egid)
+}
+
+fn owner_refusal(euid: u32, egid: u32, uid: u32, gid: u32) -> Option<&'static str> {
+    (!can_assign_owner(euid, egid, uid, gid)).then_some(NOT_ROOT_REFUSAL)
+}
+
+/// Creates `path` and any missing parents world-searchable, whatever the umask: the job's user
+/// must be able to walk to its own kubeconfig.
+fn create_public_dirs(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        create_public_dirs(parent)?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn refuse_symlink(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!(
+            "{} is a symlink; refusing to install a kubeconfig through it",
+            path.display()
+        ),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+/// The job's kubeconfig directory, 0700 and owned by the job's user. Ownership and mode are set
+/// through a handle opened without following symlinks, not through the path.
+fn prepare_kubeconfig_dir(root: &Path, job: u32, uid: u32, gid: u32) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::{fchown, DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let dir = root.join(job.to_string());
+    refuse_symlink(&dir)?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(e).with_context(|| format!("create {}", dir.display()));
+        }
+        _ => {}
+    }
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&dir)
+        .with_context(|| format!("open {} without following symlinks", dir.display()))?;
+    handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    fchown(&handle, Some(uid), Some(gid))
+        .with_context(|| format!("set the owner of {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn write_private_file(path: &Path, uid: u32, gid: u32, content: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    fchown(&file, Some(uid), Some(gid))
+        .with_context(|| format!("set the owner of {}", path.display()))?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Writes `<root>/<job>/kubeconfig` (file 0600, directory 0700, both owned by `uid:gid`) through a
+/// temp file and a rename. The content is a credential and never appears in an error.
+fn install_kubeconfig_file(
+    root: &Path,
+    job: u32,
+    uid: u32,
+    gid: u32,
+    content: &str,
+) -> anyhow::Result<PathBuf> {
+    let (euid, egid) = (
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+    );
+    if let Some(reason) = owner_refusal(euid, egid, uid, gid) {
+        anyhow::bail!(reason);
+    }
+    create_public_dirs(root).with_context(|| format!("create {}", root.display()))?;
+    let dir = prepare_kubeconfig_dir(root, job, uid, gid)?;
+    let target = dir.join(KUBECONFIG_FILE);
+    refuse_symlink(&target)?;
+    let tmp = dir.join(".kubeconfig.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove {}", tmp.display()));
+        }
+        _ => {}
+    }
+    let written = write_private_file(&tmp, uid, gid, content).and_then(|()| {
+        std::fs::rename(&tmp, &target).with_context(|| format!("replace {}", target.display()))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| target)
+}
+
 /// Path of the AMD GPU CDI spec written for k0s's containerd.
 const CDI_SPEC_PATH: &str = "/etc/cdi/amd.json";
 
@@ -684,6 +950,20 @@ pub struct K0sAgent {
     enabled: bool,
     active: Mutex<Option<ClusterSupervisor>>,
     status: Arc<K0sNodeState>,
+    jobs: ClusterJobStore,
+    /// Where each cluster job's kubeconfig directory is installed.
+    kubeconfig_root: PathBuf,
+    /// Held across a stop's fence write and a start's final check plus unit start, so the two
+    /// cannot interleave. Never held across a download or `k0s reset`.
+    fence: Mutex<()>,
+}
+
+/// What `adopt_running_unit` found on the host.
+enum AdoptOutcome {
+    Running(ClusterSupervisor),
+    /// A unit is active but spurd cannot take it over, so any recorded job may still apply.
+    Unadoptable,
+    NoUnit,
 }
 
 impl K0sAgent {
@@ -699,7 +979,32 @@ impl K0sAgent {
             enabled: cfg.enabled,
             active: Mutex::new(None),
             status: Arc::new(K0sNodeState::new()),
+            jobs: ClusterJobStore::new(PathBuf::from(DEFAULT_STATE_DIR)),
+            kubeconfig_root: PathBuf::from(spur_core::k8s_job::K8S_JOB_RUN_DIR),
+            fence: Mutex::new(()),
         }
+    }
+
+    /// Where the cluster job record lives: spurd's state directory.
+    pub fn set_state_dir(&mut self, state_dir: &Path) {
+        self.jobs = ClusterJobStore::new(state_dir.to_path_buf());
+    }
+
+    #[cfg(test)]
+    fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.set_state_dir(&state_dir);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_kubeconfig_root(mut self, root: PathBuf) -> Self {
+        self.kubeconfig_root = root;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
     }
 
     /// Shared node-status handle the reporter reads for `spur_k8s_node_*` heartbeat fields.
@@ -725,6 +1030,26 @@ impl K0sAgent {
     /// active one rebuilds the `ClusterSupervisor` from the unit's `ExecStart`. No-op (best-effort)
     /// when neither unit is active; call before spawning `supervise()`.
     pub async fn adopt_running_unit(&self) {
+        let found = self.find_running_unit().await;
+        self.adopt(found).await;
+    }
+
+    async fn adopt(&self, found: AdoptOutcome) {
+        match found {
+            AdoptOutcome::Running(sup) => {
+                info!(
+                    role = sup.role().as_str(),
+                    "adopted already-running k0s unit on startup"
+                );
+                *self.active.lock().await = Some(sup);
+            }
+            AdoptOutcome::Unadoptable => {}
+            AdoptOutcome::NoUnit => self.forget_owner().await,
+        }
+    }
+
+    async fn find_running_unit(&self) -> AdoptOutcome {
+        let mut unadoptable = false;
         // Controller & Single share k0scontroller.service; the ExecStart disambiguates them.
         for probe_role in [ClusterRole::Controller, ClusterRole::Worker] {
             let probe = self.probe_supervisor(probe_role);
@@ -738,24 +1063,26 @@ impl K0sAgent {
                     unit = probe_role.unit_name(),
                     "found an active k0s unit spurd did not write; not adopting"
                 );
+                unadoptable = true;
                 continue;
             }
-            match probe.read_cfg_from_unit().await {
-                Ok(cfg) => {
-                    let role = cfg.role;
-                    *self.active.lock().await = Some(ClusterSupervisor::new(cfg));
-                    info!(
-                        role = role.as_str(),
-                        "adopted already-running k0s unit on startup"
+            // At most one k0s unit runs per node.
+            return match probe.read_cfg_from_unit().await {
+                Ok(cfg) => AdoptOutcome::Running(ClusterSupervisor::new(cfg)),
+                Err(e) => {
+                    warn!(
+                        unit = probe_role.unit_name(),
+                        error = %e,
+                        "found an active k0s unit but could not parse its ExecStart; not adopting"
                     );
+                    AdoptOutcome::Unadoptable
                 }
-                Err(e) => warn!(
-                    unit = probe_role.unit_name(),
-                    error = %e,
-                    "found an active k0s unit but could not parse its ExecStart; not adopting"
-                ),
-            }
-            return; // at most one k0s unit runs per node
+            };
+        }
+        if unadoptable {
+            AdoptOutcome::Unadoptable
+        } else {
+            AdoptOutcome::NoUnit
         }
     }
 
@@ -768,6 +1095,7 @@ impl K0sAgent {
         join_token: Option<String>,
         k0s_config: Option<String>,
         node_ip: Option<String>,
+        cluster_job_id: u32,
     ) -> anyhow::Result<String> {
         // Honor the documented `[cluster].enabled` contract ("spurd never touches systemd/k0s" when
         // false): refuse to install/write/enable/start k0s on a node whose operator disabled it, even
@@ -777,6 +1105,9 @@ impl K0sAgent {
             anyhow::bail!(
                 "[cluster].enabled is false on this node; refusing to install or start k0s"
             );
+        }
+        if cluster_job_id != 0 {
+            self.admit_start(cluster_job_id).await?;
         }
         // Make a fresh bare-metal node self-contained: install the pinned/configured k0s if the
         // binary is missing. No-op (no network) when it is already present. A failure here is fatal
@@ -843,6 +1174,18 @@ impl K0sAgent {
             }
         }
         let sup = ClusterSupervisor::new(cfg);
+        self.commit_start(cluster_job_id, || {
+            self.bring_up(sup, did_install.then_some(start_began))
+        })
+        .await
+    }
+
+    /// Reconcile the unit and publish it as the active component.
+    async fn bring_up(
+        &self,
+        sup: ClusterSupervisor,
+        install_began: Option<Instant>,
+    ) -> anyhow::Result<String> {
         sup.reconcile_once().await?;
         let state = sup.component_state().await;
         self.status.set_unit_active(state == "active");
@@ -850,12 +1193,107 @@ impl K0sAgent {
             .set_restart_count(sup.unit_restart_count().await);
         // Record the install→active span only when an install actually happened and the unit came
         // up, so a later start failure never emits a spurious sample.
-        if did_install && state == "active" {
-            self.status.record_install(start_began.elapsed());
+        if let Some(began) = install_began.filter(|_| state == "active") {
+            self.status.record_install(began.elapsed());
         }
+        let role = sup.role();
         *self.active.lock().await = Some(sup);
         info!(role = role.as_str(), state = %state, "k0s component started");
         Ok(state)
+    }
+
+    /// First check of a cluster job's start: refuse it if the job was stopped here or the node
+    /// belongs to someone else, otherwise record the job before anything is downloaded or started.
+    async fn admit_start(&self, job: u32) -> anyhow::Result<()> {
+        let _fence = self.fence.lock().await;
+        let running = self.active.lock().await.is_some();
+        let stopped = self
+            .jobs
+            .is_stopped(job)
+            .context("read the stopped-job record")?;
+        let recorded = self.jobs.owner().context("read the cluster job record")?;
+        if let Some(refusal) = start_refusal(job, stopped, recorded, running) {
+            return Err(refusal.into());
+        }
+        self.jobs.set_owner(job).context("record the cluster job")
+    }
+
+    /// Second check, immediately before the unit starts. It shares the fence with a stop's record
+    /// write, so a start either sees the job stopped, or has started the unit and the stop that
+    /// follows stops it.
+    async fn commit_start<T, F, Fut>(&self, job: u32, launch: F) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        if job == 0 {
+            return launch().await;
+        }
+        let _fence = self.fence.lock().await;
+        let stopped = self
+            .jobs
+            .is_stopped(job)
+            .context("read the stopped-job record")?;
+        if let Some(refusal) = start_refusal(job, stopped, None, false) {
+            return Err(refusal.into());
+        }
+        launch().await
+    }
+
+    /// The cluster job this node's component belongs to; `None` for a legacy component.
+    pub async fn cluster_job(&self) -> anyhow::Result<Option<u32>> {
+        self.jobs.owner().context("read the cluster job record")
+    }
+
+    /// Forget the recorded job and remove its kubeconfig: its component is gone.
+    async fn forget_owner(&self) {
+        let _fence = self.fence.lock().await;
+        let Ok(Some(job)) = self.jobs.owner() else {
+            return;
+        };
+        self.release_job(job);
+    }
+
+    /// Caller holds the fence, so an install cannot recreate the directory behind the removal.
+    fn release_job(&self, job: u32) {
+        if let Err(e) = self.jobs.clear_owner() {
+            warn!(job, error = %e, "could not clear the cluster job record");
+        }
+        let dir = self.kubeconfig_root.join(job.to_string());
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                warn!(job, path = %dir.display(), error = %e, "could not remove the job's kubeconfig");
+            }
+            _ => {}
+        }
+    }
+
+    /// Install the job's kubeconfig. Refused unless this node's component belongs to `job`; the
+    /// content is a credential and is never logged.
+    pub async fn install_kubeconfig(
+        &self,
+        job: u32,
+        uid: u32,
+        gid: u32,
+        kubeconfig: &str,
+    ) -> anyhow::Result<()> {
+        let _fence = self.fence.lock().await;
+        let recorded = self.jobs.owner().context("read the cluster job record")?;
+        if recorded != Some(job) || job == 0 {
+            return Err(JobRefused(format!(
+                "this node's k0s component does not belong to cluster job {job}"
+            ))
+            .into());
+        }
+        let root = self.kubeconfig_root.clone();
+        let content = kubeconfig.to_owned();
+        let path = tokio::task::spawn_blocking(move || {
+            install_kubeconfig_file(&root, job, uid, gid, &content)
+        })
+        .await
+        .context("kubeconfig install task failed")??;
+        info!(job, path = %path.display(), "installed the job's kubeconfig");
+        Ok(())
     }
 
     /// Ship the local-path storage provisioner: render the manifest with the configured PV directory
@@ -877,6 +1315,45 @@ impl K0sAgent {
             "shipped local-path storage manifest to k0s manifest deployer"
         );
         Ok(())
+    }
+
+    pub async fn stop_for_job(&self, reset: bool, job: u32) -> anyhow::Result<()> {
+        self.stop_job_with(job, || self.stop(reset)).await
+    }
+
+    /// A stop for a cluster job first records that the job is stopped here, so a start still on its
+    /// way cannot bring the unit back afterwards, then stops the component only if it is the
+    /// job's. A job id of 0 is the legacy stop: whatever runs is stopped, and nothing is fenced.
+    async fn stop_job_with<F, Fut>(&self, job: u32, stop: F) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        if job == 0 {
+            stop().await?;
+            self.forget_owner().await;
+            return Ok(());
+        }
+        let (recorded, running) = {
+            let _fence = self.fence.lock().await;
+            self.jobs
+                .record_stopped(job)
+                .context("record the stopped job")?;
+            let recorded = self.jobs.owner().context("read the cluster job record")?;
+            (recorded, self.active.lock().await.is_some())
+        };
+        match plan_stop(job, recorded, running) {
+            StopPlan::Refuse(refusal) => Err(refusal.into()),
+            StopPlan::NothingToStop => Ok(()),
+            StopPlan::Stop => {
+                stop().await?;
+                let _fence = self.fence.lock().await;
+                if self.jobs.owner().ok().flatten() == Some(job) {
+                    self.release_job(job);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Stop + disable this node's component (optionally `k0s reset`). If there is no tracked
@@ -1521,5 +1998,373 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    fn job_agent(dir: &Path) -> K0sAgent {
+        K0sAgent::from_config(&spur_core::config::ClusterConfig::default())
+            .with_state_dir(dir.join("state"))
+            .with_kubeconfig_root(dir.join("run").join("k8s"))
+    }
+
+    fn marker_supervisor() -> ClusterSupervisor {
+        ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Single,
+            k0s_binary: PathBuf::from("/nonexistent/k0s"),
+            k0s_config: None,
+            join_token_file: None,
+            node_ip: None,
+        })
+    }
+
+    /// A tracked component that no test ever asks systemd about: `stop_job_with` takes the stop
+    /// as a closure, so the supervisor is only a marker that something is running.
+    async fn mark_running(agent: &K0sAgent) {
+        *agent.active.lock().await = Some(marker_supervisor());
+    }
+
+    fn was_refused(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<JobRefused>().is_some()
+    }
+
+    fn own_ids() -> (u32, u32) {
+        (
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+        )
+    }
+
+    #[tokio::test]
+    async fn start_records_the_cluster_job_and_adoption_recovers_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = job_agent(dir.path());
+        first.admit_start(7).await.unwrap();
+        assert_eq!(first.cluster_job().await.unwrap(), Some(7));
+
+        // A restarted spurd is a fresh agent over the same state directory.
+        let restarted = job_agent(dir.path());
+        assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
+        restarted
+            .adopt(AdoptOutcome::Running(marker_supervisor()))
+            .await;
+        assert!(restarted.active.lock().await.is_some());
+        assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
+
+        // A unit spurd could not adopt may still be running, so its record stays.
+        restarted.adopt(AdoptOutcome::Unadoptable).await;
+        assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
+
+        // No running unit at all: the record is stale.
+        let after_reboot = job_agent(dir.path());
+        after_reboot.adopt(AdoptOutcome::NoUnit).await;
+        assert_eq!(after_reboot.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn start_for_a_job_already_stopped_here_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent
+            .stop_job_with(7, || async { Ok(()) })
+            .await
+            .expect("nothing is running, so the stop converges");
+
+        let err = agent.admit_start(7).await.expect_err("job 7 was stopped");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(err.to_string().contains("already stopped"), "{err:#}");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn start_for_a_second_cluster_job_is_refused_while_one_runs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+
+        agent
+            .admit_start(7)
+            .await
+            .expect("a repeated start for the same job is idempotent");
+        let err = agent
+            .admit_start(8)
+            .await
+            .expect_err("job 7 holds the node");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(err.to_string().contains("job 7"), "{err:#}");
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+
+        let legacy_dir = tempfile::TempDir::new().unwrap();
+        let legacy = job_agent(legacy_dir.path());
+        mark_running(&legacy).await;
+        let err = legacy
+            .admit_start(9)
+            .await
+            .expect_err("a legacy cluster runs");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(err.to_string().contains("not tied to a job"), "{err:#}");
+        assert_eq!(legacy.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stop_for_a_different_cluster_job_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+
+        let stopped_anything = AtomicBool::new(false);
+        let err = agent
+            .stop_job_with(8, || async {
+                stopped_anything.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect_err("job 7 owns the component");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(!stopped_anything.load(Ordering::SeqCst));
+        assert!(agent.active.lock().await.is_some());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn stop_with_zero_job_id_behaves_as_before() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+
+        let failing = agent
+            .stop_job_with(0, || async { Err(anyhow::anyhow!("systemctl said no")) })
+            .await
+            .expect_err("the stop's own failure is returned");
+        assert!(!was_refused(&failing));
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+
+        let stopped_anything = AtomicBool::new(false);
+        agent
+            .stop_job_with(0, || async {
+                stopped_anything.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect("a zero job id stops whatever is recorded");
+        assert!(stopped_anything.load(Ordering::SeqCst));
+        assert!(agent.jobs.stopped().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_for_a_job_with_nothing_running_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+
+        let stopped_anything = AtomicBool::new(false);
+        agent
+            .stop_job_with(5, || async {
+                stopped_anything.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect("the controller's retry must converge");
+        assert!(!stopped_anything.load(Ordering::SeqCst));
+        assert!(agent.jobs.is_stopped(5).unwrap());
+    }
+
+    #[tokio::test]
+    async fn stop_records_the_job_before_stopping_and_removes_its_kubeconfig() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        let (uid, gid) = own_ids();
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+        agent.install_kubeconfig(7, uid, gid, "kc").await.unwrap();
+        let kubeconfig_dir = dir.path().join("run").join("k8s").join("7");
+        assert!(kubeconfig_dir.join("kubeconfig").exists());
+
+        let jobs = agent.jobs.clone();
+        let failed = agent
+            .stop_job_with(7, || async {
+                assert!(jobs.is_stopped(7).unwrap(), "recorded before the stop runs");
+                Err(anyhow::Error::from(StillActive(
+                    "k0scontroller.service".into(),
+                )))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(
+            kubeconfig_dir.exists(),
+            "a failed stop keeps the job's state"
+        );
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+
+        mark_running(&agent).await;
+        agent
+            .stop_job_with(7, || async {
+                assert!(jobs.is_stopped(7).unwrap());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!kubeconfig_dir.exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_late_start_does_not_start_the_unit_after_its_job_was_stopped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+
+        // First check passes while the start is still downloading.
+        agent.admit_start(7).await.unwrap();
+        // The controller stops the cluster and frees the node.
+        agent.stop_job_with(7, || async { Ok(()) }).await.unwrap();
+        // The late start reaches its second check, immediately before the unit would start.
+        let started = AtomicBool::new(false);
+        let err = agent
+            .commit_start(7, || async {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect_err("job 7 was stopped meanwhile");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(!started.load(Ordering::SeqCst), "the unit must not start");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+
+        // The other interleaving: the unit started first, so the stop that follows stops it.
+        let other_dir = tempfile::TempDir::new().unwrap();
+        let other = job_agent(other_dir.path());
+        other.admit_start(8).await.unwrap();
+        other
+            .commit_start(8, || async {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        mark_running(&other).await;
+        let stopped = AtomicBool::new(false);
+        other
+            .stop_job_with(8, || async {
+                stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stopped_job_list_keeps_the_newest_64() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = ClusterJobStore::new(dir.path().join("state"));
+        for job in 1..=70 {
+            store.record_stopped(job).unwrap();
+        }
+        let kept = store.stopped().unwrap();
+        assert_eq!(kept.len(), STOPPED_JOBS_KEPT);
+        assert_eq!(kept.first(), Some(&7));
+        assert_eq!(kept.last(), Some(&70));
+        assert!(!store.is_stopped(6).unwrap());
+        assert!(store.is_stopped(7).unwrap());
+
+        store.record_stopped(10).unwrap();
+        let kept = store.stopped().unwrap();
+        assert_eq!(kept.len(), STOPPED_JOBS_KEPT);
+        assert_eq!(kept.last(), Some(&10));
+        assert_eq!(kept.iter().filter(|&&j| j == 10).count(), 1);
+    }
+
+    #[test]
+    fn install_kubeconfig_writes_an_owner_only_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("run").join("k8s");
+        let (uid, gid) = own_ids();
+
+        let path = install_kubeconfig_file(&root, 7, uid, gid, "first").unwrap();
+        assert_eq!(path, root.join("7").join("kubeconfig"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        let file = std::fs::metadata(&path).unwrap();
+        assert_eq!(file.permissions().mode() & 0o7777, 0o600);
+        assert_eq!((file.uid(), file.gid()), (uid, gid));
+        let job_dir = std::fs::metadata(root.join("7")).unwrap();
+        assert_eq!(job_dir.permissions().mode() & 0o7777, 0o700);
+        assert_eq!((job_dir.uid(), job_dir.gid()), (uid, gid));
+        let parent = std::fs::metadata(&root).unwrap();
+        assert_eq!(parent.permissions().mode() & 0o7777, 0o755);
+
+        install_kubeconfig_file(&root, 7, uid, gid, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let entries = std::fs::read_dir(root.join("7")).unwrap().count();
+        assert_eq!(entries, 1, "the temp file is renamed away");
+    }
+
+    #[test]
+    fn install_kubeconfig_owner_needs_root_unless_unchanged() {
+        assert!(can_assign_owner(0, 0, 1000, 1000));
+        assert!(can_assign_owner(1000, 1000, 1000, 1000));
+        assert!(!can_assign_owner(1000, 1000, 1001, 1000));
+        assert!(!can_assign_owner(1000, 1000, 1000, 1001));
+        let msg = owner_refusal(1000, 1000, 0, 0)
+            .expect("not root")
+            .to_string();
+        assert!(msg.contains("must run as root"), "{msg}");
+        assert!(owner_refusal(0, 0, 1000, 1000).is_none());
+    }
+
+    #[tokio::test]
+    async fn install_kubeconfig_is_refused_for_another_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        let (uid, gid) = own_ids();
+
+        let err = agent
+            .install_kubeconfig(7, uid, gid, "secret-kc")
+            .await
+            .expect_err("no component belongs to job 7 yet");
+        assert!(was_refused(&err), "{err:#}");
+
+        agent.admit_start(7).await.unwrap();
+        let err = agent
+            .install_kubeconfig(8, uid, gid, "secret-kc")
+            .await
+            .expect_err("job 7 owns the component");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(!format!("{err:#}").contains("secret-kc"));
+        assert!(!dir.path().join("run").join("k8s").join("8").exists());
+
+        agent
+            .install_kubeconfig(7, uid, gid, "secret-kc")
+            .await
+            .unwrap();
+        assert!(dir.path().join("run/k8s/7/kubeconfig").exists());
+    }
+
+    #[test]
+    fn install_kubeconfig_refuses_a_symlinked_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("k8s");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (uid, gid) = own_ids();
+
+        std::os::unix::fs::symlink(&elsewhere, root.join("7")).unwrap();
+        let err = install_kubeconfig_file(&root, 7, uid, gid, "secret-kc")
+            .expect_err("a symlinked job directory");
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+        assert!(!format!("{err:#}").contains("secret-kc"));
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+
+        std::fs::remove_file(root.join("7")).unwrap();
+        std::fs::create_dir(root.join("7")).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("7").join("kubeconfig")).unwrap();
+        let err = install_kubeconfig_file(&root, 7, uid, gid, "secret-kc")
+            .expect_err("a symlinked kubeconfig");
+        assert!(err.to_string().contains("symlink"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 }

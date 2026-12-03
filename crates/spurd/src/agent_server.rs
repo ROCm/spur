@@ -168,6 +168,8 @@ struct StepdLaunchOptions {
     cred_kid: String,
     cred_digest: String,
     pty_step_id: Option<spur_core::step::StepId>,
+    /// 0 = the supervisor's default; only a launch that holds a workload at its gate uses it.
+    start_gate_timeout_secs: u32,
 }
 
 /// `spurstepd` is expected to be installed alongside `spurd`; the bare-name
@@ -367,6 +369,7 @@ async fn launch_stepd(
     launch_spec.cred_kid = options.cred_kid;
     launch_spec.cred_digest = options.cred_digest;
     launch_spec.pty_step_id = options.pty_step_id;
+    launch_spec.start_gate_timeout_secs = options.start_gate_timeout_secs;
     let store = crate::stepd::StepdStore::new(state_dir);
     let intended_session_dir = store.session_dir(config.job_id, run_attempt, launch_spec.step_id);
     let session_dir = store
@@ -4924,6 +4927,10 @@ impl AgentService {
 
     pub fn with_runtime_state_dir(mut self, state_dir: impl Into<std::path::PathBuf>) -> Self {
         self.stepd_state_dir = state_dir.into();
+        // The cluster job record lives beside the supervisor state; the agent is not shared yet.
+        if let Some(k0s) = Arc::get_mut(&mut self.k0s) {
+            k0s.set_state_dir(&self.stepd_state_dir);
+        }
         self
     }
 
@@ -5515,6 +5522,7 @@ impl AgentService {
                 cred_kid: persist_cred.1,
                 cred_digest: persist_cred.2,
                 pty_step_id: None,
+                start_gate_timeout_secs: 0,
             },
             &admission,
         )
@@ -5675,6 +5683,7 @@ impl AgentService {
                 cred_kid: String::new(),
                 cred_digest: String::new(),
                 pty_step_id: Some(pty_step_id),
+                start_gate_timeout_secs: 0,
             },
             &admission,
         )
@@ -7980,6 +7989,7 @@ impl SlurmAgent for AgentService {
                     cred_kid: persist_cred.1,
                     cred_digest: persist_cred.2,
                     pty_step_id: None,
+                    start_gate_timeout_secs: req.start_gate_timeout_secs,
                 },
                 &admission,
             )
@@ -9003,6 +9013,7 @@ impl SlurmAgent for AgentService {
                     cred_kid: String::new(),
                     cred_digest: String::new(),
                     pty_step_id: None,
+                    start_gate_timeout_secs: 0,
                 },
                 &admission,
             )
@@ -11132,7 +11143,13 @@ impl SlurmAgent for AgentService {
             .ok_or_else(|| Status::invalid_argument(format!("unknown role: {}", req.role)))?;
         match self
             .k0s
-            .start(role, req.join_token, req.k0s_config, req.node_ip)
+            .start(
+                role,
+                req.join_token,
+                req.k0s_config,
+                req.node_ip,
+                req.cluster_job_id,
+            )
             .await
         {
             Ok(state) => Ok(Response::new(StartClusterComponentResponse {
@@ -11140,6 +11157,9 @@ impl SlurmAgent for AgentService {
                 component_state: state,
                 message: String::new(),
             })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e) => Ok(Response::new(StartClusterComponentResponse {
                 started: false,
                 component_state: "failed".to_string(),
@@ -11153,11 +11173,15 @@ impl SlurmAgent for AgentService {
         request: Request<StopClusterComponentRequest>,
     ) -> Result<Response<StopClusterComponentResponse>, Status> {
         Self::require_controller(&request)?;
-        match self.k0s.stop(request.into_inner().reset).await {
+        let req = request.into_inner();
+        match self.k0s.stop_for_job(req.reset, req.cluster_job_id).await {
             Ok(()) => Ok(Response::new(StopClusterComponentResponse {
                 stopped: true,
                 message: String::new(),
             })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e) => Ok(Response::new(StopClusterComponentResponse {
                 stopped: false,
                 message: e.to_string(),
@@ -11183,9 +11207,24 @@ impl SlurmAgent for AgentService {
         request: Request<InstallK8sKubeconfigRequest>,
     ) -> Result<Response<InstallK8sKubeconfigResponse>, Status> {
         Self::require_controller(&request)?;
-        Err(Status::unimplemented(
-            "InstallK8sKubeconfig is not supported yet",
-        ))
+        let req = request.into_inner();
+        match self
+            .k0s
+            .install_kubeconfig(req.cluster_job_id, req.uid, req.gid, &req.kubeconfig)
+            .await
+        {
+            Ok(()) => Ok(Response::new(InstallK8sKubeconfigResponse {
+                installed: true,
+                message: String::new(),
+            })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
+            Err(e) => Ok(Response::new(InstallK8sKubeconfigResponse {
+                installed: false,
+                message: format!("{e:#}"),
+            })),
+        }
     }
 
     async fn create_k0s_join_token(
@@ -14030,6 +14069,7 @@ mod tests {
                 cred_kid: String::new(),
                 cred_digest: String::new(),
                 pty_step_id: None,
+                start_gate_timeout_secs: 0,
             },
             &wrong,
         )
@@ -21226,6 +21266,90 @@ mod tests {
             "the controller request must exit before any k0s command: {}",
             resp.message
         );
+    }
+
+    fn cluster_job_service(state_dir: &std::path::Path) -> AgentService {
+        cluster_test_service().with_runtime_state_dir(state_dir)
+    }
+
+    // A node with nothing running makes a stop for a job a pure record write, so the handler can
+    // be driven for real without systemctl. The record proves the job id reached the agent and
+    // that the agent keeps its state under the supervisor state directory.
+    #[tokio::test]
+    async fn stop_cluster_component_passes_the_cluster_job_to_the_agent() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+
+        let resp = svc
+            .stop_cluster_component(as_controller(StopClusterComponentRequest {
+                reset: false,
+                cluster_job_id: 9,
+            }))
+            .await
+            .expect("a stop with nothing running converges")
+            .into_inner();
+        assert!(resp.stopped, "{}", resp.message);
+        let record = std::fs::read_to_string(dir.path().join("k8s-cluster").join("stopped"))
+            .expect("the stopped job is recorded under the state directory");
+        assert_eq!(record.trim(), "9");
+    }
+
+    // The job is already stopped here, so the start is refused before it downloads or touches
+    // systemd; enabling the agent is what lets the request reach that check.
+    #[tokio::test]
+    async fn start_cluster_component_passes_the_cluster_job_to_the_agent() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut svc = cluster_job_service(dir.path());
+        Arc::get_mut(&mut svc.k0s)
+            .expect("the agent is not shared yet")
+            .set_enabled(true);
+        svc.stop_cluster_component(as_controller(StopClusterComponentRequest {
+            reset: false,
+            cluster_job_id: 7,
+        }))
+        .await
+        .expect("fence job 7");
+
+        let err = svc
+            .start_cluster_component(as_controller(StartClusterComponentRequest {
+                role: "single".into(),
+                cluster_job_id: 7,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("job 7 was stopped here");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message().contains("already stopped"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn install_k8s_kubeconfig_requires_controller() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+        let msg = || InstallK8sKubeconfigRequest {
+            cluster_job_id: 7,
+            uid: 1000,
+            gid: 1000,
+            kubeconfig: "secret-kubeconfig".into(),
+        };
+
+        let err = svc
+            .install_k8s_kubeconfig(as_user(msg()))
+            .await
+            .expect_err("a user token must not install a kubeconfig");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // No component belongs to job 7, so the controller's request is refused before any write.
+        let err = svc
+            .install_k8s_kubeconfig(as_controller(msg()))
+            .await
+            .expect_err("no component belongs to job 7");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(!err.message().contains("secret-kubeconfig"));
     }
 
     #[tokio::test]
