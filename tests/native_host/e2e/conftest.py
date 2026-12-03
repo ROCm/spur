@@ -350,8 +350,8 @@ def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
                            admin_kubeconfig: bool = True):
     c = SpurCluster(ssh_nodes, make_remote_dir(), remote_bin_dir)
     c.provision()
-    if agent_as_root:
-        c.root_agent_preflight()
+    # Every test submits as root with ``sudo -u root``, whatever user spurd runs as.
+    c.root_agent_preflight()
     _reset_k0s_all_nodes(c)
     cluster = {
         "enabled": True,
@@ -414,8 +414,9 @@ def k8s_job_cluster_by_agent(request, ssh_nodes, remote_bin_dir):
 
 @pytest.fixture
 def k8s_job_user_cluster(ssh_nodes, remote_bin_dir):
-    """Cluster jobs enabled, spurd as the (non-root) ssh user, with a short provisioning
-    timeout: k0s needs root, so a cluster job here cannot come up."""
+    """Cluster jobs enabled, spurd as the (non-root) ssh user. Such an agent does not
+    advertise cluster job support, so a cluster job is refused at start and stays pending
+    with a reason that names the node."""
     c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=False,
                                provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS)
     yield c

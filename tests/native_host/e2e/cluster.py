@@ -603,19 +603,25 @@ class SpurCluster:
         controller_addr: str | None = None,
         run_as: str | None = None,
         extra_env: dict[str, str] | None = None,
+        close_stdin: bool = False,
     ) -> str:
         """Build the remote command line for a CLI invocation. With *run_as*
         set, wrap it in ``sudo -u <user> env ...`` so the controller derives the
-        invoking account from that user."""
+        invoking account from that user. With *close_stdin* the CLI's own stdin
+        is ``/dev/null``: under sudo the redirect is inside ``sh -c``, so a
+        password line piped to ``sudo -S`` can never reach the CLI."""
         parts = self._cli_env_assignments(controller_addr)
         for key, value in (extra_env or {}).items():
             parts.append(f"{key}={shlex.quote(str(value))}")
         parts.append(shlex.quote(f"{self.bin_dir}/{args[0]}"))
         parts.extend(shlex.quote(a) for a in args[1:])
         cmd = " ".join(parts)
-        if run_as is not None:
-            cmd = f"{self._sudo_prefix()}-u {shlex.quote(run_as)} env {cmd}"
-        return cmd
+        if run_as is None:
+            return f"{cmd} </dev/null" if close_stdin else cmd
+        if close_stdin:
+            inner = shlex.quote(f"exec env {cmd} </dev/null")
+            return f"{self._sudo_prefix()}-u {shlex.quote(run_as)} sh -c {inner}"
+        return f"{self._sudo_prefix()}-u {shlex.quote(run_as)} env {cmd}"
 
     def cli(self, args: list[str], controller_addr: str | None = None) -> str:
         """Run a spur CLI command on the controller node.
@@ -966,12 +972,9 @@ class SpurCluster:
 
         *close_stdin* gives the command an empty stdin. ``sbatch`` with no script
         reads one from stdin unless it is a terminal, and an ssh exec channel is
-        neither. The ``sudo -S`` password pipe already ends in EOF, so the
-        redirect is only added where stdin would otherwise stay open."""
-        cmd = self._cli_command(args, run_as=run_as, extra_env=extra_env)
-        stdin_is_password_pipe = run_as is not None and bool(os.environ.get("SPUR_TEST_SSH_PASSWORD"))
-        if close_stdin and not stdin_is_password_pipe:
-            cmd += " </dev/null"
+        neither. The redirect applies to the command itself, never to ``sudo``, so
+        a password line cannot become a job script whether or not sudo prompts."""
+        cmd = self._cli_command(args, run_as=run_as, extra_env=extra_env, close_stdin=close_stdin)
         return self.nodes[0].exec_with_exit(cmd)
 
     def k8s_job_output_path(self, name: str) -> str:
