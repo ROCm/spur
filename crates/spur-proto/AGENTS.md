@@ -21,6 +21,9 @@ them with explicit `cargo:rerun-if-changed`.
   controller would silently weaken, instead of running with less isolation
   than asked for.
 - Append new capability strings; never repurpose one already shipped.
+- A behaviour of an RPC that is never forwarded is reported on its response
+  instead, as `GetJobHistoryResponse.selected_by_overlap` is; the reason is in
+  the "Leader forwarding" section of `crates/spurctld/AGENTS.md`.
 
 ## gRPC size limits
 

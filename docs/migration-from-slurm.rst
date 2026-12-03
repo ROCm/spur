@@ -67,6 +67,8 @@ noted as "accepted for compatibility" parse without error but have no effect yet
      - The ``ReqMem`` format field has no value yet and renders empty.
    * - ``sacct`` row limits
      - Slurm limits a plain ``sacct`` to jobs since midnight and has no row cap. Spur has no time default. It prints the newest 100 jobs, a number you change with ``--limit``. ``-j`` returns every requested job that has a record, as in Slurm, up to 10000 rows. An id with no record is left out. A page that hides further matches prints ``sacct: warning: results truncated at N; more jobs matched`` to stderr and still exits 0.
+   * - ``sacct`` time window
+     - ``-S``/``-E`` list every job active at any point in the window, as in Slurm: one still running or ended at or after ``-S``, and submitted before ``-E``. Spur compares ``-E`` with the submit time where Slurm uses the time the job became eligible to run. With ``-s``, Slurm applies a window rule per state, for example a finished state must have ended inside the window; Spur applies the one overlap rule to every state. A job that has never started has no history record until it ends, so unlike in Slurm a window does not list it while it is pending. Earlier Spur releases listed only the jobs that started inside the window; see :ref:`upgrading-history-window`.
    * - ``sacct`` ``-a``/``-X``
      - Slurm shows only your own jobs unless ``-a`` is given (root sees all). Spur already shows every job you may read (see :ref:`private-data`), so ``-a`` changes output only when it comes after ``-u``; the last of ``-a`` and ``-u`` wins, as in Slurm. ``-X``/``--allocations`` is accepted and has no effect because history has no step rows.
    * - ``sacct --format``

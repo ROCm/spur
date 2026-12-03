@@ -1927,7 +1927,12 @@ message RecordJobEndRequest {
 message GetJobHistoryRequest {
   string user = 1;
   string account = 2;
+  // Window start: selects jobs still running or ended at or after it. Neither
+  // bound compares the start time; the names stay so existing clients keep
+  // compiling.
   google.protobuf.Timestamp start_after = 3;
+  // Window end: selects jobs submitted before it. A value earlier than
+  // start_after is INVALID_ARGUMENT.
   google.protobuf.Timestamp start_before = 4;
   repeated JobState states = 5;
   uint32 limit = 6;
@@ -1936,6 +1941,10 @@ message GetJobHistoryRequest {
 
 message GetJobHistoryResponse {
   repeated JobInfo jobs = 1;
+  // Set by a controller that selects jobs as GetJobHistoryRequest describes.
+  // An older one, which selects the jobs started inside the window, leaves it
+  // false, so a client that clips rows to the window can refuse its answer.
+  bool selected_by_overlap = 2;
 }
 
 // Audit/transaction log query. All string filters are optional (empty = no
