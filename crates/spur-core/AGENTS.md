@@ -29,7 +29,7 @@ Shared types for every other crate. General WAL schema rules are in root
 - `reported_outcome()` is the single source of a run's state, exit code, and signal: `first_failed_node` if set, else the first allocated node. Both the last report and the completing timeout's force-finish use it. Once `first_failed_node` is recorded only its OOM counts; without one any node's OOM counts, as older controllers apply it, so replayed logs agree.
 - `Job::script_placement()` falls back to the `auto` text scan when `resolved_placement` is unset (a run dispatched before placements were recorded), matching what agents without the `script-placement` capability do. `Job::clear_placement` clears it with the rest of the placement.
 - `K8sJobClusterSet` / `K8sJobClusterRemove` are appended `WalOperation` variants and `NodeK0sAssign.cluster_job` is `#[serde(default)]`: entries and snapshots written before them replay with no job clusters and `Node.k0s_cluster_job == None`. `wal_replay_of_pre_change_k0s_ops` (`spurctld`) pins the old JSON.
-- `JobSpec.k8s` (`K8sJobSpec`) marks a job as a Kubernetes cluster. `K8sJobSpec::validate(num_nodes)` is the one rule set (DNS-label name, control planes 1/3/5, not above the node count); callers must invoke it at submit, the type does not enforce it on deserialize.
+- `JobSpec.k8s` (`K8sJobSpec`) marks a job as a Kubernetes cluster. `K8sJobSpec::validate(num_nodes)` is the one rule set (DNS-label name, control planes 1/3/5, not above the node count); callers must invoke it at submit, the type does not enforce it on deserialize. `K8sJobSpec.submit_grant_unverifiable` is `#[serde(default)]`, has no wire field, and is set only by the controller's submit handler.
 
 ## Node state pitfalls
 

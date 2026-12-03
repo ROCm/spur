@@ -1449,6 +1449,24 @@ impl ControllerService {
         ))
     }
 
+    /// Sets `submit_grant_unverifiable` from what this controller can see, never from the client,
+    /// so a start can tell a revoked owner from one admitted by a credential it cannot re-read.
+    fn record_unverifiable_grant(&self, spec: &mut spur_core::job::JobSpec) {
+        if spec.k8s.is_none() {
+            return;
+        }
+        let groups = if crate::k8s_submit::owner_groups_wanted(&self.cluster.config().auth) {
+            crate::k8s_submit::lookup_owner_groups(&spec.user)
+        } else {
+            Ok(Vec::new())
+        };
+        let unverifiable =
+            crate::k8s_submit::submit_grant_unverifiable(&self.cluster, spec, groups);
+        if let Some(k8s) = spec.k8s.as_mut() {
+            k8s.submit_grant_unverifiable = unverifiable;
+        }
+    }
+
     /// Who may cancel a job they do not own.
     ///
     /// Verified Operators/Administrators always may. The k8s operator talks to
@@ -2039,6 +2057,7 @@ impl SlurmController for ControllerService {
         let mut core_spec = proto_to_job_spec(spec)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
         self.authorize_k8s_cluster_job(&core_spec, identity.as_ref())?;
+        self.record_unverifiable_grant(&mut core_spec);
 
         // Clamp a non-privileged caller's base priority to the configured ceiling before it reaches
         // the scheduler, so one submission cannot front-run the whole queue. Non-fatal: clamp + warn.
@@ -5022,9 +5041,10 @@ impl SlurmController for ControllerService {
         } else {
             member_nodes.clone()
         };
+        let held = crate::cluster_k8s::nodes_held_by_job_clusters(&self.cluster, &nodes);
         let candidates = candidates
             .into_iter()
-            .filter(|n| crate::cluster_k8s::job_cluster_holding(&self.cluster, n).is_none())
+            .filter(|n| !held.contains(n))
             .collect();
 
         // Resolve the HA control-plane set fail-closed BEFORE recording intent: an explicit node
@@ -6330,6 +6350,7 @@ fn k8s_spec_from_proto(spec: spur_proto::proto::K8sClusterSpec) -> Result<K8sJob
         name: spec.name,
         distro,
         control_plane: spec.control_plane.max(1),
+        submit_grant_unverifiable: false,
     })
 }
 
@@ -8392,6 +8413,84 @@ mod tests {
             .into_inner()
             .job_id;
         assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), Some(id));
+    }
+
+    fn stored_grant_flag(svc: &ControllerService, id: u32) -> bool {
+        svc.cluster
+            .get_job(id)
+            .and_then(|job| job.spec.k8s)
+            .map(|k8s| k8s.submit_grant_unverifiable)
+            .expect("a stored cluster job")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_job_starts_for_an_owner_admitted_by_credential() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let mut request = identity_request("carol", k8s_submit_spec("dev"));
+        request.extensions_mut().insert(spur_core::auth::Identity {
+            user: "carol".into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin: true,
+            trusted_unix: true,
+        });
+        let id = svc
+            .submit_job(request)
+            .await
+            .expect("a credential admin may submit a cluster job")
+            .into_inner()
+            .job_id;
+        assert!(
+            stored_grant_flag(&svc, id),
+            "only the credential granted it"
+        );
+
+        let mut spec = svc.cluster.get_job(id).unwrap().spec;
+        async fn start(
+            cluster: &crate::cluster::ClusterManager,
+            spec: &spur_core::job::JobSpec,
+        ) -> Option<crate::k8s_submit::K8sStartRefusal> {
+            crate::scheduler_loop::cluster_job_start_refusal(cluster, spec, &[], |_| Ok(Vec::new()))
+                .await
+        }
+        assert_eq!(start(&svc.cluster, &spec).await, None);
+
+        if let Some(k8s) = spec.k8s.as_mut() {
+            k8s.submit_grant_unverifiable = false;
+        }
+        assert!(
+            matches!(
+                start(&svc.cluster, &spec).await,
+                Some(crate::k8s_submit::K8sStartRefusal::OwnerNotPermitted(_))
+            ),
+            "without the recorded grant nothing the controller can read permits carol"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_cannot_set_the_unverifiable_grant_flag() {
+        let proto = k8s_submit_spec("dev");
+        let core = proto_to_job_spec(proto.clone()).expect("a valid spec");
+        assert_eq!(
+            core.k8s.map(|k8s| k8s.submit_grant_unverifiable),
+            Some(false)
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("olga", "Operator");
+        let id = svc
+            .submit_job(identity_request("olga", proto))
+            .await
+            .expect("an Operator may submit a cluster job")
+            .into_inner()
+            .job_id;
+        assert!(!stored_grant_flag(&svc, id), "accounting alone grants olga");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12276,33 +12375,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let svc = test_service_with_node_identity(&dir).await;
         let ordinary = running_job_owned_by(&svc, "alice").await;
-        let spec = spur_core::job::JobSpec {
-            name: "cluster".into(),
-            user: "alice".into(),
-            num_nodes: 1,
-            num_tasks: 1,
-            cpus_per_task: 1,
-            work_dir: "/tmp".into(),
-            exclusive: true,
-            k8s: Some(spur_core::k8s_job::K8sJobSpec {
-                name: "fenced".into(),
-                distro: spur_core::k8s_job::K8sDistro::K0s,
-                control_plane: 1,
-            }),
-            ..Default::default()
-        };
-        let job_id = svc.cluster.submit_job(spec).expect("cluster job").job_id;
-        let res = spur_core::resource::ResourceAllocations::with_scalar(1, 1000);
-        let per_node = [("n1".to_string(), res.clone())].into_iter().collect();
-        svc.cluster
-            .start_job(job_id, vec!["n1".into()], res, per_node)
-            .expect("start cluster job");
-        for _ in 0..200 {
-            if svc.cluster.get_job(job_id).map(|j| j.state) == Some(JobState::Running) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        let job_id = running_cluster_job_owned_by(&svc, "alice").await;
         let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
 
         assert!(matches!(
@@ -14602,19 +14675,30 @@ mod tests {
 
     /// Submit and start a single-node job owned by `owner`, returning its id.
     async fn running_job_owned_by(svc: &ControllerService, owner: &str) -> u32 {
-        running_job_owned_by_inner(svc, owner, false).await
+        running_job_owned_by_inner(svc, owner, false, None).await
+    }
+
+    async fn running_cluster_job_owned_by(svc: &ControllerService, owner: &str) -> u32 {
+        let k8s = spur_core::k8s_job::K8sJobSpec {
+            name: "cluster".into(),
+            distro: spur_core::k8s_job::K8sDistro::K0s,
+            control_plane: 1,
+            submit_grant_unverifiable: false,
+        };
+        running_job_owned_by_inner(svc, owner, false, Some(k8s)).await
     }
 
     /// Like `running_job_owned_by`, but flags the job as interactive so the
     /// keepalive handler treats it as reapable (and thus records last-seen).
     async fn running_interactive_job_owned_by(svc: &ControllerService, owner: &str) -> u32 {
-        running_job_owned_by_inner(svc, owner, true).await
+        running_job_owned_by_inner(svc, owner, true, None).await
     }
 
     async fn running_job_owned_by_inner(
         svc: &ControllerService,
         owner: &str,
         interactive: bool,
+        k8s: Option<spur_core::k8s_job::K8sJobSpec>,
     ) -> u32 {
         use spur_core::resource::{ResourceAllocations, ResourceSet};
 
@@ -14652,6 +14736,8 @@ mod tests {
             cpus_per_task: 1,
             work_dir: "/tmp".into(),
             interactive,
+            exclusive: k8s.is_some(),
+            k8s,
             ..Default::default()
         };
         let job_id = svc.cluster.submit_job(spec).unwrap().job_id;
@@ -14668,6 +14754,11 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+
+        assert_eq!(
+            svc.cluster.get_job(job_id).map(|j| j.state),
+            Some(JobState::Running)
+        );
 
         job_id
     }
@@ -19281,6 +19372,7 @@ mod tests {
                 name: "dev".into(),
                 distro: K8sDistro::K0s,
                 control_plane: 3,
+                submit_grant_unverifiable: false,
             })
         );
         let empty_distro = proto_to_job_spec(k8s_proto_spec("", 3)).expect("valid");
@@ -19316,6 +19408,7 @@ mod tests {
             name: "dev".into(),
             distro: K8sDistro::K0s,
             control_plane: 3,
+            submit_grant_unverifiable: false,
         };
         let job = Job::new(
             7,
@@ -19368,6 +19461,7 @@ mod tests {
                 name: "dev".into(),
                 distro: K8sDistro::K0s,
                 control_plane: 1,
+                submit_grant_unverifiable: false,
             }),
         );
         let service = no_leader_service(cluster, dir.path()).await;

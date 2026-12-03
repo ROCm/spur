@@ -24,10 +24,12 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
   before anything spawns: the uid comes from the wire, and the privilege drop
   treats uid 0 as "nothing to drop". `RunCommand` steps pass the same gate.
 - A Kubernetes cluster job (`JobSpec.k8s`) is re-checked in `process_assignment_inner`
-  before its placement is charged (`cluster_job_start_refusal`): an owner no longer
-  permitted (`k8s_start_permitted`) has the job held with the reason and cancelled by
-  the system; a node without `CAP_K8S_JOB_CLUSTER` backs the job off exactly like a
-  node without `CAP_SCRIPT_PLACEMENT` (`refuse_run_placement`).
+  before its placement is charged (`cluster_job_start_refusal`): `k8s_start_grant`
+  decides from the sources the controller can re-read for the owner. An owner none of
+  them permits has the job held with the reason and cancelled by the system; a source
+  that cannot be read yet (accounting cache cold, group lookup failed) backs the job
+  off and never cancels it. A node without `CAP_K8S_JOB_CLUSTER` backs the job off
+  exactly like a node without `CAP_SCRIPT_PLACEMENT` (`refuse_run_placement`).
 
 ## 2. Agent-side launch
 

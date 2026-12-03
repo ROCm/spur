@@ -169,10 +169,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   `K8sJobClusterSet` apply (`next_job_cluster`) keeps `Down` against any other
   set and creates a record only from `Provisioning`. A record's name and node
   lists never change after creation, its `reset_requested` never changes once
-  `Down`, and `script_released` never returns to false, so the loop's
-  read-modify-write of the phase cannot undo them. A `Down` tick aborts in-flight starts, since
-  one landing after the stop would leave k0s on a freed node, and does not
-  remove the record that tick. The record is removed once no node holds a role
+  `Down`, and `script_released` never returns to false and never changes once
+  `Down`, so the loop's read-modify-write of the phase cannot undo them. A
+  `Down` tick aborts in-flight starts, since one landing after the stop would
+  leave k0s on a freed node, and does not remove the record that tick. The record is removed once no node holds a role
   and no stop or start is in flight. `remove_node` refuses a node a job cluster
   holds, because the systemd-owned k0s outlives the node record.
 - **Neither cluster claims the other's nodes.** Legacy role assignment skips
@@ -190,11 +190,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - **The legacy admin paths refuse a job cluster's node.** A node is listed by a
   job cluster when it is in its `member_nodes` or `control_plane_nodes`
   (`K8sJobCluster::lists`, shared by `job_cluster_holding` and
-  `job_member_nodes`). `cluster_up` and `cluster_add_nodes` reject such a node
+  `job_listed_nodes`). `cluster_up` and `cluster_add_nodes` reject such a node
   (or one whose `k0s_cluster_job` is set) named in the request's node scope;
   `cluster_up` also rejects one named as a control plane and drops held nodes
   from the control-plane candidates, so a bare up never elects one.
-  `remove_worker` checks ownership before it drains or stops anything, since a stop with reset would wipe the job's k0s.
+  `remove_worker` checks ownership before it drains or stops anything, since a
+  stop with reset would wipe the job's k0s.
   `inventory_removals` names the holding job instead of pointing at `spur k8s`
   commands that do nothing for it.
 - **Upgrade every controller before the first cluster job runs.** A controller

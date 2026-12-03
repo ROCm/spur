@@ -497,6 +497,7 @@ async fn a_cluster_job_is_not_a_federation_candidate() {
         name: "fed".into(),
         distro: spur_core::k8s_job::K8sDistro::K0s,
         control_plane: 1,
+        submit_grant_unverifiable: false,
     });
     let cluster = submit_and_wait(&cm, cluster_spec);
     let ordinary = submit_and_wait(&cm, basic_spec("ordinary"));

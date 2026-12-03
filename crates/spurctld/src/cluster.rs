@@ -13776,7 +13776,7 @@ fn extract_license_requirements(spec: &JobSpec) -> HashMap<String, u64> {
 /// began before teardown cannot revive the cluster, and only a `Provisioning` set creates a record,
 /// so a removed record is not resurrected. The name and node lists are fixed at creation, the reset
 /// flag at `Down`, and a released script stays released, so a read-modify-write of the phase cannot
-/// undo any of them. `None` leaves the table as it is.
+/// undo any of them (a `Down` record keeps its flag as it is). `None` leaves the table as it is.
 fn next_job_cluster(
     existing: Option<&K8sJobCluster>,
     incoming: K8sJobCluster,
@@ -13795,8 +13795,10 @@ fn next_job_cluster(
     next.state.control_plane_nodes = current.state.control_plane_nodes.clone();
     if was_down {
         next.state.reset_requested = current.state.reset_requested;
+        next.script_released = current.script_released;
+    } else {
+        next.script_released |= current.script_released;
     }
-    next.script_released |= current.script_released;
     Some(next)
 }
 
@@ -16447,6 +16449,7 @@ state = "UP"
                 name: cluster_name.into(),
                 distro: spur_core::k8s_job::K8sDistro::K0s,
                 control_plane: 1,
+                submit_grant_unverifiable: false,
             }),
             ..basic_spec(job_name)
         }
@@ -32944,6 +32947,40 @@ state = "UP"
             cm.get_job(ordinary).unwrap().preempt_grace().unwrap().mode,
             PreemptMode::Requeue
         );
+
+        report_nodes_released(&cm, cluster);
+        wait_for("grace ends the cluster job", || {
+            cm.get_job(cluster)
+                .is_some_and(|j| !matches!(j.state, JobState::Running | JobState::Completing))
+        });
+        assert_ne!(cm.get_job(cluster).unwrap().state, JobState::Pending);
+        assert!(!cm.pending_jobs().iter().any(|j| j.job_id == cluster));
+
+        report_nodes_released(&cm, ordinary);
+        settle(&cm, ordinary, JobState::Pending);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reclaiming_a_cluster_job_ends_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let owner = submit_and_wait(&cm, basic_spec("owner"));
+
+        let cluster = running_cluster_job(&cm, "reclaimed");
+        let attempt = cm.get_job(cluster).unwrap().run_attempt;
+        let outcome = cm
+            .reclaim_job_with_provenance(cluster, attempt, PreemptMode::Requeue, Some(owner), None)
+            .unwrap();
+        assert!(matches!(outcome, PreemptOutcome::Killed));
+        assert_ne!(cm.get_job(cluster).unwrap().state, JobState::Pending);
+        assert!(!cm.pending_jobs().iter().any(|j| j.job_id == cluster));
+
+        let ordinary = running_ordinary_job(&cm, "reclaimed-ordinary");
+        let attempt = cm.get_job(ordinary).unwrap().run_attempt;
+        cm.reclaim_job_with_provenance(ordinary, attempt, PreemptMode::Requeue, Some(owner), None)
+            .unwrap();
+        assert_eq!(cm.get_job(ordinary).unwrap().state, JobState::Pending);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -37576,6 +37613,17 @@ state = "UP"
         let record = cm.k8s_job_cluster(7).unwrap();
         assert_eq!(record.state.phase, Down);
         assert!(record.script_released);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_down_set_cannot_release_the_script() {
+        use spur_core::k0s::K0sPhase::{Down, Provisioning};
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&job_cluster_set(Provisioning, &["a"], false, false));
+        cm.apply_operation(&job_cluster_set(Down, &["a"], false, false));
+        cm.apply_operation(&job_cluster_set(Down, &["a"], false, true));
+        assert!(!cm.k8s_job_cluster(7).unwrap().script_released);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

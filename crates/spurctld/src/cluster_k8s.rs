@@ -419,7 +419,7 @@ pub(crate) fn provision_assignments(
         warn!(cluster = ?key, "job cluster lists no member or control-plane nodes; assigning nothing");
         return Ok(());
     }
-    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
+    let job_members = job_listed_nodes(&cluster.k8s_job_clusters());
     let (mut nodes, foreign) = split_inventory(cluster.get_nodes(), *key, state, &job_members);
     if nodes.is_empty() {
         return Ok(());
@@ -594,13 +594,28 @@ pub(crate) fn provision_assignments(
     Ok(())
 }
 
-/// The nodes listed by any job cluster (`K8sJobCluster::listed_nodes`). A job cluster owns its listed nodes from the moment it
-/// exists, before any of them carries a role.
-fn job_member_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
+/// The nodes listed by any job cluster (`K8sJobCluster::listed_nodes`). A job cluster owns its
+/// listed nodes from the moment it exists, before any of them carries a role.
+fn job_listed_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
     clusters
         .iter()
         .flat_map(|c| c.listed_nodes().cloned())
         .collect()
+}
+
+/// Every node of `nodes` that some job cluster claims, listed or roled, read once.
+pub(crate) fn nodes_held_by_job_clusters(
+    cluster: &ClusterManager,
+    nodes: &[spur_core::node::Node],
+) -> HashSet<String> {
+    let mut held = job_listed_nodes(&cluster.k8s_job_clusters());
+    held.extend(
+        nodes
+            .iter()
+            .filter(|n| n.k0s_cluster_job.is_some())
+            .map(|n| n.name.clone()),
+    );
+    held
 }
 
 /// The job whose cluster claims `node`, by listing it or by the role it carries. The legacy admin
@@ -1466,7 +1481,7 @@ fn nodes_to_leave_alone(
     removing: &HashSet<String>,
     job_clusters: &[K8sJobCluster],
 ) -> HashSet<String> {
-    let mut out = job_member_nodes(job_clusters);
+    let mut out = job_listed_nodes(job_clusters);
     out.extend(removing.iter().cloned());
     out
 }
@@ -1567,7 +1582,7 @@ async fn detect_drift(
     let Some(state) = cluster.k8s_cluster_state(key) else {
         return;
     };
-    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
+    let job_members = job_listed_nodes(&cluster.k8s_job_clusters());
     let nodes = scope_for_drift(cluster.get_nodes(), key, &job_members);
     correction.retain_nodes(&nodes);
     let slice = tracker.next_probe(&state, &nodes, &cluster.k0s_removals_in_flight());
@@ -4838,14 +4853,14 @@ mod tests {
     }
 
     #[test]
-    fn job_member_nodes_unions_every_job_clusters_members() {
+    fn job_listed_nodes_unions_every_job_clusters_members() {
         let records = [job_record(1, &["a", "b"]), job_record(2, &["b", "c"])];
-        let got = job_member_nodes(&records);
+        let got = job_listed_nodes(&records);
         assert_eq!(
             got,
             HashSet::from(["a".to_string(), "b".to_string(), "c".to_string()])
         );
-        assert!(job_member_nodes(&[]).is_empty());
+        assert!(job_listed_nodes(&[]).is_empty());
     }
 
     #[test]
@@ -4899,7 +4914,7 @@ mod tests {
     fn a_node_named_only_as_job_control_plane_is_left_alone_by_legacy() {
         let mut record = job_record(7, &["worker"]);
         record.state.control_plane_nodes = vec!["cp".into()];
-        let claimed = job_member_nodes(&[record]);
+        let claimed = job_listed_nodes(&[record]);
         assert_eq!(
             claimed,
             HashSet::from(["worker".to_string(), "cp".to_string()])

@@ -2110,6 +2110,7 @@ mod tests {
                 name: "dev".into(),
                 distro: crate::k8s_job::K8sDistro::K0s,
                 control_plane: 1,
+                submit_grant_unverifiable: false,
             }),
             ..Default::default()
         };
@@ -2123,6 +2124,7 @@ mod tests {
                 name: "dev".into(),
                 distro: crate::k8s_job::K8sDistro::K0s,
                 control_plane: 3,
+                submit_grant_unverifiable: false,
             }),
             ..JobSpec::default()
         };
