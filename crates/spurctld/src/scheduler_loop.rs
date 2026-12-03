@@ -1807,6 +1807,15 @@ async fn try_preempt_with_handoffs<'j>(
                 break;
             }
         }
+        for gone in &snapshot.tearing_down {
+            if gone.preempted_by != Some(pending.job_id) {
+                continue;
+            }
+            if prepared.scope().overlaps(gone, budget)? {
+                waiting_on_release = true;
+                break;
+            }
+        }
         if waiting_on_release {
             continue;
         }
@@ -12636,6 +12645,75 @@ pub(crate) mod tests {
 
             fn last_log_index(raft: &crate::raft::SpurRaft) -> Option<u64> {
                 raft.metrics().borrow().last_log_index
+            }
+
+            fn claim_node_for_cluster_job(
+                cm: &ClusterManager,
+                job_id: spur_core::job::JobId,
+                node: &str,
+            ) {
+                use spur_core::k0s::{K0sPhase, K0sRole};
+                use spur_core::wal::WalOperation;
+
+                for phase in [K0sPhase::Provisioning, K0sPhase::Ready] {
+                    cm.apply_operation(&WalOperation::K8sJobClusterSet {
+                        job_id,
+                        name: "train".into(),
+                        phase,
+                        control_plane_nodes: vec![node.into()],
+                        member_nodes: vec![node.into()],
+                        reset_requested: false,
+                        script_released: false,
+                    });
+                }
+                cm.apply_operation(&WalOperation::NodeK0sAssign {
+                    name: node.into(),
+                    role: K0sRole::Controller,
+                    mesh_ip: "10.44.0.1".into(),
+                    pod_cidr: "10.42.1.0/24".into(),
+                    cluster_job: Some(job_id),
+                });
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_preemptor_waits_for_a_preempted_clusters_teardown_instead_of_evicting_another_job(
+            ) {
+                let mut config = preempting_config("cancel");
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (addr, _cancels, _signals) = spawn_mock_agent_recording_requests().await;
+                register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+                register_node_with_capabilities(&cm, "n2", addr, cluster_capable());
+                insert_qos_pair(&cm, 0);
+                let mut cluster_spec = cluster_job_spec("train", "testuser");
+                cluster_spec.qos = Some("low".into());
+                let cluster_job = submit_and_wait(&cm, cluster_spec);
+                start_on(&cm, cluster_job, "n1");
+                claim_node_for_cluster_job(&cm, cluster_job, "n1");
+                let bystander = run_victim(&cm, "bystander", "n2", None);
+                let hunter = submit_preemptor(&cm);
+
+                let attempt = cm.get_job(cluster_job).unwrap().run_attempt;
+                cm.preempt_job_for_observation(
+                    cluster_job,
+                    attempt,
+                    PreemptMode::Cancel,
+                    hunter.job_id,
+                    None,
+                    None,
+                )
+                .expect("preempt the cluster job");
+                cm.node_complete(cluster_job, "n1", 0, 0, attempt)
+                    .expect("release the cluster job's node");
+                assert!(!cm.get_job(cluster_job).unwrap().holds_allocation());
+                assert!(cm.get_node("n1").unwrap().is_k0s_reserved());
+
+                preempt_for(&cm, &hunter).await;
+
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_eq!(bystander.state, JobState::Running);
+                assert_eq!(bystander.preempted_by, None);
             }
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

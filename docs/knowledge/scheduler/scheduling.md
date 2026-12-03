@@ -110,6 +110,12 @@ the script. Release credit follows the
 node's current layout, so an older-layout victim cannot release another holder's reserved CPU
 charge.
 
+**k0s-claimed nodes:** a node claimed by a cluster job (`Node.k0s_cluster_job`) counts as free in a
+victim trial only when that job is in the trial set (`PlacementProjection::release_k0s_role`);
+legacy-cluster nodes and other jobs' clusters stay unavailable, and real placement is unchanged.
+After the victim ends, the preemptor waits while the cluster still claims the nodes
+(`Snapshot::tearing_down`) so it does not evict a second job.
+
 **Charges:** protected, reserved-pending, suspended, completing, grace-period, and same-cycle
 allocations stay charged. Unaccounted occupancy is retained; missing or inconsistent slices grant
 no release credit.

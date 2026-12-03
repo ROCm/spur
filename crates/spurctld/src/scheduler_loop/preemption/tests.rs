@@ -672,6 +672,38 @@ fn exclusive_gpu_total_selects_only_a_node_with_enough_gpus() {
     }
 }
 
+fn cluster_job_fixture(owner: Option<JobId>) -> Fixture {
+    let mut f = Fixture::new(4);
+    f.nodes[0].k0s_role = Some(spur_core::k0s::K0sRole::Worker);
+    f.nodes[0].k0s_cluster_job = owner;
+    let allocation =
+        spur_core::resource::build_exclusive_allocation(&f.nodes[0].total_resources, 0);
+    f.hold_on(0, 7, allocation, true);
+    f
+}
+
+#[test]
+fn a_running_cluster_job_can_be_preempted_like_any_job() {
+    let f = cluster_job_fixture(Some(7));
+    assert_eq!(selected(&f, &request(1, 0)), Some(HashSet::from([7])));
+}
+
+#[test]
+fn a_node_held_by_a_cluster_that_is_not_a_victim_stays_unavailable() {
+    let mut f = cluster_job_fixture(Some(8));
+    f.nodes[0].k0s_cluster_job = Some(8);
+    assert_eq!(selected(&f, &request(1, 0)), None);
+    let mut protected = cluster_job_fixture(Some(7));
+    protected.eligible.clear();
+    assert_eq!(selected(&protected, &request(1, 0)), None);
+}
+
+#[test]
+fn a_node_held_by_the_legacy_cluster_is_never_freed_by_preemption() {
+    let f = cluster_job_fixture(None);
+    assert_eq!(selected(&f, &request(1, 0)), None);
+}
+
 #[test]
 fn free_capacity_causes_no_eviction() {
     let mut f = Fixture::new(4);

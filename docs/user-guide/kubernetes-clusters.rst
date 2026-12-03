@@ -271,7 +271,10 @@ while its k0s is still being stopped. A job pinned to that node shows
 
 A cluster job is never requeued or suspended. ``scontrol requeue`` and
 ``scontrol suspend`` are refused. A preemption that would requeue or suspend
-the job ends it instead. A cluster job is not forwarded to federation peers.
+the job ends it instead. A job that preempts a cluster job stays pending until
+the cluster is stopped on the nodes and they return to the pool, and it does
+not preempt other jobs in the meantime. A cluster job is not forwarded to
+federation peers.
 
 Beside ``spur k8s up``
 ----------------------

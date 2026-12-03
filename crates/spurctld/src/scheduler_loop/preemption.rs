@@ -25,6 +25,8 @@ pub(super) struct Snapshot {
     pub nodes: Vec<Node>,
     pub holders: Vec<Job>,
     pub usage: PartitionNodeUsage,
+    /// Preempted cluster jobs that hold no allocation but whose k0s role still claims their nodes.
+    pub tearing_down: Vec<Job>,
 }
 
 impl Snapshot {
@@ -191,10 +193,12 @@ impl Snapshot {
                     }
                 }
             }
+            let tearing_down = tearing_down_clusters(jobs, live_nodes);
             Some(Self {
                 nodes,
                 holders,
                 usage,
+                tearing_down,
             })
         })
     }
@@ -351,6 +355,31 @@ fn preferred_victims(
     let (preferred, _) =
         VictimSearch::new(&candidates, pool.priority, pool.order.as_ref()).run(short, budget)?;
     Some(preferred)
+}
+
+/// A cancelled cluster job is terminal at once, but its nodes stay claimed until the k0s stop is
+/// confirmed; the preemptor that caused it must wait that out instead of evicting someone else.
+fn tearing_down_clusters(jobs: &HashMap<JobId, Job>, nodes: &HashMap<String, Node>) -> Vec<Job> {
+    let mut claimed: HashMap<JobId, Vec<String>> = HashMap::new();
+    for node in nodes.values().filter(|n| n.k0s_role.is_some()) {
+        if let Some(owner) = node.k0s_cluster_job {
+            claimed.entry(owner).or_default().push(node.name.clone());
+        }
+    }
+    let mut gone = Vec::new();
+    for (owner, held) in claimed {
+        let Some(job) = jobs.get(&owner).filter(|j| !j.holds_allocation()) else {
+            continue;
+        };
+        if job.preempted_by.is_none() {
+            continue;
+        }
+        let mut copy = placement_job(job);
+        copy.preempted_by = job.preempted_by;
+        copy.allocated_nodes = held;
+        gone.push(copy);
+    }
+    gone
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -553,6 +582,19 @@ pub(super) fn satisfiable_victim_set(
     Ok(selected)
 }
 
+/// Nodes whose k0s role belongs to a candidate victim that is a cluster job: removing that job
+/// ends the claim. A legacy cluster's nodes (no owner) and other jobs' clusters are not listed.
+fn k0s_nodes_of<'a>(victims: &[&Job], state: &'a ClusterState<'_>) -> HashMap<JobId, Vec<&'a str>> {
+    let ids: HashSet<JobId> = victims.iter().map(|job| job.job_id).collect();
+    let mut nodes: HashMap<JobId, Vec<&str>> = HashMap::new();
+    for node in state.nodes.iter().filter(|n| n.k0s_role.is_some()) {
+        if let Some(owner) = node.k0s_cluster_job.filter(|owner| ids.contains(owner)) {
+            nodes.entry(owner).or_default().push(&node.name);
+        }
+    }
+    nodes
+}
+
 fn select_victims(
     reclaimer: &Job,
     pool: &VictimPool<'_>,
@@ -657,6 +699,7 @@ fn select_victims(
             job.job_id,
         )
     });
+    let cluster_nodes = k0s_nodes_of(&ordered, state);
     let mut scheduler = BackfillScheduler::new(1);
     let direct = direct_victims(&projection, &ordered, pool, state, now, budget)?;
     let preferred = if direct.is_none() {
@@ -685,6 +728,14 @@ fn select_victims(
             }
         }
         projection.release_charges(selected);
+        for node in selected
+            .iter()
+            .filter_map(|id| cluster_nodes.get(id))
+            .flatten()
+        {
+            budget.spend(node.len().checked_add(1)?)?;
+            projection.release_k0s_role(node);
+        }
         scheduler
             .place_releasing(&projection, now, budget)
             .map(|assignment| assignment.is_some())
