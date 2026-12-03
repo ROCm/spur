@@ -509,6 +509,71 @@ CDI spec spurd writes on join). Request them in a pod spec:
            limits:
              amd.com/gpu: 1
 
+.. _k8s-job-admin:
+
+Running a cluster as a job
+--------------------------
+
+``spur k8s up`` builds one cluster that you own and keep running. A user can
+also run a cluster **as a job**: ``sbatch --k8s --k8s-name NAME -N <n>
+--exclusive`` schedules a job like any other (queue, priority, limits,
+preemption, accounting). When it starts, Spur brings up k0s on exactly the
+job's nodes. When it ends for any reason, Spur tears the cluster down. Users
+see :doc:`/user-guide/kubernetes-clusters`.
+
+The two paths coexist. Several job clusters run side by side on different
+nodes, alongside the ``spur k8s up`` cluster. A node held by a job cluster
+cannot join the ``spur k8s up`` cluster, and ``spur k8s down`` leaves job
+clusters alone. A job cluster uses the same ``[cluster]`` settings as
+``spur k8s up`` (k0s version, CNI, CIDRs, storage). Nothing about ``spur k8s
+up`` changes.
+
+.. warning::
+
+   k0s runs on a job cluster's nodes as it does for ``spur k8s up``: a systemd
+   unit, as the host's root user, on the host network. **The owner of a
+   cluster job has root on the job's nodes.** This is why only Operators and
+   Administrators may submit one.
+
+Prerequisites
+~~~~~~~~~~~~~
+
+- ``[cluster] enabled = true`` in the config **every controller is started
+  with**. Spur starts the cluster loops at boot, so enabling it takes a
+  ``spurctld`` restart, and every controller must have the same value. After a
+  failover to a controller started with it off, cluster-job submits are
+  refused, a pending cluster job is cancelled when it would start, and a
+  running one is neither released nor torn down there.
+- Upgrade every controller before the first cluster job is submitted. An older
+  controller cannot read the log entries a cluster job writes.
+- Every node of a cluster job must run a ``spurd`` that supports cluster jobs.
+  If a node's agent does not, the job stays pending with a reason that names
+  the nodes. Upgrade those agents.
+- ``spurd`` must run as root on the job's nodes: k0s needs root, and the
+  kubeconfig is installed owned by the job's user.
+- Nodes that lack k0s download it when the job starts, and the download counts
+  against the provisioning timeout. Pre-stage it with
+  ``spur k8s install-k0s`` (see `Installing k0s`_) on nodes that are slow or
+  offline.
+- ``[cluster] k8s_provisioning_timeout_secs`` (default ``600``) is how long a
+  cluster may take to come up. When it passes, the job ends ``FAILED``.
+
+Who may submit
+~~~~~~~~~~~~~~
+
+Only Spur Operators and Administrators, checked at submit and again when the
+job starts. See :ref:`rbac-k8s-jobs`. Run the controller with ``[auth] mode =
+"required"``; without verified identities the owner name is client-asserted and
+the restriction cannot be enforced.
+
+Nodes after a job ends
+~~~~~~~~~~~~~~~~~~~~~~
+
+A node returns to scheduling only after its agent confirms that k0s is
+stopped. A node whose agent cannot be reached stays out of scheduling, and
+``scontrol delete node`` is refused for it, until the agent answers. Bring the
+agent back; the controller then retries the stop.
+
 Command reference
 -----------------
 
@@ -526,10 +591,10 @@ Command reference
      - Add worker nodes to a running scoped cluster (no down/reset). Admin only.
    * - ``spur k8s remove-nodes --nodes <hostlist> [--drain-timeout <secs>] [--force]``
      - Drain + ``k0s reset`` + remove a worker (destructive; re-add re-seeds state). Admin only.
-   * - ``spur k8s status``
-     - Cluster phase + per-node component state.
-   * - ``spur k8s kubeconfig [--user <name>] [--admin]``
-     - Print a kubeconfig (redirect to a file). Bare = own scope; ``--user``/``--admin`` need admin.
+   * - ``spur k8s status [<job id | cluster name>]``
+     - Cluster phase + per-node component state. With a job ID or cluster name, that cluster job's cluster.
+   * - ``spur k8s kubeconfig [--user <name>] [--admin] [<job id | cluster name>]``
+     - Print a kubeconfig (redirect to a file). Bare = own scope; ``--user``/``--admin`` need admin. With a job ID or cluster name, that job cluster's admin kubeconfig (owner or Administrator; ``--user`` and ``--admin`` do not apply).
    * - ``spur k8s down [--reset]``
      - Stop the cluster; ``--reset`` also wipes k0s state. Admin only.
    * - ``spur k8s install-k0s [--version <tag>|latest] [--path <p>] [--force]``
@@ -547,7 +612,7 @@ Configuration reference (``[cluster]``)
      - Meaning
    * - ``enabled``
      - ``false``
-     - Enable Spur-managed k0s. When off, spurd never touches systemd/k0s.
+     - Enable Spur-managed k0s, including clusters run as jobs (see :ref:`k8s-job-admin`). When off, spurd never touches systemd/k0s.
    * - ``distro``
      - ``k0s``
      - Kubernetes distribution SPUR manages. Only ``k0s`` is supported today.
@@ -583,7 +648,7 @@ Configuration reference (``[cluster]``)
      - Install path for the k0s binary.
    * - ``k8s_provisioning_timeout_secs``
      - ``600``
-     - Seconds a node may stay non-``active`` during provisioning before the cluster is marked ``degraded``.
+     - Seconds a node may stay non-``active`` during provisioning before the cluster is marked ``degraded``. For a cluster job it is also how long the job waits for every node to join before it ends ``FAILED``.
    * - ``k8s_drift_correction``
      - ``true``
      - Stop a spurd-installed k0s worker left running on a node outside a scoped cluster with no role (see :ref:`k0s-membership-drift`). ``false`` reports only.

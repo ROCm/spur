@@ -1,0 +1,262 @@
+Kubernetes Clusters as Jobs
+===========================
+
+You can run a Kubernetes cluster as a Spur job. Submit it with ``sbatch --k8s``
+(or ``salloc --k8s``). Spur schedules it like any other job, brings up a
+`k0s <https://k0sproject.io>`_ cluster on exactly the nodes the job receives,
+runs your script against that cluster, and destroys the cluster when the job
+ends for any reason.
+
+Before you submit, you need:
+
+- A site where an administrator has enabled cluster jobs. See
+  :ref:`k8s-job-admin`.
+- The Operator or Administrator role. Spur refuses a cluster job from anyone
+  else. See :doc:`/admin-guide/rbac`.
+- Whole nodes. A cluster job must use ``--exclusive``.
+- ``kubectl``, to use the cluster. Your script runs on the job's nodes. To use the
+  cluster from another machine, that machine must reach the control-plane node
+  on port 6443.
+
+.. warning::
+
+   The owner of a cluster job has **root on every node of the cluster**. k0s
+   runs on each node as a systemd unit, as the host's root user, on the host
+   network, and the owner receives the cluster's admin kubeconfig. A workload
+   that mounts the host filesystem or runs privileged is root on that node.
+   Spur limits who may submit a cluster job for this reason. Do not run a
+   cluster job for anyone you would not give root on those nodes.
+
+Submit a cluster
+----------------
+
+.. code-block:: bash
+
+   sbatch --k8s --k8s-name dev -N 3 --exclusive --time=2:00:00
+
+With no script, the job only keeps the cluster up until you run ``scancel`` or
+the time limit passes. Give a script, a ``--wrap`` command, or a piped script
+to run something against the cluster; it starts once the cluster is up.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Option
+     - Meaning
+   * - ``--k8s[=k0s]``
+     - Run this job as a Kubernetes cluster. ``k0s`` is the only distribution
+       and the default. The value needs ``=``: write ``--k8s=k0s``, because
+       ``--k8s k0s`` makes ``sbatch`` read ``k0s`` as the script name.
+   * - ``--k8s-name <NAME>``
+     - The cluster's name. Required with ``--k8s``. It is a DNS label: 1 to 63
+       lowercase letters, digits, and ``-``, not starting or ending with ``-``,
+       and not only digits (a name of only digits would look like a job ID).
+       You use it in ``spur k8s kubeconfig <NAME>``.
+   * - ``--k8s-control-plane <N>``
+     - How many of the job's nodes are control-plane nodes: 1, 3, or 5.
+       Default 1. It cannot exceed the job's node count.
+
+``salloc`` accepts the same three options. ``--k8s-name`` and
+``--k8s-control-plane`` without ``--k8s`` are errors.
+
+Spur refuses the submission, with a message that says what to change, when:
+
+- ``--exclusive`` is missing.
+- ``--requeue`` is given. A cluster job is never requeued.
+- The job is a job array, a heterogeneous job, or uses a container image.
+- A job that has not ended already uses the cluster name.
+- Another cluster job is being submitted at that moment. Retry shortly.
+- Cluster jobs are not enabled on the controller, or you are not an Operator or
+  Administrator.
+
+Script and directives
+~~~~~~~~~~~~~~~~~~~~~
+
+- A script file, ``--wrap`` command, or script piped on standard input runs once
+  the cluster is up. If the piped input is empty, the job just keeps the
+  cluster up.
+- ``#SBATCH --k8s``, ``#SBATCH --k8s-name=NAME``, and
+  ``#SBATCH --k8s-control-plane=N`` work in a script file. Directives are not
+  read from a script piped on standard input.
+- ``sbatch`` parses options placed after the script name. If your script takes
+  its own ``--k8s...`` arguments, put ``--`` before them:
+  ``sbatch --k8s --k8s-name dev -N 3 --exclusive job.sh -- --k8s-mode fast``.
+
+Node roles
+~~~~~~~~~~
+
+The first ``--k8s-control-plane`` nodes of the allocation are control-plane
+nodes. The rest are workers. In a cluster of more than one node the
+control-plane nodes run no pods, as with ``spur k8s up``. A one-node cluster is
+control plane and worker in one.
+
+So ``-N 4 --k8s-control-plane 1`` gives one control-plane node and three
+workers. ``-N 3 --k8s-control-plane 3`` gives a cluster with no worker, which
+cannot run your pods.
+
+While the cluster runs
+----------------------
+
+The job is ``RUNNING`` from the moment its nodes are allocated. Bringing up the
+cluster takes time (a node that has no k0s downloads it first), and that time
+counts against the job's time limit.
+
+Your script starts only after every node has joined. A control-plane node has
+joined when its k0s component is active. A worker node has joined when the
+cluster's API lists it as Ready. If that does not happen within the provisioning
+timeout (10 minutes by default; the administrator sets
+``cluster.k8s_provisioning_timeout_secs``), the job ends ``FAILED``. Its reason
+names the provisioning and the nodes that did not join. ``scontrol show job``
+prints it as ``Reason=``.
+
+Your script's environment
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Variable
+     - Value
+   * - ``KUBECONFIG``
+     - ``/run/spur/k8s/<job id>/kubeconfig``. An admin kubeconfig, installed on
+       every node of the job and readable only by the job's user. It is removed
+       with the cluster. This replaces any ``KUBECONFIG`` you set.
+   * - ``SPUR_K8S_NAME``
+     - The cluster's name.
+   * - ``SPUR_K8S_API``
+     - ``https://<first control-plane node>:6443``.
+
+An interactive ``salloc`` allocation gets none of these. Fetch the kubeconfig
+with ``spur k8s kubeconfig``, below.
+
+Inspect the cluster
+~~~~~~~~~~~~~~~~~~~
+
+``scontrol show job`` adds a line for a cluster job:
+
+.. code-block:: text
+
+   K8sCluster=dev K8sDistro=k0s K8sPhase=ready K8sControlPlane=gpu01 K8sApi=https://192.0.2.11:6443
+
+``K8sPhase`` is ``provisioning``, ``ready``, ``degraded``, or ``down``. It and
+the fields after it read ``(null)`` until the cluster exists.
+
+``spur k8s status <job id | cluster name>`` shows the phase and each node's
+role and state. Anyone who can see the job can run it.
+
+``spur k8s kubeconfig <job id | cluster name>`` prints the cluster's admin
+kubeconfig to standard output. Redirect it to a file. Only the job's owner and
+Spur Administrators may fetch it. Fetching is refused while the cluster is
+being torn down, and fails with an "unavailable" error while the control plane
+is still coming up; retry. ``--user`` and ``--admin`` do not apply to a job's
+cluster. With no argument, both commands still refer to the ``spur k8s up``
+cluster.
+
+.. note::
+
+   Without verified identities (``[auth] mode`` of ``permissive`` or
+   ``disabled``) the controller serves a job cluster's kubeconfig only when
+   ``[cluster] allow_admin_kubeconfig = true``, because the caller's name is
+   then only a claim. See :doc:`/deployment/managed-kubernetes`.
+
+Worked example
+--------------
+
+Write ``smoke.sh``:
+
+.. code-block:: bash
+
+   #!/bin/bash
+   #SBATCH --job-name=dev-cluster
+   #SBATCH --k8s
+   #SBATCH --k8s-name=dev
+   #SBATCH --nodes=3
+   #SBATCH --exclusive
+   #SBATCH --time=01:00:00
+
+   kubectl get nodes -o wide
+   kubectl create deployment web --image=nginx
+   kubectl rollout status deployment/web --timeout=300s
+   kubectl get pods -o wide
+
+Submit it, and watch it come up:
+
+.. code-block:: bash
+
+   sbatch smoke.sh
+   squeue --me
+   scontrol show job <job id> | grep K8s
+   spur k8s status dev
+
+The script reads ``$KUBECONFIG``, so ``kubectl`` needs no further setup. With
+``-N 3`` and the default one control-plane node, the cluster has two workers.
+
+To use the cluster from your own shell while the job runs, fetch its kubeconfig
+and point ``kubectl`` at it from a machine that can reach the control-plane
+node on port 6443:
+
+.. code-block:: bash
+
+   spur k8s kubeconfig dev > dev.conf
+   KUBECONFIG=$PWD/dev.conf kubectl get nodes
+
+When the script exits, the job ends and Spur tears the cluster down. To end it
+earlier, or to end a job with no script:
+
+.. code-block:: bash
+
+   scancel <job id>
+
+To keep a cluster up for interactive use instead, submit with no script and a
+time limit, then fetch the kubeconfig as above:
+
+.. code-block:: bash
+
+   sbatch --k8s --k8s-name dev -N 3 --exclusive --time=8:00:00
+
+When the cluster ends
+---------------------
+
+Spur destroys the cluster (k0s is stopped and reset on every node of the job,
+which deletes its etcd data, images, and certificates) when:
+
+- the script exits,
+- you run ``scancel``,
+- the job reaches its time limit,
+- the job is preempted, or
+- any node of the job is lost.
+
+Nothing in the cluster survives. Use a QOS that cannot be preempted for a
+cluster that must not be destroyed.
+
+A node returns to the pool only after its agent confirms that k0s is stopped.
+If a node's agent cannot be reached, the node stays out of scheduling until it
+answers, and ``scontrol delete node`` is refused for it in the meantime. Ask
+your administrator to bring the agent back.
+
+A cluster job is never requeued or suspended. ``scontrol requeue`` and
+``scontrol suspend`` are refused. A preemption that would requeue or suspend
+the job ends it instead. A cluster job is not forwarded to federation peers.
+
+Beside ``spur k8s up``
+----------------------
+
+A cluster job and the cluster from ``spur k8s up`` can exist at the same time
+on different nodes. ``spur k8s down`` does not affect a job's cluster. See
+:ref:`k8s-job-admin` for how the two share nodes.
+
+Limitations
+-----------
+
+- A running cluster cannot grow or shrink. Submit a new job with the node
+  count you need.
+- Nodes must be exclusive. A cluster cannot run on shared nodes.
+- k0s is the only distribution.
+- ``squeue --k8s``, ``spur k8s list``, and ``spur k8s delete`` do not exist.
+  Use ``squeue`` to list cluster jobs and ``scancel`` to delete a cluster.
+- ``spur k8s add-nodes`` and ``remove-nodes`` apply only to the ``spur k8s up``
+  cluster.
+- A cluster job cannot be a job array or heterogeneous job, use a container
+  image, or be requeued.

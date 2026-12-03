@@ -3539,7 +3539,8 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - Enable the Spur-managed k0s cluster. Requires restarting the controller
        **and** every agent. A controller started with it off refuses
        ``spur k8s up`` and ``add-nodes``, and ``down`` while any node holds a
-       k0s role.
+       k0s role. It also gates clusters run as jobs (``sbatch --k8s``); see
+       :ref:`k8s-job-admin`.
    * - ``distro``
      - string
      - ``"k0s"``
@@ -3584,6 +3585,8 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - ``600``
      - Restart
      - How long a node may stay in provisioning before it is marked Degraded.
+       For a cluster job, also how long the job waits for every node to join
+       before it ends ``FAILED``.
    * - ``k8s_drift_correction``
      - bool
      - ``true``
@@ -3628,7 +3631,8 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - On-node directory for local-path PVs. Must be absolute and free of quotes,
        backslashes, whitespace, and control characters.
 
-See :doc:`/deployment/managed-kubernetes` for provisioning a Spur-owned cluster.
+See :doc:`/deployment/managed-kubernetes` for provisioning a Spur-owned cluster
+and for running a cluster as a job.
 
 ``[federation]``, ``[topology]``, ``[burst_buffer]``
 ----------------------------------------------------
