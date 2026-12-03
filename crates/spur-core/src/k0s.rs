@@ -20,6 +20,10 @@ pub const K0S_DEFAULT_BINARY: &str = "/usr/local/bin/k0s";
 /// The GitHub repo k0s releases come from.
 pub const K0S_REPO: &str = "k0sproject/k0s";
 
+/// Where k0s keeps etcd, the CA and kubelet state unless started with `--data-dir`; spurd starts it
+/// without one.
+pub const K0S_DATA_DIR: &str = "/var/lib/k0s";
+
 /// k0s's manifest-deployer directory (under the default data-dir). Any manifest written to a
 /// `<stack>/` subdirectory here is applied + reconciled by the k0s controller automatically, so SPUR
 /// ships cluster addons (e.g. local-path storage) by writing files here — no in-cluster kube client.

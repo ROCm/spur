@@ -282,8 +282,9 @@ pub const CAP_PER_GPU_OPTIONS: &str = "per-gpu-options";
 /// Agent capability: the agent places a batch script by `LaunchJobRequest.script_placement`.
 pub const CAP_SCRIPT_PLACEMENT: &str = "script-placement";
 
-/// Agent capability: the agent understands `cluster_job_id` on the cluster component requests,
-/// `InstallK8sKubeconfig`, and `LaunchJobRequest.start_gate_timeout_secs`.
+/// Capability of the agent (only as root) and of the controller: `cluster_job_id` on the cluster
+/// component requests, `InstallK8sKubeconfig`, `ListK8sNodes`, and
+/// `LaunchJobRequest.start_gate_timeout_secs`.
 pub const CAP_K8S_JOB_CLUSTER: &str = "k8s-job-cluster";
 
 /// Controller capability: `CreateReservationRequest.partition` is stored and

@@ -273,9 +273,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   (the job id for a job cluster, 0 for the legacy cluster). An agent's
   `FailedPrecondition` on a stop is an ordinary failed stop: the node keeps
   its role and the reason is recorded.
-- `cluster_job_id = 0` on a start or stop is the legacy path, byte for byte as
-  before: nothing is recorded or fenced. A stop with 0 stops whatever runs and
-  then drops the recorded job.
+- `cluster_job_id = 0` on a start is the legacy path and records nothing, but is refused
+  (`JobRefused`) while a job is recorded: it would overwrite that job's token and config. On
+  nothing recorded it is byte for byte as before. A stop with 0 stops whatever runs, fences a
+  recorded job N first (`fence_recorded_job`) so an in-flight `bring_up` finishes before the stop
+  proceeds and a late start is kept out, then stops and releases N; with no recorded job nothing
+  is taken before the stop.
 - A stop for job N records N as stopped first. A start for N checks that record
   on arrival (`admit_start`, which also records N) and again right before the
   unit starts (`commit_start`); that second check plus the unit start, and the
@@ -303,14 +306,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   fails retryably (`UnitStateUndetermined`, `Unavailable` on start) instead of claiming the
   component is another job's. Adoption, stop and both start checks use it.
 - A stop for N is decided by `plan_stop` from the recorded job and whether a component is
-  present. Another job recorded: refused. N recorded: stopped if present, and its record and
-  kubeconfig are released either way. Nothing recorded: a present component is the
+  present, and the request's `reset`. Another job recorded: refused. N recorded: stopped if
+  present or if `reset` is set (a reset that failed leaves the record, so the retry runs it
+  again), and its record and kubeconfig are released once that succeeded. Nothing recorded: a present component is the
   `spur k8s up` cluster's, so the stop is refused (`JobRefused`, `FailedPrecondition`) and
   stops nothing; with none it succeeds, so a retry converges. N is fenced in every case.
   Release failures (kubeconfig directory first, record last) make the stop report failure.
-- A stop with job id 0 and a recorded job N first records N as stopped under the fence
-  (`fence_recorded_job`), so an in-flight `bring_up` finishes before the stop proceeds, then
-  stops and releases N. With no recorded job nothing is taken before the stop.
 - A start for N is refused (`JobRefused`) when a component is present and the recorded job is
   not N, in `admit_start` and again in `commit_start`; a live untracked unit of the recorded
   job (spurd restarted before adopting it) is allowed. `commit_start` writes the owner again
@@ -320,9 +321,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   list; with no recorded job it heals as before.
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
   or stop for a non-zero job fail with an error naming the file (no repair, no
-  `FailedPrecondition`); zero-id start and stop ignore an unreadable owner file, but a zero-id
-  stop with a recorded owner fails before stopping when the stopped-job file is unreadable
-  (it must fence that job first). The
+  `FailedPrecondition`); a zero-id stop ignores an unreadable owner file, but with a recorded
+  owner it fails before stopping when the stopped-job file is unreadable (it must fence that job
+  first), and a zero-id start fails on an unreadable owner file. The
   kubeconfig root's existing directory and its parent must be owned by the agent's user and
   not group- or world-writable.
 - A recorded job is stale only when no live spurd unit exists (`adoption_plan`): a unit that is
@@ -330,6 +331,14 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the record and kubeconfig of whatever it stopped, so a stale record cannot block the next job.
 - The agent's kubelet name is the lowercased OS hostname (`kubernetes_node_name`): k0s passes no
   `--hostname-override`, and spurd's own node name may be set with `--hostname`.
+- A job's start with no recorded owner is refused (`JobRefused`) when `K0S_DATA_DIR` exists and
+  is not empty (`refuse_leftover_cluster_data`): it holds an earlier cluster's etcd and CA. A
+  recorded owner's own data does not block its repeated start.
+- `GetClusterComponentStatus` reports the recorded job (`cluster_job_id`, 0 for none or an
+  unreadable record). `GetKubeconfig` and `CreateK0sJoinToken` with a non-zero `cluster_job_id`
+  are refused (`FailedPrecondition`) unless this node's component belongs to it
+  (`require_cluster_job`); 0 is not checked. A controller counts a member's component as a job
+  cluster's only when the reported id equals the job.
 - `ListK8sNodes` runs `k0s kubectl get nodes -o json` (`LIST_NODES_TIMEOUT`, with a shorter
   `--request-timeout`, under the controller's `LIST_NODES_WAIT`; kubectl is killed on drop) and is refused (`FailedPrecondition`) unless
   this node's tracked component is a controller or single-node one that belongs to the requested
@@ -339,6 +348,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   allocation-only supervisor that acknowledged a `Start`, `start_acknowledged`) is a no-op: no
   binding check, no stop. Connected but unanswered (a supervisor busy launching) is `Unavailable`
   and stops nothing. Unreachable or unintelligible keeps the existing failure paths.
+  `StepdSnapshot::at_gate` is the one definition of the gate's `QueryState` answer, shared by the
+  gate and `awaiting_release`. `StepdLaunchSpec.start_gate_timeout_secs` is `#[serde(default)]`: a
+  supervisor already running, or a spec an older spurd wrote, holds the job for `START_GATE_TIMEOUT`.
 - `InstallK8sKubeconfig` writes `spur_core::k8s_job::kubeconfig_path(job)` under
   `/run`, owned by the job's user. It needs root (a chown to another user), refuses
   symlinked targets, and is refused unless the recorded job matches. The

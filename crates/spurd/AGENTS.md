@@ -109,8 +109,6 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   `docs/knowledge/execution/containers-k0s.md`.
 - Only a root agent advertises `CAP_K8S_JOB_CLUSTER` (`advertises_k8s_job_cluster` in `reporter.rs`):
   k0s needs root, so a non-root node gets the same controller back-off as an agent that predates it.
-- `StepdLaunchSpec.start_gate_timeout_secs` is `#[serde(default)]`: a supervisor already running,
-  or a spec an older spurd wrote, holds the job for `START_GATE_TIMEOUT`.
 
 ## Testing
 
@@ -123,8 +121,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - `list_k8s_nodes_with` and `status_with` take the unit lookup as a closure (and the kubectl run
   for the first); list and status skip adoption while the fence is held, so a test of that holds
   `K0sAgent.fence`.
-  `StepdSnapshot::at_gate` is the one definition of the gate's `QueryState` answer, shared by the
-  gate and `awaiting_release`.
+- Tests point the k0s data directory at a temp dir (`with_k0s_data_dir`); `K0S_DATA_DIR` is
+  never read in a test.
 - A test that can reach `release_stepd_tracking` places the socket at
   `<tmp>/runtime/<session>/runtime.sock` (the state directory is derived from it), sets the
   descriptor's `cgroup_path` under `<tmp>`, calls `with_runtime_state_dir`, and keeps a numbered

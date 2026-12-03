@@ -130,6 +130,8 @@ pub struct ComponentStatus {
     pub state: String,
     pub enabled: bool,
     pub spurd_owned: bool,
+    /// The cluster job the recorded owner is; 0 when no job owns the node's component.
+    pub cluster_job: u32,
 }
 
 /// Inputs the supervisor needs to own a k0s unit.
@@ -726,6 +728,33 @@ impl ClusterJobStore {
     }
 }
 
+async fn dir_is_non_empty(dir: &Path) -> std::io::Result<bool> {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(entries.next_entry().await?.is_some())
+}
+
+fn owned_by_other_refusal(other: u32) -> JobRefused {
+    JobRefused(format!(
+        "this node's k0s component belongs to cluster job {other}"
+    ))
+}
+
+fn foreign_component_refusal(job: u32) -> JobRefused {
+    JobRefused(format!(
+        "this node runs a k0s component that does not belong to cluster job {job}"
+    ))
+}
+
+fn not_this_job_refusal(job: u32) -> JobRefused {
+    JobRefused(format!(
+        "this node's k0s component does not belong to cluster job {job}"
+    ))
+}
+
 fn stopped_refusal(job: u32) -> JobRefused {
     JobRefused(format!(
         "cluster job {job} was already stopped on this node"
@@ -743,12 +772,8 @@ fn start_refusal(
         return Some(stopped_refusal(job));
     }
     match recorded {
-        Some(other) if other != job => Some(JobRefused(format!(
-            "this node's k0s component belongs to cluster job {other}"
-        ))),
-        None if component_running => Some(JobRefused(format!(
-            "this node runs a k0s component that does not belong to cluster job {job}"
-        ))),
+        Some(other) if other != job => Some(owned_by_other_refusal(other)),
+        None if component_running => Some(foreign_component_refusal(job)),
         _ => None,
     }
 }
@@ -761,8 +786,9 @@ enum StopPlan {
 
 /// What a stop for `job` does. `component_present` is a tracked component or a spurd-owned unit
 /// on the host. Job 0 is the legacy stop and always goes ahead. A component with no recorded job
-/// is the `spur k8s up` cluster's, never a job's, so a job's stop leaves it alone.
-fn plan_stop(job: u32, recorded: Option<u32>, component_present: bool) -> StopPlan {
+/// is the `spur k8s up` cluster's, never a job's, so a job's stop leaves it alone. A reset for the
+/// recorded job runs even with nothing present: the record outlives a reset that failed.
+fn plan_stop(job: u32, recorded: Option<u32>, component_present: bool, reset: bool) -> StopPlan {
     if job == 0 {
         return StopPlan::Stop;
     }
@@ -770,11 +796,9 @@ fn plan_stop(job: u32, recorded: Option<u32>, component_present: bool) -> StopPl
         Some(other) if other != job => StopPlan::Refuse(JobRefused(format!(
             "this node's k0s component belongs to cluster job {other}, not job {job}"
         ))),
-        Some(_) if component_present => StopPlan::Stop,
+        Some(_) if component_present || reset => StopPlan::Stop,
         Some(_) => StopPlan::NothingToStop,
-        None if component_present => StopPlan::Refuse(JobRefused(format!(
-            "this node runs a k0s component that does not belong to cluster job {job}"
-        ))),
+        None if component_present => StopPlan::Refuse(foreign_component_refusal(job)),
         None => StopPlan::NothingToStop,
     }
 }
@@ -1241,14 +1265,11 @@ fn control_plane_refusal(role: Option<ClusterRole>) -> Option<JobRefused> {
     }
 }
 
-/// Why a node listing for `job` must not be served, given the job this node's component records.
-fn list_nodes_ownership_refusal(job: u32, recorded: Option<u32>) -> Option<JobRefused> {
+/// Why a request for `job` must not be served, given the job this node's component records. Job 0
+/// matches only a node with no record.
+fn ownership_refusal(job: u32, recorded: Option<u32>) -> Option<JobRefused> {
     let expected = (job != 0).then_some(job);
-    (recorded != expected).then(|| {
-        JobRefused(format!(
-            "this node's k0s component does not belong to cluster job {job}"
-        ))
-    })
+    (recorded != expected).then(|| not_this_job_refusal(job))
 }
 
 /// Parses `kubectl get nodes -o json`. A node counts as Ready only when its `Ready` condition
@@ -1320,6 +1341,8 @@ pub struct K0sAgent {
     job_store: std::sync::RwLock<ClusterJobStore>,
     /// Where each cluster job's kubeconfig directory is installed.
     kubeconfig_root: PathBuf,
+    /// Where k0s keeps etcd, the CA and kubelet state.
+    k0s_data_dir: PathBuf,
     /// Held across a stop's fence write and a start's final check plus unit start, so the two
     /// cannot interleave. Never held across a download or `k0s reset`.
     fence: Mutex<()>,
@@ -1417,12 +1440,6 @@ impl Drop for ClearInFlight {
     }
 }
 
-fn other_job_refusal(other: u32) -> JobRefused {
-    JobRefused(format!(
-        "this node's k0s component belongs to cluster job {other}"
-    ))
-}
-
 impl K0sAgent {
     /// Build from the `[cluster]` config so operators can override the k0s version + install path.
     /// (`ClusterConfig::default()` yields the pinned version + `/usr/local/bin/k0s`.)
@@ -1440,6 +1457,7 @@ impl K0sAgent {
                 DEFAULT_STATE_DIR,
             ))),
             kubeconfig_root: PathBuf::from(spur_core::k8s_job::K8S_JOB_RUN_DIR),
+            k0s_data_dir: PathBuf::from(spur_core::k0s::K0S_DATA_DIR),
             fence: Mutex::new(()),
             start_slot: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1522,6 +1540,12 @@ impl K0sAgent {
     #[cfg(test)]
     fn with_kubeconfig_root(mut self, root: PathBuf) -> Self {
         self.kubeconfig_root = root;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_k0s_data_dir(mut self, dir: PathBuf) -> Self {
+        self.k0s_data_dir = dir;
         self
     }
 
@@ -1708,6 +1732,7 @@ impl K0sAgent {
             );
         }
         if cluster_job_id == 0 {
+            self.refuse_legacy_start_over_job().await?;
             return self
                 .start_admitted(role, join_token, k0s_config, node_ip, 0)
                 .await;
@@ -1724,6 +1749,16 @@ impl K0sAgent {
         .await
     }
 
+    /// A zero-id start would overwrite the job's token and config and replace its tracked component.
+    async fn refuse_legacy_start_over_job(&self) -> anyhow::Result<()> {
+        let _fence = self.fence.lock().await;
+        let recorded = self.jobs().owner().context("read the cluster job record")?;
+        match recorded {
+            Some(job) => Err(owned_by_other_refusal(job).into()),
+            None => Ok(()),
+        }
+    }
+
     /// The start already in flight for `job`, to wait on instead of starting again. A start in
     /// flight for another job refuses like any other owner does.
     fn in_flight_start(&self, job: u32) -> anyhow::Result<Option<StartWatch>> {
@@ -1734,7 +1769,7 @@ impl K0sAgent {
         match slot.as_ref() {
             None => Ok(None),
             Some(flight) if flight.job == job => Ok(Some(flight.watch.clone())),
-            Some(flight) => Err(other_job_refusal(flight.job).into()),
+            Some(flight) => Err(owned_by_other_refusal(flight.job).into()),
         }
     }
 
@@ -1755,7 +1790,7 @@ impl K0sAgent {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match slot.as_ref() {
                 Some(flight) if flight.job == job => flight.watch.clone(),
-                Some(flight) => return Err(other_job_refusal(flight.job).into()),
+                Some(flight) => return Err(owned_by_other_refusal(flight.job).into()),
                 None => {
                     let (tx, watch) = StartWatch::channel();
                     *slot = Some(InFlightStart {
@@ -1903,15 +1938,33 @@ impl K0sAgent {
         if let Some(refusal) = start_refusal(job, stopped, recorded, running) {
             return Err(refusal.into());
         }
+        if recorded.is_none() {
+            self.refuse_leftover_cluster_data().await?;
+        }
         jobs.set_owner(job).context("record the cluster job")
     }
 
-    /// Second check, immediately before the unit starts. It shares the fence with a stop's record
-    /// write, so a start either sees the job stopped, or has started the unit and the stop that
-    /// follows stops it. The owner is written again here: a stop with job id 0 during the download
-    /// may have dropped it, and "no owner" must mean "not this job's" to a stop for this job.
-    /// A refusal because the job was stopped removes the files this start wrote (`written`); any
-    /// other refusal leaves them, since they are the paths another cluster's unit points at.
+    /// No record means no cluster of this agent's is on the node, so data under the k0s data
+    /// directory belongs to an earlier cluster whose etcd and CA the job's control plane would adopt.
+    async fn refuse_leftover_cluster_data(&self) -> anyhow::Result<()> {
+        let dir = &self.k0s_data_dir;
+        let found = dir_is_non_empty(dir)
+            .await
+            .with_context(|| format!("read the k0s data directory {}", dir.display()))?;
+        if !found {
+            return Ok(());
+        }
+        Err(JobRefused(format!(
+            "{} holds cluster data left by an earlier cluster; run `spur k8s down --reset` on \
+             this node (or remove the directory) before starting a cluster job",
+            dir.display()
+        ))
+        .into())
+    }
+
+    /// Second check, immediately before the unit starts, under the fence a stop's record write
+    /// shares. The owner is written again: a zero-id stop during the download may have dropped it.
+    /// Only a refusal because the job was stopped removes the files this start wrote (`written`).
     async fn commit_start<T, F, Fut>(
         &self,
         job: u32,
@@ -1961,6 +2014,21 @@ impl K0sAgent {
             return UnitPresence::None;
         }
         self.live_unit_presence().await
+    }
+
+    /// Refuses a request for cluster job `job` unless this node's component belongs to it. Job 0
+    /// is the `spur k8s up` cluster and is not checked.
+    async fn require_cluster_job(&self, job: u32) -> anyhow::Result<()> {
+        if job == 0 {
+            return Ok(());
+        }
+        self.adopt_untracked_job_unit_for(Some(job), || self.find_running_unit())
+            .await;
+        let recorded = self.jobs().owner().context("read the cluster job record")?;
+        match ownership_refusal(job, recorded) {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
     }
 
     /// The cluster job this node's component belongs to; `None` for a legacy component.
@@ -2014,11 +2082,8 @@ impl K0sAgent {
         self.adopt_untracked_job_unit(Some(job), || self.find_running_unit())
             .await;
         let recorded = self.jobs().owner().context("read the cluster job record")?;
-        if recorded != Some(job) || job == 0 {
-            return Err(JobRefused(format!(
-                "this node's k0s component does not belong to cluster job {job}"
-            ))
-            .into());
+        if job == 0 || recorded != Some(job) {
+            return Err(not_this_job_refusal(job).into());
         }
         let root = self.kubeconfig_root.clone();
         let content = kubeconfig.to_owned();
@@ -2053,8 +2118,13 @@ impl K0sAgent {
     }
 
     pub async fn stop_for_job(&self, reset: bool, job: u32) -> anyhow::Result<()> {
-        self.stop_job_with(job, || self.live_unit_presence(), || self.stop(reset))
-            .await
+        self.stop_job_with(
+            job,
+            reset,
+            || self.live_unit_presence(),
+            || self.stop(reset),
+        )
+        .await
     }
 
     /// A stop with job id 0 on a node with a recorded job is that job's stop: fencing it first
@@ -2097,6 +2167,7 @@ impl K0sAgent {
     async fn stop_job_with<P, PFut, F, Fut>(
         &self,
         job: u32,
+        reset: bool,
         unit_present: P,
         stop: F,
     ) -> anyhow::Result<()>
@@ -2130,7 +2201,7 @@ impl K0sAgent {
             return Err(UnitStateUndetermined.into());
         }
         let present = presence != UnitPresence::None;
-        match plan_stop(job, recorded, present) {
+        match plan_stop(job, recorded, present, reset) {
             StopPlan::Refuse(refusal) => return Err(refusal.into()),
             StopPlan::NothingToStop => {}
             StopPlan::Stop => stop().await?,
@@ -2211,9 +2282,11 @@ impl K0sAgent {
     /// the k0s controller API is reachable; the controller retries on the next reconcile tick.
     pub async fn create_join_token(
         &self,
+        job: u32,
         role: &str,
         expiry_seconds: u64,
     ) -> anyhow::Result<String> {
+        self.require_cluster_job(job).await?;
         let mut cmd = Command::new(&self.k0s_binary);
         cmd.args(["token", "create", "--role", role]);
         if expiry_seconds > 0 {
@@ -2236,7 +2309,12 @@ impl K0sAgent {
 
     /// Read the admin kubeconfig on this (control-plane) node via `k0s kubeconfig admin`. Returns
     /// the YAML. Errors on a non-control-plane node (no local admin credentials).
-    pub async fn admin_kubeconfig(&self) -> anyhow::Result<String> {
+    pub async fn admin_kubeconfig(&self, job: u32) -> anyhow::Result<String> {
+        self.require_cluster_job(job).await?;
+        self.read_admin_kubeconfig().await
+    }
+
+    async fn read_admin_kubeconfig(&self) -> anyhow::Result<String> {
         let out = Command::new(&self.k0s_binary)
             .args(["kubeconfig", "admin"])
             .output()
@@ -2260,10 +2338,12 @@ impl K0sAgent {
     /// RBAC are expected to exist (created by the operator's quota reconciler). Token never logged.
     pub async fn user_kubeconfig(
         &self,
+        job: u32,
         user: &str,
         namespace: &str,
         service_account: &str,
     ) -> anyhow::Result<String> {
+        self.require_cluster_job(job).await?;
         // Fail closed: this is the token-minting boundary. Empty inputs must never reach kubectl,
         // where they could scope a token to an unintended namespace/SA.
         if user.is_empty() || namespace.is_empty() || service_account.is_empty() {
@@ -2316,7 +2396,7 @@ impl K0sAgent {
             anyhow::bail!("k0s kubectl create token returned empty output");
         }
         // Reuse the admin kubeconfig for the cluster CA + server URL.
-        let (ca, server) = parse_cluster_ca_server(&self.admin_kubeconfig().await?)?;
+        let (ca, server) = parse_cluster_ca_server(&self.read_admin_kubeconfig().await?)?;
         info!(user, namespace, service_account, "minted scoped kubeconfig");
         Ok(build_scoped_kubeconfig(
             &ca,
@@ -2425,7 +2505,7 @@ impl K0sAgent {
             return Err(refusal.into());
         }
         let recorded = self.jobs().owner().context("read the cluster job record")?;
-        if let Some(refusal) = list_nodes_ownership_refusal(job, recorded) {
+        if let Some(refusal) = ownership_refusal(job, recorded) {
             return Err(refusal.into());
         }
         parse_k8s_nodes(&run().await?)
@@ -2444,6 +2524,23 @@ impl K0sAgent {
         Fut: std::future::Future<Output = AdoptOutcome>,
     {
         self.adopt_untracked_job_unit_for(None, find).await;
+        let mut status = self.probe_component().await;
+        status.cluster_job = self.recorded_job_or_zero();
+        status
+    }
+
+    /// An unreadable record reads as no job: a controller then counts the component as not its own.
+    fn recorded_job_or_zero(&self) -> u32 {
+        match self.jobs().owner() {
+            Ok(job) => job.unwrap_or(0),
+            Err(e) => {
+                warn!(error = %e, "reporting no cluster job: its record is unreadable");
+                0
+            }
+        }
+    }
+
+    async fn probe_component(&self) -> ComponentStatus {
         if self.host_probes_blocked() {
             return ComponentStatus {
                 state: "inactive".to_string(),
@@ -2458,6 +2555,7 @@ impl K0sAgent {
                 state: sup.component_state().await,
                 enabled: sup.unit_status_is(&["is-enabled"], "enabled").await,
                 spurd_owned: sup.unit_owner().await == UnitOwner::Spurd,
+                ..Default::default()
             };
         }
         // Untracked: report a running k0s unit if there is one (Controller/Single share a unit
@@ -2472,6 +2570,7 @@ impl K0sAgent {
                     state,
                     enabled: probe.unit_status_is(&["is-enabled"], "enabled").await,
                     spurd_owned: probe.unit_owner().await == UnitOwner::Spurd,
+                    ..Default::default()
                 };
             }
         }
@@ -2852,7 +2951,7 @@ mod tests {
             ("u", "spur-acct-x", ""),
         ] {
             let err = agent
-                .user_kubeconfig(user, ns, sa)
+                .user_kubeconfig(0, user, ns, sa)
                 .await
                 .expect_err("empty input must fail closed before minting a token");
             assert!(
@@ -2866,6 +2965,7 @@ mod tests {
         K0sAgent::from_config(&spur_core::config::ClusterConfig::default())
             .with_state_dir(dir.join("state"))
             .with_kubeconfig_root(dir.join("run").join("k8s"))
+            .with_k0s_data_dir(dir.join("k0s-data"))
             .with_host_double(false)
     }
 
@@ -2927,7 +3027,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = job_agent(dir.path());
         agent
-            .stop_job_with(7, || async { UnitPresence::None }, || async { Ok(()) })
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
             .await
             .expect("nothing is running, so the stop converges");
 
@@ -2982,6 +3087,7 @@ mod tests {
         let err = agent
             .stop_job_with(
                 8,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     stopped_anything.store(true, Ordering::SeqCst);
@@ -3009,6 +3115,7 @@ mod tests {
         let failing = agent
             .stop_job_with(
                 0,
+                false,
                 || async { UnitPresence::None },
                 || async { Err(anyhow::anyhow!("systemctl said no")) },
             )
@@ -3021,6 +3128,7 @@ mod tests {
         agent
             .stop_job_with(
                 0,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     stopped_anything.store(true, Ordering::SeqCst);
@@ -3055,6 +3163,7 @@ mod tests {
         agent
             .stop_job_with(
                 5,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     stopped_anything.store(true, Ordering::SeqCst);
@@ -3082,6 +3191,7 @@ mod tests {
         let failed = agent
             .stop_job_with(
                 7,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     assert!(jobs.is_stopped(7).unwrap(), "recorded before the stop runs");
@@ -3102,6 +3212,7 @@ mod tests {
         agent
             .stop_job_with(
                 7,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     assert!(jobs.is_stopped(7).unwrap());
@@ -3123,7 +3234,12 @@ mod tests {
         agent.admit_start(7).await.unwrap();
         // The controller stops the cluster and frees the node.
         agent
-            .stop_job_with(7, || async { UnitPresence::None }, || async { Ok(()) })
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
             .await
             .unwrap();
         // The late start reaches its second check, immediately before the unit would start.
@@ -3156,6 +3272,7 @@ mod tests {
         other
             .stop_job_with(
                 8,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     stopped.store(true, Ordering::SeqCst);
@@ -3295,40 +3412,40 @@ mod tests {
 
     #[test]
     fn plan_stop_with_no_owner_and_job_zero_stops_as_before() {
-        assert_eq!(plan_name(plan_stop(0, None, true)), "stop");
-        assert_eq!(plan_name(plan_stop(0, None, false)), "stop");
+        assert_eq!(plan_name(plan_stop(0, None, true, false)), "stop");
+        assert_eq!(plan_name(plan_stop(0, None, false, false)), "stop");
     }
 
     #[test]
     fn plan_stop_refuses_a_job_when_an_ownerless_component_is_present() {
-        assert_eq!(plan_name(plan_stop(5, None, true)), "refuse");
+        assert_eq!(plan_name(plan_stop(5, None, true, false)), "refuse");
     }
 
     #[test]
     fn plan_stop_with_no_owner_and_no_component_has_nothing_to_stop() {
-        assert_eq!(plan_name(plan_stop(5, None, false)), "nothing");
+        assert_eq!(plan_name(plan_stop(5, None, false, false)), "nothing");
     }
 
     #[test]
     fn plan_stop_with_the_owner_and_job_zero_stops() {
-        assert_eq!(plan_name(plan_stop(0, Some(5), true)), "stop");
-        assert_eq!(plan_name(plan_stop(0, Some(5), false)), "stop");
+        assert_eq!(plan_name(plan_stop(0, Some(5), true, false)), "stop");
+        assert_eq!(plan_name(plan_stop(0, Some(5), false, false)), "stop");
     }
 
     #[test]
     fn plan_stop_stops_the_owners_present_component() {
-        assert_eq!(plan_name(plan_stop(5, Some(5), true)), "stop");
+        assert_eq!(plan_name(plan_stop(5, Some(5), true, false)), "stop");
     }
 
     #[test]
     fn plan_stop_for_the_owner_with_no_component_has_nothing_to_stop() {
-        assert_eq!(plan_name(plan_stop(5, Some(5), false)), "nothing");
+        assert_eq!(plan_name(plan_stop(5, Some(5), false, false)), "nothing");
     }
 
     #[test]
     fn plan_stop_refuses_a_job_that_is_not_the_owner() {
-        assert_eq!(plan_name(plan_stop(5, Some(6), true)), "refuse");
-        assert_eq!(plan_name(plan_stop(5, Some(6), false)), "refuse");
+        assert_eq!(plan_name(plan_stop(5, Some(6), true, false)), "refuse");
+        assert_eq!(plan_name(plan_stop(5, Some(6), false, false)), "refuse");
     }
 
     fn observation(
@@ -3409,6 +3526,7 @@ mod tests {
         agent
             .stop_job_with(
                 7,
+                false,
                 || async { unit_presence(UnitOwner::Spurd, true, "active") },
                 || async {
                     stops.fetch_add(1, Ordering::SeqCst);
@@ -3421,6 +3539,7 @@ mod tests {
             agent
                 .stop_job_with(
                     7,
+                    false,
                     || async { unit_presence(UnitOwner::Spurd, false, "inactive") },
                     || async {
                         stops.fetch_add(1, Ordering::SeqCst);
@@ -3437,6 +3556,7 @@ mod tests {
         fresh
             .stop_job_with(
                 9,
+                false,
                 || async { unit_presence(UnitOwner::Spurd, false, "inactive") },
                 || async { Ok(()) },
             )
@@ -3524,6 +3644,7 @@ mod tests {
         agent
             .stop_job_with(
                 7,
+                false,
                 || async { UnitPresence::Live },
                 || async {
                     stopped.store(true, Ordering::SeqCst);
@@ -3549,6 +3670,7 @@ mod tests {
         agent
             .stop_job_with(
                 7,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     stopped.store(true, Ordering::SeqCst);
@@ -3576,6 +3698,7 @@ mod tests {
             let err = agent
                 .stop_job_with(
                     7,
+                    false,
                     || async { UnitPresence::Live },
                     || async {
                         stopped.store(true, Ordering::SeqCst);
@@ -3660,7 +3783,12 @@ mod tests {
 
         agent.admit_start(7).await.unwrap();
         agent
-            .stop_job_with(7, || async { UnitPresence::None }, || async { Ok(()) })
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
             .await
             .unwrap();
         let err = agent
@@ -3734,7 +3862,12 @@ mod tests {
         assert_eq!(ran.unwrap(), 1, "a zero-id start does not read the file");
 
         let err = agent
-            .stop_job_with(8, || async { UnitPresence::None }, || async { Ok(()) })
+            .stop_job_with(
+                8,
+                false,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
             .await
             .expect_err("a stop fails closed too; the file is repaired by hand");
         assert!(!was_refused(&err));
@@ -3746,7 +3879,12 @@ mod tests {
 
         std::fs::write(&file, [0xff, 0xfe, b'\n']).unwrap();
         let err = agent
-            .stop_job_with(8, || async { UnitPresence::None }, || async { Ok(()) })
+            .stop_job_with(
+                8,
+                false,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
             .await
             .expect_err("a file that is not UTF-8 is just as unreadable");
         assert!(
@@ -3820,6 +3958,7 @@ mod tests {
         agent
             .stop_job_with(
                 0,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     assert!(jobs.is_stopped(7).unwrap(), "fenced before the stop runs");
@@ -3839,6 +3978,7 @@ mod tests {
         legacy
             .stop_job_with(
                 0,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     assert!(jobs.stopped().unwrap().is_empty(), "nothing to fence");
@@ -3863,7 +4003,12 @@ mod tests {
         let err = agent.admit_start(8).await.expect_err("fails closed");
         assert!(!was_refused(&err) && names_file(&err), "{err:#}");
         let err = agent
-            .stop_job_with(8, || async { UnitPresence::None }, || async { Ok(()) })
+            .stop_job_with(
+                8,
+                false,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
             .await
             .expect_err("fails closed");
         assert!(!was_refused(&err) && names_file(&err), "{err:#}");
@@ -3872,6 +4017,7 @@ mod tests {
         agent
             .stop_job_with(
                 0,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     stopped.store(true, Ordering::SeqCst);
@@ -3898,7 +4044,12 @@ mod tests {
         std::fs::write(&blocker, "x").unwrap();
 
         let err = agent
-            .stop_job_with(7, || async { UnitPresence::Live }, || async { Ok(()) })
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
             .await
             .expect_err("the job's state could not be released");
         assert!(!was_refused(&err));
@@ -3910,7 +4061,12 @@ mod tests {
 
         std::fs::remove_file(&blocker).unwrap();
         agent
-            .stop_job_with(7, || async { UnitPresence::None }, || async { Ok(()) })
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
             .await
             .expect("the retry converges");
         assert_eq!(agent.cluster_job().await.unwrap(), None);
@@ -3927,6 +4083,7 @@ mod tests {
         agent
             .stop_job_with(
                 0,
+                false,
                 || async { UnitPresence::None },
                 || async {
                     agent.admit_start(7).await.unwrap();
@@ -3989,6 +4146,7 @@ mod tests {
         let err = agent
             .stop_job_with(
                 7,
+                false,
                 || async { UnitPresence::Undetermined },
                 || async {
                     stopped.store(true, Ordering::SeqCst);
@@ -4009,6 +4167,7 @@ mod tests {
         other
             .stop_job_with(
                 8,
+                false,
                 || async { UnitPresence::Undetermined },
                 || async {
                     stopped.store(true, Ordering::SeqCst);
@@ -4321,6 +4480,211 @@ mod tests {
         agent.status_with(live_unit).await;
         assert!(agent.active.lock().await.is_some());
         assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_failed_reset_is_retried_on_the_next_stop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+
+        let failed = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async {
+                    agent.active.lock().await.take();
+                    anyhow::bail!("k0s reset failed")
+                },
+            )
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+
+        let reset_again = AtomicBool::new(false);
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async {
+                    reset_again.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reset_again.load(Ordering::SeqCst), "the reset ran again");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_reset_and_nothing_present_still_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+
+        let stopped_anything = AtomicBool::new(false);
+        agent
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::None },
+                || async {
+                    stopped_anything.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!stopped_anything.load(Ordering::SeqCst));
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_recorded_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        assert_eq!(agent.status_with(live_unit).await.cluster_job, 0);
+
+        agent.admit_start(7).await.unwrap();
+        assert_eq!(agent.status_with(live_unit).await.cluster_job, 7);
+    }
+
+    #[tokio::test]
+    async fn kubeconfig_for_another_job_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        for owner in [None, Some(7)] {
+            if let Some(job) = owner {
+                agent.admit_start(job).await.unwrap();
+            }
+            let err = agent
+                .admin_kubeconfig(8)
+                .await
+                .expect_err("job 8 does not own this node");
+            assert!(was_refused(&err), "{err:#}");
+            assert!(err.to_string().contains("job 8"), "{err:#}");
+            let err = agent
+                .user_kubeconfig(8, "u", "n", "sa")
+                .await
+                .expect_err("job 8 does not own this node");
+            assert!(was_refused(&err), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn join_token_for_another_job_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        let err = agent
+            .create_join_token(8, "worker", 0)
+            .await
+            .expect_err("job 8 does not own this node");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(err.to_string().contains("job 8"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn the_job_check_passes_for_the_owner_and_for_job_zero() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.require_cluster_job(0).await.unwrap();
+
+        agent.admit_start(7).await.unwrap();
+        agent.require_cluster_job(7).await.unwrap();
+        agent.require_cluster_job(0).await.unwrap();
+        assert!(agent.require_cluster_job(8).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_zero_id_start_is_refused_while_a_job_owns_the_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = job_agent(dir.path());
+        agent.set_enabled(true);
+        let agent = Arc::new(agent);
+        agent.admit_start(7).await.unwrap();
+
+        let err = agent
+            .start(ClusterRole::Single, None, None, None, 0)
+            .await
+            .expect_err("job 7 owns the node");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(err.to_string().contains("job 7"), "{err:#}");
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_zero_id_start_with_no_owner_goes_ahead_as_before() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = job_agent(dir.path());
+        agent.set_enabled(true);
+        let err = Arc::new(agent)
+            .start(ClusterRole::Single, None, None, None, 0)
+            .await
+            .expect_err("the host double stops the start itself");
+        assert!(!was_refused(&err), "{err:#}");
+        assert!(err.to_string().contains("test double"), "{err:#}");
+    }
+
+    fn leave_cluster_data(dir: &Path) {
+        let data = dir.join("k0s-data");
+        std::fs::create_dir_all(data.join("etcd")).unwrap();
+        std::fs::write(data.join("pki-ca.crt"), "ca").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_start_is_refused_on_a_node_with_leftover_cluster_data() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        leave_cluster_data(dir.path());
+
+        let err = agent.admit_start(7).await.expect_err("leftover data");
+        assert!(was_refused(&err), "{err:#}");
+        let text = err.to_string();
+        assert!(
+            text.contains(&dir.path().join("k0s-data").display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("spur k8s down --reset"), "{text}");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_missing_data_dir_is_fine() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.expect("no data directory");
+
+        let other = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(other.path());
+        std::fs::create_dir_all(other.path().join("k0s-data")).unwrap();
+        agent.admit_start(7).await.expect("an empty data directory");
+    }
+
+    #[tokio::test]
+    async fn the_recorded_jobs_own_data_does_not_block_its_repeated_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        leave_cluster_data(dir.path());
+        agent.admit_start(7).await.expect("job 7's own data");
+    }
+
+    #[test]
+    fn plan_stop_with_reset_runs_for_the_owner_even_with_no_component() {
+        assert_eq!(plan_name(plan_stop(5, Some(5), false, true)), "stop");
+        assert_eq!(plan_name(plan_stop(5, Some(5), true, true)), "stop");
+    }
+
+    #[test]
+    fn plan_stop_with_reset_still_leaves_an_ownerless_node_alone() {
+        assert_eq!(plan_name(plan_stop(5, None, false, true)), "nothing");
+        assert_eq!(plan_name(plan_stop(5, None, true, true)), "refuse");
+        assert_eq!(plan_name(plan_stop(5, Some(6), false, true)), "refuse");
     }
 
     #[tokio::test]

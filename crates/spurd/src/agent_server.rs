@@ -11247,7 +11247,7 @@ impl SlurmAgent for AgentService {
             enabled: status.enabled,
             spurd_owned: status.spurd_owned,
             kubernetes_node_name,
-            cluster_job_id: 0,
+            cluster_job_id: status.cluster_job,
         }))
     }
 
@@ -11284,10 +11284,13 @@ impl SlurmAgent for AgentService {
         let req = request.into_inner();
         match self
             .k0s
-            .create_join_token(&req.role, req.expiry_seconds)
+            .create_join_token(req.cluster_job_id, &req.role, req.expiry_seconds)
             .await
         {
             Ok(join_token) => Ok(Response::new(CreateK0sJoinTokenResponse { join_token })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e) => Err(Status::internal(format!("k0s token create failed: {e}"))),
         }
     }
@@ -11368,14 +11371,22 @@ impl SlurmAgent for AgentService {
         // `is_k0s_admin` + `allow_admin_kubeconfig`; requiring the controller here keeps that from
         // being sidestepped by dialing the agent directly.
         let result = if req.user.is_empty() {
-            self.k0s.admin_kubeconfig().await
+            self.k0s.admin_kubeconfig(req.cluster_job_id).await
         } else {
             self.k0s
-                .user_kubeconfig(&req.user, &req.namespace, &req.service_account)
+                .user_kubeconfig(
+                    req.cluster_job_id,
+                    &req.user,
+                    &req.namespace,
+                    &req.service_account,
+                )
                 .await
         };
         match result {
             Ok(kubeconfig) => Ok(Response::new(GetKubeconfigResponse { kubeconfig })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e) => Err(Status::internal(format!("get kubeconfig failed: {e}"))),
         }
     }
