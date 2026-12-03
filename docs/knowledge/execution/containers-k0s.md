@@ -222,10 +222,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
     (`next_job_cluster`).
   - Both `SPUR_K8S_API` and the kubeconfig `server:` use `node_api_host`.
-  - Every controller must be started with the same `[cluster] enabled` value. After a failover to
-    one started with it off, cluster-job submits are refused, a pending cluster job is cancelled
-    at start, and a running one is neither released nor torn down there. The gate keys on boot,
-    not the live config; see the feature-gate invariant in `crates/spurctld/AGENTS.md`.
+  - Every controller must be started with the same `[cluster] enabled` value; the
+    feature-gate invariant in `crates/spurctld/AGENTS.md` covers what a controller started
+    with it off does.
   The script's hold itself: `docs/knowledge/execution/job-execution.md` section 3.
 - **Upgrade every controller before the first cluster job runs.** A controller
   from before job clusters cannot deserialize `K8sJobClusterSet` or
