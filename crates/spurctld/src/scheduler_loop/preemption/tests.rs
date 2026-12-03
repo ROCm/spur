@@ -690,8 +690,7 @@ fn a_running_cluster_job_can_be_preempted_like_any_job() {
 
 #[test]
 fn a_node_held_by_a_cluster_that_is_not_a_victim_stays_unavailable() {
-    let mut f = cluster_job_fixture(Some(8));
-    f.nodes[0].k0s_cluster_job = Some(8);
+    let f = cluster_job_fixture(Some(8));
     assert_eq!(selected(&f, &request(1, 0)), None);
     let mut protected = cluster_job_fixture(Some(7));
     protected.eligible.clear();

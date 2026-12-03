@@ -32,7 +32,9 @@ use crate::raft::RaftHandle;
 use crate::victim_order::{victim_facts, RankKey, VictimOrder};
 
 mod preemption;
-use preemption::{satisfiable_victim_set, Snapshot as PreemptionSnapshot, VictimPool};
+use preemption::{
+    awaits_cluster_teardown, satisfiable_victim_set, Snapshot as PreemptionSnapshot, VictimPool,
+};
 use spur_sched::immediate::SearchBudget;
 
 /// Upper bound on a single CancelJob RPC (connect + call) when the caller
@@ -1807,14 +1809,13 @@ async fn try_preempt_with_handoffs<'j>(
                 break;
             }
         }
-        for gone in &snapshot.tearing_down {
-            if gone.preempted_by != Some(pending.job_id) {
-                continue;
-            }
-            if prepared.scope().overlaps(gone, budget)? {
-                waiting_on_release = true;
-                break;
-            }
+        if !waiting_on_release {
+            waiting_on_release = awaits_cluster_teardown(
+                &snapshot.tearing_down,
+                pending.job_id,
+                |_| Some(prepared.scope()),
+                budget,
+            )?;
         }
         if waiting_on_release {
             continue;
@@ -2468,6 +2469,15 @@ pub(crate) async fn reclaim_for_unplaced(
 
     for reclaimer in unplaced {
         if !fits(reclaimer) {
+            continue;
+        }
+        let tearing = awaits_cluster_teardown(
+            &snapshot.tearing_down,
+            reclaimer.job_id,
+            |b| spur_sched::immediate::PlacementScope::new(reclaimer, &snapshot.nodes, b),
+            budget,
+        );
+        if tearing != Some(false) {
             continue;
         }
         // An opportunistic reclaimer displaces only opportunistic work strictly
@@ -12675,24 +12685,22 @@ pub(crate) mod tests {
                 });
             }
 
-            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-            async fn a_preemptor_waits_for_a_preempted_clusters_teardown_instead_of_evicting_another_job(
-            ) {
-                let mut config = preempting_config("cancel");
-                config.cluster.enabled = true;
-                let dir = TempDir::new().unwrap();
-                let cm = test_cluster_with_config(&dir, config).await;
+            /// A preempted cluster job on n1 whose node still holds its role, an ordinary job on
+            /// n2 that either path could evict instead, and the job the cluster was evicted for.
+            async fn preempted_cluster_awaiting_teardown(
+                cm: &Arc<ClusterManager>,
+            ) -> (spur_core::job::JobId, Job, Job) {
                 let (addr, _cancels, _signals) = spawn_mock_agent_recording_requests().await;
-                register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
-                register_node_with_capabilities(&cm, "n2", addr, cluster_capable());
-                insert_qos_pair(&cm, 0);
+                register_node_with_capabilities(cm, "n1", addr, cluster_capable());
+                register_node_with_capabilities(cm, "n2", addr, cluster_capable());
+                insert_qos_pair(cm, 0);
                 let mut cluster_spec = cluster_job_spec("train", "testuser");
                 cluster_spec.qos = Some("low".into());
-                let cluster_job = submit_and_wait(&cm, cluster_spec);
-                start_on(&cm, cluster_job, "n1");
-                claim_node_for_cluster_job(&cm, cluster_job, "n1");
-                let bystander = run_victim(&cm, "bystander", "n2", None);
-                let hunter = submit_preemptor(&cm);
+                let cluster_job = submit_and_wait(cm, cluster_spec);
+                start_on(cm, cluster_job, "n1");
+                claim_node_for_cluster_job(cm, cluster_job, "n1");
+                let bystander = run_victim(cm, "bystander", "n2", None);
+                let hunter = submit_preemptor(cm);
 
                 let attempt = cm.get_job(cluster_job).unwrap().run_attempt;
                 cm.preempt_job_for_observation(
@@ -12708,12 +12716,111 @@ pub(crate) mod tests {
                     .expect("release the cluster job's node");
                 assert!(!cm.get_job(cluster_job).unwrap().holds_allocation());
                 assert!(cm.get_node("n1").unwrap().is_k0s_reserved());
+                (cluster_job, bystander, hunter)
+            }
+
+            fn mark_down(cm: &ClusterManager, node: &str) {
+                cm.apply_operation(&spur_core::wal::WalOperation::NodeStateChange {
+                    name: node.into(),
+                    old_state: NodeState::Idle,
+                    new_state: NodeState::Down,
+                    reason: Some("heartbeat timeout".into()),
+                    admin_locked: false,
+                    reason_uid: None,
+                    reason_time: None,
+                    at: None,
+                });
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_preemptor_waits_for_a_preempted_clusters_teardown_instead_of_evicting_another_job(
+            ) {
+                let mut config = preempting_config("cancel");
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (_, bystander, hunter) = preempted_cluster_awaiting_teardown(&cm).await;
 
                 preempt_for(&cm, &hunter).await;
 
                 let bystander = cm.get_job(bystander.job_id).unwrap();
                 assert_eq!(bystander.state, JobState::Running);
                 assert_eq!(bystander.preempted_by, None);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_down_node_of_a_preempted_cluster_does_not_hold_the_preemptor_back() {
+                let mut config = preempting_config("cancel");
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (_, bystander, hunter) = preempted_cluster_awaiting_teardown(&cm).await;
+                mark_down(&cm, "n1");
+                assert!(cm.get_node("n1").unwrap().is_k0s_reserved());
+
+                preempt_for(&cm, &hunter).await;
+
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_ne!(bystander.state, JobState::Running);
+                assert_eq!(bystander.preempted_by, Some(hunter.job_id));
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_reclaimer_waits_for_a_reclaimed_clusters_teardown_instead_of_evicting_another_job(
+            ) {
+                let mut config = preempting_config("cancel");
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (_, bystander, hunter) = preempted_cluster_awaiting_teardown(&cm).await;
+                cm.qos_cache().insert(Qos {
+                    name: "low".into(),
+                    priority: 1,
+                    idle_fill_preemptable: true,
+                    ..Default::default()
+                });
+
+                let (freed, freed_for) = reclaim_once(&cm, &hunter).await;
+
+                assert!(freed.is_empty());
+                assert_eq!(freed_for, None);
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_eq!(bystander.state, JobState::Running);
+            }
+
+            async fn reclaim_once(
+                cm: &Arc<ClusterManager>,
+                reclaimer: &Job,
+            ) -> (Vec<String>, Option<spur_core::job::JobId>) {
+                let nodes = cm.get_nodes();
+                let partitions = cm.get_partitions();
+                let reservations = cm.get_reservations();
+                let busy_until = HashMap::new();
+                let partition_node_usage = PartitionNodeUsage::new();
+                let state = ClusterState {
+                    nodes: &nodes,
+                    partitions: &partitions,
+                    reservations: &reservations,
+                    topology: None,
+                    fabric: None,
+                    busy_until: &busy_until,
+                    preemption_handoffs: &HashMap::new(),
+                    partition_node_usage: &partition_node_usage,
+                    script_placement_default: Default::default(),
+                };
+                let mut sched = cm.config().scheduler.clone();
+                sched.idle_fill_exempt_secs = 0;
+                reclaim_for_unplaced(
+                    cm,
+                    &[reclaimer],
+                    &HashSet::new(),
+                    &state,
+                    &sched,
+                    &[],
+                    &mut SearchBudget::default(),
+                    |_| true,
+                )
+                .await
             }
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

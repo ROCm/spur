@@ -222,9 +222,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   commands that do nothing for it.
 - **`k8s_job_lifecycle` ties a job cluster to its job, level-triggered.** `next_step` decides
   from replicated job and record state only, so a new leader resumes anywhere.
-  - A `Suspended` job keeps its cluster. Suspend-mode preemption of a cluster job is converted
-    to a cancel (`preemption_mode_for`), since k0s runs outside the job and a suspend would stop
-    nothing.
+  - A `Suspended` job keeps its cluster. A requeue-mode preemption of a cluster job becomes a
+    cancel (`preemption_mode_for`). The scheduler never selects a suspend-mode victim (the same
+    skip as any job), so a cluster job under suspend-mode preemption keeps running; the
+    `Suspend` arm of `preemption_mode_for` is a backstop for direct callers.
   - A record whose job is not alive is set `Down` once; the reconcile loop finishes the teardown.
     A running job whose record is `Down` is failed.
   - The script is released only after every member has joined (`launch_gate`, timeout counted from

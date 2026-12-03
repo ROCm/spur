@@ -361,7 +361,12 @@ fn preferred_victims(
 /// confirmed; the preemptor that caused it must wait that out instead of evicting someone else.
 fn tearing_down_clusters(jobs: &HashMap<JobId, Job>, nodes: &HashMap<String, Node>) -> Vec<Job> {
     let mut claimed: HashMap<JobId, Vec<String>> = HashMap::new();
-    for node in nodes.values().filter(|n| n.k0s_role.is_some()) {
+    // A node that is not up for work cannot confirm its stop and would not be usable after the
+    // teardown, so it never holds a preemptor back; an up node whose stop keeps failing does.
+    for node in nodes
+        .values()
+        .filter(|n| n.k0s_role.is_some() && n.is_up_for_work())
+    {
         if let Some(owner) = node.k0s_cluster_job {
             claimed.entry(owner).or_default().push(node.name.clone());
         }
@@ -380,6 +385,32 @@ fn tearing_down_clusters(jobs: &HashMap<JobId, Job>, nodes: &HashMap<String, Nod
         gone.push(copy);
     }
     gone
+}
+
+/// Whether a cluster job this preemptor or reclaimer evicted is still being torn down on nodes it
+/// could use. `scope` is built only when such a job exists. `None` means the search budget ran out.
+pub(super) fn awaits_cluster_teardown<
+    S: std::borrow::Borrow<spur_sched::immediate::PlacementScope>,
+>(
+    tearing_down: &[Job],
+    preemptor: JobId,
+    scope: impl FnOnce(&mut SearchBudget) -> Option<S>,
+    budget: &mut SearchBudget,
+) -> Option<bool> {
+    let mut waiting = tearing_down
+        .iter()
+        .filter(|gone| gone.preempted_by == Some(preemptor))
+        .peekable();
+    if waiting.peek().is_none() {
+        return Some(false);
+    }
+    let scope = scope(budget)?;
+    for gone in waiting {
+        if scope.borrow().overlaps(gone, budget)? {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[derive(Debug, PartialEq, Eq)]

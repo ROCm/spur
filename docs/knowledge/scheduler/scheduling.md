@@ -113,8 +113,11 @@ charge.
 **k0s-claimed nodes:** a node claimed by a cluster job (`Node.k0s_cluster_job`) counts as free in a
 victim trial only when that job is in the trial set (`PlacementProjection::release_k0s_role`);
 legacy-cluster nodes and other jobs' clusters stay unavailable, and real placement is unchanged.
-After the victim ends, the preemptor waits while the cluster still claims the nodes
-(`Snapshot::tearing_down`) so it does not evict a second job.
+After the victim ends, a preemptor or an idle-fill reclaimer waits while the cluster still claims
+nodes it could use (`awaits_cluster_teardown`, over `Snapshot::tearing_down`) so it does not evict
+a second job. Only nodes that are up for work count: a down or unresponsive node cannot confirm its
+stop and would not be usable afterwards, while an up node whose stop keeps failing still makes the
+waiter wait, because it is expected back.
 
 **Charges:** protected, reserved-pending, suspended, completing, grace-period, and same-cycle
 allocations stay charged. Unaccounted occupancy is retained; missing or inconsistent slices grant
