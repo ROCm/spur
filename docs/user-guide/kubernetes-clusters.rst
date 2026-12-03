@@ -110,6 +110,11 @@ timeout (10 minutes by default; the administrator sets
 names the provisioning and the nodes that did not join. ``scontrol show job``
 prints it as ``Reason=``.
 
+Your script runs once, on the first node of the job, which is the cluster's first
+control-plane node. The other nodes hold their share of the allocation while the
+cluster runs. To run the script on every node instead, submit with
+``--script-placement all-nodes``.
+
 Your script's environment
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

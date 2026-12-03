@@ -209,7 +209,9 @@ carries it as `script_placement` (empty from older controllers).
 2. Otherwise `JobSpec.script_placement`, else `[controller] script_placement`
    (default `auto`). `auto` is a text scan: `BatchHost` when the script itself
    calls `srun`, `mpirun`, or `mpiexec`. srun and salloc jobs always use the
-   scan, as do SpurJobs, whose missing script scans as `AllNodes`.
+   scan, as do SpurJobs, whose missing script scans as `AllNodes`. A cluster job
+   (`JobSpec.k8s`) with no requested placement and a configured default of `auto`
+   resolves to `BatchHost` (`requested_placement`), so its script runs once.
 
 On `BatchHost`, every node but the one at `task_offset` 0 runs
 `batch_companion_hold_script` with stdio on `/dev/null`, holding its slice for
