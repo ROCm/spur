@@ -20,6 +20,7 @@ from cluster import (
     wait_job_state,
     wait_node_gone,
     wait_sacct_row,
+    wait_until,
 )
 
 
@@ -1350,7 +1351,12 @@ class TestQosMaxWallReapplied(_UnboundedPartition):
         # A restarted controller rebuilds jobs from the replicated log, as a new
         # leader does, so the override survives only if it went through the log.
         c.restart_controller()
-        c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"])
+        wait_until(
+            lambda: c.sacctmgr(["modify", "qos", "name=wallcap", "set", "maxwall=1"]) or True,
+            60,
+            desc="accounting back after the restart",
+            tolerate=(RuntimeError,),
+        )
 
         assert _wait_limit(c, follows, "1:00") == "1:00", "the control job never followed the MaxWall"
         _assert_limit_holds(c, by_hand, "3:00:00", secs=20)
@@ -1487,15 +1493,20 @@ class TestOwnerLimitReappliedAcrossTheSwitch:
 
         c.config_overrides["scheduler"]["reapply_max_wall"] = True
         c._write_config()
-        print(c.scontrol("reconfigure"))
+        c.scontrol("reconfigure")
         owner = c.nodes[0].user
-        print(c.cli_as_user(
+        as_owner = {"SPUR_AUTH_TOKEN": _audit_token(c, owner)}
+        c.cli_as_user(
             owner,
             ["scontrol", "update", f"JobId={job_id}", "TimeLimit=03:00:00"],
-            extra_env={"SPUR_AUTH_TOKEN": _audit_token(c, owner)},
+            extra_env=as_owner,
             check=True,
-        ))
+        )
         assert _wait_limit(c, job_id, "3:00:00") == "3:00:00"
+        refused = c.cli_as_user(
+            owner, ["scontrol", "update", f"JobId={job_id}", "TimeLimit=05:00:00"], extra_env=as_owner
+        )
+        assert "only an operator can raise" in refused, f"the update did not run as the owner: {refused!r}"
 
         # A restarted controller rebuilds jobs from the replicated log, as a new
         # leader does, and so holds the unlogged four hours no more.
