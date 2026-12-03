@@ -4755,6 +4755,16 @@ struct RootfsEpoch {
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
+struct RootfsEpochGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RootfsEpochGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Default)]
 struct RootfsReclaimer {
     epoch: Arc<std::sync::Mutex<Option<RootfsEpoch>>>,
@@ -4762,15 +4772,17 @@ struct RootfsReclaimer {
 }
 
 impl RootfsReclaimer {
-    fn configure(&self, paths: crate::startup_spool::ActivityPaths) {
+    fn configure(&self, paths: crate::startup_spool::ActivityPaths) -> RootfsEpochGuard {
         let mut epoch = self.epoch.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(old) = epoch.as_ref() {
             old.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         *epoch = Some(RootfsEpoch {
             paths: Arc::new(paths),
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop: stop.clone(),
         });
+        RootfsEpochGuard { stop }
     }
 
     fn current(&self) -> Option<RootfsEpoch> {
@@ -4781,11 +4793,13 @@ impl RootfsReclaimer {
     }
 
     fn schedule(&self) {
-        let Some(epoch) = self.current() else {
-            return;
-        };
+        drop(self.spawn_cleanup());
+    }
+
+    fn spawn_cleanup(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let epoch = self.current()?;
         let serial = self.serial.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let _serial = serial.lock().await;
             if epoch.stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
@@ -4800,12 +4814,13 @@ impl RootfsReclaimer {
                 }
                 Err(error) => warn!(%error, "retired rootfs discovery failed"),
             }
-        });
+        }))
     }
 }
 
 /// Background deletion of orphan container rootfs dirs, started after the agent serves.
 pub struct RootfsCleanup {
+    epoch: RootfsEpochGuard,
     reclaimer: RootfsReclaimer,
     pending: Vec<crate::startup_spool::PendingRootfs>,
 }
@@ -4813,11 +4828,7 @@ pub struct RootfsCleanup {
 impl RootfsCleanup {
     /// Starts the deletions; dropping the returned handle stops them, mid-walk included.
     pub fn spawn(self) -> RootfsCleanupHandle {
-        let stop = self
-            .reclaimer
-            .current()
-            .map(|epoch| epoch.stop)
-            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let stop = self.epoch.stop.clone();
         let serial = self.reclaimer.serial.clone();
         let task_stop = stop.clone();
         let task = tokio::spawn(async move {
@@ -4827,7 +4838,7 @@ impl RootfsCleanup {
         #[cfg(not(test))]
         drop(task);
         RootfsCleanupHandle {
-            stop,
+            _epoch: self.epoch,
             #[cfg(test)]
             task,
         }
@@ -4836,15 +4847,9 @@ impl RootfsCleanup {
 
 /// Keeps the background deletion bounded by the agent's lifetime, however `main` exits.
 pub struct RootfsCleanupHandle {
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    _epoch: RootfsEpochGuard,
     #[cfg(test)]
     task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for RootfsCleanupHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 pub(crate) struct SpoolOwnership {
@@ -5464,8 +5469,8 @@ impl AgentService {
 
     /// Runs the startup pass; container rootfs dirs it queued are deleted by [`RootfsCleanup::spawn`].
     pub async fn cleanup_startup_job_spools(&self) -> RootfsCleanup {
-        let summary = self
-            .cleanup_startup_job_spools_with_inventory(crate::startup_spool::ActivityPaths {
+        let (summary, epoch) = self
+            .prepare_startup_spool_cleanup(crate::startup_spool::ActivityPaths {
                 proc_root: "/proc".into(),
                 cgroup_root: executor::CGROUP_ROOT.into(),
                 runtime_root: crate::stepd::StepdStore::new(&self.stepd_state_dir)
@@ -5480,17 +5485,27 @@ impl AgentService {
             })
             .await;
         RootfsCleanup {
+            epoch,
             reclaimer: self.rootfs_reclaimer.clone(),
             pending: summary.pending_rootfs,
         }
     }
 
+    async fn prepare_startup_spool_cleanup(
+        &self,
+        paths: crate::startup_spool::ActivityPaths,
+    ) -> (crate::startup_spool::CleanupSummary, RootfsEpochGuard) {
+        let epoch = self.rootfs_reclaimer.configure(paths.clone());
+        let summary = crate::startup_spool::run(self, self.job_spool_roots.clone(), paths).await;
+        (summary, epoch)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn cleanup_startup_job_spools_with_inventory(
         &self,
         paths: crate::startup_spool::ActivityPaths,
     ) -> crate::startup_spool::CleanupSummary {
-        self.rootfs_reclaimer.configure(paths.clone());
-        crate::startup_spool::run(self, self.job_spool_roots.clone(), paths).await
+        self.prepare_startup_spool_cleanup(paths).await.0
     }
 
     /// What decides whether a job's on-disk state is still in use.

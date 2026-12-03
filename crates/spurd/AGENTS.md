@@ -142,6 +142,9 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - Startup rootfs renaming into the trash holds the job lock so relaunch sees a free
   original path. Background deletion holds no job lock; dropping `RootfsCleanupHandle`
   stops it at agent exit, and the next startup resumes only identity-proven trash entries.
+- Reclamation's epoch guard is owned from configuration across startup awaits
+  and transfers through `RootfsCleanup` into its handle. Dropping preparation
+  or an unspawned cleanup stops queued callbacks; never adopt a later epoch's stop flag.
 
 ## Testing
 

@@ -312,6 +312,9 @@ to be owned by the ``spurd`` user and not writable by group or others.
   recovery. A busy mount left in staging is never crossed.
   Normal and recovered container completions also schedule background trash
   cleanup, so root filesystems retired after startup can be reclaimed.
+  The cleanup epoch is guarded from configuration through startup and the
+  serving lifetime. An early startup error or cancellation stops queued
+  reclamation even before the background handle is spawned.
 * Failed overlay preparation uses guarded rollback before extraction fallback.
   An unsafe unmount or changed ownership stops setup and retains the partial
   tree. Successful rollback retires that tree and extraction uses a fresh

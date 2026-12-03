@@ -404,6 +404,10 @@ whose lifetime it owns, stopping on an unmount or identity error. Normal and
 recovered container completions schedule background trash cleanup, which checks
 holders before descriptor deletion. Retirement does not query the controller
 again, and background rootfs deletion has no removal time limit.
+An epoch guard is created when reclamation is configured, stays owned across
+startup awaits, and transfers from `RootfsCleanup` to the spawned handle. An
+early return or cancelled preparation therefore stops already queued callbacks;
+spawning an older cleanup cannot adopt a later epoch's stop flag.
 
 For a mount on the rootfs base, a nonrecursive `open_tree` clone of its parent
 exposes the covered inode without unmounting. Discovery checks that inode

@@ -1295,14 +1295,118 @@ async fn background_rootfs_deletion_stops_for_shutdown() {
 }
 
 #[tokio::test]
+async fn dropping_unspawned_cleanup_stops_queued_reclamation() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let (summary, epoch) = fixture
+        .agent
+        .prepare_startup_spool_cleanup(fixture.paths())
+        .await;
+    let retired = summary.pending_rootfs[0].path().to_owned();
+    let cleanup = RootfsCleanup {
+        epoch,
+        reclaimer: fixture.agent.rootfs_reclaimer.clone(),
+        pending: summary.pending_rootfs,
+    };
+    let serial = fixture.agent.rootfs_reclaimer.serial.lock().await;
+    let worker = fixture.agent.rootfs_reclaimer.spawn_cleanup().unwrap();
+    drop(cleanup);
+    drop(serial);
+    worker.await.unwrap();
+    assert_eq!(
+        fs::read_to_string(retired.join("usr/lib/python3/site.py")).unwrap(),
+        "image"
+    );
+    fixture.run_and_drain().await;
+    assert!(!retired.exists());
+}
+
+#[tokio::test]
+async fn cancelling_startup_preparation_stops_queued_reclamation() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = Arc::new(SpoolFixture::new(&controller, &[1]));
+    fixture.rootfs("job_2");
+    crate::spool_fs::SpoolRoot::open(fixture.containers())
+        .unwrap()
+        .retire_owned_rootfs(std::ffi::OsStr::new("job_2"))
+        .unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *controller.state.spool_query_barrier.lock().unwrap() =
+        Some((entered.clone(), release.clone()));
+    let serial = fixture.agent.rootfs_reclaimer.serial.lock().await;
+    let prepare = tokio::spawn({
+        let fixture = fixture.clone();
+        let paths = fixture.paths();
+        async move { fixture.agent.prepare_startup_spool_cleanup(paths).await }
+    });
+    entered.notified().await;
+    let worker = fixture.agent.rootfs_reclaimer.spawn_cleanup().unwrap();
+    prepare.abort();
+    assert!(matches!(prepare.await, Err(error) if error.is_cancelled()));
+    release.notify_one();
+    drop(serial);
+    worker.await.unwrap();
+    let pending = crate::startup_spool::resumed_rootfs(Arc::new(fixture.paths()));
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        fs::read_to_string(pending[0].path().join("usr/lib/python3/site.py")).unwrap(),
+        "image"
+    );
+    *controller.state.spool_query_barrier.lock().unwrap() = None;
+    fixture.run_and_drain().await;
+    assert!(crate::startup_spool::resumed_rootfs(Arc::new(fixture.paths())).is_empty());
+}
+
+#[tokio::test]
+async fn spawning_an_old_cleanup_does_not_adopt_or_stop_a_new_epoch() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let (summary, epoch) = fixture
+        .agent
+        .prepare_startup_spool_cleanup(fixture.paths())
+        .await;
+    let retired = summary.pending_rootfs[0].path().to_owned();
+    let cleanup = RootfsCleanup {
+        epoch,
+        reclaimer: fixture.agent.rootfs_reclaimer.clone(),
+        pending: summary.pending_rootfs,
+    };
+    let current = fixture.agent.rootfs_reclaimer.configure(fixture.paths());
+    let mut handle = cleanup.spawn();
+    let task = std::mem::replace(&mut handle.task, tokio::spawn(async {}));
+    task.await.unwrap();
+    assert!(retired.join("usr/lib/python3/site.py").is_file());
+    drop(handle);
+    fixture
+        .agent
+        .rootfs_reclaimer
+        .spawn_cleanup()
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(!retired.exists());
+    drop(current);
+}
+
+#[tokio::test]
 async fn dropping_the_cleanup_handle_stops_the_running_task() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);
     let fixture = SpoolFixture::new(&controller, &[]);
     fixture.rootfs("job_1");
     fixture.rootfs("job_2");
-    let summary = fixture.run().await;
+    let (summary, epoch) = fixture
+        .agent
+        .prepare_startup_spool_cleanup(fixture.paths())
+        .await;
     let mut handle = RootfsCleanup {
+        epoch,
         reclaimer: fixture.agent.rootfs_reclaimer.clone(),
         pending: summary.pending_rootfs,
     }
