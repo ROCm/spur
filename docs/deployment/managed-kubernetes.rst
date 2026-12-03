@@ -547,11 +547,15 @@ Prerequisites
 - Upgrade every controller before the first cluster job is submitted. An older
   controller cannot read the log entries a cluster job writes.
 - Every node of a cluster job must run a ``spurd`` that supports cluster jobs.
-  If a node's agent does not, the job stays pending with the reason
-  ``JobLaunchFailure (the spurd on <nodes> does not support Kubernetes cluster
-  jobs: it must be a version that supports them and run as root)``, for as long
-  as that holds. It is never held
-  and starts by itself once the agents are fixed. Upgrade those agents.
+  If a node's agent does not, the job stays pending for as long as that holds,
+  with this reason:
+
+  .. code-block:: text
+
+     JobLaunchFailure (the spurd on <nodes> does not support Kubernetes cluster jobs: it must be a version that supports them and run as root)
+
+  It is never held and starts by itself once the agents are fixed. Upgrade
+  those agents.
 - ``spurd`` must run as root on the job's nodes: k0s needs root, and the
   kubeconfig is installed owned by the job's user. A ``spurd`` that is not
   root does not advertise cluster job support, so the job stays pending with
@@ -600,7 +604,7 @@ A node returns to scheduling only after its agent confirms that k0s is stopped
 and its cluster data is removed. If stopping k0s fails, or the agent cannot be
 reached, the node stays out of scheduling and the stop is retried until it
 succeeds. ``scontrol delete node`` is refused for the node in the meantime.
-Bring the agent back; the controller then retries the stop. k0s's
+Bring the agent back; the controller then retries the stop. The k0s
 configuration files under ``/etc/k0s`` stay on the node.
 
 Command reference
