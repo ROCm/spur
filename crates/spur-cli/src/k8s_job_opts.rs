@@ -4,7 +4,7 @@
 //! The `--k8s*` flags shared by `sbatch` and `salloc`: a job that is a
 //! Kubernetes cluster rather than a batch script.
 
-use anyhow::{bail, Result};
+use clap::error::ErrorKind;
 use clap::Args;
 use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
 use spur_proto::proto::K8sClusterSpec;
@@ -19,7 +19,8 @@ pub(crate) const WAIT_SCRIPT: &str = "#!/bin/sh\nexec sleep infinity\n";
 #[command(next_help_heading = "Kubernetes cluster job")]
 pub struct K8sJobArgs {
     /// Run this job as a Kubernetes cluster on its nodes (requires --exclusive and --k8s-name).
-    /// The optional value is the distribution; only k0s is accepted and it is the default
+    /// The optional value is the distribution and needs `=` (--k8s=k0s): `--k8s k0s` would take
+    /// k0s as the script. Only k0s is accepted and it is the default
     #[arg(
         long = "k8s",
         value_name = "DISTRO",
@@ -31,38 +32,91 @@ pub struct K8sJobArgs {
     pub k8s: Option<String>,
 
     /// The cluster's name, a DNS label; addresses it in `spur k8s kubeconfig NAME`
-    #[arg(long = "k8s-name", overrides_with = "k8s_name")]
+    #[arg(long = "k8s-name", value_name = "NAME", overrides_with = "k8s_name")]
     pub k8s_name: Option<String>,
 
     /// How many of the job's nodes are control-plane nodes: 1, 3 or 5 (default 1)
-    #[arg(long = "k8s-control-plane", overrides_with = "k8s_control_plane")]
+    #[arg(
+        long = "k8s-control-plane",
+        value_name = "N",
+        overrides_with = "k8s_control_plane"
+    )]
     pub k8s_control_plane: Option<u32>,
+
+    /// Set by `resolve`, so the flags are validated once.
+    #[arg(skip)]
+    spec: Option<K8sClusterSpec>,
 }
 
+/// A bad `--k8s*` combination, carrying the clap kind so it exits like any other usage error.
+#[derive(Debug)]
+pub struct K8sFlagError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl K8sFlagError {
+    fn missing(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::MissingRequiredArgument,
+            message: message.into(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::ValueValidation,
+            message: message.into(),
+        }
+    }
+
+    pub fn into_clap(self) -> clap::Error {
+        clap::Error::raw(self.kind, format!("{}\n", self.message))
+    }
+}
+
+impl std::fmt::Display for K8sFlagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for K8sFlagError {}
+
 impl K8sJobArgs {
-    /// The proto request, or `None` for an ordinary job. Fails before any RPC so a bad flag
-    /// combination never reaches the controller.
-    pub fn to_spec(&self, num_nodes: u32) -> Result<Option<K8sClusterSpec>> {
+    /// Validates the flags against the job's node count once, before any RPC, and keeps the
+    /// resulting request for `spec`.
+    pub fn resolve(&mut self, num_nodes: u32) -> Result<(), K8sFlagError> {
+        self.spec = self.build(num_nodes)?;
+        Ok(())
+    }
+
+    /// The validated request; `None` for an ordinary job or before `resolve`.
+    pub fn spec(&self) -> Option<K8sClusterSpec> {
+        self.spec.clone()
+    }
+
+    fn build(&self, num_nodes: u32) -> Result<Option<K8sClusterSpec>, K8sFlagError> {
         let Some(distro) = self.k8s.as_deref() else {
             if self.k8s_name.is_some() {
-                bail!("--k8s-name requires --k8s");
+                return Err(K8sFlagError::missing("--k8s-name requires --k8s"));
             }
             if self.k8s_control_plane.is_some() {
-                bail!("--k8s-control-plane requires --k8s");
+                return Err(K8sFlagError::missing("--k8s-control-plane requires --k8s"));
             }
             return Ok(None);
         };
         if distro != K8sDistro::K0s.as_str() {
-            bail!(
+            return Err(K8sFlagError::invalid(format!(
                 "unsupported Kubernetes distribution {distro:?} for --k8s; \
                  the only accepted value is k0s"
-            );
+            )));
         }
         let Some(name) = self.k8s_name.clone() else {
-            bail!(
+            return Err(K8sFlagError::missing(
                 "--k8s requires --k8s-name NAME: the job id is not known at submit time, so the \
-                 cluster is addressed by its name (spur k8s kubeconfig NAME)"
-            );
+                 cluster is addressed by its name (spur k8s kubeconfig NAME)",
+            ));
         };
         let control_plane = self.k8s_control_plane.unwrap_or(DEFAULT_CONTROL_PLANE);
         let spec = K8sJobSpec {
@@ -71,7 +125,7 @@ impl K8sJobArgs {
             control_plane,
             submit_grant_unverifiable: false,
         };
-        spec.validate(num_nodes).map_err(anyhow::Error::msg)?;
+        spec.validate(num_nodes).map_err(K8sFlagError::invalid)?;
         Ok(Some(K8sClusterSpec {
             name: spec.name,
             distro: spec.distro.as_str().to_string(),
@@ -103,19 +157,18 @@ mod tests {
             k8s: distro.map(String::from),
             k8s_name: name.map(String::from),
             k8s_control_plane: cp,
+            spec: None,
         }
     }
 
     #[test]
     fn no_flags_is_an_ordinary_job() {
-        assert_eq!(args(None, None, None).to_spec(1).unwrap(), None);
+        assert_eq!(args(None, None, None).build(1).unwrap(), None);
     }
 
     #[test]
     fn control_plane_beyond_the_node_count_is_refused() {
-        let err = args(Some("k0s"), Some("a"), Some(3))
-            .to_spec(1)
-            .unwrap_err();
+        let err = args(Some("k0s"), Some("a"), Some(3)).build(1).unwrap_err();
         assert!(err.to_string().contains("exceeds"), "{err}");
     }
 }

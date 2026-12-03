@@ -3,6 +3,8 @@
 
 //! `spur k8s` subcommands: drive the SPUR-managed k0s cluster.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -96,7 +98,7 @@ pub enum K8sCommand {
     /// cluster job's instead.
     Status {
         /// A cluster job's id (digits) or cluster name; omit for the `spur k8s up` cluster.
-        #[arg(value_name = "JOB_OR_NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        #[arg(value_name = "JOB_OR_NAME", value_parser = parse_target)]
         target: Option<String>,
     },
     /// Print a kubeconfig to stdout. Default: your own scope. `--admin`: cluster-admin (admins only).
@@ -107,7 +109,7 @@ pub enum K8sCommand {
         #[arg(
             value_name = "JOB_OR_NAME",
             conflicts_with_all = ["user", "admin"],
-            value_parser = clap::builder::NonEmptyStringValueParser::new()
+            value_parser = parse_target
         )]
         target: Option<String>,
         /// Mint a scoped kubeconfig for this SPUR user; targeting anyone but yourself needs admin.
@@ -354,6 +356,48 @@ fn cluster_target(target: Option<&str>) -> Result<(u32, String)> {
     Ok((job_id, String::new()))
 }
 
+/// The controller's own fetch of a job cluster's kubeconfig can take up to 30 s.
+const JOB_KUBECONFIG_TIMEOUT: Duration = Duration::from_secs(60);
+const JOB_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn addresses_a_job(job_id: u32, cluster_name: &str) -> bool {
+    job_id != 0 || !cluster_name.is_empty()
+}
+
+/// Bounds a request that names a job's cluster; the `spur k8s up` path keeps its unbounded call.
+async fn bounded<T>(
+    addressed: bool,
+    limit: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Result<T> {
+    if !addressed {
+        return Ok(fut.await?);
+    }
+    let answer = tokio::time::timeout(limit, fut).await.map_err(|_| {
+        anyhow::anyhow!(
+            "{what}: timed out after {}s waiting for the controller",
+            limit.as_secs()
+        )
+    })?;
+    Ok(answer?)
+}
+
+/// A job id is at least 1: 0 means "unset" on the wire and would silently select the legacy cluster.
+fn parse_target(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Err("a job id or cluster name must not be empty".into());
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(value.to_string());
+    }
+    match value.parse::<u32>() {
+        Ok(0) => Err("job ids start at 1; 0 is not a job id".into()),
+        Ok(_) => Ok(value.to_string()),
+        Err(_) => Err(format!("job id {value} is out of range")),
+    }
+}
+
 fn status_request(target: Option<&str>) -> Result<ClusterStatusRequest> {
     let (job_id, cluster_name) = cluster_target(target)?;
     Ok(ClusterStatusRequest {
@@ -385,7 +429,15 @@ fn kubeconfig_request(
 async fn cmd_status(controller: &str, target: Option<&str>) -> Result<()> {
     let request = status_request(target)?;
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
-    let resp = client.cluster_status(request).await?.into_inner();
+    let addressed = addresses_a_job(request.job_id, &request.cluster_name);
+    let resp = bounded(
+        addressed,
+        JOB_STATUS_TIMEOUT,
+        "spur k8s status",
+        client.cluster_status(request),
+    )
+    .await?
+    .into_inner();
     println!("phase: {}", resp.phase);
     if !resp.control_plane_nodes.is_empty() {
         println!("control-plane: {}", resp.control_plane_nodes.join(", "));
@@ -422,7 +474,15 @@ async fn cmd_kubeconfig(
 ) -> Result<()> {
     let request = kubeconfig_request(target, user, admin)?;
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
-    let resp = client.cluster_kubeconfig(request).await?.into_inner();
+    let addressed = addresses_a_job(request.job_id, &request.cluster_name);
+    let resp = bounded(
+        addressed,
+        JOB_KUBECONFIG_TIMEOUT,
+        "spur k8s kubeconfig",
+        client.cluster_kubeconfig(request),
+    )
+    .await?
+    .into_inner();
     // stdout = data (the YAML), so it can be redirected to a kubeconfig file.
     print!("{}", resp.kubeconfig);
     Ok(())
@@ -680,6 +740,55 @@ mod tests {
     }
 
     #[test]
+    fn a_job_id_of_zero_is_a_usage_error() {
+        for sub in ["kubeconfig", "status"] {
+            for zero in ["0", "000"] {
+                let err = K8sArgs::try_parse_from(["k8s", sub, zero]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+                assert!(err.to_string().contains("job ids start at 1"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_addressed_call_that_never_answers_times_out() {
+        let never = std::future::pending::<Result<(), tonic::Status>>();
+        let err = bounded(true, JOB_STATUS_TIMEOUT, "spur k8s status", never)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out after 30s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_call_is_not_bounded_and_errors_pass_through() {
+        let answer = bounded(false, Duration::ZERO, "spur k8s status", async {
+            tokio::task::yield_now().await;
+            Ok::<_, tonic::Status>(7)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, 7);
+        let status = tonic::Status::not_found("no such cluster");
+        let err = bounded(true, JOB_STATUS_TIMEOUT, "x", async {
+            Err::<(), _>(status)
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no such cluster"), "{err}");
+    }
+
+    #[test]
+    fn only_a_request_naming_a_cluster_is_addressed() {
+        let addressed = |target| {
+            let r = status_request(target).unwrap();
+            addresses_a_job(r.job_id, &r.cluster_name)
+        };
+        assert!(!addressed(None));
+        assert!(addressed(Some("7")));
+        assert!(addressed(Some("train")));
+    }
+
+    #[test]
     fn existing_k8s_subcommands_unchanged() {
         let parse = |args: &[&str]| {
             let mut argv = vec!["k8s"];
@@ -710,7 +819,7 @@ mod tests {
             parse(&["remove-nodes", "--nodes", "n4", "--force"]),
             K8sCommand::RemoveNodes { force: true, .. }
         ));
-        let request = match parse(&["kubeconfig", "--user", "bob"]) {
+        let built = |args: &[&str]| match parse(args) {
             K8sCommand::Kubeconfig {
                 target,
                 user,
@@ -719,22 +828,33 @@ mod tests {
             _ => panic!("wrong command"),
         };
         assert_eq!(
-            (
-                request.user.as_str(),
-                request.admin,
-                request.job_id,
-                request.cluster_name.as_str()
-            ),
-            ("bob", false, 0, "")
+            built(&["kubeconfig", "--user", "bob"]),
+            ClusterKubeconfigRequest {
+                user: "bob".into(),
+                caller: effective_user(),
+                admin: false,
+                job_id: 0,
+                cluster_name: String::new(),
+            }
         );
-        let admin = match parse(&["kubeconfig", "--admin"]) {
-            K8sCommand::Kubeconfig {
-                target,
-                user,
-                admin,
-            } => kubeconfig_request(target.as_deref(), user, admin).unwrap(),
-            _ => panic!("wrong command"),
-        };
-        assert!(admin.admin && admin.user.is_empty());
+        assert_eq!(
+            built(&["kubeconfig", "--admin"]),
+            ClusterKubeconfigRequest {
+                caller: effective_user(),
+                admin: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            built(&["kubeconfig"]),
+            ClusterKubeconfigRequest {
+                caller: effective_user(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            status_request(None).unwrap(),
+            ClusterStatusRequest::default()
+        );
     }
 }

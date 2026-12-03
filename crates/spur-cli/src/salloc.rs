@@ -475,7 +475,7 @@ fn build_salloc_job_spec(
         exclude: args.exclude.clone().unwrap_or_default(),
         reservation: args.reservation.clone().unwrap_or_default(),
         container_auth_socket: args.container_auth_socket,
-        k8s: args.k8s_job.to_spec(args.nodes)?,
+        k8s: args.k8s_job.spec(),
         interactive: true,
         client_keepalive: true,
         work_dir: submission.work_dir,
@@ -502,9 +502,10 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
     resolve_salloc_env(&matches, &mut args)?;
     resolve_option_conflicts(&matches, &mut args)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+    let nodes = args.nodes;
     args.k8s_job
-        .to_spec(args.nodes)
-        .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+        .resolve(nodes)
+        .map_err(crate::k8s_job_opts::K8sFlagError::into_clap)?;
     Ok(args)
 }
 
@@ -1200,6 +1201,27 @@ mod tests {
 
         let plain = resolve(&["salloc"]).unwrap();
         assert!(spec_from(&plain, "salloc").unwrap().k8s.is_none());
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn salloc_k8s_needs_the_controller_capability() {
+        let _env = EnvGuard::new();
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        let mut argv: Vec<String> = ["salloc", "--controller", &format!("http://{addr}")]
+            .map(String::from)
+            .into();
+        argv.extend(["--k8s", "--k8s-name", "dev"].map(String::from));
+        let err = main_with_args(argv)
+            .await
+            .expect_err("an old controller must refuse a cluster allocation");
+        assert!(
+            err.to_string()
+                .contains("does not support Kubernetes cluster jobs yet"),
+            "{err}"
+        );
+        assert_eq!(capture.submit_job_calls(), 0);
     }
 
     #[test]

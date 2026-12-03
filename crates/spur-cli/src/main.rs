@@ -333,7 +333,7 @@ fn write_usage<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
     )?;
     writeln!(
         w,
-        "  k8s         Manage the SPUR-provisioned k0s cluster (up/down/status/kubeconfig)"
+        "  k8s         Manage the SPUR-provisioned k0s cluster (up/down/status/kubeconfig; status and kubeconfig also take a job id or cluster name; run one as a job: sbatch --k8s --k8s-name NAME --exclusive)"
     )?;
     writeln!(
         w,

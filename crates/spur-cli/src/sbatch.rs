@@ -5,6 +5,7 @@ use crate::env_defaults::{
     apply_csv, apply_num_opt_nonzero, apply_parsed_opt, apply_str, apply_string, env_first,
     was_cli_set,
 };
+use crate::k8s_job_opts::K8sFlagError;
 use crate::resource_opts::{
     option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT,
 };
@@ -313,8 +314,17 @@ enum BodySource {
 
 /// Decide where the batch script body comes from.
 ///
-/// `--wrap` wins; else a script file; else a cluster job's built-in wait script; else stdin
-/// (when piped); else error. A cluster job never reads stdin: it has no script to give.
+/// `--wrap` wins; else a script file; else stdin (when piped); else, on a terminal, a cluster
+/// job's built-in wait script or an error.
+/// A cluster job whose stdin carries nothing has no script to run, so it waits like one with
+/// no script at all.
+fn script_from_stdin(content: String, k8s: bool) -> String {
+    if content.is_empty() && k8s {
+        return crate::k8s_job_opts::WAIT_SCRIPT.to_string();
+    }
+    content
+}
+
 fn choose_body_source(
     wrap: Option<String>,
     script: Option<String>,
@@ -324,7 +334,7 @@ fn choose_body_source(
     match (wrap, script) {
         (Some(cmd), _) => Ok(BodySource::Wrap(cmd)),
         (None, Some(path)) => Ok(BodySource::File(path)),
-        (None, None) if k8s => Ok(BodySource::K8sWait),
+        (None, None) if stdin_is_terminal && k8s => Ok(BodySource::K8sWait),
         (None, None) if stdin_is_terminal => bail!("sbatch: no script file specified"),
         (None, None) => Ok(BodySource::Stdin),
     }
@@ -387,10 +397,11 @@ pub fn resolve_sbatch_args(
     resolve_sbatch_env(&cli_matches, &mut resolved)?;
     resolve_option_conflicts(&cli_matches, &mut resolved)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+    let nodes = resolved.nodes;
     resolved
         .k8s_job
-        .to_spec(resolved.nodes)
-        .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+        .resolve(nodes)
+        .map_err(K8sFlagError::into_clap)?;
     Ok(resolved)
 }
 
@@ -939,7 +950,7 @@ pub(crate) fn build_sbatch_job_spec(
         args.container_auth_socket,
     )?;
     let stdin_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let k8s = args.k8s_job.to_spec(args.nodes)?;
+    let k8s = args.k8s_job.spec();
     let script = match choose_body_source(
         args.wrap.take(),
         args.script.clone(),
@@ -953,7 +964,7 @@ pub(crate) fn build_sbatch_job_spec(
         BodySource::Stdin => {
             let mut buf = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-            buf
+            script_from_stdin(buf, k8s.is_some())
         }
     };
     if script.is_empty() {
@@ -2718,6 +2729,76 @@ echo "hello world"
             choose_body_source(None, None, true, true).unwrap(),
             BodySource::K8sWait
         );
+    }
+
+    #[test]
+    fn sbatch_k8s_reads_a_script_from_stdin() {
+        assert_eq!(
+            choose_body_source(None, None, true, false).unwrap(),
+            BodySource::Stdin
+        );
+        let piped = "#!/bin/sh\necho hi\n";
+        assert_eq!(script_from_stdin(piped.to_string(), true), piped);
+    }
+
+    #[test]
+    fn sbatch_k8s_with_empty_stdin_uses_wait_script() {
+        assert_eq!(
+            script_from_stdin(String::new(), true),
+            "#!/bin/sh\nexec sleep infinity\n"
+        );
+        assert_eq!(script_from_stdin(String::new(), false), "");
+    }
+
+    #[test]
+    fn sbatch_k8s_on_a_terminal_uses_wait_script() {
+        assert_eq!(
+            choose_body_source(None, None, true, true).unwrap(),
+            BodySource::K8sWait
+        );
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn k8s_flag_errors_use_accurate_kinds() {
+        use clap::error::ErrorKind;
+        let _env = EnvGuard::new();
+        let kind = |extra: &[&str]| {
+            let argv = k8s_argv(extra);
+            resolve_sbatch_args(&[], &argv).unwrap_err().kind()
+        };
+        assert_eq!(
+            kind(&["--k8s", "--wrap", "x"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            kind(&["--k8s-name", "d", "--wrap", "x"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            kind(&["--k8s=kind", "--k8s-name", "d", "--wrap", "x"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            kind(&["--k8s", "--k8s-name", "D", "--wrap", "x"]),
+            ErrorKind::ValueValidation
+        );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn sbatch_k8s_fails_when_the_capability_ping_fails() {
+        let _env = EnvGuard::new();
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_error(tonic::Code::Unavailable);
+        let err = main_with_args(k8s_submit_argv(addr, &["--k8s", "--k8s-name", "dev"]))
+            .await
+            .expect_err("an unanswered capability ping must not submit");
+        assert!(
+            format!("{err:#}").contains("ping to controller failed"),
+            "{err:#}"
+        );
+        assert_eq!(capture.submit_job_calls(), 0);
     }
 
     #[test]
