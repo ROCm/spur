@@ -334,9 +334,11 @@ surviving workloads:
 - a working directory or open file inside a spool protects it, matched by path
   and by inode (for holders on the spool's filesystem), so hardlinks and bind
   mounts are recognised. Bind exports of spool subtrees and aliases of their
-  parent directories protect the source even without cwd/fd holders. Network
-  and FUSE holders are classified against each task's own mount table, using
-  `fdinfo` `mnt_id` for descriptors, and their targets are not stat-ed.
+  parent directories protect the source even without cwd/fd holders. All
+  cwd, roots and descriptors use stable `O_PATH` pins for their path, `fdinfo`
+  mount ID and cached inode identity, including network/FUSE holders. No forced
+  filesystem refresh is requested. Mount tables resolve references absent from
+  a task's chroot view; displayed paths cannot classify a holder's filesystem.
   A process that is exiting mid-scan is skipped. Only `stat` reads treat `ESRCH`
   as disappearance; errors inspecting a task whose final `stat` is live retain
   the inventory. Reading other processes needs
