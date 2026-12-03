@@ -16,7 +16,10 @@ Before you submit, you need:
 - Whole nodes. A cluster job must use ``--exclusive``.
 - ``spurd`` running as root on every node of the job. If a node's agent is not
   root (or is too old), the job stays pending with a reason that names the
-  node; ask an administrator.
+  node, for as long as that holds, and it starts by itself once an
+  administrator fixes the agent. The scheduler does not steer clear of such
+  nodes, so in a pool where some agents are not ready, exclude those nodes with
+  ``--exclude`` or choose the good ones with ``-w``.
 - ``kubectl``, to use the cluster. Your script runs on the job's nodes. To use the
   cluster from another machine, that machine must reach the control-plane node
   on port 6443.
@@ -41,6 +44,14 @@ With no script, the job only keeps the cluster up until you run ``scancel`` or
 the time limit passes. Give a script, a ``--wrap`` command, or a piped script
 to run something against the cluster; it starts once the cluster is up.
 
+When standard input is not a terminal (under ``ssh host ...``, in CI, or in a
+wrapper script), ``sbatch`` reads the script from it and waits. To submit with
+no script from there, close standard input:
+
+.. code-block:: bash
+
+   sbatch --k8s --k8s-name dev -N 3 --exclusive --time=2:00:00 </dev/null
+
 .. list-table::
    :header-rows: 1
    :widths: 30 70
@@ -59,6 +70,10 @@ to run something against the cluster; it starts once the cluster is up.
    * - ``--k8s-control-plane <N>``
      - How many of the job's nodes are control-plane nodes: 1, 3, or 5.
        Default 1. It cannot exceed the job's node count.
+
+A cluster job gets one node per task. If you give ``-n``/``--ntasks``, it must be
+at least the node count ``-N``; otherwise ``sbatch`` refuses the job and asks you
+to drop ``-n`` or raise it.
 
 ``salloc`` accepts the same three options. ``--k8s-name`` and
 ``--k8s-control-plane`` without ``--k8s`` are errors.
@@ -105,13 +120,16 @@ The job is ``RUNNING`` from the moment its nodes are allocated. Bringing up the
 cluster takes time (a node that has no k0s downloads it first), and that time
 counts against the job's time limit.
 
-Your script starts only after every node has joined. A control-plane node has
-joined when its k0s component is active. A worker node has joined when the
-cluster's API lists it as Ready. If that does not happen within the provisioning
-timeout (10 minutes by default; the administrator sets
-``cluster.k8s_provisioning_timeout_secs``), the job ends ``FAILED``. Its reason
-names the provisioning and the nodes that did not join. ``scontrol show job``
-prints it as ``Reason=``.
+Your script starts only after every node has joined. A control-plane node of a
+cluster with more than one node has joined when its k0s component is active. A
+worker node, and the node of a one-node cluster, has joined when the cluster's
+API lists it as Ready. If that does not happen within the provisioning timeout
+(10 minutes by default; the administrator sets
+``cluster.k8s_provisioning_timeout_secs``), the job ends ``FAILED``. When the
+timeout passes, the reason names the nodes that did not join, each followed by
+its last start error when one was recorded. If the cluster degrades before the
+timeout, the reason says that instead. ``scontrol show job`` prints the full
+reason as ``Reason=``; ``sacct`` shows only a generic one.
 
 Your script runs once, on the first node of the job, which is the cluster's first
 control-plane node. The other nodes hold their share of the allocation while the
@@ -151,10 +169,15 @@ Inspect the cluster
    K8sCluster=dev K8sDistro=k0s K8sPhase=ready K8sControlPlane=gpu01 K8sApi=https://192.0.2.11:6443
 
 ``K8sPhase`` is ``provisioning``, ``ready``, ``degraded``, or ``down``. It and
-the fields after it read ``(null)`` until the cluster exists.
+the fields after it read ``(null)`` until the cluster exists. ``ready`` means
+the k0s components are active. The phase can trail the cluster by up to the
+controller's 30-second reconcile interval, so your script can start while it
+still reads ``provisioning``. Your script starting is what tells you that
+every node has joined.
 
 ``spur k8s status <job id | cluster name>`` shows the phase and each node's
-role and state. Anyone who can see the job can run it.
+role and state, and, while the job is alive, a node's last start error.
+Anyone who can see the job can run it.
 
 ``spur k8s kubeconfig <job id | cluster name>`` prints the cluster's admin
 kubeconfig to standard output. Redirect it to a file. Only the job's owner and
@@ -224,7 +247,7 @@ time limit, then fetch the kubeconfig as above:
 
 .. code-block:: bash
 
-   sbatch --k8s --k8s-name dev -N 3 --exclusive --time=8:00:00
+   sbatch --k8s --k8s-name dev -N 3 --exclusive --time=8:00:00 </dev/null
 
 When the cluster ends
 ---------------------
@@ -241,10 +264,11 @@ which deletes its etcd data, images, and certificates) when:
 Nothing in the cluster survives. Use a QOS that cannot be preempted for a
 cluster that must not be destroyed.
 
-A node returns to the pool only after its agent confirms that k0s is stopped.
-If a node's agent cannot be reached, the node stays out of scheduling until it
-answers, and ``scontrol delete node`` is refused for it in the meantime. Ask
-your administrator to bring the agent back.
+A node returns to the pool only after k0s is stopped and its cluster data is
+removed; see :ref:`k8s-job-nodes-after`. ``sinfo`` can show a node ``idle``
+while its k0s is still being stopped. A job pinned to that node shows
+``Reserved for Kubernetes cluster`` as its reason until the node returns.
+k0s's configuration files under ``/etc/k0s`` stay on the node after teardown.
 
 A cluster job is never requeued or suspended. ``scontrol requeue`` and
 ``scontrol suspend`` are refused. A preemption that would requeue or suspend
@@ -264,8 +288,12 @@ Limitations
   count you need.
 - Nodes must be exclusive. A cluster cannot run on shared nodes.
 - k0s is the only distribution.
-- ``squeue --k8s``, ``spur k8s list``, and ``spur k8s delete`` do not exist.
-  Use ``squeue`` to list cluster jobs and ``scancel`` to delete a cluster.
+- No command lists or deletes clusters. Use ``squeue`` to list cluster jobs and
+  ``scancel`` to delete a cluster.
+- A node that still holds Kubernetes data from another cluster, for example
+  after ``spur k8s down`` without ``--reset``, cannot start a cluster job. The
+  job fails at the provisioning timeout unless an administrator cleans the node
+  first with ``spur k8s down --reset``.
 - ``spur k8s add-nodes`` and ``remove-nodes`` apply only to the ``spur k8s up``
   cluster.
 - A cluster job cannot be a job array or heterogeneous job, use a container

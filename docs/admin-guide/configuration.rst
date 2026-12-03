@@ -3607,8 +3607,9 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - bool
      - ``false``
      - Live
-     - Allow the controller to hand out a cluster-admin kubeconfig. Reloadable,
-       so it can be turned off without a restart.
+     - Allow the controller to hand out a cluster-admin kubeconfig. Without
+       verified identities it also lets the owner of a cluster job fetch that
+       job's kubeconfig. Reloadable, so it can be turned off without a restart.
    * - ``k0s_version``
      - string
      - pinned
