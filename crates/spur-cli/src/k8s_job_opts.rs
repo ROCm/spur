@@ -45,7 +45,14 @@ pub struct K8sJobArgs {
 
     /// Set by `resolve`, so the flags are validated once.
     #[arg(skip)]
-    spec: Option<K8sClusterSpec>,
+    resolution: Resolution,
+}
+
+#[derive(Debug, Clone, Default)]
+enum Resolution {
+    #[default]
+    Unresolved,
+    Resolved(Option<K8sClusterSpec>),
 }
 
 /// A bad `--k8s*` combination, carrying the clap kind so it exits like any other usage error.
@@ -87,13 +94,24 @@ impl K8sJobArgs {
     /// Validates the flags against the job's node count once, before any RPC, and keeps the
     /// resulting request for `spec`.
     pub fn resolve(&mut self, num_nodes: u32) -> Result<(), K8sFlagError> {
-        self.spec = self.build(num_nodes)?;
+        self.resolution = Resolution::Resolved(self.build(num_nodes)?);
         Ok(())
     }
 
-    /// The validated request; `None` for an ordinary job or before `resolve`.
-    pub fn spec(&self) -> Option<K8sClusterSpec> {
-        self.spec.clone()
+    /// The validated request; `None` for an ordinary job. Fails when cluster flags were given but
+    /// `resolve` never ran, so an unvalidated request is never submitted as an ordinary job.
+    pub fn spec(&self) -> anyhow::Result<Option<K8sClusterSpec>> {
+        match &self.resolution {
+            Resolution::Resolved(spec) => Ok(spec.clone()),
+            Resolution::Unresolved if self.is_set() => {
+                anyhow::bail!("the Kubernetes cluster flags were not resolved")
+            }
+            Resolution::Unresolved => Ok(None),
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.k8s.is_some() || self.k8s_name.is_some() || self.k8s_control_plane.is_some()
     }
 
     fn build(&self, num_nodes: u32) -> Result<Option<K8sClusterSpec>, K8sFlagError> {
@@ -157,8 +175,24 @@ mod tests {
             k8s: distro.map(String::from),
             k8s_name: name.map(String::from),
             k8s_control_plane: cp,
-            spec: None,
+            resolution: Resolution::Unresolved,
         }
+    }
+
+    #[test]
+    fn unresolved_flags_have_no_spec_but_an_error() {
+        assert!(args(None, None, None).spec().unwrap().is_none());
+        for flags in [
+            args(Some("k0s"), None, None),
+            args(None, Some("dev"), None),
+            args(None, None, Some(3)),
+        ] {
+            let err = flags.spec().unwrap_err();
+            assert!(err.to_string().contains("not resolved"), "{err}");
+        }
+        let mut flags = args(Some("k0s"), Some("dev"), None);
+        flags.resolve(1).unwrap();
+        assert_eq!(flags.spec().unwrap().map(|s| s.name), Some("dev".into()));
     }
 
     #[test]

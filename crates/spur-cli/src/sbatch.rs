@@ -312,10 +312,6 @@ enum BodySource {
     K8sWait,
 }
 
-/// Decide where the batch script body comes from.
-///
-/// `--wrap` wins; else a script file; else stdin (when piped); else, on a terminal, a cluster
-/// job's built-in wait script or an error.
 /// A cluster job whose stdin carries nothing has no script to run, so it waits like one with
 /// no script at all.
 fn script_from_stdin(content: String, k8s: bool) -> String {
@@ -325,6 +321,10 @@ fn script_from_stdin(content: String, k8s: bool) -> String {
     content
 }
 
+/// Decide where the batch script body comes from.
+///
+/// `--wrap` wins; else a script file; else stdin (when piped); else, on a terminal, a cluster
+/// job's built-in wait script or an error.
 fn choose_body_source(
     wrap: Option<String>,
     script: Option<String>,
@@ -930,9 +930,31 @@ fn default_job_name(job_name: Option<&str>, script: Option<&str>, is_wrap: bool)
 }
 
 pub(crate) fn build_sbatch_job_spec(
+    args: SbatchArgs,
+    nodelist: Option<String>,
+    submit_line: &str,
+) -> Result<JobSpec> {
+    build_sbatch_job_spec_from(
+        args,
+        nodelist,
+        submit_line,
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        || {
+            let mut buf = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+            Ok(buf)
+        },
+    )
+}
+
+/// `read_stdin` is only called when stdin is the script source, so a caller can supply a fixed
+/// one instead of the process's real stdin.
+fn build_sbatch_job_spec_from(
     mut args: SbatchArgs,
     nodelist: Option<String>,
     submit_line: &str,
+    stdin_is_terminal: bool,
+    read_stdin: impl FnOnce() -> std::io::Result<String>,
 ) -> Result<JobSpec> {
     // Build the job spec
     let is_wrap = args.wrap.is_some();
@@ -949,8 +971,7 @@ pub(crate) fn build_sbatch_job_spec(
         &args.container_mounts,
         args.container_auth_socket,
     )?;
-    let stdin_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let k8s = args.k8s_job.spec();
+    let k8s = args.k8s_job.spec()?;
     let script = match choose_body_source(
         args.wrap.take(),
         args.script.clone(),
@@ -961,11 +982,7 @@ pub(crate) fn build_sbatch_job_spec(
         BodySource::K8sWait => crate::k8s_job_opts::WAIT_SCRIPT.to_string(),
         BodySource::File(path) => std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read script: {}", path))?,
-        BodySource::Stdin => {
-            let mut buf = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-            script_from_stdin(buf, k8s.is_some())
-        }
+        BodySource::Stdin => script_from_stdin(read_stdin()?, k8s.is_some()),
     };
     if script.is_empty() {
         bail!("Batch script is empty!");
@@ -2628,7 +2645,18 @@ echo "hello world"
         let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
         let argv = k8s_argv(extra);
         let args = resolve_sbatch_args(&directives, &argv).map_err(anyhow::Error::from)?;
-        build_sbatch_job_spec(args, None, "sbatch")
+        build_sbatch_job_spec_from(args, None, "sbatch", true, || {
+            Err(std::io::Error::other("a test must not read stdin"))
+        })
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn an_unresolved_cluster_request_is_an_error_not_an_ordinary_job() {
+        let _env = EnvGuard::new();
+        let args = SbatchArgs::parse_from(["sbatch", "--k8s", "--k8s-name", "dev", "--wrap", "x"]);
+        let err = build_sbatch_job_spec(args, None, "sbatch").unwrap_err();
+        assert!(err.to_string().contains("not resolved"), "{err}");
     }
 
     #[test]

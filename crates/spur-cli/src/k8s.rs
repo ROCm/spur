@@ -356,8 +356,10 @@ fn cluster_target(target: Option<&str>) -> Result<(u32, String)> {
     Ok((job_id, String::new()))
 }
 
-/// The controller's own fetch of a job cluster's kubeconfig can take up to 30 s.
+/// The controller fetches the kubeconfig from the cluster's control-plane agent before answering;
+/// it bounds only its dial to that agent, not the call, so this is the client's own backstop.
 const JOB_KUBECONFIG_TIMEOUT: Duration = Duration::from_secs(60);
+/// A status read should be quick; this only guards against a controller that never answers.
 const JOB_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn addresses_a_job(job_id: u32, cluster_name: &str) -> bool {

@@ -475,7 +475,7 @@ fn build_salloc_job_spec(
         exclude: args.exclude.clone().unwrap_or_default(),
         reservation: args.reservation.clone().unwrap_or_default(),
         container_auth_socket: args.container_auth_socket,
-        k8s: args.k8s_job.spec(),
+        k8s: args.k8s_job.spec()?,
         interactive: true,
         client_keepalive: true,
         work_dir: submission.work_dir,
