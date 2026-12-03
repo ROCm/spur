@@ -428,10 +428,28 @@ fn kubeconfig_request(
     })
 }
 
+/// A controller that predates job clusters ignores the job fields and answers for the `spur k8s up`
+/// cluster, so a request that names a job must not reach one. The legacy request makes no extra RPC.
+async fn require_job_cluster_support(
+    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    addressed: bool,
+) -> Result<()> {
+    if !addressed {
+        return Ok(());
+    }
+    crate::resource_opts::require_controller_capability(
+        client,
+        spur_core::node::CAP_K8S_JOB_CLUSTER,
+        "the controller does not support Kubernetes cluster jobs yet; upgrade spurctld",
+    )
+    .await
+}
+
 async fn cmd_status(controller: &str, target: Option<&str>) -> Result<()> {
     let request = status_request(target)?;
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
+    require_job_cluster_support(&mut client, addressed).await?;
     let resp = bounded(
         addressed,
         JOB_STATUS_TIMEOUT,
@@ -477,6 +495,7 @@ async fn cmd_kubeconfig(
     let request = kubeconfig_request(target, user, admin)?;
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
+    require_job_cluster_support(&mut client, addressed).await?;
     let resp = bounded(
         addressed,
         JOB_KUBECONFIG_TIMEOUT,
@@ -493,6 +512,87 @@ async fn cmd_kubeconfig(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
+
+    fn argv(addr: std::net::SocketAddr, rest: &[&str]) -> Vec<String> {
+        ["k8s", "--controller"]
+            .into_iter()
+            .map(String::from)
+            .chain([format!("http://{addr}")])
+            .chain(rest.iter().map(|s| s.to_string()))
+            .collect()
+    }
+
+    const NO_SUPPORT: &str = "does not support Kubernetes cluster jobs yet";
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_kubeconfig_for_a_job_needs_the_controller_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        for target in ["7", "dev"] {
+            let err = main_with_args(argv(addr, &["kubeconfig", target]))
+                .await
+                .expect_err("an old controller would answer for the wrong cluster");
+            assert!(err.to_string().contains(NO_SUPPORT), "{err}");
+        }
+        assert!(capture.cluster_kubeconfig_requests().is_empty());
+
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]);
+        main_with_args(argv(addr, &["kubeconfig", "7"]))
+            .await
+            .expect("a controller with the capability is asked");
+        assert_eq!(
+            capture.cluster_kubeconfig_requests(),
+            vec![(7, String::new())]
+        );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_kubeconfig_without_a_target_does_not_check_the_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_error(tonic::Code::Unavailable);
+        main_with_args(argv(addr, &["kubeconfig"]))
+            .await
+            .expect("the legacy request never pings");
+        assert_eq!(
+            capture.cluster_kubeconfig_requests(),
+            vec![(0, String::new())]
+        );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_status_for_a_job_needs_the_controller_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        let err = main_with_args(argv(addr, &["status", "dev"]))
+            .await
+            .expect_err("an old controller would answer for the wrong cluster");
+        assert!(err.to_string().contains(NO_SUPPORT), "{err}");
+        assert!(capture.cluster_status_requests().is_empty());
+
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]);
+        main_with_args(argv(addr, &["status", "dev"]))
+            .await
+            .expect("a controller with the capability is asked");
+        assert_eq!(
+            capture.cluster_status_requests(),
+            vec![(0, "dev".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_status_without_a_target_does_not_check_the_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_error(tonic::Code::Unavailable);
+        main_with_args(argv(addr, &["status"]))
+            .await
+            .expect("the legacy request never pings");
+        assert_eq!(capture.cluster_status_requests(), vec![(0, String::new())]);
+    }
 
     #[test]
     fn parses_up_with_control_plane() {
