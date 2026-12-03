@@ -321,7 +321,7 @@ async fn cmd_down(controller: &str, reset: bool) -> Result<()> {
 async fn cmd_status(controller: &str) -> Result<()> {
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
     let resp = client
-        .cluster_status(ClusterStatusRequest {})
+        .cluster_status(ClusterStatusRequest::default())
         .await?
         .into_inner();
     println!("phase: {}", resp.phase);
@@ -359,6 +359,7 @@ async fn cmd_kubeconfig(controller: &str, user: Option<String>, admin: bool) -> 
             user: user.unwrap_or_default(),
             caller: effective_user(),
             admin,
+            ..Default::default()
         })
         .await?
         .into_inner();
