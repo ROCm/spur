@@ -84,6 +84,8 @@ Every production launch runs under `spurstepd`. The agent writes the
   `START_GATE_SLACK_SECS`, so the controller's timeout fires first) and `apply_k8s_job_env`
   sets `KUBECONFIG`, `SPUR_K8S_NAME`, `SPUR_K8S_API` on the dispatched copy of the spec only.
   An interactive allocation (`srun_step_dispatch`) has no dispatched script, so nothing is held.
+  The time the cluster takes to come up counts against the job's time limit, which runs from
+  `start_time`.
 
 ## 4. Workload launch
 

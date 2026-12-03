@@ -3900,6 +3900,22 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_ordinary_job_does_not_show_the_launch_failure_detail_as_its_reason() {
+        let mut job = make_job();
+        assert!(job.spec.k8s.is_none());
+        job.launch_failure_detail = Some("PMIx prepare failed: n1: connect failed".into());
+        job.state = JobState::Failed;
+        assert_eq!(job.state_reason(), job.pending_reason.display());
+
+        job.set_pending_reason(PendingReason::JobLaunchFailure);
+        job.launch_failure_detail = Some("PMIx prepare failed: n1: connect failed".into());
+        assert_eq!(
+            job.state_reason(),
+            "JobLaunchFailure (PMIx prepare failed: n1: connect failed)"
+        );
+    }
+
+    #[test]
     fn state_reason_omits_stale_launch_failure_detail_after_requeue() {
         let mut job = make_job();
         job.state = JobState::Pending;
