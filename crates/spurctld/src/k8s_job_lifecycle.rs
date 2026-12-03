@@ -752,8 +752,23 @@ impl LifecycleOps for LiveOps {
     }
 }
 
-/// Leader-gated like the k0s reconcile loop: leadership is re-checked every tick and nothing
-/// here outlives a failover.
+/// A tick acts only once `caught_up` confirms this controller leads and has applied every
+/// committed entry. A restarted leader first holds the last snapshot's state; acting on it
+/// would end live jobs or recreate records of jobs that already ended. Returns whether it ticked.
+pub(crate) async fn tick_when_caught_up(
+    caught_up: impl std::future::Future<Output = bool>,
+    cluster: &Arc<ClusterManager>,
+    ops: &Arc<dyn LifecycleOps>,
+    timeout: Duration,
+) -> bool {
+    if !caught_up.await {
+        return false;
+    }
+    tick(cluster, ops, timeout, Utc::now()).await;
+    true
+}
+
+/// `ensure_leader` bounds its own wait, so a stuck apply costs one tick and cannot hang the loop.
 pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, timeout: Duration) {
     info!("cluster job lifecycle loop started");
     let ops: Arc<dyn LifecycleOps> = Arc::new(LiveOps::new(cluster.clone()));
@@ -761,10 +776,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, timeout: D
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        if !raft.is_leader() {
-            continue;
-        }
-        tick(&cluster, &ops, timeout, Utc::now()).await;
+        tick_when_caught_up(raft.ensure_leader(), &cluster, &ops, timeout).await;
     }
 }
 
@@ -1509,6 +1521,23 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_lifecycle_tick_waits_for_the_applied_state() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&[]);
+
+            let ticked = tick_when_caught_up(async { false }, &cm, &ops(&fake), TIMEOUT).await;
+            assert!(!ticked);
+            assert!(
+                cm.k8s_job_cluster(id).is_none(),
+                "a stale view must not act"
+            );
+
+            let ticked = tick_when_caught_up(async { true }, &cm, &ops(&fake), TIMEOUT).await;
+            assert!(ticked);
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn only_a_cluster_waiting_to_join_is_reported_as_awaiting() {
             let (_dir, cm, id) = three_node_job().await;
             let fake = FakeOps::new(&["n1", "n2", "n3"]);
@@ -1833,18 +1862,15 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_job_that_vanished_still_gets_its_cluster_torn_down() {
             let (_dir, cm) = cluster_with(&[]).await;
-            let mut rec = record(K0sPhase::Ready, true);
+            let mut rec = record(K0sPhase::Provisioning, true);
             rec.job_id = 99;
-            cm.apply_operation(&WalOperation::K8sJobClusterSet {
-                job_id: 99,
-                name: rec.name.clone(),
-                phase: K0sPhase::Provisioning,
-                control_plane_nodes: rec.state.control_plane_nodes.clone(),
-                member_nodes: rec.state.member_nodes.clone(),
-                reset_requested: true,
-                script_released: true,
-            });
+            let mut snapshot: serde_json::Value =
+                serde_json::from_slice(&cm.snapshot_state().unwrap()).unwrap();
+            snapshot["k8s_job_clusters"] = serde_json::to_value([&rec]).unwrap();
+            cm.restore_from_snapshot(&serde_json::to_vec(&snapshot).unwrap())
+                .unwrap();
             assert!(cm.get_job(99).is_none());
+            assert!(cm.k8s_job_cluster(99).is_some());
 
             let fake = FakeOps::new(&[]);
             tick_now(&cm, &fake).await;

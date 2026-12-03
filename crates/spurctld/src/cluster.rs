@@ -5956,6 +5956,13 @@ impl ClusterManager {
     }
 
     /// Every job cluster, ascending job id.
+    fn job_cluster_is_live(&self, job_id: JobId) -> bool {
+        self.k8s_job_clusters
+            .read()
+            .get(&job_id)
+            .is_some_and(|c| c.state.phase != spur_core::k0s::K0sPhase::Down)
+    }
+
     pub fn k8s_job_clusters(&self) -> Vec<K8sJobCluster> {
         self.k8s_job_clusters.read().values().cloned().collect()
     }
@@ -11324,6 +11331,12 @@ impl ClusterManager {
                 pod_cidr,
                 cluster_job,
             } => {
+                // A job cluster's role needs a live record, or a late assign would reserve a
+                // node that nothing reconciles or frees.
+                if cluster_job.is_some_and(|id| !self.job_cluster_is_live(id)) {
+                    warn!(node = %name, "ignoring a k0s role for a job cluster with no live record");
+                    return response;
+                }
                 // Reuses the `nodes` write guard from the top of this fn.
                 if let Some(node) = nodes.get_mut(name) {
                     if node.k0s_role != Some(*role) {
@@ -11371,6 +11384,15 @@ impl ClusterManager {
                     script_released: *script_released,
                 };
                 let mut clusters = self.k8s_job_clusters.write();
+                let creatable = clusters.contains_key(job_id)
+                    || jobs.get(job_id).is_some_and(job_can_hold_cluster_record);
+                if !creatable {
+                    warn!(
+                        job_id = *job_id,
+                        "ignoring a job cluster record for a job that is not running"
+                    );
+                    return response;
+                }
                 if let Some(next) = next_job_cluster(clusters.get(job_id), cluster) {
                     clusters.insert(*job_id, next);
                 }
@@ -13809,6 +13831,11 @@ fn extract_license_requirements(spec: &JobSpec) -> HashMap<String, u64> {
     licenses
 }
 
+/// A record is created only for a job that is running (or suspended) and asked for a cluster.
+fn job_can_hold_cluster_record(job: &Job) -> bool {
+    job.spec.k8s.is_some() && matches!(job.state, JobState::Running | JobState::Suspended)
+}
+
 /// What a `K8sJobClusterSet` leaves in the table. A stale read-modify-write must not revive a
 /// `Down` cluster, resurrect a removed record, rewind the phase, or undo the fixed fields: name,
 /// node lists, reset flag once `Down`, and a released script. `None` leaves the table as it is.
@@ -16091,6 +16118,49 @@ state = "UP"
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("timed out waiting for: {label}");
+    }
+
+    /// Applies a cluster job as running, with no allocation, so a record for it can be created.
+    pub(crate) fn run_cluster_job_unplaced(cm: &ClusterManager, id: JobId) {
+        if cm.get_job(id).is_some() {
+            return;
+        }
+        cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: id,
+            spec: Box::new(crate::k8s_job_lifecycle::test_support::cluster_job_spec(
+                &format!("job-{id}"),
+                1,
+                1,
+            )),
+        });
+        start_unplaced(cm, id);
+    }
+
+    pub(crate) fn start_unplaced(cm: &ClusterManager, id: JobId) {
+        cm.apply_operation(&WalOperation::JobStart {
+            preemption_observation: None,
+            job_id: id,
+            nodes: Vec::new(),
+            resources: Default::default(),
+            per_node_alloc: Default::default(),
+            srun_step_dispatch: false,
+            run_attempt: 1,
+            idle_fill: false,
+            effective_partition: None,
+            memory_adjustment: None,
+            resolved_placement: None,
+            at: None,
+        });
+        let mut activate = WalOperation::job_state_change_activating(id, 1);
+        if let WalOperation::JobStateChange {
+            expected_run_attempt,
+            ..
+        } = &mut activate
+        {
+            *expected_run_attempt = None;
+        }
+        cm.apply_operation(&activate);
+        assert_eq!(cm.get_job(id).unwrap().state, JobState::Running);
     }
 
     fn try_register_node(
@@ -37842,6 +37912,7 @@ state = "UP"
         use spur_core::k0s::K0sPhase::{Provisioning, Ready};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         cm.apply_operation(&job_cluster_set(Provisioning, &["a", "b"], false, false));
         assert!(!cm.k8s_job_cluster(7).unwrap().script_released);
 
@@ -37859,6 +37930,7 @@ state = "UP"
         use spur_core::k0s::K0sPhase::{Down, Provisioning};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         cm.apply_operation(&job_cluster_set(Provisioning, &["a"], false, true));
         cm.apply_operation(&job_cluster_set(Down, &["a"], false, false));
         let record = cm.k8s_job_cluster(7).unwrap();
@@ -37871,6 +37943,7 @@ state = "UP"
         use spur_core::k0s::K0sPhase::{Down, Provisioning};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         cm.apply_operation(&job_cluster_set(Provisioning, &["a"], false, false));
         cm.apply_operation(&job_cluster_set(Down, &["a"], false, false));
         cm.apply_operation(&job_cluster_set(Down, &["a"], false, true));
@@ -37881,6 +37954,7 @@ state = "UP"
     async fn job_cluster_set_without_script_released_reads_false() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         const OLD_SET: &str = r#"{"K8sJobClusterSet":{"job_id":7,"name":"train","phase":"provisioning","control_plane_nodes":["a"],"member_nodes":["a","b"],"reset_requested":false}}"#;
         let op: WalOperation = serde_json::from_str(OLD_SET).unwrap();
         cm.apply_operation(&op);
@@ -37896,6 +37970,7 @@ state = "UP"
         use spur_core::k0s::K0sPhase::{Down, Provisioning, Ready};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         cm.apply_operation(&job_cluster_set(Provisioning, &["a", "b"], false, false));
         cm.apply_operation(&job_cluster_set(Ready, &["a", "b"], false, false));
         cm.apply_operation(&job_cluster_set(Down, &["a", "b"], true, false));
@@ -37917,6 +37992,7 @@ state = "UP"
         use spur_core::k0s::K0sPhase::{Down, Provisioning};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         cm.apply_operation(&job_cluster_set(Provisioning, &["a"], false, false));
         cm.apply_operation(&job_cluster_set(Down, &["a"], false, false));
         cm.apply_operation(&job_cluster_set(Down, &["a"], true, false));
@@ -37928,6 +38004,7 @@ state = "UP"
         use spur_core::k0s::K0sPhase::{Provisioning, Ready};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         cm.apply_operation(&job_cluster_set(Provisioning, &["a", "b"], false, false));
         let created = cm.k8s_job_cluster(7).unwrap();
 
@@ -37977,6 +38054,8 @@ state = "UP"
         use spur_core::k0s::K0sPhase;
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
+        run_cluster_job_unplaced(&cm, 8);
         let cluster = job_cluster(7, "train", K0sPhase::Provisioning);
 
         cm.set_k8s_job_cluster(&cluster).unwrap();
@@ -38004,6 +38083,7 @@ state = "UP"
         use spur_core::k0s::K0sPhase::{Degraded, Provisioning, Ready};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         cm.apply_operation(&job_cluster_set(Provisioning, &["a", "b"], true, false));
         cm.apply_operation(&job_cluster_set(Ready, &["a", "b"], false, false));
 
@@ -38034,6 +38114,7 @@ state = "UP"
 
         let dir2 = TempDir::new().unwrap();
         let cm2 = test_cluster(&dir2).await;
+        run_cluster_job_unplaced(&cm2, 3);
         create_job_cluster(&cm2, &job_cluster(3, "stale", K0sPhase::Ready));
         wait_for("stale record applied", || cm2.k8s_job_cluster(3).is_some());
         cm2.restore_from_snapshot(&old_release).unwrap();
@@ -38047,9 +38128,14 @@ state = "UP"
         use spur_core::k0s::{K0sPhase, K0sRole};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 2);
+        run_cluster_job_unplaced(&cm, 7);
         register_node(&cm, "cp", 4, 8000);
         let mut cluster = job_cluster(7, "train", K0sPhase::Ready);
         cluster.script_released = true;
+        create_job_cluster(&cm, &cluster);
+        create_job_cluster(&cm, &job_cluster(2, "earlier", K0sPhase::Down));
+        wait_for("job clusters applied", || cm.k8s_job_clusters().len() == 2);
         cm.apply_operation(&WalOperation::NodeK0sAssign {
             name: "cp".to_string(),
             role: K0sRole::Controller,
@@ -38057,9 +38143,6 @@ state = "UP"
             pod_cidr: "10.42.1.0/24".to_string(),
             cluster_job: Some(7),
         });
-        create_job_cluster(&cm, &cluster);
-        create_job_cluster(&cm, &job_cluster(2, "earlier", K0sPhase::Down));
-        wait_for("job clusters applied", || cm.k8s_job_clusters().len() == 2);
 
         let data = cm.snapshot_state().unwrap();
         let dir2 = TempDir::new().unwrap();
@@ -38078,10 +38161,16 @@ state = "UP"
         use spur_core::k0s::K0sRole;
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
         register_node(&cm, "legacy", 4, 8000);
         register_node(&cm, "jobnode", 4, 8000);
         cm.assign_node_k0s("legacy", K0sRole::Worker, "10.44.0.1", "10.42.1.0/24", None)
             .unwrap();
+        create_job_cluster(
+            &cm,
+            &job_cluster(7, "train", spur_core::k0s::K0sPhase::Provisioning),
+        );
+        wait_for("record applied", || cm.k8s_job_cluster(7).is_some());
         cm.apply_operation(&WalOperation::NodeK0sAssign {
             name: "jobnode".to_string(),
             role: K0sRole::Worker,
@@ -38119,6 +38208,8 @@ state = "UP"
         use spur_core::k0s::K0sPhase;
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 4);
+        run_cluster_job_unplaced(&cm, 9);
         create_job_cluster(&cm, &job_cluster(9, "nine", K0sPhase::Ready));
         create_job_cluster(&cm, &job_cluster(4, "four", K0sPhase::Provisioning));
         wait_for("both applied", || cm.k8s_job_clusters().len() == 2);

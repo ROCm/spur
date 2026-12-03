@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use tracing::{info, warn};
 
-use spur_core::job::JobId;
+use spur_core::job::{JobId, JobState};
 use spur_core::k0s::{K0sClusterState, K0sPhase, K0sRole, K8sJobCluster};
 use spur_net::address::AddressPool;
 use spur_net::mesh::{MeshMembership, MeshNode};
@@ -195,11 +195,45 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
         }
         last_mesh = mesh.nodes.clone();
 
+        let mut gate = CatchUpGate::new(raft.as_ref());
         for view in &views {
+            if !gate.allows(view.key).await {
+                continue;
+            }
             let runtime = runtimes.entry(view.key).or_default();
             reconcile_cluster(&cluster, &raft, &net, view, runtime, now).await;
         }
         retain_live_clusters(&mut runtimes, &views);
+    }
+}
+
+/// Whether a cluster may be acted on this tick. A job cluster waits for the confirmed, caught-up
+/// leader (asked at most once per tick, only when a job cluster is reached), because a restarted
+/// leader's state can predate the job's end; its turn then re-reads the record. The legacy
+/// cluster keeps the loop's plain `is_leader()` gate.
+struct CatchUpGate<'a, L> {
+    leader: &'a L,
+    confirmed: Option<bool>,
+}
+
+impl<'a, L: Leadership> CatchUpGate<'a, L> {
+    fn new(leader: &'a L) -> Self {
+        Self {
+            leader,
+            confirmed: None,
+        }
+    }
+
+    async fn allows(&mut self, key: ClusterKey) -> bool {
+        if key == ClusterKey::Legacy {
+            return true;
+        }
+        if let Some(confirmed) = self.confirmed {
+            return confirmed;
+        }
+        let confirmed = self.leader.confirm().await;
+        self.confirmed = Some(confirmed);
+        confirmed
     }
 }
 
@@ -247,7 +281,8 @@ async fn reconcile_cluster(
 
 /// The view a cluster is reconciled on. A job cluster's turn comes after the legacy cluster's probes,
 /// so its record is re-read: a `Down` written since the tick began must not get another assign and
-/// start pass, and a removed record is skipped (`None`). Legacy keeps the tick-top view.
+/// start pass, and a removed record, or one whose job has ended, is skipped (`None`). Legacy keeps the
+/// tick-top view.
 fn view_for_turn<'a>(
     cluster: &ClusterManager,
     view: &'a ClusterView,
@@ -257,10 +292,25 @@ fn view_for_turn<'a>(
         return Some(Cow::Borrowed(view));
     }
     let state = cluster.k8s_cluster_state(view.key)?;
+    if state.phase != K0sPhase::Down && !owner_job_is_alive(cluster, view.key) {
+        return None;
+    }
     Some(Cow::Owned(ClusterView {
         key: view.key,
         state,
     }))
+}
+
+/// Whether the job a cluster belongs to still runs. Between the job's end and the lifecycle loop
+/// marking its record `Down`, its nodes may already be free for another job, so no role is
+/// assigned and nothing is started.
+fn owner_job_is_alive(cluster: &ClusterManager, key: ClusterKey) -> bool {
+    let ClusterKey::Job(id) = key else {
+        return true;
+    };
+    cluster
+        .get_job(id)
+        .is_some_and(|job| matches!(job.state, JobState::Running | JobState::Suspended))
 }
 
 /// Forget the leader-local state of clusters that no longer exist.
@@ -4905,6 +4955,45 @@ mod tests {
         fn term(&self) -> u64 {
             self.term
         }
+    }
+
+    struct CountingLeader {
+        caught_up: bool,
+        asked: std::cell::Cell<u32>,
+    }
+
+    impl Leadership for CountingLeader {
+        async fn confirm(&self) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            self.caught_up
+        }
+
+        fn term(&self) -> u64 {
+            1
+        }
+    }
+
+    #[tokio::test]
+    async fn job_clusters_wait_for_the_caught_up_leader_and_legacy_does_not() {
+        let behind = CountingLeader {
+            caught_up: false,
+            asked: Default::default(),
+        };
+        let mut gate = CatchUpGate::new(&behind);
+        assert!(gate.allows(ClusterKey::Legacy).await);
+        assert_eq!(behind.asked.get(), 0, "legacy never asks");
+        assert!(!gate.allows(ClusterKey::Job(1)).await);
+        assert!(!gate.allows(ClusterKey::Job(2)).await);
+        assert_eq!(behind.asked.get(), 1, "asked once per tick");
+
+        let ready = CountingLeader {
+            caught_up: true,
+            asked: Default::default(),
+        };
+        let mut gate = CatchUpGate::new(&ready);
+        assert!(gate.allows(ClusterKey::Job(1)).await);
+        assert!(gate.allows(ClusterKey::Job(2)).await);
+        assert_eq!(ready.asked.get(), 1);
     }
 
     /// Runs `stop_stray` for the stray of `stray_cluster`, with an address unless `addressless`,

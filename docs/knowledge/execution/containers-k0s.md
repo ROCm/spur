@@ -167,7 +167,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the new leader re-sends.
 - **A `Down` job cluster is final and its starts are cancelled first.** The
   `K8sJobClusterSet` apply (`next_job_cluster`) keeps `Down` against any other
-  set and creates a record only from `Provisioning`. A record's name and node
+  set and creates a record only from `Provisioning`, and only for a job that
+  exists, is `Running` or `Suspended` and has a cluster request
+  (`job_can_hold_cluster_record`). A `NodeK0sAssign` naming a job is ignored
+  unless that job's record exists and is not `Down`, so a late assign cannot
+  reserve a node nothing reconciles. Both rules read replicated state only.
+  A record's name and node
   lists never change after creation, its `reset_requested` never changes once
   `Down`, and `script_released` never returns to false and never changes once
   `Down`, so the loop's read-modify-write of the phase cannot undo them. A
@@ -176,6 +181,15 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   record is removed once no node holds a role and no stop or start is in
   flight. `remove_node` refuses a node a job cluster holds, because the
   systemd-owned k0s outlives the node record.
+- **Job clusters act only from caught-up state, and only while their job lives.** After a
+  restart the state machine holds the last snapshot until the log tail applies, and a stale
+  view would end a live job or recreate the record of one that ended. The lifecycle loop
+  (`tick_when_caught_up`) ticks only when `RaftHandle::ensure_leader` succeeds, which waits for
+  the apply and is bounded. The reconcile loop asks the same once per tick, lazily, before the
+  first `ClusterKey::Job` view (`CatchUpGate`), and `view_for_turn` then re-reads the record. The
+  legacy cluster and the mesh push keep the plain `is_leader()` gate. A non-`Down` job cluster
+  is skipped unless its job is `Running` or `Suspended` (`owner_job_is_alive`): between the job's
+  end and the record going `Down` its nodes can already belong to another job.
 - **Neither cluster claims the other's nodes.** Legacy role assignment skips
   every node a job cluster lists or already roles (`split_inventory`), and a
   job cluster with an empty member list assigns nothing (empty means whole

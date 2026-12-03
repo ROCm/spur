@@ -5,11 +5,16 @@
 
 use super::*;
 
+use spur_core::job::{JobSpec, JobState};
 use spur_core::k0s::K8sJobCluster;
 use spur_core::wal::WalOperation;
 use tempfile::TempDir;
 
-use crate::cluster::tests::{register_node, test_cluster_with_cluster_jobs, wait_for};
+use crate::cluster::tests::{
+    register_node, run_cluster_job_unplaced, start_unplaced, test_cluster_with_cluster_jobs,
+    wait_for,
+};
+use crate::k8s_job_lifecycle::test_support::cluster_job_spec;
 use crate::raft::StateMachineApply;
 
 fn net() -> ClusterNetworking {
@@ -47,8 +52,10 @@ fn job_cluster(
     }
 }
 
-/// A record can only be created as Provisioning, so any other phase is reached by a second set.
+/// A record can only be created as Provisioning for a running job, so any other phase is
+/// reached by a second set.
 fn put_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
+    run_cluster_job_unplaced(cm, record.job_id);
     let mut created = record.clone();
     created.state.phase = K0sPhase::Provisioning;
     set_job_cluster(cm, &created);
@@ -58,6 +65,7 @@ fn put_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
 }
 
 fn set_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
+    run_cluster_job_unplaced(cm, record.job_id);
     cm.set_k8s_job_cluster(record).unwrap();
     let want = record.clone();
     wait_for("job cluster record applied", || {
@@ -91,7 +99,17 @@ fn register_unreachable(cm: &ClusterManager, name: &str) {
     });
 }
 
+/// A Provisioning record for a job, which a role can be assigned under; a later set moves it on.
+fn put_live_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
+    let mut live = record.clone();
+    live.state.phase = K0sPhase::Provisioning;
+    put_job_cluster(cm, &live);
+}
+
 fn assign(cm: &ClusterManager, node: &str, role: K0sRole, ip: &str, job: Option<JobId>) {
+    if let Some(id) = job.filter(|id| cm.k8s_job_cluster(*id).is_none()) {
+        put_job_cluster(cm, &job_cluster(id, K0sPhase::Provisioning, &[], &[]));
+    }
     let last_octet = ip.rsplit('.').next().unwrap_or("0");
     cm.assign_node_k0s(node, role, ip, &format!("10.42.{last_octet}.0/24"), job)
         .unwrap();
@@ -350,6 +368,7 @@ async fn removed_job_cluster_is_not_resurrected_by_a_late_set() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn job_cluster_set_creates_only_from_provisioning() {
     let (_dir, cm) = cluster_with_nodes(&[]).await;
+    run_cluster_job_unplaced(&cm, 1);
     for phase in [K0sPhase::Ready, K0sPhase::Degraded, K0sPhase::Down] {
         cm.set_k8s_job_cluster(&job_cluster(1, phase, &["a1"], &["a1"]))
             .unwrap();
@@ -362,6 +381,142 @@ async fn job_cluster_set_creates_only_from_provisioning() {
     );
     set_job_cluster(&cm, &job_cluster(1, K0sPhase::Ready, &["a1"], &["a1"]));
     set_job_cluster(&cm, &job_cluster(1, K0sPhase::Down, &["a1"], &["a1"]));
+}
+
+fn set_op(record: &K8sJobCluster) -> WalOperation {
+    WalOperation::K8sJobClusterSet {
+        job_id: record.job_id,
+        name: record.name.clone(),
+        phase: record.state.phase,
+        control_plane_nodes: record.state.control_plane_nodes.clone(),
+        member_nodes: record.state.member_nodes.clone(),
+        reset_requested: record.state.reset_requested,
+        script_released: record.script_released,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_cluster_record_is_not_created_for_a_job_that_is_not_running() {
+    let (_dir, cm) = cluster_with_nodes(&[]).await;
+    let record = job_cluster(5, K0sPhase::Provisioning, &["a1"], &["a1"]);
+
+    cm.apply_operation(&set_op(&record));
+    assert!(cm.k8s_job_cluster(5).is_none(), "no such job");
+
+    cm.apply_operation(&WalOperation::JobSubmit {
+        job_id: 5,
+        spec: Box::new(cluster_job_spec("job-5", 1, 1)),
+    });
+    cm.apply_operation(&set_op(&record));
+    assert!(cm.k8s_job_cluster(5).is_none(), "pending job");
+
+    cm.apply_operation(&WalOperation::JobSubmit {
+        job_id: 6,
+        spec: Box::new(JobSpec::default()),
+    });
+    start_unplaced(&cm, 6);
+    cm.apply_operation(&set_op(&job_cluster(
+        6,
+        K0sPhase::Provisioning,
+        &["a1"],
+        &["a1"],
+    )));
+    assert!(
+        cm.k8s_job_cluster(6).is_none(),
+        "running job with no cluster request"
+    );
+
+    start_unplaced(&cm, 5);
+    cm.apply_operation(&set_op(&record));
+    assert_eq!(cm.k8s_job_cluster(5), Some(record.clone()), "running job");
+
+    cm.apply_operation(&WalOperation::K8sJobClusterRemove { job_id: 5 });
+    cm.apply_operation(&WalOperation::JobSuspend {
+        job_id: 5,
+        at: chrono::Utc::now(),
+        preempted_by: None,
+        preempt_qos: None,
+        by: None,
+    });
+    assert_eq!(cm.get_job(5).unwrap().state, JobState::Suspended);
+    cm.apply_operation(&set_op(&record));
+    assert_eq!(cm.k8s_job_cluster(5), Some(record), "suspended job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_cluster_record_update_does_not_need_the_job() {
+    let (_dir, cm) = cluster_with_nodes(&[]).await;
+    put_job_cluster(
+        &cm,
+        &job_cluster(1, K0sPhase::Provisioning, &["a1"], &["a1"]),
+    );
+    cm.apply_operation(&WalOperation::job_failed_by_controller(1));
+    assert_ne!(cm.get_job(1).unwrap().state, JobState::Running);
+
+    set_job_cluster(&cm, &job_cluster(1, K0sPhase::Down, &["a1"], &["a1"]));
+}
+
+fn assign_op(node: &str, job: Option<JobId>) -> WalOperation {
+    WalOperation::NodeK0sAssign {
+        name: node.into(),
+        role: K0sRole::Worker,
+        mesh_ip: "10.44.0.9".into(),
+        pod_cidr: "10.42.9.0/24".into(),
+        cluster_job: job,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_cluster_role_is_not_assigned_without_a_live_record() {
+    let (_dir, cm) = cluster_with_nodes(&["a1"]).await;
+
+    cm.apply_operation(&assign_op("a1", Some(3)));
+    assert!(cm.get_node("a1").unwrap().k0s_role.is_none(), "no record");
+
+    put_job_cluster(
+        &cm,
+        &job_cluster(3, K0sPhase::Provisioning, &["a1"], &["a1"]),
+    );
+    cm.apply_operation(&assign_op("a1", Some(3)));
+    assert_eq!(
+        cm.get_node("a1").unwrap().k0s_cluster_job,
+        Some(3),
+        "live record"
+    );
+
+    cm.apply_operation(&WalOperation::NodeK0sClear { name: "a1".into() });
+    set_job_cluster(&cm, &job_cluster(3, K0sPhase::Down, &["a1"], &["a1"]));
+    cm.apply_operation(&assign_op("a1", Some(3)));
+    assert!(cm.get_node("a1").unwrap().k0s_role.is_none(), "down record");
+
+    cm.apply_operation(&assign_op("a1", None));
+    assert_eq!(cm.get_node("a1").unwrap().k0s_cluster_job, None);
+    assert!(
+        cm.get_node("a1").unwrap().k0s_role.is_some(),
+        "legacy assign is unconditional"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_whose_job_ended_is_not_provisioned() {
+    let (_dir, cm) = cluster_with_nodes(&["a1"]).await;
+    let record = job_cluster(1, K0sPhase::Provisioning, &["a1"], &["a1"]);
+    put_job_cluster(&cm, &record);
+    let tick_top = view(&cm, ClusterKey::Job(1));
+    assert!(view_for_turn(&cm, &tick_top).is_some(), "running job");
+
+    cm.apply_operation(&WalOperation::job_failed_by_controller(1));
+    assert!(
+        view_for_turn(&cm, &tick_top).is_none(),
+        "ended job, live record"
+    );
+
+    set_job_cluster(&cm, &job_cluster(1, K0sPhase::Down, &["a1"], &["a1"]));
+    let down = view(&cm, ClusterKey::Job(1));
+    assert!(
+        view_for_turn(&cm, &down).is_some(),
+        "a down record is still torn down"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -413,8 +568,10 @@ async fn down_tick_aborts_in_flight_starts_and_keeps_the_record() {
 async fn down_tick_does_not_send_a_second_stop_while_one_is_in_flight() {
     let (_dir, cm) = cluster_with_nodes(&[]).await;
     register_unreachable(&cm, "j1");
-    put_job_cluster(&cm, &job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]));
+    let ended = job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]);
+    put_live_job_cluster(&cm, &ended);
     assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+    set_job_cluster(&cm, &ended);
     let mut starts = StartTracker::default();
     starts.stops.mark_in_flight("j1");
 
@@ -524,13 +681,15 @@ async fn teardown_of_one_cluster_leaves_the_other_ready() {
     for name in ["a1", "a2", "b1", "b2"] {
         register_unreachable(&cm, name);
     }
-    put_job_cluster(&cm, &job_cluster(1, K0sPhase::Down, &["a1"], &["a1", "a2"]));
+    let ended = job_cluster(1, K0sPhase::Down, &["a1"], &["a1", "a2"]);
+    put_live_job_cluster(&cm, &ended);
     put_job_cluster(
         &cm,
         &job_cluster(2, K0sPhase::Ready, &["b1"], &["b1", "b2"]),
     );
     assign(&cm, "a1", K0sRole::Controller, "10.44.0.2", Some(1));
     assign(&cm, "a2", K0sRole::Worker, "10.44.0.3", Some(1));
+    set_job_cluster(&cm, &ended);
     assign(&cm, "b1", K0sRole::Controller, "10.44.0.4", Some(2));
     assign(&cm, "b2", K0sRole::Worker, "10.44.0.5", Some(2));
     let before = cm.k8s_job_cluster(2).unwrap();
@@ -562,9 +721,11 @@ async fn job_cluster_role_stays_until_stop_is_confirmed() {
     for name in ["j1", "j2"] {
         register_unreachable(&cm, name);
     }
-    put_job_cluster(&cm, &job_cluster(7, K0sPhase::Down, &["j1"], &["j1", "j2"]));
+    let ended = job_cluster(7, K0sPhase::Down, &["j1"], &["j1", "j2"]);
+    put_live_job_cluster(&cm, &ended);
     assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
     assign(&cm, "j2", K0sRole::Worker, "10.44.0.3", Some(7));
+    set_job_cluster(&cm, &ended);
     let key = ClusterKey::Job(7);
 
     let mut starts = StartTracker::default();
@@ -620,8 +781,10 @@ fn register_addressed(cm: &ClusterManager, name: &str) {
 async fn confirmed_stop_is_not_followed_by_a_second_stop() {
     let (_dir, cm) = cluster_with_nodes(&[]).await;
     register_addressed(&cm, "j1");
-    put_job_cluster(&cm, &job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]));
+    let ended = job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]);
+    put_live_job_cluster(&cm, &ended);
     assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+    set_job_cluster(&cm, &ended);
     let key = ClusterKey::Job(7);
     let mut stops = StopTracker::default();
     stops.mark_in_flight("j1");
@@ -657,8 +820,10 @@ async fn a_stop_task_that_dies_is_reported_as_a_failure() {
 async fn a_failed_role_clear_is_retried_without_a_second_stop() {
     let (_dir, cm) = cluster_with_nodes(&[]).await;
     register_addressed(&cm, "j1");
-    put_job_cluster(&cm, &job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]));
+    let ended = job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]);
+    put_live_job_cluster(&cm, &ended);
     assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+    set_job_cluster(&cm, &ended);
     let key = ClusterKey::Job(7);
     let failing = |_: &str| Err(anyhow::anyhow!("propose outcome unknown"));
     let real = |node: &str| write_clear_node(&cm, key, node);
@@ -794,8 +959,9 @@ async fn job_cluster_stop_resets_only_when_the_record_asks() {
         register_addressed(&cm, "j1");
         let mut record = job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]);
         record.state.reset_requested = reset_requested;
-        put_job_cluster(&cm, &record);
+        put_live_job_cluster(&cm, &record);
         assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+        set_job_cluster(&cm, &record);
         let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let record_stop = {
             let sent = sent.clone();

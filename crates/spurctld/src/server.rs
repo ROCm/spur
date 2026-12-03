@@ -18210,6 +18210,10 @@ mod tests {
     }
 
     async fn assign_job_cluster_node(svc: &ControllerService, name: &str) {
+        crate::cluster::tests::run_cluster_job_unplaced(&svc.cluster, 7);
+        if svc.cluster.k8s_job_cluster(7).is_none() {
+            list_in_job_cluster(svc, name).await;
+        }
         <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
             &svc.cluster,
             &spur_core::wal::WalOperation::NodeK0sAssign {
@@ -18245,6 +18249,7 @@ mod tests {
     }
 
     async fn list_in_job_cluster(svc: &ControllerService, node: &str) {
+        crate::cluster::tests::run_cluster_job_unplaced(&svc.cluster, 7);
         <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
             &svc.cluster,
             &spur_core::wal::WalOperation::K8sJobClusterSet {
@@ -18267,8 +18272,8 @@ mod tests {
         register_plain_node(&svc, "node-a", 6818).await;
         register_plain_node(&svc, "job-node", 6819).await;
         register_plain_node(&svc, "listed-node", 6820).await;
-        assign_job_cluster_node(&svc, "job-node").await;
         list_in_job_cluster(&svc, "listed-node").await;
+        assign_job_cluster_node(&svc, "job-node").await;
 
         for node in ["job-node", "listed-node"] {
             let err = svc
@@ -18349,8 +18354,8 @@ mod tests {
         scoped_assigned_cluster(&svc).await;
         register_plain_node(&svc, "job-node", 6830).await;
         register_plain_node(&svc, "listed-node", 6831).await;
-        assign_job_cluster_node(&svc, "job-node").await;
         list_in_job_cluster(&svc, "listed-node").await;
+        assign_job_cluster_node(&svc, "job-node").await;
 
         for node in ["job-node", "listed-node"] {
             let err = svc
@@ -19024,6 +19029,13 @@ mod tests {
     fn create_cluster_record(svc: &ControllerService, job_id: u32, name: &str, cp: &[&str]) {
         use crate::raft::StateMachineApply;
         use spur_core::k0s::K0sPhase;
+        if svc
+            .cluster
+            .get_job(job_id)
+            .is_some_and(|j| j.state != spur_core::job::JobState::Running)
+        {
+            crate::cluster::tests::start_unplaced(&svc.cluster, job_id);
+        }
         for phase in [K0sPhase::Provisioning, K0sPhase::Ready] {
             svc.cluster
                 .apply_operation(&spur_core::wal::WalOperation::K8sJobClusterSet {
