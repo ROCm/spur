@@ -24,8 +24,8 @@ use spur_net::mesh::{MeshMembership, MeshNode};
 use spur_proto::proto::slurm_agent_client::SlurmAgentClient;
 use spur_proto::proto::{
     ClusterNodeStatus, CreateK0sJoinTokenRequest, DeleteK8sNodeRequest, DrainK8sNodeRequest,
-    GetClusterComponentStatusRequest, GetKubeconfigRequest, StartClusterComponentRequest,
-    StopClusterComponentRequest,
+    GetClusterComponentStatusRequest, GetKubeconfigRequest, K8sNodeCondition, ListK8sNodesRequest,
+    StartClusterComponentRequest, StopClusterComponentRequest,
 };
 
 use crate::cluster::ClusterManager;
@@ -1941,6 +1941,93 @@ pub(crate) async fn active_component_nodes(
         .filter(|(_, status)| status.state == "active")
         .map(|(name, _)| name)
         .collect()
+}
+
+/// A cluster member as the joined rule sees it.
+pub(crate) struct JoinMember {
+    pub name: String,
+    pub role: Option<K0sRole>,
+    pub kubernetes_name: String,
+}
+
+/// The Kubernetes node name of a Spur node. Drain and delete send the Spur name to kubectl, and
+/// k0s registers a node under the host name spurd also defaults to, so the two coincide.
+fn kubernetes_node_name(spur_node: &str) -> &str {
+    spur_node
+}
+
+/// Which members have joined: a control-plane member when its component is active; a worker or
+/// single-node member also when the API lists its Kubernetes node Ready. `None` ready set (the
+/// list was unavailable) means no worker has joined; a member without a role never has.
+pub(crate) fn joined_members(
+    members: &[JoinMember],
+    active: &HashSet<String>,
+    ready: Option<&HashSet<String>>,
+) -> HashSet<String> {
+    members
+        .iter()
+        .filter(|m| active.contains(&m.name))
+        .filter(|m| match m.role {
+            Some(K0sRole::Controller) => true,
+            Some(K0sRole::Worker | K0sRole::Single) => {
+                ready.is_some_and(|ready| ready.contains(&m.kubernetes_name))
+            }
+            None => false,
+        })
+        .map(|m| m.name.clone())
+        .collect()
+}
+
+fn ready_node_names(nodes: Vec<K8sNodeCondition>) -> HashSet<String> {
+    nodes
+        .into_iter()
+        .filter(|n| n.ready)
+        .map(|n| n.name)
+        .collect()
+}
+
+/// The Kubernetes nodes the job cluster's API reports Ready, or `None` when its control plane
+/// cannot say (not up yet, unreachable, refused).
+async fn ready_kubernetes_nodes(cluster: &ClusterManager, job: JobId) -> Option<HashSet<String>> {
+    let mut client = connect_control_plane(cluster, ClusterKey::Job(job))
+        .await
+        .ok()?;
+    let request = ListK8sNodesRequest {
+        cluster_job_id: job,
+    };
+    let response = tokio::time::timeout(AGENT_TIMEOUT, client.list_k8s_nodes(request))
+        .await
+        .ok()?
+        .ok()?;
+    Some(ready_node_names(response.into_inner().nodes))
+}
+
+/// The named members of job cluster `job` that have joined (see [`joined_members`]). One
+/// `ListK8sNodes` call per evaluation, and only when a member needs it.
+pub(crate) async fn joined_nodes(
+    cluster: &ClusterManager,
+    job: JobId,
+    names: &[String],
+) -> HashSet<String> {
+    let active = active_component_nodes(cluster, names).await;
+    let members: Vec<JoinMember> = names
+        .iter()
+        .filter(|name| active.contains(*name))
+        .map(|name| JoinMember {
+            role: cluster.get_node(name).and_then(|n| n.k0s_role),
+            kubernetes_name: kubernetes_node_name(name).to_string(),
+            name: name.clone(),
+        })
+        .collect();
+    let needs_api = members
+        .iter()
+        .any(|m| matches!(m.role, Some(K0sRole::Worker | K0sRole::Single)));
+    let ready = if needs_api {
+        ready_kubernetes_nodes(cluster, job).await
+    } else {
+        None
+    };
+    joined_members(&members, &active, ready.as_ref())
 }
 
 async fn query_component_status(endpoint: String) -> Option<ComponentStatus> {
@@ -5136,5 +5223,87 @@ mod tests {
             settled.failed
         );
         assert_eq!(settled.failed[1].1, "stop of broken failed");
+    }
+
+    fn member(name: &str, role: Option<K0sRole>) -> JoinMember {
+        JoinMember {
+            name: name.into(),
+            role,
+            kubernetes_name: kubernetes_node_name(name).into(),
+        }
+    }
+
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_controller_joins_when_its_component_is_active() {
+        let members = [member("cp", Some(K0sRole::Controller))];
+        assert_eq!(
+            joined_members(&members, &set(&["cp"]), Some(&set(&[]))),
+            set(&["cp"])
+        );
+        assert!(joined_members(&members, &set(&[]), Some(&set(&["cp"]))).is_empty());
+        assert_eq!(
+            joined_members(&members, &set(&["cp"]), None),
+            set(&["cp"]),
+            "a control plane never appears in the node list, so it does not need it"
+        );
+    }
+
+    #[test]
+    fn a_worker_joins_only_when_the_api_lists_it_ready() {
+        let members = [member("w1", Some(K0sRole::Worker))];
+        assert!(joined_members(&members, &set(&["w1"]), Some(&set(&[]))).is_empty());
+        assert!(joined_members(&members, &set(&[]), Some(&set(&["w1"]))).is_empty());
+        assert_eq!(
+            joined_members(&members, &set(&["w1"]), Some(&set(&["w1"]))),
+            set(&["w1"])
+        );
+    }
+
+    #[test]
+    fn a_single_node_joins_only_when_the_api_lists_it_ready() {
+        let members = [member("n1", Some(K0sRole::Single))];
+        assert!(joined_members(&members, &set(&["n1"]), Some(&set(&[]))).is_empty());
+        assert_eq!(
+            joined_members(&members, &set(&["n1"]), Some(&set(&["n1"]))),
+            set(&["n1"])
+        );
+    }
+
+    #[test]
+    fn an_unroled_member_has_not_joined() {
+        let members = [member("x", None)];
+        assert!(joined_members(&members, &set(&["x"]), Some(&set(&["x"]))).is_empty());
+    }
+
+    #[test]
+    fn no_worker_joins_when_the_node_list_is_unavailable() {
+        let members = [
+            member("cp", Some(K0sRole::Controller)),
+            member("w1", Some(K0sRole::Worker)),
+            member("n1", Some(K0sRole::Single)),
+        ];
+        assert_eq!(
+            joined_members(&members, &set(&["cp", "w1", "n1"]), None),
+            set(&["cp"])
+        );
+    }
+
+    #[test]
+    fn ready_nodes_are_only_the_ones_the_api_reports_ready() {
+        let listed = vec![
+            spur_proto::proto::K8sNodeCondition {
+                name: "a".into(),
+                ready: true,
+            },
+            spur_proto::proto::K8sNodeCondition {
+                name: "b".into(),
+                ready: false,
+            },
+        ];
+        assert_eq!(ready_node_names(listed), set(&["a"]));
     }
 }

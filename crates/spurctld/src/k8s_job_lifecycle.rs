@@ -224,7 +224,7 @@ fn is_loopback_host(host: &str) -> bool {
 /// network.
 #[tonic::async_trait]
 pub(crate) trait LifecycleOps: Send + Sync {
-    /// Member nodes whose k0s component is active.
+    /// Member nodes that have joined the cluster.
     async fn joined(&self, record: &K8sJobCluster) -> HashSet<String>;
     /// Put the cluster's kubeconfig on every member. Idempotent.
     async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()>;
@@ -512,7 +512,8 @@ async fn install_on_node(
 #[tonic::async_trait]
 impl LifecycleOps for LiveOps {
     async fn joined(&self, record: &K8sJobCluster) -> HashSet<String> {
-        crate::cluster_k8s::active_component_nodes(&self.cluster, &record.state.member_nodes).await
+        crate::cluster_k8s::joined_nodes(&self.cluster, record.job_id, &record.state.member_nodes)
+            .await
     }
 
     async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
