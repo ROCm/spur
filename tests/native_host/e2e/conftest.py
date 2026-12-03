@@ -337,6 +337,118 @@ def k8s_calico_direct_cluster(ssh_nodes, remote_bin_dir):
     _reset_k0s_all_nodes(c)
 
 
+# Kubernetes cluster jobs (`sbatch --k8s`). With auth=none only root may own one, and a root
+# job needs allow_root_jobs. The long default leaves room for a node that downloads k0s.
+K8S_JOB_PROVISIONING_SECS = 300
+K8S_JOB_SHORT_PROVISIONING_SECS = 60
+# A release that does not exist: spurd's install fails at the checksum manifest, before any download.
+NO_SUCH_K0S_VERSION = "v0.0.0+k0s.0"
+
+
+def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
+                           provisioning_secs: int, unreachable_k0s: bool = False,
+                           admin_kubeconfig: bool = True):
+    c = SpurCluster(ssh_nodes, make_remote_dir(), remote_bin_dir)
+    c.provision()
+    if agent_as_root:
+        c.root_agent_preflight()
+    _reset_k0s_all_nodes(c)
+    cluster = {
+        "enabled": True,
+        "cni": "kuberouter",
+        "k8s_provisioning_timeout_secs": provisioning_secs,
+    }
+    if admin_kubeconfig:
+        cluster["allow_admin_kubeconfig"] = True
+    if unreachable_k0s:
+        # No binary at this path and no such release to install: k0s cannot start on any node.
+        cluster["k0s_binary"] = f"{c.remote_dir}/no-such-k0s"
+        cluster["k0s_version"] = NO_SUCH_K0S_VERSION
+    try:
+        c.start(config_overrides={"cluster": cluster, "auth": {"allow_root_jobs": True}},
+                agent_as_root=agent_as_root)
+    except Exception:
+        c.teardown()
+        raise
+    return c
+
+
+def _finish_k8s_job_cluster(c):
+    """End every cluster job the test submitted and the admin cluster, and wait for k0s to
+    leave every node, while the controller still runs. A forced reset after the daemons stop
+    is the backstop, so a failed test cannot leave k0s on a shared node."""
+    try:
+        for job_id in c.k8s_job_ids:
+            c.k8s_job_cancel(job_id)
+        c.k8s_down(reset=True)
+        c.wait_k8s_phase("down", timeout=180)
+        for index in range(len(c.nodes)):
+            c.wait_k8s_node_clean(index, timeout=240)
+    except Exception:
+        logger.warning("cluster job teardown did not converge; forcing a k0s reset", exc_info=True)
+    c.teardown()
+    _reset_k0s_all_nodes(c)
+
+
+@pytest.fixture
+def k8s_job_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs enabled, spurd as root. Single-node cluster jobs need 1 node, multi-node
+    ones need more (the tests call ``require_nodes``). Skips without sudo."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_PROVISIONING_SECS)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture(params=["root-spurd", "user-spurd"])
+def k8s_job_cluster_by_agent(request, ssh_nodes, remote_bin_dir):
+    """Like ``k8s_job_cluster``, run once with spurd as root and once as the ssh user. For
+    scenarios whose outcome does not depend on the agent, such as a refused submit."""
+    as_root = request.param == "root-spurd"
+    c = _start_k8s_job_cluster(
+        ssh_nodes, remote_bin_dir, agent_as_root=as_root,
+        provisioning_secs=K8S_JOB_PROVISIONING_SECS if as_root else K8S_JOB_SHORT_PROVISIONING_SECS)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_user_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs enabled, spurd as the (non-root) ssh user, with a short provisioning
+    timeout: k0s needs root, so a cluster job here cannot come up."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=False,
+                               provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_unstartable_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs enabled, spurd as root, but k0s cannot be found or installed on any node,
+    and a short provisioning timeout. Only this cluster's config changes; nothing on a node."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS,
+                               unreachable_k0s=True)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_upgrade_cluster(ssh_nodes, remote_bin_dir):
+    """For the upgrade test: skips unless a previous release's binaries are given
+    (``SPUR_TEST_BASELINE_BINARIES_DIR``). The config leaves out ``allow_admin_kubeconfig``,
+    which a previous release may not know."""
+    if not os.environ.get("SPUR_TEST_BASELINE_BINARIES_DIR", "").strip():
+        pytest.skip(
+            "off by default: CI does not provide baseline binaries; set "
+            "SPUR_TEST_BASELINE_BINARIES_DIR to a prior release's binaries to run the upgrade test"
+        )
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_PROVISIONING_SECS, admin_kubeconfig=False)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
 @pytest.fixture
 def ha_cluster(ssh_nodes, remote_bin_dir):
     """3-controller Raft HA cluster: spurctld on every node (real election,
