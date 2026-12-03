@@ -237,7 +237,7 @@ Directories kept because the activity inventory was uncertain, or the
 controller did not confirm them (per batch of 128 job ids), are logged with a
 count (``retained job spools: <reason>``); directories left when the time runs out
 log ``retained remaining job spools`` with the reason. Each path is logged at
-debug level. Directories still in use log ``retained locally owned job spool``
+debug level. Directories still in use log ``retained locally owned directories``
 or ``retained job spool: runtime session, cgroup or process still holds it``;
 removals log ``deleted orphan job spool``. The pass ends with ``startup job
 spool cleanup finished deleted=<n> retained=<n> errors=<n>``.
