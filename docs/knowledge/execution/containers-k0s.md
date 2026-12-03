@@ -222,8 +222,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   commands that do nothing for it.
 - **`k8s_job_lifecycle` ties a job cluster to its job, level-triggered.** `next_step` decides
   from replicated job and record state only, so a new leader resumes anywhere.
-  - A `Suspended` job keeps its cluster; suspending or Suspend-mode preemption of a cluster job
-    is refused (`preemption_mode_for` turns it into Cancel), since k0s runs outside the job.
+  - A `Suspended` job keeps its cluster. Suspend-mode preemption of a cluster job is converted
+    to a cancel (`preemption_mode_for`), since k0s runs outside the job and a suspend would stop
+    nothing.
   - A record whose job is not alive is set `Down` once; the reconcile loop finishes the teardown.
     A running job whose record is `Down` is failed.
   - The script is released only after every member has joined (`launch_gate`, timeout counted from
@@ -233,9 +234,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
     the cluster's API (`ListK8sNodes`, matched by the name the member's agent reports in its
     component status, `kubernetes_node_name`, falling back to the lowercased Spur name; drain and
     delete still send the Spur name); with the list unavailable no such member has joined
-    (`joined_members`). The gate's failure reason names the Spur and Kubernetes node of each
-    worker that is up but not Ready, and the first line of the last list error, which `LiveOps`
-    also logs once per change of `list_error_key` (code and first line, leading timestamp
+    (`joined_members`). The gate's failure reason names each member that did not join with the
+    first line of its last start error, cut to `START_ERROR_REASON_MAX_CHARS` (an agent's refusal
+    is one), the Spur and Kubernetes node of each worker that is up but not Ready, and the first
+    line of the last list error, which `LiveOps` also logs once per change of `list_error_key` (code and first line, leading timestamp
     dropped) and forgets once the cluster no longer awaits its join. The release is re-sent after
     a failover or a partly failed attempt; the agent makes that harmless (agent side below).
   - Failing a job commits the reason first (`ClusterManager::fail_cluster_job`), then cancels the

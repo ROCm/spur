@@ -6455,7 +6455,7 @@ fn k8s_spec_from_proto(spec: spur_proto::proto::K8sClusterSpec) -> Result<K8sJob
         "" | "k0s" => K8sDistro::K0s,
         other => {
             return Err(Status::invalid_argument(format!(
-                "unknown kubernetes distro {other:?}; allowed: \"k0s\""
+                "unsupported Kubernetes distribution {other:?}; the only accepted value is k0s"
             )))
         }
     };
@@ -19289,6 +19289,23 @@ mod tests {
             err.message().contains("coming up"),
             "got: {}",
             err.message()
+        );
+    }
+
+    #[test]
+    fn an_unknown_distribution_is_refused_in_the_clis_words() {
+        let spec = |distro: &str| spur_proto::proto::K8sClusterSpec {
+            name: "dev".into(),
+            distro: distro.into(),
+            ..Default::default()
+        };
+        assert!(k8s_spec_from_proto(spec("")).is_ok());
+        assert!(k8s_spec_from_proto(spec("k0s")).is_ok());
+        let err = k8s_spec_from_proto(spec("k3s")).unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "unsupported Kubernetes distribution \"k3s\"; the only accepted value is k0s"
         );
     }
 

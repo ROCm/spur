@@ -1117,6 +1117,24 @@ fn the_legacy_cluster_ignores_the_reported_job() {
     );
 }
 
+#[tokio::test]
+async fn a_job_clusters_agent_call_that_never_answers_is_bounded() {
+    let never = || std::future::pending::<anyhow::Result<()>>();
+    let err = bound_job_cluster_call(ClusterKey::Job(7), Duration::ZERO, never())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no answer"), "{err}");
+
+    let quick = async { Ok::<_, anyhow::Error>(3) };
+    assert_eq!(
+        bound_job_cluster_call(ClusterKey::Legacy, Duration::ZERO, quick)
+            .await
+            .unwrap(),
+        3,
+        "the legacy call keeps its own bounds"
+    );
+}
+
 #[test]
 fn a_status_row_does_not_show_another_clusters_component_as_up() {
     let mut node = spur_core::node::Node::new("n1".into(), Default::default());

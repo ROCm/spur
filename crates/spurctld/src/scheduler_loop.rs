@@ -3876,7 +3876,7 @@ async fn confirm_dispatch_on_nodes(
 
     let start_gate_timeout_secs = crate::k8s_job_lifecycle::start_gate_timeout_for(
         &spec,
-        cluster.config().cluster.k8s_provisioning_timeout_secs,
+        cluster.k8s_provisioning_timeout_secs(),
     );
 
     // As this run's reservation recorded it.
@@ -11154,6 +11154,29 @@ pub(crate) mod tests {
             let id = submit_and_wait(&cm, cluster_job_spec("op", "olga"));
             assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
             assert!(cm.get_job(id).unwrap().holds_a_placement());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_start_gate_keeps_the_timeout_the_controller_booted_with() {
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
+            let booted = cm.config().cluster.k8s_provisioning_timeout_secs;
+            let (addr, launches, _) = spawn_mock_agent_counting_starts().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("olga", "Operator");
+            let mut lowered = (*cm.config()).clone();
+            lowered.cluster.k8s_provisioning_timeout_secs = 1;
+            cm.replace_config_for_test(lowered);
+
+            let id = submit_and_wait(&cm, cluster_job_spec("dev", "olga"));
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+
+            let launches = launches.lock().unwrap();
+            assert_eq!(
+                launches[0].start_gate_timeout_secs as u64,
+                booted + crate::k8s_job_lifecycle::START_GATE_SLACK_SECS
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

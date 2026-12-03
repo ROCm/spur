@@ -643,6 +643,10 @@ pub struct ClusterManager {
     /// `k8s_job_lifecycle::run`) enabled. Fixed at construction: `reconfigure()` cannot start or
     /// stop a loop, so gates on those loops must not read the live config.
     cluster_loops_started: bool,
+    /// The provisioning timeout the lifecycle loop runs with, fixed at construction like the loop.
+    /// The agent's start gate is derived from it, so a live config change must not move one
+    /// without the other.
+    k8s_provisioning_timeout_secs: u64,
     /// Live cluster configuration, swapped wholesale by `reconfigure()`.
     ///
     /// Held behind `RwLock<Arc<_>>` so `reconfigure` can atomically replace it
@@ -1257,6 +1261,16 @@ impl ClusterManager {
         self.cluster_loops_started
     }
 
+    pub fn k8s_provisioning_timeout_secs(&self) -> u64 {
+        self.k8s_provisioning_timeout_secs
+    }
+
+    /// Swaps the live config as `reconfigure()` does, without its other effects.
+    #[cfg(test)]
+    pub(crate) fn replace_config_for_test(&self, config: SlurmConfig) {
+        *self.config.write() = Arc::new(config);
+    }
+
     #[cfg(test)]
     pub fn new(config: SlurmConfig, state_dir: &Path) -> anyhow::Result<Self> {
         Self::new_with_config_path(config, state_dir, None)
@@ -1284,8 +1298,10 @@ impl ClusterManager {
         let association_cache = Arc::new(AssociationCache::new());
 
         let cluster_loops_started = config.cluster.enabled;
+        let k8s_provisioning_timeout_secs = config.cluster.k8s_provisioning_timeout_secs;
         let cm = Self {
             cluster_loops_started,
+            k8s_provisioning_timeout_secs,
             config: RwLock::new(Arc::new(config)),
             scheduler_interval_secs,
             config_path,
@@ -4410,8 +4426,7 @@ impl ClusterManager {
             return Ok(false);
         }
         self.set_job_launch_failure_detail(job_id, detail)?;
-        let resp = self.propose(WalOperation::job_failed_by_controller(job_id))?;
-        self.run_all_finalized_side_effects(&resp);
+        self.fail_job_by_controller(job_id)?;
         info!(job_id, "cluster job failed by the controller");
         Ok(true)
     }
@@ -4419,8 +4434,16 @@ impl ClusterManager {
     /// Fail a started job that must not be re-pended (see
     /// `JobSpec::may_run_again_after_start`), freeing its nodes.
     fn end_job_that_cannot_run_again(&self, job_id: JobId) -> anyhow::Result<()> {
-        self.propose(WalOperation::job_failed_by_controller(job_id))?;
+        self.fail_job_by_controller(job_id)?;
         info!(job_id, "job cannot run again; ended instead of requeued");
+        Ok(())
+    }
+
+    /// The one transition by which the controller ends a running job as `Failed`; it runs the
+    /// end's side effects (accounting, epilog, mail) that the agent's report would have.
+    fn fail_job_by_controller(&self, job_id: JobId) -> anyhow::Result<()> {
+        let resp = self.propose(WalOperation::job_failed_by_controller(job_id))?;
+        self.run_all_finalized_side_effects(&resp);
         Ok(())
     }
 
@@ -33320,6 +33343,29 @@ state = "UP"
         let ordinary = running_ordinary_job(&cm, "lf-ordinary");
         cm.requeue_job(ordinary).unwrap();
         settle(&cm, ordinary, JobState::Pending);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_job_ended_instead_of_requeued_runs_its_finalized_side_effects() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let id = running_cluster_job(&cm, "ended");
+        let user = cm.get_job(id).unwrap().spec.user;
+
+        cm.requeue_after_launch_failure(id, false).unwrap();
+
+        settle(&cm, id, JobState::Failed);
+        let failed = cm
+            .karma_metrics()
+            .users
+            .into_iter()
+            .find(|(name, _)| *name == user)
+            .map_or(0, |(_, counters)| counters.failed);
+        assert_eq!(
+            failed, 1,
+            "the job's end must reach the finalized side effects"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

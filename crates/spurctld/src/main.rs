@@ -225,6 +225,8 @@ async fn main() -> anyhow::Result<()> {
     if config.cluster.enabled {
         let k8s_cluster = cluster.clone();
         let k8s_raft = raft_handle.clone();
+        let provisioning_timeout =
+            std::time::Duration::from_secs(cluster.k8s_provisioning_timeout_secs());
         let k8s_net = cluster_k8s::ClusterNetworking {
             wg_enabled: config.network.wg_enabled,
             mesh_cidr: config.network.wg_cidr.clone(),
@@ -234,12 +236,9 @@ async fn main() -> anyhow::Result<()> {
             cni_mtu: config.cluster.cni_mtu,
             cni: config.cluster.cni.clone(),
             control_plane_node: config.cluster.control_plane_node.clone(),
-            provisioning_timeout: std::time::Duration::from_secs(
-                config.cluster.k8s_provisioning_timeout_secs,
-            ),
+            provisioning_timeout,
         };
-        let lifecycle_timeout =
-            std::time::Duration::from_secs(config.cluster.k8s_provisioning_timeout_secs);
+        let lifecycle_timeout = provisioning_timeout;
         let lifecycle_cluster = k8s_cluster.clone();
         let lifecycle_raft = k8s_raft.clone();
         tokio::spawn(async move {

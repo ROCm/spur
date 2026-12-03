@@ -1920,12 +1920,31 @@ async fn mint_join_token(
     key: ClusterKey,
     role: &str,
 ) -> anyhow::Result<String> {
-    let mut client = connect_control_plane(cluster, key).await?;
-    let resp = client
-        .create_k0s_join_token(join_token_request(key, role))
+    let mint = async {
+        let mut client = connect_control_plane(cluster, key).await?;
+        let resp = client
+            .create_k0s_join_token(join_token_request(key, role))
+            .await
+            .map_err(|e| anyhow::anyhow!("create_k0s_join_token RPC failed: {e}"))?;
+        Ok(resp.into_inner().join_token)
+    };
+    bound_job_cluster_call(key, AGENT_TIMEOUT, mint).await
+}
+
+/// A job cluster's agent call, bounded as a whole: one control-plane agent that accepts and never
+/// answers must not stall the reconcile of every other cluster, their teardown included. The
+/// legacy cluster's call keeps its own bounds.
+async fn bound_job_cluster_call<T>(
+    key: ClusterKey,
+    limit: Duration,
+    call: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    if key == ClusterKey::Legacy {
+        return call.await;
+    }
+    tokio::time::timeout(limit, call)
         .await
-        .map_err(|e| anyhow::anyhow!("create_k0s_join_token RPC failed: {e}"))?;
-    Ok(resp.into_inner().join_token)
+        .map_err(|_| anyhow::anyhow!("no answer from the control-plane agent within {limit:?}"))?
 }
 
 /// Fetch the admin kubeconfig from the control-plane node's agent (`k0s kubeconfig admin`), for the

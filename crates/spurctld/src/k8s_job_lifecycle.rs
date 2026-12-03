@@ -384,7 +384,8 @@ pub(crate) async fn tick(
         .collect();
     ops.retain_awaiting(&awaiting);
 
-    // One task per cluster so a slow node of one job cannot hold up the others.
+    // One task per cluster, so a slow node of one job does not delay the others within this tick;
+    // the next tick still waits for the slowest.
     let mut tasks = tokio::task::JoinSet::new();
     for id in ids {
         tasks.spawn(drive(cluster.clone(), ops.clone(), id, timeout, now));
