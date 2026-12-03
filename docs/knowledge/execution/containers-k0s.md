@@ -198,6 +198,8 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   stop with reset would wipe the job's k0s.
   `inventory_removals` names the holding job instead of pointing at `spur k8s`
   commands that do nothing for it.
+- **A cluster job's script is held until its cluster is up.** The job is `Running` from
+  dispatch, but `StartJob` is withheld; see `docs/knowledge/execution/job-execution.md` section 3.
 - **Upgrade every controller before the first cluster job runs.** A controller
   from before job clusters cannot deserialize `K8sJobClusterSet` or
   `K8sJobClusterRemove` and fails replaying them.

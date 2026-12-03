@@ -809,7 +809,18 @@ async fn process_assignment_inner(
     };
 
     let dispatched = dispatch_spec.is_some();
-    if let Some(dspec) = dispatch_spec {
+    if let Some(mut dspec) = dispatch_spec {
+        // The stored spec keeps the user's environment; only what reaches the agent is rewritten.
+        let api_host = all_nodes
+            .first()
+            .map(|name| {
+                cluster
+                    .get_node(name)
+                    .and_then(|n| n.address)
+                    .unwrap_or_else(|| name.clone())
+            })
+            .unwrap_or_default();
+        crate::k8s_job_lifecycle::apply_k8s_job_env(&mut dspec, job_id, &api_host);
         match confirm_dispatch_on_nodes(
             cluster.clone(),
             job_id,
@@ -859,9 +870,11 @@ async fn process_assignment_inner(
         return false;
     }
 
+    // A cluster job's script waits for its cluster; the lifecycle loop releases it.
+    let released_here = dispatched && job.spec.k8s.is_none();
     // The job is Running and committed, so anything it launches can now be
     // resolved by the controller. Only here is the workload let go.
-    if dispatched && !start_job_on_nodes(&cluster, job_id, run_attempt, &dispatch_nodes).await {
+    if released_here && !start_job_on_nodes(&cluster, job_id, run_attempt, &dispatch_nodes).await {
         cancel_job_on_nodes(&cluster, job_id, run_attempt, &dispatch_nodes, 0).await;
         // Already Running, so without a transition it would hold its nodes. Both
         // calls name this attempt: the awaits above give a requeue time to land.
@@ -3001,6 +3014,8 @@ struct AgentDispatchParams<'a> {
     /// unknown at dispatch time.
     node_memory_ceiling_mb: u64,
     script_placement: ResolvedPlacement,
+    /// 0 keeps the agent's default gate timeout; a cluster job holds its script far longer.
+    start_gate_timeout_secs: u32,
 }
 
 /// Resolved output paths reported by an agent after a successful launch.
@@ -3281,7 +3296,7 @@ async fn dispatch_to_agent(
             layout_revision: Some(params.layout_revision),
             node_memory_ceiling_mb: params.node_memory_ceiling_mb,
             script_placement: params.script_placement.to_string(),
-            start_gate_timeout_secs: 0,
+            start_gate_timeout_secs: params.start_gate_timeout_secs,
         })
         .await
         .map_err(dispatch_error_from_status)?;
@@ -3808,6 +3823,11 @@ async fn confirm_dispatch_on_nodes(
     let modex_verify_timeout_secs = cluster.config().mpi.modex_verify_timeout_secs;
     let dispatch_timeout = dispatch_deadline(&cluster);
 
+    let start_gate_timeout_secs = crate::k8s_job_lifecycle::start_gate_timeout_for(
+        &spec,
+        cluster.config().cluster.k8s_provisioning_timeout_secs,
+    );
+
     // As this run's reservation recorded it.
     let script_placement = cluster.get_job(job_id).map_or_else(
         || ResolvedPlacement::scanned(spec.script.as_deref()),
@@ -3943,6 +3963,7 @@ async fn confirm_dispatch_on_nodes(
                 layout_revision: delivery.revision,
                 node_memory_ceiling_mb,
                 script_placement,
+                start_gate_timeout_secs,
             };
             let pmix_plan = match build_pmix_plan_proto(&params, &spec, tasks_per_node) {
                 Ok(Some(plan)) => plan,
@@ -4034,6 +4055,7 @@ async fn confirm_dispatch_on_nodes(
                 layout_revision: delivery.revision,
                 node_memory_ceiling_mb,
                 script_placement,
+                start_gate_timeout_secs,
             };
             let dispatch = dispatch_to_agent(&agent_addr, &params);
             // The join below drains every node, so one agent that accepts the call and never answers
@@ -7720,6 +7742,7 @@ pub(crate) mod tests {
             /// start_job fails, standing in for a node that confirmed its
             /// launch but could not then release the workload.
             reject_start: bool,
+            start_calls: Arc<AtomicU32>,
             cancelled_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
             cancel_requests: Arc<std::sync::Mutex<Vec<spur_proto::proto::AgentCancelJobRequest>>>,
             signal_requests: Arc<std::sync::Mutex<Vec<spur_proto::proto::AgentSignalJobRequest>>>,
@@ -7743,6 +7766,7 @@ pub(crate) mod tests {
                 &self,
                 _request: tonic::Request<spur_proto::proto::AgentStartJobRequest>,
             ) -> Result<tonic::Response<()>, tonic::Status> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
                 if self.reject_start {
                     return Err(tonic::Status::internal("job has not been started yet"));
                 }
@@ -8135,6 +8159,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8181,6 +8206,7 @@ pub(crate) mod tests {
                 fanout_calls: capture.then(|| fanout_calls.clone()),
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8217,6 +8243,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: Some(launches.clone()),
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8236,6 +8263,45 @@ pub(crate) mod tests {
             (addr, launches)
         }
 
+        async fn spawn_mock_agent_counting_starts() -> (
+            std::net::SocketAddr,
+            Arc<std::sync::Mutex<Vec<spur_proto::proto::LaunchJobRequest>>>,
+            Arc<AtomicU32>,
+        ) {
+            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = incoming.local_addr().unwrap();
+            let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicU32::new(0));
+            let agent = MockAgent {
+                cancel_calls: Arc::new(AtomicU32::new(0)),
+                release_pmix_calls: Arc::new(AtomicU32::new(0)),
+                reject_launch_as: None,
+                launch_delay: Duration::ZERO,
+                register_delay: Duration::ZERO,
+                reject_with_status: None,
+                fanout_calls: None,
+                launch_requests: Some(launches.clone()),
+                reject_start: false,
+                start_calls: starts.clone(),
+                cancel_delay: Duration::ZERO,
+                cancelled_attempts: Default::default(),
+                cancel_requests: Default::default(),
+                signal_requests: Default::default(),
+                suspend_calls: Default::default(),
+                ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
+            };
+            tokio::spawn(async move {
+                let _ = Server::builder()
+                    .add_service(
+                        spur_proto::proto::slurm_agent_server::SlurmAgentServer::new(agent),
+                    )
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            (addr, launches, starts)
+        }
+
         /// Mock agent whose launch_job always fails with `status`.
         async fn spawn_mock_agent_rejecting_with_status(
             status: tonic::Status,
@@ -8252,6 +8318,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8287,6 +8354,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8322,6 +8390,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: true,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8361,6 +8430,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: cancelled_attempts.clone(),
                 cancel_requests: Default::default(),
@@ -8400,6 +8470,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: cancel_requests.clone(),
@@ -11047,6 +11118,65 @@ pub(crate) mod tests {
             let id = submit_and_wait(&cm, cluster_job_spec("op", "olga"));
             assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
             assert!(cm.get_job(id).unwrap().holds_a_placement());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_is_not_released_at_dispatch() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, launches, starts) = spawn_mock_agent_counting_starts().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("olga", "Operator");
+
+            let mut spec = cluster_job_spec("dev", "olga");
+            spec.environment
+                .insert("KUBECONFIG".into(), "/tmp/mine".into());
+            let id = submit_and_wait(&cm, spec);
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Running);
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                job.spec.environment.get("KUBECONFIG").map(String::as_str),
+                Some("/tmp/mine"),
+                "the stored spec keeps the user's value"
+            );
+            let launches = launches.lock().unwrap();
+            assert_eq!(launches.len(), 1);
+            let request = &launches[0];
+            assert_eq!(
+                request.start_gate_timeout_secs as u64,
+                cm.config().cluster.k8s_provisioning_timeout_secs
+                    + crate::k8s_job_lifecycle::START_GATE_SLACK_SECS
+            );
+            let env = &request.spec.as_ref().unwrap().environment;
+            assert_eq!(env["KUBECONFIG"], format!("/run/spur/k8s/{id}/kubeconfig"));
+            assert_eq!(env["SPUR_K8S_NAME"], "dev");
+            assert!(env["SPUR_K8S_API"].starts_with("https://"));
+            assert!(env["SPUR_K8S_API"].ends_with(":6443"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_ordinary_job_is_released_at_dispatch_as_before() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, launches, starts) = spawn_mock_agent_counting_starts().await;
+            register_node_at(&cm, "n1", addr);
+
+            let id = submit_and_wait(&cm, batch_spec("plain", 1));
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+
+            assert_eq!(cm.get_job(id).unwrap().state, JobState::Running);
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            let launches = launches.lock().unwrap();
+            assert_eq!(launches[0].start_gate_timeout_secs, 0);
+            assert!(launches[0].spec.as_ref().unwrap().environment.is_empty());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -77,6 +77,13 @@ Every production launch runs under `spurstepd`. The agent writes the
   agent sends `Start`, which it does on the controller's `StartJob` RPC. The
   controller sends `StartJob` only after committing the job Running, so an
   `srun` on the script's first line cannot race the job's bookkeeping.
+- A Kubernetes cluster job's script is not released at dispatch: `process_assignment_inner`
+  skips `start_job_on_nodes` for `JobSpec.k8s`, so the job is `Running` while the supervisor
+  holds the script, and the lifecycle loop (`k8s_job_lifecycle`) sends `StartJob` once the
+  cluster is up. The launch carries `start_gate_timeout_secs` (provisioning timeout plus
+  `START_GATE_SLACK_SECS`, so the controller's timeout fires first) and `apply_k8s_job_env`
+  sets `KUBECONFIG`, `SPUR_K8S_NAME`, `SPUR_K8S_API` on the dispatched copy of the spec only.
+  An interactive allocation (`srun_step_dispatch`) has no dispatched script, so nothing is held.
 
 ## 4. Workload launch
 
