@@ -1559,6 +1559,7 @@ mod tests {
     fn pid_reaper_anchors_before_pivot_without_changing_the_child_workdir() {
         const CHILD: &str = "SPUR_CONTAINER_REAPER_ANCHOR_CHILD";
         const FIXTURE: &str = "SPUR_CONTAINER_REAPER_ANCHOR_FIXTURE";
+        const PASSED: &str = "SPUR_CONTAINER_REAPER_ANCHOR_PASSED";
         if std::env::var_os(CHILD).is_none() {
             let directory = container_root_fixture();
             let output = std::process::Command::new("unshare")
@@ -1578,13 +1579,17 @@ mod tests {
                     "container::tests::pid_reaper_anchors_before_pivot_without_changing_the_child_workdir",
                     "--ignored",
                     "--test-threads=1",
+                    "--nocapture",
                 ])
                 .env(CHILD, "1")
                 .env(FIXTURE, directory.path())
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
-            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(PASSED),
+                "{output:?}"
+            );
             return;
         }
         let directory = PathBuf::from(std::env::var_os(FIXTURE).unwrap());
@@ -1629,6 +1634,7 @@ mod tests {
         );
         drop(parent_cwd);
         drop(parent_root);
+        println!("{PASSED}");
     }
 
     #[test]
