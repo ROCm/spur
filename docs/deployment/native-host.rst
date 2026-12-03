@@ -196,10 +196,11 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   the candidates. Without ``CAP_SYS_PTRACE`` these reads can fail and the
   directories are retained. A stuck process read holds no job lock. Contention
   on a job's lifecycle also keeps its directories rather than waiting with an
-  outdated activity snapshot. Network and FUSE holders are classified using
-  each thread's mount table and descriptor mount ids; their file targets are
-  skipped. Pinned inode identities use cached metadata without requesting a
-  remote filesystem refresh, including descriptors absent from a chroot view.
+  outdated activity snapshot. Every holder is pinned with ``O_PATH`` so its
+  path, mount and inode identity describe the same object, including working
+  directories, roots and descriptors. Pinned inode identities use cached
+  metadata without requesting a filesystem refresh, even for network/FUSE
+  holders or mounts absent from a chroot view.
   Tasks sharing a mount namespace can have different chroot views. Cleanup
   inspects each distinct root view and retains candidates if a complete view
   of a foreign namespace cannot be established. An unprivileged agent can

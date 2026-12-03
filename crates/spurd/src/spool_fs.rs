@@ -109,7 +109,7 @@ fn unsupported_openat2(error: nix::errno::Errno) -> bool {
     )
 }
 
-fn mount_id(file: &File) -> io::Result<u64> {
+pub(crate) fn mount_id(file: &File) -> io::Result<u64> {
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
     info.lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))
