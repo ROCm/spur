@@ -107,6 +107,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   `ClusterJobStore` under the supervisor state directory. `AgentService::with_runtime_state_dir`
   points the `K0sAgent` at it. Fence and sidecar rules:
   `docs/knowledge/execution/containers-k0s.md`.
+- Only a root agent advertises `CAP_K8S_JOB_CLUSTER` (`advertises_k8s_job_cluster` in `reporter.rs`):
+  k0s needs root, so a non-root node gets the same controller back-off as an agent that predates it.
 - `StepdLaunchSpec.start_gate_timeout_secs` is `#[serde(default)]`: a supervisor already running,
   or a spec an older spurd wrote, holds the job for `START_GATE_TIMEOUT`.
 

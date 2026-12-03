@@ -11409,7 +11409,10 @@ pub(crate) mod tests {
             assert_eq!(job.state, JobState::Pending);
             assert!(!job.holds_a_placement());
             assert!(
-                job.state_reason().contains("newer spurd on n1"),
+                job.state_reason().contains(
+                    "the spurd on n1 does not support Kubernetes cluster jobs: \
+                     it must be a version that supports them and run as root"
+                ),
                 "{}",
                 job.state_reason()
             );

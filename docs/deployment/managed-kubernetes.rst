@@ -550,7 +550,10 @@ Prerequisites
   If a node's agent does not, the job stays pending with a reason that names
   the nodes. Upgrade those agents.
 - ``spurd`` must run as root on the job's nodes: k0s needs root, and the
-  kubeconfig is installed owned by the job's user.
+  kubeconfig is installed owned by the job's user. A ``spurd`` that is not
+  root does not advertise cluster job support, so the job stays pending with
+  the same reason naming the node, rather than failing when the provisioning
+  timeout passes. Run that agent as root, or keep the job off the node.
 - Nodes that lack k0s download it when the job starts, and the download counts
   against the provisioning timeout. Pre-stage it with
   ``spur k8s install-k0s`` (see `Installing k0s`_) on nodes that are slow or

@@ -280,7 +280,7 @@ pub enum K8sStartRefusal {
     OwnerNotPermitted(String),
     /// The owner's permission cannot be read yet; the job waits.
     OwnerUndetermined(String),
-    /// Some agent is too old to run a cluster job; retry once it is upgraded.
+    /// Some agent cannot host a cluster job (too old, or not running as root); retried later.
     AgentsTooOld(String),
 }
 
@@ -321,7 +321,8 @@ pub fn k8s_start_refusal(
         return None;
     }
     Some(K8sStartRefusal::AgentsTooOld(format!(
-        "a Kubernetes cluster job needs a newer spurd on {}",
+        "the spurd on {} does not support Kubernetes cluster jobs: \
+         it must be a version that supports them and run as root",
         outdated.join(",")
     )))
 }
@@ -657,6 +658,11 @@ mod tests {
         assert!(
             detail.contains("n2,n3") && !detail.contains("n1"),
             "{detail}"
+        );
+        assert_eq!(
+            detail,
+            "the spurd on n2,n3 does not support Kubernetes cluster jobs: \
+             it must be a version that supports them and run as root"
         );
         assert_eq!(k8s_start_refusal(&spec, &nodes[..1], DENIED), None);
     }

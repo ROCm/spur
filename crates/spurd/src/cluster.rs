@@ -1160,8 +1160,6 @@ impl K0sNodeState {
     }
 }
 
-/// Upper bound on one `kubectl get nodes`. The request timeout inside it is shorter so kubectl
-/// reports its own failure first, and both stay under the controller's wait for this call.
 /// A job cluster's start holds the fence while it enables and starts the unit, and nothing can
 /// cancel it, so a hung `systemctl` must not pin the fence.
 const UNIT_START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1177,6 +1175,8 @@ async fn within<T>(
         .map_err(|_| anyhow::anyhow!("timed out after {}s trying to {what}", limit.as_secs()))?
 }
 
+/// Upper bound on one `kubectl get nodes`. The request timeout inside it is shorter so kubectl
+/// reports its own failure first, and both stay under the controller's wait for this call.
 const LIST_NODES_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A node registered in the cluster's API.

@@ -14,6 +14,9 @@ Before you submit, you need:
 - The Operator or Administrator role. Spur refuses a cluster job from anyone
   else. See :doc:`/admin-guide/rbac`.
 - Whole nodes. A cluster job must use ``--exclusive``.
+- ``spurd`` running as root on every node of the job. If a node's agent is not
+  root (or is too old), the job stays pending with a reason that names the
+  node; ask an administrator.
 - ``kubectl``, to use the cluster. Your script runs on the job's nodes. To use the
   cluster from another machine, that machine must reach the control-plane node
   on port 6443.

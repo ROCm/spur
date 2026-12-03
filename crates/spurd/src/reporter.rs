@@ -613,12 +613,7 @@ impl NodeReporter {
             labels,
             join_token: self.join_token.clone(),
             topology: resources.topology.as_ref().map(Into::into),
-            capabilities: vec![
-                spur_core::node::CAP_SIGNAL_JOB.into(),
-                spur_core::node::CAP_STEP_RESOURCES.into(),
-                spur_core::node::CAP_SCRIPT_PLACEMENT.into(),
-                spur_core::node::CAP_K8S_JOB_CLUSTER.into(),
-            ],
+            capabilities: capabilities_for(nix::unistd::geteuid().as_raw()),
             agent_instance: self.agent_instance.clone(),
         }
     }
@@ -849,6 +844,23 @@ struct LayoutReport {
     fingerprint: u64,
     enforcement_error: String,
     blocked_cpus: Vec<spur_proto::proto::GpuBlockedCpus>,
+}
+
+/// A cluster job's k0s units need root, so only a root agent can host one.
+fn advertises_k8s_job_cluster(euid: u32) -> bool {
+    euid == 0
+}
+
+fn capabilities_for(euid: u32) -> Vec<String> {
+    let mut capabilities = vec![
+        spur_core::node::CAP_SIGNAL_JOB.to_string(),
+        spur_core::node::CAP_STEP_RESOURCES.to_string(),
+        spur_core::node::CAP_SCRIPT_PLACEMENT.to_string(),
+    ];
+    if advertises_k8s_job_cluster(euid) {
+        capabilities.push(spur_core::node::CAP_K8S_JOB_CLUSTER.to_string());
+    }
+    capabilities
 }
 
 fn heartbeat_interval() -> tokio::time::Interval {
@@ -3347,11 +3359,33 @@ mod tests {
         let req = reporter.registration_request(&rset(8, 0, vec![]));
         assert_eq!(
             req.capabilities,
+            capabilities_for(nix::unistd::geteuid().as_raw())
+        );
+    }
+
+    #[test]
+    fn a_root_agent_advertises_cluster_job_support() {
+        assert!(advertises_k8s_job_cluster(0));
+        assert_eq!(
+            capabilities_for(0),
             vec![
                 "signal-job".to_string(),
                 "step-resources".to_string(),
                 "script-placement".to_string(),
                 "k8s-job-cluster".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_root_agent_does_not_advertise_cluster_job_support() {
+        assert!(!advertises_k8s_job_cluster(1000));
+        assert_eq!(
+            capabilities_for(1000),
+            vec![
+                "signal-job".to_string(),
+                "step-resources".to_string(),
+                "script-placement".to_string(),
             ]
         );
     }
