@@ -19,6 +19,7 @@ Shared types for every other crate. General WAL schema rules are in root
 ## Job state pitfalls
 
 - `Preempted` is not terminal. It finalizes a run and returns to Pending (requeue) or goes through Completing (cancel). Code checking `is_terminal()` misses it; `is_finalized()` covers terminal plus `Preempted` and `Requeued`.
+- `JobSpec::may_run_again_after_start()` is false for a Kubernetes cluster job: agents refuse a second k0s start for an id they stopped and a `Down` cluster record is final, so every path that would re-pend a started job consults it.
 - `Running -> Requeued` is not a `transition()` edge. Admin requeue goes through `requeue_to_pending()`, kept off the general state machine so nothing else can resurrect a finished run.
 - WAL apply uses `apply_transition()` (same-state move is `NoOp` for replay); live paths use `transition()`.
 - Use `occupies_resources()` for quota/occupancy checks, not `state == Running`. A Pending job with a reserved placement also occupies capacity.

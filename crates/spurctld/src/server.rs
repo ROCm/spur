@@ -12255,6 +12255,59 @@ mod tests {
         ));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fencing_a_cluster_job_ends_it() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service_with_node_identity(&dir).await;
+        let ordinary = running_job_owned_by(&svc, "alice").await;
+        let spec = spur_core::job::JobSpec {
+            name: "cluster".into(),
+            user: "alice".into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 1,
+            work_dir: "/tmp".into(),
+            exclusive: true,
+            k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                name: "fenced".into(),
+                distro: spur_core::k8s_job::K8sDistro::K0s,
+                control_plane: 1,
+            }),
+            ..Default::default()
+        };
+        let job_id = svc.cluster.submit_job(spec).expect("cluster job").job_id;
+        let res = spur_core::resource::ResourceAllocations::with_scalar(1, 1000);
+        let per_node = [("n1".to_string(), res.clone())].into_iter().collect();
+        svc.cluster
+            .start_job(job_id, vec!["n1".into()], res, per_node)
+            .expect("start cluster job");
+        for _ in 0..200 {
+            if svc.cluster.get_job(job_id).map(|j| j.state) == Some(JobState::Running) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+
+        assert!(matches!(
+            svc.fence_stepd_recovery(job_id, run_attempt)
+                .await
+                .expect("fence"),
+            StepdFenceOutcome::Fenced
+        ));
+        let state = svc.cluster.get_job(job_id).expect("job").state;
+        assert!(state != JobState::Pending && state != JobState::Running);
+
+        let ordinary_attempt = svc.cluster.get_job(ordinary).expect("job").run_attempt;
+        svc.fence_stepd_recovery(ordinary, ordinary_attempt)
+            .await
+            .expect("fence ordinary");
+        assert_eq!(
+            svc.cluster.get_job(ordinary).expect("job").state,
+            JobState::Pending
+        );
+    }
+
     // A suspended job never leaves that state on its own, so an erroring fence
     // would be retried by the reporter forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

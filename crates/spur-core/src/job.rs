@@ -920,6 +920,13 @@ impl Default for JobSpec {
 }
 
 impl JobSpec {
+    /// Whether a job that has started may be put back to pending under the same id.
+    /// A Kubernetes cluster job may not: its agents refuse to start a cluster again for an
+    /// id they stopped, and its cluster record is final once down.
+    pub fn may_run_again_after_start(&self) -> bool {
+        self.k8s.is_none()
+    }
+
     /// A batch submission (sbatch, FFI, REST). srun and salloc synthesize a
     /// script too, so its presence alone does not make one.
     pub fn is_batch(&self) -> bool {
@@ -2093,6 +2100,20 @@ mod tests {
         assert!(json.as_object_mut().unwrap().remove("k8s").is_some());
         let spec: JobSpec = serde_json::from_value(json).unwrap();
         assert_eq!(spec.k8s, None);
+    }
+
+    #[test]
+    fn only_a_job_without_a_cluster_request_may_run_again_after_start() {
+        assert!(JobSpec::default().may_run_again_after_start());
+        let cluster = JobSpec {
+            k8s: Some(crate::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: crate::k8s_job::K8sDistro::K0s,
+                control_plane: 1,
+            }),
+            ..Default::default()
+        };
+        assert!(!cluster.may_run_again_after_start());
     }
 
     #[test]

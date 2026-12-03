@@ -2289,13 +2289,19 @@ fn reclaimers<'j>(
 }
 
 /// The unscheduled jobs to forward to federated peers: those still within their
-/// limits after this pass's starts and the evictions in flight.
+/// limits after this pass's starts and the evictions in flight. A cluster job stays
+/// home: an older peer drops the cluster request and would run it as an ordinary job.
 pub(crate) fn federation_candidates(
     limits: &LimitAdmission<'_>,
     unscheduled: &[&spur_core::job::Job],
 ) -> Vec<spur_core::job::Job> {
     limits
-        .fitting(unscheduled.iter().copied())
+        .fitting(
+            unscheduled
+                .iter()
+                .copied()
+                .filter(|job| job.spec.k8s.is_none()),
+        )
         .into_iter()
         .cloned()
         .collect()
