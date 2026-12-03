@@ -21374,12 +21374,13 @@ mod tests {
 
     // The agent carries a host double: its unit probe answers "no live spurd unit" and any step
     // that would reach systemctl, k0s or /etc fails, so a regression that drops the job id fails
-    // the test instead of touching the machine running it. Kubeconfigs go under the state dir.
+    // the test instead of touching the machine running it. Kubeconfigs, the k0s binary and its data dir go under the state dir.
     fn cluster_job_service(state_dir: &std::path::Path) -> AgentService {
         let mut svc = cluster_test_service().with_runtime_state_dir(state_dir);
         let k0s = Arc::get_mut(&mut svc.k0s).expect("the agent is not shared yet");
         k0s.set_host_double(false);
         k0s.set_kubeconfig_root(state_dir.join("run"));
+        k0s.set_k0s_paths(state_dir.join("no-k0s"), state_dir.join("k0s-data"));
         svc
     }
 

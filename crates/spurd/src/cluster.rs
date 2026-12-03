@@ -1499,6 +1499,12 @@ impl K0sAgent {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_k0s_paths(&mut self, binary: PathBuf, data_dir: PathBuf) {
+        self.k0s_binary = binary;
+        self.k0s_data_dir = data_dir;
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_host_double(&mut self, owned_unit_present: bool) {
         let presence = if owned_unit_present {
             UnitPresence::Live
@@ -1894,23 +1900,42 @@ impl K0sAgent {
             let outcome = write_cdi_spec().await;
             record_cdi_write(&mut written, outcome, Path::new(CDI_SPEC_PATH));
         }
-        // Control-plane nodes (controller/single) run k0s's manifest deployer, so ship the storage
-        // addon by writing its manifest there for k0s to apply (best-effort — a bad write must not
-        // block the control plane). k0s bundles no storage, so without this a PVC workload hangs.
-        if matches!(role, ClusterRole::Controller | ClusterRole::Single)
-            && self.storage_provisioner == "local-path"
-        {
-            if let Err(e) = self.write_local_path_manifest().await {
-                warn!(error = %e, "failed to write local-path storage manifest (continuing)");
-            }
-        }
         let sup = ClusterSupervisor::new(cfg);
-        self.commit_start(cluster_job_id, &written, || async {
+        self.launch_committed(cluster_job_id, role, &written, || async {
             let up = self.bring_up(sup, did_install.then_some(start_began));
             if cluster_job_id == 0 {
                 return up.await;
             }
             within(UNIT_START_TIMEOUT, "enable and start the k0s unit", up).await
+        })
+        .await
+    }
+
+    /// Commit the start, then ship the storage addon and launch. Nothing goes under the k0s data
+    /// directory before the commit, so a start refused because its job was stopped leaves the
+    /// node free of cluster data.
+    async fn launch_committed<T, F, Fut>(
+        &self,
+        job: u32,
+        role: ClusterRole,
+        written: &[PathBuf],
+        up: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        self.commit_start(job, written, || async {
+            // Control-plane nodes run the k0s manifest deployer; k0s bundles no storage, so a PVC
+            // workload hangs without this. Best-effort: a bad write must not block the control plane.
+            if matches!(role, ClusterRole::Controller | ClusterRole::Single)
+                && self.storage_provisioner == "local-path"
+            {
+                if let Err(e) = self.write_local_path_manifest().await {
+                    warn!(error = %e, "failed to write local-path storage manifest (continuing)");
+                }
+            }
+            up().await
         })
         .await
     }
@@ -1968,8 +1993,9 @@ impl K0sAgent {
         }
         Err(JobRefused(format!(
             "{dir} holds cluster data left by an earlier cluster; on this node, as root, run \
-             `k0s reset` (or remove {dir}) before starting a cluster job",
-            dir = self.k0s_data_dir.display()
+             `{k0s} reset` (or remove {dir}) before starting a cluster job",
+            dir = self.k0s_data_dir.display(),
+            k0s = self.k0s_binary.display()
         ))
         .into())
     }
@@ -2115,11 +2141,16 @@ impl K0sAgent {
         Ok(())
     }
 
+    /// k0s applies manifests found under `manifests` in its data directory.
+    fn manifests_dir(&self) -> PathBuf {
+        self.k0s_data_dir.join("manifests")
+    }
+
     /// Ship the local-path storage provisioner: render the manifest with the configured PV directory
     /// and write it into k0s's manifest-deployer dir, which the k0s controller applies + reconciles.
     /// Control-plane only (that is where the manifest deployer runs). Idempotent — overwrites.
     async fn write_local_path_manifest(&self) -> anyhow::Result<()> {
-        let dir = Path::new(spur_core::k0s::K0S_MANIFESTS_DIR).join("local-path");
+        let dir = self.manifests_dir().join("local-path");
         tokio::fs::create_dir_all(&dir)
             .await
             .with_context(|| format!("create k0s manifests dir {}", dir.display()))?;
@@ -4545,6 +4576,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_start_refused_at_commit_leaves_no_cluster_data() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        let started = AtomicBool::new(false);
+        let err = agent
+            .launch_committed(7, ClusterRole::Single, &[], || async {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .expect_err("job 7 was stopped meanwhile");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(!agent.cluster_data_left().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_committed_start_has_the_storage_manifest_in_place_when_the_unit_launches() {
+        for job in [0u32, 7] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let agent = job_agent(dir.path());
+            if job != 0 {
+                agent.admit_start(job).await.unwrap();
+            }
+            let path = dir
+                .path()
+                .join("k0s-data/manifests/local-path/local-path.yaml");
+            let expected = spur_core::k0s::k0s_local_path_manifest(&agent.local_path_dir);
+            let seen = agent
+                .launch_committed(job, ClusterRole::Controller, &[], || async {
+                    Ok(std::fs::read_to_string(&path).ok())
+                })
+                .await
+                .unwrap();
+            assert_eq!(seen.as_deref(), Some(expected.as_str()), "job {job}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_start_writes_no_storage_manifest() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent
+            .launch_committed(0, ClusterRole::Worker, &[], || async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!agent.cluster_data_left().await.unwrap());
+    }
+
+    #[test]
+    fn the_manifest_directory_follows_the_k0s_data_directory() {
+        let agent = K0sAgent::from_config(&spur_core::config::ClusterConfig::default());
+        assert_eq!(
+            agent.manifests_dir(),
+            Path::new(spur_core::k0s::K0S_MANIFESTS_DIR)
+        );
+    }
+
+    #[tokio::test]
     async fn a_stop_with_reset_succeeds_where_k0s_was_never_installed() {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = job_agent(dir.path());
@@ -4756,7 +4857,8 @@ mod tests {
             text.contains(&dir.path().join("k0s-data").display().to_string()),
             "{text}"
         );
-        assert!(text.contains("as root, run `k0s reset`"), "{text}");
+        let reset = format!("as root, run `{} reset`", agent.k0s_binary.display());
+        assert!(text.contains(&reset), "{text}");
         assert!(!text.contains("spur k8s down"), "{text}");
         assert_eq!(agent.cluster_job().await.unwrap(), None);
     }
