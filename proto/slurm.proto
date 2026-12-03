@@ -1738,6 +1738,10 @@ message GetClusterComponentStatusResponse {
   // The running unit was written by spurd, not by `k0s install` or an operator. Agents that
   // predate this field always report false.
   bool spurd_owned = 4;
+  // The name this node's kubelet registers under in the cluster's API (the lowercased OS
+  // hostname), set whenever a k0s component runs here. Empty from agents that predate this
+  // field, and when the hostname cannot be read.
+  string kubernetes_node_name = 5;
 }
 
 // -- Control-plane-only cluster admin messages --

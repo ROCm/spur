@@ -1157,6 +1157,19 @@ pub struct K8sNode {
     pub ready: bool,
 }
 
+/// The name this node's kubelet registers under: k0s passes no `--hostname-override`, so it is
+/// the OS hostname lowercased, whatever name spurd registered with the controller. Empty when
+/// the hostname cannot be read.
+pub fn kubernetes_node_name() -> String {
+    kubernetes_node_name_from(hostname::get)
+}
+
+fn kubernetes_node_name_from(os_hostname: impl FnOnce() -> std::io::Result<OsString>) -> String {
+    os_hostname()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
 fn list_nodes_args() -> Vec<String> {
     [
         "kubectl",
@@ -3763,6 +3776,16 @@ mod tests {
     #[test]
     fn unparseable_output_is_an_error() {
         assert!(parse_k8s_nodes("error: the server is unavailable").is_err());
+    }
+
+    #[test]
+    fn the_agent_reports_its_lowercased_hostname() {
+        assert_eq!(
+            kubernetes_node_name_from(|| Ok(OsString::from("GPU-Node-07.Lab"))),
+            "gpu-node-07.lab"
+        );
+        let unreadable = || Err(std::io::Error::other("no hostname"));
+        assert_eq!(kubernetes_node_name_from(unreadable), "");
     }
 
     #[test]

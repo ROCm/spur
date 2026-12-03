@@ -15,7 +15,7 @@ use spur_proto::proto::InstallK8sKubeconfigRequest;
 use tracing::{debug, error, info, warn};
 
 use crate::cluster::{ClusterManager, JobFilter};
-use crate::cluster_k8s::ClusterKey;
+use crate::cluster_k8s::{ClusterKey, JoinReport};
 use crate::raft::RaftHandle;
 
 const LIFECYCLE_INTERVAL: Duration = Duration::from_secs(5);
@@ -91,7 +91,8 @@ pub enum LaunchGate {
     Failed(String),
 }
 
-/// `joined`: member nodes whose k0s component is active.
+/// `joined`: member nodes that have joined the cluster, which for a worker or single node means
+/// its Kubernetes node is Ready in the cluster's API, not only that its k0s component is active.
 pub fn launch_gate(
     members: &[String],
     joined: &HashSet<String>,
@@ -114,6 +115,35 @@ pub fn launch_gate(
         waited.as_secs(),
         missing.join(", ")
     ))
+}
+
+/// Why members that look up are still not part of the cluster, to append to the gate's failure.
+pub(crate) fn join_detail(not_ready: &[(String, String)], list_error: Option<&str>) -> String {
+    let mut detail = String::new();
+    if !not_ready.is_empty() {
+        let nodes: Vec<String> = not_ready
+            .iter()
+            .map(|(spur, kubernetes)| format!("{spur} (Kubernetes node {kubernetes})"))
+            .collect();
+        detail.push_str(&format!(
+            "; k0s is active but the cluster's API does not list these nodes Ready: {}",
+            nodes.join(", ")
+        ));
+    }
+    if let Some(error) = list_error {
+        detail.push_str(&format!(
+            "; the cluster's node list was unavailable: {error}"
+        ));
+    }
+    detail
+}
+
+/// Whether a node-list failure is worth a log line: only when its message differs from the last
+/// one logged for the cluster, so a cluster stuck on one error logs it once. Records `current`.
+pub(crate) fn should_log_list_error(last: &mut Option<String>, current: Option<&str>) -> bool {
+    let changed = last.as_deref() != current;
+    *last = current.map(str::to_string);
+    changed && current.is_some()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -224,8 +254,8 @@ fn is_loopback_host(host: &str) -> bool {
 /// network.
 #[tonic::async_trait]
 pub(crate) trait LifecycleOps: Send + Sync {
-    /// Member nodes that have joined the cluster.
-    async fn joined(&self, record: &K8sJobCluster) -> HashSet<String>;
+    /// Which member nodes have joined the cluster, and why the others have not.
+    async fn joined(&self, record: &K8sJobCluster) -> JoinReport;
     /// Put the cluster's kubeconfig on every member. Idempotent.
     async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()>;
     /// Let the held script go on every node.
@@ -343,10 +373,13 @@ async fn await_join(
         return;
     }
     let waited = waited_since_start(job, now);
-    let joined = ops.joined(record).await;
-    match launch_gate(&record.state.member_nodes, &joined, waited, timeout) {
+    let report = ops.joined(record).await;
+    match launch_gate(&record.state.member_nodes, &report.joined, waited, timeout) {
         LaunchGate::Wait => {}
-        LaunchGate::Failed(reason) => end_job(ops, job, reason).await,
+        LaunchGate::Failed(reason) => {
+            let detail = join_detail(&report.not_ready, report.list_error.as_deref());
+            end_job(ops, job, format!("{reason}{detail}")).await
+        }
         LaunchGate::Ready => release(cluster, ops, job, record, waited, timeout).await,
     }
 }
@@ -457,11 +490,34 @@ async fn hand_over(
 /// The real probes and actions: agent RPCs and the replicated job table.
 pub(crate) struct LiveOps {
     cluster: Arc<ClusterManager>,
+    /// The last node-list failure logged per cluster. Leader-local: a new leader logs it again.
+    list_errors: std::sync::Mutex<std::collections::HashMap<JobId, String>>,
 }
 
 impl LiveOps {
     pub(crate) fn new(cluster: Arc<ClusterManager>) -> Self {
-        Self { cluster }
+        Self {
+            cluster,
+            list_errors: Default::default(),
+        }
+    }
+
+    fn note_list_error(&self, job_id: JobId, error: Option<&str>) {
+        let mut errors = self
+            .list_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut last = errors.remove(&job_id);
+        if should_log_list_error(&mut last, error) {
+            warn!(
+                job_id,
+                error = error.unwrap_or_default(),
+                "could not list the cluster's Kubernetes nodes"
+            );
+        }
+        if let Some(last) = last {
+            errors.insert(job_id, last);
+        }
     }
 
     async fn install_on_members(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
@@ -535,9 +591,15 @@ async fn install_on_node(
 
 #[tonic::async_trait]
 impl LifecycleOps for LiveOps {
-    async fn joined(&self, record: &K8sJobCluster) -> HashSet<String> {
-        crate::cluster_k8s::joined_nodes(&self.cluster, record.job_id, &record.state.member_nodes)
-            .await
+    async fn joined(&self, record: &K8sJobCluster) -> JoinReport {
+        let report = crate::cluster_k8s::joined_nodes(
+            &self.cluster,
+            record.job_id,
+            &record.state.member_nodes,
+        )
+        .await;
+        self.note_list_error(record.job_id, report.list_error.as_deref());
+        report
     }
 
     async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
@@ -598,7 +660,7 @@ pub(crate) mod test_support {
     use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
     use spur_core::resource::ResourceAllocations;
 
-    use super::{Job, LifecycleOps};
+    use super::{Job, JoinReport, LifecycleOps};
     use crate::cluster::tests::wait_for;
     use crate::cluster::ClusterManager;
 
@@ -607,6 +669,8 @@ pub(crate) mod test_support {
     /// Probes and actions scripted by the test; actions are recorded, not performed.
     pub(crate) struct FakeOps {
         joined: Mutex<HashSet<String>>,
+        not_ready: Mutex<Vec<(String, String)>>,
+        list_error: Mutex<Option<String>>,
         calls: Mutex<Vec<String>>,
         release_fails: Mutex<bool>,
         fail_commits: Mutex<bool>,
@@ -617,6 +681,8 @@ pub(crate) mod test_support {
         pub(crate) fn new(joined: &[&str]) -> Arc<Self> {
             Arc::new(Self {
                 joined: Mutex::new(joined.iter().map(|n| n.to_string()).collect()),
+                not_ready: Mutex::default(),
+                list_error: Mutex::default(),
                 calls: Mutex::default(),
                 release_fails: Mutex::default(),
                 fail_commits: Mutex::new(true),
@@ -626,6 +692,15 @@ pub(crate) mod test_support {
 
         pub(crate) fn join(&self, node: &str) {
             self.joined.lock().unwrap().insert(node.to_string());
+        }
+
+        /// What the next probe reports about members that are up but have not joined.
+        pub(crate) fn report_unjoined(&self, not_ready: &[(&str, &str)], list_error: Option<&str>) {
+            *self.not_ready.lock().unwrap() = not_ready
+                .iter()
+                .map(|(spur, kubernetes)| (spur.to_string(), kubernetes.to_string()))
+                .collect();
+            *self.list_error.lock().unwrap() = list_error.map(str::to_string);
         }
 
         pub(crate) fn fail_release(&self, fails: bool) {
@@ -649,8 +724,12 @@ pub(crate) mod test_support {
 
     #[tonic::async_trait]
     impl LifecycleOps for FakeOps {
-        async fn joined(&self, _record: &K8sJobCluster) -> HashSet<String> {
-            self.joined.lock().unwrap().clone()
+        async fn joined(&self, _record: &K8sJobCluster) -> JoinReport {
+            JoinReport {
+                joined: self.joined.lock().unwrap().clone(),
+                not_ready: self.not_ready.lock().unwrap().clone(),
+                list_error: self.list_error.lock().unwrap().clone(),
+            }
         }
 
         async fn install_kubeconfig(
@@ -873,6 +952,40 @@ mod tests {
         );
         assert!(reason.contains("b, c"), "{reason}");
         assert!(!reason.contains("a,"), "{reason}");
+    }
+
+    #[test]
+    fn the_failure_names_workers_that_are_up_but_not_ready() {
+        let detail = join_detail(&[("node1".into(), "vm-a".into())], None);
+        assert!(
+            detail.contains("does not list these nodes Ready"),
+            "{detail}"
+        );
+        assert!(detail.contains("node1 (Kubernetes node vm-a)"), "{detail}");
+        assert!(!detail.contains("unavailable"), "{detail}");
+    }
+
+    #[test]
+    fn the_failure_carries_the_last_node_list_error() {
+        let detail = join_detail(&[], Some("Unavailable: connection refused"));
+        assert!(
+            detail.contains("node list was unavailable: Unavailable: connection refused"),
+            "{detail}"
+        );
+        assert_eq!(join_detail(&[], None), "");
+    }
+
+    #[test]
+    fn a_node_list_error_is_logged_once_until_it_changes() {
+        let mut last = None;
+        assert!(should_log_list_error(&mut last, Some("refused")));
+        assert!(!should_log_list_error(&mut last, Some("refused")));
+        assert!(should_log_list_error(&mut last, Some("timed out")));
+        assert!(!should_log_list_error(&mut last, None));
+        assert!(
+            should_log_list_error(&mut last, Some("timed out")),
+            "a recovery in between makes the same error news again"
+        );
     }
 
     #[test]
@@ -1217,6 +1330,27 @@ mod tests {
             assert!(calls[0].contains("Kubernetes cluster provisioning"));
             assert!(calls[0].contains("n2, n3"), "{calls:?}");
             assert!(!cm.k8s_job_cluster(id).unwrap().script_released);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_timeout_names_the_nodes_it_looked_for_and_the_list_error() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1"]);
+            fake.report_unjoined(&[("n2", "vm-b")], Some("Unavailable: kubectl failed"));
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let late = cm.get_job(id).unwrap().start_time.unwrap()
+                + chrono::Duration::from_std(TIMEOUT).unwrap()
+                + chrono::Duration::seconds(1);
+            tick_at(&cm, &fake, late).await;
+
+            let calls = fake.calls();
+            assert!(calls[0].contains("n2 (Kubernetes node vm-b)"), "{calls:?}");
+            assert!(
+                calls[0].contains("Unavailable: kubectl failed"),
+                "{calls:?}"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

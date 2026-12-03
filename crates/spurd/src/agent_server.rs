@@ -11236,11 +11236,17 @@ impl SlurmAgent for AgentService {
         _request: Request<GetClusterComponentStatusRequest>,
     ) -> Result<Response<GetClusterComponentStatusResponse>, Status> {
         let status = self.k0s.status().await;
+        let kubernetes_node_name = if status.role.is_empty() {
+            String::new()
+        } else {
+            crate::cluster::kubernetes_node_name()
+        };
         Ok(Response::new(GetClusterComponentStatusResponse {
             role: status.role,
             component_state: status.state,
             enabled: status.enabled,
             spurd_owned: status.spurd_owned,
+            kubernetes_node_name,
         }))
     }
 

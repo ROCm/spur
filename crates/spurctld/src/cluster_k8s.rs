@@ -34,6 +34,10 @@ use crate::raft::RaftHandle;
 /// Per-agent RPC dial timeout.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the controller waits for a control-plane agent to list the cluster's nodes. The agent
+/// bounds its own kubectl at 10s, so its error reaches the controller before this wait ends.
+const LIST_NODES_WAIT: Duration = Duration::from_secs(15);
+
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Network CIDRs the reconcile loop needs (from `[network]` + `[cluster]` config).
@@ -1892,6 +1896,8 @@ struct ComponentStatus {
     enabled: bool,
     /// The unit was written by spurd; agents that predate the field report false.
     spurd_owned: bool,
+    /// The name the node's kubelet registers under; empty from agents that predate the field.
+    kubernetes_node_name: String,
 }
 
 /// Query a node's live k0s component via its agent, with a timeout. Returns None if the node is
@@ -1926,34 +1932,29 @@ async fn fetch_component_statuses(
     out
 }
 
-/// The named nodes whose k0s component its agent reports `active`. One `AGENT_TIMEOUT` bounds the
-/// whole probe; a node that does not answer is simply absent.
-pub(crate) async fn active_component_nodes(
-    cluster: &ClusterManager,
-    names: &[String],
-) -> HashSet<String> {
-    let nodes: Vec<spur_core::node::Node> =
-        names.iter().filter_map(|n| cluster.get_node(n)).collect();
-    let refs: Vec<&spur_core::node::Node> = nodes.iter().collect();
-    fetch_component_statuses(&refs)
-        .await
-        .into_iter()
-        .filter(|(_, status)| status.state == "active")
-        .map(|(name, _)| name)
-        .collect()
-}
-
 /// A cluster member as the joined rule sees it.
 pub(crate) struct JoinMember {
     pub name: String,
     pub role: Option<K0sRole>,
+    /// Lowercased: Kubernetes node names are, and the API's names are lowercased to match.
     pub kubernetes_name: String,
 }
 
-/// The Kubernetes node name of a Spur node. Drain and delete send the Spur name to kubectl, and
-/// k0s registers a node under the host name spurd also defaults to, so the two coincide.
-fn kubernetes_node_name(spur_node: &str) -> &str {
-    spur_node
+impl JoinMember {
+    /// `reported` is the Kubernetes node name the member's agent reports; an agent that predates
+    /// the field reports none, and then the Spur node name is the best guess.
+    pub(crate) fn new(name: &str, role: Option<K0sRole>, reported: &str) -> Self {
+        let kubernetes_name = if reported.is_empty() { name } else { reported };
+        Self {
+            name: name.to_string(),
+            role,
+            kubernetes_name: kubernetes_name.to_lowercase(),
+        }
+    }
+
+    fn needs_api(&self) -> bool {
+        matches!(self.role, Some(K0sRole::Worker | K0sRole::Single))
+    }
 }
 
 /// Which members have joined: a control-plane member when its component is active; a worker or
@@ -1978,56 +1979,108 @@ pub(crate) fn joined_members(
         .collect()
 }
 
+/// The `(Spur node, Kubernetes node)` pairs of members whose component is active but whose
+/// Kubernetes node the API did not list Ready.
+pub(crate) fn active_but_not_ready(
+    members: &[JoinMember],
+    active: &HashSet<String>,
+    joined: &HashSet<String>,
+) -> Vec<(String, String)> {
+    members
+        .iter()
+        .filter(|m| m.needs_api() && active.contains(&m.name) && !joined.contains(&m.name))
+        .map(|m| (m.name.clone(), m.kubernetes_name.clone()))
+        .collect()
+}
+
 fn ready_node_names(nodes: Vec<K8sNodeCondition>) -> HashSet<String> {
     nodes
         .into_iter()
         .filter(|n| n.ready)
-        .map(|n| n.name)
+        .map(|n| n.name.to_lowercase())
         .collect()
 }
 
-/// The Kubernetes nodes the job cluster's API reports Ready, or `None` when its control plane
-/// cannot say (not up yet, unreachable, refused).
-async fn ready_kubernetes_nodes(cluster: &ClusterManager, job: JobId) -> Option<HashSet<String>> {
+/// The Kubernetes nodes the job cluster's API reports Ready, or why its control plane could not
+/// say (not up yet, unreachable, refused).
+async fn ready_kubernetes_nodes(
+    cluster: &ClusterManager,
+    job: JobId,
+) -> Result<HashSet<String>, String> {
     let mut client = connect_control_plane(cluster, ClusterKey::Job(job))
         .await
-        .ok()?;
+        .map_err(|e| format!("no control-plane agent: {e:#}"))?;
     let request = ListK8sNodesRequest {
         cluster_job_id: job,
     };
-    let response = tokio::time::timeout(AGENT_TIMEOUT, client.list_k8s_nodes(request))
+    let response = tokio::time::timeout(LIST_NODES_WAIT, client.list_k8s_nodes(request))
         .await
-        .ok()?
-        .ok()?;
-    Some(ready_node_names(response.into_inner().nodes))
+        .map_err(|_| format!("no answer within {}s", LIST_NODES_WAIT.as_secs()))?
+        .map_err(|status| format!("{}: {}", status.code(), status.message()))?;
+    Ok(ready_node_names(response.into_inner().nodes))
 }
 
-/// The named members of job cluster `job` that have joined (see [`joined_members`]). One
-/// `ListK8sNodes` call per evaluation, and only when a member needs it.
+/// What one evaluation of a job cluster's membership found.
+#[derive(Debug, Default)]
+pub(crate) struct JoinReport {
+    pub joined: HashSet<String>,
+    /// Active workers the API did not list Ready, as `(Spur node, Kubernetes node)`.
+    pub not_ready: Vec<(String, String)>,
+    /// Why the node list was unavailable, when a member needed it and it was.
+    pub list_error: Option<String>,
+}
+
+/// The members of job cluster `job` that have joined (see [`joined_members`]). One
+/// `ListK8sNodes` call per evaluation, and only when an active member needs it.
 pub(crate) async fn joined_nodes(
     cluster: &ClusterManager,
     job: JobId,
     names: &[String],
-) -> HashSet<String> {
-    let active = active_component_nodes(cluster, names).await;
+) -> JoinReport {
+    let nodes: Vec<spur_core::node::Node> =
+        names.iter().filter_map(|n| cluster.get_node(n)).collect();
+    let refs: Vec<&spur_core::node::Node> = nodes.iter().collect();
+    let statuses = fetch_component_statuses(&refs).await;
+    let active: HashSet<String> = statuses
+        .iter()
+        .filter(|(_, status)| status.state == "active")
+        .map(|(name, _)| name.clone())
+        .collect();
     let members: Vec<JoinMember> = names
         .iter()
-        .filter(|name| active.contains(*name))
-        .map(|name| JoinMember {
-            role: cluster.get_node(name).and_then(|n| n.k0s_role),
-            kubernetes_name: kubernetes_node_name(name).to_string(),
-            name: name.clone(),
+        .map(|name| {
+            let reported = statuses
+                .get(name)
+                .map_or("", |s| s.kubernetes_node_name.as_str());
+            JoinMember::new(
+                name,
+                cluster.get_node(name).and_then(|n| n.k0s_role),
+                reported,
+            )
         })
         .collect();
     let needs_api = members
         .iter()
-        .any(|m| matches!(m.role, Some(K0sRole::Worker | K0sRole::Single)));
-    let ready = if needs_api {
-        ready_kubernetes_nodes(cluster, job).await
+        .any(|m| m.needs_api() && active.contains(&m.name));
+    let (ready, list_error) = if needs_api {
+        match ready_kubernetes_nodes(cluster, job).await {
+            Ok(ready) => (Some(ready), None),
+            Err(error) => (None, Some(error)),
+        }
     } else {
-        None
+        (None, None)
     };
-    joined_members(&members, &active, ready.as_ref())
+    let joined = joined_members(&members, &active, ready.as_ref());
+    let not_ready = if ready.is_some() {
+        active_but_not_ready(&members, &active, &joined)
+    } else {
+        Vec::new()
+    };
+    JoinReport {
+        joined,
+        not_ready,
+        list_error,
+    }
 }
 
 async fn query_component_status(endpoint: String) -> Option<ComponentStatus> {
@@ -2043,6 +2096,7 @@ async fn query_component_status(endpoint: String) -> Option<ComponentStatus> {
             state: r.component_state,
             enabled: r.enabled,
             spurd_owned: r.spurd_owned,
+            kubernetes_node_name: r.kubernetes_node_name,
         })
     };
     tokio::time::timeout(AGENT_TIMEOUT, fut)
@@ -4289,6 +4343,7 @@ mod tests {
             state: state.to_string(),
             enabled: state == "active",
             spurd_owned,
+            kubernetes_node_name: String::new(),
         }
     }
 
@@ -5226,11 +5281,7 @@ mod tests {
     }
 
     fn member(name: &str, role: Option<K0sRole>) -> JoinMember {
-        JoinMember {
-            name: name.into(),
-            role,
-            kubernetes_name: kubernetes_node_name(name).into(),
-        }
+        JoinMember::new(name, role, "")
     }
 
     fn set(names: &[&str]) -> HashSet<String> {
@@ -5270,6 +5321,59 @@ mod tests {
         assert_eq!(
             joined_members(&members, &set(&["n1"]), Some(&set(&["n1"]))),
             set(&["n1"])
+        );
+    }
+
+    #[test]
+    fn a_worker_joins_under_the_name_its_agent_reports() {
+        let members = [JoinMember::new("node1", Some(K0sRole::Worker), "vm-a")];
+        assert_eq!(
+            joined_members(&members, &set(&["node1"]), Some(&set(&["vm-a"]))),
+            set(&["node1"])
+        );
+        assert!(
+            joined_members(&members, &set(&["node1"]), Some(&set(&["node1"]))).is_empty(),
+            "the Spur name is not what the API lists"
+        );
+    }
+
+    #[test]
+    fn a_worker_whose_agent_reports_no_name_matches_its_lowercased_spur_name() {
+        let members = [JoinMember::new("Node1", Some(K0sRole::Worker), "")];
+        assert_eq!(members[0].kubernetes_name, "node1");
+        assert_eq!(
+            joined_members(&members, &set(&["Node1"]), Some(&set(&["node1"]))),
+            set(&["Node1"])
+        );
+    }
+
+    #[test]
+    fn node_names_are_compared_case_insensitively() {
+        let members = [JoinMember::new("n1", Some(K0sRole::Worker), "GPU-Host-3")];
+        let listed = ready_node_names(vec![spur_proto::proto::K8sNodeCondition {
+            name: "Gpu-HOST-3".into(),
+            ready: true,
+        }]);
+        assert_eq!(
+            joined_members(&members, &set(&["n1"]), Some(&listed)),
+            set(&["n1"])
+        );
+    }
+
+    #[test]
+    fn only_active_workers_missing_from_the_ready_set_are_not_ready() {
+        let members = [
+            JoinMember::new("cp", Some(K0sRole::Controller), ""),
+            JoinMember::new("w1", Some(K0sRole::Worker), "vm-a"),
+            JoinMember::new("w2", Some(K0sRole::Worker), "vm-b"),
+            JoinMember::new("w3", Some(K0sRole::Worker), "vm-c"),
+        ];
+        let active = set(&["cp", "w1", "w2"]);
+        let joined = joined_members(&members, &active, Some(&set(&["vm-a"])));
+        assert_eq!(
+            active_but_not_ready(&members, &active, &joined),
+            [("w2".to_string(), "vm-b".to_string())],
+            "w3 is not active and the controller never needs the API"
         );
     }
 

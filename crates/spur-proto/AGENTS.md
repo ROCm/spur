@@ -21,8 +21,10 @@ them with explicit `cargo:rerun-if-changed`.
   legacy cluster (`spur k8s up`). `InstallK8sKubeconfig` and `LaunchJobRequest.start_gate_timeout_secs`
   (0 = agent default) belong to agents advertising `CAP_K8S_JOB_CLUSTER`; an older agent ignores
   the fields, so a controller must check the capability before relying on them.
-- `ListK8sNodes` is served by a control-plane agent; an agent without it answers `Unimplemented`,
-  which a controller must treat as "no node Ready".
+- An agent advertising `CAP_K8S_JOB_CLUSTER` also serves `ListK8sNodes` (on a control-plane
+  node); an agent without it answers `Unimplemented`, which a controller must treat as "no node
+  Ready". `GetClusterComponentStatusResponse.kubernetes_node_name` is the name the node's kubelet
+  registers under; empty from an older agent, and the controller then falls back to the Spur name.
 - A cluster-job refusal (stopped job, another job's component) is `FailedPrecondition`, which
   `controller_rpc_retryable()` must keep non-retryable.
 
