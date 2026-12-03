@@ -112,10 +112,10 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 
 ## Testing
 
-- Cluster job tests drive `stop_job_with` / `commit_start` with closures and a temp state dir and
+- Cluster job tests drive `stop_job_with` / `commit_start` / `run_detached` / `adopt_untracked_job_unit` with closures and a temp state dir and
   kubeconfig root, and build the agent with `with_host_double`; `K0sAgent::start`, `stop` and the
   host probe reach systemctl without it, including a zero-id stop with nothing running.
-- `list_k8s_nodes_with` takes the kubectl run as a closure; tests never reach the `k0s` binary.
+- `list_k8s_nodes_with` takes the unit lookup and the kubectl run as closures; tests never reach the `k0s` binary or systemd.
   `StepdSnapshot::at_gate` is the one definition of the gate's `QueryState` answer, shared by the
   gate and `awaiting_release`.
 - A test that can reach `release_stepd_tracking` places the socket at

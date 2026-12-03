@@ -889,6 +889,20 @@ fn adoption_plan(units: &[UnitObservation]) -> AdoptPlan {
     AdoptPlan::NoUnit
 }
 
+/// An untracked component is adopted only for a recorded job that is not stopped here, and for
+/// an RPC only when it is about that job. A node with no recorded job is left to startup adoption.
+fn adoption_wanted(
+    tracked: bool,
+    recorded: Option<u32>,
+    stopped: &[u32],
+    asked: Option<u32>,
+) -> bool {
+    let Some(job) = recorded else {
+        return false;
+    };
+    !tracked && !stopped.contains(&job) && asked.is_none_or(|asked| asked == job)
+}
+
 /// The heal loop leaves a stopped job's component alone; a component with no recorded job is
 /// healed as before.
 fn heal_tick_runs(recorded: Option<u32>, stopped: &[u32]) -> bool {
@@ -1512,11 +1526,54 @@ impl K0sAgent {
         }
     }
 
+    /// Adopt a live spurd unit of the recorded job that no component tracks (a start cut off after
+    /// the unit started, or spurd killed mid-start). `asked` is the job an RPC is for; the heal
+    /// tick passes `None`. The caller holds the fence, so a start or stop cannot interleave.
+    async fn adopt_untracked_job_unit<F, Fut>(&self, asked: Option<u32>, find: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AdoptOutcome>,
+    {
+        let tracked = self.active.lock().await.is_some();
+        let jobs = self.jobs();
+        let (recorded, stopped) = match (jobs.owner(), jobs.stopped()) {
+            (Ok(recorded), Ok(stopped)) => (recorded, stopped),
+            (Err(e), _) | (_, Err(e)) => {
+                warn!(error = %e, "not adopting a k0s unit: the cluster job records are unreadable");
+                return;
+            }
+        };
+        if !adoption_wanted(tracked, recorded, &stopped, asked) {
+            return;
+        }
+        // A missing or unparseable unit is not stale here: only startup adoption drops a record.
+        if let AdoptOutcome::Running(sup) = find().await {
+            info!(
+                role = sup.role().as_str(),
+                "adopted an untracked k0s unit of the recorded cluster job"
+            );
+            *self.active.lock().await = Some(sup);
+        }
+    }
+
+    /// Like [`Self::adopt_untracked_job_unit`] for an RPC that needs the tracked component. It
+    /// skips when a start or stop holds the fence: that operation decides what is tracked.
+    async fn adopt_untracked_job_unit_for<F, Fut>(&self, asked: Option<u32>, find: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AdoptOutcome>,
+    {
+        let Ok(_fence) = self.fence.try_lock() else {
+            return;
+        };
+        self.adopt_untracked_job_unit(asked, find).await;
+    }
+
     /// Start (or update) this node's k0s component. Writes the join token (0600) + k0s config to
     /// files, then reconciles the spurd-owned unit. Returns the resulting systemd active-state.
     /// The plaintext `join_token` is never logged.
     pub async fn start(
-        &self,
+        self: &Arc<Self>,
         role: ClusterRole,
         join_token: Option<String>,
         k0s_config: Option<String>,
@@ -1532,9 +1589,43 @@ impl K0sAgent {
                 "[cluster].enabled is false on this node; refusing to install or start k0s"
             );
         }
-        if cluster_job_id != 0 {
-            self.admit_start(cluster_job_id).await?;
+        if cluster_job_id == 0 {
+            return self
+                .start_admitted(role, join_token, k0s_config, node_ip, 0)
+                .await;
         }
+        self.admit_start(cluster_job_id).await?;
+        self.run_detached(move |agent| async move {
+            agent
+                .start_admitted(role, join_token, k0s_config, node_ip, cluster_job_id)
+                .await
+        })
+        .await
+    }
+
+    /// Runs `work` as its own task and waits for it. Dropping the caller (the controller's
+    /// connection going away) leaves the task running to its end, so a unit started here is never
+    /// left untracked. The task ends when `work` does; the downloads inside it have timeouts.
+    async fn run_detached<T, F, Fut>(self: &Arc<Self>, work: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        tokio::spawn(work(Arc::clone(self)))
+            .await
+            .context("the cluster start task ended unexpectedly")?
+    }
+
+    /// Everything a start does once it is admitted.
+    async fn start_admitted(
+        &self,
+        role: ClusterRole,
+        join_token: Option<String>,
+        k0s_config: Option<String>,
+        node_ip: Option<String>,
+        cluster_job_id: u32,
+    ) -> anyhow::Result<String> {
         self.host_guard()?;
         // Make a fresh bare-metal node self-contained: install the pinned/configured k0s if the
         // binary is missing. No-op (no network) when it is already present. A failure here is fatal
@@ -1756,6 +1847,8 @@ impl K0sAgent {
         kubeconfig: &str,
     ) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
+        self.adopt_untracked_job_unit(Some(job), || self.find_running_unit())
+            .await;
         let recorded = self.jobs().owner().context("read the cluster job record")?;
         if recorded != Some(job) || job == 0 {
             return Err(JobRefused(format!(
@@ -2146,15 +2239,23 @@ impl K0sAgent {
     /// cluster `job` (0 = the legacy cluster). A kubectl failure (API server not up yet) is an error.
     pub async fn list_k8s_nodes(&self, job: u32) -> anyhow::Result<Vec<K8sNode>> {
         let binary = self.k0s_binary.clone();
-        self.list_k8s_nodes_with(job, || run_list_nodes(binary))
+        self.list_k8s_nodes_with(job, || self.find_running_unit(), || run_list_nodes(binary))
             .await
     }
 
-    async fn list_k8s_nodes_with<F, Fut>(&self, job: u32, run: F) -> anyhow::Result<Vec<K8sNode>>
+    async fn list_k8s_nodes_with<A, AFut, F, Fut>(
+        &self,
+        job: u32,
+        find: A,
+        run: F,
+    ) -> anyhow::Result<Vec<K8sNode>>
     where
+        A: FnOnce() -> AFut,
+        AFut: std::future::Future<Output = AdoptOutcome>,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<String>>,
     {
+        self.adopt_untracked_job_unit_for(Some(job), find).await;
         let role = self.active.lock().await.as_ref().map(|sup| sup.role());
         if let Some(refusal) = control_plane_refusal(role) {
             return Err(refusal.into());
@@ -2170,6 +2271,8 @@ impl K0sAgent {
     /// names so a restarted spurd (before/without adoption) still reports the truth instead of a
     /// false `inactive`; `spurd_owned` says whether that unit is one spurd wrote.
     pub async fn status(&self) -> ComponentStatus {
+        self.adopt_untracked_job_unit_for(None, || self.find_running_unit())
+            .await;
         // Snapshot out of the lock, then query systemctl OUTSIDE it (avoids serializing RPCs).
         let tracked = self.active.lock().await.clone();
         if let Some(sup) = tracked {
@@ -2234,6 +2337,8 @@ impl K0sAgent {
             // The fence keeps a tick from re-enabling a unit a stop for its job just fenced; it
             // never covers a download or `k0s reset`.
             let _fence = self.fence.lock().await;
+            self.adopt_untracked_job_unit(None, || self.find_running_unit())
+                .await;
             if let Some(sup) = self.healable().await {
                 if let Err(e) = sup.reconcile_once().await {
                     warn!(error = %e, "k0s component reconcile failed");
@@ -3814,7 +3919,7 @@ mod tests {
         *agent.active.lock().await = Some(marker_with_role(ClusterRole::Controller));
 
         let nodes = agent
-            .list_k8s_nodes_with(7, || async { Ok(NODES_JSON.to_string()) })
+            .list_k8s_nodes_with(7, no_unit, || async { Ok(NODES_JSON.to_string()) })
             .await
             .unwrap();
         assert_eq!(nodes.len(), 3);
@@ -3831,7 +3936,7 @@ mod tests {
         };
 
         let err = agent
-            .list_k8s_nodes_with(7, run)
+            .list_k8s_nodes_with(7, no_unit, run)
             .await
             .expect_err("no component");
         assert!(was_refused(&err), "{err:#}");
@@ -3839,19 +3944,19 @@ mod tests {
         agent.admit_start(7).await.unwrap();
         *agent.active.lock().await = Some(marker_with_role(ClusterRole::Worker));
         let err = agent
-            .list_k8s_nodes_with(7, run)
+            .list_k8s_nodes_with(7, no_unit, run)
             .await
             .expect_err("a worker");
         assert!(was_refused(&err), "{err:#}");
 
         *agent.active.lock().await = Some(marker_with_role(ClusterRole::Single));
         let err = agent
-            .list_k8s_nodes_with(8, run)
+            .list_k8s_nodes_with(8, no_unit, run)
             .await
             .expect_err("job 7 owns it");
         assert!(was_refused(&err), "{err:#}");
         let err = agent
-            .list_k8s_nodes_with(0, run)
+            .list_k8s_nodes_with(0, no_unit, run)
             .await
             .expect_err("not the legacy cluster");
         assert!(was_refused(&err), "{err:#}");
@@ -3867,7 +3972,7 @@ mod tests {
         std::fs::write(store_dir.join(OWNER_FILE), "not a job id").unwrap();
 
         let err = agent
-            .list_k8s_nodes_with(7, || async { Ok(NODES_JSON.to_string()) })
+            .list_k8s_nodes_with(7, no_unit, || async { Ok(NODES_JSON.to_string()) })
             .await
             .expect_err("no component runs here");
         assert!(was_refused(&err), "{err:#}");
@@ -3879,7 +3984,7 @@ mod tests {
         let agent = job_agent(dir.path());
         *agent.active.lock().await = Some(marker_with_role(ClusterRole::Controller));
         let nodes = agent
-            .list_k8s_nodes_with(0, || async { Ok(NODES_JSON.to_string()) })
+            .list_k8s_nodes_with(0, no_unit, || async { Ok(NODES_JSON.to_string()) })
             .await
             .unwrap();
         assert_eq!(nodes.len(), 3);
@@ -3892,9 +3997,114 @@ mod tests {
         agent.admit_start(7).await.unwrap();
         *agent.active.lock().await = Some(marker_with_role(ClusterRole::Controller));
         let err = agent
-            .list_k8s_nodes_with(7, || async { anyhow::bail!("connection refused") })
+            .list_k8s_nodes_with(7, no_unit, || async { anyhow::bail!("connection refused") })
             .await
             .expect_err("kubectl failed");
         assert!(!was_refused(&err), "{err:#}");
+    }
+
+    async fn no_unit() -> AdoptOutcome {
+        AdoptOutcome::NoUnit
+    }
+
+    async fn live_unit() -> AdoptOutcome {
+        AdoptOutcome::Running(marker_with_role(ClusterRole::Single))
+    }
+
+    #[tokio::test]
+    async fn a_job_cluster_start_completes_after_its_caller_goes_away() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = Arc::new(job_agent(dir.path()));
+        agent.admit_start(7).await.unwrap();
+
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut call = Box::pin(agent.run_detached(move |agent| async move {
+            let _ = reached_tx.send(());
+            let _ = go_rx.await;
+            let tracked = agent.clone();
+            let outcome = agent
+                .commit_start(7, &[], || async move {
+                    *tracked.active.lock().await = Some(marker_supervisor());
+                    Ok("active".to_string())
+                })
+                .await;
+            let _ = done_tx.send(());
+            outcome
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("the start cannot finish before it is released"),
+            _ = reached_rx => {}
+        }
+        drop(call);
+        go_tx.send(()).unwrap();
+        done_rx
+            .await
+            .expect("the start ran on after its caller left");
+
+        assert!(agent.active.lock().await.is_some());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn an_untracked_live_unit_of_the_recorded_job_is_adopted_on_the_heal_tick() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        assert!(agent.active.lock().await.is_none());
+
+        agent.adopt_untracked_job_unit(None, live_unit).await;
+        assert!(agent.active.lock().await.is_some());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn an_untracked_live_unit_is_adopted_when_its_job_lists_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+
+        let nodes = agent
+            .list_k8s_nodes_with(7, live_unit, || async { Ok(NODES_JSON.to_string()) })
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 3);
+
+        let other_dir = tempfile::TempDir::new().unwrap();
+        let other = job_agent(other_dir.path());
+        other.admit_start(7).await.unwrap();
+        let err = other
+            .list_k8s_nodes_with(8, live_unit, || async { Ok(NODES_JSON.to_string()) })
+            .await
+            .expect_err("job 7 owns the node");
+        assert!(was_refused(&err), "{err:#}");
+        assert!(other.active.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_jobs_unit_is_not_adopted() {
+        assert!(!adoption_wanted(false, Some(7), &[7], None));
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        agent.jobs().record_stopped(7).unwrap();
+
+        agent.adopt_untracked_job_unit(None, live_unit).await;
+        assert!(agent.active.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_unit_without_a_recorded_job_is_left_to_the_startup_adoption() {
+        assert!(!adoption_wanted(false, None, &[], None));
+        assert!(!adoption_wanted(true, Some(7), &[], None));
+        assert!(adoption_wanted(false, Some(7), &[3], Some(7)));
+        assert!(!adoption_wanted(false, Some(7), &[], Some(8)));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.adopt_untracked_job_unit(None, live_unit).await;
+        assert!(agent.active.lock().await.is_none());
     }
 }
