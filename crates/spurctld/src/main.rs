@@ -238,8 +238,15 @@ async fn main() -> anyhow::Result<()> {
                 config.cluster.k8s_provisioning_timeout_secs,
             ),
         };
+        let lifecycle_timeout =
+            std::time::Duration::from_secs(config.cluster.k8s_provisioning_timeout_secs);
+        let lifecycle_cluster = k8s_cluster.clone();
+        let lifecycle_raft = k8s_raft.clone();
         tokio::spawn(async move {
             cluster_k8s::run(k8s_cluster, k8s_raft, k8s_net).await;
+        });
+        tokio::spawn(async move {
+            k8s_job_lifecycle::run(lifecycle_cluster, lifecycle_raft, lifecycle_timeout).await;
         });
     }
 

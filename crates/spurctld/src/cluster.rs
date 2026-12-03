@@ -4379,6 +4379,24 @@ impl ClusterManager {
         Ok(())
     }
 
+    /// End a running cluster job as `Failed` with `detail` as its reason, freeing its nodes. A
+    /// job that is no longer running, or has no cluster request, is left alone.
+    pub fn fail_cluster_job(&self, job_id: JobId, detail: String) -> anyhow::Result<()> {
+        let running = self
+            .jobs
+            .read()
+            .get(&job_id)
+            .is_some_and(|j| j.state == JobState::Running && j.spec.k8s.is_some());
+        if !running {
+            return Ok(());
+        }
+        self.set_job_launch_failure_detail(job_id, detail)?;
+        let resp = self.propose(WalOperation::job_failed_by_controller(job_id))?;
+        self.run_all_finalized_side_effects(&resp);
+        info!(job_id, "cluster job failed by the controller");
+        Ok(())
+    }
+
     /// Fail a started job that must not be re-pended (see
     /// `JobSpec::may_run_again_after_start`), freeing its nodes.
     fn end_job_that_cannot_run_again(&self, job_id: JobId) -> anyhow::Result<()> {

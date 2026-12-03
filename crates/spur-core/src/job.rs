@@ -1384,6 +1384,12 @@ impl Job {
         if let Some(ref desc) = self.pending_reason_desc {
             return desc.clone();
         }
+        // A cluster job the controller failed has no pending reason; the detail is its verdict.
+        if self.state == JobState::Failed && self.spec.k8s.is_some() {
+            if let Some(ref detail) = self.launch_failure_detail {
+                return detail.clone();
+            }
+        }
         if self.pending_reason == PendingReason::JobLaunchFailure {
             if let Some(ref detail) = self.launch_failure_detail {
                 return format!("{} ({detail})", self.pending_reason.display());

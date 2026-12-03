@@ -1755,7 +1755,7 @@ fn mesh_from_nodes(
 }
 
 /// Resolve a node's agent endpoint (`http://addr:port`), or None if it has no address.
-fn agent_endpoint(cluster: &ClusterManager, node: &str) -> Option<String> {
+pub(crate) fn agent_endpoint(cluster: &ClusterManager, node: &str) -> Option<String> {
     node_endpoint(&cluster.get_node(node)?)
 }
 
@@ -1924,6 +1924,23 @@ async fn fetch_component_statuses(
         }
     }
     out
+}
+
+/// The named nodes whose k0s component its agent reports `active`. One `AGENT_TIMEOUT` bounds the
+/// whole probe; a node that does not answer is simply absent.
+pub(crate) async fn active_component_nodes(
+    cluster: &ClusterManager,
+    names: &[String],
+) -> HashSet<String> {
+    let nodes: Vec<spur_core::node::Node> =
+        names.iter().filter_map(|n| cluster.get_node(n)).collect();
+    let refs: Vec<&spur_core::node::Node> = nodes.iter().collect();
+    fetch_component_statuses(&refs)
+        .await
+        .into_iter()
+        .filter(|(_, status)| status.state == "active")
+        .map(|(name, _)| name)
+        .collect()
 }
 
 async fn query_component_status(endpoint: String) -> Option<ComponentStatus> {

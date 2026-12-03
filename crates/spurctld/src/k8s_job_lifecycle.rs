@@ -3,7 +3,24 @@
 
 //! Ties a Kubernetes cluster to the life of the job it belongs to.
 
-use spur_core::job::{JobId, JobSpec};
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use spur_core::job::{Job, JobId, JobSpec, JobState};
+use spur_core::k0s::{K0sClusterState, K0sPhase, K8sJobCluster};
+use spur_core::k8s_job::K8sJobSpec;
+use spur_proto::proto::InstallK8sKubeconfigRequest;
+use tracing::{error, info, warn};
+
+use crate::cluster::{ClusterManager, JobFilter};
+use crate::cluster_k8s::ClusterKey;
+use crate::raft::RaftHandle;
+
+const LIFECYCLE_INTERVAL: Duration = Duration::from_secs(5);
+const KUBECONFIG_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const KUBECONFIG_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long past the provisioning timeout a cluster job's script is held at the agent's start
 /// gate, so the controller's own timeout always fires first.
@@ -45,8 +62,545 @@ pub(crate) fn start_gate_timeout_for(spec: &JobSpec, provisioning_timeout_secs: 
     u32::try_from(secs).unwrap_or(u32::MAX)
 }
 
+/// Control plane = the first `spec.control_plane` allocated nodes; members = every allocated node.
+pub fn plan_roles(spec: &K8sJobSpec, allocated_nodes: &[String]) -> (Vec<String>, Vec<String>) {
+    let control_plane = (spec.control_plane as usize).min(allocated_nodes.len());
+    (
+        allocated_nodes[..control_plane].to_vec(),
+        allocated_nodes.to_vec(),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchGate {
+    Ready,
+    Wait,
+    Failed(String),
+}
+
+/// `joined`: member nodes whose k0s component is active.
+pub fn launch_gate(
+    members: &[String],
+    joined: &HashSet<String>,
+    waited: Duration,
+    timeout: Duration,
+) -> LaunchGate {
+    let missing: Vec<&str> = members
+        .iter()
+        .filter(|node| !joined.contains(*node))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        return LaunchGate::Ready;
+    }
+    if waited < timeout {
+        return LaunchGate::Wait;
+    }
+    LaunchGate::Failed(format!(
+        "Kubernetes cluster provisioning timed out after {}s; nodes that did not join: {}",
+        waited.as_secs(),
+        missing.join(", ")
+    ))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    CreateRecord,
+    AwaitJoin,
+    TearDown,
+    Nothing,
+}
+
+/// What to do for one cluster job this tick. Decided from replicated state only.
+pub fn next_step(job: Option<&Job>, record: Option<&K8sJobCluster>) -> Step {
+    if job.is_some_and(|j| j.spec.k8s.is_none()) {
+        return Step::Nothing;
+    }
+    let running = job.filter(|j| j.state == JobState::Running);
+    match (running, record) {
+        (_, Some(r)) if r.state.phase == K0sPhase::Down => Step::Nothing,
+        (Some(j), None) if j.allocated_nodes.is_empty() => Step::Nothing,
+        (Some(_), None) => Step::CreateRecord,
+        (Some(_), Some(r)) if r.script_released => Step::Nothing,
+        (Some(_), Some(_)) => Step::AwaitJoin,
+        (None, Some(_)) => Step::TearDown,
+        (None, None) => Step::Nothing,
+    }
+}
+
+const DEGRADED_REASON: &str =
+    "Kubernetes cluster provisioning failed: the cluster degraded before every node joined";
+
+/// A release that keeps failing must still end the job, or a cluster whose nodes all joined would
+/// retry forever.
+pub(crate) fn release_failure_verdict(
+    waited: Duration,
+    timeout: Duration,
+    error: &str,
+) -> Option<String> {
+    (waited >= timeout).then(|| {
+        format!(
+            "Kubernetes cluster provisioning failed: every node joined but the cluster could \
+             not be handed to the job ({error})"
+        )
+    })
+}
+
+/// Points a loopback `server:` at the control plane, since the kubeconfig is read on other nodes.
+/// k0s writes the address it detected; anything routable is kept as it is.
+pub(crate) fn reachable_kubeconfig(kubeconfig: &str, control_plane_host: &str) -> String {
+    if control_plane_host.is_empty() {
+        return kubeconfig.to_string();
+    }
+    kubeconfig
+        .split_inclusive('\n')
+        .map(|line| repoint_loopback_server(line, control_plane_host))
+        .collect()
+}
+
+fn repoint_loopback_server(line: &str, host: &str) -> String {
+    let trimmed = line.trim_start();
+    let Some(value) = trimmed.strip_prefix("server:") else {
+        return line.to_string();
+    };
+    let Some((scheme, rest)) = value.trim().split_once("://") else {
+        return line.to_string();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (old_host, port) = split_authority(authority);
+    if !is_loopback_host(old_host) {
+        return line.to_string();
+    }
+    let indent = &line[..line.len() - trimmed.len()];
+    let ending = if line.ends_with('\n') { "\n" } else { "" };
+    let new_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    format!("{indent}server: {scheme}://{new_host}{port}{path}{ending}")
+}
+
+/// Splits `host[:port]` into the bare host and the `:port` suffix (empty if none).
+fn split_authority(authority: &str) -> (&str, &str) {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return match bracketed.split_once(']') {
+            Some((host, port)) => (host, port),
+            None => (authority, ""),
+        };
+    }
+    match authority.rfind(':') {
+        Some(i) => authority.split_at(i),
+        None => (authority, ""),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// The probes and actions a tick takes, so each row of the decision table is testable without a
+/// network.
+#[tonic::async_trait]
+pub(crate) trait LifecycleOps: Send + Sync {
+    /// Member nodes whose k0s component is active.
+    async fn joined(&self, record: &K8sJobCluster) -> HashSet<String>;
+    /// Install the kubeconfig on every member, then let the held script go. Idempotent.
+    async fn release(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()>;
+    /// End the running job as failed and stop its held launch on the agents.
+    async fn fail(&self, job: &Job, reason: String);
+}
+
+pub(crate) async fn tick(
+    cluster: &Arc<ClusterManager>,
+    ops: &Arc<dyn LifecycleOps>,
+    timeout: Duration,
+    now: DateTime<Utc>,
+) {
+    let running = cluster.get_jobs(&JobFilter {
+        states: &[JobState::Running],
+        k8s_only: true,
+        ..Default::default()
+    });
+    let mut ids: BTreeSet<JobId> = running.iter().map(|j| j.job_id).collect();
+    ids.extend(cluster.k8s_job_clusters().iter().map(|r| r.job_id));
+
+    // One task per cluster so a slow node of one job cannot hold up the others.
+    let mut tasks = tokio::task::JoinSet::new();
+    for id in ids {
+        tasks.spawn(drive(cluster.clone(), ops.clone(), id, timeout, now));
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(e) = joined {
+            error!(error = %e, "cluster job lifecycle task failed");
+        }
+    }
+}
+
+async fn drive(
+    cluster: Arc<ClusterManager>,
+    ops: Arc<dyn LifecycleOps>,
+    id: JobId,
+    timeout: Duration,
+    now: DateTime<Utc>,
+) {
+    let job = cluster.get_job(id);
+    let record = cluster.k8s_job_cluster(id);
+    match (next_step(job.as_ref(), record.as_ref()), job, record) {
+        (Step::CreateRecord, Some(job), _) => create_record(&cluster, &job),
+        (Step::TearDown, _, Some(record)) => tear_down(&cluster, &record),
+        (Step::AwaitJoin, Some(job), Some(record)) => {
+            await_join(&cluster, ops.as_ref(), &job, &record, timeout, now).await
+        }
+        _ => {}
+    }
+}
+
+fn create_record(cluster: &ClusterManager, job: &Job) {
+    let Some(k8s) = &job.spec.k8s else {
+        return;
+    };
+    let (control_plane_nodes, member_nodes) = plan_roles(k8s, &job.allocated_nodes);
+    let record = K8sJobCluster {
+        job_id: job.job_id,
+        name: k8s.name.clone(),
+        state: K0sClusterState {
+            phase: K0sPhase::Provisioning,
+            control_plane_node: None,
+            control_plane_nodes,
+            member_nodes,
+            reset_requested: true,
+        },
+        script_released: false,
+    };
+    match cluster.set_k8s_job_cluster(&record) {
+        Ok(()) => {
+            info!(job_id = job.job_id, cluster = %record.name, "created the job's cluster record")
+        }
+        Err(e) => {
+            warn!(job_id = job.job_id, error = %e, "could not create the job's cluster record")
+        }
+    }
+}
+
+fn tear_down(cluster: &ClusterManager, seen: &K8sJobCluster) {
+    // Read again so the write carries the record as the reconcile loop last left it.
+    let Some(mut record) = cluster.k8s_job_cluster(seen.job_id) else {
+        return;
+    };
+    if record.state.phase == K0sPhase::Down {
+        return;
+    }
+    record.state.phase = K0sPhase::Down;
+    match cluster.set_k8s_job_cluster(&record) {
+        Ok(()) => info!(
+            job_id = record.job_id,
+            "the job ended; tearing its cluster down"
+        ),
+        Err(e) => {
+            warn!(job_id = record.job_id, error = %e, "could not mark the job's cluster down")
+        }
+    }
+}
+
+async fn await_join(
+    cluster: &ClusterManager,
+    ops: &dyn LifecycleOps,
+    job: &Job,
+    record: &K8sJobCluster,
+    timeout: Duration,
+    now: DateTime<Utc>,
+) {
+    if record.state.phase == K0sPhase::Degraded {
+        ops.fail(job, DEGRADED_REASON.to_string()).await;
+        return;
+    }
+    let waited = job
+        .start_time
+        .and_then(|started| (now - started).to_std().ok())
+        .unwrap_or_default();
+    let joined = ops.joined(record).await;
+    match launch_gate(&record.state.member_nodes, &joined, waited, timeout) {
+        LaunchGate::Wait => {}
+        LaunchGate::Failed(reason) => ops.fail(job, reason).await,
+        LaunchGate::Ready => release(cluster, ops, job, record, waited, timeout).await,
+    }
+}
+
+async fn release(
+    cluster: &ClusterManager,
+    ops: &dyn LifecycleOps,
+    job: &Job,
+    record: &K8sJobCluster,
+    waited: Duration,
+    timeout: Duration,
+) {
+    if let Err(e) = ops.release(job, record).await {
+        warn!(job_id = job.job_id, error = %e, "could not hand the cluster to the job; will retry");
+        if let Some(reason) = release_failure_verdict(waited, timeout, &e.to_string()) {
+            ops.fail(job, reason).await;
+        }
+        return;
+    }
+    // Read again: the reconcile loop may have moved the phase while the release was under way.
+    let Some(mut fresh) = cluster.k8s_job_cluster(job.job_id) else {
+        return;
+    };
+    if fresh.state.phase == K0sPhase::Down {
+        return;
+    }
+    fresh.script_released = true;
+    if let Err(e) = cluster.set_k8s_job_cluster(&fresh) {
+        warn!(job_id = job.job_id, error = %e, "could not record that the script was released");
+    }
+}
+
+/// A running cluster job needs the kubeconfig on its member nodes before its script is let go.
+pub(crate) struct LiveOps {
+    cluster: Arc<ClusterManager>,
+}
+
+impl LiveOps {
+    pub(crate) fn new(cluster: Arc<ClusterManager>) -> Self {
+        Self { cluster }
+    }
+
+    async fn install_kubeconfig(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
+        let fetched = tokio::time::timeout(
+            KUBECONFIG_FETCH_TIMEOUT,
+            crate::cluster_k8s::fetch_admin_kubeconfig(&self.cluster, ClusterKey::Job(job.job_id)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("fetching the cluster's kubeconfig timed out"))??;
+        let kubeconfig: Arc<str> =
+            reachable_kubeconfig(&fetched, &self.control_plane_host(record)).into();
+
+        let mut installs = tokio::task::JoinSet::new();
+        for node in &record.state.member_nodes {
+            let request = InstallK8sKubeconfigRequest {
+                cluster_job_id: job.job_id,
+                uid: job.spec.uid,
+                gid: job.spec.gid,
+                kubeconfig: kubeconfig.to_string(),
+            };
+            let endpoint = crate::cluster_k8s::agent_endpoint(&self.cluster, node);
+            let node = node.clone();
+            installs.spawn(async move {
+                let result = install_on_node(endpoint, request).await;
+                (node, result)
+            });
+        }
+        let mut failures = Vec::new();
+        while let Some(joined) = installs.join_next().await {
+            match joined {
+                Ok((_, Ok(()))) => {}
+                Ok((node, Err(e))) => failures.push(format!("{node}: {e}")),
+                Err(e) => failures.push(format!("install task failed: {e}")),
+            }
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        failures.sort();
+        anyhow::bail!(
+            "could not install the kubeconfig on {}",
+            failures.join("; ")
+        )
+    }
+
+    fn control_plane_host(&self, record: &K8sJobCluster) -> String {
+        let first = record.state.control_plane_nodes.first();
+        first
+            .and_then(|name| self.cluster.get_node(name).and_then(|n| n.address))
+            .or_else(|| first.cloned())
+            .unwrap_or_default()
+    }
+}
+
+async fn install_on_node(
+    endpoint: Option<String>,
+    request: InstallK8sKubeconfigRequest,
+) -> anyhow::Result<()> {
+    let endpoint = endpoint.ok_or_else(|| anyhow::anyhow!("no agent address"))?;
+    let call = async {
+        let mut client = crate::agent_client::connect(endpoint).await?;
+        let response = client.install_k8s_kubeconfig(request).await?.into_inner();
+        anyhow::ensure!(response.installed, "{}", response.message);
+        Ok(())
+    };
+    tokio::time::timeout(KUBECONFIG_INSTALL_TIMEOUT, call)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out"))?
+}
+
+#[tonic::async_trait]
+impl LifecycleOps for LiveOps {
+    async fn joined(&self, record: &K8sJobCluster) -> HashSet<String> {
+        crate::cluster_k8s::active_component_nodes(&self.cluster, &record.state.member_nodes).await
+    }
+
+    async fn release(&self, job: &Job, record: &K8sJobCluster) -> anyhow::Result<()> {
+        self.install_kubeconfig(job, record).await?;
+        // An interactive allocation has no held script to let go.
+        if job.srun_step_dispatch {
+            return Ok(());
+        }
+        let released = crate::scheduler_loop::start_job_on_nodes(
+            &self.cluster,
+            job.job_id,
+            job.run_attempt,
+            &job.allocated_nodes,
+        )
+        .await;
+        anyhow::ensure!(released, "could not release the script on every node");
+        Ok(())
+    }
+
+    async fn fail(&self, job: &Job, reason: String) {
+        crate::scheduler_loop::cancel_job_on_nodes(
+            &self.cluster,
+            job.job_id,
+            job.run_attempt,
+            &job.allocated_nodes,
+            0,
+        )
+        .await;
+        if let Err(e) = self.cluster.fail_cluster_job(job.job_id, reason) {
+            error!(job_id = job.job_id, error = %e, "failed to end a cluster job whose cluster did not come up");
+        }
+    }
+}
+
+/// Leader-gated like the k0s reconcile loop: leadership is re-checked every tick and nothing
+/// here outlives a failover.
+pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, timeout: Duration) {
+    info!("cluster job lifecycle loop started");
+    let ops: Arc<dyn LifecycleOps> = Arc::new(LiveOps::new(cluster.clone()));
+    let mut interval = tokio::time::interval(LIFECYCLE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if !raft.is_leader() {
+            continue;
+        }
+        tick(&cluster, &ops, timeout, Utc::now()).await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+
+    use spur_core::job::{JobId, JobSpec};
+    use spur_core::k0s::K8sJobCluster;
+    use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
+    use spur_core::resource::ResourceAllocations;
+
+    use super::{Job, LifecycleOps};
+    use crate::cluster::tests::wait_for;
+    use crate::cluster::ClusterManager;
+
+    /// Probes and actions scripted by the test; actions are recorded, not performed.
+    pub(crate) struct FakeOps {
+        joined: Mutex<HashSet<String>>,
+        calls: Mutex<Vec<String>>,
+        release_fails: Mutex<bool>,
+    }
+
+    impl FakeOps {
+        pub(crate) fn new(joined: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                joined: Mutex::new(joined.iter().map(|n| n.to_string()).collect()),
+                calls: Mutex::default(),
+                release_fails: Mutex::default(),
+            })
+        }
+
+        pub(crate) fn join(&self, node: &str) {
+            self.joined.lock().unwrap().insert(node.to_string());
+        }
+
+        pub(crate) fn fail_release(&self, fails: bool) {
+            *self.release_fails.lock().unwrap() = fails;
+        }
+
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[tonic::async_trait]
+    impl LifecycleOps for FakeOps {
+        async fn joined(&self, _record: &K8sJobCluster) -> HashSet<String> {
+            self.joined.lock().unwrap().clone()
+        }
+
+        async fn release(&self, _job: &Job, _record: &K8sJobCluster) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push("release".into());
+            if *self.release_fails.lock().unwrap() {
+                anyhow::bail!("scripted release failure");
+            }
+            Ok(())
+        }
+
+        async fn fail(&self, _job: &Job, reason: String) {
+            self.calls.lock().unwrap().push(format!("fail: {reason}"));
+        }
+    }
+
+    pub(crate) fn cluster_job_spec(name: &str, control_plane: u32, num_nodes: u32) -> JobSpec {
+        JobSpec {
+            name: name.into(),
+            user: "olga".into(),
+            num_nodes,
+            num_tasks: num_nodes,
+            cpus_per_task: 1,
+            exclusive: true,
+            work_dir: "/tmp".into(),
+            k8s: Some(K8sJobSpec {
+                name: name.into(),
+                distro: K8sDistro::K0s,
+                control_plane,
+                submit_grant_unverifiable: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn start(cm: &ClusterManager, id: JobId, nodes: &[&str]) {
+        let per_node: HashMap<String, ResourceAllocations> = nodes
+            .iter()
+            .map(|n| (n.to_string(), ResourceAllocations::with_scalar(1, 0)))
+            .collect();
+        let total = ResourceAllocations::with_scalar(nodes.len() as u32, 0);
+        let names = nodes.iter().map(|n| n.to_string()).collect();
+        cm.start_job(id, names, total, per_node).unwrap();
+        wait_for("job running", || {
+            cm.get_job(id)
+                .is_some_and(|j| j.state == spur_core::job::JobState::Running)
+        });
+    }
+
+    /// Submits a cluster job named `job-a` and starts it on `nodes`.
+    pub(crate) fn running_cluster_job(
+        cm: &ClusterManager,
+        nodes: &[&str],
+        control_plane: u32,
+    ) -> JobId {
+        let spec = cluster_job_spec("job-a", control_plane, nodes.len() as u32);
+        let id = cm.submit_job(spec).unwrap().job_id;
+        wait_for("job applied", || cm.get_job(id).is_some());
+        start(cm, id, nodes);
+        id
+    }
+}
 #[cfg(test)]
 mod tests {
+    use super::test_support::{cluster_job_spec, running_cluster_job, start, FakeOps};
     use super::*;
     use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
 
@@ -116,5 +670,515 @@ mod tests {
             start_gate_timeout_for(&cluster_spec("dev"), u64::MAX),
             u32::MAX
         );
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn plan_roles_takes_first_nodes_as_control_plane() {
+        let spec = cluster_job_spec("dev", 3, 5).k8s.unwrap();
+        let (cp, members) = plan_roles(&spec, &names(&["a", "b", "c", "d", "e"]));
+        assert_eq!(cp, names(&["a", "b", "c"]));
+        assert_eq!(members, names(&["a", "b", "c", "d", "e"]));
+    }
+
+    #[test]
+    fn plan_roles_single_node() {
+        let spec = cluster_job_spec("dev", 1, 1).k8s.unwrap();
+        let (cp, members) = plan_roles(&spec, &names(&["a"]));
+        assert_eq!(cp, names(&["a"]));
+        assert_eq!(members, names(&["a"]));
+    }
+
+    #[test]
+    fn plan_roles_never_exceeds_the_allocation() {
+        let spec = cluster_job_spec("dev", 3, 3).k8s.unwrap();
+        let (cp, members) = plan_roles(&spec, &names(&["a", "b"]));
+        assert_eq!(cp, names(&["a", "b"]));
+        assert_eq!(members.len(), 2);
+    }
+
+    fn set(v: &[&str]) -> HashSet<String> {
+        v.iter().map(|n| n.to_string()).collect()
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn launch_gate_waits_for_every_member() {
+        let members = names(&["a", "b", "c"]);
+        assert_eq!(
+            launch_gate(&members, &set(&["a", "b"]), MINUTE, 10 * MINUTE),
+            LaunchGate::Wait
+        );
+        assert_eq!(
+            launch_gate(&members, &set(&[]), Duration::ZERO, 10 * MINUTE),
+            LaunchGate::Wait
+        );
+    }
+
+    #[test]
+    fn launch_gate_is_ready_when_all_members_joined() {
+        let members = names(&["a", "b"]);
+        assert_eq!(
+            launch_gate(&members, &set(&["a", "b", "x"]), MINUTE, 10 * MINUTE),
+            LaunchGate::Ready
+        );
+    }
+
+    #[test]
+    fn launch_gate_fails_after_timeout() {
+        let members = names(&["a", "b", "c"]);
+        let LaunchGate::Failed(reason) =
+            launch_gate(&members, &set(&["a"]), 10 * MINUTE, 10 * MINUTE)
+        else {
+            panic!("expected a failure");
+        };
+        assert!(
+            reason.contains("Kubernetes cluster provisioning"),
+            "{reason}"
+        );
+        assert!(reason.contains("b, c"), "{reason}");
+        assert!(!reason.contains("a,"), "{reason}");
+    }
+
+    #[test]
+    fn launch_gate_is_ready_even_after_the_timeout_when_all_joined() {
+        let members = names(&["a"]);
+        assert_eq!(
+            launch_gate(&members, &set(&["a"]), 20 * MINUTE, 10 * MINUTE),
+            LaunchGate::Ready
+        );
+    }
+
+    fn job_in(state: JobState, nodes: &[&str]) -> Job {
+        let mut job = Job::new(7, cluster_job_spec("dev", 1, nodes.len().max(1) as u32));
+        job.state = state;
+        job.allocated_nodes = names(nodes);
+        job
+    }
+
+    fn record(phase: K0sPhase, released: bool) -> K8sJobCluster {
+        K8sJobCluster {
+            job_id: 7,
+            name: "dev".into(),
+            state: K0sClusterState {
+                phase,
+                control_plane_node: None,
+                control_plane_nodes: names(&["a"]),
+                member_nodes: names(&["a", "b"]),
+                reset_requested: true,
+            },
+            script_released: released,
+        }
+    }
+
+    #[test]
+    fn next_step_creates_the_record_for_a_running_job() {
+        let job = job_in(JobState::Running, &["a", "b"]);
+        assert_eq!(next_step(Some(&job), None), Step::CreateRecord);
+    }
+
+    #[test]
+    fn next_step_waits_for_a_running_job_with_no_nodes() {
+        let job = job_in(JobState::Running, &[]);
+        assert_eq!(next_step(Some(&job), None), Step::Nothing);
+    }
+
+    #[test]
+    fn next_step_awaits_the_join_before_release() {
+        let job = job_in(JobState::Running, &["a", "b"]);
+        for phase in [K0sPhase::Provisioning, K0sPhase::Ready, K0sPhase::Degraded] {
+            assert_eq!(
+                next_step(Some(&job), Some(&record(phase, false))),
+                Step::AwaitJoin,
+                "{phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_step_is_nothing_once_released() {
+        let job = job_in(JobState::Running, &["a", "b"]);
+        for phase in [K0sPhase::Provisioning, K0sPhase::Ready, K0sPhase::Degraded] {
+            assert_eq!(
+                next_step(Some(&job), Some(&record(phase, true))),
+                Step::Nothing,
+                "{phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_step_tears_down_when_the_job_has_ended_in_any_way() {
+        for state in [
+            JobState::Completed,
+            JobState::Failed,
+            JobState::Cancelled,
+            JobState::Timeout,
+            JobState::NodeFail,
+            JobState::Completing,
+            JobState::Pending,
+        ] {
+            let job = job_in(state, &["a", "b"]);
+            for phase in [K0sPhase::Provisioning, K0sPhase::Ready, K0sPhase::Degraded] {
+                assert_eq!(
+                    next_step(Some(&job), Some(&record(phase, true))),
+                    Step::TearDown,
+                    "{state:?} {phase:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn next_step_tears_down_for_a_job_that_no_longer_exists() {
+        assert_eq!(
+            next_step(None, Some(&record(K0sPhase::Ready, false))),
+            Step::TearDown
+        );
+    }
+
+    #[test]
+    fn next_step_leaves_a_down_record_to_the_reconcile_loop() {
+        let rec = record(K0sPhase::Down, false);
+        for job in [
+            None,
+            Some(job_in(JobState::Running, &["a"])),
+            Some(job_in(JobState::Completed, &["a"])),
+        ] {
+            assert_eq!(next_step(job.as_ref(), Some(&rec)), Step::Nothing);
+        }
+    }
+
+    #[test]
+    fn next_step_ignores_a_job_that_never_ran() {
+        let job = job_in(JobState::Pending, &[]);
+        assert_eq!(next_step(Some(&job), None), Step::Nothing);
+        assert_eq!(next_step(None, None), Step::Nothing);
+    }
+
+    #[test]
+    fn next_step_ignores_an_ordinary_job() {
+        let mut job = job_in(JobState::Running, &["a"]);
+        job.spec.k8s = None;
+        assert_eq!(next_step(Some(&job), None), Step::Nothing);
+    }
+
+    #[test]
+    fn a_loopback_server_is_pointed_at_the_control_plane() {
+        let cfg = "clusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: k0s\n";
+        let out = reachable_kubeconfig(cfg, "10.0.0.5");
+        assert!(out.contains("    server: https://10.0.0.5:6443\n"), "{out}");
+        let out = reachable_kubeconfig(&cfg.replace("127.0.0.1", "localhost"), "fd00::5");
+        assert!(out.contains("server: https://[fd00::5]:6443"), "{out}");
+        let out = reachable_kubeconfig(&cfg.replace("127.0.0.1", "[::1]"), "10.0.0.5");
+        assert!(out.contains("server: https://10.0.0.5:6443"), "{out}");
+    }
+
+    #[test]
+    fn a_routable_server_is_left_alone() {
+        let cfg = "clusters:\n- cluster:\n    server: https://10.9.9.9:6443\n  name: k0s\n";
+        assert_eq!(reachable_kubeconfig(cfg, "10.0.0.5"), cfg);
+    }
+
+    #[test]
+    fn a_release_that_keeps_failing_ends_in_a_failure_once_the_wait_is_over() {
+        assert_eq!(release_failure_verdict(MINUTE, 10 * MINUTE, "boom"), None);
+        let reason = release_failure_verdict(10 * MINUTE, 10 * MINUTE, "boom").unwrap();
+        assert!(
+            reason.contains("Kubernetes cluster provisioning"),
+            "{reason}"
+        );
+        assert!(reason.contains("boom"), "{reason}");
+    }
+
+    #[test]
+    fn a_failed_job_shows_the_reason_in_its_state() {
+        let mut job = job_in(JobState::Failed, &["a"]);
+        job.launch_failure_detail = Some("Kubernetes cluster provisioning timed out".into());
+        assert_eq!(
+            job.state_reason(),
+            "Kubernetes cluster provisioning timed out"
+        );
+    }
+
+    mod live {
+        use super::*;
+        use spur_core::k0s::K0sPhase;
+        use spur_core::wal::WalOperation;
+        use tempfile::TempDir;
+
+        use crate::cluster::tests::{register_node, test_cluster, wait_for};
+        use crate::raft::StateMachineApply;
+
+        const TIMEOUT: Duration = Duration::from_secs(600);
+
+        async fn cluster_with(nodes: &[&str]) -> (TempDir, Arc<ClusterManager>) {
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            for name in nodes {
+                register_node(&cm, name, 4, 8000);
+            }
+            (dir, cm)
+        }
+
+        fn ops(fake: &Arc<FakeOps>) -> Arc<dyn LifecycleOps> {
+            fake.clone()
+        }
+
+        async fn tick_now(cm: &Arc<ClusterManager>, fake: &Arc<FakeOps>) {
+            tick(cm, &ops(fake), TIMEOUT, Utc::now()).await;
+        }
+
+        async fn tick_at(cm: &Arc<ClusterManager>, fake: &Arc<FakeOps>, now: DateTime<Utc>) {
+            tick(cm, &ops(fake), TIMEOUT, now).await;
+        }
+
+        fn wait_record(
+            cm: &ClusterManager,
+            id: JobId,
+            label: &str,
+            f: impl Fn(&K8sJobCluster) -> bool,
+        ) {
+            wait_for(label, || cm.k8s_job_cluster(id).is_some_and(|r| f(&r)));
+        }
+
+        async fn three_node_job() -> (TempDir, Arc<ClusterManager>, JobId) {
+            let (dir, cm) = cluster_with(&["n1", "n2", "n3"]).await;
+            let id = running_cluster_job(&cm, &["n1", "n2", "n3"], 1);
+            (dir, cm, id)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn job_start_creates_cluster_record() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&[]);
+            tick_now(&cm, &fake).await;
+
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            let rec = cm.k8s_job_cluster(id).unwrap();
+            assert_eq!(rec.name, "job-a");
+            assert_eq!(rec.state.phase, K0sPhase::Provisioning);
+            assert_eq!(rec.state.control_plane_nodes, names(&["n1"]));
+            assert_eq!(rec.state.member_nodes, names(&["n1", "n2", "n3"]));
+            assert!(rec.state.reset_requested);
+            assert!(!rec.script_released);
+            assert!(fake.calls().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_second_tick_does_not_recreate_the_record() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&[]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            let mut ready = cm.k8s_job_cluster(id).unwrap();
+            ready.state.phase = K0sPhase::Ready;
+            cm.set_k8s_job_cluster(&ready).unwrap();
+            wait_record(&cm, id, "ready", |r| r.state.phase == K0sPhase::Ready);
+
+            tick_now(&cm, &fake).await;
+            assert_eq!(cm.k8s_job_cluster(id).unwrap().state.phase, K0sPhase::Ready);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn script_is_not_released_until_every_member_joined() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            tick_now(&cm, &fake).await;
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+            assert!(!cm.k8s_job_cluster(id).unwrap().script_released);
+
+            fake.join("n3");
+            tick_now(&cm, &fake).await;
+            assert_eq!(fake.calls(), ["release"]);
+            wait_record(&cm, id, "released", |r| r.script_released);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_failed_release_is_retried_on_the_next_tick() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            fake.fail_release(true);
+            tick_now(&cm, &fake).await;
+            assert_eq!(fake.calls(), ["release"]);
+            assert!(!cm.k8s_job_cluster(id).unwrap().script_released);
+
+            fake.fail_release(false);
+            tick_now(&cm, &fake).await;
+            assert_eq!(fake.calls(), ["release", "release"]);
+            wait_record(&cm, id, "released", |r| r.script_released);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_release_that_never_succeeds_fails_the_job_after_the_timeout() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            fake.fail_release(true);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let late = cm.get_job(id).unwrap().start_time.unwrap()
+                + chrono::Duration::from_std(TIMEOUT).unwrap()
+                + chrono::Duration::seconds(1);
+            tick_at(&cm, &fake, late).await;
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert!(calls[1].starts_with("fail: "), "{calls:?}");
+            assert!(calls[1].contains("Kubernetes cluster provisioning"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn provisioning_timeout_fails_the_job() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            let late = cm.get_job(id).unwrap().start_time.unwrap()
+                + chrono::Duration::from_std(TIMEOUT).unwrap()
+                + chrono::Duration::seconds(1);
+            tick_at(&cm, &fake, late).await;
+
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].starts_with("fail: "), "{calls:?}");
+            assert!(calls[0].contains("Kubernetes cluster provisioning"));
+            assert!(calls[0].contains("n2, n3"), "{calls:?}");
+            assert!(!cm.k8s_job_cluster(id).unwrap().script_released);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_new_leader_does_not_release_twice() {
+            let (_dir, cm, id) = three_node_job().await;
+            let mut rec = record(K0sPhase::Provisioning, true);
+            rec.job_id = id;
+            rec.name = "job-a".into();
+            rec.state.control_plane_nodes = names(&["n1"]);
+            rec.state.member_nodes = names(&["n1", "n2", "n3"]);
+            cm.set_k8s_job_cluster(&rec).unwrap();
+            wait_for("record applied", || cm.k8s_job_cluster(id).is_some());
+
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            tick_now(&cm, &fake).await;
+            tick_now(&cm, &fake).await;
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_degraded_cluster_fails_the_job_before_release() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            let mut degraded = cm.k8s_job_cluster(id).unwrap();
+            degraded.state.phase = K0sPhase::Degraded;
+            cm.set_k8s_job_cluster(&degraded).unwrap();
+            wait_record(&cm, id, "degraded", |r| r.state.phase == K0sPhase::Degraded);
+
+            tick_now(&cm, &fake).await;
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].starts_with("fail: "), "{calls:?}");
+            assert!(calls[0].contains("degraded"), "{calls:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_ordinary_job_is_ignored_by_the_lifecycle_loop() {
+            let (_dir, cm) = cluster_with(&["n1"]).await;
+            let mut spec = cluster_job_spec("plain", 1, 1);
+            spec.k8s = None;
+            let id = cm.submit_job(spec).unwrap().job_id;
+            wait_for("job applied", || cm.get_job(id).is_some());
+            start(&cm, id, &["n1"]);
+
+            let fake = FakeOps::new(&["n1"]);
+            tick_now(&cm, &fake).await;
+            assert!(cm.k8s_job_clusters().is_empty());
+            assert!(fake.calls().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_job_that_vanished_still_gets_its_cluster_torn_down() {
+            let (_dir, cm) = cluster_with(&[]).await;
+            let mut rec = record(K0sPhase::Ready, true);
+            rec.job_id = 99;
+            cm.apply_operation(&WalOperation::K8sJobClusterSet {
+                job_id: 99,
+                name: rec.name.clone(),
+                phase: K0sPhase::Provisioning,
+                control_plane_nodes: rec.state.control_plane_nodes.clone(),
+                member_nodes: rec.state.member_nodes.clone(),
+                reset_requested: true,
+                script_released: true,
+            });
+            assert!(cm.get_job(99).is_none());
+
+            let fake = FakeOps::new(&[]);
+            tick_now(&cm, &fake).await;
+            wait_for("record down", || {
+                cm.k8s_job_cluster(99)
+                    .is_some_and(|r| r.state.phase == K0sPhase::Down)
+            });
+            let down = cm.k8s_job_cluster(99).unwrap();
+            assert!(down.state.reset_requested);
+            assert!(down.script_released, "sticky across the teardown write");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_job_marks_its_record_down_once() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&[]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            cm.cancel_job_as_system(id).unwrap();
+
+            tick_now(&cm, &fake).await;
+            wait_record(&cm, id, "down", |r| r.state.phase == K0sPhase::Down);
+            assert!(cm.k8s_job_cluster(id).unwrap().state.reset_requested);
+            assert!(fake.calls().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_live_failure_ends_the_job_failed_with_the_reason() {
+            let (_dir, cm, id) = three_node_job().await;
+            let live = LiveOps::new(cm.clone());
+            let job = cm.get_job(id).unwrap();
+            live.fail(&job, "Kubernetes cluster provisioning timed out".into())
+                .await;
+
+            wait_for("job failed", || {
+                cm.get_job(id).is_some_and(|j| j.state == JobState::Failed)
+            });
+            let failed = cm.get_job(id).unwrap();
+            assert_eq!(
+                failed.state_reason(),
+                "Kubernetes cluster provisioning timed out"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn node_loss_ends_job_and_tears_down() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&[]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+
+            cm.mark_node_down("n2", Some("lost".into())).unwrap();
+            wait_for("job ended", || {
+                cm.get_job(id).is_some_and(|j| j.state != JobState::Running)
+            });
+            tick_now(&cm, &fake).await;
+            wait_record(&cm, id, "down", |r| r.state.phase == K0sPhase::Down);
+        }
     }
 }

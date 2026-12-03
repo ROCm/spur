@@ -895,7 +895,7 @@ async fn process_assignment_inner(
 /// took it. A node that does not leaves its supervisor at the gate, where it
 /// times out — so the caller has to tear the run down rather than leave a job
 /// Running with nothing behind it on some of its nodes.
-async fn start_job_on_nodes(
+pub(crate) async fn start_job_on_nodes(
     cluster: &Arc<ClusterManager>,
     job_id: spur_core::job::JobId,
     run_attempt: u32,

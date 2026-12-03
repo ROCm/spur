@@ -892,3 +892,81 @@ async fn a_stop_the_agent_refuses_as_another_clusters_keeps_the_role() {
     });
     assert!(cm.get_node("j1").unwrap().is_k0s_reserved());
 }
+
+mod job_end {
+    use super::*;
+    use crate::k8s_job_lifecycle::test_support::{running_cluster_job, FakeOps};
+    use crate::k8s_job_lifecycle::{tick, LifecycleOps};
+    use chrono::Utc;
+
+    async fn lifecycle_tick(cm: &Arc<ClusterManager>) {
+        let ops: Arc<dyn LifecycleOps> = FakeOps::new(&[]);
+        tick(cm, &ops, Duration::from_secs(600), Utc::now()).await;
+    }
+
+    async fn provisioned_job_cluster() -> (TempDir, Arc<ClusterManager>, JobId) {
+        let (dir, cm) = cluster_with_nodes(&["j1", "j2"]).await;
+        let id = running_cluster_job(&cm, &["j1", "j2"], 1);
+        lifecycle_tick(&cm).await;
+        wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+        provision(&cm, ClusterKey::Job(id));
+        wait_roled(&cm, &["j1", "j2"]);
+        (dir, cm, id)
+    }
+
+    fn wait_down(cm: &ClusterManager, id: JobId) {
+        wait_for("record down", || {
+            cm.k8s_job_cluster(id)
+                .is_some_and(|r| r.state.phase == K0sPhase::Down)
+        });
+    }
+
+    fn confirm_stop(starts: &mut StartTracker, node: &str) {
+        starts.stops.mark_in_flight(node);
+        starts.stops.push_outcome(node, Ok(()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_cancel_during_provisioning_tears_down_and_frees_nodes() {
+        let (_dir, cm, id) = provisioned_job_cluster().await;
+        let key = ClusterKey::Job(id);
+
+        cm.cancel_job_as_system(id).unwrap();
+        lifecycle_tick(&cm).await;
+        wait_down(&cm, id);
+
+        let mut starts = StartTracker::default();
+        confirm_stop(&mut starts, "j1");
+        confirm_stop(&mut starts, "j2");
+        reconcile_phase(&cm, &net(), &view(&cm, key), &mut starts, false).await;
+
+        wait_for("roles cleared", || cluster_node_names(&cm, key).is_empty());
+        wait_for("record removed", || cm.k8s_job_cluster(id).is_none());
+        for node in ["j1", "j2"] {
+            assert!(!cm.get_node(node).unwrap().is_k0s_reserved());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nodes_stay_reserved_until_roles_cleared() {
+        let (_dir, cm, id) = provisioned_job_cluster().await;
+        let key = ClusterKey::Job(id);
+
+        cm.fail_cluster_job(id, "the cluster did not come up".into())
+            .unwrap();
+        lifecycle_tick(&cm).await;
+        wait_down(&cm, id);
+        for node in ["j1", "j2"] {
+            assert!(cm.get_node(node).unwrap().is_k0s_reserved(), "{node}");
+        }
+
+        let mut starts = StartTracker::default();
+        confirm_stop(&mut starts, "j1");
+        starts.stops.mark_in_flight("j2");
+        reconcile_phase(&cm, &net(), &view(&cm, key), &mut starts, false).await;
+
+        wait_for("j1 freed", || !cm.get_node("j1").unwrap().is_k0s_reserved());
+        assert!(cm.get_node("j2").unwrap().is_k0s_reserved());
+        assert!(cm.k8s_job_cluster(id).is_some());
+    }
+}

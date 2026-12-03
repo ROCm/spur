@@ -198,8 +198,22 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   stop with reset would wipe the job's k0s.
   `inventory_removals` names the holding job instead of pointing at `spur k8s`
   commands that do nothing for it.
-- **A cluster job's script is held until its cluster is up.** The job is `Running` from
-  dispatch, but `StartJob` is withheld; see `docs/knowledge/execution/job-execution.md` section 3.
+- **`k8s_job_lifecycle` ties a job cluster to its job, level-triggered.** One leader-gated tick
+  (`LIFECYCLE_INTERVAL`) compares every running cluster job and every record, holding no state
+  across a failover: a running job with nodes and no record gets one (`Provisioning`,
+  `reset_requested`); a record whose job is not `Running` (or is gone) is set `Down` once (the
+  reconcile loop above finishes the teardown); a running job whose script is unreleased waits on
+  `launch_gate` (every member's k0s component active, else `Failed` after the provisioning
+  timeout counted from the job's replicated `start_time`). A `Degraded` cluster fails the job
+  before release. Release is ordered and retried whole: admin kubeconfig from the control plane
+  (`reachable_kubeconfig` repoints a loopback `server:` at the first control-plane node),
+  `InstallK8sKubeconfig` on every member, `StartJob` on every allocated node, then
+  `script_released`. A repeat `StartJob` to a released supervisor is acknowledged (`stepd`
+  control server), so a new leader may resend. A failing release also ends the job once the wait
+  has passed (`release_failure_verdict`). Failing a job is `ClusterManager::fail_cluster_job`
+  (`Failed`, reason in `launch_failure_detail`, shown by `Job::state_reason` for a failed cluster
+  job) after cancelling the held launch on the agents. The job script's hold itself:
+  `docs/knowledge/execution/job-execution.md` section 3.
 - **Upgrade every controller before the first cluster job runs.** A controller
   from before job clusters cannot deserialize `K8sJobClusterSet` or
   `K8sJobClusterRemove` and fails replaying them.
