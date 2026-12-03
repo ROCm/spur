@@ -209,15 +209,19 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
     the job's `start_time`) and the kubeconfig is installed on every member; `StartJob` is skipped
     if the job or cluster changed during the install. A controller-role member has joined when its
     component is active; a worker or single-node member also needs its Kubernetes node Ready in
-    the cluster's API (`ListK8sNodes`, matched by the Spur node name, as drain/delete do); with
-    the list unavailable no such member has joined (`joined_members`). The release is re-sent
+    the cluster's API (`ListK8sNodes`, matched by the name the member's agent reports in its
+    component status, `kubernetes_node_name`, falling back to the lowercased Spur name; drain and
+    delete still send the Spur name); with the list unavailable no such member has joined
+    (`joined_members`). The gate's failure reason names the Spur and Kubernetes node of each
+    worker that is up but not Ready, and the last list error, which `LiveOps` also logs once per
+    change of message. The release is re-sent
     after a failover or a partly failed attempt; the agent makes that harmless (agent side below).
   - Failing a job commits the reason first (`ClusterManager::fail_cluster_job`), then cancels the
     held launch on the agents, so an agent's report cannot end the job without the reason.
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
     (`next_job_cluster`).
   - Both `SPUR_K8S_API` and the kubeconfig `server:` use `node_api_host`.
-  - Cluster jobs are refused at submit and cancelled at start when `[cluster] enabled` is false.
+  - Cluster jobs are refused at submit and cancelled at start when the cluster loops were not started at boot, not when the live config says so; see the feature-gate invariant in `crates/spurctld/AGENTS.md`.
   The script's hold itself: `docs/knowledge/execution/job-execution.md` section 3.
 - **Upgrade every controller before the first cluster job runs.** A controller
   from before job clusters cannot deserialize `K8sJobClusterSet` or
@@ -310,12 +314,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - A recorded job is stale only when no live spurd unit exists (`adoption_plan`): a unit that is
   restarting, enabled but not started yet or unparseable keeps its record. A zero-id stop drops
   the record and kubeconfig of whatever it stopped, so a stale record cannot block the next job.
-- `ListK8sNodes` runs `k0s kubectl get nodes -o json` and is refused (`FailedPrecondition`) unless
+- The agent's kubelet name is the lowercased OS hostname (`kubernetes_node_name`): k0s passes no
+  `--hostname-override`, and spurd's own node name may be set with `--hostname`.
+- `ListK8sNodes` runs `k0s kubectl get nodes -o json` (`LIST_NODES_TIMEOUT`, with a shorter
+  `--request-timeout`, under the controller's `LIST_NODES_WAIT`; kubectl is killed on drop) and is refused (`FailedPrecondition`) unless
   this node's tracked component is a controller or single-node one that belongs to the requested
   job (job 0: the legacy cluster, no recorded job). A kubectl failure is `Unavailable`.
-- `StartJob` for a supervisor already past its gate (`supervisor_is_released`: its `QueryState`
-  is not the gate's answer, `StepdSnapshot::awaiting_release`) is a no-op: no binding check, no
-  stop. An unreachable supervisor counts as still gated, so the existing failure paths apply.
+- `StartJob` decides from the supervisor's `QueryState` (`release_state`). Past its gate
+  (`StepdSnapshot::awaiting_release` false: it has a workload pid, finished, or an
+  allocation-only supervisor that acknowledged a `Start`, `start_acknowledged`) is a no-op: no
+  binding check, no stop. Connected but unanswered (a supervisor busy launching) is `Unavailable`
+  and stops nothing. Unreachable or unintelligible keeps the existing failure paths.
 - `InstallK8sKubeconfig` writes `spur_core::k8s_job::kubeconfig_path(job)` under
   `/run`, owned by the job's user. It needs root (a chown to another user), refuses
   symlinked targets, and is refused unless the recorded job matches. The

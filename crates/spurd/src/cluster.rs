@@ -1146,14 +1146,28 @@ impl K0sNodeState {
     }
 }
 
-/// Upper bound on one `kubectl get nodes`, so an unreachable API server cannot pin the RPC.
-const LIST_NODES_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on one `kubectl get nodes`. The request timeout inside it is shorter so kubectl
+/// reports its own failure first, and both stay under the controller's wait for this call.
+const LIST_NODES_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A node registered in the cluster's API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct K8sNode {
     pub name: String,
     pub ready: bool,
+}
+
+/// The name this node's kubelet registers under: k0s passes no `--hostname-override`, so it is
+/// the OS hostname lowercased, whatever name spurd registered with the controller. Empty when
+/// the hostname cannot be read.
+pub fn kubernetes_node_name() -> String {
+    kubernetes_node_name_from(hostname::get)
+}
+
+fn kubernetes_node_name_from(os_hostname: impl FnOnce() -> std::io::Result<OsString>) -> String {
+    os_hostname()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 fn list_nodes_args() -> Vec<String> {
@@ -1163,7 +1177,7 @@ fn list_nodes_args() -> Vec<String> {
         "nodes",
         "-o",
         "json",
-        "--request-timeout=20s",
+        "--request-timeout=8s",
     ]
     .map(String::from)
     .to_vec()
@@ -1172,7 +1186,10 @@ fn list_nodes_args() -> Vec<String> {
 async fn run_list_nodes(k0s_binary: PathBuf) -> anyhow::Result<String> {
     let output = tokio::time::timeout(
         LIST_NODES_TIMEOUT,
-        Command::new(&k0s_binary).args(list_nodes_args()).output(),
+        Command::new(&k0s_binary)
+            .args(list_nodes_args())
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     .context("k0s kubectl get nodes timed out")??;
@@ -1185,24 +1202,24 @@ async fn run_list_nodes(k0s_binary: PathBuf) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Why a node listing for `job` must not be served, given what the node records and runs.
-fn list_nodes_refusal(
-    job: u32,
-    recorded: Option<u32>,
-    role: Option<ClusterRole>,
-) -> Option<JobRefused> {
-    let expected = (job != 0).then_some(job);
-    if recorded != expected {
-        return Some(JobRefused(format!(
-            "this node's k0s component does not belong to cluster job {job}"
-        )));
-    }
+/// Why this node cannot list nodes at all: it runs no control-plane component.
+fn control_plane_refusal(role: Option<ClusterRole>) -> Option<JobRefused> {
     match role {
         Some(ClusterRole::Controller | ClusterRole::Single) => None,
         _ => Some(JobRefused(
             "this node does not run a control-plane component".into(),
         )),
     }
+}
+
+/// Why a node listing for `job` must not be served, given the job this node's component records.
+fn list_nodes_ownership_refusal(job: u32, recorded: Option<u32>) -> Option<JobRefused> {
+    let expected = (job != 0).then_some(job);
+    (recorded != expected).then(|| {
+        JobRefused(format!(
+            "this node's k0s component does not belong to cluster job {job}"
+        ))
+    })
 }
 
 /// Parses `kubectl get nodes -o json`. A node counts as Ready only when its `Ready` condition
@@ -2139,8 +2156,11 @@ impl K0sAgent {
         Fut: std::future::Future<Output = anyhow::Result<String>>,
     {
         let role = self.active.lock().await.as_ref().map(|sup| sup.role());
+        if let Some(refusal) = control_plane_refusal(role) {
+            return Err(refusal.into());
+        }
         let recorded = self.jobs().owner().context("read the cluster job record")?;
-        if let Some(refusal) = list_nodes_refusal(job, recorded, role) {
+        if let Some(refusal) = list_nodes_ownership_refusal(job, recorded) {
             return Err(refusal.into());
         }
         parse_k8s_nodes(&run().await?)
@@ -3759,10 +3779,21 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_reports_its_lowercased_hostname() {
+        assert_eq!(
+            kubernetes_node_name_from(|| Ok(OsString::from("GPU-Node-07.Lab"))),
+            "gpu-node-07.lab"
+        );
+        let unreadable = || Err(std::io::Error::other("no hostname"));
+        assert_eq!(kubernetes_node_name_from(unreadable), "");
+    }
+
+    #[test]
     fn list_nodes_asks_for_json_with_a_bounded_request() {
         let args = list_nodes_args();
         assert_eq!(&args[..5], ["kubectl", "get", "nodes", "-o", "json"]);
-        assert!(args.iter().any(|a| a.starts_with("--request-timeout=")));
+        assert!(args.iter().any(|a| a == "--request-timeout=8s"));
+        assert!(LIST_NODES_TIMEOUT > Duration::from_secs(8));
     }
 
     fn marker_with_role(role: ClusterRole) -> ClusterSupervisor {
@@ -3825,6 +3856,21 @@ mod tests {
             .expect_err("not the legacy cluster");
         assert!(was_refused(&err), "{err:#}");
         assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn list_k8s_nodes_checks_the_role_before_reading_the_owner_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        let store_dir = dir.path().join("state").join(JOB_STATE_DIR);
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join(OWNER_FILE), "not a job id").unwrap();
+
+        let err = agent
+            .list_k8s_nodes_with(7, || async { Ok(NODES_JSON.to_string()) })
+            .await
+            .expect_err("no component runs here");
+        assert!(was_refused(&err), "{err:#}");
     }
 
     #[tokio::test]

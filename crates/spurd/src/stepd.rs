@@ -614,6 +614,10 @@ pub enum StepdResponse {
         /// a supervisor from before this field existed.
         #[serde(default)]
         cgroup_path: String,
+        /// Set once the supervisor has acknowledged a `Start`. Absent from a
+        /// supervisor started by an older spurd, which reads as not yet started.
+        #[serde(default)]
+        start_acknowledged: bool,
     },
     Acknowledged,
     Rejected {
@@ -657,6 +661,9 @@ pub struct StepdSnapshot {
     pub job_pid: i32,
     /// Empty when the launch degraded to no isolation.
     pub cgroup_path: String,
+    /// An allocation-only supervisor has no gate and reports a zero pid whether or not it was
+    /// ever started; this is what tells a repeated `Start` from the first.
+    pub start_acknowledged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,6 +888,7 @@ impl Stepd {
                 signal: None,
                 job_pid,
                 cgroup_path: String::new(),
+                start_acknowledged: false,
             })),
             teardown_started: AtomicBool::new(false),
             launch_gate: Mutex::new(()),
@@ -1014,13 +1022,19 @@ impl StepdSnapshot {
             signal: None,
             job_pid: 0,
             cgroup_path: String::new(),
+            start_acknowledged: false,
         }
     }
 
-    /// Whether the supervisor has not yet been released: a released workload has a pid, and a
-    /// finished one is no longer active. The gate answers with [`Self::at_gate`].
+    /// Whether the supervisor has not yet been released: a released workload has a pid, a
+    /// finished one is no longer active, and an allocation-only one has acknowledged a `Start`.
+    /// The gate answers with [`Self::at_gate`].
     pub fn awaiting_release(&self) -> bool {
-        self.active && self.job_pid == 0 && self.exit_code.is_none() && self.signal.is_none()
+        self.active
+            && self.job_pid == 0
+            && self.exit_code.is_none()
+            && self.signal.is_none()
+            && !self.start_acknowledged
     }
 
     pub fn response(&self) -> StepdResponse {
@@ -1033,6 +1047,7 @@ impl StepdSnapshot {
             signal: self.signal,
             job_pid: self.job_pid,
             cgroup_path: String::new(),
+            start_acknowledged: self.start_acknowledged,
         }
     }
 }
@@ -1488,6 +1503,7 @@ pub async fn query_state(
             signal,
             job_pid,
             cgroup_path,
+            start_acknowledged,
         } if job_id == descriptor.job_id
             && run_attempt == descriptor.run_attempt
             && step_id == descriptor.step_id =>
@@ -1501,6 +1517,7 @@ pub async fn query_state(
                 signal,
                 job_pid,
                 cgroup_path,
+                start_acknowledged,
             })
         }
         _ => Err(io::Error::new(
@@ -1910,7 +1927,10 @@ pub async fn serve_control(stream: UnixStream, session: &Stepd) -> io::Result<()
             }
             // The job is already running by the time control is served, so a
             // repeat Start (a retrying agent) is a no-op rather than an error.
-            StepdRequest::Start => StepdResponse::Acknowledged,
+            StepdRequest::Start => {
+                session.snapshot.lock().await.start_acknowledged = true;
+                StepdResponse::Acknowledged
+            }
             StepdRequest::Shutdown => {
                 session.begin_teardown().await;
                 StepdResponse::Acknowledged

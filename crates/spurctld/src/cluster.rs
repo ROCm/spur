@@ -639,6 +639,10 @@ impl K0sRoleCounts {
 /// Thread-safe via RwLock. The scheduler and gRPC server both access this.
 /// State recovery happens through Raft log replay (via `StateMachineApply`).
 pub struct ClusterManager {
+    /// Whether this controller booted with the cluster loops (`cluster_k8s::run`,
+    /// `k8s_job_lifecycle::run`) enabled. Fixed at construction: `reconfigure()` cannot start or
+    /// stop a loop, so gates on those loops must not read the live config.
+    cluster_loops_started: bool,
     /// Live cluster configuration, swapped wholesale by `reconfigure()`.
     ///
     /// Held behind `RwLock<Arc<_>>` so `reconfigure` can atomically replace it
@@ -1249,6 +1253,10 @@ impl Drop for K0sRemoval<'_> {
 }
 
 impl ClusterManager {
+    pub fn cluster_loops_started(&self) -> bool {
+        self.cluster_loops_started
+    }
+
     #[cfg(test)]
     pub fn new(config: SlurmConfig, state_dir: &Path) -> anyhow::Result<Self> {
         Self::new_with_config_path(config, state_dir, None)
@@ -1275,7 +1283,9 @@ impl ClusterManager {
         let grp_wall_cache = Arc::new(GrpWallCache::new());
         let association_cache = Arc::new(AssociationCache::new());
 
+        let cluster_loops_started = config.cluster.enabled;
         let cm = Self {
+            cluster_loops_started,
             config: RwLock::new(Arc::new(config)),
             scheduler_interval_secs,
             config_path,
@@ -1636,7 +1646,7 @@ impl ClusterManager {
             crate::k8s_submit::k8s_submit_ruling(
                 &spec,
                 self.live_k8s_cluster_job(&k8s.name),
-                self.config().cluster.enabled,
+                self.cluster_loops_started,
             )
             .map_err(|denied| SubmitError::invalid(denied.message()))?;
         }
@@ -13799,11 +13809,9 @@ fn extract_license_requirements(spec: &JobSpec) -> HashMap<String, u64> {
     licenses
 }
 
-/// What a `K8sJobClusterSet` leaves in the table. `Down` is final, so a late write from a tick that
-/// began before teardown cannot revive the cluster, and only a `Provisioning` set creates a record,
-/// so a removed record is not resurrected. The name and node lists are fixed at creation, the reset
-/// flag at `Down`, and a released script stays released, so a read-modify-write of the phase cannot
-/// undo any of them (nor move a `Ready` or `Degraded` cluster back to `Provisioning`) (a `Down` record keeps its flag as it is). `None` leaves the table as it is.
+/// What a `K8sJobClusterSet` leaves in the table. A stale read-modify-write must not revive a
+/// `Down` cluster, resurrect a removed record, rewind the phase, or undo the fixed fields: name,
+/// node lists, reset flag once `Down`, and a released script. `None` leaves the table as it is.
 fn next_job_cluster(
     existing: Option<&K8sJobCluster>,
     incoming: K8sJobCluster,
@@ -14898,10 +14906,7 @@ pub(crate) mod tests {
             network: Default::default(),
             logging: Default::default(),
             kubernetes: Default::default(),
-            cluster: spur_core::config::ClusterConfig {
-                enabled: true,
-                ..Default::default()
-            },
+            cluster: Default::default(),
             notifications: Default::default(),
             power: Default::default(),
             federation: Default::default(),
@@ -14928,8 +14933,23 @@ pub(crate) mod tests {
         test_cluster_with_config(dir, test_config()).await
     }
 
+    fn cluster_jobs_config() -> SlurmConfig {
+        let mut config = test_config();
+        config.cluster.enabled = true;
+        config
+    }
+
+    /// A controller booted with `[cluster] enabled`, the only kind that accepts cluster jobs.
+    pub(crate) async fn test_cluster_with_cluster_jobs(dir: &TempDir) -> Arc<ClusterManager> {
+        test_cluster_with_config(dir, cluster_jobs_config()).await
+    }
+
     async fn test_cluster_with_config(dir: &TempDir, config: SlurmConfig) -> Arc<ClusterManager> {
         let cm = Arc::new(ClusterManager::new(config, dir.path()).unwrap());
+        elect_test_leader(dir, cm).await
+    }
+
+    async fn elect_test_leader(dir: &TempDir, cm: Arc<ClusterManager>) -> Arc<ClusterManager> {
         let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), cm.clone())
             .await
             .unwrap();
@@ -16514,10 +16534,98 @@ state = "UP"
         assert!(cm.get_job(ordinary).is_some());
     }
 
+    const RECONFIGURABLE_CONF: &str = "cluster_name = \"test\"\n\
+         [controller]\nfirst_job_id = 1\n\
+         [[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n";
+
+    /// A controller booted with `[cluster] enabled = booted_enabled` from a conf file, plus a way
+    /// to rewrite that file and `reconfigure` to `reconfigured_enabled`.
+    async fn cluster_booted_with_feature(
+        dir: &TempDir,
+        booted_enabled: bool,
+    ) -> (Arc<ClusterManager>, impl Fn(bool)) {
+        let conf_path = dir.path().join("spur.conf");
+        let write_conf = {
+            let conf_path = conf_path.clone();
+            move |enabled: bool| {
+                std::fs::write(
+                    &conf_path,
+                    format!("{RECONFIGURABLE_CONF}[cluster]\nenabled = {enabled}\n"),
+                )
+                .unwrap();
+            }
+        };
+        write_conf(booted_enabled);
+        let config = SlurmConfig::load_from_file(&conf_path).unwrap();
+        let cm = Arc::new(
+            ClusterManager::new_with_config_path(config, dir.path(), Some(conf_path.clone()))
+                .unwrap(),
+        );
+        let cm = elect_test_leader(dir, cm).await;
+        let reconfigure_to = {
+            let cm = cm.clone();
+            move |enabled: bool| {
+                write_conf(enabled);
+                cm.reconfigure().unwrap();
+                assert_eq!(
+                    cm.config().cluster.enabled,
+                    enabled,
+                    "reconfigure must swap the live config"
+                );
+            }
+        };
+        (cm, reconfigure_to)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_job_is_refused_when_the_loops_were_not_started_even_if_reconfigure_enables_the_feature(
+    ) {
+        use crate::k8s_submit::K8sStartRefusal;
+
+        let dir = TempDir::new().unwrap();
+        let (cm, reconfigure_to) = cluster_booted_with_feature(&dir, false).await;
+        register_node(&cm, "n1", 8, 16000);
+        reconfigure_to(true);
+
+        let spec = k8s_cluster_spec("late", "dev");
+        let err = cm
+            .submit_job(spec.clone())
+            .expect_err("no loop is running to release the script");
+        assert!(
+            err.to_string().contains("[cluster] enabled = true"),
+            "got: {err}"
+        );
+        assert!(cm.pending_jobs().is_empty());
+        assert!(matches!(
+            crate::scheduler_loop::cluster_job_start_refusal(&cm, &spec, &[], |_| Ok(Vec::new()))
+                .await,
+            Some(K8sStartRefusal::FeatureOff(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_job_is_accepted_when_the_loops_were_started_even_if_reconfigure_disables_the_feature(
+    ) {
+        let dir = TempDir::new().unwrap();
+        let (cm, reconfigure_to) = cluster_booted_with_feature(&dir, true).await;
+        register_node(&cm, "n1", 8, 16000);
+        reconfigure_to(false);
+
+        let mut spec = k8s_cluster_spec("kept", "dev");
+        spec.user = "root".into();
+        cm.submit_job(spec.clone())
+            .expect("the loops booted with the feature are still running");
+        assert_eq!(
+            crate::scheduler_loop::cluster_job_start_refusal(&cm, &spec, &[], |_| Ok(Vec::new()))
+                .await,
+            None
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_k8s_cluster_job_finds_pending_and_running_only() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         assert_eq!(cm.live_k8s_cluster_job("dev"), None);
 
@@ -16549,7 +16657,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_k8s_cluster_job_counts_requeued_and_preempted_and_picks_lowest_id() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let first = submit_and_wait(&cm, k8s_cluster_spec("a", "dev"));
         for state in [JobState::Requeued, JobState::Preempted] {
@@ -16570,7 +16678,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_rejected_when_not_exclusive() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let mut spec = k8s_cluster_spec("a", "dev");
         spec.exclusive = false;
@@ -16585,7 +16693,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_rejected_when_tasks_reduce_nodes_below_control_plane() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let mut spec = k8s_cluster_spec("a", "dev");
         spec.num_nodes = 3;
@@ -16601,7 +16709,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_with_zero_nodes_requested_gets_one_node() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let mut spec = k8s_cluster_spec("a", "dev");
         spec.num_nodes = 0;
@@ -16612,7 +16720,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_k8s_job_is_refused_while_another_cluster_submit_is_in_flight() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let guard = cm.k8s_cluster_name_lock.try_lock().expect("lock is free");
 
@@ -16637,7 +16745,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_second_k8s_job_with_same_name_rejected() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let first = cm.submit_job(k8s_cluster_spec("a", "dev")).unwrap().job_id;
         let err = cm.submit_job(k8s_cluster_spec("b", "dev")).unwrap_err();
@@ -32875,7 +32983,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_job_is_not_requeued_on_timeout_or_node_fail() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
 
         for (name, state) in [("ct", JobState::Timeout), ("cn", JobState::NodeFail)] {
@@ -32893,7 +33001,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_job_is_not_held_at_the_requeue_cap() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let cap = cm.config().controller.max_batch_requeue;
 
@@ -32921,7 +33029,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admin_requeue_of_a_cluster_job_is_refused() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
 
         let cluster = running_cluster_job(&cm, "refused");
@@ -32950,7 +33058,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn preempting_a_cluster_job_in_requeue_mode_ends_it() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
 
         let cancelled = running_ordinary_job(&cm, "by-cancel");
@@ -32978,7 +33086,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_grace_preemption_of_a_cluster_job_is_recorded_as_cancel() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let pending_for = |job: &Job| PreemptPending {
             preemption_claim: None,
@@ -33022,7 +33130,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn suspending_a_cluster_job_is_refused() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let root = || Actor {
             user: "root".to_string(),
@@ -33052,7 +33160,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn preempting_a_cluster_job_in_suspend_mode_ends_it() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
 
         let cluster = running_cluster_job(&cm, "by-suspend");
@@ -33073,7 +33181,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_grace_preemption_in_suspend_mode_of_a_cluster_job_is_recorded_as_cancel() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let pending_for = |job: &Job| PreemptPending {
             preemption_claim: None,
@@ -33106,7 +33214,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reclaiming_a_cluster_job_ends_it() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
         let owner = submit_and_wait(&cm, basic_spec("owner"));
 
@@ -33129,7 +33237,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cluster_job_is_not_re_pended_after_a_launch_failure() {
         let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
         register_node(&cm, "n1", 8, 16000);
 
         for (name, hold) in [("lf", false), ("lf-hold", true)] {

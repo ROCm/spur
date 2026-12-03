@@ -24,8 +24,10 @@ them with explicit `cargo:rerun-if-changed`.
 - `ClusterKubeconfigRequest` and `ClusterStatusRequest` address a job's cluster by `job_id` or `cluster_name`
   (`job_id` wins); both unset is the legacy cluster. `JobInfo.k8s` phase, nodes and endpoint are filled by
   `spurctld` from the replicated record, empty while the cluster has none.
-- `ListK8sNodes` is served by a control-plane agent; an agent without it answers `Unimplemented`,
-  which a controller must treat as "no node Ready".
+- An agent advertising `CAP_K8S_JOB_CLUSTER` also serves `ListK8sNodes` (on a control-plane
+  node); an agent without it answers `Unimplemented`, which a controller must treat as "no node
+  Ready". `GetClusterComponentStatusResponse.kubernetes_node_name` is the name the node's kubelet
+  registers under; empty from an older agent, and the controller then falls back to the Spur name.
 - A cluster-job refusal (stopped job, another job's component) is `FailedPrecondition`, which
   `controller_rpc_retryable()` must keep non-retryable.
 

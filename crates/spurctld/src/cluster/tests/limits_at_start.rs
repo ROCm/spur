@@ -490,7 +490,7 @@ async fn a_job_that_fits_only_on_a_node_a_start_just_filled_neither_evicts_nor_i
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cluster_job_is_not_a_federation_candidate() {
     let dir = TempDir::new().unwrap();
-    let cm = test_cluster(&dir).await;
+    let cm = test_cluster_with_cluster_jobs(&dir).await;
     let mut cluster_spec = basic_spec("cluster");
     cluster_spec.exclusive = true;
     cluster_spec.k8s = Some(spur_core::k8s_job::K8sJobSpec {
