@@ -43,6 +43,7 @@ fn job_cluster(
             member_nodes: names(members),
             reset_requested: false,
         },
+        script_released: false,
     }
 }
 
@@ -840,4 +841,54 @@ async fn job_cluster_control_plane_candidates_are_its_own_controllers() {
     let candidates = control_plane_candidates(&cm, ClusterKey::Job(1), &state);
 
     assert_eq!(candidates, ["a1"], "no other cluster's node, no worker");
+}
+
+#[test]
+fn start_and_stop_requests_carry_the_cluster_job_id() {
+    let start = |key| {
+        start_request(
+            key,
+            "worker".into(),
+            Some("token".into()),
+            Some("cfg".into()),
+            Some("10.44.0.2".into()),
+        )
+    };
+    let job = start(ClusterKey::Job(7));
+    assert_eq!(job.cluster_job_id, 7);
+    assert_eq!(job.role, "worker");
+    assert_eq!(job.join_token.as_deref(), Some("token"));
+    assert_eq!(job.k0s_config.as_deref(), Some("cfg"));
+    assert_eq!(job.node_ip.as_deref(), Some("10.44.0.2"));
+    assert_eq!(start(ClusterKey::Legacy).cluster_job_id, 0);
+
+    assert_eq!(stop_request(ClusterKey::Job(7), true).cluster_job_id, 7);
+    assert!(stop_request(ClusterKey::Job(7), true).reset);
+    assert_eq!(stop_request(ClusterKey::Legacy, false).cluster_job_id, 0);
+    assert!(!stop_request(ClusterKey::Legacy, false).reset);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_the_agent_refuses_as_another_clusters_keeps_the_role() {
+    let (_dir, cm) = cluster_with_nodes(&["j1"]).await;
+    assign(&cm, "j1", K0sRole::Worker, "10.44.0.2", Some(7));
+
+    let refused = tonic::Status::failed_precondition("node runs the cluster of job 9");
+    apply_stop_results(
+        &cm,
+        ClusterKey::Job(7),
+        vec![(
+            "j1".to_string(),
+            Err(StopError::Failed(format!(
+                "stop_cluster_component j1 failed: {refused}"
+            ))),
+        )],
+    );
+
+    wait_for("reason recorded", || {
+        cm.get_node("j1")
+            .and_then(|n| n.k0s_last_error)
+            .is_some_and(|e| e.contains("cluster of job 9"))
+    });
+    assert!(cm.get_node("j1").unwrap().is_k0s_reserved());
 }

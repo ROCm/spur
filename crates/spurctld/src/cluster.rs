@@ -5931,6 +5931,7 @@ impl ClusterManager {
             control_plane_nodes: cluster.state.control_plane_nodes.clone(),
             member_nodes: cluster.state.member_nodes.clone(),
             reset_requested: cluster.state.reset_requested,
+            script_released: cluster.script_released,
         })?;
         Ok(())
     }
@@ -11318,6 +11319,7 @@ impl ClusterManager {
                 control_plane_nodes,
                 member_nodes,
                 reset_requested,
+                script_released,
             } => {
                 let cluster = K8sJobCluster {
                     job_id: *job_id,
@@ -11329,6 +11331,7 @@ impl ClusterManager {
                         member_nodes: member_nodes.clone(),
                         reset_requested: *reset_requested,
                     },
+                    script_released: *script_released,
                 };
                 let mut clusters = self.k8s_job_clusters.write();
                 if let Some(next) = next_job_cluster(clusters.get(job_id), cluster) {
@@ -13771,19 +13774,30 @@ fn extract_license_requirements(spec: &JobSpec) -> HashMap<String, u64> {
 
 /// What a `K8sJobClusterSet` leaves in the table. `Down` is final, so a late write from a tick that
 /// began before teardown cannot revive the cluster, and only a `Provisioning` set creates a record,
-/// so a removed record is not resurrected. `None` leaves the table as it is.
+/// so a removed record is not resurrected. The name and node lists are fixed at creation, the reset
+/// flag at `Down`, and a released script stays released, so a read-modify-write of the phase cannot
+/// undo any of them. `None` leaves the table as it is.
 fn next_job_cluster(
     existing: Option<&K8sJobCluster>,
     incoming: K8sJobCluster,
 ) -> Option<K8sJobCluster> {
     use spur_core::k0s::K0sPhase;
-    match existing {
-        Some(current) if current.state.phase == K0sPhase::Down => {
-            (incoming.state.phase == K0sPhase::Down).then_some(incoming)
-        }
-        Some(_) => Some(incoming),
-        None => (incoming.state.phase == K0sPhase::Provisioning).then_some(incoming),
+    let Some(current) = existing else {
+        return (incoming.state.phase == K0sPhase::Provisioning).then_some(incoming);
+    };
+    let was_down = current.state.phase == K0sPhase::Down;
+    if was_down && incoming.state.phase != K0sPhase::Down {
+        return None;
     }
+    let mut next = incoming;
+    next.name = current.name.clone();
+    next.state.member_nodes = current.state.member_nodes.clone();
+    next.state.control_plane_nodes = current.state.control_plane_nodes.clone();
+    if was_down {
+        next.state.reset_requested = current.state.reset_requested;
+    }
+    next.script_released |= current.script_released;
+    Some(next)
 }
 
 #[derive(Debug, PartialEq)]
@@ -37513,7 +37527,125 @@ state = "UP"
                 member_nodes: vec!["cp".to_string(), "w1".to_string()],
                 reset_requested: false,
             },
+            script_released: false,
         }
+    }
+
+    fn job_cluster_set(
+        phase: spur_core::k0s::K0sPhase,
+        nodes: &[&str],
+        reset_requested: bool,
+        script_released: bool,
+    ) -> WalOperation {
+        let names: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
+        WalOperation::K8sJobClusterSet {
+            job_id: 7,
+            name: "train".into(),
+            phase,
+            control_plane_nodes: names.iter().take(1).cloned().collect(),
+            member_nodes: names,
+            reset_requested,
+            script_released,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_released_is_sticky() {
+        use spur_core::k0s::K0sPhase::{Provisioning, Ready};
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&job_cluster_set(Provisioning, &["a", "b"], false, false));
+        assert!(!cm.k8s_job_cluster(7).unwrap().script_released);
+
+        cm.apply_operation(&job_cluster_set(Ready, &["a", "b"], false, true));
+        assert!(cm.k8s_job_cluster(7).unwrap().script_released);
+
+        cm.apply_operation(&job_cluster_set(Ready, &["a", "b"], false, false));
+        let record = cm.k8s_job_cluster(7).unwrap();
+        assert!(record.script_released, "a later set cannot clear it");
+        assert_eq!(record.state.phase, Ready);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_released_stays_set_through_down() {
+        use spur_core::k0s::K0sPhase::{Down, Provisioning};
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&job_cluster_set(Provisioning, &["a"], false, true));
+        cm.apply_operation(&job_cluster_set(Down, &["a"], false, false));
+        let record = cm.k8s_job_cluster(7).unwrap();
+        assert_eq!(record.state.phase, Down);
+        assert!(record.script_released);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_cluster_set_without_script_released_reads_false() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        const OLD_SET: &str = r#"{"K8sJobClusterSet":{"job_id":7,"name":"train","phase":"provisioning","control_plane_nodes":["a"],"member_nodes":["a","b"],"reset_requested":false}}"#;
+        let op: WalOperation = serde_json::from_str(OLD_SET).unwrap();
+        cm.apply_operation(&op);
+        assert!(!cm.k8s_job_cluster(7).unwrap().script_released);
+
+        const OLD_RECORD: &str = r#"{"job_id":7,"name":"train","state":{"phase":"ready","control_plane_node":null,"control_plane_nodes":[],"member_nodes":[],"reset_requested":false}}"#;
+        let record: K8sJobCluster = serde_json::from_str(OLD_RECORD).unwrap();
+        assert!(!record.script_released);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_down_job_cluster_keeps_its_reset_flag_and_nodes() {
+        use spur_core::k0s::K0sPhase::{Down, Provisioning, Ready};
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&job_cluster_set(Provisioning, &["a", "b"], false, false));
+        cm.apply_operation(&job_cluster_set(Ready, &["a", "b"], false, false));
+        cm.apply_operation(&job_cluster_set(Down, &["a", "b"], true, false));
+        let down = cm.k8s_job_cluster(7).unwrap();
+        assert!(
+            down.state.reset_requested,
+            "the set that ends it may ask for a reset"
+        );
+
+        cm.apply_operation(&job_cluster_set(Down, &["c"], false, false));
+        assert_eq!(cm.k8s_job_cluster(7), Some(down.clone()));
+
+        cm.apply_operation(&job_cluster_set(Ready, &["a", "b"], false, false));
+        assert_eq!(cm.k8s_job_cluster(7), Some(down), "Down stays final");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_down_job_cluster_that_asked_for_no_reset_stays_that_way() {
+        use spur_core::k0s::K0sPhase::{Down, Provisioning};
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&job_cluster_set(Provisioning, &["a"], false, false));
+        cm.apply_operation(&job_cluster_set(Down, &["a"], false, false));
+        cm.apply_operation(&job_cluster_set(Down, &["a"], true, false));
+        assert!(!cm.k8s_job_cluster(7).unwrap().state.reset_requested);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_cluster_nodes_are_fixed_at_creation() {
+        use spur_core::k0s::K0sPhase::{Provisioning, Ready};
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.apply_operation(&job_cluster_set(Provisioning, &["a", "b"], false, false));
+        let created = cm.k8s_job_cluster(7).unwrap();
+
+        let mut renamed = job_cluster_set(Ready, &["x", "y", "z"], true, false);
+        if let WalOperation::K8sJobClusterSet { name, .. } = &mut renamed {
+            *name = "other".into();
+        }
+        cm.apply_operation(&renamed);
+        let after = cm.k8s_job_cluster(7).unwrap();
+        assert_eq!(after.name, created.name);
+        assert_eq!(after.state.member_nodes, created.state.member_nodes);
+        assert_eq!(
+            after.state.control_plane_nodes,
+            created.state.control_plane_nodes
+        );
+        assert_eq!(after.state.phase, Ready, "the phase still moves");
+        assert!(after.state.reset_requested, "the flag is free before Down");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -37598,7 +37730,8 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "cp", 4, 8000);
-        let cluster = job_cluster(7, "train", K0sPhase::Ready);
+        let mut cluster = job_cluster(7, "train", K0sPhase::Ready);
+        cluster.script_released = true;
         cm.apply_operation(&WalOperation::NodeK0sAssign {
             name: "cp".to_string(),
             role: K0sRole::Controller,
@@ -38239,7 +38372,7 @@ state = "UP"
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_that_cannot_reach_its_agent_surfaces_as_the_nodes_reason() {
         use crate::cluster_k8s::{spawn_start_component, StartTracker};
-        use spur_core::k0s::{K0sPhase, K0sRole};
+        use spur_core::k0s::K0sPhase;
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         // Port 1 is privileged and unassigned, so the dial is refused rather than answered.
@@ -38260,15 +38393,14 @@ state = "UP"
         wait_for("registered", || cm.get_node("node-a").is_some());
 
         let mut starts = StartTracker::default();
-        spawn_start_component(
-            &cm,
-            &mut starts,
-            "node-a",
-            K0sRole::Worker,
+        let request = crate::cluster_k8s::start_request(
+            crate::cluster_k8s::ClusterKey::Legacy,
+            "worker".into(),
             None,
             None,
             None,
         );
+        spawn_start_component(&cm, &mut starts, "node-a", request);
         assert!(starts.is_in_flight("node-a"));
         wait_for("start reported back", || starts.has_outcome());
         starts.absorb_outcomes(

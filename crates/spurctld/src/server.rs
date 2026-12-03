@@ -5015,11 +5015,17 @@ impl SlurmController for ControllerService {
             .map_err(Status::invalid_argument)?
         };
         refuse_job_cluster_nodes(&self.cluster, &member_nodes)?;
+        refuse_job_cluster_nodes(&self.cluster, &req.control_plane_nodes)?;
+        refuse_job_cluster_nodes(&self.cluster, req.control_plane_node.as_slice())?;
         let candidates: Vec<String> = if member_nodes.is_empty() {
             nodes.iter().map(|n| n.name.clone()).collect()
         } else {
             member_nodes.clone()
         };
+        let candidates = candidates
+            .into_iter()
+            .filter(|n| crate::cluster_k8s::job_cluster_holding(&self.cluster, n).is_none())
+            .collect();
 
         // Resolve the HA control-plane set fail-closed BEFORE recording intent: an explicit node
         // list wins, else `--replicas` (or the config default) picks the lowest-named nodes.
@@ -9879,6 +9885,7 @@ mod tests {
                 spur_core::node::CAP_STEP_RESOURCES.to_string(),
                 spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
                 spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
+                spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
             ]
         );
     }
@@ -10838,6 +10845,7 @@ mod tests {
                 spur_core::node::CAP_STEP_RESOURCES.to_string(),
                 spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
                 spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
+                spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
             ]
         );
     }
@@ -17929,6 +17937,7 @@ mod tests {
                 control_plane_nodes: vec![node.to_string()],
                 member_nodes: vec![node.to_string()],
                 reset_requested: false,
+                script_released: false,
             },
         );
         assert!(svc.cluster.k8s_job_cluster(7).is_some());
@@ -17958,6 +17967,62 @@ mod tests {
             assert!(err.message().contains("job 7"), "{}", err.message());
         }
         assert!(svc.cluster.k0s_state().member_nodes.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bare_cluster_up_does_not_elect_a_job_cluster_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "a-job", 6818).await;
+        register_plain_node(&svc, "b-node", 6819).await;
+        list_in_job_cluster(&svc, "a-job").await;
+
+        let resp = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("a bare up still elects from the nodes no job cluster holds")
+            .into_inner();
+        assert!(resp.accepted);
+        assert_eq!(
+            svc.cluster.k0s_state().controllers(),
+            vec!["b-node"],
+            "the lowest-named node belongs to a job cluster and is skipped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_refuses_a_job_cluster_node_as_control_plane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        list_in_job_cluster(&svc, "job-node").await;
+
+        for request in [
+            ClusterUpRequest {
+                control_plane_nodes: vec!["job-node".into()],
+                ..Default::default()
+            },
+            ClusterUpRequest {
+                control_plane_node: Some("job-node".into()),
+                ..Default::default()
+            },
+        ] {
+            let err = svc
+                .cluster_up(Request::new(ClusterUpRequest {
+                    caller: "root".into(),
+                    ..request
+                }))
+                .await
+                .expect_err("a job cluster's node cannot be a legacy control plane");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains("job-node"), "{}", err.message());
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert!(svc.cluster.k0s_state().controllers().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
