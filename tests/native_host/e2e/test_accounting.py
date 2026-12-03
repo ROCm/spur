@@ -1433,6 +1433,76 @@ class TestTwoPartitionQosMaxWallReapplied:
         limit = _wait_limit(c, job_id, "1:00")
         assert limit == "1:00", f"the placed partition's lowered MaxWall must reach the job, got {limit!r}"
 
+    def test_a_deleted_placed_partition_leaves_the_other_maxwall_out(self, accounting_cluster):
+        c = accounting_cluster
+        for qos in ("gpucap", "cpucap"):
+            c.sacctmgr(["add", "qos", f"name={qos}", "maxwall=240"])
+        time.sleep(15)
+
+        script = c.write_file("reapply-two-deleted.sh", "#!/bin/bash\nsleep 3000\n")
+        job_id = parse_job_id(
+            c.sbatch(["-J", "reapply-two-deleted", "-N", "1", "-p", "gpu,cpu", script])
+        )
+        assert job_id is not None
+        assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+        placed = re.search(r"EffectivePartition=(\w+)", c.scontrol("show", "job", str(job_id)))
+        assert placed, c.debug_job(job_id)
+        placed = placed.group(1)
+        other = "cpu" if placed == "gpu" else "gpu"
+        print(f"job {job_id} placed in {placed}, other partition {other}")
+
+        print(c.scontrol("delete-partition", f"--name={placed}"))
+        remaining = re.findall(r"PartitionName=(\w+)", c.scontrol("show", "partition"))
+        assert placed not in remaining, f"{placed} was not deleted: {remaining}"
+        c.sacctmgr(["modify", "qos", f"name={other}cap", "set", "maxwall=1"])
+
+        _assert_limit_holds(c, job_id, "4:00:00")
+
+
+class TestOwnerLimitReappliedAcrossTheSwitch:
+    """An owner's limit set once ``reapply_max_wall`` is on reaches a controller
+    rebuilt from the log, even when it shortens a limit an operator raised before
+    the switch was on and so never logged."""
+
+    @pytest.fixture
+    def cluster_config_overrides(self):
+        return {
+            "partitions": [
+                {"name": "default", "state": "UP", "default": True, "nodes": "ALL"}
+            ],
+            "scheduler": {"reapply_max_wall": False},
+            **AUDIT_READ_AUTH,
+        }
+
+    def test_an_owner_shortening_an_unlogged_raise_survives_a_restart(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=60"])
+        time.sleep(15)
+        job_id = _submit_untimed(c, "owner-shortens", "wallcap")
+        assert _wait_time_limit(c, job_id) == "1:00:00"
+        wait_job_state(c, job_id, "R", timeout=30)
+        c.scontrol("update", f"JobId={job_id}", "TimeLimit=04:00:00")
+        assert _wait_limit(c, job_id, "4:00:00") == "4:00:00"
+
+        c.config_overrides["scheduler"]["reapply_max_wall"] = True
+        c._write_config()
+        print(c.scontrol("reconfigure"))
+        owner = c.nodes[0].user
+        print(c.cli_as_user(
+            owner,
+            ["scontrol", "update", f"JobId={job_id}", "TimeLimit=03:00:00"],
+            extra_env={"SPUR_AUTH_TOKEN": _audit_token(c, owner)},
+            check=True,
+        ))
+        assert _wait_limit(c, job_id, "3:00:00") == "3:00:00"
+
+        # A restarted controller rebuilds jobs from the replicated log, as a new
+        # leader does, and so holds the unlogged four hours no more.
+        c.restart_controller()
+
+        _assert_limit_holds(c, job_id, "3:00:00", secs=20)
+
 
 class TestQosMaxWallNotReappliedByDefault:
     """The default keeps the behaviour of earlier releases: a job holds the limit
