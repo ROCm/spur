@@ -12719,6 +12719,191 @@ pub(crate) mod tests {
                 (cluster_job, bystander, hunter)
             }
 
+            fn pinned_hunter(cm: &ClusterManager, nodes: Option<&str>) -> Job {
+                let spec = JobSpec {
+                    name: "hunter".into(),
+                    user: "testuser".into(),
+                    work_dir: "/tmp".into(),
+                    qos: Some("high".into()),
+                    cpus_per_task: 4,
+                    nodelist: nodes.map(Into::into),
+                    ..Default::default()
+                };
+                let job_id = submit_and_wait(cm, spec);
+                cm.get_job(job_id).unwrap()
+            }
+
+            /// The loop's pass, then its evictions, for whatever is pending. Returns what the
+            /// pass started.
+            async fn evict_in_pass(cm: &Arc<ClusterManager>) -> Vec<spur_core::job::JobId> {
+                let mut pass = test_pass(cm);
+                preempt_unstarted(cm, &mut pass).await;
+                pass.started()
+            }
+
+            async fn pass_cluster(mode: &str) -> (TempDir, Arc<ClusterManager>) {
+                let mut config = preempting_config(mode);
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                (dir, cm)
+            }
+
+            async fn cluster_victim_on(
+                cm: &Arc<ClusterManager>,
+                qos: &str,
+                nodes: &[&str],
+            ) -> spur_core::job::JobId {
+                let (addr, _cancels, _signals) = spawn_mock_agent_recording_requests().await;
+                for node in nodes {
+                    register_node_with_capabilities(cm, node, addr, cluster_capable());
+                }
+                let mut spec = cluster_job_spec("train", "testuser");
+                spec.qos = Some(qos.into());
+                spec.cpus_per_task = 4;
+                spec.nodelist = Some(nodes.join(","));
+                spec.num_nodes = nodes.len() as u32;
+                let job = submit_and_wait(cm, spec);
+                let alloc = ResourceAllocations::with_scalar(4, 0);
+                let per_node = nodes
+                    .iter()
+                    .map(|n| (n.to_string(), alloc.clone()))
+                    .collect();
+                let names = nodes.iter().map(|n| n.to_string()).collect();
+                cm.start_job(job, names, alloc, per_node).unwrap();
+                settle(cm, job, JobState::Running);
+                for node in nodes {
+                    claim_node_for_cluster_job(cm, job, node);
+                }
+                job
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_preempts_an_ordinary_victim_for_a_pinned_preemptor() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                let (addr, _c, _s) = spawn_mock_agent_recording_requests().await;
+                register_node_at(&cm, "node1", addr);
+                insert_qos_pair(&cm, 0);
+                let victim = run_victim(&cm, "victim", "node1", None);
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim.job_id).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_preempts_a_running_cluster_job_for_a_pinned_preemptor() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                let victim = cluster_victim_on(&cm, "low", &["node1"]).await;
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_cancels_a_cluster_job_whose_qos_would_requeue_an_ordinary_job() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                cm.qos_cache().insert(Qos {
+                    name: "lowrq".into(),
+                    priority: 100,
+                    preempt_mode: Some(spur_core::accounting::QosPreemptMode::Requeue),
+                    ..Default::default()
+                });
+                let mut high = cm.qos_cache().get("high").expect("high QOS inserted");
+                high.preempt.push("lowrq".into());
+                cm.qos_cache().insert(high);
+                let victim = cluster_victim_on(&cm, "lowrq", &["node1"]).await;
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+                assert_ne!(victim.state, JobState::Pending);
+                assert!(!victim.spec.may_run_again_after_start());
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_preempts_the_whole_cluster_job_for_one_of_its_nodes() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                let victim = cluster_victim_on(&cm, "low", &["node1", "node2"]).await;
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+                assert_ne!(victim.state, JobState::Running);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_starts_an_unpinned_preemptor_on_a_free_node_and_preempts_nothing() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                let victim = cluster_victim_on(&cm, "low", &["node1"]).await;
+                let (addr, _c, _s) = spawn_mock_agent_recording_requests().await;
+                register_node_at(&cm, "node2", addr);
+                let hunter = pinned_hunter(&cm, None);
+
+                assert_eq!(evict_in_pass(&cm).await, vec![hunter.job_id]);
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, None);
+                assert_eq!(victim.state, JobState::Running);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_leaves_a_legacy_clusters_node_alone() {
+                use spur_core::k0s::K0sRole;
+
+                let (_dir, cm) = pass_cluster("cancel").await;
+                let (addr, _c, _s) = spawn_mock_agent_recording_requests().await;
+                register_node_at(&cm, "node1", addr);
+                insert_qos_pair(&cm, 0);
+                let bystander = run_victim(&cm, "bystander", "node1", None);
+                cm.apply_operation(&spur_core::wal::WalOperation::NodeK0sAssign {
+                    name: "node1".into(),
+                    role: K0sRole::Controller,
+                    mesh_ip: "10.44.0.1".into(),
+                    pod_cidr: "10.42.1.0/24".into(),
+                    cluster_job: None,
+                });
+                pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_eq!(bystander.preempted_by, None);
+                assert_eq!(bystander.state, JobState::Running);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_leaves_a_cluster_job_its_preemptor_may_not_preempt() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                cm.qos_cache().insert(Qos {
+                    name: "other".into(),
+                    priority: 100,
+                    ..Default::default()
+                });
+                let victim = cluster_victim_on(&cm, "other", &["node1"]).await;
+                pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, None);
+                assert_eq!(victim.state, JobState::Running);
+            }
+
             fn mark_down(cm: &ClusterManager, node: &str) {
                 cm.apply_operation(&spur_core::wal::WalOperation::NodeStateChange {
                     name: node.into(),

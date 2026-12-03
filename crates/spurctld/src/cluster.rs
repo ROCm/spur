@@ -6790,9 +6790,11 @@ impl ClusterManager {
                 &self.qos_cache,
                 self.config().accounting.enabled(),
             );
+            let gate_nodes = nodes_for_structural_gate(&nodes, &jobs, &self.config().scheduler);
             // An unplaceable job pends with its structural reason, not a limit's.
             retain_eligible(&mut candidates, &mut reason_updates, |job| {
-                if let Some(reason) = structural_unplaceable_reason(job, &nodes, &reservations) {
+                if let Some(reason) = structural_unplaceable_reason(job, &gate_nodes, &reservations)
+                {
                     return GateOutcome::Block(reason);
                 }
                 match partition_cap_never_runs(job, &nodes, &reservations, &partitions) {
@@ -12436,6 +12438,32 @@ fn cap_never_runs_desc(
         "{prefix}: {who} needs {amount}, {knob} is {}{unit} on every eligible node",
         closest.limit
     )
+}
+
+/// The node map the structural gate judges a job against. With QOS preemption on, a node held
+/// by a running cluster job counts as free: preempting that job releases it, and the victim
+/// search, not this gate, decides whether it may. Legacy-cluster and finished-job claims stay.
+fn nodes_for_structural_gate<'a>(
+    nodes: &'a HashMap<String, Node>,
+    jobs: &HashMap<JobId, Job>,
+    sched: &spur_core::config::SchedulerConfig,
+) -> std::borrow::Cow<'a, HashMap<String, Node>> {
+    let held_by_running_cluster = |node: &Node| {
+        node.k0s_role.is_some()
+            && node
+                .k0s_cluster_job
+                .and_then(|owner| jobs.get(&owner))
+                .is_some_and(|owner| owner.state == JobState::Running)
+    };
+    let preemption = sched.preempt_type == spur_core::partition::PreemptType::QosPriority;
+    if !preemption || !nodes.values().any(held_by_running_cluster) {
+        return std::borrow::Cow::Borrowed(nodes);
+    }
+    let mut released = nodes.clone();
+    for node in released.values_mut().filter(|n| held_by_running_cluster(n)) {
+        node.k0s_role = None;
+    }
+    std::borrow::Cow::Owned(released)
 }
 
 /// `Some(reason)` when no eligible node is one real placement would ever use.

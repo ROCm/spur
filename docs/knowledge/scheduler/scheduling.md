@@ -113,6 +113,9 @@ charge.
 **k0s-claimed nodes:** a node claimed by a cluster job (`Node.k0s_cluster_job`) counts as free in a
 victim trial only when that job is in the trial set (`PlacementProjection::release_k0s_role`);
 legacy-cluster nodes and other jobs' clusters stay unavailable, and real placement is unchanged.
+A pinned job reaches victim selection only because the classification gate that drops structurally
+unplaceable jobs (`structural_unplaceable_reason`) sees a running cluster job's role nodes as free
+while QOS preemption is on (`nodes_for_structural_gate`); otherwise it never enters the pass.
 After the victim ends, a preemptor or an idle-fill reclaimer waits while the cluster still claims
 nodes it could use (`awaits_cluster_teardown`, over `Snapshot::tearing_down`) so it does not evict
 a second job. Only nodes that are up for work count: a down or unresponsive node cannot confirm its
