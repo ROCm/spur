@@ -15,7 +15,9 @@ Conventions of this file:
   owner could not fetch the job's kubeconfig over RPC.
 - Spur node names come from the harness (``cluster.node_names``); the Kubernetes node name can
   differ (an FQDN), so a test reads the OS hostname where it compares against ``kubectl``.
-- ``K8sPhase=ready`` only means the k0s units are active. The script gate is what waits for
+- ``K8sPhase=ready`` only means the k0s units are active, and it lags the cluster by up to the
+  controller's 30 s reconcile tick, so the script can run while it still reads ``provisioning``.
+  Tests wait for the phase instead of reading it once. The script gate is what waits for
   nodes Ready, so tests read ``kubectl get nodes`` from the script's own first lines.
 - In a multi-node cluster the control-plane node runs no pods and is not in
   ``kubectl get nodes``.
@@ -42,6 +44,7 @@ from cluster import (
     wait_until,
 )
 from test_upgrade_k0s import (
+    BUSYBOX_IMAGE,
     _get_baseline_binaries_dir,
     _get_upgrade_binaries_dir,
     _restart_agent_and_wait,
@@ -57,7 +60,6 @@ TEARDOWN_SECS = 240
 # controller's 30 s tick; the margin covers a slow tick and the job's teardown.
 K8S_FAIL_WAIT_SECS = 300
 
-BUSYBOX_IMAGE = "docker.io/library/busybox:1.36"
 IMAGE_PULL_FAILURES = ("ErrImagePull", "ImagePullBackOff", "ErrImageNeverPull")
 
 # The first lines of a cluster job's script. The values are what the job's environment held and
@@ -170,6 +172,22 @@ def _fetch_kubeconfig(c, ref: str, tag: str, run_as: str) -> tuple[int, int, str
     path = f"{directory}/{tag}.kubeconfig"
     code, size, err = c.k8s_job_kubeconfig_to_file(ref, path, run_as=run_as)
     return code, size, err, path
+
+
+def _fetch_served_kubeconfig(c, ref: str, tag: str, run_as: str) -> tuple[int, int, str, str]:
+    """Like :func:`_fetch_kubeconfig`, for a fetch that must succeed: the controller can answer
+    "unavailable" while the control plane comes up, so it retries; the last attempt is returned."""
+    attempts = []
+
+    def attempt() -> bool:
+        attempts.append(_fetch_kubeconfig(c, ref, tag, run_as))
+        return attempts[-1][0] == 0 and attempts[-1][1] > 0
+
+    try:
+        wait_until(attempt, timeout_s=90, interval_s=3, desc=f"the kubeconfig of {ref!r} is served")
+    except TimeoutError:
+        pass
+    return attempts[-1]
 
 
 def _drop(c, path: str) -> None:
@@ -318,9 +336,8 @@ class TestSingleNodeClusterJob:
             f"expected the Kubernetes node to be this host ({_os_hostname(c, 0)}), got {_script_nodes(out)}"
         )
 
-        show = c.k8s_job_show(job)
+        show = c.wait_k8s_job_phase(job, "ready", timeout=60)
         assert show["JobState"] == "RUNNING" and show["K8sCluster"] == "smoke", show["raw"]
-        assert show["K8sPhase"] == "ready", f"expected K8sPhase=ready once the script runs:\n{show['raw']}"
         assert show["K8sApi"] == values["SPUR_K8S_API"], (
             f"expected scontrol K8sApi to equal the script's SPUR_K8S_API, got {show['K8sApi']} "
             f"vs {values['SPUR_K8S_API']}"
@@ -333,7 +350,7 @@ class TestSingleNodeClusterJob:
             )
 
         for ref in (str(job), "smoke"):
-            code, size, err, path = _fetch_kubeconfig(c, ref, f"owner-{ref}", "root")
+            code, size, err, path = _fetch_served_kubeconfig(c, ref, f"owner-{ref}", "root")
             try:
                 assert code == 0 and size > 0, (
                     f"expected the owner to fetch the kubeconfig by {ref!r}, got exit {code}, {size} bytes:\n{err}"
@@ -421,7 +438,7 @@ class TestTeardownByTimeLimit:
         show = c.wait_k8s_job_phase(job, "ready", timeout=BRING_UP_SECS)
         assert show["JobState"] == "RUNNING", f"expected the job to hold the cluster up:\n{show['raw']}"
 
-        code, size, err, path = _fetch_kubeconfig(c, str(job), "limit", "root")
+        code, size, err, path = _fetch_served_kubeconfig(c, str(job), "limit", "root")
         try:
             assert code == 0 and size > 0, f"expected to fetch the kubeconfig (exit {code}):\n{err}"
             _assert_all_ready(_wait_api(c, path, expect_rows=1), 1, "")
@@ -467,7 +484,7 @@ class TestTwoClusterJobs:
             f"expected cancelling {names[0]} to leave {names[1]}'s k0s untouched (main PID {pid_b}), "
             f"now {c.k0s_unit_pid(1)}"
         )
-        code, size, err, path = _fetch_kubeconfig(c, names[1], "beta", "root")
+        code, size, err, path = _fetch_served_kubeconfig(c, names[1], "beta", "root")
         try:
             assert code == 0, f"expected {names[1]}'s kubeconfig to still be served (exit {code}):\n{err}"
             _assert_all_ready(_wait_api(c, path, expect_rows=1), 1, "")
@@ -623,6 +640,7 @@ class TestSuspendAndRequeueRefused:
         c = k8s_job_cluster
         job = _submit(c, "norequeue", nodelist=[c.node_names[0]])
         _first_script_view(c, job, "norequeue")
+        c.wait_k8s_job_phase(job, "ready", timeout=60)
         pid = c.k0s_unit_pid(0)
 
         for verb, message in (("suspend", "cannot be suspended"), ("requeue", "cannot be requeued")):
@@ -647,7 +665,8 @@ class TestSuspendAndRequeueRefused:
 class TestProvisioningFailure:
     def test_cluster_that_cannot_start_fails_cleanly(self, k8s_job_unstartable_cluster):
         """k0s is neither at its configured path nor installable on any node (see the fixture),
-        so no node joins. The job ends FAILED at the short provisioning timeout."""
+        so no node joins. The job ends FAILED at the short provisioning timeout. A node's last
+        start error may be part of the reason; it is not required here."""
         c = k8s_job_unstartable_cluster
         count = min(2, len(c.nodes))
         nodes = c.node_names[:count]
@@ -657,9 +676,14 @@ class TestProvisioningFailure:
         show = c.k8s_job_show(job)
         assert state == "F", f"expected the job to end FAILED, got {state}:\n{show['raw']}"
         reason = show["Reason"]
-        assert "provisioning" in reason, f"expected a reason that names provisioning, got {reason!r}"
-        for node in nodes:
-            assert node in reason, f"expected the reason to name {node}, which did not join: {reason!r}"
+        assert "Kubernetes cluster provisioning" in reason, (
+            f"expected a reason that names Kubernetes cluster provisioning, got {reason!r}"
+        )
+        # The reconcile loop can mark the cluster degraded before the timeout fires; that reason
+        # names no node. Only the timeout form lists the nodes that did not join.
+        if "timed out" in reason:
+            for node in nodes:
+                assert node in reason, f"expected the timeout reason to name {node}, which did not join: {reason!r}"
         assert not _script_runs(c, "unstartable"), "expected the held script never to run"
 
         for index in range(count):
@@ -672,22 +696,29 @@ class TestProvisioningFailure:
 
 @pytest.mark.k0s
 class TestRegularUserAgent:
-    def test_cluster_job_on_a_non_root_agent_fails_cleanly(self, k8s_job_user_cluster):
-        """k0s needs root. A non-root spurd cannot write the k0s unit or hand the kubeconfig
-        to root, so the start fails and is retried until the provisioning timeout; the
-        controller does not know the agent is not root. The job ends FAILED."""
+    def test_cluster_job_on_a_non_root_agent_stays_pending_and_names_the_node(self, k8s_job_user_cluster):
+        """k0s needs root. A non-root spurd does not advertise cluster job support, so the job is
+        refused at start: it stays pending with a reason that names the node, nothing reaches the
+        node, and it can be cancelled."""
         c = k8s_job_user_cluster
         node = c.node_names[0]
+        if c.nodes[0].user == "root":
+            pytest.skip("SSH login is root; there is no non-root agent to refuse the job")
         job = _submit(c, "no-root", nodelist=[node])
 
-        state = wait_job(c, job, timeout=K8S_FAIL_WAIT_SECS)
-        show = c.k8s_job_show(job)
-        assert state == "F", f"expected the job to end FAILED on a non-root agent, got {state}:\n{show['raw']}"
-        assert show["Reason"] not in ("", "None", "(null)"), (
-            f"expected a reason for the failure, got {show['Reason']!r}:\n{show['raw']}"
-        )
+        def refused():
+            show = c.k8s_job_show(job)
+            return show if "does not support Kubernetes cluster jobs" in show["Reason"] else None
+
+        show = wait_until(refused, timeout_s=90, interval_s=3, tolerate=(Exception,),
+                          desc=f"job {job} is refused because the agent on {node} is not root")
+        assert show["JobState"] == "PENDING", f"expected the refused job to stay PENDING:\n{show['raw']}"
+        assert node in show["Reason"], f"expected the reason to name {node}, got {show['Reason']!r}"
         assert not _script_runs(c, "no-root"), "expected the held script never to run"
-        c.wait_k8s_node_clean(0, job, timeout=TEARDOWN_SECS)
+        _assert_nodes_clean(c, [0], job)
+
+        c.k8s_job_cancel(job)
+        assert wait_job(c, job, timeout=TEARDOWN_SECS) == "CA"
         c.wait_node_schedulable(node)
 
 
@@ -699,12 +730,8 @@ class TestUpgradeKeepsAdminClusterBesideJobs:
     def test_cluster_job_beside_a_previous_release_admin_cluster(self, k8s_job_upgrade_cluster):
         """Start the admin cluster on a previous release's binaries, upgrade, and run a cluster
         job beside it: the admin cluster stays the same process throughout."""
+        # The fixture skips without baseline binaries.
         baseline = _get_baseline_binaries_dir()
-        if not baseline:
-            pytest.skip(
-                "off by default: CI does not provide baseline binaries; set "
-                "SPUR_TEST_BASELINE_BINARIES_DIR to a prior release's binaries to run the upgrade test"
-            )
         c = k8s_job_upgrade_cluster
         c.require_nodes(2)
         admin_node, job_node = c.node_names[0], c.node_names[1]

@@ -502,9 +502,13 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
     resolve_salloc_env(&matches, &mut args)?;
     resolve_option_conflicts(&matches, &mut args)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
-    let nodes = args.nodes;
+    let layout = crate::k8s_job_opts::Layout::new(
+        args.nodes,
+        crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
+        None,
+    );
     args.k8s_job
-        .resolve(nodes)
+        .resolve(layout)
         .map_err(crate::k8s_job_opts::K8sFlagError::into_clap)?;
     Ok(args)
 }

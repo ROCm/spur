@@ -56,20 +56,21 @@ pub(crate) async fn require_per_gpu_options_capability(
     .await
 }
 
-/// A controller that predates cluster jobs would run `--k8s` as an ordinary job, silently.
+/// A controller that predates cluster jobs would run `--k8s` as an ordinary job, silently, and
+/// would answer a job-addressed `spur k8s status|kubeconfig` for the `spur k8s up` cluster.
 pub(crate) async fn require_k8s_job_capability(
     client: &mut spur_proto::proto::slurm_controller_client::SlurmControllerClient<
         crate::authclient::AuthChannel,
     >,
-    is_k8s_job: bool,
+    needed: bool,
 ) -> Result<()> {
-    if !is_k8s_job {
+    if !needed {
         return Ok(());
     }
     require_controller_capability(
         client,
         spur_core::node::CAP_K8S_JOB_CLUSTER,
-        "the controller does not support Kubernetes cluster jobs yet (--k8s); upgrade spurctld",
+        "the controller does not support Kubernetes cluster jobs yet; upgrade spurctld",
     )
     .await
 }

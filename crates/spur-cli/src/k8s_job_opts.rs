@@ -19,8 +19,9 @@ pub(crate) const WAIT_SCRIPT: &str = "#!/bin/sh\nexec sleep infinity\n";
 #[command(next_help_heading = "Kubernetes cluster job")]
 pub struct K8sJobArgs {
     /// Run this job as a Kubernetes cluster on its nodes (requires --exclusive and --k8s-name).
-    /// The optional value is the distribution and needs `=` (--k8s=k0s): `--k8s k0s` would take
-    /// k0s as the script. Only k0s is accepted and it is the default
+    /// The optional value is the distribution and needs `=` (--k8s=k0s): `--k8s k0s` would read
+    /// k0s as the script (sbatch) or the command (salloc). Only k0s is accepted and it is the
+    /// default
     #[arg(
         long = "k8s",
         value_name = "DISTRO",
@@ -53,6 +54,35 @@ enum Resolution {
     #[default]
     Unresolved,
     Resolved(Option<K8sClusterSpec>),
+}
+
+/// The node and task request a cluster job is validated against.
+#[derive(Debug, Clone, Copy)]
+pub struct Layout {
+    nodes: u32,
+    tasks: u32,
+    tasks_per_node: Option<u32>,
+}
+
+impl Layout {
+    pub fn new(nodes: u32, tasks: u32, tasks_per_node: Option<u32>) -> Self {
+        Self {
+            nodes,
+            tasks,
+            tasks_per_node: tasks_per_node.filter(|&k| k > 0),
+        }
+    }
+
+    /// The controller sizes the cluster from this same rule, so the check cannot drift from it.
+    fn effective_nodes(self) -> u32 {
+        spur_core::job::JobSpec {
+            num_nodes: self.nodes,
+            num_tasks: self.tasks,
+            tasks_per_node: self.tasks_per_node,
+            ..Default::default()
+        }
+        .effective_num_nodes()
+    }
 }
 
 /// A bad `--k8s*` combination, carrying the clap kind so it exits like any other usage error.
@@ -91,10 +121,18 @@ impl std::fmt::Display for K8sFlagError {
 impl std::error::Error for K8sFlagError {}
 
 impl K8sJobArgs {
-    /// Validates the flags against the job's node count once, before any RPC, and keeps the
+    /// Validates the flags against the job's node layout once, before any RPC, and keeps the
     /// resulting request for `spec`.
-    pub fn resolve(&mut self, num_nodes: u32) -> Result<(), K8sFlagError> {
-        self.resolution = Resolution::Resolved(self.build(num_nodes)?);
+    pub fn resolve(&mut self, layout: Layout) -> Result<(), K8sFlagError> {
+        let spec = self.build(layout.nodes)?;
+        if spec.is_some() && layout.effective_nodes() < layout.nodes {
+            return Err(K8sFlagError::invalid(format!(
+                "a cluster job gets one node per task, so {} tasks would shrink a {}-node request; \
+                 drop -n/--ntasks or raise it to at least {}",
+                layout.tasks, layout.nodes, layout.nodes
+            )));
+        }
+        self.resolution = Resolution::Resolved(spec);
         Ok(())
     }
 
@@ -191,7 +229,7 @@ mod tests {
             assert!(err.to_string().contains("not resolved"), "{err}");
         }
         let mut flags = args(Some("k0s"), Some("dev"), None);
-        flags.resolve(1).unwrap();
+        flags.resolve(Layout::new(1, 1, None)).unwrap();
         assert_eq!(flags.spec().unwrap().map(|s| s.name), Some("dev".into()));
     }
 
@@ -204,5 +242,27 @@ mod tests {
     fn control_plane_beyond_the_node_count_is_refused() {
         let err = args(Some("k0s"), Some("a"), Some(3)).build(1).unwrap_err();
         assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn fewer_tasks_than_nodes_is_refused_for_a_cluster_job() {
+        let mut flags = args(Some("k0s"), Some("a"), Some(3));
+        let err = flags.resolve(Layout::new(3, 1, None)).unwrap_err();
+        assert!(err.to_string().contains("one node per task"), "{err}");
+        assert!(matches!(err.kind, ErrorKind::ValueValidation));
+    }
+
+    #[test]
+    fn a_cluster_job_with_enough_tasks_or_a_pinned_layout_is_accepted() {
+        for layout in [Layout::new(3, 3, None), Layout::new(3, 1, Some(1))] {
+            let mut flags = args(Some("k0s"), Some("a"), Some(3));
+            flags.resolve(layout).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_ordinary_job_may_have_fewer_tasks_than_nodes() {
+        let mut flags = args(None, None, None);
+        flags.resolve(Layout::new(3, 1, None)).unwrap();
     }
 }

@@ -99,7 +99,7 @@ pub enum K8sCommand {
     Status {
         /// A cluster job's id (digits) or cluster name; omit for the `spur k8s up` cluster.
         #[arg(value_name = "JOB_OR_NAME", value_parser = parse_target)]
-        target: Option<String>,
+        target: Option<ClusterTarget>,
     },
     /// Print a kubeconfig to stdout. Default: your own scope. `--admin`: cluster-admin (admins only).
     /// `--user X`: another user's scope (admins only). With a job id or cluster name, print that
@@ -111,7 +111,7 @@ pub enum K8sCommand {
             conflicts_with_all = ["user", "admin"],
             value_parser = parse_target
         )]
-        target: Option<String>,
+        target: Option<ClusterTarget>,
         /// Mint a scoped kubeconfig for this SPUR user; targeting anyone but yourself needs admin.
         #[arg(long)]
         user: Option<String>,
@@ -172,12 +172,12 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             force,
         } => cmd_remove_nodes(&controller, nodes, drain_timeout, force).await,
         K8sCommand::Down { reset } => cmd_down(&controller, reset).await,
-        K8sCommand::Status { target } => cmd_status(&controller, target.as_deref()).await,
+        K8sCommand::Status { target } => cmd_status(&controller, target.as_ref()).await,
         K8sCommand::Kubeconfig {
             target,
             user,
             admin,
-        } => cmd_kubeconfig(&controller, target.as_deref(), user, admin).await,
+        } => cmd_kubeconfig(&controller, target.as_ref(), user, admin).await,
         K8sCommand::InstallK0s {
             version,
             path,
@@ -342,18 +342,21 @@ async fn cmd_down(controller: &str, reset: bool) -> Result<()> {
     Ok(())
 }
 
-/// All digits is a job id, anything else a cluster name.
-fn cluster_target(target: Option<&str>) -> Result<(u32, String)> {
-    let Some(target) = target else {
-        return Ok((0, String::new()));
-    };
-    if !target.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok((0, target.to_string()));
+/// A job id (digits, at least 1) or a cluster name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClusterTarget {
+    Job(u32),
+    Name(String),
+}
+
+impl ClusterTarget {
+    fn ids(target: Option<&ClusterTarget>) -> (u32, String) {
+        match target {
+            None => (0, String::new()),
+            Some(ClusterTarget::Job(id)) => (*id, String::new()),
+            Some(ClusterTarget::Name(name)) => (0, name.clone()),
+        }
     }
-    let job_id = target
-        .parse()
-        .map_err(|_| anyhow::anyhow!("job id {target} is out of range"))?;
-    Ok((job_id, String::new()))
 }
 
 /// The controller fetches the kubeconfig from the cluster's control-plane agent before answering;
@@ -386,70 +389,48 @@ async fn bounded<T>(
 }
 
 /// A job id is at least 1: 0 means "unset" on the wire and would silently select the legacy cluster.
-fn parse_target(value: &str) -> Result<String, String> {
+fn parse_target(value: &str) -> Result<ClusterTarget, String> {
     if value.is_empty() {
         return Err("a job id or cluster name must not be empty".into());
     }
     if !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(value.to_string());
+        return Ok(ClusterTarget::Name(value.to_string()));
     }
     match value.parse::<u32>() {
         Ok(0) => Err("job ids start at 1; 0 is not a job id".into()),
-        Ok(_) => Ok(value.to_string()),
+        Ok(id) => Ok(ClusterTarget::Job(id)),
         Err(_) => Err(format!("job id {value} is out of range")),
     }
 }
 
-fn status_request(target: Option<&str>) -> Result<ClusterStatusRequest> {
-    let (job_id, cluster_name) = cluster_target(target)?;
-    Ok(ClusterStatusRequest {
+fn status_request(target: Option<&ClusterTarget>) -> ClusterStatusRequest {
+    let (job_id, cluster_name) = ClusterTarget::ids(target);
+    ClusterStatusRequest {
         job_id,
         cluster_name,
-    })
+    }
 }
 
 fn kubeconfig_request(
-    target: Option<&str>,
+    target: Option<&ClusterTarget>,
     user: Option<String>,
     admin: bool,
-) -> Result<ClusterKubeconfigRequest> {
-    let (job_id, cluster_name) = cluster_target(target)?;
-    if target.is_some() && (user.is_some() || admin) {
-        anyhow::bail!(
-            "--user and --admin apply to the `spur k8s up` cluster, not to a job's cluster"
-        );
-    }
-    Ok(ClusterKubeconfigRequest {
+) -> ClusterKubeconfigRequest {
+    let (job_id, cluster_name) = ClusterTarget::ids(target);
+    ClusterKubeconfigRequest {
         user: user.unwrap_or_default(),
         caller: effective_user(),
         admin,
         job_id,
         cluster_name,
-    })
-}
-
-/// A controller that predates job clusters ignores the job fields and answers for the `spur k8s up`
-/// cluster, so a request that names a job must not reach one. The legacy request makes no extra RPC.
-async fn require_job_cluster_support(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
-    addressed: bool,
-) -> Result<()> {
-    if !addressed {
-        return Ok(());
     }
-    crate::resource_opts::require_controller_capability(
-        client,
-        spur_core::node::CAP_K8S_JOB_CLUSTER,
-        "the controller does not support Kubernetes cluster jobs yet; upgrade spurctld",
-    )
-    .await
 }
 
-async fn cmd_status(controller: &str, target: Option<&str>) -> Result<()> {
-    let request = status_request(target)?;
+async fn cmd_status(controller: &str, target: Option<&ClusterTarget>) -> Result<()> {
+    let request = status_request(target);
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
-    require_job_cluster_support(&mut client, addressed).await?;
+    crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
     let resp = bounded(
         addressed,
         JOB_STATUS_TIMEOUT,
@@ -488,14 +469,14 @@ async fn cmd_status(controller: &str, target: Option<&str>) -> Result<()> {
 
 async fn cmd_kubeconfig(
     controller: &str,
-    target: Option<&str>,
+    target: Option<&ClusterTarget>,
     user: Option<String>,
     admin: bool,
 ) -> Result<()> {
-    let request = kubeconfig_request(target, user, admin)?;
+    let request = kubeconfig_request(target, user, admin);
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
-    require_job_cluster_support(&mut client, addressed).await?;
+    crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
     let resp = bounded(
         addressed,
         JOB_KUBECONFIG_TIMEOUT,
@@ -789,7 +770,7 @@ mod tests {
                 target,
                 user,
                 admin,
-            } => kubeconfig_request(target.as_deref(), user, admin),
+            } => Ok(kubeconfig_request(target.as_ref(), user, admin)),
             _ => panic!("wrong command"),
         }
     }
@@ -817,8 +798,6 @@ mod tests {
             let clap_err = err.downcast::<clap::Error>().expect("a usage error");
             assert_eq!(clap_err.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
-        let err = kubeconfig_request(Some("train"), Some("bob".into()), false).unwrap_err();
-        assert!(err.to_string().contains("not to a job's cluster"), "{err}");
     }
 
     #[test]
@@ -827,7 +806,7 @@ mod tests {
             let mut argv = vec!["k8s", "status"];
             argv.extend_from_slice(args);
             match K8sArgs::try_parse_from(argv).unwrap().command {
-                K8sCommand::Status { target } => status_request(target.as_deref()).unwrap(),
+                K8sCommand::Status { target } => status_request(target.as_ref()),
                 _ => panic!("wrong command"),
             }
         };
@@ -882,12 +861,12 @@ mod tests {
     #[test]
     fn only_a_request_naming_a_cluster_is_addressed() {
         let addressed = |target| {
-            let r = status_request(target).unwrap();
+            let r = status_request(target);
             addresses_a_job(r.job_id, &r.cluster_name)
         };
         assert!(!addressed(None));
-        assert!(addressed(Some("7")));
-        assert!(addressed(Some("train")));
+        assert!(addressed(Some(&ClusterTarget::Job(7))));
+        assert!(addressed(Some(&ClusterTarget::Name("train".into()))));
     }
 
     #[test]
@@ -926,7 +905,7 @@ mod tests {
                 target,
                 user,
                 admin,
-            } => kubeconfig_request(target.as_deref(), user, admin).unwrap(),
+            } => kubeconfig_request(target.as_ref(), user, admin),
             _ => panic!("wrong command"),
         };
         assert_eq!(
@@ -954,9 +933,6 @@ mod tests {
                 ..Default::default()
             }
         );
-        assert_eq!(
-            status_request(None).unwrap(),
-            ClusterStatusRequest::default()
-        );
+        assert_eq!(status_request(None), ClusterStatusRequest::default());
     }
 }

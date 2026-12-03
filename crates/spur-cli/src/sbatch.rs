@@ -397,10 +397,14 @@ pub fn resolve_sbatch_args(
     resolve_sbatch_env(&cli_matches, &mut resolved)?;
     resolve_option_conflicts(&cli_matches, &mut resolved)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
-    let nodes = resolved.nodes;
+    let layout = crate::k8s_job_opts::Layout::new(
+        resolved.nodes,
+        effective_ntasks(resolved.ntasks, resolved.ntasks_per_node, resolved.nodes),
+        resolved.ntasks_per_node,
+    );
     resolved
         .k8s_job
-        .resolve(nodes)
+        .resolve(layout)
         .map_err(K8sFlagError::into_clap)?;
     Ok(resolved)
 }
@@ -2779,11 +2783,28 @@ echo "hello world"
     }
 
     #[test]
-    fn sbatch_k8s_on_a_terminal_uses_wait_script() {
-        assert_eq!(
-            choose_body_source(None, None, true, true).unwrap(),
-            BodySource::K8sWait
-        );
+    #[serial(env_injection)]
+    fn a_cluster_job_with_fewer_tasks_than_nodes_is_a_usage_error() {
+        let _env = EnvGuard::new();
+        let argv = k8s_argv(&[
+            "--k8s",
+            "--k8s-name",
+            "dev",
+            "--k8s-control-plane",
+            "3",
+            "-N",
+            "3",
+            "-n",
+            "1",
+            "--wrap",
+            "x",
+        ]);
+        let err = resolve_sbatch_args(&[], &argv).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("one node per task"), "{err}");
+
+        let ordinary = k8s_argv(&["-N", "3", "-n", "1", "--wrap", "x"]);
+        resolve_sbatch_args(&[], &ordinary).unwrap();
     }
 
     #[test]

@@ -547,13 +547,31 @@ Prerequisites
 - Upgrade every controller before the first cluster job is submitted. An older
   controller cannot read the log entries a cluster job writes.
 - Every node of a cluster job must run a ``spurd`` that supports cluster jobs.
-  If a node's agent does not, the job stays pending with a reason that names
-  the nodes. Upgrade those agents.
+  If a node's agent does not, the job stays pending with the reason ``the spurd
+  on <nodes> does not support Kubernetes cluster jobs: it must be a version that
+  supports them and run as root``, for as long as that holds. It is never held
+  and starts by itself once the agents are fixed. Upgrade those agents.
 - ``spurd`` must run as root on the job's nodes: k0s needs root, and the
   kubeconfig is installed owned by the job's user. A ``spurd`` that is not
   root does not advertise cluster job support, so the job stays pending with
   the same reason naming the node, rather than failing when the provisioning
   timeout passes. Run that agent as root, or keep the job off the node.
+- The scheduler does not avoid nodes whose agent cannot run cluster jobs. In a
+  pool that mixes them with good nodes, tell users to exclude those nodes
+  (``--exclude`` or ``-w``).
+- ``spurd``'s state directory (``state_dir``, default ``/var/spool/spur``) on a
+  node that hosts cluster jobs must survive reboots, so not a tmpfs: the record
+  of which job a node's k0s belongs to is kept under ``<state dir>/k8s-cluster/``.
+  If that record is damaged, the node refuses cluster jobs until you remove the
+  file there.
+- A node must hold no Kubernetes data from another cluster. A cluster job is not
+  started on a node left that way, for example by ``spur k8s down`` without
+  ``--reset``; the node's start is refused and the job fails at the provisioning
+  timeout. Run ``spur k8s down --reset``, or remove the leftover cluster data,
+  on that node first.
+- Without verified identities, an owner can fetch a job cluster's kubeconfig
+  with ``spur k8s kubeconfig`` only if ``[cluster] allow_admin_kubeconfig =
+  true``. The ``KUBECONFIG`` inside the job works either way.
 - Nodes that lack k0s download it when the job starts, and the download counts
   against the provisioning timeout. Pre-stage it with
   ``spur k8s install-k0s`` (see `Installing k0s`_) on nodes that are slow or
@@ -569,13 +587,17 @@ job starts. See :ref:`rbac-k8s-jobs`. Run the controller with ``[auth] mode =
 "required"``; without verified identities the owner name is client-asserted and
 the restriction cannot be enforced.
 
+.. _k8s-job-nodes-after:
+
 Nodes after a job ends
 ~~~~~~~~~~~~~~~~~~~~~~
 
-A node returns to scheduling only after its agent confirms that k0s is
-stopped. A node whose agent cannot be reached stays out of scheduling, and
-``scontrol delete node`` is refused for it, until the agent answers. Bring the
-agent back; the controller then retries the stop.
+A node returns to scheduling only after its agent confirms that k0s is stopped
+and its cluster data is removed. If stopping k0s fails, or the agent cannot be
+reached, the node stays out of scheduling and the stop is retried until it
+succeeds. ``scontrol delete node`` is refused for the node in the meantime.
+Bring the agent back; the controller then retries the stop. k0s's
+configuration files under ``/etc/k0s`` stay on the node.
 
 Command reference
 -----------------
@@ -657,4 +679,4 @@ Configuration reference (``[cluster]``)
      - Stop a spurd-installed k0s worker left running on a node outside a scoped cluster with no role (see :ref:`k0s-membership-drift`). ``false`` reports only.
    * - ``allow_admin_kubeconfig``
      - ``false``
-     - Allow ``spur k8s kubeconfig --admin`` to serve the cluster-admin kubeconfig over RPC.
+     - Allow ``spur k8s kubeconfig --admin`` to serve the cluster-admin kubeconfig over RPC. Without verified identities it also lets the owner of a cluster job fetch that job's kubeconfig.
