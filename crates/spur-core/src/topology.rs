@@ -743,7 +743,8 @@ mod discovery_tests {
             },
             issue: "missing_domain".into(),
         });
-        let set = config.build_set(&[], &view);
+        let nodes = [crate::node::Node::new("n0".into(), Default::default())];
+        let set = config.build_set(&nodes, &view);
         let locality = set
             .cluster_default()
             .topology
