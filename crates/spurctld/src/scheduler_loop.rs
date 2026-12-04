@@ -180,6 +180,7 @@ pub(crate) fn relinquish_leadership(
     cluster.set_planned_reservations(HashMap::new());
     cluster.set_planned_job_starts(HashMap::new());
     scheduler.clear_outcomes();
+    cluster.clear_gpu_holds();
 }
 
 /// Spawn the time-limit enforcement watchdog and power manager alongside the scheduler loop.
@@ -1005,6 +1006,7 @@ pub(crate) struct PassView {
     pub(crate) handoffs: HashMap<String, Vec<spur_core::job::JobId>>,
     busy_until: HashMap<String, DateTime<Utc>>,
     partition_node_usage: PartitionNodeUsage,
+    held_gpus: HashMap<String, Vec<u64>>,
     pub(crate) fabric: spur_sched::traits::FabricSchedulingContext,
     topology: Option<spur_core::topology::TopologyTree>,
     script_placement_default: spur_core::script_placement::ScriptPlacement,
@@ -1023,6 +1025,7 @@ impl PassView {
             .topology
             .as_ref()
             .and_then(|config| config.build(&cluster.get_nodes(), &view));
+        let held_gpus = cluster.held_gpus(&nodes);
         Self {
             nodes,
             partitions: cluster.get_partitions(),
@@ -1030,6 +1033,7 @@ impl PassView {
             handoffs,
             busy_until: running_jobs_busy_until(cluster),
             partition_node_usage: running_partition_usage(cluster),
+            held_gpus,
             fabric: spur_sched::traits::FabricSchedulingContext { view },
             topology,
             script_placement_default: config.controller.script_placement,
@@ -1047,6 +1051,7 @@ impl PassView {
             preemption_handoffs: &self.handoffs,
             partition_node_usage: &self.partition_node_usage,
             script_placement_default: self.script_placement_default,
+            held_gpus: &self.held_gpus,
         }
     }
 }
@@ -1606,6 +1611,7 @@ pub(crate) async fn try_preempt_beside(
     let handoffs =
         cluster.preemption_handoffs(&cluster.pending_jobs(), cluster_nodes, &reservations);
     let usage = running_partition_usage(cluster);
+    let held_gpus = cluster.held_gpus(cluster_nodes);
     let state = ClusterState {
         nodes: cluster_nodes,
         partitions,
@@ -1616,6 +1622,7 @@ pub(crate) async fn try_preempt_beside(
         preemption_handoffs: &handoffs,
         partition_node_usage: &usage,
         script_placement_default: Default::default(),
+        held_gpus: &held_gpus,
     };
     try_preempt_with_handoffs(
         cluster,
@@ -1639,6 +1646,7 @@ pub(crate) async fn reclaim_for(
     let partitions = cluster.get_partitions();
     let reservations = cluster.get_reservations();
     let usage = running_partition_usage(cluster);
+    let held_gpus = cluster.held_gpus(&nodes);
     let state = ClusterState {
         nodes: &nodes,
         partitions: &partitions,
@@ -1649,6 +1657,7 @@ pub(crate) async fn reclaim_for(
         preemption_handoffs: &HashMap::new(),
         partition_node_usage: &usage,
         script_placement_default: Default::default(),
+        held_gpus: &held_gpus,
     };
     let mut sched = cluster.config().scheduler.clone();
     sched.idle_fill_exempt_secs = 0;
@@ -1766,6 +1775,8 @@ async fn try_preempt_with_handoffs<'j>(
         .iter()
         .filter(|j| preemptor_awaiting_release(j).is_some())
         .collect();
+    // A victim's pod keeps its GPUs after the victim ends, until the pod stops.
+    let preempted_pods = cluster.nodes_of_preempted_pods();
 
     for pending in unscheduled {
         let preemptor = *pending;
@@ -1790,6 +1801,9 @@ async fn try_preempt_with_handoffs<'j>(
                 waiting_on_release = true;
                 break;
             }
+        }
+        if let Some(pods) = preempted_pods.get(&pending.job_id) {
+            waiting_on_release |= prepared.scope().contains_any(pods, budget)?;
         }
         if waiting_on_release {
             continue;
@@ -6605,6 +6619,7 @@ pub(crate) mod tests {
                 preemption_handoffs: handoffs,
                 partition_node_usage: &Default::default(),
                 script_placement_default: Default::default(),
+                held_gpus: &Default::default(),
             };
             satisfiable_victim_set(
                 reclaimer,
@@ -6641,6 +6656,7 @@ pub(crate) mod tests {
                 preemption_handoffs: &HashMap::new(),
                 partition_node_usage: &Default::default(),
                 script_placement_default: Default::default(),
+                held_gpus: &Default::default(),
             };
             satisfiable_victim_set(
                 reclaimer,
@@ -6822,6 +6838,63 @@ pub(crate) mod tests {
                 ),
                 Some([7].into_iter().collect())
             );
+        }
+
+        #[test]
+        fn pod_held_gpus_stay_held_on_an_evacuated_shared_node() {
+            let mut shared = node("n1", 16);
+            shared.total_resources.devices = (1..=8).map(|id| gpu(id, "mi325x")).collect();
+            let held: HashMap<String, Vec<u64>> = [("n1".to_string(), vec![1, 2])].into();
+            let occupants = HashMap::from([("n1", vec![7])]);
+            let reclaimable = HashSet::from([7]);
+            let pool = TestVictimPool {
+                evictable: &reclaimable,
+                occupants: &occupants,
+                priority: &no_priorities(),
+                max_priority: None,
+                order: None,
+            };
+            let (nodes, holders) = allocation_fixture(&pool, &[shared]);
+            let wants_gpus = |count| {
+                let mut job = reclaimer(1, 1);
+                job.spec.gpus_per_node = Some(spur_core::gpu_request::GpuRequest::new(count, None));
+                job
+            };
+            let victims = |job: &Job| {
+                let state = ClusterState {
+                    fabric: None,
+                    nodes: &nodes,
+                    partitions: &[],
+                    reservations: &[],
+                    topology: None,
+                    busy_until: &HashMap::new(),
+                    preemption_handoffs: &HashMap::new(),
+                    partition_node_usage: &Default::default(),
+                    script_placement_default: Default::default(),
+                    held_gpus: &held,
+                };
+                satisfiable_victim_set(
+                    job,
+                    &VictimPool {
+                        evictable: pool.evictable,
+                        holders: &holders,
+                        priority: pool.priority,
+                        max_priority: pool.max_priority,
+                        order: pool.order,
+                    },
+                    &state,
+                    Utc::now(),
+                    &mut SearchBudget::default(),
+                )
+                .ok()
+                .flatten()
+            };
+
+            assert!(
+                victims(&wants_gpus(8)).is_none(),
+                "evicting Spur jobs does not free GPUs that pods hold"
+            );
+            assert_eq!(victims(&wants_gpus(6)), Some(HashSet::from([7])));
         }
 
         #[test]
@@ -12366,6 +12439,7 @@ pub(crate) mod tests {
                     preemption_handoffs: &HashMap::new(),
                     partition_node_usage: &partition_node_usage,
                     script_placement_default: Default::default(),
+                    held_gpus: &Default::default(),
                 };
 
                 let mut sched = cm.config().scheduler.clone();

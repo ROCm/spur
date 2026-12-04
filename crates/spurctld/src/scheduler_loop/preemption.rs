@@ -210,6 +210,7 @@ impl Snapshot {
             busy_until: state.busy_until,
             preemption_handoffs: state.preemption_handoffs,
             script_placement_default: state.script_placement_default,
+            held_gpus: state.held_gpus,
         }
     }
 }
@@ -318,8 +319,13 @@ fn preferred_victims(
     let mut suitable = Vec::new();
     for (index, node) in state.nodes.iter().enumerate() {
         budget.spend(1)?;
+        // Eviction frees a pod GPU on a shared node only while the owner job of
+        // the pod holds it.
+        let held = state.held_gpu_allocation(&node.name);
         if placement.matches_for_reservation(node, state.reservations, now)
-            && node.total_resources.can_satisfy(&required)
+            && node
+                .total_resources
+                .can_satisfy_with_allocated(&held, &required)
             && state.handoff_allows(request, &node.name)
         {
             suitable.push(index);
