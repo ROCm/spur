@@ -40,7 +40,6 @@ pub struct ClusterBudget {
     pub cpus: Option<String>,
     pub cpu_count: Option<u32>,
     pub memory_max_bytes: Option<u64>,
-    pub swap_max_bytes: Option<u64>,
 }
 
 /// What the host has, for sizing the kubelet's reservation and the CPU set.
@@ -77,7 +76,6 @@ impl ClusterBudget {
             cpu_count: cpus.as_ref().map(|(_, count)| *count),
             cpus: cpus.map(|(list, _)| list),
             memory_max_bytes: limits.memory_max_bytes,
-            swap_max_bytes: limits.swap_max_bytes,
         }
     }
 
@@ -86,7 +84,6 @@ impl ClusterBudget {
             cpus: None,
             cpu_count: None,
             memory_max_bytes: None,
-            swap_max_bytes: None,
         }
     }
 }
@@ -144,15 +141,12 @@ pub fn render_slice(job: u32, budget: &ClusterBudget) -> String {
     if let Some(cpus) = &budget.cpus {
         text.push_str(&format!("AllowedCPUs={cpus}\n"));
     }
-    let limits = [
-        ("MemoryMax", budget.memory_max_bytes),
-        ("MemorySwapMax", budget.swap_max_bytes),
-    ];
-    for (key, value) in limits {
-        if let Some(value) = value {
-            text.push_str(&format!("{key}={value}\n"));
-        }
+    if let Some(memory) = budget.memory_max_bytes {
+        text.push_str(&format!("MemoryMax={memory}\n"));
     }
+    // Kubernetes assumes no swap, and a pod that grows slowly past `MemoryMax` would swap instead
+    // of being OOM-killed, leaving the node NotReady for minutes; so whatever the job allows.
+    text.push_str("MemorySwapMax=0\n");
     // A Kubernetes node needs far more tasks than a job's `pids.max`, and the unit it hosts is
     // `TasksMax=infinity` for the same reason; say so rather than rely on a default.
     text.push_str("TasksMax=infinity\n");
@@ -265,7 +259,6 @@ mod tests {
             cpus: cpus.map(String::from),
             cpu_count: count,
             memory_max_bytes: mem,
-            swap_max_bytes: None,
         }
     }
 
@@ -310,7 +303,6 @@ mod tests {
                 cpus: Some("0,1".into()),
                 cpu_count: Some(2),
                 memory_max_bytes: Some(3 * GIB),
-                swap_max_bytes: None,
             }
         );
     }
@@ -329,13 +321,23 @@ mod tests {
     }
 
     #[test]
-    fn swap_follows_the_cgroup_configuration() {
-        let cgroup = CgroupConfig {
+    fn the_cluster_slice_never_allows_swap() {
+        let swappy = CgroupConfig {
             constrain_swap: true,
+            allowed_swap_percent: 50,
             ..CgroupConfig::default()
         };
-        let b = ClusterBudget::from_allocation(&cgroup, &job(&[0], 1024, 0), Some("0-3"));
-        assert_eq!(b.swap_max_bytes, Some(0));
+        for cgroup in [CgroupConfig::default(), swappy] {
+            for allocation in [job(&[0, 1], 3072, 0), job(&[0], 0, 0), job(&[0], 0, 7941)] {
+                let budget = ClusterBudget::from_allocation(&cgroup, &allocation, Some("0-3"));
+                let text = render_slice(7, &budget);
+                let swap: Vec<&str> = text
+                    .lines()
+                    .filter(|l| l.starts_with("MemorySwap"))
+                    .collect();
+                assert_eq!(swap, ["MemorySwapMax=0"], "{text}");
+            }
+        }
     }
 
     #[test]
@@ -406,8 +408,7 @@ mod tests {
 
     #[test]
     fn the_slice_text_mirrors_the_budget_and_never_sets_memory_high() {
-        let mut b = budget(Some("0-1"), Some(2), Some(3 * GIB));
-        b.swap_max_bytes = Some(0);
+        let b = budget(Some("0-1"), Some(2), Some(3 * GIB));
         let text = render_slice(7, &b);
         assert_eq!(
             text,
