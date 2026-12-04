@@ -106,7 +106,10 @@ impl Fixture {
     fn state(&self) -> ClusterState<'_> {
         static EMPTY: std::sync::LazyLock<HashMap<String, DateTime<Utc>>> =
             std::sync::LazyLock::new(HashMap::new);
+        static NO_HOLDS: std::sync::LazyLock<HashMap<String, Vec<u64>>> =
+            std::sync::LazyLock::new(HashMap::new);
         ClusterState {
+            held_gpus: &NO_HOLDS,
             nodes: &self.nodes,
             partitions: &self.partitions,
             reservations: &self.reservations,
@@ -976,6 +979,7 @@ fn victim_selection_profile() {
         );
         let empty = HashMap::new();
         let state = ClusterState {
+            held_gpus: &Default::default(),
             nodes: &nodes,
             partitions: &[],
             reservations: &[],

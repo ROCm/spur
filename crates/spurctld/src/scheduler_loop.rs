@@ -180,6 +180,7 @@ pub(crate) fn relinquish_leadership(
     cluster.set_planned_reservations(HashMap::new());
     cluster.set_planned_job_starts(HashMap::new());
     scheduler.clear_outcomes();
+    cluster.clear_gpu_holds();
 }
 
 /// Spawn the time-limit enforcement watchdog and power manager alongside the scheduler loop.
@@ -800,6 +801,7 @@ async fn process_assignment_inner(
     };
 
     let dispatched = dispatch_spec.is_some();
+    let mut per_node_alloc = assignment.per_node_alloc.clone();
     if let Some(dspec) = dispatch_spec {
         match confirm_dispatch_on_nodes(
             cluster.clone(),
@@ -816,9 +818,16 @@ async fn process_assignment_inner(
         .await
         {
             DispatchConfirmOutcome::Aborted => return false,
-            DispatchConfirmOutcome::Confirmed => {}
+            DispatchConfirmOutcome::Confirmed(launched) => per_node_alloc = launched,
         }
     }
+    if let Err(e) = cluster.substitute_job_allocs(job_id, run_attempt, &per_node_alloc) {
+        warn!(job_id, error = %e, "failed to record the substituted devices");
+        abort_placement(&cluster, job_id, run_attempt);
+        cancel_job_on_nodes(&cluster, job_id, run_attempt, &dispatch_nodes, 0).await;
+        return false;
+    }
+    let resources = compute_job_allocation(&job, &assignment.nodes, &per_node_alloc);
 
     // Transition job to Running. Reached only once every assigned node
     // has confirmed (LaunchJob for batch dispatch above, or
@@ -830,7 +839,7 @@ async fn process_assignment_inner(
         run_attempt,
         assignment.nodes.clone(),
         resources,
-        assignment.per_node_alloc.clone(),
+        per_node_alloc,
         srun_step_dispatch,
         borrowed,
     );
@@ -1005,6 +1014,7 @@ pub(crate) struct PassView {
     pub(crate) handoffs: HashMap<String, Vec<spur_core::job::JobId>>,
     busy_until: HashMap<String, DateTime<Utc>>,
     partition_node_usage: PartitionNodeUsage,
+    held_gpus: HashMap<String, Vec<u64>>,
     pub(crate) fabric: spur_sched::traits::FabricSchedulingContext,
     topology: Option<spur_core::topology::TopologyTree>,
     script_placement_default: spur_core::script_placement::ScriptPlacement,
@@ -1023,6 +1033,7 @@ impl PassView {
             .topology
             .as_ref()
             .and_then(|config| config.build(&cluster.get_nodes(), &view));
+        let held_gpus = cluster.held_gpus(&nodes);
         Self {
             nodes,
             partitions: cluster.get_partitions(),
@@ -1030,6 +1041,7 @@ impl PassView {
             handoffs,
             busy_until: running_jobs_busy_until(cluster),
             partition_node_usage: running_partition_usage(cluster),
+            held_gpus,
             fabric: spur_sched::traits::FabricSchedulingContext { view },
             topology,
             script_placement_default: config.controller.script_placement,
@@ -1047,6 +1059,7 @@ impl PassView {
             preemption_handoffs: &self.handoffs,
             partition_node_usage: &self.partition_node_usage,
             script_placement_default: self.script_placement_default,
+            held_gpus: &self.held_gpus,
         }
     }
 }
@@ -1606,6 +1619,7 @@ pub(crate) async fn try_preempt_beside(
     let handoffs =
         cluster.preemption_handoffs(&cluster.pending_jobs(), cluster_nodes, &reservations);
     let usage = running_partition_usage(cluster);
+    let held_gpus = cluster.held_gpus(cluster_nodes);
     let state = ClusterState {
         nodes: cluster_nodes,
         partitions,
@@ -1616,6 +1630,7 @@ pub(crate) async fn try_preempt_beside(
         preemption_handoffs: &handoffs,
         partition_node_usage: &usage,
         script_placement_default: Default::default(),
+        held_gpus: &held_gpus,
     };
     try_preempt_with_handoffs(
         cluster,
@@ -1639,6 +1654,7 @@ pub(crate) async fn reclaim_for(
     let partitions = cluster.get_partitions();
     let reservations = cluster.get_reservations();
     let usage = running_partition_usage(cluster);
+    let held_gpus = cluster.held_gpus(&nodes);
     let state = ClusterState {
         nodes: &nodes,
         partitions: &partitions,
@@ -1649,6 +1665,7 @@ pub(crate) async fn reclaim_for(
         preemption_handoffs: &HashMap::new(),
         partition_node_usage: &usage,
         script_placement_default: Default::default(),
+        held_gpus: &held_gpus,
     };
     let mut sched = cluster.config().scheduler.clone();
     sched.idle_fill_exempt_secs = 0;
@@ -2991,6 +3008,8 @@ struct AgentDispatchParams<'a> {
 struct LaunchOutcome {
     stdout_path: String,
     stderr_path: String,
+    /// Devices the agent bound instead of the requested ones on a node shared with Kubernetes.
+    substituted_alloc: Option<spur_core::resource::ResourceAllocations>,
 }
 
 /// A failed dispatch, keeping the agent's classification of the failure so the
@@ -3289,7 +3308,64 @@ async fn dispatch_to_agent(
     Ok(LaunchOutcome {
         stdout_path: inner.stdout_path,
         stderr_path: inner.stderr_path,
+        substituted_alloc: inner
+            .substituted_alloc
+            .map(crate::server::proto_to_allocations),
     })
+}
+
+/// Validate the devices an agent bound instead of the requested ones, returning the
+/// allocation to record. Kubernetes may pick other sibling partitions of the same
+/// physical GPUs, so each requested parent GPU must keep its count, every device
+/// must be in the node's inventory, and none may belong to another job.
+/// A GPU or fabric binding pins the exact requested devices, so it refuses any substitution.
+fn accept_substituted_alloc(
+    node: &spur_core::node::Node,
+    requested: &spur_core::resource::ResourceAllocations,
+    substituted: &spur_core::resource::ResourceAllocations,
+) -> Result<spur_core::resource::ResourceAllocations, String> {
+    use spur_core::resource::{gpu_parent_key, ResourceAllocations};
+
+    if requested.gpu_binding.is_some() || requested.fabric_binding.is_some() {
+        return Err("the allocation has a GPU or fabric binding of the requested devices".into());
+    }
+    let requested_ids = requested.device_ids("gpu");
+    let mut substituted_ids = substituted.device_ids("gpu");
+    let parents = |ids: &[u64]| {
+        let mut keys: Vec<u64> = ids.iter().map(|&id| gpu_parent_key(id)).collect();
+        keys.sort_unstable();
+        keys
+    };
+    if parents(&requested_ids) != parents(&substituted_ids) {
+        return Err(format!(
+            "substituted GPUs {substituted_ids:?} do not match the physical GPUs of {requested_ids:?}"
+        ));
+    }
+    substituted_ids.sort_unstable();
+    if substituted_ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(format!(
+            "substituted GPUs {substituted_ids:?} repeat a device"
+        ));
+    }
+    let taken = node.alloc_resources.device_ids("gpu");
+    for id in &substituted_ids {
+        if !node.total_resources.gpus().any(|g| g.stable_id == *id) {
+            return Err(format!(
+                "substituted GPU {id} is not in the inventory of {}",
+                node.name
+            ));
+        }
+        if !requested_ids.contains(id) && taken.contains(id) {
+            return Err(format!("substituted GPU {id} is allocated to another job"));
+        }
+    }
+    let mut accepted = requested.clone();
+    accepted.devices.remove("gpu");
+    accepted.add(&ResourceAllocations::from_device_ids(
+        "gpu",
+        &substituted_ids,
+    ));
+    Ok(accepted)
 }
 
 fn build_pmix_plan_proto(
@@ -3609,7 +3685,8 @@ pub async fn release_srun_allocation_on_agents(
 /// admission was aborted and the job — which never left Pending — has
 /// already been settled (requeued, held, or cancelled as appropriate).
 enum DispatchConfirmOutcome {
-    Confirmed,
+    /// Carries the per-node allocations the agents launched with.
+    Confirmed(std::collections::HashMap<String, spur_core::resource::ResourceAllocations>),
     Aborted,
 }
 
@@ -3975,7 +4052,24 @@ async fn confirm_dispatch_on_nodes(
         });
     }
 
+    let mut launched_allocs = per_node_allocs.clone();
     while let Some(result) = set.join_next().await {
+        let result = result.map(|(node_name, is_primary, dispatched)| {
+            let dispatched = dispatched.and_then(|outcome| {
+                let Some(substituted) = &outcome.substituted_alloc else {
+                    return Ok(outcome);
+                };
+                let node = cluster.get_node(&node_name).ok_or_else(|| {
+                    DispatchError::AgentRejected(format!("node {node_name} is gone"))
+                })?;
+                let requested = per_node_allocs.get(&node_name).cloned().unwrap_or_default();
+                let accepted = accept_substituted_alloc(&node, &requested, substituted)
+                    .map_err(DispatchError::AgentRejected)?;
+                launched_allocs.insert(node_name.clone(), accepted);
+                Ok(outcome)
+            });
+            (node_name, is_primary, dispatched)
+        });
         match result {
             Ok((_node_name, is_primary, Ok(outcome))) => {
                 successes += 1;
@@ -4026,7 +4120,7 @@ async fn confirm_dispatch_on_nodes(
         if let Some(outcome) = primary_outcome {
             cluster.set_job_output_paths(job_id, outcome.stdout_path, outcome.stderr_path);
         }
-        return DispatchConfirmOutcome::Confirmed;
+        return DispatchConfirmOutcome::Confirmed(launched_allocs);
     }
 
     warn!(
@@ -6605,6 +6699,7 @@ pub(crate) mod tests {
                 preemption_handoffs: handoffs,
                 partition_node_usage: &Default::default(),
                 script_placement_default: Default::default(),
+                held_gpus: &Default::default(),
             };
             satisfiable_victim_set(
                 reclaimer,
@@ -6641,6 +6736,7 @@ pub(crate) mod tests {
                 preemption_handoffs: &HashMap::new(),
                 partition_node_usage: &Default::default(),
                 script_placement_default: Default::default(),
+                held_gpus: &Default::default(),
             };
             satisfiable_victim_set(
                 reclaimer,
@@ -6822,6 +6918,63 @@ pub(crate) mod tests {
                 ),
                 Some([7].into_iter().collect())
             );
+        }
+
+        #[test]
+        fn pod_held_gpus_stay_held_on_an_evacuated_shared_node() {
+            let mut shared = node("n1", 16);
+            shared.total_resources.devices = (1..=8).map(|id| gpu(id, "mi325x")).collect();
+            let held: HashMap<String, Vec<u64>> = [("n1".to_string(), vec![1, 2])].into();
+            let occupants = HashMap::from([("n1", vec![7])]);
+            let reclaimable = HashSet::from([7]);
+            let pool = TestVictimPool {
+                evictable: &reclaimable,
+                occupants: &occupants,
+                priority: &no_priorities(),
+                max_priority: None,
+                order: None,
+            };
+            let (nodes, holders) = allocation_fixture(&pool, &[shared]);
+            let wants_gpus = |count| {
+                let mut job = reclaimer(1, 1);
+                job.spec.gpus_per_node = Some(spur_core::gpu_request::GpuRequest::new(count, None));
+                job
+            };
+            let victims = |job: &Job| {
+                let state = ClusterState {
+                    fabric: None,
+                    nodes: &nodes,
+                    partitions: &[],
+                    reservations: &[],
+                    topology: None,
+                    busy_until: &HashMap::new(),
+                    preemption_handoffs: &HashMap::new(),
+                    partition_node_usage: &Default::default(),
+                    script_placement_default: Default::default(),
+                    held_gpus: &held,
+                };
+                satisfiable_victim_set(
+                    job,
+                    &VictimPool {
+                        evictable: pool.evictable,
+                        holders: &holders,
+                        priority: pool.priority,
+                        max_priority: pool.max_priority,
+                        order: pool.order,
+                    },
+                    &state,
+                    Utc::now(),
+                    &mut SearchBudget::default(),
+                )
+                .ok()
+                .flatten()
+            };
+
+            assert!(
+                victims(&wants_gpus(8)).is_none(),
+                "evicting Spur jobs does not free GPUs that pods hold"
+            );
+            assert_eq!(victims(&wants_gpus(6)), Some(HashSet::from([7])));
         }
 
         #[test]
@@ -7588,6 +7741,82 @@ pub(crate) mod tests {
         }
     }
 
+    /// Stable ids of CPX partitions: the parent GPU is `id >> 11`, the partition the low bits.
+    const CPX_A: u64 = 0x19 << 11;
+    const CPX_B: u64 = 0x39 << 11;
+
+    fn partition_gpu(stable_id: u64) -> spur_core::device::Device {
+        spur_core::device::Device::new("gpu", "mi300x", stable_id, (stable_id & 0x7ff) as u32)
+    }
+
+    fn cpx_node(stable_ids: &[u64]) -> spur_core::node::Node {
+        spur_core::node::Node::new(
+            "n1".into(),
+            ResourceSet {
+                devices: stable_ids.iter().map(|&id| partition_gpu(id)).collect(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn requested_gpus(ids: &[u64]) -> ResourceAllocations {
+        let mut alloc = ResourceAllocations::from_device_ids("gpu", ids);
+        alloc.cpus = 4;
+        alloc.memory_mb = 1000;
+        alloc.generation = 3;
+        alloc
+    }
+
+    #[test]
+    fn a_substitution_among_sibling_partitions_keeps_the_rest_of_the_request() {
+        let node = cpx_node(&[CPX_A, CPX_A + 1, CPX_A + 2, CPX_B]);
+        let requested = requested_gpus(&[CPX_A, CPX_B]);
+        let substituted = ResourceAllocations::from_device_ids("gpu", &[CPX_B, CPX_A + 2]);
+
+        let accepted = accept_substituted_alloc(&node, &requested, &substituted).unwrap();
+
+        assert_eq!(accepted.device_ids("gpu"), vec![CPX_A + 2, CPX_B]);
+        assert_eq!(
+            (accepted.cpus, accepted.memory_mb, accepted.generation),
+            (4, 1000, 3)
+        );
+    }
+
+    #[test]
+    fn a_substitution_is_refused_unless_it_keeps_each_physical_gpu() {
+        let mut node = cpx_node(&[CPX_A, CPX_A + 1, CPX_A + 2, CPX_B, CPX_B + 1]);
+        node.alloc_resources = ResourceAllocations::from_device_ids("gpu", &[CPX_A + 2]);
+        let requested = requested_gpus(&[CPX_A, CPX_A + 1]);
+
+        for bad in [
+            vec![CPX_A],
+            vec![CPX_A, CPX_B],
+            vec![CPX_A, CPX_A],
+            vec![CPX_A, CPX_A + 5],
+            vec![CPX_A, CPX_A + 2],
+        ] {
+            let substituted = ResourceAllocations::from_device_ids("gpu", &bad);
+            assert!(
+                accept_substituted_alloc(&node, &requested, &substituted).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_substitution_is_refused_when_a_binding_pins_the_requested_gpus() {
+        let node = cpx_node(&[CPX_A, CPX_A + 1, CPX_A + 2]);
+        let mut requested = requested_gpus(&[CPX_A]);
+        requested.gpu_binding = Some(spur_core::gpu_binding::GpuBinding {
+            node: "n1".into(),
+            generation: 3,
+            gpus: vec![],
+        });
+        let substituted = ResourceAllocations::from_device_ids("gpu", &[CPX_A + 2]);
+
+        assert!(accept_substituted_alloc(&node, &requested, &substituted).is_err());
+    }
+
     pub(crate) mod dispatch_trigger_tests {
         use super::*;
         use spur_core::config::SlurmConfig;
@@ -7636,6 +7865,8 @@ pub(crate) mod tests {
             /// `LaunchJob`/`RegisterJobAllocation`, so tests can assert the
             /// controller filled it without a real spurd behind the RPC.
             captured_node_memory_ceiling_mb: Option<Arc<std::sync::Mutex<Vec<u64>>>>,
+            /// GPUs a successful launch reports as bound instead of the requested ones.
+            substitute_gpus: Option<Vec<u64>>,
         }
 
         #[tonic::async_trait]
@@ -7712,6 +7943,11 @@ pub(crate) mod tests {
                     error: String::new(),
                     stdout_path: path.clone(),
                     stderr_path: path,
+                    substituted_alloc: self.substitute_gpus.as_ref().map(|ids| {
+                        crate::server::allocations_to_proto(&ResourceAllocations::from_device_ids(
+                            "gpu", ids,
+                        ))
+                    }),
                     ..Default::default()
                 }))
             }
@@ -8038,6 +8274,7 @@ pub(crate) mod tests {
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
                 captured_node_memory_ceiling_mb: Some(captured.clone()),
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8084,6 +8321,7 @@ pub(crate) mod tests {
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
                 captured_node_memory_ceiling_mb: None,
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8120,6 +8358,7 @@ pub(crate) mod tests {
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
                 captured_node_memory_ceiling_mb: None,
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8155,6 +8394,7 @@ pub(crate) mod tests {
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
                 captured_node_memory_ceiling_mb: None,
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8190,6 +8430,7 @@ pub(crate) mod tests {
                 suspend_calls: Default::default(),
                 ping_hostname: hostname.to_string(),
                 captured_node_memory_ceiling_mb: None,
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8225,6 +8466,7 @@ pub(crate) mod tests {
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
                 captured_node_memory_ceiling_mb: None,
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8264,6 +8506,7 @@ pub(crate) mod tests {
                 suspend_calls: suspend_calls.clone(),
                 ping_hostname: String::new(),
                 captured_node_memory_ceiling_mb: None,
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8303,6 +8546,7 @@ pub(crate) mod tests {
                 suspend_calls: Default::default(),
                 ping_hostname: String::new(),
                 captured_node_memory_ceiling_mb: None,
+                substitute_gpus: None,
             };
             tokio::spawn(async move {
                 let _ = Server::builder()
@@ -8477,6 +8721,70 @@ pub(crate) mod tests {
                 source,
                 HashMap::new(),
                 capabilities,
+                true,
+            )
+            .unwrap();
+            let n = name.to_string();
+            wait_for(&format!("node '{n}' registered"), || {
+                cm.get_node(&n).is_some()
+            });
+        }
+
+        async fn spawn_mock_agent_substituting(gpus: Vec<u64>) -> std::net::SocketAddr {
+            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = incoming.local_addr().unwrap();
+            let agent = MockAgent {
+                cancel_calls: Arc::new(AtomicU32::new(0)),
+                reject_launch_as: None,
+                launch_delay: Duration::ZERO,
+                register_delay: Duration::ZERO,
+                reject_with_status: None,
+                release_pmix_calls: Arc::new(AtomicU32::new(0)),
+                fanout_calls: None,
+                launch_requests: None,
+                reject_start: false,
+                cancel_delay: Duration::ZERO,
+                cancelled_attempts: Default::default(),
+                cancel_requests: Default::default(),
+                signal_requests: Default::default(),
+                suspend_calls: Default::default(),
+                ping_hostname: String::new(),
+                captured_node_memory_ceiling_mb: None,
+                substitute_gpus: Some(gpus),
+            };
+            tokio::spawn(async move {
+                let _ = Server::builder()
+                    .add_service(
+                        spur_proto::proto::slurm_agent_server::SlurmAgentServer::new(agent),
+                    )
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            addr
+        }
+
+        fn register_gpu_node_at(
+            cm: &ClusterManager,
+            name: &str,
+            addr: std::net::SocketAddr,
+            stable_ids: &[u64],
+        ) {
+            cm.register_node(
+                name.into(),
+                name.into(),
+                ResourceSet {
+                    cpus: 4,
+                    memory_mb: 8000,
+                    devices: stable_ids.iter().map(|&id| partition_gpu(id)).collect(),
+                    ..Default::default()
+                },
+                addr.ip().to_string(),
+                addr.port(),
+                String::new(),
+                String::new(),
+                NodeSource::NativeHost,
+                HashMap::new(),
+                Vec::new(),
                 true,
             )
             .unwrap();
@@ -9613,7 +9921,7 @@ pub(crate) mod tests {
             )
             .await;
 
-            assert!(matches!(outcome, DispatchConfirmOutcome::Confirmed));
+            assert!(matches!(outcome, DispatchConfirmOutcome::Confirmed(_)));
 
             let job = cm.get_job(job_id).unwrap();
             assert_eq!(
@@ -10381,7 +10689,7 @@ pub(crate) mod tests {
             .await;
             let elapsed = start.elapsed();
 
-            assert!(matches!(outcome, DispatchConfirmOutcome::Confirmed));
+            assert!(matches!(outcome, DispatchConfirmOutcome::Confirmed(_)));
             elapsed
         }
 
@@ -10425,7 +10733,7 @@ pub(crate) mod tests {
             )
             .await;
 
-            assert!(!matches!(outcome, DispatchConfirmOutcome::Confirmed));
+            assert!(!matches!(outcome, DispatchConfirmOutcome::Confirmed(_)));
             assert!(
                 cm.nodes_on_dispatch_cooldown().contains("n-dead"),
                 "a connect failure must still cool the node down"
@@ -10492,7 +10800,7 @@ pub(crate) mod tests {
             .await;
 
             assert!(
-                !matches!(outcome, DispatchConfirmOutcome::Confirmed),
+                !matches!(outcome, DispatchConfirmOutcome::Confirmed(_)),
                 "a node that never answered must not count as confirmed"
             );
             assert!(
@@ -10542,7 +10850,7 @@ pub(crate) mod tests {
             )
             .await;
 
-            assert!(!matches!(outcome, DispatchConfirmOutcome::Confirmed));
+            assert!(!matches!(outcome, DispatchConfirmOutcome::Confirmed(_)));
             assert!(
                 cm.dispatch_cooldown_remaining("n-slow").is_some(),
                 "a node that burned the whole deadline must not be re-picked on the next tick"
@@ -10654,6 +10962,72 @@ pub(crate) mod tests {
             let job = cm.get_job(job_id).unwrap();
             assert_eq!(job.state, JobState::Running);
             assert_eq!(job.allocated_nodes, vec!["n1".to_string()]);
+        }
+
+        fn gpu_assignment(
+            job_id: spur_core::job::JobId,
+            gpus: &[u64],
+        ) -> spur_sched::traits::Assignment {
+            let mut alloc = ResourceAllocations::from_device_ids("gpu", gpus);
+            alloc.cpus = 1;
+            spur_sched::traits::Assignment {
+                job_id,
+                nodes: vec!["n1".into()],
+                per_node_alloc: HashMap::from([("n1".to_string(), alloc)]),
+                partition: None,
+                memory_adjustment: None,
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn process_assignment_records_the_sibling_partitions_kubernetes_picked() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let addr = spawn_mock_agent_substituting(vec![CPX_A + 2, CPX_A + 3]).await;
+            register_gpu_node_at(&cm, "n1", addr, &[CPX_A, CPX_A + 1, CPX_A + 2, CPX_A + 3]);
+            let job_id = submit_and_wait(&cm, batch_spec("cpx", 1));
+
+            let started = process_assignment(
+                cm.clone(),
+                gpu_assignment(job_id, &[CPX_A, CPX_A + 1]),
+                false,
+            )
+            .await;
+
+            assert!(started);
+            let job = cm.get_job(job_id).unwrap();
+            assert_eq!(job.state, JobState::Running);
+            let recorded = &job.per_node_alloc["n1"];
+            assert_eq!(recorded.device_ids("gpu"), vec![CPX_A + 2, CPX_A + 3]);
+            assert_eq!(recorded.cpus, 1);
+            let node = cm.get_node("n1").unwrap();
+            let mut busy = node.alloc_resources.device_ids("gpu");
+            busy.sort_unstable();
+            assert_eq!(busy, vec![CPX_A + 2, CPX_A + 3]);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn process_assignment_requeues_a_substitution_onto_another_physical_gpu() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let addr = spawn_mock_agent_substituting(vec![CPX_A, CPX_B]).await;
+            register_gpu_node_at(&cm, "n1", addr, &[CPX_A, CPX_A + 1, CPX_B]);
+            let job_id = submit_and_wait(&cm, batch_spec("cpx-wrong-parent", 1));
+
+            let started = process_assignment(
+                cm.clone(),
+                gpu_assignment(job_id, &[CPX_A, CPX_A + 1]),
+                false,
+            )
+            .await;
+
+            assert!(!started);
+            assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Pending);
+            assert!(!cm.get_node("n1").unwrap().alloc_resources.has_devices());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -12366,6 +12740,7 @@ pub(crate) mod tests {
                     preemption_handoffs: &HashMap::new(),
                     partition_node_usage: &partition_node_usage,
                     script_placement_default: Default::default(),
+                    held_gpus: &Default::default(),
                 };
 
                 let mut sched = cm.config().scheduler.clone();
