@@ -3348,6 +3348,23 @@ impl K0sAgent {
         heal_tick_runs(recorded, &stopped).then_some(sup)
     }
 
+    /// One heal pass over the active component: the job's slice first, so the unit start that
+    /// follows is not skipped for want of it, then the unit.
+    async fn heal_tick(&self, sup: &ClusterSupervisor, unit_active: bool) {
+        self.restore_slice(sup, unit_active).await;
+        if let Err(e) = self.reconcile_unit(sup).await {
+            warn!(error = %e, "k0s component reconcile failed");
+        }
+    }
+
+    async fn reconcile_unit(&self, sup: &ClusterSupervisor) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        if let Some(start) = &self.unit_start {
+            return start(sup.render_unit()).await.map(|_| false);
+        }
+        sup.reconcile_once().await
+    }
+
     /// Background heal loop: keep the active component's unit reconciled. Spawned from spurd
     /// `main()`; idle (no-op) until a `start` sets an active component.
     pub async fn supervise(self: Arc<Self>) {
@@ -3361,10 +3378,7 @@ impl K0sAgent {
                 .await;
             if let Some(sup) = self.healable().await {
                 let unit_active = sup.unit_status_is(&["is-active"], "active").await;
-                self.restore_slice(&sup, unit_active).await;
-                if let Err(e) = sup.reconcile_once().await {
-                    warn!(error = %e, "k0s component reconcile failed");
-                }
+                self.heal_tick(&sup, unit_active).await;
                 self.status
                     .set_unit_active(sup.unit_status_is(&["is-active"], "active").await);
                 self.status
@@ -5929,6 +5943,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_job_start_confines_the_kubelet_inside_the_slice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let units = startable(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let agent = Arc::new(agent);
+
+        let state = agent
+            .start(ClusterRole::Worker, Some("token".into()), None, None, 7)
+            .await
+            .unwrap();
+
+        assert_eq!(state, "active");
+        assert_eq!(
+            logged(&log),
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+        let unit = logged(&units).remove(0);
+        assert!(unit.contains("Slice=spurk8s_7.slice\n"), "{unit}");
+        assert!(unit.contains("--kubelet-extra-args"), "{unit}");
+        assert!(unit.contains("--cgroup-root"), "{unit}");
+    }
+
+    #[tokio::test]
+    async fn a_start_under_the_host_double_never_probes_a_live_unit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        agent.set_host_double(true);
+
+        assert!(agent
+            .live_unit_confinement(ClusterRole::Worker)
+            .await
+            .is_none());
+        assert_eq!(agent.blocked_host_probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn a_job_start_with_no_record_of_the_job_is_refused_and_creates_nothing() {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
@@ -6293,6 +6346,83 @@ mod tests {
         // A running unit's slice is left alone.
         agent.restore_slice(&sup, true).await;
         assert_eq!(logged(&log).len(), 3);
+    }
+
+    /// Records the state the host is in at each step of a heal tick: whether the slice file is on
+    /// disk at the reload, and whether hugetlb is on at the unit start.
+    fn observe_heal(agent: &mut K0sAgent, dir: &Path, log: &SystemctlLog) {
+        let (unit_dir, files) = (dir.join("units"), hugetlb_files(dir));
+        let calls = log.clone();
+        agent.slice_host.systemctl = Arc::new(move |args| {
+            let call = args.join(" ");
+            let note = if call == "daemon-reload" {
+                format!(
+                    "{call}, slice file {}",
+                    unit_dir.join("spurk8s_7.slice").exists()
+                )
+            } else {
+                call
+            };
+            record(&calls, &note);
+            Box::pin(async { Ok(()) })
+        });
+        let calls = log.clone();
+        agent.unit_start = Some(Arc::new(move |_| {
+            let on = files.iter().all(|f| f.exists());
+            record(&calls, &format!("k0s start, hugetlb {on}"));
+            Box::pin(async { Ok("active".to_string()) })
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_restores_the_slice_before_restarting_a_down_job_unit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+
+        agent.heal_tick(&sup, false).await;
+
+        assert_eq!(
+            logged(&log),
+            [
+                "daemon-reload, slice file true",
+                "start spurk8s_7.slice",
+                "k0s start, hugetlb true"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_on_a_healthy_job_cluster_runs_no_reload_and_no_slice_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+
+        agent.heal_tick(&sup, true).await;
+
+        assert_eq!(logged(&log), ["k0s start, hugetlb false"]);
+        assert!(!dir.path().join("units").exists(), "no slice file written");
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_never_touches_a_slice_for_the_legacy_cluster() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = ClusterSupervisor::new(worker_config(None));
+
+        agent.heal_tick(&sup, false).await;
+
+        assert_eq!(logged(&log), ["k0s start, hugetlb false"]);
+        assert!(!dir.path().join("units").exists(), "no slice file written");
     }
 
     #[tokio::test]

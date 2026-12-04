@@ -405,7 +405,8 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   functions that configure the job cgroup:
   `CgroupConfig::limits_for` for memory, `permitted_cores` for the `spur/` root trim
   and `cgroup_limit_files` for the CPU list. Change one of them and the slice follows; do not copy
-  their logic. Memory maps to `MemoryMax=` and cores to `AllowedCPUs=`; they already include spec cores, `reserved_memory_mb` and the `[[nodes]]` caps.
+  their logic. Memory maps to `MemoryMax=` and cores to `AllowedCPUs=`; they already include spec
+  cores, `reserved_memory_mb` and the `[[nodes]]` caps.
   Without pinned cores (`constrain_cores = false`) the CPU set is the `spur/` root's
   `cpuset.cpus.effective`. That root exists only once a job has passed its gate, so for the first
   cluster job after a boot the recorded ids are used unchecked, as `setup_cgroup` does when it
@@ -413,11 +414,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   but the memory bound stays. The slice always has `MemorySwapMax=0`, whatever swap the job
   is allowed: Kubernetes assumes no swap, and a pod that grows slowly past `MemoryMax` then swaps
   instead of being OOM-killed and leaves the node NotReady for minutes. It deliberately has
-  `TasksMax=infinity`, not
-  the job's `pids.max`: a Kubernetes node (kubelet, containerd, a shim and threads per pod) needs
-  far more tasks than a small job's limit, and k0s's own unit is `TasksMax=infinity` too. The
-  slice never sets `MemoryHigh`: throttling below the hard limit starved the control plane for
-  minutes without an OOM kill.
+  `TasksMax=infinity`, not the job's `pids.max`: a Kubernetes node (kubelet, containerd, a shim and
+  threads per pod) needs far more tasks than a small job's limit, and k0s's own unit is
+  `TasksMax=infinity` too. The slice never sets `MemoryHigh`: throttling below the hard limit
+  starved the control plane for minutes without an OOM kill.
 - `K0sAgent` gets the record through a `JobAllocationLookup`. A start for a job this agent has no
   record of fails with `JobNotRecorded` (`Unavailable`) and is retried by the controller; it is
   never started unconfined. The check runs before any download or write.
@@ -448,15 +448,16 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   The heal tick does the same for a confined unit that is not running (`restore_slice`), which also
   restores a slice stopped out of band with its file intact. A confined unit that is not running
   after its start fails the start with a reason (`not_running_reason`), since `systemctl start` of
-  a condition-skipped unit succeeds. A unit of a recorded job with no `Slice=` was started before slices existed; it is
-  adopted as it is, logged once, and runs without limits.
+  a condition-skipped unit succeeds. A unit of a recorded job with no `Slice=` was started before
+  slices existed; it is adopted as it is, logged once, and runs without limits.
 - A reset stop (`stop_for_job_with`) removes the slice of the job it tore down last: after
   `k0s reset`, stop the slice, delete its unit file, `daemon-reload`. A zero-id stop of a recorded
   job's cluster counts, as it already clears and fences that job. `KillMode=process` leaves shims
   and pods behind until the reset kills them, and the slice stop then removes their cgroups, so
   the order matters. The slice is stopped by name whether or not its file exists, since a slice
-  stays active when its file is removed under it. A failed reset keeps the slice for the retry. A slice that will not stop is logged
-  and its file kept, and the stop still succeeds, so the node returns to the pool.
+  stays active when its file is removed under it. A failed reset keeps the slice for the retry. A
+  slice that will not stop is logged and its file kept, and the stop still succeeds, so the node
+  returns to the pool.
 - `sweep_orphan_slices` runs at spurd start, after adoption: with no k0s unit on the host, a
   `spurk8s_*.slice` of any job other than the recorded owner is stopped and its file removed. It
   considers the unit files and the slice units systemd has loaded, so an active slice whose file
