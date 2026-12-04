@@ -699,7 +699,7 @@ class TestSrunStepDeviceVisibility:
         )
 
     def test_job_and_steps_off_gpu_ordinal_zero_run_a_kernel(self, gpu_cluster):
-        # Behind the /dev/dri tmpfs ROCr counts only the job's own GPUs, so a
+        # Behind the device filter ROCr counts only the job's own GPUs, so a
         # node-wide ordinal other than 0 names nothing there. A blocker takes the
         # first GPU so the job under test starts off ordinal 0; each launch shape
         # (batch script, step joining the job, step of a bare allocation) must
