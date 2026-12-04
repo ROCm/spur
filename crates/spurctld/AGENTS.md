@@ -22,7 +22,8 @@ Accounting migrations, bring-up, and outage semantics are in `docs/knowledge/acc
 
 - Read RPCs are forwarded too, unless the request is already forwarded (prevents bounce loops).
 - `Ping` is answered locally, but its `capabilities` are the leader's list intersected with this controller's, failing closed to none if no leader answers. This stops a client passing a capability check on a follower during a leader-last upgrade while the leader drops fields it does not know.
-- The capability probe is bounded by `LEADER_CAPABILITY_PROBE_TIMEOUT_SECS` including channel acquisition: `get_leader_channel()` holds the `cached_channel` mutex across `Endpoint::connect()`, so an unbounded dial would jam every forwarded RPC. The leader `Endpoint` `connect_timeout` reuses that constant and must not exceed it.
+- The capability probe is bounded by `LEADER_CAPABILITY_PROBE_TIMEOUT_SECS` including channel acquisition. The leader `Endpoint` `connect_timeout` (`leader_endpoint_at`) reuses that constant and must not exceed it. `get_leader_channel()` connects without holding the `cached_channel` mutex, so a slow dial does not stall the other forwards.
+- The `cached_channel` key is the leader's node id only, so a leader that restarts with the same id and a new IP is reached again only because `LeaderProxy::release_after` drops the channel after a retryable (`controller_rpc_retryable`) forward error. An answer from the leader keeps the channel.
 
 ## Config reload vs restart
 
