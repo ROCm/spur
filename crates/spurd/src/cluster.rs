@@ -85,7 +85,7 @@ const DEFAULT_STATE_DIR: &str = "/var/spool/spur";
 
 /// Written into every unit spurd renders. `k0s install` uses the same unit names, so this is
 /// the only way to tell spurd's k0s from an operator's.
-const SPURD_UNIT_MARKER: &str = "(managed by spurd)";
+pub(crate) const SPURD_UNIT_MARKER: &str = "(managed by spurd)";
 
 /// Who wrote a k0s unit. `Unknown` is any failure to tell, which each caller resolves in its own
 /// safe direction.

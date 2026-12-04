@@ -13,6 +13,7 @@ pub mod auth_middleware;
 pub mod cdi_owner;
 pub(crate) mod cgroup_cleanup;
 pub mod cluster;
+pub(crate) mod cluster_budget;
 pub mod container;
 pub mod controller_auth;
 pub(crate) mod device_cgroup;
