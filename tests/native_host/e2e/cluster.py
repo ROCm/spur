@@ -1086,6 +1086,15 @@ class SpurCluster:
             left = self.k8s_node_leftovers(node_index, job_id)
             raise TimeoutError(f"{error}; still there: {left}") from error
 
+    def k8s_job_slices(self, node_index: int, job_id: int | str = "*") -> list[str]:
+        """The slice unit files and cgroups of cluster jobs (``spurk8s_<id>.slice``) on a node,
+        for one job or, by default, any job. Empty when there is none."""
+        name = f"spurk8s_{job_id}.slice"
+        out = self.nodes[node_index].exec_allow_fail(
+            f"ls -d /run/systemd/system/{name} /sys/fs/cgroup/{name} 2>/dev/null"
+        )
+        return out.split()
+
     def k0s_unit_pid(self, node_index: int, unit: str = "k0scontroller") -> str:
         """Main PID of a k0s unit; ``0`` when it is not running. Equal PIDs before and after
         an event mean the same process survived it."""

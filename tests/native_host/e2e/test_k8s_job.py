@@ -33,11 +33,13 @@ workload images. 1 node runs most scenarios; those marked in the test docstrings
 from __future__ import annotations
 
 import re
+import time
 
 import pytest
 
 from cluster import (
     K8S_JOB_RUN_DIR,
+    expand_cpulist,
     key_values,
     wait_job,
     wait_job_state,
@@ -562,6 +564,10 @@ class TestBesideTheAdminCluster:
         job = _submit(c, "beside", nodelist=[job_node])
         text, values = _first_script_view(c, job, "beside")
         _assert_all_ready(_script_nodes(text), 1, text)
+        assert c.k8s_job_slices(0) == [], (
+            f"expected the admin cluster on {admin_node} to run outside any cluster-job slice, "
+            f"found {c.k8s_job_slices(0)}"
+        )
 
         status = c.k8s_status()
         assert _status_nodes(status) == {admin_node} and c.k8s_control_planes() == [admin_node], (
@@ -775,3 +781,256 @@ class TestUpgradeKeepsAdminClusterBesideJobs:
             c.wait_k8s_phase("down", timeout=180)
         finally:
             _swap_binaries(c, _get_upgrade_binaries_dir())
+
+
+# --- scenario 13: resource limits -------------------------------------------
+
+
+def _slice_dir(job_id: int) -> str:
+    return f"/sys/fs/cgroup/spurk8s_{job_id}.slice"
+
+
+def _cgroup_value(c, index: int, path: str) -> str:
+    return c.nodes[index].exec_allow_fail(f"cat '{path}' 2>&1").strip()
+
+
+def _job_cgroup_dir(c, index: int, job_id: int) -> str:
+    """The job's own cgroup on a node; the attempt number is globbed, not assumed."""
+    out = c.nodes[index].exec_allow_fail(f"ls -d /sys/fs/cgroup/spur/job_{job_id}_* 2>/dev/null").split()
+    assert out, f"expected a job cgroup /sys/fs/cgroup/spur/job_{job_id}_* on {c.node_names[index]}"
+    return out[0]
+
+
+def _top_level_kubepods(c, index: int) -> set[str]:
+    return set(c.nodes[index].exec_allow_fail("ls -d /sys/fs/cgroup/kubepods* 2>/dev/null").split())
+
+
+def _pids(c, index: int, process: str) -> list[str]:
+    """PIDs of the processes named exactly *process* (``comm`` is cut at 15 characters)."""
+    return c.nodes[index].exec_allow_fail(f"pgrep -x {process}").split()
+
+
+def _cgroup_of_pid(c, index: int, pid: str) -> str:
+    return c.nodes[index].exec_allow_fail(f"cat /proc/{pid}/cgroup 2>/dev/null").strip()
+
+
+def _pod_cgroups(c, index: int, job_id: int) -> list[str]:
+    """Pod cgroups under the slice's ``kubepods``, for either cgroup driver's naming."""
+    return c.nodes[index].exec_allow_fail(
+        f"find {_slice_dir(job_id)}/kubepods* -mindepth 1 -type d -name '*pod[0-9a-f_-]*' 2>/dev/null"
+    ).split()
+
+
+def _cpu_quantity(text: str) -> float:
+    """Kubernetes CPU quantity in cores: ``4`` or ``3500m``."""
+    return float(text[:-1]) / 1000 if text.endswith("m") else float(text)
+
+
+def _memory_quantity(text: str) -> int:
+    """Kubernetes memory quantity in bytes: plain, ``Ki``/``Mi``/``Gi``/``Ti`` or ``K``/``M``/``G``/``T``."""
+    match = re.fullmatch(r"(\d+)([KMGT]i?)?", text)
+    assert match, f"unexpected Kubernetes memory quantity {text!r}"
+    units = {"K": 1000, "M": 1000**2, "G": 1000**3, "T": 1000**4,
+             "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4}
+    return int(match.group(1)) * units.get(match.group(2), 1)
+
+
+def _node_jsonpath(c, path: str, node: str, expression: str) -> str:
+    code, out = c.k8s_job_kubectl(path, f"get node {node} -o jsonpath='{expression}'")
+    assert code == 0, f"kubectl get node {node} failed (exit {code}):\n{out}"
+    return out.strip()
+
+
+def _create_deployment(c, path: str, name: str, replicas: int, command: str) -> None:
+    code, out = c.k8s_job_kubectl(
+        path, f"create deployment {name} --image={BUSYBOX_IMAGE} --replicas={replicas} -- sh -c '{command}'"
+    )
+    assert code == 0, f"expected deployment {name} to be created (exit {code}):\n{out}"
+
+
+def _wait_deployment_ready(c, path: str, name: str, replicas: int, timeout: int = 300) -> None:
+    def ready() -> bool:
+        code, out = c.k8s_job_kubectl(path, f"get deployment {name} -o jsonpath='{{.status.readyReplicas}}'")
+        return code == 0 and out.strip() == str(replicas)
+
+    try:
+        wait_until(ready, timeout_s=timeout, interval_s=3, tolerate=(Exception,),
+                   desc=f"deployment {name} has {replicas} ready replica(s)")
+    except TimeoutError as error:
+        _, pods = c.k8s_job_kubectl(path, "get pods -o wide")
+        raise TimeoutError(f"{error}\n{pods}") from error
+
+
+def _assert_slice_matches_job_cgroup(c, index: int, job_id: int) -> None:
+    node = c.node_names[index]
+    slice_dir = _slice_dir(job_id)
+    state = c.nodes[index].exec_allow_fail(f"systemctl is-active spurk8s_{job_id}.slice").strip()
+    assert state == "active", f"expected the slice spurk8s_{job_id}.slice to be active on {node}, got {state!r}"
+
+    job_dir = _job_cgroup_dir(c, index, job_id)
+    slice_cpus = _cgroup_value(c, index, f"{slice_dir}/cpuset.cpus.effective")
+    job_cpus = _cgroup_value(c, index, f"{job_dir}/cpuset.cpus.effective")
+    assert slice_cpus and expand_cpulist(slice_cpus) == expand_cpulist(job_cpus), (
+        f"expected the slice on {node} to have the CPUs of the job's cgroup ({job_cpus!r}), got {slice_cpus!r}"
+    )
+    slice_memory = _cgroup_value(c, index, f"{slice_dir}/memory.max")
+    job_memory = _cgroup_value(c, index, f"{job_dir}/memory.max")
+    assert slice_memory.isdigit() and slice_memory == job_memory, (
+        f"expected the slice's memory.max on {node} to be a hard limit equal to the job cgroup's "
+        f"({job_memory!r}), got {slice_memory!r}"
+    )
+    high = _cgroup_value(c, index, f"{slice_dir}/memory.high")
+    assert high == "max", f"expected no soft memory limit (memory.high) on the slice on {node}, got {high!r}"
+
+
+def _assert_worker_inside_slice(c, index: int, job_id: int) -> None:
+    node = c.node_names[index]
+    prefix = f"0::/spurk8s_{job_id}.slice"
+    # The pods of the system components appear a moment after the node is Ready.
+    wait_until(lambda: _pod_cgroups(c, index, job_id), timeout_s=120, interval_s=3,
+               desc=f"a pod cgroup under {_slice_dir(job_id)}/kubepods* on {node}", tolerate=(Exception,))
+    for process in ("kubelet", "containerd-shim"):
+        pids = _pids(c, index, process)
+        assert pids, f"expected a {process} process on {node}"
+        for pid in pids:
+            cgroup = _cgroup_of_pid(c, index, pid)
+            assert cgroup.startswith(prefix), (
+                f"expected {process} (pid {pid}) on {node} to run inside {prefix}, got {cgroup!r}"
+            )
+
+
+def _container_residue(c, index: int, job_id: int) -> list[str]:
+    """What a cluster job's teardown must have removed besides the k0s units and data
+    directory (see :meth:`k8s_node_leftovers`): its processes, mounts and slice."""
+    found = [f"{process} is running" for process in ("containerd-shim", "kubelet") if _pids(c, index, process)]
+    mounts = c.nodes[index].exec_allow_fail("grep -E ' (/var/lib/k0s|/var/lib/kubelet)(/| )' /proc/mounts")
+    found += [f"mount {line}" for line in mounts.splitlines() if line.strip()]
+    found += [f"slice {path}" for path in c.k8s_job_slices(index, job_id)]
+    return found
+
+
+@pytest.mark.k0s
+class TestClusterResourceLimits:
+    """The whole cluster runs inside a systemd slice ``spurk8s_<job>.slice`` limited to the job's
+    allocation on each node. See ``docs/user-guide/kubernetes-clusters.rst``."""
+
+    def test_the_cluster_runs_inside_a_slice_sized_to_the_job_and_kubernetes_reports_it_as_allocatable(
+        self, k8s_job_cluster,
+    ):
+        """One test for the slice and for Allocatable: the cluster fixture is per test, and both
+        need the same two-node cluster, so a single bring-up serves both."""
+        c = k8s_job_cluster
+        c.require_nodes(2)
+        nodes = c.node_names[:2]
+        kubepods_before = [_top_level_kubepods(c, index) for index in (0, 1)]
+        job = _submit(c, "slice", nodelist=nodes, control_plane=1)
+        _first_script_view(c, job, "slice")
+        show = c.k8s_job_show(job)
+        control_plane = show["K8sControlPlane"]
+        assert control_plane in nodes, f"expected the control plane to be one of {nodes}:\n{show['raw']}"
+        worker_index = 1 - nodes.index(control_plane)
+
+        for index in (0, 1):
+            _assert_slice_matches_job_cgroup(c, index, job)
+            gained = _top_level_kubepods(c, index) - kubepods_before[index]
+            assert not gained, (
+                f"expected the cluster's pods to live under the slice, but {c.node_names[index]} gained "
+                f"{sorted(gained)} at the top level of the cgroup tree"
+            )
+        _assert_worker_inside_slice(c, worker_index, job)
+
+        code, size, err, path = _fetch_served_kubeconfig(c, str(job), "slice", "root")
+        try:
+            assert code == 0 and size > 0, f"expected to fetch the kubeconfig (exit {code}):\n{err}"
+            worker = _wait_api(c, path, expect_rows=1)[0][0]
+            allocatable_cpu = _cpu_quantity(_node_jsonpath(c, path, worker, "{.status.allocatable.cpu}"))
+            allocatable_memory = _memory_quantity(_node_jsonpath(c, path, worker, "{.status.allocatable.memory}"))
+        finally:
+            _drop(c, path)
+        slice_dir = _slice_dir(job)
+        cpus = len(expand_cpulist(_cgroup_value(c, worker_index, f"{slice_dir}/cpuset.cpus.effective")))
+        memory = int(_cgroup_value(c, worker_index, f"{slice_dir}/memory.max"))
+        assert allocatable_cpu == cpus, (
+            f"expected Allocatable cpu of {worker} to equal the {cpus} CPUs of the slice, got {allocatable_cpu}"
+        )
+        assert memory * 0.95 <= allocatable_memory <= memory, (
+            f"expected Allocatable memory of {worker} within 5% below the slice's memory.max ({memory}), "
+            f"got {allocatable_memory}"
+        )
+        assert _end_job(c, job, [0, 1]) == "CA"
+
+    def test_a_pod_cannot_use_more_cpu_than_the_slice(self, k8s_job_cluster):
+        """Only meaningful when the slice has fewer CPUs than the node, as with CPUs set aside
+        for node services. A job that gets the whole node skips."""
+        c = k8s_job_cluster
+        node = c.node_names[0]
+        job = _submit(c, "burn", nodelist=[node])
+        _first_script_view(c, job, "burn")
+        slice_dir = _slice_dir(job)
+        cpus = len(expand_cpulist(_cgroup_value(c, 0, f"{slice_dir}/cpuset.cpus.effective")))
+        online = int(c.nodes[0].exec("getconf _NPROCESSORS_ONLN").strip())
+        if cpus >= online:
+            pytest.skip(f"the job's slice has all {online} CPUs of {node}; "
+                        "a CPU limit can only be seen on a node with CPUs set aside")
+
+        code, size, err, path = _fetch_served_kubeconfig(c, str(job), "burn", "root")
+        try:
+            assert code == 0 and size > 0, f"expected to fetch the kubeconfig (exit {code}):\n{err}"
+            _wait_api(c, path, expect_rows=1)
+            threads = cpus + 2
+            _create_deployment(c, path, "burner", 1,
+                               f"for i in $(seq {threads}); do (while :; do :; done) & done; wait")
+            _wait_deployment_ready(c, path, "burner", 1)
+        finally:
+            _drop(c, path)
+
+        def read_usage() -> tuple[float, int]:
+            out = c.nodes[0].exec(f"date +%s.%N; grep '^usage_usec' {slice_dir}/cpu.stat").split()
+            return float(out[0]), int(out[-1])
+
+        window_secs = 20
+        start, used_before = read_usage()
+        wait_until(lambda: time.time() >= start + window_secs, timeout_s=window_secs + 30, interval_s=2,
+                   desc=f"a {window_secs} s measuring window on {node}")
+        end, used_after = read_usage()
+        rate = (used_after - used_before) / 1e6 / (end - start)
+        assert rate <= cpus * 1.1, (
+            f"expected a pod with {threads} busy threads to use at most the slice's {cpus} CPUs (+10%), "
+            f"the slice used {rate:.2f} CPUs on average over {end - start:.0f} s"
+        )
+        assert rate >= cpus * 0.5, (
+            f"expected the burner to keep at least half of the slice's {cpus} CPUs busy, got {rate:.2f}; "
+            "the test would prove nothing"
+        )
+        assert _end_job(c, job, [0]) == "CA"
+
+    def test_teardown_removes_the_slice_and_every_container(self, k8s_job_cluster):
+        c = k8s_job_cluster
+        count = min(2, len(c.nodes))
+        nodes = c.node_names[:count]
+        indices = list(range(count))
+        job = c.k8s_job_submit("slice-tear", nodelist=nodes, control_plane=1 if count == 2 else None)
+        c.wait_k8s_job_phase(job, "ready", timeout=BRING_UP_SECS)
+        code, size, err, path = _fetch_served_kubeconfig(c, str(job), "slice-tear", "root")
+        try:
+            assert code == 0 and size > 0, f"expected to fetch the kubeconfig (exit {code}):\n{err}"
+            _wait_api(c, path, expect_rows=1)
+            _create_deployment(c, path, "sleepers", 2, "sleep 3600")
+            _wait_deployment_ready(c, path, "sleepers", 2)
+        finally:
+            _drop(c, path)
+        for index in indices:
+            assert c.k8s_job_slices(index, job), f"expected the job's slice on {c.node_names[index]} while it runs"
+        assert any(_pids(c, index, "containerd-shim") for index in indices), (
+            f"expected containers running on {nodes} before the cancel"
+        )
+
+        c.k8s_job_cancel(job)
+        assert wait_job(c, job, timeout=TEARDOWN_SECS) == "CA"
+        for index in indices:
+            c.wait_k8s_node_clean(index, job, timeout=TEARDOWN_SECS)
+            wait_until(lambda: not _container_residue(c, index, job), timeout_s=TEARDOWN_SECS,
+                       interval_s=3, tolerate=(Exception,),
+                       desc=f"no container, mount or slice of job {job} left on {c.node_names[index]}")
+        for node in nodes:
+            c.wait_node_schedulable(node)
