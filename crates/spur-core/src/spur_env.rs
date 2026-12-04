@@ -154,7 +154,7 @@ mod tests {
         assert!(!launch().contains_key("SPUR_LOCAL_GPUS"));
 
         let mut fenced = launch();
-        crate::task_launch::localize_gpu_selectors(&mut fenced);
+        crate::task_launch::localize_gpu_selectors(&mut fenced, &[5, 6, 7]);
         assert_eq!(fenced["SPUR_LOCAL_GPUS"], "0,1,2");
         assert_eq!(fenced["SPUR_JOB_GPUS"], "5,6,7");
     }

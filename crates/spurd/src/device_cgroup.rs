@@ -336,6 +336,7 @@ fn rule_block(rule: &DeviceRule) -> Vec<BpfInsn> {
 
 const BPF_PROG_LOAD: i32 = 5;
 const BPF_PROG_ATTACH: i32 = 8;
+const BPF_PROG_QUERY: i32 = 16;
 const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
 const BPF_CGROUP_DEVICE: u32 = 6;
 const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
@@ -409,6 +410,44 @@ const _: () = {
 
 // SAFETY: as above, at PROG_ATTACH's offsets.
 unsafe impl BpfAttr for ProgAttachAttr {}
+
+/// `BPF_PROG_QUERY`'s view of the union, in full: the kernel writes its
+/// results into the caller's struct by field, whatever size it was handed.
+/// With `prog_ids`, `prog_attach_flags` and `link_ids` 0 it only counts.
+#[repr(C, align(8))]
+#[derive(Default)]
+struct ProgQueryAttr {
+    target_fd: u32,
+    attach_type: u32,
+    query_flags: u32,
+    attach_flags: u32,
+    prog_ids: u64,
+    prog_cnt: u32,
+    _pad: u32,
+    prog_attach_flags: u64,
+    link_ids: u64,
+    link_attach_flags: u64,
+    revision: u64,
+}
+
+const _: () = {
+    assert!(std::mem::align_of::<ProgQueryAttr>() == 8);
+    assert!(std::mem::size_of::<ProgQueryAttr>() == 64);
+    assert!(std::mem::offset_of!(ProgQueryAttr, target_fd) == 0);
+    assert!(std::mem::offset_of!(ProgQueryAttr, attach_type) == 4);
+    assert!(std::mem::offset_of!(ProgQueryAttr, query_flags) == 8);
+    assert!(std::mem::offset_of!(ProgQueryAttr, attach_flags) == 12);
+    assert!(std::mem::offset_of!(ProgQueryAttr, prog_ids) == 16);
+    assert!(std::mem::offset_of!(ProgQueryAttr, prog_cnt) == 24);
+    assert!(std::mem::offset_of!(ProgQueryAttr, prog_attach_flags) == 32);
+    assert!(std::mem::offset_of!(ProgQueryAttr, link_ids) == 40);
+    assert!(std::mem::offset_of!(ProgQueryAttr, link_attach_flags) == 48);
+    assert!(std::mem::offset_of!(ProgQueryAttr, revision) == 56);
+};
+
+// SAFETY: as above, at PROG_QUERY's offsets; `_pad` is the kernel's unnamed
+// 32-bit field and must stay zero.
+unsafe impl BpfAttr for ProgQueryAttr {}
 
 /// Raw `bpf(2)`, handing the kernel `attr` as the command's `union bpf_attr`.
 ///
@@ -556,6 +595,33 @@ pub fn install_device_filter(cgroup_dir: &Path, rules: &[DeviceRule]) -> anyhow:
     bpf_prog_attach(&prog_fd, &cgroup_fd)
         .with_context(|| format!("attach device filter to {}", cgroup_dir.display()))?;
     Ok(())
+}
+
+/// Whether a device filter is attached to `cgroup_dir` itself. Programs on its
+/// ancestors are not counted: only one that Spur installs on a job is known to
+/// deny the GPUs the job was not allocated. Any failure, such as a missing
+/// cgroup or an agent without `CAP_NET_ADMIN`, reads as no filter.
+pub fn has_device_filter(cgroup_dir: &Path) -> bool {
+    let Ok(dir) = File::open(cgroup_dir) else {
+        return false;
+    };
+    let mut attr = ProgQueryAttr {
+        target_fd: dir.as_raw_fd() as u32,
+        attach_type: BPF_CGROUP_DEVICE,
+        ..ProgQueryAttr::default()
+    };
+    // SAFETY: `ProgQueryAttr` is BPF_PROG_QUERY's whole union member, and its
+    // pointer fields are 0, so the kernel writes only into `attr` itself.
+    if unsafe { bpf(BPF_PROG_QUERY, &mut attr) } != 0 {
+        let err = std::io::Error::last_os_error();
+        // EPERM is an agent without the capabilities, which has no filter either.
+        if !matches!(err.raw_os_error(), Some(libc::EPERM | libc::ENOENT)) {
+            tracing::warn!(cgroup = %cgroup_dir.display(), error = %err,
+                "device filter query failed; the job keeps node-wide GPU ids");
+        }
+        return false;
+    }
+    attr.prog_cnt > 0
 }
 
 #[cfg(test)]
@@ -1160,5 +1226,26 @@ mod tests {
             "no terminator",
             "a full buffer is still readable"
         );
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_cgroup_has_no_device_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_device_filter(dir.path()));
+        assert!(!has_device_filter(&dir.path().join("missing")));
+    }
+
+    #[test]
+    #[ignore = "requires root and cgroup v2; run explicitly on a Linux host"]
+    fn has_device_filter_sees_the_filter_spur_installs() {
+        let cgroup =
+            Path::new("/sys/fs/cgroup").join(format!("spur-filter-query-{}", std::process::id()));
+        std::fs::create_dir(&cgroup).unwrap();
+        let before = has_device_filter(&cgroup);
+        let installed = install_device_filter(&cgroup, &base_device_rules());
+        let after = has_device_filter(&cgroup);
+        std::fs::remove_dir(&cgroup).unwrap();
+        installed.unwrap();
+        assert!(!before && after);
     }
 }
