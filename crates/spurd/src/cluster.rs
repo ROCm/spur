@@ -5838,7 +5838,7 @@ mod tests {
              [Slice]\n\
              AllowedCPUs=0,1\n\
              MemoryMax=3221225472\n\
-             TasksMax=1024\n"
+             TasksMax=infinity\n"
         );
         let unit = ClusterSupervisor::new(worker_config(confined.confinement)).render_unit();
         assert_eq!(

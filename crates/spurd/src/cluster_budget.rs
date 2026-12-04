@@ -41,7 +41,6 @@ pub struct ClusterBudget {
     pub cpu_count: Option<u32>,
     pub memory_max_bytes: Option<u64>,
     pub swap_max_bytes: Option<u64>,
-    pub pids_max: Option<u64>,
 }
 
 /// What the host has, for sizing the kubelet's reservation and the CPU set.
@@ -79,7 +78,6 @@ impl ClusterBudget {
             cpus: cpus.map(|(list, _)| list),
             memory_max_bytes: limits.memory_max_bytes,
             swap_max_bytes: limits.swap_max_bytes,
-            pids_max: Some(limits.pids_max),
         }
     }
 
@@ -89,7 +87,6 @@ impl ClusterBudget {
             cpu_count: None,
             memory_max_bytes: None,
             swap_max_bytes: None,
-            pids_max: None,
         }
     }
 }
@@ -150,13 +147,15 @@ pub fn render_slice(job: u32, budget: &ClusterBudget) -> String {
     let limits = [
         ("MemoryMax", budget.memory_max_bytes),
         ("MemorySwapMax", budget.swap_max_bytes),
-        ("TasksMax", budget.pids_max),
     ];
     for (key, value) in limits {
         if let Some(value) = value {
             text.push_str(&format!("{key}={value}\n"));
         }
     }
+    // A Kubernetes node needs far more tasks than a job's `pids.max`, and the unit it hosts is
+    // `TasksMax=infinity` for the same reason; say so rather than rely on a default.
+    text.push_str("TasksMax=infinity\n");
     text
 }
 
@@ -267,7 +266,6 @@ mod tests {
             cpu_count: count,
             memory_max_bytes: mem,
             swap_max_bytes: None,
-            pids_max: None,
         }
     }
 
@@ -313,7 +311,6 @@ mod tests {
                 cpu_count: Some(2),
                 memory_max_bytes: Some(3 * GIB),
                 swap_max_bytes: None,
-                pids_max: Some(1024),
             }
         );
     }
@@ -326,7 +323,6 @@ mod tests {
             Some("0-3"),
         );
         assert_eq!(b.memory_max_bytes, Some(7941 * 1024 * 1024));
-        assert_eq!(b.pids_max, Some(1024));
         let unbounded =
             ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[0], 0, 0), Some("0-3"));
         assert_eq!(unbounded.memory_max_bytes, None);
@@ -412,7 +408,6 @@ mod tests {
     fn the_slice_text_mirrors_the_budget_and_never_sets_memory_high() {
         let mut b = budget(Some("0-1"), Some(2), Some(3 * GIB));
         b.swap_max_bytes = Some(0);
-        b.pids_max = Some(4096);
         let text = render_slice(7, &b);
         assert_eq!(
             text,
@@ -423,12 +418,26 @@ mod tests {
              AllowedCPUs=0-1\n\
              MemoryMax=3221225472\n\
              MemorySwapMax=0\n\
-             TasksMax=4096\n"
+             TasksMax=infinity\n"
         );
         assert!(!text.contains("MemoryHigh"));
         let open = render_slice(7, &budget(None, None, None));
         assert!(!open.contains("MemoryMax") && !open.contains("MemoryHigh"));
         assert!(!open.contains("AllowedCPUs"));
+    }
+
+    #[test]
+    fn the_cluster_slice_has_no_task_limit() {
+        // A 64-core job's `pids.max` is 16384 and a 1-core job's 1024; neither may reach the slice.
+        for cores in [vec![0], (0..64).collect::<Vec<u32>>()] {
+            let allocation = job(&cores, 3072, 0);
+            let budget =
+                ClusterBudget::from_allocation(&CgroupConfig::default(), &allocation, None);
+            let text = render_slice(7, &budget);
+            let task_lines: Vec<&str> =
+                text.lines().filter(|l| l.starts_with("TasksMax")).collect();
+            assert_eq!(task_lines, ["TasksMax=infinity"], "{text}");
+        }
     }
 
     #[test]

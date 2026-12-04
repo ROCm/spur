@@ -401,14 +401,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   agent recorded at `LaunchJob` (`job_allocation_record`: the tracked job's CPU count, memory budget
   and `memory_ceiling_mb`, its cores from the allocation ledger, and after a restart the newest
   attempt's stepd descriptor `resources`), by the functions that configure the job cgroup:
-  `CgroupConfig::limits_for` for memory, swap and pids, `permitted_cores` for the `spur/` root trim
+  `CgroupConfig::limits_for` for memory and swap, `permitted_cores` for the `spur/` root trim
   and `cgroup_limit_files` for the CPU list. Change one of them and the slice follows; do not copy
-  their logic. Memory maps to `MemoryMax=`, swap to `MemorySwapMax=`, pids to `TasksMax=`, cores to
+  their logic. Memory maps to `MemoryMax=`, swap to `MemorySwapMax=`, cores to
   `AllowedCPUs=`; they already include spec cores, `reserved_memory_mb` and the `[[nodes]]` caps.
   Without pinned cores (`constrain_cores = false`) the CPU set is the `spur/` root's
   `cpuset.cpus.effective`; with cgroups disabled, or no root cpuset known, there is no
-  `AllowedCPUs=` but the memory bound stays. The slice never sets `MemoryHigh`: throttling below
-  the hard limit starved the control plane for minutes without an OOM kill.
+  `AllowedCPUs=` but the memory bound stays. The slice deliberately has `TasksMax=infinity`, not
+  the job's `pids.max`: a Kubernetes node (kubelet, containerd, a shim and threads per pod) needs
+  far more tasks than a small job's limit, and k0s's own unit is `TasksMax=infinity` too. The
+  slice never sets `MemoryHigh`: throttling below the hard limit starved the control plane for
+  minutes without an OOM kill.
 - `K0sAgent` gets the record through a `JobAllocationLookup`. A start for a job this agent has no
   record of fails with `JobNotRecorded` (`Unavailable`) and is retried by the controller; it is
   never started unconfined. The check runs before any download or write.
