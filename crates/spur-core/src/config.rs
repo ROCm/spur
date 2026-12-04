@@ -746,6 +746,13 @@ pub struct SchedulerConfig {
     /// with no `DefaultTime`. `0` (default) leaves such jobs unbounded; > 0 bounds them.
     #[serde(default = "default_time_limit")]
     pub default_time_limit_minutes: u32,
+    /// Lower the time limit of a pending or running job that was given its limit
+    /// from a `MaxWall` at submit (or has none) when a `MaxWall` now governing it is
+    /// smaller, so a changed QOS or account cap reaches jobs already in the queue.
+    /// Never lengthens a limit. Default false: a running job keeps the limit it was
+    /// submitted with, so enabling this can end live work at once.
+    #[serde(default)]
+    pub reapply_max_wall: bool,
     /// Whether to reject over-limit jobs at submit (Slurm `EnforcePartLimits`).
     #[serde(default)]
     pub enforce_part_limits: EnforcePartLimits,
@@ -1009,6 +1016,7 @@ impl Default for SchedulerConfig {
             max_jobs_per_cycle: 10000,
             fairshare_halflife_days: 14,
             default_time_limit_minutes: 0,
+            reapply_max_wall: false,
             enforce_part_limits: EnforcePartLimits::No,
             complete_wait_secs: 300,
             kill_wait_secs: default_kill_wait(),
@@ -5291,6 +5299,17 @@ inactive_limit_secs = 20
             "cluster_name = \"test\"\n[scheduler]\ninactive_limit_secs = 60\n",
         )
         .expect("a value at the floor must be accepted");
+    }
+
+    #[test]
+    fn reapply_max_wall_is_off_unless_set() {
+        let unset = SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap();
+        assert!(!unset.scheduler.reapply_max_wall);
+        let on = SlurmConfig::load_from_str(
+            "cluster_name = \"test\"\n[scheduler]\nreapply_max_wall = true\n",
+        )
+        .unwrap();
+        assert!(on.scheduler.reapply_max_wall);
     }
 
     #[test]

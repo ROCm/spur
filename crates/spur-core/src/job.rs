@@ -17,6 +17,14 @@ pub type JobId = u32;
 /// partition tier) has a factor to scale, rather than collapsing to the floor.
 pub const DEFAULT_PRIORITY: u32 = 1000;
 
+/// Whether a job is still waiting for nodes or holds them in the partition its run is
+/// charged to. The caps that bound its time limit depend on which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunPlacement {
+    Waiting,
+    Placed { partition: Option<String> },
+}
+
 /// Job states matching Slurm's state model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -717,6 +725,11 @@ pub struct JobSpec {
 
     // Time
     pub time_limit: Option<chrono::Duration>,
+    /// `time_limit` was filled from a `MaxWall` at submit rather than requested.
+    /// `scheduler.reapply_max_wall` lowers only such a limit, so a limit a user or
+    /// an operator chose is never touched.
+    #[serde(default)]
+    pub time_limit_from_wall_cap: bool,
     pub time_min: Option<chrono::Duration>,
 
     // Scheduling
@@ -861,6 +874,7 @@ impl Default for JobSpec {
             stdin_path: None,
             environment: HashMap::new(),
             time_limit: None,
+            time_limit_from_wall_cap: false,
             time_min: None,
             qos: None,
             priority: None,
@@ -1274,6 +1288,12 @@ pub struct Job {
     #[serde(default)]
     pub effective_partition: Option<String>,
 
+    /// Time-limit writes applied through the log. Unlike the limit itself, which an
+    /// unlogged `scontrol update` may have changed on one controller only, every
+    /// replica agrees on it.
+    #[serde(default)]
+    pub time_limit_writes: u64,
+
     /// The request as submitted, kept while a partition's memory policy has adjusted the
     /// spec, so a requeued run is re-adjusted from it rather than another partition's result.
     #[serde(default)]
@@ -1359,6 +1379,7 @@ impl Job {
             preempt_qos: None,
             idle_fill: false,
             effective_partition: None,
+            time_limit_writes: 0,
             original_request: None,
             preferred_nodes: HashSet::new(),
             last_sched_eval: None,
@@ -1647,6 +1668,15 @@ impl Job {
     pub fn occupies_resources(&self) -> bool {
         self.state == JobState::Running
             || (self.state == JobState::Pending && self.holds_a_placement())
+    }
+
+    pub fn run_placement(&self) -> RunPlacement {
+        if !self.occupies_resources() {
+            return RunPlacement::Waiting;
+        }
+        RunPlacement::Placed {
+            partition: self.effective_partition.clone(),
+        }
     }
 
     /// Whether this job still holds any of its allocation. Unlike
