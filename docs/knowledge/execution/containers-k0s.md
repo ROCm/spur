@@ -426,6 +426,14 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   and arguments (`confinement_for`): a job's budget is fixed, and if it changed, k0s is not
   restarted and the slice is not rewritten. A unit of a recorded job with no `Slice=` was
   started before slices existed; it is adopted as it is, logged once, and runs without limits.
+- A job's reset stop (`stop_for_job_with`) removes the slice last: after `k0s reset`, stop the
+  slice, delete its unit file, `daemon-reload`. `KillMode=process` leaves shims and pods behind
+  until the reset, so the order matters, and the reset needs the slice stop to clear them from
+  the cgroup. A failed reset keeps the slice for the retry. A slice that will not stop is logged
+  and its file kept, and the stop still succeeds, so the node returns to the pool.
+- `sweep_orphan_slices` runs at spurd start, after adoption: with no k0s unit on the host, a
+  `spurk8s_*.slice` file of any job other than the recorded owner is stopped and removed. A
+  host with a k0s unit sweeps nothing.
 - Never write devices here: the device allow-list is not part of the slice.
 
 ### Pitfalls

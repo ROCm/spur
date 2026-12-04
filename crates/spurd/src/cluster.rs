@@ -32,7 +32,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::cluster_budget::{
-    kubelet_extra_args, render_slice, slice_name, ClusterBudget, HostFacts,
+    kubelet_extra_args, render_slice, slice_job, slice_name, ClusterBudget, HostFacts,
 };
 
 /// Which k0s role this node's spurd-owned unit runs.
@@ -1526,6 +1526,40 @@ impl SliceHost {
         }
         Ok(())
     }
+
+    /// Stops the slice, then removes its unit file. A slice that will not stop keeps its file
+    /// for the startup sweep; failing here would keep the node from returning to the pool.
+    async fn remove(&self, job: u32) {
+        let path = self.unit_path(job);
+        if !path.exists() {
+            return;
+        }
+        let name = slice_name(job);
+        if let Err(e) = self.systemctl(&["stop", &name]).await {
+            warn!(slice = %name, error = %e, "could not stop the cluster job's slice; leaving it to the startup sweep");
+            return;
+        }
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            warn!(slice = %name, error = %e, "could not remove the cluster job's slice unit");
+            return;
+        }
+        if let Err(e) = self.systemctl(&["daemon-reload"]).await {
+            warn!(slice = %name, error = %e, "systemd did not reload after the slice was removed");
+        }
+    }
+
+    /// Jobs that have a slice unit file on this node.
+    fn slice_jobs(&self) -> std::io::Result<Vec<u32>> {
+        let entries = match std::fs::read_dir(&self.unit_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| slice_job(&entry.file_name().to_string_lossy()))
+            .collect())
+    }
 }
 
 #[cfg(not(test))]
@@ -2529,13 +2563,69 @@ impl K0sAgent {
     }
 
     pub async fn stop_for_job(&self, reset: bool, job: u32) -> anyhow::Result<()> {
-        self.stop_job_with(
+        self.stop_for_job_with(
             job,
             reset,
             || self.live_unit_presence(),
             || self.stop(reset),
         )
         .await
+    }
+
+    /// `stop_job_with`, then the job's slice once k0s is stopped and reset. The slice outlives
+    /// a failed reset (the retried stop removes it), and its own removal never fails the stop.
+    async fn stop_for_job_with<P, PFut, F, Fut>(
+        &self,
+        job: u32,
+        reset: bool,
+        unit_present: P,
+        stop: F,
+    ) -> anyhow::Result<()>
+    where
+        P: FnOnce() -> PFut,
+        PFut: std::future::Future<Output = UnitPresence>,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        self.stop_job_with(job, reset, unit_present, stop).await?;
+        if reset && job != 0 {
+            self.slice_host.remove(job).await;
+        }
+        Ok(())
+    }
+
+    /// Startup sweep: a slice left by a crash, whose job this node no longer records and whose
+    /// k0s unit is gone, is stopped and removed. The recorded job's slice is kept.
+    pub async fn sweep_orphan_slices(&self) {
+        if !self.enabled {
+            return;
+        }
+        let presence = self.live_unit_presence().await;
+        self.sweep_slices_with(presence).await;
+    }
+
+    async fn sweep_slices_with(&self, presence: UnitPresence) {
+        if presence != UnitPresence::None {
+            return;
+        }
+        let (recorded, slices) = match (self.jobs().owner(), self.slice_host.slice_jobs()) {
+            (Ok(recorded), Ok(slices)) => (recorded, slices),
+            (Err(e), _) => {
+                warn!(error = %e, "not sweeping cluster slices: the cluster job record is unreadable");
+                return;
+            }
+            (_, Err(e)) => {
+                warn!(error = %e, "not sweeping cluster slices: cannot list the slice units");
+                return;
+            }
+        };
+        for job in slices.into_iter().filter(|job| Some(*job) != recorded) {
+            info!(
+                job,
+                "removing the slice of a cluster job this node no longer runs"
+            );
+            self.slice_host.remove(job).await;
+        }
     }
 
     /// A stop with job id 0 on a node with a recorded job is that job's stop: fencing it first
@@ -5788,6 +5878,153 @@ mod tests {
         *agent.active.lock().await = Some(adopted);
         let again = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
         assert!(again.confinement.is_none() && again.new_slice.is_none());
+        assert!(logged(&log).is_empty());
+    }
+
+    fn slice_file(dir: &Path, job: u32) -> PathBuf {
+        dir.join("units").join(slice_name(job))
+    }
+
+    fn leave_slice(dir: &Path, job: u32) {
+        std::fs::create_dir_all(dir.join("units")).unwrap();
+        std::fs::write(slice_file(dir, job), "[Slice]\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_stop_removes_its_slice_after_the_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    record(&log, "k0s stop and reset");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            logged(&log),
+            [
+                "k0s stop and reset",
+                "stop spurk8s_7.slice",
+                "daemon-reload"
+            ]
+        );
+        assert!(!slice_file(dir.path(), 7).exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reset_keeps_the_slice_for_the_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { anyhow::bail!("k0s reset failed") },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(slice_file(dir.path(), 7).exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(logged(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_reset_leaves_the_slice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_for_job_with(
+                7,
+                false,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert!(slice_file(dir.path(), 7).exists());
+        assert!(logged(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_slice_stop_does_not_hold_the_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, None);
+        agent.slice_host = recording_host(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logged(&log), ["stop spurk8s_7.slice"]);
+        assert!(slice_file(dir.path(), 7).exists(), "left to the sweep");
+        assert_eq!(
+            agent.cluster_job().await.unwrap(),
+            None,
+            "the node is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_removes_a_slice_with_no_owner_and_keeps_the_owners() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, None);
+        agent.set_enabled(true);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 3);
+        leave_slice(dir.path(), 7);
+        std::fs::write(dir.path().join("units/other.slice"), "[Slice]\n").unwrap();
+
+        agent.sweep_orphan_slices().await;
+
+        assert!(!slice_file(dir.path(), 3).exists());
+        assert!(
+            slice_file(dir.path(), 7).exists(),
+            "the recorded owner's slice stays"
+        );
+        assert!(dir.path().join("units/other.slice").exists());
+        assert_eq!(logged(&log), ["stop spurk8s_3.slice", "daemon-reload"]);
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_every_slice_while_a_k0s_unit_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        leave_slice(dir.path(), 3);
+
+        agent.sweep_slices_with(UnitPresence::Live).await;
+        assert!(slice_file(dir.path(), 3).exists());
         assert!(logged(&log).is_empty());
     }
 }
