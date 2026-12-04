@@ -1,0 +1,109 @@
+// Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A job's request to be a Kubernetes cluster rather than a batch script.
+
+use serde::{Deserialize, Serialize};
+
+const MAX_NAME_LEN: usize = 63;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum K8sDistro {
+    #[default]
+    K0s,
+}
+
+impl K8sDistro {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::K0s => "k0s",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct K8sJobSpec {
+    pub name: String,
+    #[serde(default)]
+    pub distro: K8sDistro,
+    pub control_plane: u32,
+}
+
+impl K8sJobSpec {
+    /// The node count is a parameter because the job's final count is settled at submit.
+    pub fn validate(&self, num_nodes: u32) -> Result<(), String> {
+        validate_cluster_name(&self.name)?;
+        crate::k0s::validate_control_plane_replicas(self.control_plane)?;
+        if self.control_plane > num_nodes {
+            return Err(format!(
+                "control-plane count {} exceeds the job's node count {num_nodes}; \
+                 request at least {} nodes",
+                self.control_plane, self.control_plane
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_cluster_name(name: &str) -> Result<(), String> {
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    let well_formed = (1..=MAX_NAME_LEN).contains(&name.len())
+        && name.chars().all(allowed)
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    if well_formed {
+        return Ok(());
+    }
+    Err(format!(
+        "cluster name {name:?} must be 1 to {MAX_NAME_LEN} characters of lowercase letters, \
+         digits and '-', and must not start or end with '-'"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, control_plane: u32) -> K8sJobSpec {
+        K8sJobSpec {
+            name: name.into(),
+            distro: K8sDistro::K0s,
+            control_plane,
+        }
+    }
+
+    #[test]
+    fn validate_accepts_dns_label_name() {
+        for name in ["a", "dev", "my-cluster-2", "0abc", &"a".repeat(63)] {
+            assert_eq!(spec(name, 1).validate(1), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_uppercase_or_long_name() {
+        for name in ["Dev", &"a".repeat(64), "", "-a", "a-", "a_b"] {
+            let err = spec(name, 1).validate(1).unwrap_err();
+            assert!(err.contains("lowercase"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_control_plane_not_in_1_3_5() {
+        for count in [0, 2, 4] {
+            let err = spec("dev", count).validate(8).unwrap_err();
+            assert!(err.contains("1, 3, or 5"), "{count}: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_control_plane_above_node_count() {
+        let err = spec("dev", 3).validate(2).unwrap_err();
+        assert!(err.contains("node count 2"), "{err}");
+    }
+
+    #[test]
+    fn validate_accepts_control_plane_equal_to_node_count() {
+        assert_eq!(spec("dev", 3).validate(3), Ok(()));
+    }
+}

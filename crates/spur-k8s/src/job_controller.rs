@@ -1048,6 +1048,14 @@ fn core_job_spec_to_proto(spec: &spur_core::job::JobSpec) -> spur_proto::proto::
         client_keepalive: false,
         cpus_per_gpu: None,
         memory_per_gpu_mb: 0,
+        k8s: spec
+            .k8s
+            .as_ref()
+            .map(|k8s| spur_proto::proto::K8sClusterSpec {
+                name: k8s.name.clone(),
+                distro: k8s.distro.as_str().to_string(),
+                control_plane: k8s.control_plane,
+            }),
         script_placement: spur_core::script_placement::ScriptPlacement::to_wire(
             spec.script_placement,
         ),
@@ -1504,6 +1512,23 @@ mod tests {
         assert_eq!(proto.container_mounts, vec!["/data:/data:ro"]);
         assert!(proto.container_mount_home);
         assert!(proto.container_readonly);
+    }
+
+    #[test]
+    fn test_core_job_spec_to_proto_k8s_request() {
+        let spec = spur_core::job::JobSpec {
+            k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: spur_core::k8s_job::K8sDistro::K0s,
+                control_plane: 3,
+            }),
+            ..Default::default()
+        };
+        let k8s = core_job_spec_to_proto(&spec).k8s.expect("k8s request kept");
+        assert_eq!(k8s.name, "dev");
+        assert_eq!(k8s.distro, "k0s");
+        assert_eq!(k8s.control_plane, 3);
+        assert!(core_job_spec_to_proto(&Default::default()).k8s.is_none());
     }
 
     #[test]

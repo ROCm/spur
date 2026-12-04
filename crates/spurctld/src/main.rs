@@ -11,6 +11,7 @@ mod cluster_k8s;
 mod dispatch_tracker;
 mod fairshare_cache;
 mod hooks;
+mod k8s_submit;
 mod karma_stats;
 mod limits_cache;
 mod metrics_proto;

@@ -1118,6 +1118,7 @@ pub(crate) fn build_sbatch_job_spec(
         cpus_per_gpu: args.cpus_per_gpu,
         memory_per_gpu_mb: memory_per_gpu.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(args.script_placement),
+        k8s: None,
     })
 }
 
