@@ -142,8 +142,8 @@ and fails pending jobs left with no valid partition; Spur never ends a job
 because of a config edit.
 
 A pending job left behind by a deletion made before this check existed shows the
-reason ``PartitionConfig`` and never starts. Free it with ``scontrol update
-JobId=<id> Partition=<existing>``, or cancel it.
+reason ``PartitionConfig`` and never starts. Free it with
+``scontrol update JobId=<id> Partition=<existing>``, or cancel it.
 
 A GPU partition can give GPU jobs a default number of CPUs per GPU with
 ``def_cpu_per_gpu`` (Slurm's ``DefCpuPerGPU``; see
