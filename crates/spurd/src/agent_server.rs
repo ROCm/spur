@@ -1005,38 +1005,69 @@ fn read_live_cpus(cgroup_root: &std::path::Path, job_id: u32, run_attempt: u32) 
         .map_or(LiveCpus::Unknown, LiveCpus::Running)
 }
 
-/// A job's cgroup directory on this node, for a cluster job's limits: the tracked job's own
-/// path, or after a restart its supervisor's. Only an existing directory counts.
-async fn job_cgroup_dir(
+/// What this agent recorded for `job_id` when it launched the job on this node: the tracked job's
+/// CPU count, memory budget and ceiling, with its cores from the allocation ledger. After a
+/// restart, or when the ledger lost the cores, the newest supervisor descriptor supplies them.
+/// All of it exists from `LaunchJob`, before the start gate opens and before the job's cgroup does.
+async fn job_allocation_record(
     running: &RunningJobs,
+    allocation: &Mutex<NodeAllocation>,
     stepds: &Mutex<StepdMap>,
     job_id: u32,
-) -> Option<std::path::PathBuf> {
-    let tracked = running
+) -> Option<crate::cluster_budget::JobAllocation> {
+    let tracked = running.lock().await.get(&job_id).map(|job| {
+        (
+            job.run_attempt,
+            job.cpus,
+            job.memory_mb,
+            job.memory_ceiling_mb,
+        )
+    });
+    let descriptor = {
+        let sessions = stepds.lock().await;
+        stepds_for_job(&sessions, job_id)
+            .into_iter()
+            .max_by_key(|d| (d.run_attempt, spur_core::step::owns_job_lifetime(d.step_id)))
+    };
+    let Some((run_attempt, cpus, memory_mb, memory_ceiling_mb)) = tracked else {
+        let resources = descriptor?.resources;
+        return Some(crate::cluster_budget::JobAllocation {
+            cpus: resources.cpus,
+            memory_mb: resources.memory_mb,
+            memory_ceiling_mb: resources.memory_ceiling_mb,
+            cpu_ids: resources.cpu_ids,
+        });
+    };
+    let ledger = allocation
         .lock()
         .await
-        .get(&job_id)
-        .and_then(|job| job.cgroup_path.clone());
-    let path = match tracked {
-        Some(path) => path,
-        None => {
-            let sessions = stepds.lock().await;
-            let latest = stepds_for_job(&sessions, job_id)
-                .into_iter()
-                .max_by_key(|descriptor| descriptor.run_attempt)?;
-            executor::expected_cgroup_path(job_id, latest.run_attempt)
-        }
+        .owner_cpu_ids(job_id, run_attempt)
+        .map(<[u32]>::to_vec)
+        .unwrap_or_default();
+    let cpu_ids = if ledger.is_empty() {
+        descriptor
+            .filter(|d| d.run_attempt == run_attempt)
+            .map(|d| d.resources.cpu_ids)
+            .unwrap_or_default()
+    } else {
+        ledger
     };
-    path.is_dir().then_some(path)
+    Some(crate::cluster_budget::JobAllocation {
+        cpus,
+        memory_mb,
+        memory_ceiling_mb,
+        cpu_ids,
+    })
 }
 
-fn job_cgroup_lookup(
+fn job_allocation_lookup(
     running: RunningJobs,
+    allocation: Arc<Mutex<NodeAllocation>>,
     stepds: Arc<Mutex<StepdMap>>,
-) -> crate::cluster::JobCgroupLookup {
+) -> crate::cluster::JobAllocationLookup {
     Arc::new(move |job_id| {
-        let (running, stepds) = (running.clone(), stepds.clone());
-        Box::pin(async move { job_cgroup_dir(&running, &stepds, job_id).await })
+        let (running, allocation, stepds) = (running.clone(), allocation.clone(), stepds.clone());
+        Box::pin(async move { job_allocation_record(&running, &allocation, &stepds, job_id).await })
     })
 }
 
@@ -4906,13 +4937,19 @@ impl AgentService {
         };
 
         let stepds = Arc::new(Mutex::new(HashMap::new()));
+        let allocation = Arc::new(Mutex::new(allocation));
         let mut k0s = crate::cluster::K0sAgent::from_config(cluster);
-        k0s.set_job_cgroup_lookup(job_cgroup_lookup(running.clone(), stepds.clone()));
+        k0s.set_cgroup_config(cgroup.clone());
+        k0s.set_job_allocation_lookup(job_allocation_lookup(
+            running.clone(),
+            allocation.clone(),
+            stepds.clone(),
+        ));
 
         Self {
             reporter,
             running,
-            allocation: Arc::new(Mutex::new(allocation)),
+            allocation,
             spank: Arc::new(spank),
             plugstack_path,
             mpi_host: Arc::new(MpiPluginHost::new(mpi)),
@@ -11238,8 +11275,7 @@ impl SlurmAgent for AgentService {
             Err(e)
                 if e.downcast_ref::<crate::cluster::UnitStateUndetermined>()
                     .is_some()
-                    || e.downcast_ref::<crate::cluster::JobCgroupUnavailable>()
-                        .is_some() =>
+                    || e.downcast_ref::<crate::cluster::JobNotRecorded>().is_some() =>
             {
                 Err(Status::unavailable(e.to_string()))
             }
@@ -30619,5 +30655,148 @@ mod tests {
             "non-interactive bridge dropped output after input close, got: {text:?}"
         );
         assert!(got_exit, "bridge did not report an exit status");
+    }
+
+    fn record_descriptor(
+        dir: &std::path::Path,
+        job_id: u32,
+        run_attempt: u32,
+        step_id: spur_core::step::StepId,
+        cpu_ids: Vec<u32>,
+    ) -> crate::stepd::StepdDescriptor {
+        let mut descriptor = crate::stepd::StepdDescriptor::new(
+            job_id,
+            run_attempt,
+            step_id,
+            0,
+            0,
+            dir.join(format!("{job_id}-{run_attempt}-{step_id}.sock")),
+            std::path::PathBuf::new(),
+        );
+        descriptor.resources = crate::stepd::StepdJobResources {
+            cpus: 2,
+            memory_mb: 3072,
+            memory_ceiling_mb: 7941,
+            cpu_ids,
+            ..Default::default()
+        };
+        descriptor
+    }
+
+    fn ledger_with_job(job_id: u32, run_attempt: u32) -> Arc<Mutex<NodeAllocation>> {
+        let resources = ResourceSet {
+            cpus: 8,
+            memory_mb: 16384,
+            ..ResourceSet::default()
+        };
+        let mut ledger = NodeAllocation::new("test-node".into(), &resources);
+        ledger
+            .allocate_for_job(job_id, run_attempt, 2, 3072, &[])
+            .expect("allocation");
+        Arc::new(Mutex::new(ledger))
+    }
+
+    fn empty_ledger() -> Arc<Mutex<NodeAllocation>> {
+        Arc::new(Mutex::new(NodeAllocation::new(
+            "test-node".into(),
+            &ResourceSet::default(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn a_tracked_job_is_recorded_with_its_launch_budget_and_ledger_cores() {
+        let running = new_running_jobs();
+        let mut tracked = TrackedJob::allocation_only(None);
+        tracked.cpus = 2;
+        tracked.memory_mb = 3072;
+        tracked.memory_ceiling_mb = 7941;
+        tracked.run_attempt = 1;
+        running.lock().await.insert(7, tracked);
+        let ledger = ledger_with_job(7, 1);
+        let expected_cpus = ledger
+            .lock()
+            .await
+            .owner_cpu_ids(7, 1)
+            .map(<[u32]>::to_vec)
+            .unwrap();
+        let stepds = Arc::new(Mutex::new(HashMap::new()));
+
+        let record = job_allocation_record(&running, &ledger, &stepds, 7)
+            .await
+            .expect("a record");
+
+        assert_eq!(record.cpus, 2);
+        assert_eq!(record.memory_mb, 3072);
+        assert_eq!(record.memory_ceiling_mb, 7941);
+        assert_eq!(record.cpu_ids, expected_cpus);
+        assert_eq!(record.cpu_ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_job_at_its_start_gate_has_a_record_without_a_cgroup() {
+        // The supervisor creates the job's cgroup only after the gate opens; the record must not
+        // depend on it.
+        let running = new_running_jobs();
+        let mut tracked = TrackedJob::allocation_only(None);
+        tracked.cpus = 2;
+        tracked.memory_mb = 3072;
+        tracked.run_attempt = 1;
+        assert!(tracked.cgroup_path.is_none());
+        running.lock().await.insert(7, tracked);
+        let stepds = Arc::new(Mutex::new(HashMap::new()));
+
+        let record = job_allocation_record(&running, &ledger_with_job(7, 1), &stepds, 7).await;
+
+        assert!(record.is_some());
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_the_newest_attempts_descriptor_is_the_record() {
+        let state = tempfile::tempdir().expect("state");
+        let mut sessions: StepdMap = HashMap::new();
+        for descriptor in [
+            record_descriptor(state.path(), 7, 1, spur_core::step::STEP_BATCH, vec![4, 5]),
+            record_descriptor(state.path(), 7, 2, spur_core::step::STEP_BATCH, vec![0, 1]),
+        ] {
+            sessions.insert(stepd_key(&descriptor), descriptor);
+        }
+        let stepds = Arc::new(Mutex::new(sessions));
+
+        let record = job_allocation_record(&new_running_jobs(), &empty_ledger(), &stepds, 7)
+            .await
+            .expect("a record");
+
+        assert_eq!(record.cpu_ids, vec![0, 1]);
+        assert_eq!(record.memory_mb, 3072);
+        assert_eq!(record.memory_ceiling_mb, 7941);
+    }
+
+    #[tokio::test]
+    async fn a_record_with_no_cores_is_still_a_record() {
+        let state = tempfile::tempdir().expect("state");
+        let descriptor =
+            record_descriptor(state.path(), 7, 1, spur_core::step::STEP_BATCH, Vec::new());
+        let mut sessions: StepdMap = HashMap::new();
+        sessions.insert(stepd_key(&descriptor), descriptor);
+        let stepds = Arc::new(Mutex::new(sessions));
+
+        let record = job_allocation_record(&new_running_jobs(), &empty_ledger(), &stepds, 7)
+            .await
+            .expect("a record");
+
+        assert!(record.cpu_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_with_neither_a_tracked_entry_nor_a_descriptor_has_no_record() {
+        let state = tempfile::tempdir().expect("state");
+        let other = record_descriptor(state.path(), 8, 1, spur_core::step::STEP_BATCH, vec![0]);
+        let mut sessions: StepdMap = HashMap::new();
+        sessions.insert(stepd_key(&other), other);
+        let stepds = Arc::new(Mutex::new(sessions));
+
+        let record = job_allocation_record(&new_running_jobs(), &empty_ledger(), &stepds, 7).await;
+
+        assert!(record.is_none());
     }
 }

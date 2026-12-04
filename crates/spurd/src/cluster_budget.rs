@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The resources a cluster job's Kubernetes may use on one node, and how they are written into
-//! the systemd slice and the kubelet arguments that confine it. Pure: the numbers come from the
-//! job's own cgroup files and from host facts passed in.
-
-use std::path::Path;
+//! the systemd slice and the kubelet arguments that confine it. Pure: the numbers come from what
+//! the agent recorded for the job at launch, run through the same functions that configure the
+//! job's own cgroup, and from host facts passed in.
 
 use anyhow::Context;
+use spur_core::config::{CgroupConfig, CgroupLimits};
 
 use crate::cluster::{ClusterRole, SPURD_UNIT_MARKER};
 
@@ -22,81 +22,117 @@ const KUBELET_EVICTION_MARGIN_BYTES: i128 = 100 * 1024 * 1024;
 /// the allocation stays with the control plane (measured 0.7 to 1.5 GiB with pods running).
 pub const SINGLE_NODE_CONTROL_PLANE_RESERVE_BYTES: i128 = 1024 * 1024 * 1024;
 
-/// What the job's cgroup on this node allows.
+/// What the agent recorded for a job on this node when it launched it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobAllocation {
+    pub cpus: u32,
+    pub memory_mb: u64,
+    pub memory_ceiling_mb: u64,
+    /// The exact cores; empty when cores are not pinned.
+    pub cpu_ids: Vec<u32>,
+}
+
+/// What the job's cgroup would allow on this node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClusterBudget {
-    /// CPU ids as the cgroup prints them (`0-3,8`), written to `AllowedCPUs=` unchanged.
-    pub cpus: String,
-    pub cpu_count: u32,
+    /// CPU ids as the cgroup prints them (`0-3,8`), written to `AllowedCPUs=` unchanged. None
+    /// when no CPU bound is known, which leaves the slice unbounded in CPUs.
+    pub cpus: Option<String>,
+    pub cpu_count: Option<u32>,
     pub memory_max_bytes: Option<u64>,
     pub swap_max_bytes: Option<u64>,
     pub pids_max: Option<u64>,
 }
 
-/// What the host has, for sizing the kubelet's reservation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the host has, for sizing the kubelet's reservation and the CPU set.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostFacts {
     pub cpus: u32,
     pub mem_total_bytes: u64,
+    /// `cpuset.cpus.effective` of Spur's cgroup root; None when that cgroup does not exist.
+    pub spur_root_cpus: Option<String>,
 }
 
 impl ClusterBudget {
-    pub fn parse(
-        cpuset_cpus: &str,
-        memory_max: Option<&str>,
-        swap_max: Option<&str>,
-        pids_max: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        let cpus = cpuset_cpus.trim();
-        anyhow::ensure!(
-            !cpus.is_empty(),
-            "the job cgroup's cpuset.cpus is empty, so its CPU allocation is unknown"
-        );
-        Ok(Self {
-            cpus: cpus.to_string(),
-            cpu_count: count_cpus(cpus)?,
-            memory_max_bytes: parse_limit(memory_max)?,
-            swap_max_bytes: parse_limit(swap_max)?,
-            pids_max: parse_limit(pids_max)?,
-        })
+    /// The limits the job's cgroup gets for `job`, by the functions that configure it
+    /// (`CgroupConfig::limits_for`, the root-cpuset trim, `cgroup_limit_files`), so the slice and
+    /// the cgroup cannot drift. A node with cgroups off still bounds the cluster's memory, but
+    /// has no CPU set to mirror.
+    pub fn from_allocation(
+        cgroup: &CgroupConfig,
+        job: &JobAllocation,
+        spur_root_cpus: Option<&str>,
+    ) -> Self {
+        let mut enabled = cgroup.clone();
+        enabled.enabled = true;
+        let Some(limits) =
+            enabled.limits_for(job.cpus, job.memory_mb, job.memory_ceiling_mb, &job.cpu_ids)
+        else {
+            return Self::unbounded();
+        };
+        let cpus = cgroup
+            .enabled
+            .then(|| allowed_cpus(&limits, spur_root_cpus))
+            .flatten();
+        Self {
+            cpu_count: cpus.as_ref().map(|(_, count)| *count),
+            cpus: cpus.map(|(list, _)| list),
+            memory_max_bytes: limits.memory_max_bytes,
+            swap_max_bytes: limits.swap_max_bytes,
+            pids_max: Some(limits.pids_max),
+        }
     }
 
-    /// Reads the job cgroup directory `dir`. A missing limit file is no limit; a missing or empty
-    /// `cpuset.cpus` is an error, since an unpinned job cannot be mirrored.
-    pub fn read(dir: &Path) -> anyhow::Result<Self> {
-        let cpus = std::fs::read_to_string(dir.join("cpuset.cpus"))
-            .with_context(|| format!("read cpuset.cpus of {}", dir.display()))?;
-        let limit = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-        Self::parse(
-            &cpus,
-            limit("memory.max").as_deref(),
-            limit("memory.swap.max").as_deref(),
-            limit("pids.max").as_deref(),
-        )
+    fn unbounded() -> Self {
+        Self {
+            cpus: None,
+            cpu_count: None,
+            memory_max_bytes: None,
+            swap_max_bytes: None,
+            pids_max: None,
+        }
     }
 }
 
-/// An absent file and `max` are no limit; anything else must be a number.
-fn parse_limit(raw: Option<&str>) -> anyhow::Result<Option<u64>> {
-    let Some(raw) = raw.map(str::trim).filter(|raw| *raw != "max") else {
-        return Ok(None);
+/// The CPU list the job's cgroup would hold: the recorded ids the `spur/` root permits, as
+/// `setup_cgroup` trims and `cgroup_limit_files` prints them. With no ids pinned (or none the root
+/// permits) the job inherits the root's effective set; with neither known there is no CPU bound.
+fn allowed_cpus(limits: &CgroupLimits, spur_root_cpus: Option<&str>) -> Option<(String, u32)> {
+    let ids = limits.cpuset_cpus.as_slice();
+    let root = spur_root_cpus
+        .map(str::trim)
+        .filter(|list| !list.is_empty());
+    let permitted = match root {
+        Some(effective) if !ids.is_empty() => crate::executor::permitted_cores(ids, effective),
+        _ => ids.to_vec(),
     };
-    raw.parse::<u64>()
-        .map(Some)
-        .with_context(|| format!("unreadable cgroup limit {raw:?}"))
+    if permitted.is_empty() {
+        let root = root?;
+        return Some((root.to_string(), count_cpus(root).ok()?));
+    }
+    let count = permitted.len() as u32;
+    let rendered = crate::executor::cgroup_limit_files(&CgroupLimits {
+        cpuset_cpus: permitted,
+        ..limits.clone()
+    });
+    let list = rendered
+        .into_iter()
+        .find_map(|(name, value)| (name == "cpuset.cpus").then_some(value))?;
+    Some((list, count))
 }
 
 pub fn slice_name(job: u32) -> String {
     format!("{SLICE_PREFIX}{job}{SLICE_SUFFIX}")
 }
 
-/// The job a `spurk8s_<id>.slice` file name belongs to.
+/// The job a `spurk8s_<id>.slice` file name belongs to; only the exact name `slice_name` makes.
 pub fn slice_job(file_name: &str) -> Option<u32> {
-    file_name
+    let job: u32 = file_name
         .strip_prefix(SLICE_PREFIX)?
         .strip_suffix(SLICE_SUFFIX)?
         .parse()
-        .ok()
+        .ok()?;
+    (slice_name(job) == file_name).then_some(job)
 }
 
 /// Never `MemoryHigh`: throttling below the hard limit starves the control plane without
@@ -106,10 +142,11 @@ pub fn render_slice(job: u32, budget: &ClusterBudget) -> String {
         "[Unit]\n\
          Description=k0s cluster job {job} resource limits {SPURD_UNIT_MARKER}\n\
          \n\
-         [Slice]\n\
-         AllowedCPUs={}\n",
-        budget.cpus
+         [Slice]\n"
     );
+    if let Some(cpus) = &budget.cpus {
+        text.push_str(&format!("AllowedCPUs={cpus}\n"));
+    }
     let limits = [
         ("MemoryMax", budget.memory_max_bytes),
         ("MemorySwapMax", budget.swap_max_bytes),
@@ -130,7 +167,7 @@ pub fn kubelet_extra_args(
     role: ClusterRole,
     job: u32,
     budget: &ClusterBudget,
-    host: HostFacts,
+    host: &HostFacts,
 ) -> Vec<String> {
     if role == ClusterRole::Controller {
         return Vec::new();
@@ -147,11 +184,13 @@ pub fn kubelet_extra_args(
     args
 }
 
-fn system_reserved(role: ClusterRole, budget: &ClusterBudget, host: HostFacts) -> Vec<String> {
+fn system_reserved(role: ClusterRole, budget: &ClusterBudget, host: &HostFacts) -> Vec<String> {
     let mut reserved = Vec::new();
-    let cpus = i64::from(host.cpus) - i64::from(budget.cpu_count);
-    if cpus > 0 {
-        reserved.push(format!("cpu={cpus}"));
+    if let Some(count) = budget.cpu_count {
+        let cpus = i64::from(host.cpus) - i64::from(count);
+        if cpus > 0 {
+            reserved.push(format!("cpu={cpus}"));
+        }
     }
     let host_mem = i128::from(host.mem_total_bytes);
     let allocated = budget
@@ -162,7 +201,9 @@ fn system_reserved(role: ClusterRole, budget: &ClusterBudget, host: HostFacts) -
     } else {
         0
     };
-    let memory = host_mem - allocated - KUBELET_EVICTION_MARGIN_BYTES + control_plane;
+    // Never more than the host has, whatever the job's own limit is.
+    let memory =
+        (host_mem - allocated - KUBELET_EVICTION_MARGIN_BYTES + control_plane).min(host_mem);
     if memory > 0 {
         reserved.push(format!("memory={}Ki", memory / 1024));
     }
@@ -202,10 +243,16 @@ impl HostFacts {
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
             .context("read the online CPU list")?;
         let meminfo = std::fs::read_to_string("/proc/meminfo").context("read /proc/meminfo")?;
+        let root = std::path::Path::new(crate::executor::CGROUP_ROOT).join("cpuset.cpus.effective");
+        let spur_root_cpus = std::fs::read_to_string(root)
+            .ok()
+            .map(|list| list.trim().to_string())
+            .filter(|list| !list.is_empty());
         Ok(Self {
             cpus: count_cpus(&online)?,
             mem_total_bytes: parse_mem_total_bytes(&meminfo)
                 .context("MemTotal missing from /proc/meminfo")?,
+            spur_root_cpus,
         })
     }
 }
@@ -214,9 +261,9 @@ impl HostFacts {
 mod tests {
     use super::*;
 
-    fn budget(cpus: &str, count: u32, mem: Option<u64>) -> ClusterBudget {
+    fn budget(cpus: Option<&str>, count: Option<u32>, mem: Option<u64>) -> ClusterBudget {
         ClusterBudget {
-            cpus: cpus.to_string(),
+            cpus: cpus.map(String::from),
             cpu_count: count,
             memory_max_bytes: mem,
             swap_max_bytes: None,
@@ -224,7 +271,24 @@ mod tests {
         }
     }
 
+    fn host(cpus: u32) -> HostFacts {
+        HostFacts {
+            cpus,
+            mem_total_bytes: 8 * GIB,
+            spur_root_cpus: Some("0-3".to_string()),
+        }
+    }
+
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn job(ids: &[u32], memory_mb: u64, ceiling_mb: u64) -> JobAllocation {
+        JobAllocation {
+            cpus: ids.len() as u32,
+            memory_mb,
+            memory_ceiling_mb: ceiling_mb,
+            cpu_ids: ids.to_vec(),
+        }
+    }
 
     #[test]
     fn a_cpu_list_with_ranges_is_counted() {
@@ -236,49 +300,101 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_reads_ranges_max_and_limits() {
-        let b =
-            ClusterBudget::parse("0-3,8\n", Some("8326742016\n"), Some("0"), Some("4096")).unwrap();
+    fn the_budget_is_the_cgroups_own_limits_for_the_recorded_job() {
+        let b = ClusterBudget::from_allocation(
+            &CgroupConfig::default(),
+            &job(&[0, 1], 3072, 0),
+            Some("0-3"),
+        );
         assert_eq!(
             b,
             ClusterBudget {
-                cpus: "0-3,8".into(),
-                cpu_count: 5,
-                memory_max_bytes: Some(8326742016),
-                swap_max_bytes: Some(0),
-                pids_max: Some(4096),
+                cpus: Some("0,1".into()),
+                cpu_count: Some(2),
+                memory_max_bytes: Some(3 * GIB),
+                swap_max_bytes: None,
+                pids_max: Some(1024),
             }
         );
-        let open = ClusterBudget::parse("0", Some("max"), Some("max"), Some("max")).unwrap();
-        assert_eq!(open.memory_max_bytes, None);
-        assert_eq!(open.swap_max_bytes, None);
-        assert_eq!(open.pids_max, None);
-        let absent = ClusterBudget::parse("0", None, None, None).unwrap();
-        assert_eq!(absent.memory_max_bytes, None);
     }
 
     #[test]
-    fn an_empty_cpuset_is_an_error() {
-        assert!(ClusterBudget::parse("", Some("max"), None, None).is_err());
-        assert!(ClusterBudget::parse("\n", Some("max"), None, None).is_err());
+    fn a_job_with_no_memory_budget_gets_the_nodes_ceiling() {
+        let b = ClusterBudget::from_allocation(
+            &CgroupConfig::default(),
+            &job(&[0, 1, 2, 3], 0, 7941),
+            Some("0-3"),
+        );
+        assert_eq!(b.memory_max_bytes, Some(7941 * 1024 * 1024));
+        assert_eq!(b.pids_max, Some(1024));
+        let unbounded =
+            ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[0], 0, 0), Some("0-3"));
+        assert_eq!(unbounded.memory_max_bytes, None);
     }
 
     #[test]
-    fn the_budget_is_read_from_a_job_cgroup_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("cpuset.cpus"), "0-1\n").unwrap();
-        std::fs::write(dir.path().join("memory.max"), "3221225472\n").unwrap();
-        std::fs::write(dir.path().join("pids.max"), "max\n").unwrap();
-        let b = ClusterBudget::read(dir.path()).unwrap();
-        assert_eq!(b.cpus, "0-1");
+    fn swap_follows_the_cgroup_configuration() {
+        let cgroup = CgroupConfig {
+            constrain_swap: true,
+            ..CgroupConfig::default()
+        };
+        let b = ClusterBudget::from_allocation(&cgroup, &job(&[0], 1024, 0), Some("0-3"));
+        assert_eq!(b.swap_max_bytes, Some(0));
+    }
+
+    #[test]
+    fn ids_the_spur_root_does_not_hold_are_dropped() {
+        let b = ClusterBudget::from_allocation(
+            &CgroupConfig::default(),
+            &job(&[0, 1, 9], 1024, 0),
+            Some("0-3"),
+        );
+        assert_eq!(b.cpus.as_deref(), Some("0,1"));
+        assert_eq!(b.cpu_count, Some(2));
+        let all_outside = ClusterBudget::from_allocation(
+            &CgroupConfig::default(),
+            &job(&[9], 1024, 0),
+            Some("0-3\n"),
+        );
+        assert_eq!(all_outside.cpus.as_deref(), Some("0-3"));
+        assert_eq!(all_outside.cpu_count, Some(4));
+    }
+
+    #[test]
+    fn unpinned_cores_use_the_spur_roots_effective_set() {
+        let cgroup = CgroupConfig {
+            constrain_cores: false,
+            ..CgroupConfig::default()
+        };
+        let b = ClusterBudget::from_allocation(&cgroup, &job(&[0, 1], 1024, 0), Some("2-3"));
+        assert_eq!(b.cpus.as_deref(), Some("2-3"));
+        assert_eq!(b.cpu_count, Some(2));
+        let none = ClusterBudget::from_allocation(&cgroup, &job(&[], 1024, 0), None);
+        assert_eq!(none.cpus, None);
+        assert_eq!(none.cpu_count, None);
+        assert_eq!(none.memory_max_bytes, Some(GIB));
+    }
+
+    #[test]
+    fn a_missing_spur_root_keeps_the_recorded_ids() {
+        let b =
+            ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[4, 5], 1024, 0), None);
+        assert_eq!(b.cpus.as_deref(), Some("4,5"));
+        let no_ids =
+            ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[], 1024, 0), None);
+        assert_eq!(no_ids.cpus, None);
+    }
+
+    #[test]
+    fn disabled_cgroups_omit_the_cpu_set_but_keep_the_memory_bound() {
+        let cgroup = CgroupConfig {
+            enabled: false,
+            ..CgroupConfig::default()
+        };
+        let b = ClusterBudget::from_allocation(&cgroup, &job(&[0, 1], 3072, 0), Some("0-3"));
+        assert_eq!(b.cpus, None);
+        assert_eq!(b.cpu_count, None);
         assert_eq!(b.memory_max_bytes, Some(3 * GIB));
-        assert_eq!(b.swap_max_bytes, None);
-        assert_eq!(b.pids_max, None);
-
-        std::fs::write(dir.path().join("cpuset.cpus"), "\n").unwrap();
-        assert!(ClusterBudget::read(dir.path()).is_err());
-        std::fs::remove_file(dir.path().join("cpuset.cpus")).unwrap();
-        assert!(ClusterBudget::read(dir.path()).is_err());
     }
 
     #[test]
@@ -288,11 +404,13 @@ mod tests {
         assert_eq!(slice_job("spurk8s_x.slice"), None);
         assert_eq!(slice_job("spurk8s_7.service"), None);
         assert_eq!(slice_job("other_7.slice"), None);
+        assert_eq!(slice_job("spurk8s_007.slice"), None);
+        assert_eq!(slice_job("spurk8s_+7.slice"), None);
     }
 
     #[test]
     fn the_slice_text_mirrors_the_budget_and_never_sets_memory_high() {
-        let mut b = budget("0-1", 2, Some(3 * GIB));
+        let mut b = budget(Some("0-1"), Some(2), Some(3 * GIB));
         b.swap_max_bytes = Some(0);
         b.pids_max = Some(4096);
         let text = render_slice(7, &b);
@@ -308,22 +426,18 @@ mod tests {
              TasksMax=4096\n"
         );
         assert!(!text.contains("MemoryHigh"));
-        let open = render_slice(7, &budget("2,4", 2, None));
+        let open = render_slice(7, &budget(None, None, None));
         assert!(!open.contains("MemoryMax") && !open.contains("MemoryHigh"));
-        assert!(open.contains("AllowedCPUs=2,4\n"));
+        assert!(!open.contains("AllowedCPUs"));
     }
 
     #[test]
     fn a_worker_reserves_what_the_allocation_leaves_of_the_host() {
-        let host = HostFacts {
-            cpus: 4,
-            mem_total_bytes: 8 * GIB,
-        };
         let args = kubelet_extra_args(
             ClusterRole::Worker,
             7,
-            &budget("0-1", 2, Some(3 * GIB)),
-            host,
+            &budget(Some("0-1"), Some(2), Some(3 * GIB)),
+            &host(4),
         );
         assert_eq!(
             args,
@@ -338,15 +452,11 @@ mod tests {
 
     #[test]
     fn a_single_node_cluster_adds_the_control_plane_reserve() {
-        let host = HostFacts {
-            cpus: 4,
-            mem_total_bytes: 8 * GIB,
-        };
         let args = kubelet_extra_args(
             ClusterRole::Single,
             7,
-            &budget("0-1", 2, Some(3 * GIB)),
-            host,
+            &budget(Some("0-1"), Some(2), Some(3 * GIB)),
+            &host(4),
         );
         assert_eq!(
             args.last().map(String::as_str),
@@ -356,28 +466,61 @@ mod tests {
 
     #[test]
     fn a_zero_reserve_component_is_omitted() {
-        let host = HostFacts {
-            cpus: 2,
-            mem_total_bytes: 8 * GIB,
-        };
-        let worker = kubelet_extra_args(ClusterRole::Worker, 7, &budget("0-1", 2, None), host);
+        let worker = kubelet_extra_args(
+            ClusterRole::Worker,
+            7,
+            &budget(Some("0-1"), Some(2), None),
+            &host(2),
+        );
         assert_eq!(worker.len(), 3, "no --system-reserved: {worker:?}");
-        let single = kubelet_extra_args(ClusterRole::Single, 7, &budget("0-1", 2, None), host);
+        let single = kubelet_extra_args(
+            ClusterRole::Single,
+            7,
+            &budget(Some("0-1"), Some(2), None),
+            &host(2),
+        );
         assert_eq!(
             single.last().map(String::as_str),
             Some("--system-reserved=memory=946176Ki")
         );
+        let no_cpu_bound = kubelet_extra_args(
+            ClusterRole::Worker,
+            7,
+            &budget(None, None, Some(3 * GIB)),
+            &host(4),
+        );
+        assert_eq!(
+            no_cpu_bound.last().map(String::as_str),
+            Some("--system-reserved=memory=5140480Ki")
+        );
+    }
+
+    #[test]
+    fn the_memory_reserve_never_exceeds_the_host() {
+        let tiny = kubelet_extra_args(
+            ClusterRole::Single,
+            7,
+            &budget(None, None, Some(1024 * 1024)),
+            &host(4),
+        );
+        let reserve: u64 = tiny
+            .last()
+            .and_then(|a| a.strip_prefix("--system-reserved=memory="))
+            .and_then(|a| a.strip_suffix("Ki"))
+            .and_then(|a| a.parse().ok())
+            .unwrap();
+        assert!(reserve * 1024 <= 8 * GIB);
     }
 
     #[test]
     fn a_controller_gets_no_kubelet_arguments() {
-        let host = HostFacts {
-            cpus: 4,
-            mem_total_bytes: 8 * GIB,
-        };
-        assert!(
-            kubelet_extra_args(ClusterRole::Controller, 7, &budget("0", 1, None), host).is_empty()
-        );
+        assert!(kubelet_extra_args(
+            ClusterRole::Controller,
+            7,
+            &budget(Some("0"), Some(1), None),
+            &host(4)
+        )
+        .is_empty());
     }
 
     #[test]
