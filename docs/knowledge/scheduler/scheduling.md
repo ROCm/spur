@@ -93,7 +93,8 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   job whose shortfall reclaim closes never reaches `try_preempt`.
 - Freed nodes are cooled down for the kill wait so the reclaimer does not land on a node whose
   previous occupant still holds GPU memory. `reclaim_in_flight` stops a second victim being taken
-  for a shortfall already closed.
+  for a shortfall already closed, and holds the evicted victims out of the pass until it settles:
+  a requeued victim that sorts ahead of its reclaimer would otherwise retake the freed capacity.
 
 ### Victim selection
 
