@@ -13,6 +13,9 @@ them with explicit `cargo:rerun-if-changed`.
 - Proto compat covers mixed-version CLI, agent, and controller during rolling
   upgrades. WAL/snapshot replay is a separate serde concern on spur-core types;
   a proto-safe change can still break it.
+- `JobSpec.k8s` (`K8sClusterSpec`), `JobInfo.k8s` (`K8sClusterInfo`) and `GetJobsRequest.k8s_only` carry the
+  Kubernetes-cluster job request. An empty `distro` means `k0s` and `control_plane` 0 means 1; `spurctld`'s
+  `proto_to_job_spec` applies both and rejects other distros.
 
 ## Capability negotiation
 

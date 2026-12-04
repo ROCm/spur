@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use tracing::{info, warn};
 
-use spur_core::k0s::{K0sClusterState, K0sPhase, K0sRole};
+use spur_core::job::JobId;
+use spur_core::k0s::{K0sClusterState, K0sPhase, K0sRole, K8sJobCluster};
 use spur_net::address::AddressPool;
 use spur_net::mesh::{MeshMembership, MeshNode};
 use spur_proto::proto::slurm_agent_client::SlurmAgentClient;
@@ -70,36 +71,56 @@ impl ClusterNetworking {
     }
 }
 
+/// Which k0s cluster a reconcile step acts on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ClusterKey {
+    Legacy,
+    Job(JobId),
+}
+
+impl ClusterKey {
+    /// The value of `Node.k0s_cluster_job` for a node that belongs to this cluster.
+    pub fn owner_job(self) -> Option<JobId> {
+        match self {
+            ClusterKey::Legacy => None,
+            ClusterKey::Job(id) => Some(id),
+        }
+    }
+}
+
+/// A k0s cluster and its persisted state as of one reconcile tick.
+#[derive(Clone)]
+pub struct ClusterView {
+    pub key: ClusterKey,
+    pub state: K0sClusterState,
+}
+
+/// Leader-local state of one cluster. A leader flip or restart resets it, so the provisioning
+/// timeout re-arms on the new leader rather than tripping instantly off a persisted start time.
+#[derive(Default)]
+struct ClusterRuntime {
+    provisioning_since: Option<Instant>,
+    starts: StartTracker,
+    drift: DriftTracker,
+    correction: Correction,
+}
+
 /// Leader-gated k0s reconcile loop. Spawned from `main.rs` when `[cluster].enabled`; it still
 /// re-checks leadership every tick because leadership can flip at any time.
 pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: ClusterNetworking) {
     info!(mesh = %net.mesh_cidr, pod = %net.pod_cidr, "k0s cluster reconcile loop started");
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     let mut last_mesh: Vec<MeshNode> = Vec::new();
-    let mut starts = StartTracker::default();
-    // Leader-local provisioning clock: a leader-flip or restart resets it, so the timeout re-arms
-    // on the new leader rather than tripping instantly off a persisted start time.
-    let mut provisioning_since: Option<Instant> = None;
-    let mut drift = DriftTracker::default();
-    let mut correction = Correction::default();
+    let mut runtimes: HashMap<ClusterKey, ClusterRuntime> = HashMap::new();
     loop {
         interval.tick().await;
         if !raft.is_leader() {
             last_mesh.clear(); // forget on leadership loss so a new term re-logs the membership
-            provisioning_since = None;
-            starts = StartTracker::default();
-            drift = DriftTracker::default();
-            correction = Correction::default();
+            runtimes.clear();
             continue; // only the leader reconciles
         }
-        let state = cluster.k0s_state();
-
-        let timed_out = update_provisioning_clock(
-            state.phase,
-            &mut provisioning_since,
-            Instant::now(),
-            net.provisioning_timeout,
-        );
+        let views = cluster.k8s_cluster_views();
+        let now = Instant::now();
 
         // Mesh: derive the authoritative full-mesh membership (pubkey + mesh IP + pod /24) from
         // live inventory and push it to every meshed node's agent (ApplyMesh) so a native-routing
@@ -141,18 +162,143 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
         }
         last_mesh = mesh.nodes.clone();
 
-        let started = Instant::now();
-        let errored = reconcile_phase(&cluster, &net, &state, &mut starts, timed_out).await;
-        let cluster_name = cluster.config().cluster_name.clone();
-        cluster
-            .k8s_metrics()
-            .observe_reconcile_duration(&cluster_name, started.elapsed().as_secs_f64());
-        if errored {
-            cluster.k8s_metrics().record_reconcile_error(&cluster_name);
+        for view in &views {
+            let runtime = runtimes.entry(view.key).or_default();
+            reconcile_cluster(&cluster, &raft, &net, view, runtime, now).await;
         }
-
-        detect_drift(&cluster, &raft, &mut drift, &mut correction).await;
+        retain_live_clusters(&mut runtimes, &views);
     }
+}
+
+/// One tick for one cluster: reconcile its phase, record the metrics, then check it for drift.
+async fn reconcile_cluster(
+    cluster: &ClusterManager,
+    raft: &RaftHandle,
+    net: &ClusterNetworking,
+    view: &ClusterView,
+    runtime: &mut ClusterRuntime,
+    now: Instant,
+) {
+    let Some(view) = view_for_turn(cluster, view) else {
+        return;
+    };
+    let view = view.as_ref();
+    let timed_out = update_provisioning_clock(
+        view.state.phase,
+        &mut runtime.provisioning_since,
+        now,
+        net.provisioning_timeout,
+    );
+    let started = Instant::now();
+    let errored = reconcile_phase(cluster, net, view, &mut runtime.starts, timed_out).await;
+    let cluster_name = cluster.config().cluster_name.clone();
+    cluster
+        .k8s_metrics()
+        .observe_reconcile_duration(&cluster_name, started.elapsed().as_secs_f64());
+    if errored {
+        cluster.k8s_metrics().record_reconcile_error(&cluster_name);
+    }
+
+    if view.key != ClusterKey::Legacy {
+        return;
+    }
+    detect_drift(
+        cluster,
+        raft,
+        view.key,
+        &mut runtime.drift,
+        &mut runtime.correction,
+    )
+    .await;
+}
+
+/// The view a cluster is reconciled on. A job cluster's turn comes after the legacy cluster's probes,
+/// so its record is re-read: a `Down` written since the tick began must not get another assign and
+/// start pass, and a removed record is skipped (`None`). Legacy keeps the tick-top view.
+fn view_for_turn<'a>(
+    cluster: &ClusterManager,
+    view: &'a ClusterView,
+) -> Option<std::borrow::Cow<'a, ClusterView>> {
+    use std::borrow::Cow;
+    if view.key == ClusterKey::Legacy {
+        return Some(Cow::Borrowed(view));
+    }
+    let state = cluster.k8s_cluster_state(view.key)?;
+    Some(Cow::Owned(ClusterView {
+        key: view.key,
+        state,
+    }))
+}
+
+/// Forget the leader-local state of clusters that no longer exist.
+fn retain_live_clusters(runtimes: &mut HashMap<ClusterKey, ClusterRuntime>, views: &[ClusterView]) {
+    runtimes.retain(|key, _| views.iter().any(|v| v.key == *key));
+}
+
+/// A job cluster this controller has no record of, such as one removed after teardown.
+#[derive(Debug)]
+pub(crate) struct NoSuchCluster(pub JobId);
+
+impl std::fmt::Display for NoSuchCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no such cluster: job {}", self.0)
+    }
+}
+
+impl std::error::Error for NoSuchCluster {}
+
+/// Refuse a write aimed at a node another cluster owns, so a wrong key can never strip or annotate
+/// it. A node with no role belongs to nobody yet.
+fn ensure_node_owned(cluster: &ClusterManager, key: ClusterKey, node: &str) -> anyhow::Result<()> {
+    let Some(existing) = cluster.get_node(node) else {
+        return Ok(());
+    };
+    if existing.k0s_role.is_some() && existing.k0s_cluster_job != key.owner_job() {
+        anyhow::bail!("node {node} belongs to another k0s cluster than {key:?}");
+    }
+    Ok(())
+}
+
+fn write_phase(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    phase: K0sPhase,
+    control_plane_node: Option<String>,
+) -> anyhow::Result<()> {
+    let ClusterKey::Job(job_id) = key else {
+        return cluster.set_k0s_phase(phase, control_plane_node, Vec::new(), Vec::new(), false);
+    };
+    let mut record = cluster
+        .k8s_job_cluster(job_id)
+        .ok_or(NoSuchCluster(job_id))?;
+    record.state.phase = phase;
+    cluster.set_k8s_job_cluster(&record)
+}
+
+fn write_assign_node(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+    role: K0sRole,
+    mesh_ip: &str,
+    pod_cidr: &str,
+) -> anyhow::Result<()> {
+    cluster.assign_node_k0s(node, role, mesh_ip, pod_cidr, key.owner_job())
+}
+
+fn write_clear_node(cluster: &ClusterManager, key: ClusterKey, node: &str) -> anyhow::Result<()> {
+    ensure_node_owned(cluster, key, node)?;
+    cluster.clear_node_k0s(node)
+}
+
+fn write_node_error(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+    error: Option<String>,
+) -> anyhow::Result<()> {
+    ensure_node_owned(cluster, key, node)?;
+    cluster.set_node_k0s_error(node, error)
 }
 
 /// Advance the leader-local provisioning clock and report whether the deadline passed. Arms on the
@@ -182,22 +328,26 @@ fn update_provisioning_clock(
 pub(crate) async fn reconcile_phase(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
-    state: &K0sClusterState,
+    view: &ClusterView,
     starts: &mut StartTracker,
     timed_out: bool,
 ) -> bool {
-    match state.phase {
+    let key = view.key;
+    match view.state.phase {
         K0sPhase::Ready | K0sPhase::Provisioning => {
-            if let Err(e) = provision_assignments(cluster, net, state) {
+            if let Err(e) = provision_assignments(cluster, net, view) {
                 warn!(error = %e, "k0s provisioning assignment failed; will retry next tick");
                 return true;
             }
-            let (errors, active_cp) = converge_provisioning(cluster, net, starts).await;
+            let (errors, active_cp) = converge_provisioning(cluster, net, key, starts).await;
             // converge may have flipped us to Ready this tick; only degrade a still-provisioning
             // cluster that has blown its deadline. Reuse converge's control-plane liveness (no second
             // per-node status sweep).
-            if timed_out && cluster.k0s_state().phase == K0sPhase::Provisioning {
-                degrade_stuck_cluster(cluster, net, &mut starts.join_tokens, &active_cp).await;
+            let still_provisioning = cluster
+                .k8s_cluster_state(key)
+                .is_some_and(|state| state.phase == K0sPhase::Provisioning);
+            if timed_out && still_provisioning {
+                degrade_stuck_cluster(cluster, net, key, &mut starts.join_tokens, &active_cp).await;
             }
             errors > 0
         }
@@ -205,8 +355,16 @@ pub(crate) async fn reconcile_phase(
             // Drop cached join tokens: they were minted against this incarnation's CA, which a
             // rebuild regenerates. Keeping them would hand a worker a stale-CA token on the next
             // `up` (roles are re-assigned before converge runs, so its empty-set clear never fires).
-            *starts = StartTracker::default();
-            stop_all_components(cluster, state.reset_requested).await;
+            let ClusterKey::Job(_) = key else {
+                *starts = StartTracker::default();
+                stop_all_components(cluster, key, view.state.reset_requested).await;
+                return false;
+            };
+            // A start still in flight could land after the stop below and leave k0s running on a
+            // node whose role is gone, so cancel it first; the record outlives the cancel by a tick.
+            let aborted_starts = starts.abort_in_flight_starts();
+            starts.reset_for_down();
+            advance_job_teardown(cluster, key, &mut starts.stops, aborted_starts);
             false
         }
         K0sPhase::Degraded => {
@@ -223,17 +381,29 @@ pub(crate) async fn reconcile_phase(
 pub(crate) fn provision_assignments(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
-    state: &K0sClusterState,
+    view: &ClusterView,
 ) -> anyhow::Result<()> {
-    let mut nodes = cluster.get_nodes();
-    nodes.retain(|n| state.is_member(&n.name));
+    let ClusterView { key, state } = view;
+    if matches!(key, ClusterKey::Job(_))
+        && (state.member_nodes.is_empty() || state.control_plane_nodes.is_empty())
+    {
+        warn!(cluster = ?key, "job cluster lists no member or control-plane nodes; assigning nothing");
+        return Ok(());
+    }
+    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
+    let (mut nodes, foreign) = split_inventory(cluster.get_nodes(), *key, state, &job_members);
     if nodes.is_empty() {
         return Ok(());
     }
     nodes.sort_by(|a, b| a.name.cmp(&b.name)); // deterministic
 
     // Bootstrap control-plane (etcd seed, holder of `.1`). Recorded bootstrap outranks a scanned
-    // role (secondary CPs also carry `Controller`) so `.1` stays put across a 1->3 grow.
+    // role (secondary CPs also carry `Controller`) so `.1` stays put across a 1->3 grow. The
+    // configured control-plane pin names the legacy cluster's node only.
+    let configured = match key {
+        ClusterKey::Legacy => net.control_plane_node.clone(),
+        ClusterKey::Job(_) => None,
+    };
     let bootstrap = state
         .bootstrap()
         .or_else(|| {
@@ -242,7 +412,7 @@ pub(crate) fn provision_assignments(
                 .find(|n| matches!(n.k0s_role, Some(K0sRole::Single | K0sRole::Controller)))
                 .map(|n| n.name.clone())
         })
-        .or_else(|| net.control_plane_node.clone())
+        .or(configured)
         .unwrap_or_else(|| nodes[0].name.clone());
 
     // Control-plane set: the persisted HA set (from `cluster_up`), or just the bootstrap for the
@@ -259,7 +429,9 @@ pub(crate) fn provision_assignments(
     let controller_ip = first_host(&net.mesh_cidr)?;
     let _ = pool.allocate_specific(controller_ip); // reserve .1 (ignore if already reserved)
     let mut assigned_addr: HashMap<Ipv4Addr, String> = HashMap::new();
-    for n in &nodes {
+    let mut foreign_addr: HashSet<Ipv4Addr> = HashSet::new();
+    // Other clusters' nodes seed the pool and ordinals too, so addresses stay unique across clusters.
+    for n in nodes.iter().chain(&foreign) {
         if let Some(ip) = &n.k0s_mesh_ip {
             let parsed: Ipv4Addr = ip
                 .parse()
@@ -270,6 +442,11 @@ pub(crate) fn provision_assignments(
             }
         }
     }
+    foreign_addr.extend(
+        foreign
+            .iter()
+            .filter_map(|n| n.k0s_mesh_ip.as_deref()?.parse::<Ipv4Addr>().ok()),
+    );
 
     // Adopt each node's REAL mesh address: a meshed node advertises its `spur0` IP as `Node.address`,
     // and when it falls within `mesh_cidr` that IS its mesh IP — the single source of truth. Re-deriving
@@ -301,7 +478,7 @@ pub(crate) fn provision_assignments(
             for name in &names {
                 let reason =
                     format!("network mismatch: mesh address {addr} already owned by {owner}");
-                record_node_k0s_error(cluster, name, &reason);
+                record_node_k0s_error(cluster, *key, name, &reason);
                 refused.insert(name.clone());
             }
             continue;
@@ -315,7 +492,7 @@ pub(crate) fn provision_assignments(
                 names.join(", ")
             );
             for name in &names {
-                record_node_k0s_error(cluster, name, &reason);
+                record_node_k0s_error(cluster, *key, name, &reason);
                 refused.insert(name.clone());
             }
             continue;
@@ -328,6 +505,7 @@ pub(crate) fn provision_assignments(
     let pod_base = cidr_base(&net.pod_cidr)?;
     let mut used_ordinals: HashSet<u32> = nodes
         .iter()
+        .chain(&foreign)
         .filter_map(|n| n.k0s_pod_cidr.as_deref())
         .filter_map(|c| pod_ordinal(c, pod_base))
         .collect();
@@ -361,7 +539,7 @@ pub(crate) fn provision_assignments(
         // else the pool.
         let mesh_ip = if let Some(addr) = real_ip.get(&node.name) {
             *addr
-        } else if node.name == bootstrap {
+        } else if node.name == bootstrap && !foreign_addr.contains(&controller_ip) {
             controller_ip
         } else {
             pool.allocate()?
@@ -369,21 +547,79 @@ pub(crate) fn provision_assignments(
         let ordinal = next_free_ordinal(&used_ordinals);
         used_ordinals.insert(ordinal);
         let pod_cidr = carve_pod_cidr(&net.pod_cidr, ordinal)?;
-        cluster.assign_node_k0s(&node.name, role, &mesh_ip.to_string(), &pod_cidr)?;
+        write_assign_node(
+            cluster,
+            *key,
+            &node.name,
+            role,
+            &mesh_ip.to_string(),
+            &pod_cidr,
+        )?;
     }
 
     // Persist the bootstrap choice if not already recorded (legacy single-CP path; `cluster_up`
     // records the full set up front for HA).
-    if state.control_plane_node.as_deref() != Some(bootstrap.as_str()) {
-        cluster.set_k0s_phase(
-            K0sPhase::Provisioning,
-            Some(bootstrap),
-            Vec::new(),
-            Vec::new(),
-            false,
-        )?;
+    if let Some(phase) = bootstrap_record_phase(*key, state, &bootstrap) {
+        write_phase(cluster, *key, phase, Some(bootstrap))?;
     }
     Ok(())
+}
+
+/// The nodes listed by any job cluster. A job cluster owns its listed nodes from the moment it
+/// exists, before any of them carries a role.
+fn job_member_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
+    clusters
+        .iter()
+        .flat_map(|c| c.state.member_nodes.iter().cloned())
+        .collect()
+}
+
+/// The job whose cluster claims `node`, by listing it or by the role it carries. The legacy admin
+/// paths use it to keep a job cluster's nodes out of the legacy cluster.
+pub(crate) fn job_cluster_holding(cluster: &ClusterManager, node: &str) -> Option<JobId> {
+    let listed = cluster.k8s_job_clusters().into_iter().find(|c| {
+        c.state.member_nodes.iter().any(|n| n == node)
+            || c.state.control_plane_nodes.iter().any(|n| n == node)
+    });
+    listed
+        .map(|c| c.job_id)
+        .or_else(|| cluster.get_node(node).and_then(|n| n.k0s_cluster_job))
+}
+
+/// Split the inventory for assigning roles to `key`: the nodes it may assign (its members, with no
+/// other cluster's role) and the roled nodes of other clusters, which only constrain addresses.
+fn split_inventory(
+    all: Vec<spur_core::node::Node>,
+    key: ClusterKey,
+    state: &K0sClusterState,
+    job_members: &HashSet<String>,
+) -> (Vec<spur_core::node::Node>, Vec<spur_core::node::Node>) {
+    let owner = key.owner_job();
+    let (own, other): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|n| n.k0s_role.is_none() || n.k0s_cluster_job == owner);
+    let in_scope = |n: &spur_core::node::Node| match key {
+        ClusterKey::Legacy => state.is_member(&n.name) && !job_members.contains(&n.name),
+        ClusterKey::Job(_) => state.member_nodes.contains(&n.name),
+    };
+    let members = own.into_iter().filter(in_scope).collect();
+    let foreign = other.into_iter().filter(|n| n.k0s_role.is_some()).collect();
+    (members, foreign)
+}
+
+/// The phase to write while recording a bootstrap that is not recorded yet, or `None` when it is.
+/// Only the legacy cluster records one: a job cluster's control-plane set is fixed at creation, and
+/// a job record is only ever advanced to `Ready` or `Degraded` by the loop.
+fn bootstrap_record_phase(
+    key: ClusterKey,
+    state: &K0sClusterState,
+    bootstrap: &str,
+) -> Option<K0sPhase> {
+    match key {
+        ClusterKey::Legacy => (state.control_plane_node.as_deref() != Some(bootstrap))
+            .then_some(K0sPhase::Provisioning),
+        ClusterKey::Job(_) => None,
+    }
 }
 
 /// Resolve the member scope for `spur k8s up` fail-closed: the UNION of a `nodes` hostlist, a
@@ -1187,11 +1423,23 @@ impl Leadership for RaftHandle {
     }
 }
 
-/// The record a stop is re-checked against just before it is sent.
+/// The record a stop is re-checked against just before it is sent. `removing` holds every node the
+/// stop must leave alone: those mid-removal and those a job cluster lists.
 struct StopRecord<'a> {
     node: Option<&'a spur_core::node::Node>,
     state: &'a K0sClusterState,
     removing: &'a HashSet<String>,
+}
+
+/// Nodes a stop must skip: mid-removal ones, plus any a job cluster listed after the probe, whose
+/// k0s belongs to that cluster rather than being a stray.
+fn nodes_to_leave_alone(
+    removing: &HashSet<String>,
+    job_clusters: &[K8sJobCluster],
+) -> HashSet<String> {
+    let mut out = job_member_nodes(job_clusters);
+    out.extend(removing.iter().cloned());
+    out
 }
 
 /// Stop a stray `decide` chose. Free checks run before the quorum round, and budget is spent
@@ -1251,19 +1499,47 @@ fn reset_on_new_term(term: u64, tracker: &mut DriftTracker, correction: &mut Cor
     };
 }
 
+/// The nodes a cluster's drift check looks at: un-roled nodes (possible strays) and its own roled
+/// nodes. A node roled in another cluster is that cluster's to check.
+fn drift_scope(
+    mut nodes: Vec<spur_core::node::Node>,
+    key: ClusterKey,
+) -> Vec<spur_core::node::Node> {
+    nodes.retain(|n| n.k0s_role.is_none() || n.k0s_cluster_job == key.owner_job());
+    nodes
+}
+
+/// [`drift_scope`] minus the nodes a job cluster lists: until a job cluster's k0s is up, its
+/// member looks like a stray worker to the legacy check, which would stop it.
+fn scope_for_drift(
+    nodes: Vec<spur_core::node::Node>,
+    key: ClusterKey,
+    job_members: &HashSet<String>,
+) -> Vec<spur_core::node::Node> {
+    let mut nodes = drift_scope(nodes, key);
+    if key == ClusterKey::Legacy {
+        nodes.retain(|n| !job_members.contains(&n.name));
+    }
+    nodes
+}
+
 /// Probe one slice of the fleet, report drift two successive readings agree on, and stop a
 /// confirmed stray when every guard allows it.
 async fn detect_drift(
     cluster: &ClusterManager,
     raft: &RaftHandle,
+    key: ClusterKey,
     tracker: &mut DriftTracker,
     correction: &mut Correction,
 ) {
     let term = raft.current_term();
     reset_on_new_term(term, tracker, correction);
     let enabled = cluster.config().cluster.k8s_drift_correction;
-    let state = cluster.k0s_state();
-    let nodes = cluster.get_nodes();
+    let Some(state) = cluster.k8s_cluster_state(key) else {
+        return;
+    };
+    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
+    let nodes = scope_for_drift(cluster.get_nodes(), key, &job_members);
     correction.retain_nodes(&nodes);
     let slice = tracker.next_probe(&state, &nodes, &cluster.k0s_removals_in_flight());
     let statuses = fetch_component_statuses(&slice).await;
@@ -1299,8 +1575,13 @@ async fn detect_drift(
             }
             Decision::Stop(node) => {
                 let fresh = cluster.get_node(&node);
-                let fresh_state = cluster.k0s_state();
-                let removing = cluster.k0s_removals_in_flight();
+                let Some(fresh_state) = cluster.k8s_cluster_state(key) else {
+                    continue;
+                };
+                let removing = nodes_to_leave_alone(
+                    &cluster.k0s_removals_in_flight(),
+                    &cluster.k8s_job_clusters(),
+                );
                 let record = StopRecord {
                     node: fresh.as_ref(),
                     state: &fresh_state,
@@ -1341,9 +1622,9 @@ fn role_str(r: K0sRole) -> String {
 }
 
 /// Per-node status list from persisted (Raft-replicated) k0s state only (no agent round-trip).
-pub fn node_statuses(cluster: &ClusterManager) -> Vec<ClusterNodeStatus> {
+pub fn node_statuses(cluster: &ClusterManager, key: ClusterKey) -> Vec<ClusterNodeStatus> {
     cluster
-        .get_nodes()
+        .k8s_cluster_nodes(key)
         .into_iter()
         .filter_map(|n| {
             let role = n.k0s_role?;
@@ -1446,9 +1727,15 @@ fn node_endpoint(node: &spur_core::node::Node) -> Option<String> {
 /// control-plane node is assigned yet or none is reachable.
 async fn connect_control_plane(
     cluster: &ClusterManager,
+    key: ClusterKey,
 ) -> anyhow::Result<SlurmAgentClient<crate::agent_client::AgentChannel>> {
-    let state = cluster.k0s_state();
-    let mut candidates = state.controllers();
+    let Some(state) = cluster.k8s_cluster_state(key) else {
+        return Err(match key {
+            ClusterKey::Job(id) => NoSuchCluster(id).into(),
+            ClusterKey::Legacy => anyhow::anyhow!("no legacy cluster state"),
+        });
+    };
+    let mut candidates = control_plane_candidates(cluster, key, &state);
     if candidates.is_empty() {
         anyhow::bail!("no control-plane node assigned yet");
     }
@@ -1473,11 +1760,40 @@ async fn connect_control_plane(
     anyhow::bail!("no reachable control-plane agent ({last_err})")
 }
 
+/// The nodes a control-plane dial may try. A job record that names another cluster's node, or a
+/// node without a control-plane role here, must never lead a dial there.
+fn control_plane_candidates(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    state: &K0sClusterState,
+) -> Vec<String> {
+    let mut candidates = state.controllers();
+    if matches!(key, ClusterKey::Job(_)) {
+        let own = control_plane_nodes_of(cluster, key);
+        candidates.retain(|n| own.contains(n));
+    }
+    candidates
+}
+
+/// The nodes that hold a control-plane role in this cluster.
+fn control_plane_nodes_of(cluster: &ClusterManager, key: ClusterKey) -> HashSet<String> {
+    cluster
+        .k8s_cluster_nodes(key)
+        .into_iter()
+        .filter(|n| matches!(n.k0s_role, Some(K0sRole::Controller | K0sRole::Single)))
+        .map(|n| n.name)
+        .collect()
+}
+
 /// Mint a join token of `role` ("worker" | "controller") from a control-plane agent (`k0s token
 /// create --role <role>`). Errors until a control-plane component is up (its k0s API must answer);
 /// the caller retries. A controller token lets a secondary CP join the bootstrap's etcd quorum.
-async fn mint_join_token(cluster: &ClusterManager, role: &str) -> anyhow::Result<String> {
-    let mut client = connect_control_plane(cluster).await?;
+async fn mint_join_token(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    role: &str,
+) -> anyhow::Result<String> {
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
         .create_k0s_join_token(CreateK0sJoinTokenRequest {
             role: role.to_string(),
@@ -1490,8 +1806,11 @@ async fn mint_join_token(cluster: &ClusterManager, role: &str) -> anyhow::Result
 
 /// Fetch the admin kubeconfig from the control-plane node's agent (`k0s kubeconfig admin`), for the
 /// ClusterKubeconfig RPC. Errors if there is no control-plane node yet or it is unreachable.
-pub async fn fetch_admin_kubeconfig(cluster: &ClusterManager) -> anyhow::Result<String> {
-    let mut client = connect_control_plane(cluster).await?;
+pub async fn fetch_admin_kubeconfig(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+) -> anyhow::Result<String> {
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
         .get_kubeconfig(GetKubeconfigRequest::default())
         .await
@@ -1504,11 +1823,12 @@ pub async fn fetch_admin_kubeconfig(cluster: &ClusterManager) -> anyhow::Result<
 /// derived by the caller from the user's account via `spur_core::quota_names`.
 pub async fn fetch_user_kubeconfig(
     cluster: &ClusterManager,
+    key: ClusterKey,
     user: &str,
     namespace: &str,
     service_account: &str,
 ) -> anyhow::Result<String> {
-    let mut client = connect_control_plane(cluster).await?;
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = client
         .get_kubeconfig(GetKubeconfigRequest {
             user: user.to_string(),
@@ -1650,17 +1970,16 @@ fn controller_k0s_config(
 async fn converge_provisioning(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
+    key: ClusterKey,
     starts: &mut StartTracker,
 ) -> (u64, HashSet<String>) {
     let mut errors = 0u64;
-    let phase = cluster.k0s_state().phase;
+    let Some(phase) = cluster.k8s_cluster_state(key).map(|state| state.phase) else {
+        return (errors, HashSet::new());
+    };
     let now = Instant::now();
-    starts.absorb_outcomes(cluster, phase, now);
-    let assigned: Vec<_> = cluster
-        .get_nodes()
-        .into_iter()
-        .filter(|n| n.k0s_role.is_some())
-        .collect();
+    starts.absorb_outcomes(cluster, key, phase, now);
+    let assigned = cluster.k8s_cluster_nodes(key);
     starts
         .backoff
         .retain(|name, _| assigned.iter().any(|n| &n.name == name));
@@ -1668,8 +1987,18 @@ async fn converge_provisioning(
         starts.join_tokens.clear();
         return (errors, HashSet::new());
     }
-    let bootstrap = cluster.k0s_state().bootstrap();
-    let cp_count = cluster.k0s_state().controllers().len();
+    let Some(bootstrap) = cluster
+        .k8s_cluster_state(key)
+        .map(|state| state.bootstrap())
+    else {
+        return (errors, HashSet::new());
+    };
+    let Some(cp_count) = cluster
+        .k8s_cluster_state(key)
+        .map(|state| state.controllers().len())
+    else {
+        return (errors, HashSet::new());
+    };
     let mut bootstrap_active = false;
     // Active control-plane nodes this tick: Ready is gated on their quorum (partial-Ready), not on
     // every worker being up.
@@ -1690,7 +2019,7 @@ async fn converge_provisioning(
             bootstrap_active = true;
             active_cp.insert(node.name.clone());
             starts.on_active(&node.name);
-            clear_node_error(cluster, node);
+            clear_node_error(cluster, key, node);
             continue;
         }
         if !starts.may_start(node, phase, now) {
@@ -1707,7 +2036,7 @@ async fn converge_provisioning(
     // control planes is already active (e.g. the bootstrap died after secondaries joined), the cluster
     // is still usable — flip it Ready before returning rather than pinning it in Provisioning forever.
     if !bootstrap_active {
-        maybe_mark_ready(cluster, &active_cp);
+        maybe_mark_ready(cluster, key, &active_cp);
         return (errors, active_cp);
     }
     // Secondary CPs join the etcd quorum with a `controller` token, then workers with a `worker`
@@ -1725,7 +2054,7 @@ async fn converge_provisioning(
                 active_cp.insert(node.name.clone());
             }
             starts.on_active(&node.name);
-            clear_node_error(cluster, node);
+            clear_node_error(cluster, key, node);
             continue;
         }
         if !starts.may_start(node, phase, now) {
@@ -1753,7 +2082,7 @@ async fn converge_provisioning(
         // races the join. Reuse the cached token on later ticks until the node joins.
         let token = match starts.join_tokens.get(&node.name) {
             Some(cached) => cached.clone(),
-            None => match mint_join_token(cluster, token_role).await {
+            None => match mint_join_token(cluster, key, token_role).await {
                 Ok(token) => {
                     starts.join_tokens.insert(node.name.clone(), token.clone());
                     token
@@ -1776,8 +2105,14 @@ async fn converge_provisioning(
             node_ip,
         );
     }
-    maybe_mark_ready(cluster, &active_cp);
+    maybe_mark_ready(cluster, key, &active_cp);
     (errors, active_cp)
+}
+
+/// Whether a loop write may move a cluster out of `current`. A job cluster's `Down` is final, so
+/// the write would be dropped and a log line about it false.
+fn may_write_phase(key: ClusterKey, current: K0sPhase) -> bool {
+    current != K0sPhase::Down || matches!(key, ClusterKey::Legacy)
 }
 
 /// Flip the cluster to `Ready` on the edge when the control-plane quorum is active (partial-Ready).
@@ -1785,11 +2120,19 @@ async fn converge_provisioning(
 /// reconcile loop also runs while Ready). Only transitions on the edge, so an already-Ready cluster
 /// does not churn a WAL write + log line each tick. Shared by both the bootstrap-down early return
 /// and the end of `converge_provisioning` so the quorum decision lives in one place.
-fn maybe_mark_ready(cluster: &ClusterManager, active_cp: &HashSet<String>) {
-    let cp_set = cluster.k0s_state().controllers();
-    if control_plane_quorum_met(&cp_set, active_cp) && cluster.k0s_state().phase != K0sPhase::Ready
+fn maybe_mark_ready(cluster: &ClusterManager, key: ClusterKey, active_cp: &HashSet<String>) {
+    let Some(cp_set) = cluster
+        .k8s_cluster_state(key)
+        .map(|state| state.controllers())
+    else {
+        return;
+    };
+    if control_plane_quorum_met(&cp_set, active_cp)
+        && cluster.k8s_cluster_state(key).is_some_and(|state| {
+            state.phase != K0sPhase::Ready && may_write_phase(key, state.phase)
+        })
     {
-        match cluster.set_k0s_phase(K0sPhase::Ready, None, Vec::new(), Vec::new(), false) {
+        match write_phase(cluster, key, K0sPhase::Ready, None) {
             Ok(()) => info!(
                 control_planes_active = active_cp.len(),
                 "k0s control-plane quorum reached -> Ready (workers converge in background)"
@@ -1842,11 +2185,11 @@ pub(crate) fn subtract_member_nodes(current: &[String], drop: &[String]) -> Vec<
 
 /// Drop a node's stale degrade reason once it is healthy again, so status reports honestly on retry.
 /// Guarded so a converged cluster does not churn a WAL write per tick.
-fn clear_node_error(cluster: &ClusterManager, node: &spur_core::node::Node) {
+fn clear_node_error(cluster: &ClusterManager, key: ClusterKey, node: &spur_core::node::Node) {
     if node.k0s_last_error.is_none() {
         return;
     }
-    if let Err(e) = cluster.set_node_k0s_error(&node.name, None) {
+    if let Err(e) = write_node_error(cluster, key, &node.name, None) {
         warn!(node = %node.name, error = %e, "failed to clear k0s node error");
     }
 }
@@ -1854,8 +2197,8 @@ fn clear_node_error(cluster: &ClusterManager, node: &spur_core::node::Node) {
 /// Record a node's k0s error reason so it surfaces in `spur k8s status`. A failed WAL write is logged
 /// rather than dropped silently — otherwise the reason for a fail-loud abort would vanish on a Raft
 /// write error, leaving status with no explanation.
-fn record_node_k0s_error(cluster: &ClusterManager, node: &str, reason: &str) {
-    if let Err(e) = cluster.set_node_k0s_error(node, Some(reason.to_string())) {
+fn record_node_k0s_error(cluster: &ClusterManager, key: ClusterKey, node: &str, reason: &str) {
+    if let Err(e) = write_node_error(cluster, key, node, Some(reason.to_string())) {
         warn!(node = %node, error = %e, "failed to record k0s node error");
     }
 }
@@ -1869,6 +2212,7 @@ fn record_node_k0s_error(cluster: &ClusterManager, node: &str, reason: &str) {
 async fn degrade_stuck_cluster(
     cluster: &ClusterManager,
     net: &ClusterNetworking,
+    key: ClusterKey,
     join_tokens: &mut HashMap<String, String>,
     active_cp: &HashSet<String>,
 ) {
@@ -1876,9 +2220,12 @@ async fn degrade_stuck_cluster(
 
     // Partial-Ready: a control-plane quorum means the cluster is usable. Flip Ready (idempotent on
     // the edge) instead of degrading, and leave the stragglers converging.
-    let cp_set = cluster.k0s_state().controllers();
+    let cp_set = cluster
+        .k8s_cluster_state(key)
+        .map(|state| state.controllers())
+        .unwrap_or_default();
     if control_plane_quorum_met(&cp_set, active_cp) {
-        maybe_mark_ready(cluster, active_cp);
+        maybe_mark_ready(cluster, key, active_cp);
         warn!(
             timeout_secs,
             "k0s provisioning past deadline but control-plane quorum holds; \
@@ -1889,24 +2236,27 @@ async fn degrade_stuck_cluster(
 
     // Control-plane quorum is unmet: the cluster genuinely cannot come up. Record why each non-active
     // node blocked convergence, stop its half-started unit (keep the role for a retry), and degrade.
-    for node in cluster.get_nodes() {
-        if node.k0s_role.is_none() {
-            continue;
-        }
+    for node in cluster.k8s_cluster_nodes(key) {
         let state = fetch_component_state(cluster, &node.name).await;
         if state.as_deref() == Some("active") {
-            clear_node_error(cluster, &node);
+            clear_node_error(cluster, key, &node);
             continue;
         }
         let observed = state.as_deref().unwrap_or("unreachable");
         let reason = format!("not active after {timeout_secs}s (component {observed})");
-        if let Err(e) = cluster.set_node_k0s_error(&node.name, Some(reason)) {
+        if let Err(e) = write_node_error(cluster, key, &node.name, Some(reason)) {
             warn!(node = %node.name, error = %e, "failed to record k0s node error");
         }
         spawn_stop_component(cluster, &node.name, false);
     }
     join_tokens.clear();
-    match cluster.set_k0s_phase(K0sPhase::Degraded, None, Vec::new(), Vec::new(), false) {
+    if !cluster
+        .k8s_cluster_state(key)
+        .is_some_and(|state| may_write_phase(key, state.phase))
+    {
+        return;
+    }
+    match write_phase(cluster, key, K0sPhase::Degraded, None) {
         Ok(()) => warn!(
             timeout_secs,
             "k0s provisioning timed out with no control-plane quorum -> Degraded; \
@@ -1927,11 +2277,12 @@ const DRAIN_RPC_SLACK: Duration = Duration::from_secs(30);
 /// hung agent can't stall the serial removal loop.
 pub(crate) async fn drain_via_control_plane(
     cluster: &ClusterManager,
+    key: ClusterKey,
     node: &str,
     timeout_secs: u32,
     force: bool,
 ) -> anyhow::Result<()> {
-    let mut client = connect_control_plane(cluster).await?;
+    let mut client = connect_control_plane(cluster, key).await?;
     let agent_default = 120u32;
     let bound = Duration::from_secs(u64::from(if timeout_secs == 0 {
         agent_default
@@ -1958,8 +2309,12 @@ pub(crate) async fn drain_via_control_plane(
 
 /// Delete a drained+stopped worker's k8s Node object via a control-plane agent. Runs AFTER the
 /// component is stopped so the kubelet can't re-register a fresh (uncordoned) node in the gap.
-async fn delete_node_via_control_plane(cluster: &ClusterManager, node: &str) -> anyhow::Result<()> {
-    let mut client = connect_control_plane(cluster).await?;
+async fn delete_node_via_control_plane(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+) -> anyhow::Result<()> {
+    let mut client = connect_control_plane(cluster, key).await?;
     let resp = tokio::time::timeout(
         AGENT_TIMEOUT,
         client.delete_k8s_node(DeleteK8sNodeRequest {
@@ -1988,9 +2343,13 @@ async fn stop_component_now(
     request_stop(cluster, node, reset)
         .await
         .map_err(|e| match e {
-            StopError::TimedOut => anyhow::anyhow!("stop_cluster_component {node} timed out"),
+            StopError::TimedOut => anyhow::anyhow!(stop_timed_out_reason(node)),
             StopError::Failed(detail) => anyhow::anyhow!(detail),
         })
+}
+
+fn stop_timed_out_reason(node: &str) -> String {
+    format!("stop_cluster_component {node} timed out")
 }
 
 #[derive(Debug)]
@@ -2008,6 +2367,15 @@ async fn request_stop(cluster: &ClusterManager, node: &str, reset: bool) -> Resu
 
 /// One bounded StopClusterComponent, keeping a timeout distinct from a failure.
 async fn send_stop(endpoint: String, node: String, reset: bool) -> Result<(), StopError> {
+    send_stop_within(endpoint, node, reset, AGENT_TIMEOUT).await
+}
+
+async fn send_stop_within(
+    endpoint: String,
+    node: String,
+    reset: bool,
+    bound: Duration,
+) -> Result<(), StopError> {
     let fut = async {
         let mut client = crate::agent_client::connect(endpoint)
             .await
@@ -2017,7 +2385,7 @@ async fn send_stop(endpoint: String, node: String, reset: bool) -> Result<(), St
             .await
             .map_err(|e| format!("stop_cluster_component {node} failed: {e}"))
     };
-    let r = tokio::time::timeout(AGENT_TIMEOUT, fut)
+    let r = tokio::time::timeout(bound, fut)
         .await
         .map_err(|_| StopError::TimedOut)?
         .map_err(StopError::Failed)?
@@ -2036,13 +2404,15 @@ async fn send_stop(endpoint: String, node: String, reset: bool) -> Result<(), St
 /// first (re-adding on failure) so the reconcile loop never re-enrolls a mid-removal node.
 pub(crate) async fn remove_worker(
     cluster: &ClusterManager,
+    key: ClusterKey,
     node: &str,
     drain_timeout_secs: u32,
     force: bool,
 ) -> anyhow::Result<()> {
-    if let Err(e) = drain_via_control_plane(cluster, node, drain_timeout_secs, force).await {
+    ensure_node_owned(cluster, key, node)?;
+    if let Err(e) = drain_via_control_plane(cluster, key, node, drain_timeout_secs, force).await {
         if !force {
-            record_remove_error(cluster, node, &format!("drain failed: {e}"));
+            record_remove_error(cluster, key, node, &format!("drain failed: {e}"));
             return Err(e);
         }
         warn!(node = %node, error = %e, "drain did not complete; proceeding under --force");
@@ -2050,15 +2420,15 @@ pub(crate) async fn remove_worker(
     // Stop+reset before deleting the Node object: a delete while the kubelet still runs lets it
     // re-register an uncordoned node.
     if let Err(e) = stop_component_now(cluster, node, true).await {
-        record_remove_error(cluster, node, &format!("stop/reset failed: {e}"));
+        record_remove_error(cluster, key, node, &format!("stop/reset failed: {e}"));
         return Err(e);
     }
-    if let Err(e) = delete_node_via_control_plane(cluster, node).await {
-        record_remove_error(cluster, node, &format!("node delete failed: {e}"));
+    if let Err(e) = delete_node_via_control_plane(cluster, key, node).await {
+        record_remove_error(cluster, key, node, &format!("node delete failed: {e}"));
         return Err(e);
     }
-    cluster.clear_node_k0s(node).map_err(|e| {
-        record_remove_error(cluster, node, &format!("declassify failed: {e}"));
+    write_clear_node(cluster, key, node).map_err(|e| {
+        record_remove_error(cluster, key, node, &format!("declassify failed: {e}"));
         anyhow::anyhow!("clear k0s role for {node}: {e}")
     })?;
     info!(node = %node, "worker removed from k0s cluster (drained + reset + deleted + declassified)");
@@ -2067,19 +2437,16 @@ pub(crate) async fn remove_worker(
 
 /// Record why a worker removal did not finish, so `spur k8s status` shows the reason instead of the
 /// node silently sitting in a half-removed state. Best-effort — a failed write is only logged.
-fn record_remove_error(cluster: &ClusterManager, node: &str, reason: &str) {
-    if let Err(e) = cluster.set_node_k0s_error(node, Some(reason.to_string())) {
+fn record_remove_error(cluster: &ClusterManager, key: ClusterKey, node: &str, reason: &str) {
+    if let Err(e) = write_node_error(cluster, key, node, Some(reason.to_string())) {
         warn!(node = %node, error = %e, "failed to record k0s remove error");
     }
 }
 
 /// Cluster teardown: keep stopping a node's component while k0s still runs, else
 /// (stopped/failed/unreachable) clear its role so it is never stranded out of scheduling.
-async fn stop_all_components(cluster: &ClusterManager, reset: bool) {
-    for node in cluster.get_nodes() {
-        if node.k0s_role.is_none() {
-            continue;
-        }
+async fn stop_all_components(cluster: &ClusterManager, key: ClusterKey, reset: bool) {
+    for node in cluster.k8s_cluster_nodes(key) {
         let state = fetch_component_state(cluster, &node.name).await;
         let still_running = matches!(
             state.as_deref(),
@@ -2089,9 +2456,186 @@ async fn stop_all_components(cluster: &ClusterManager, reset: bool) {
             spawn_stop_component(cluster, &node.name, reset);
             continue;
         }
-        if let Err(e) = cluster.clear_node_k0s(&node.name) {
+        if let Err(e) = write_clear_node(cluster, key, &node.name) {
             warn!(node = %node.name, error = %e, "failed to clear k0s role after teardown");
         }
+    }
+}
+
+/// A reset unmounts and deletes cluster data, so a job cluster's stop gets far longer than a status
+/// probe; cutting it short cancels the agent's handler and the reset would restart every tick.
+const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// One tick of a `Down` job cluster. Unlike the legacy teardown, a node is freed only once its agent
+/// confirmed the stop: a node that may still run k0s must not take a Spur job, so a failed stop
+/// keeps the role and is retried. Stops run as tasks, so the tick never waits on an agent.
+fn advance_job_teardown(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    stops: &mut StopTracker,
+    aborted_starts: usize,
+) {
+    advance_job_teardown_with(
+        cluster,
+        key,
+        stops,
+        aborted_starts,
+        &|node| write_clear_node(cluster, key, node),
+        &|endpoint, node, reset| {
+            Box::pin(send_stop_within(endpoint, node, reset, JOB_STOP_TIMEOUT))
+        },
+    );
+}
+
+type StopFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StopError>> + Send>>;
+
+/// `advance_job_teardown` with the role-clear write and the stop RPC injectable. A confirmed stop
+/// is remembered in `StopTracker::confirmed`; while the node holds the role only the clear is
+/// retried, so a failed clear cannot cause a second reset on a node that may become schedulable.
+fn advance_job_teardown_with(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    stops: &mut StopTracker,
+    aborted_starts: usize,
+    clear: &dyn Fn(&str) -> anyhow::Result<()>,
+    send: &dyn Fn(String, String, bool) -> StopFuture,
+) {
+    let reset = cluster
+        .k8s_cluster_state(key)
+        .is_some_and(|state| state.reset_requested);
+    for node in cluster.k8s_cluster_nodes(key) {
+        if stops.confirmed.contains(&node.name) {
+            clear_after_confirmed_stop(&node.name, clear);
+        }
+    }
+    let outcomes = stops.take_outcomes();
+    stops.confirmed.extend(
+        outcomes
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(node, _)| node.clone()),
+    );
+    apply_stop_results_with(cluster, key, outcomes, clear);
+
+    let nodes = cluster.k8s_cluster_nodes(key);
+    stops
+        .confirmed
+        .retain(|name| nodes.iter().any(|n| &n.name == name));
+    let mut unreachable = Vec::new();
+    for node in &nodes {
+        if stops.in_flight.contains(&node.name) || stops.confirmed.contains(&node.name) {
+            continue;
+        }
+        let Some(endpoint) = node_endpoint(node) else {
+            let reason = StopError::Failed(format!("{} has no agent address", node.name));
+            unreachable.push((node.name.clone(), Err(reason)));
+            continue;
+        };
+        let name = node.name.clone();
+        spawn_tracked_stop(stops, &node.name, send(endpoint, name, reset));
+    }
+    apply_stop_results_with(cluster, key, unreachable, clear);
+    if aborted_starts == 0 && stops.in_flight.is_empty() {
+        remove_drained_job_cluster(cluster, key);
+    }
+}
+
+fn clear_after_confirmed_stop(node: &str, clear: &dyn Fn(&str) -> anyhow::Result<()>) {
+    if let Err(e) = clear(node) {
+        warn!(node = %node, error = %e, "failed to clear k0s role after a confirmed stop");
+    }
+}
+
+/// Run a stop as a task whose outcome always reaches the tracker: a panicked or cancelled task is
+/// reported as a failure, or the node would stay in flight and never be retried.
+fn spawn_tracked_stop<F>(
+    stops: &mut StopTracker,
+    node: &str,
+    stop: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = Result<(), StopError>> + Send + 'static,
+{
+    stops.in_flight.insert(node.to_string());
+    let outcomes = stops.outcomes.clone();
+    let node = node.to_string();
+    let task = tokio::spawn(stop);
+    tokio::spawn(async move {
+        let result = task
+            .await
+            .unwrap_or_else(|e| Err(StopError::Failed(format!("stop task for {node} died: {e}"))));
+        outcomes.lock().push((node, result));
+    })
+}
+
+/// What a job cluster's teardown does with each node once its stop was attempted.
+#[derive(Debug, PartialEq)]
+struct StopSettlement {
+    /// Nodes whose stop was confirmed, and so may be freed.
+    cleared: Vec<String>,
+    /// Nodes that keep their role, with the reason to record.
+    failed: Vec<(String, String)>,
+}
+
+/// Free a node only on a confirmed stop; a timeout or error leaves it reserved.
+fn settle_stops(results: Vec<(String, Result<(), StopError>)>) -> StopSettlement {
+    let mut settled = StopSettlement {
+        cleared: Vec::new(),
+        failed: Vec::new(),
+    };
+    for (node, result) in results {
+        match result {
+            Ok(()) => settled.cleared.push(node),
+            Err(StopError::TimedOut) => {
+                let reason = stop_timed_out_reason(&node);
+                settled.failed.push((node, reason));
+            }
+            Err(StopError::Failed(detail)) => settled.failed.push((node, detail)),
+        }
+    }
+    settled
+}
+
+#[cfg(test)]
+fn apply_stop_results(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    results: Vec<(String, Result<(), StopError>)>,
+) {
+    apply_stop_results_with(cluster, key, results, &|node| {
+        write_clear_node(cluster, key, node)
+    });
+}
+
+fn apply_stop_results_with(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    results: Vec<(String, Result<(), StopError>)>,
+    clear: &dyn Fn(&str) -> anyhow::Result<()>,
+) {
+    let settled = settle_stops(results);
+    for node in &settled.cleared {
+        clear_after_confirmed_stop(node, clear);
+    }
+    for (node, reason) in &settled.failed {
+        warn!(node = %node, reason = %reason, "k0s stop not confirmed; node keeps its role");
+        set_reason_if_changed(cluster, key, node, reason);
+    }
+}
+
+/// Drop a torn-down job cluster's record once none of its nodes still holds a role. A legacy
+/// cluster has no record to drop.
+fn remove_drained_job_cluster(cluster: &ClusterManager, key: ClusterKey) {
+    let ClusterKey::Job(job_id) = key else {
+        return;
+    };
+    if !cluster.k8s_cluster_nodes(key).is_empty() {
+        return;
+    }
+    match cluster.remove_k8s_job_cluster(job_id) {
+        Ok(()) => info!(job_id, "job cluster torn down and removed"),
+        Err(e) => warn!(job_id, error = %e, "failed to remove torn-down job cluster"),
     }
 }
 
@@ -2125,8 +2669,45 @@ pub(crate) struct StartTracker {
     /// tick) while it joins — re-minting churns k0s server tokens and races the join.
     pub(crate) join_tokens: HashMap<String, String>,
     in_flight: HashMap<String, Instant>,
+    /// Lets a job cluster's teardown cancel a start before it stops the node.
+    handles: HashMap<String, tokio::task::AbortHandle>,
     outcomes: Arc<parking_lot::Mutex<Vec<(String, StartOutcome)>>>,
     backoff: HashMap<String, StartBackoff>,
+    /// A job cluster's teardown stops. Kept here because the loop hands a cluster's reconcile only
+    /// this tracker; a `Down` tick resets everything else but not the stops.
+    stops: StopTracker,
+}
+
+type StopResult = (String, Result<(), StopError>);
+
+/// Stops a job cluster's teardown has sent. Like starts, they run as tasks so a slow reset never
+/// holds up the tick, and their results are read back on a later tick.
+#[derive(Debug, Default)]
+pub(crate) struct StopTracker {
+    in_flight: HashSet<String>,
+    /// Nodes whose stop succeeded and that still hold the role; they are never stopped again.
+    confirmed: HashSet<String>,
+    outcomes: Arc<parking_lot::Mutex<Vec<StopResult>>>,
+}
+
+impl StopTracker {
+    fn take_outcomes(&mut self) -> Vec<StopResult> {
+        let outcomes = std::mem::take(&mut *self.outcomes.lock());
+        for (node, _) in &outcomes {
+            self.in_flight.remove(node);
+        }
+        outcomes
+    }
+
+    #[cfg(test)]
+    fn mark_in_flight(&mut self, node: &str) {
+        self.in_flight.insert(node.to_string());
+    }
+
+    #[cfg(test)]
+    fn push_outcome(&self, node: &str, outcome: Result<(), StopError>) {
+        self.outcomes.lock().push((node.to_string(), outcome));
+    }
 }
 
 impl StartTracker {
@@ -2135,19 +2716,48 @@ impl StartTracker {
     pub(crate) fn absorb_outcomes(
         &mut self,
         cluster: &ClusterManager,
+        key: ClusterKey,
         phase: K0sPhase,
         now: Instant,
     ) {
         let outcomes = std::mem::take(&mut *self.outcomes.lock());
         for (node, outcome) in outcomes {
             self.in_flight.remove(&node);
+            self.handles.remove(&node);
             let reason = match outcome {
                 StartOutcome::Started => continue,
                 StartOutcome::Failed(detail) => format!("start failed: {detail}"),
                 StartOutcome::TimedOut => "start timed out".to_string(),
             };
-            self.record_failure(cluster, &node, &reason, phase, now);
+            self.record_failure(cluster, key, &node, &reason, phase, now);
         }
+    }
+
+    fn track_start(&mut self, node: &str, handle: tokio::task::AbortHandle) {
+        self.in_flight.insert(node.to_string(), Instant::now());
+        self.handles.insert(node.to_string(), handle);
+    }
+
+    /// Cancel every start still in flight and forget it, returning how many there were. A start that
+    /// already reached its agent cannot be recalled, so the caller must stop the node afterwards.
+    fn abort_in_flight_starts(&mut self) -> usize {
+        for handle in self.handles.values() {
+            handle.abort();
+        }
+        self.handles.clear();
+        let aborted = self.in_flight.len();
+        self.in_flight.clear();
+        aborted
+    }
+
+    /// The `Down` reset of a job cluster: drop cached join tokens and start bookkeeping, keep the
+    /// teardown's stops.
+    fn reset_for_down(&mut self) {
+        let stops = std::mem::take(&mut self.stops);
+        *self = StartTracker {
+            stops,
+            ..Default::default()
+        };
     }
 
     /// A unit systemd gave up on is a failed start even though the agent answered `started`.
@@ -2170,13 +2780,14 @@ impl StartTracker {
     fn record_failure(
         &mut self,
         cluster: &ClusterManager,
+        key: ClusterKey,
         node: &str,
         reason: &str,
         phase: K0sPhase,
         now: Instant,
     ) {
         self.join_tokens.remove(node);
-        if set_reason_if_changed(cluster, node, reason) {
+        if set_reason_if_changed(cluster, key, node, reason) {
             cluster
                 .k8s_metrics()
                 .record_start_failure(&cluster.config().cluster_name);
@@ -2245,6 +2856,7 @@ impl StartTracker {
                 return false;
             }
             self.in_flight.remove(&node.name);
+            self.handles.remove(&node.name);
         }
         if phase != K0sPhase::Ready {
             return true;
@@ -2265,12 +2877,17 @@ impl StartTracker {
 
 /// Writes only on a change, so a node that keeps failing the same way costs one Raft write
 /// rather than one per tick.
-pub(crate) fn set_reason_if_changed(cluster: &ClusterManager, node: &str, reason: &str) -> bool {
+pub(crate) fn set_reason_if_changed(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+    node: &str,
+    reason: &str,
+) -> bool {
     let current = cluster.get_node(node).and_then(|n| n.k0s_last_error);
     if current.as_deref() == Some(reason) {
         return false;
     }
-    record_node_k0s_error(cluster, node, reason);
+    record_node_k0s_error(cluster, key, node, reason);
     true
 }
 
@@ -2300,11 +2917,11 @@ pub(crate) fn spawn_start_component(
         warn!(node = %node, "no agent address; cannot start k0s component");
         return;
     };
-    starts.in_flight.insert(node.to_string(), Instant::now());
     let outcomes = starts.outcomes.clone();
+    let task_node = node.to_string();
     let node = node.to_string();
     let role = role_str(role);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let fut = async {
             let mut client = crate::agent_client::connect(endpoint)
                 .await
@@ -2331,6 +2948,7 @@ pub(crate) fn spawn_start_component(
         }
         outcomes.lock().push((node, outcome));
     });
+    starts.track_start(&task_node, task.abort_handle());
 }
 
 /// Fire-and-forget StopClusterComponent to a node's agent.
@@ -2417,9 +3035,12 @@ fn spawn_apply_mesh(cluster: &ClusterManager, node: &str, mesh: &MeshMembership)
 }
 
 /// Per-node status with LIVE component_state fetched from each agent (for the ClusterStatus RPC).
-pub async fn live_node_statuses(cluster: &ClusterManager) -> Vec<ClusterNodeStatus> {
+pub async fn live_node_statuses(
+    cluster: &ClusterManager,
+    key: ClusterKey,
+) -> Vec<ClusterNodeStatus> {
     let mut out = Vec::new();
-    for n in cluster.get_nodes() {
+    for n in cluster.k8s_cluster_nodes(key) {
         let Some(role) = n.k0s_role else { continue };
         // Report the agent's real (state, enabled) — not a hard-coded enabled=true.
         let live = fetch_component_status(cluster, &n.name)
@@ -2440,8 +3061,37 @@ pub async fn live_node_statuses(cluster: &ClusterManager) -> Vec<ClusterNodeStat
 }
 
 #[cfg(test)]
+mod job_cluster_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_state_is_dropped_for_clusters_that_no_longer_exist() {
+        let mut runtimes: HashMap<ClusterKey, ClusterRuntime> = HashMap::new();
+        runtimes.insert(ClusterKey::Legacy, ClusterRuntime::default());
+        runtimes.insert(ClusterKey::Job(7), ClusterRuntime::default());
+        runtimes.insert(ClusterKey::Job(8), ClusterRuntime::default());
+        let views = vec![
+            ClusterView {
+                key: ClusterKey::Legacy,
+                state: K0sClusterState::default(),
+            },
+            ClusterView {
+                key: ClusterKey::Job(8),
+                state: K0sClusterState::default(),
+            },
+        ];
+
+        retain_live_clusters(&mut runtimes, &views);
+
+        let kept: HashSet<ClusterKey> = runtimes.keys().copied().collect();
+        assert_eq!(
+            kept,
+            HashSet::from([ClusterKey::Job(8), ClusterKey::Legacy])
+        );
+    }
 
     fn active_set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()
@@ -3222,6 +3872,51 @@ mod tests {
             classify_drift(None, false, Some(("", "active"))),
             Drift::Unknown
         );
+    }
+
+    fn scoped_node(name: &str, role: Option<K0sRole>, job: Option<JobId>) -> spur_core::node::Node {
+        let mut n = drift_node(name, role);
+        n.k0s_cluster_job = job;
+        n
+    }
+
+    fn scope_names(nodes: Vec<spur_core::node::Node>, key: ClusterKey) -> Vec<String> {
+        drift_scope(nodes, key)
+            .into_iter()
+            .map(|n| n.name)
+            .collect()
+    }
+
+    #[test]
+    fn drift_scope_excludes_nodes_of_other_clusters() {
+        let nodes = vec![
+            scoped_node("legacy", Some(K0sRole::Worker), None),
+            scoped_node("job7", Some(K0sRole::Worker), Some(7)),
+            scoped_node("job8", Some(K0sRole::Worker), Some(8)),
+            scoped_node("plain", None, None),
+        ];
+        assert_eq!(
+            scope_names(nodes.clone(), ClusterKey::Legacy),
+            vec!["legacy", "plain"]
+        );
+        assert_eq!(
+            scope_names(nodes.clone(), ClusterKey::Job(7)),
+            vec!["job7", "plain"]
+        );
+        assert_eq!(
+            scope_names(nodes, ClusterKey::Job(8)),
+            vec!["job8", "plain"]
+        );
+    }
+
+    #[test]
+    fn drift_scope_of_legacy_is_the_whole_inventory_without_job_clusters() {
+        let nodes = vec![
+            scoped_node("a", Some(K0sRole::Controller), None),
+            scoped_node("b", None, None),
+            scoped_node("c", Some(K0sRole::Worker), None),
+        ];
+        assert_eq!(scope_names(nodes, ClusterKey::Legacy), vec!["a", "b", "c"]);
     }
 
     fn drift_node(name: &str, role: Option<K0sRole>) -> spur_core::node::Node {
@@ -4096,5 +4791,263 @@ mod tests {
         let got = try_stop(leader(), |_| {}, failed, &mut c).await;
         assert_eq!(got, (Err(Refusal::StopFailed), true));
         assert!(c.pending.is_empty() && c.backoff.contains_key("stray"));
+    }
+
+    fn job_record(job_id: JobId, members: &[&str]) -> spur_core::k0s::K8sJobCluster {
+        spur_core::k0s::K8sJobCluster {
+            job_id,
+            name: format!("job-{job_id}"),
+            state: K0sClusterState {
+                phase: K0sPhase::Ready,
+                member_nodes: members.iter().map(|m| m.to_string()).collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn job_member_nodes_unions_every_job_clusters_members() {
+        let records = [job_record(1, &["a", "b"]), job_record(2, &["b", "c"])];
+        let got = job_member_nodes(&records);
+        assert_eq!(
+            got,
+            HashSet::from(["a".to_string(), "b".to_string(), "c".to_string()])
+        );
+        assert!(job_member_nodes(&[]).is_empty());
+    }
+
+    #[test]
+    fn mesh_membership_is_built_once_for_all_clusters() {
+        let mut nodes = vec![
+            mesh_node(
+                "legacy",
+                Some("10.44.0.1"),
+                Some("pk-l"),
+                None,
+                Some("10.42.0.0/24"),
+            ),
+            mesh_node(
+                "job7",
+                Some("10.44.0.2"),
+                Some("pk-7"),
+                None,
+                Some("10.42.1.0/24"),
+            ),
+            mesh_node(
+                "job8",
+                Some("10.44.0.3"),
+                Some("pk-8"),
+                None,
+                Some("10.42.2.0/24"),
+            ),
+        ];
+        nodes[1].k0s_cluster_job = Some(7);
+        nodes[2].k0s_cluster_job = Some(8);
+        let m = mesh_from_nodes(nodes, "10.44.0.0/16", &HashMap::new());
+        let got: Vec<(&str, Option<&str>)> = m
+            .nodes
+            .iter()
+            .map(|n| (n.hostname.as_str(), n.pod_cidr.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("legacy", Some("10.42.0.0/24")),
+                ("job7", Some("10.42.1.0/24")),
+                ("job8", Some("10.42.2.0/24")),
+            ]
+        );
+    }
+
+    fn names_of(nodes: &[spur_core::node::Node]) -> Vec<&str> {
+        nodes.iter().map(|n| n.name.as_str()).collect()
+    }
+
+    #[test]
+    fn legacy_inventory_split_leaves_job_cluster_nodes_to_their_cluster() {
+        let all = vec![
+            scoped_node("plain", None, None),
+            scoped_node("legacy", Some(K0sRole::Worker), None),
+            scoped_node("jobrole", Some(K0sRole::Worker), Some(7)),
+            scoped_node("jobmember", None, None),
+        ];
+        let claimed = HashSet::from(["jobmember".to_string()]);
+        let (members, foreign) = split_inventory(
+            all,
+            ClusterKey::Legacy,
+            &K0sClusterState::default(),
+            &claimed,
+        );
+        assert_eq!(names_of(&members), ["plain", "legacy"]);
+        assert_eq!(names_of(&foreign), ["jobrole"]);
+    }
+
+    #[test]
+    fn job_inventory_split_takes_only_listed_members() {
+        let all = vec![
+            scoped_node("m1", None, None),
+            scoped_node("m2", Some(K0sRole::Worker), Some(7)),
+            scoped_node("m3", Some(K0sRole::Worker), None),
+            scoped_node("other", None, None),
+            scoped_node("other-job", Some(K0sRole::Worker), Some(8)),
+        ];
+        let state = K0sClusterState {
+            member_nodes: vec!["m1".into(), "m2".into(), "m3".into()],
+            ..Default::default()
+        };
+        let (members, foreign) = split_inventory(all, ClusterKey::Job(7), &state, &HashSet::new());
+        assert_eq!(names_of(&members), ["m1", "m2"]);
+        assert_eq!(names_of(&foreign), ["m3", "other-job"]);
+    }
+
+    #[test]
+    fn a_job_cluster_with_no_listed_members_has_no_inventory() {
+        let all = vec![scoped_node("a", None, None), scoped_node("b", None, None)];
+        let (members, _) = split_inventory(
+            all,
+            ClusterKey::Job(7),
+            &K0sClusterState::default(),
+            &HashSet::new(),
+        );
+        assert!(members.is_empty());
+    }
+
+    #[test]
+    fn a_bootstrap_is_recorded_once_per_cluster_kind() {
+        let mut state = K0sClusterState::default();
+        assert_eq!(
+            bootstrap_record_phase(ClusterKey::Legacy, &state, "a"),
+            Some(K0sPhase::Provisioning)
+        );
+        state.control_plane_node = Some("a".into());
+        assert_eq!(
+            bootstrap_record_phase(ClusterKey::Legacy, &state, "a"),
+            None
+        );
+
+        let state = K0sClusterState {
+            phase: K0sPhase::Ready,
+            ..Default::default()
+        };
+        assert_eq!(
+            bootstrap_record_phase(ClusterKey::Job(7), &state, "a"),
+            None,
+            "a job cluster never records a bootstrap"
+        );
+    }
+
+    #[tokio::test]
+    async fn stray_stop_is_cancelled_when_a_job_cluster_claims_the_node() {
+        let claimed = nodes_to_leave_alone(&HashSet::new(), &[job_record(1, &["stray"])]);
+        for (removing, want_sent) in [(claimed, false), (HashSet::new(), true)] {
+            let (state, nodes, _) = stray_cluster();
+            let mut stray = nodes[1].clone();
+            stray.address = Some("127.0.0.1".into());
+            let sent = std::cell::Cell::new(false);
+            let record = StopRecord {
+                node: Some(&stray),
+                state: &state,
+                removing: &removing,
+            };
+            let send = |_endpoint: String| {
+                sent.set(true);
+                async { Ok(()) }
+            };
+            let mut c = Correction::default();
+            let got = stop_stray(&leader(), 7, record, &mut c, Instant::now(), send).await;
+            assert_eq!(sent.get(), want_sent);
+            let want = if want_sent {
+                Ok(())
+            } else {
+                Err(Refusal::RecordChanged)
+            };
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn drift_in_one_cluster_does_not_stop_nodes_of_another() {
+        let mut nodes = vec![
+            drift_node("stray", None),
+            scoped_node("job-role", Some(K0sRole::Worker), Some(7)),
+            drift_node("job-member", None),
+        ];
+        nodes[1].k0s_cluster_job = Some(7);
+        let claimed = HashSet::from(["job-member".to_string(), "job-role".to_string()]);
+        let scope = scope_for_drift(nodes, ClusterKey::Legacy, &claimed);
+        assert_eq!(names_of(&scope), ["stray"]);
+
+        for phase in [K0sPhase::Ready, K0sPhase::Down] {
+            let state = K0sClusterState {
+                phase,
+                member_nodes: vec!["legacy-member".into()],
+                ..Default::default()
+            };
+            let live = statuses(&[
+                ("stray", live("worker", "active", true)),
+                ("job-role", live("worker", "active", true)),
+                ("job-member", live("worker", "active", true)),
+            ]);
+            let (mut t, mut c) = (DriftTracker::default(), Correction::default());
+            let now = Instant::now();
+            let mut decisions = Vec::new();
+            for _ in 0..2 {
+                decisions = sweep(&mut t, &mut c, &state, &scope, &live, true, now);
+            }
+            let touched: Vec<&str> = decisions
+                .iter()
+                .filter_map(|d| match d {
+                    Decision::Stop(n) | Decision::Report(n, _) | Decision::Refuse(n, _) => {
+                        Some(n.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                touched.iter().all(|n| *n == "stray"),
+                "{phase:?}: {touched:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_for_drift_without_job_clusters_is_the_existing_scope() {
+        let nodes = vec![
+            scoped_node("a", Some(K0sRole::Controller), None),
+            scoped_node("b", None, None),
+            scoped_node("c", Some(K0sRole::Worker), None),
+        ];
+        let got = scope_for_drift(nodes, ClusterKey::Legacy, &HashSet::new());
+        assert_eq!(names_of(&got), ["a", "b", "c"]);
+    }
+
+    fn stop_results(
+        entries: Vec<(&str, Result<(), StopError>)>,
+    ) -> Vec<(String, Result<(), StopError>)> {
+        entries
+            .into_iter()
+            .map(|(n, r)| (n.to_string(), r))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_confirmed_stop_clears_a_job_clusters_node() {
+        let settled = settle_stops(stop_results(vec![
+            ("ok", Ok(())),
+            ("slow", Err(StopError::TimedOut)),
+            (
+                "broken",
+                Err(StopError::Failed("stop of broken failed".into())),
+            ),
+        ]));
+        assert_eq!(settled.cleared, ["ok"]);
+        let failed: Vec<&str> = settled.failed.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(failed, ["slow", "broken"]);
+        assert!(
+            settled.failed[0].1.contains("timed out"),
+            "{:?}",
+            settled.failed
+        );
+        assert_eq!(settled.failed[1].1, "stop of broken failed");
     }
 }

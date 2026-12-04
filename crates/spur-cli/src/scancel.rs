@@ -119,6 +119,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
                 nodes: Vec::new(),
                 qos: String::new(),
                 reservation: args.reservation.clone().unwrap_or_default(),
+                k8s_only: false,
             })
             .await
             .context("failed to get jobs")?;

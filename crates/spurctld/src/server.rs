@@ -12,6 +12,7 @@ use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, warn};
 
 use spur_core::job::NodeCompleteError;
+use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
 use spur_core::mpi::MPI_PMIX;
 use spur_core::reservation::Reservation;
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
@@ -47,6 +48,22 @@ enum ForwardAuth<'a> {
     /// Anonymous caller, or the JWT plugin (no peer keys): forward with no
     /// envelope, preserving any Authorization header.
     Preserve,
+}
+
+/// Refuse to put a node of a job's Kubernetes cluster into the legacy cluster, where the legacy
+/// reconcile would assign it a role and a later removal would reset the job's k0s.
+fn refuse_job_cluster_nodes(
+    cluster: &crate::cluster::ClusterManager,
+    nodes: &[String],
+) -> Result<(), Status> {
+    for node in nodes {
+        if let Some(job_id) = crate::cluster_k8s::job_cluster_holding(cluster, node) {
+            return Err(Status::failed_precondition(format!(
+                "node {node} belongs to the Kubernetes cluster of job {job_id}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Pick the forwarding auth mode. Split out so the anonymous-vs-identity choice
@@ -1407,6 +1424,30 @@ impl ControllerService {
         identity_operates_jobs(&self.cluster, identity)
     }
 
+    /// A cluster job's owner gets root on its nodes. Runs on the node that handles the
+    /// write, after `bind_spec_to_identity`, so `spec.user` is the verified caller.
+    fn authorize_k8s_cluster_job(
+        &self,
+        spec: &spur_core::job::JobSpec,
+        identity: Option<&spur_core::auth::Identity>,
+    ) -> Result<(), Status> {
+        if spec.k8s.is_none() {
+            return Ok(());
+        }
+        let permitted = crate::k8s_submit::k8s_submit_permitted(
+            identity.map(|id| id.user.as_str()),
+            self.caller_is_operator(identity),
+            &spec.user,
+            self.cluster.association_cache().is_operator(&spec.user),
+        );
+        if permitted {
+            return Ok(());
+        }
+        Err(Status::permission_denied(
+            "Kubernetes cluster jobs are limited to Spur Operators and Administrators",
+        ))
+    }
+
     /// Who may cancel a job they do not own.
     ///
     /// Verified Operators/Administrators always may. The k8s operator talks to
@@ -1996,6 +2037,7 @@ impl SlurmController for ControllerService {
 
         let mut core_spec = proto_to_job_spec(spec)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
+        self.authorize_k8s_cluster_job(&core_spec, identity.as_ref())?;
 
         // Clamp a non-privileged caller's base priority to the configured ceiling before it reaches
         // the scheduler, so one submission cannot front-run the whole queue. Non-fatal: clamp + warn.
@@ -2099,6 +2141,7 @@ impl SlurmController for ControllerService {
             reservation,
             job_ids: &req.job_ids,
             nodes: &req.nodes,
+            k8s_only: req.k8s_only,
         });
 
         let mut proto_jobs: Vec<JobInfo> = jobs.iter().map(job_to_proto).collect();
@@ -4942,7 +4985,9 @@ impl SlurmController for ControllerService {
         self.require_k0s_reconcile("k0s cluster up")?;
         let state = self.cluster.k0s_state();
         let nodes = self.cluster.get_nodes();
-        let assigned = nodes.iter().any(|n| n.k0s_role.is_some());
+        let assigned = nodes
+            .iter()
+            .any(|n| n.k0s_role.is_some() && n.k0s_cluster_job.is_none());
 
         // Teardown clears the recorded scope/CP but roles drain on later reconcile ticks; block a
         // re-up in that window so it can't reuse the emptied scope and silently enroll every node.
@@ -4968,6 +5013,7 @@ impl SlurmController for ControllerService {
             )
             .map_err(Status::invalid_argument)?
         };
+        refuse_job_cluster_nodes(&self.cluster, &member_nodes)?;
         let candidates: Vec<String> = if member_nodes.is_empty() {
             nodes.iter().map(|n| n.name.clone()).collect()
         } else {
@@ -5026,7 +5072,10 @@ impl SlurmController for ControllerService {
             return Ok(Response::new(ClusterUpResponse {
                 accepted: true,
                 message: "k0s cluster already up with this control plane and scope".to_string(),
-                nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+                nodes: crate::cluster_k8s::node_statuses(
+                    &self.cluster,
+                    crate::cluster_k8s::ClusterKey::Legacy,
+                ),
             }));
         }
 
@@ -5043,7 +5092,10 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterUpResponse {
             accepted: true,
             message: "k0s cluster provisioning requested".to_string(),
-            nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+            nodes: crate::cluster_k8s::node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            ),
         }))
     }
 
@@ -5112,6 +5164,7 @@ impl SlurmController for ControllerService {
                 "no nodes selected; pass --nodes, --partition, or --selector",
             ));
         }
+        refuse_job_cluster_nodes(&self.cluster, &requested)?;
         // Adding a control-plane node would change the etcd quorum topology — out of scope here.
         let controller_set = state.controllers();
         let controllers: std::collections::HashSet<&String> = controller_set.iter().collect();
@@ -5130,7 +5183,10 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterAddNodesResponse {
             accepted: true,
             message: format!("added {} node(s) to the cluster", requested.len()),
-            nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+            nodes: crate::cluster_k8s::node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            ),
         }))
     }
 
@@ -5240,7 +5296,15 @@ impl SlurmController for ControllerService {
                 failures.push(format!("{n}: could not update membership: {e}"));
                 continue;
             }
-            match crate::cluster_k8s::remove_worker(&self.cluster, n, timeout, force).await {
+            match crate::cluster_k8s::remove_worker(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+                n,
+                timeout,
+                force,
+            )
+            .await
+            {
                 Ok(()) => removed.push(n.clone()),
                 Err(e) => {
                     // Removal failed — put it back in scope so the reconcile loop keeps managing it
@@ -5266,7 +5330,11 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterRemoveNodesResponse {
             accepted: failures.is_empty(),
             message,
-            nodes: crate::cluster_k8s::live_node_statuses(&self.cluster).await,
+            nodes: crate::cluster_k8s::live_node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await,
         }))
     }
 
@@ -5287,7 +5355,7 @@ impl SlurmController for ControllerService {
             .cluster
             .get_nodes()
             .iter()
-            .any(|n| n.k0s_role.is_some());
+            .any(|n| n.k0s_role.is_some() && n.k0s_cluster_job.is_none());
         if role_held {
             self.require_k0s_reconcile("k0s cluster down")?;
         }
@@ -5320,7 +5388,11 @@ impl SlurmController for ControllerService {
             control_plane_node: state.control_plane_node.unwrap_or_default(),
             control_plane_nodes,
             member_nodes: state.member_nodes,
-            nodes: crate::cluster_k8s::live_node_statuses(&self.cluster).await,
+            nodes: crate::cluster_k8s::live_node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await,
         }))
     }
 
@@ -5369,7 +5441,12 @@ impl SlurmController for ControllerService {
                 ));
             }
             // Cluster-admin kubeconfig (`k0s kubeconfig admin` on the control-plane agent).
-            return match crate::cluster_k8s::fetch_admin_kubeconfig(&self.cluster).await {
+            return match crate::cluster_k8s::fetch_admin_kubeconfig(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await
+            {
                 Ok(kubeconfig) => Ok(Response::new(ClusterKubeconfigResponse { kubeconfig })),
                 Err(e) => Err(Status::unavailable(format!(
                     "could not fetch admin kubeconfig from the control-plane agent: {e}"
@@ -5399,8 +5476,14 @@ impl SlurmController for ControllerService {
         // Scoped kubeconfig: resolve the target's account -> its namespace + per-user ServiceAccount,
         // then have the control-plane agent mint a bound token there.
         let (namespace, sa) = resolve_user_namespace_sa(self.cluster.association_cache(), &target)?;
-        match crate::cluster_k8s::fetch_user_kubeconfig(&self.cluster, &target, &namespace, &sa)
-            .await
+        match crate::cluster_k8s::fetch_user_kubeconfig(
+            &self.cluster,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            &target,
+            &namespace,
+            &sa,
+        )
+        .await
         {
             Ok(kubeconfig) => Ok(Response::new(ClusterKubeconfigResponse { kubeconfig })),
             Err(e) => Err(Status::unavailable(format!(
@@ -5884,6 +5967,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
     let gpus_per_task = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_task);
     let script_placement =
         ScriptPlacement::from_wire(&spec.script_placement).map_err(Status::invalid_argument)?;
+    let k8s = spec.k8s.map(k8s_spec_from_proto).transpose()?;
 
     let job_spec = spur_core::job::JobSpec {
         submitted_at: None,
@@ -6102,6 +6186,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         client_keepalive: spec.client_keepalive,
         cpus_per_gpu: spec.cpus_per_gpu,
         script_placement,
+        k8s,
     };
 
     // GPU demand is validated in `Cluster::submit_job` after node-count
@@ -6222,6 +6307,38 @@ fn assoc_mgr_user_filter(scope: &spur_core::rbac::ReadScope, requested: &str) ->
         spur_core::rbac::ReadScope::All => (!requested.is_empty()).then(|| requested.to_string()),
         spur_core::rbac::ReadScope::Caller(user)
         | spur_core::rbac::ReadScope::Coordinated { user, .. } => Some(user.clone()),
+    }
+}
+
+fn k8s_spec_from_proto(spec: spur_proto::proto::K8sClusterSpec) -> Result<K8sJobSpec, Status> {
+    let distro = match spec.distro.as_str() {
+        "" | "k0s" => K8sDistro::K0s,
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "unknown kubernetes distro {other:?}; allowed: \"k0s\""
+            )))
+        }
+    };
+    Ok(K8sJobSpec {
+        name: spec.name,
+        distro,
+        control_plane: spec.control_plane.max(1),
+    })
+}
+
+pub(crate) fn k8s_spec_to_proto(spec: &K8sJobSpec) -> spur_proto::proto::K8sClusterSpec {
+    spur_proto::proto::K8sClusterSpec {
+        name: spec.name.clone(),
+        distro: spec.distro.as_str().to_string(),
+        control_plane: spec.control_plane,
+    }
+}
+
+fn k8s_info_from_spec(spec: &K8sJobSpec) -> spur_proto::proto::K8sClusterInfo {
+    spur_proto::proto::K8sClusterInfo {
+        name: spec.name.clone(),
+        distro: spec.distro.as_str().to_string(),
+        ..Default::default()
     }
 }
 
@@ -6391,6 +6508,7 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
         } else {
             String::new()
         },
+        k8s: job.spec.k8s.as_ref().map(k8s_info_from_spec),
     }
 }
 
@@ -8190,6 +8308,120 @@ mod tests {
         assert!(job.spec.srun_job);
         assert!(job.spec.script.is_none());
         assert!(job.spec.argv.is_empty());
+    }
+
+    fn identity_request(user: &str, spec: spur_proto::proto::JobSpec) -> Request<SubmitJobRequest> {
+        let mut request = Request::new(SubmitJobRequest { spec: Some(spec) });
+        request.extensions_mut().insert(spur_core::auth::Identity {
+            user: user.into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin: false,
+            trusted_unix: true,
+        });
+        request
+    }
+
+    fn k8s_submit_spec(name: &str) -> spur_proto::proto::JobSpec {
+        spur_proto::proto::JobSpec {
+            name: name.into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            exclusive: true,
+            argv: vec!["true".into()],
+            k8s: Some(spur_proto::proto::K8sClusterSpec {
+                name: name.into(),
+                control_plane: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_denied_for_plain_user() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let status = svc
+            .submit_job(identity_request("alice", k8s_submit_spec("dev")))
+            .await
+            .expect_err("a plain user may not submit a cluster job");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert_eq!(
+            status.message(),
+            "Kubernetes cluster jobs are limited to Spur Operators and Administrators"
+        );
+        assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_allowed_for_operator() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("olga", "Operator");
+        let id = svc
+            .submit_job(identity_request("olga", k8s_submit_spec("dev")))
+            .await
+            .expect("an Operator may submit a cluster job")
+            .into_inner()
+            .job_id;
+        assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), Some(id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_allowed_for_cluster_admins_identity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = step_test_config();
+        config.auth.cluster_admins = vec!["erin".into()];
+        let svc = test_service_with(&dir, config).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let id = svc
+            .submit_job(identity_request("erin", k8s_submit_spec("dev")))
+            .await
+            .expect("a cluster_admins identity may submit a cluster job")
+            .into_inner()
+            .job_id;
+        assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), Some(id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_without_identity_allowed_for_root_owner_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let request = |user: &str| {
+            let mut spec = k8s_submit_spec("dev");
+            spec.user = user.into();
+            Request::new(SubmitJobRequest { spec: Some(spec) })
+        };
+        let status = svc
+            .submit_job(request("mallory"))
+            .await
+            .expect_err("a client-named plain owner is refused");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        svc.submit_job(request("root"))
+            .await
+            .expect("root may own a cluster job without a verified identity");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_ordinary_job_allowed_for_plain_user() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let spec = spur_proto::proto::JobSpec {
+            name: "plain".into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            argv: vec!["true".into()],
+            ..Default::default()
+        };
+        svc.submit_job(identity_request("alice", spec))
+            .await
+            .expect("a plain user may submit an ordinary job");
     }
 
     #[test]
@@ -17038,6 +17270,7 @@ mod tests {
                     K0sRole::Controller,
                     &format!("10.44.0.{}", i + 1),
                     "10.42.0.0/24",
+                    None,
                 )
                 .unwrap();
         }
@@ -17567,6 +17800,7 @@ mod tests {
                 spur_core::k0s::K0sRole::Single,
                 "10.44.0.1",
                 "10.42.0.0/24",
+                None,
             )
             .unwrap();
         let err = svc
@@ -17580,6 +17814,140 @@ mod tests {
         assert_eq!(
             svc.cluster.k0s_state().phase,
             spur_core::k0s::K0sPhase::Ready
+        );
+    }
+
+    async fn assign_job_cluster_node(svc: &ControllerService, name: &str) {
+        <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
+            &svc.cluster,
+            &spur_core::wal::WalOperation::NodeK0sAssign {
+                name: name.to_string(),
+                role: spur_core::k0s::K0sRole::Controller,
+                mesh_ip: "10.44.0.9".to_string(),
+                pod_cidr: "10.42.9.0/24".to_string(),
+                cluster_job: Some(7),
+            },
+        );
+        assert!(svc.cluster.get_node(name).unwrap().k0s_role.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_ignores_job_cluster_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+
+        let resp = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("a job cluster's role is not a legacy teardown in progress")
+            .into_inner();
+        assert!(resp.accepted);
+        assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
+    }
+
+    async fn list_in_job_cluster(svc: &ControllerService, node: &str) {
+        <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
+            &svc.cluster,
+            &spur_core::wal::WalOperation::K8sJobClusterSet {
+                job_id: 7,
+                name: "job-7".to_string(),
+                phase: spur_core::k0s::K0sPhase::Provisioning,
+                control_plane_nodes: vec![node.to_string()],
+                member_nodes: vec![node.to_string()],
+                reset_requested: false,
+            },
+        );
+        assert!(svc.cluster.k8s_job_cluster(7).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_refuses_a_job_cluster_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        register_plain_node(&svc, "listed-node", 6820).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+        list_in_job_cluster(&svc, "listed-node").await;
+
+        for node in ["job-node", "listed-node"] {
+            let err = svc
+                .cluster_up(Request::new(ClusterUpRequest {
+                    caller: "root".into(),
+                    nodes: format!("node-a,{node}"),
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a job cluster's node cannot join the legacy cluster");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains(node), "{}", err.message());
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert!(svc.cluster.k0s_state().member_nodes.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_add_nodes_refuses_a_job_cluster_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        scoped_assigned_cluster(&svc).await;
+        register_plain_node(&svc, "job-node", 6830).await;
+        register_plain_node(&svc, "listed-node", 6831).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+        list_in_job_cluster(&svc, "listed-node").await;
+
+        for node in ["job-node", "listed-node"] {
+            let err = svc
+                .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
+                    caller: "root".into(),
+                    nodes: node.into(),
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a job cluster's node cannot join the legacy cluster");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains(node), "{}", err.message());
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert_eq!(
+            svc.cluster.k0s_state().member_nodes,
+            vec!["node-a", "node-b"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_ignores_job_cluster_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        assign_job_cluster_node(&svc, "job-node").await;
+
+        svc.cluster_down(Request::new(ClusterDownRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("no legacy node holds a role, so recording Down is the whole teardown");
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Down
         );
     }
 
@@ -17744,6 +18112,7 @@ mod tests {
                 spur_core::k0s::K0sRole::Single,
                 "10.44.0.1",
                 "10.42.0.0/24",
+                None,
             )
             .unwrap();
     }
@@ -18757,6 +19126,136 @@ mod tests {
             "all-nodes",
             "a run an older controller started follows its script"
         );
+    }
+
+    fn k8s_proto_spec(distro: &str, control_plane: u32) -> spur_proto::proto::JobSpec {
+        spur_proto::proto::JobSpec {
+            name: "cluster".into(),
+            k8s: Some(spur_proto::proto::K8sClusterSpec {
+                name: "dev".into(),
+                distro: distro.into(),
+                control_plane,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn proto_job_spec_round_trips_k8s() {
+        let core = proto_to_job_spec(k8s_proto_spec("k0s", 3)).expect("valid");
+        assert_eq!(
+            core.k8s,
+            Some(K8sJobSpec {
+                name: "dev".into(),
+                distro: K8sDistro::K0s,
+                control_plane: 3,
+            })
+        );
+        let empty_distro = proto_to_job_spec(k8s_proto_spec("", 3)).expect("valid");
+        assert_eq!(empty_distro.k8s, core.k8s);
+        let wire = core.k8s.as_ref().map(k8s_spec_to_proto);
+        assert_eq!(wire, k8s_proto_spec("k0s", 3).k8s);
+    }
+
+    #[test]
+    fn proto_job_spec_without_k8s_maps_to_none() {
+        let core = proto_to_job_spec(spur_proto::proto::JobSpec::default()).expect("valid");
+        assert_eq!(core.k8s, None);
+    }
+
+    #[test]
+    fn proto_job_spec_unknown_distro_is_rejected() {
+        let err = proto_to_job_spec(k8s_proto_spec("k3s", 1)).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("k0s"), "{}", err.message());
+    }
+
+    #[test]
+    fn proto_job_spec_zero_control_plane_defaults_to_one() {
+        let core = proto_to_job_spec(k8s_proto_spec("k0s", 0)).expect("valid");
+        assert_eq!(core.k8s.map(|k| k.control_plane), Some(1));
+    }
+
+    #[test]
+    fn job_info_carries_k8s_name_and_distro() {
+        use spur_core::job::{Job, JobSpec};
+
+        let k8s = K8sJobSpec {
+            name: "dev".into(),
+            distro: K8sDistro::K0s,
+            control_plane: 3,
+        };
+        let job = Job::new(
+            7,
+            JobSpec {
+                k8s: Some(k8s),
+                ..Default::default()
+            },
+        );
+        let info = job_to_proto(&job).k8s.expect("k8s info");
+        assert_eq!(info.name, "dev");
+        assert_eq!(info.distro, "k0s");
+        assert!(info.phase.is_empty() && info.api_endpoint.is_empty());
+        assert!(info.control_plane_nodes.is_empty());
+
+        let plain = Job::new(8, JobSpec::default());
+        assert_eq!(job_to_proto(&plain).k8s, None);
+    }
+
+    #[tokio::test]
+    async fn get_jobs_k8s_only_filters_out_ordinary_jobs() {
+        use crate::raft::StateMachineApply;
+        use spur_core::job::JobSpec;
+        use spur_core::wal::WalOperation;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cluster =
+            Arc::new(crate::cluster::ClusterManager::new(test_slurm_config(), dir.path()).unwrap());
+        let submit = |job_id, k8s| {
+            <crate::cluster::ClusterManager as StateMachineApply>::apply_operation(
+                cluster.as_ref(),
+                &WalOperation::JobSubmit {
+                    job_id,
+                    spec: Box::new(JobSpec {
+                        name: format!("job{job_id}"),
+                        user: "alice".into(),
+                        num_nodes: 1,
+                        num_tasks: 1,
+                        cpus_per_task: 1,
+                        work_dir: "/tmp".into(),
+                        k8s,
+                        ..Default::default()
+                    }),
+                },
+            );
+        };
+        submit(1, None);
+        submit(
+            2,
+            Some(K8sJobSpec {
+                name: "dev".into(),
+                distro: K8sDistro::K0s,
+                control_plane: 1,
+            }),
+        );
+        let service = no_leader_service(cluster, dir.path()).await;
+
+        let ids = |k8s_only| {
+            let service = &service;
+            async move {
+                let mut req = Request::new(GetJobsRequest {
+                    k8s_only,
+                    ..Default::default()
+                });
+                req.extensions_mut().insert(viewer("root", true));
+                let jobs = service.get_jobs(req).await.unwrap().into_inner().jobs;
+                let mut ids: Vec<u32> = jobs.iter().map(|j| j.job_id).collect();
+                ids.sort_unstable();
+                ids
+            }
+        };
+        assert_eq!(ids(true).await, vec![2]);
+        assert_eq!(ids(false).await, vec![1, 2]);
     }
 
     #[test]

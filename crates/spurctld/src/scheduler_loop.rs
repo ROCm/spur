@@ -2949,6 +2949,7 @@ fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
         cpus_per_gpu: s.cpus_per_gpu,
         memory_per_gpu_mb: s.memory_per_gpu_mb.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(s.script_placement),
+        k8s: s.k8s.as_ref().map(crate::server::k8s_spec_to_proto),
     }
 }
 
@@ -3240,6 +3241,8 @@ async fn dispatch_to_agent(
         cpus_per_gpu: spec.cpus_per_gpu,
         memory_per_gpu_mb: spec.memory_per_gpu_mb.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(spec.script_placement),
+        // The agent runs the job's script; the controller alone drives the cluster.
+        k8s: None,
     };
 
     let response = client
@@ -5136,6 +5139,25 @@ pub(crate) mod tests {
         build_exclusive_allocation, build_node_allocation, ResourceAllocations, ResourceSet,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn federation_forward_conversion_carries_the_k8s_request() {
+        let spec = JobSpec {
+            k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: spur_core::k8s_job::K8sDistro::K0s,
+                control_plane: 3,
+            }),
+            ..Default::default()
+        };
+        let wire = core_spec_to_proto(&spec)
+            .k8s
+            .expect("k8s request forwarded");
+        assert_eq!(wire.name, "dev");
+        assert_eq!(wire.distro, "k0s");
+        assert_eq!(wire.control_plane, 3);
+        assert!(core_spec_to_proto(&JobSpec::default()).k8s.is_none());
+    }
 
     #[test]
     fn stall_reporter_reports_a_stalled_leader_once_per_window() {
