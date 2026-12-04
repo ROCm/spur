@@ -882,10 +882,10 @@ every one it may start in while pending), no partition QOS ``maxwall`` applies t
 it any more, and no other partition's takes its place; its QOS and association
 ``maxwall`` still do.
 
-A pending job's lowered limit is also kept under the ``MaxTime`` of the partitions
-it may start in (the largest, when it named several), so it stays schedulable. A
-running job has already started, so a partition ``MaxTime`` never shortens it; only
-a ``maxwall`` does. For example, a job inherits a 4-hour ``maxwall`` and has run for
+A lowered limit for a job still waiting for nodes is also kept under the ``MaxTime``
+of the partitions it may start in (the largest, when it named several), so it stays
+schedulable. A running job has already started, so a partition ``MaxTime`` never
+shortens it; only a ``maxwall`` does. For example, a job inherits a 4-hour ``maxwall`` and has run for
 45 minutes when an administrator lowers its partition's ``MaxTime`` to 30 minutes:
 the running job keeps its 4-hour limit, while a pending job in that partition that
 inherited the same ``maxwall`` is lowered to 30 minutes.
