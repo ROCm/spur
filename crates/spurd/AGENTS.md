@@ -27,6 +27,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
+- Cancel teardown and its controller report run together in a detached task, so
+  dropping the CancelJob RPC cannot interrupt cleanup or lose the report.
 - Jobs run as process-group leaders; signals go to the whole group (`killpg`), not just the
   tracked PID.
 - `AllocationOnly` (a companion node's slice with no user code) must NOT be PID-namespaced:
@@ -101,6 +103,83 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   supervisor. It is in-memory and per process; once a supervisor exists its stepd descriptor
   records the share, so running steps survive an agent restart with limits intact.
 
+## Rootfs ownership and cleanup
+
+- `rootfs_owner` keeps provenance outside images in `spur:owners/<exact-name>`.
+  The daemon-owned directory is private, and records are private regular files.
+  The versioned JSON couples `kind` (`automatic` or `named`) with device/inode
+  identity; setup, normal teardown, startup discovery and crash fixtures must
+  agree on this format.
+- Automatic provenance is recorded before image population. If overlay failure
+  removes the base, extraction fallback records the recreated inode. Initial
+  automatic setup refuses every existing rootfs, including a proven automatic
+  root retained by cleanup; only fallback within the same setup invocation can
+  reprepare its own root. Explicit named reuse can mark an unrecorded directory
+  as named, but cannot take an automatic root. Names alone never authorize
+  deletion of legacy or named directories.
+- A matching automatic record is released only after its original path is gone.
+  A reused path or changed record must not be removed by the old run's cleanup.
+- A base mount's provenance is checked against the covered inode obtained by a
+  nonrecursive `open_tree` parent clone. Unmount must keep that inode pinned;
+  seeing a different directory after unmount is a replacement, not permission
+  to adopt it.
+- Rootfs mount removal uses the pinned mount and `move_mount` into an owner-only trash
+  stage before non-lazy unmount. Do not add a path-only or lazy fallback when the
+  kernel cannot provide this isolation. A busy mount is restored only onto its
+  unchanged covered directory; an unsafe restoration keeps it mounted in the
+  stage, where later deletion must not cross it.
+- Normal completion uses the same guarded unmount and retirement for a known
+  rootfs. An unmount or identity error stops retirement. Normal and recovered
+  container completions schedule background holder checks and descriptor deletion,
+  which has no removal time limit.
+- Bind sources in foreign process mount namespaces protect a rootfs regardless
+  of destination spelling. Only the agent's own mounts beneath the rootfs can
+  be excluded as layers it will unmount.
+- Detached mount FDs absent from all inspected mount tables retain rootfs on
+  their underlying filesystem; cached O_PATH/statx identity avoids FUSE calls.
+  Exempt internal ownership proofs only in this process while their actual
+  handles stay pinned. Never persist exemptions by descriptor number.
+- The intermediate container PID reaper anchors its cwd at `/` so the child's
+  pivot reanchors it rather than pinning a detached host mount. Keep this
+  separate from the workload's configured cwd. A readiness pipe must order the
+  successful parent anchor before the child can pivot; do not exempt holders.
+- Startup rootfs renaming into the trash holds the job lock so relaunch sees a free
+  original path. Background deletion holds no job lock; dropping `RootfsCleanupHandle`
+  stops it at agent exit, and the next startup resumes only identity-proven trash entries.
+- Reclamation's epoch guard is owned from configuration across startup awaits
+  and transfers through `RootfsCleanup` into its handle. Dropping preparation
+  or an unspawned cleanup stops queued callbacks; never adopt a later epoch's stop flag.
+
 ## Testing
 
+- Startup spool cleanup requires an authoritative controller response; absence
+  is confirmed only below `next_job_id`. See startup orphan cleanup in
+  `docs/knowledge/execution/job-execution.md` for ordering and safeguards.
+- Spool and cgroup roots are fixed paths: independent clusters on one host can
+  remove each other's leftovers. Native-host E2E runs need disposable nodes or
+  separate PID, mount and cgroup namespaces with private spool directories.
+- Reading other processes during startup cleanup needs `CAP_SYS_PTRACE`;
+  uncertain process inventories retain the batch.
+- Native-host rootfs mount cases need `open_tree`/`move_mount` and mount
+  privileges. Without safe proof, production retains the mounted candidate.
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
+
+## Cleanup safety boundaries
+
+- Scan all `/proc/<pid>/task/<tid>` state after authoritative queries, outside
+  lifecycle locks. Contention keeps candidates; never wait using stale activity.
+- Fence deletion top-down through pinned directory FDs with daemon ownership and
+  `0700`, under an already protected parent. Keep attachment checks. Different-UID
+  job users cannot detach descendants; daemon-UID and host-root actors are trusted.
+- Missing task inventories or uninspected pinned mount namespaces keep candidates.
+- Classify cwd, roots and descriptors through stable O_PATH pins and their own
+  mount IDs. Unlisted mounts need cached identity; pathname remoteness must not
+  hide local holders behind a remote chroot.
+- Before rootfs retirement persist the expected inode under
+  `spur:owners/spur:retired:<trash-name>`; never adopt changed or unmarked trash.
+- Retired trees get filesystem-only holder/bind checks before each deletion;
+  new runs with the same job ID must not pin unrelated retired trees.
+- Overlay rollback uses guarded ownership/mount cleanup. Upper data and work
+  share one tmpfs; unsafe partial mounts stop setup instead of being overwritten.
+  Successful retirement frees the original path for extraction; holder checks
+  apply to the retired tree before background deletion.

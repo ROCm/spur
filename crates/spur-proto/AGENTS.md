@@ -16,6 +16,10 @@ them with explicit `cargo:rerun-if-changed`.
 
 ## Capability negotiation
 
+- `GetJobsRequest.require_authoritative` requests a quorum-confirmed leader read.
+  `GetJobsResponse.authoritative`, `unrestricted_visibility`, and `next_job_id`
+  default to false/0, so older peers never establish authority for orphan cleanup.
+
 - `PingResponse.capabilities` lists optional controller behaviours by name
   (e.g. `"step-resources"`) so a client can refuse a request an older
   controller would silently weaken, instead of running with less isolation

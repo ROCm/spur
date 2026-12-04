@@ -163,6 +163,186 @@ The two daemons are configured with command-line flags. The most common are belo
    in use. ``[devices]`` inventory is also re-discovered periodically after
    startup; see :doc:`../admin-guide/configuration`.
 
+Orphan job spool and container rootfs cleanup
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Each job keeps its script and step output in ``/var/spool/spur/job<id>``. A
+``spurd`` not running as root falls back to ``/tmp/spur/job<id>``
+(``$TMPDIR/spur`` if set) when the first cannot be created. The directory is
+removed when the job finishes. Directories left behind by a crash or a lost job
+are removed once, each time ``spurd`` starts, before it accepts work:
+
+* A directory is removed only after the leader controller confirms the job has
+  finished, or confirms it no longer exists and its id is below the next id the
+  controller will issue. Any doubt keeps it.
+* Running work keeps its directory: jobs and steps tracked by the agent, a
+  surviving ``spurstepd`` for the job, a populated job cgroup, any process with
+  ``SPUR_JOB_ID``, ``SPUR_JOBID``, ``SLURM_JOB_ID`` or ``SLURM_JOBID`` set to
+  the job's id, or any process with its working directory or an open file
+  inside it. Bind mounts that export a spool subtree or an alias of its parent
+  also protect the source, even without an open file or working directory there.
+* A spool root is scanned only if it is owned by the ``spurd`` user and not
+  writable by group or others; otherwise ``skipped unsafe or unreadable spool
+  root`` is logged and it is left alone.
+* The pass is skipped when ``[cgroup] enabled = false``; on a cgroup v1 host it
+  runs but removes nothing except leftover container trash. It stops after 60
+  seconds, keeping whatever it has not decided, and the next start continues.
+  Heartbeats run during the pass, so a launch sent to the node in that window is
+  refused and retried later, possibly on the same node, and new steps of jobs
+  already running there fail until the pass ends.
+* After each controller reply, ``spurd`` inspects every thread's environment,
+  working directory, root, descriptors and mount namespace before taking job
+  locks. Missing task inventories or pinned mount namespaces absent from the scan keep
+  the candidates. Without ``CAP_SYS_PTRACE`` these reads can fail and the
+  directories are retained. A stuck process read holds no job lock. Contention
+  on a job's lifecycle also keeps its directories rather than waiting with an
+  outdated activity snapshot. Every holder is pinned with ``O_PATH`` so its
+  path, mount and inode identity describe the same object, including working
+  directories, roots and descriptors. Pinned inode identities use cached
+  metadata without requesting a filesystem refresh, even for network/FUSE
+  holders or mounts absent from a chroot view.
+  Tasks sharing a mount namespace can have different chroot views. Cleanup
+  inspects each distinct root view and retains candidates if a complete view
+  of a foreign namespace cannot be established. An unprivileged agent can
+  retain data when another process with the same user identity denies these
+  reads; private storage alone does not prove that process holds no files.
+* Newly created spool roots use mode ``0755`` regardless of the daemon's
+  umask. Existing roots retain their permissions; an unsafe parent requires
+  an administrator to correct it before cleanup can proceed.
+* Before deleting contents, Spur takes each directory through its pinned handle
+  into daemon ownership with mode ``0700``, starting at the job directory and
+  proceeding under already protected parents. This prevents a different job
+  user moving an opened descendant outside the deletion boundary. Attachment
+  checks stop traversal when a directory has moved. A failed fence retains the
+  remaining tree, which can already be partly removed or have changed directory
+  permissions. Completion cleanup also refuses unsafe parent roots.
+  These permission fences protect against different user identities; processes
+  with the daemon's identity or host administration privileges remain trusted.
+  Do not modify Spur's internal directories while cleanup is running.
+* Symlinks in the spool path (for example ``/var/spool`` on another disk) are
+  followed. A ``job<id>`` entry that is itself a symlink, a spool containing a
+  mount point, or a tree deeper than 256 levels is logged with ``kept job
+  spool: <reason>`` for manual removal; a deep tree may be partly removed.
+* With ``[auth] plugin = "spur"`` and ``private_data`` including ``jobs``,
+  ``spurd`` calls the controller as ``root``, which sees only root's own jobs
+  unless it is an Operator or Administrator. Other users' directories are then
+  kept. Give root the Operator role (for example through ``operator_groups``)
+  to let cleanup proceed; ``allow_uid_zero_administrator = true`` also works but
+  makes root on every node a cluster Administrator.
+* Run one ``spurd`` per host. The spool, container and cgroup roots are fixed,
+  so a second agent from another cluster on the same host could remove the
+  first agent's leftover directories.
+
+The same pass handles automatically created container root filesystems in the
+container directory: ``$SPUR_CONTAINER_DIR`` if set for ``spurd``, else
+``/var/spool/spur/containers`` (created if missing) if writable, else
+``$HOME/.spur/containers``. Container setup and cleanup require that directory
+to be owned by the ``spurd`` user and not writable by group or others.
+
+* Spur records each root filesystem's ownership outside the image, in
+  ``spur:owners/<directory-name>``. The records distinguish automatic job/step
+  directories from persistent named containers and identify the directory by
+  its device and inode. Spur creates this metadata directory with mode ``0700``
+  and its regular record files with mode ``0600``, owned by the daemon.
+* Only directories named ``job_<id>`` or ``step_<id>_<step>`` with a valid,
+  matching automatic ownership record are candidates. Named containers persist,
+  including names with those forms. Existing directories without records, or
+  with unreadable, malformed, unsupported or mismatched records, are retained.
+  This applies to job-end cleanup as well as startup. Legacy directories are
+  not classified as automatic from their names during an upgrade.
+* Automatic roots use overlay mounts only when their parent mount has private
+  propagation and the guarded cleanup system calls are available. Otherwise Spur
+  extracts the image before creating any layer mounts. Extraction uses more
+  disk space than a mounted image; the same ownership and cleanup checks apply.
+* A new automatic launch requires a fresh directory. It refuses to reuse an
+  existing rootfs, including a proven automatic root that cleanup retained
+  because it was busy or unsafe. Explicit named-container reuse can record a
+  legacy directory as named; it cannot adopt a recorded automatic directory.
+  Spur writes automatic ownership before populating a new rootfs, so a failed
+  extraction still has provenance for later cleanup.
+* The controller confirmation and local job checks above also apply. A process
+  using the rootfs as its working directory, through an open file beneath its
+  path, or as its root keeps it. Each process is checked against its own mount
+  namespace. Bind mounts of the underlying rootfs directory or its subtrees
+  and aliases of their parent directories protect reachable roots across visible
+  process mount namespaces, even when a foreign
+  namespace uses the same destination path as the agent. A mount table that
+  cannot be read keeps every candidate.
+* Mounts at or beneath a confirmed rootfs are handled deepest-first. The agent
+  pins each mount through directory handles, moves it into a private temporary
+  stage under ``spur:trash``, and unmounts it without lazy detach. This avoids
+  unmounting a different mount after a path is replaced. If the kernel cannot
+  safely relocate a mount, including shared-parent propagation restrictions,
+  the rootfs is kept. A busy mount is restored when its source directory is
+  unchanged. If restoration is unsafe, the mount stays in the private stage
+  and an error is logged; later cleanup does not cross that mount.
+* When the rootfs directory itself is a mount point, the agent verifies its
+  underlying device and inode against the ownership record using a
+  nonrecursive ``open_tree`` clone. It pins that underlying directory before
+  unmounting and accepts only the same directory afterward. If this proof is
+  unavailable, the mounted entry is retained. Mounted cleanup needs the Linux
+  ``open_tree`` and ``move_mount`` system calls and mount privileges; ordinary
+  unmounted cleanup does not.
+  Normal job-end cleanup uses the same guarded mount removal and retirement.
+  Holder checks and descriptor-relative deletion run afterward in the background;
+  an uncertain inventory keeps the retired tree.
+* A process can hold a detached mount descriptor for an extracted rootfs
+  descendant without listing that mount in any inspected mount namespace.
+  When its source cannot be resolved, Spur conservatively retains rootfs
+  candidates on the same underlying filesystem. References on other
+  filesystems do not retain those candidates. Releasing the descriptor lets
+  the next cleanup pass reclaim the tree.
+* The pass then renames the confirmed, unmounted rootfs into ``spur:trash``,
+  still under its job's lock, freeing the job's path before the agent accepts
+  work. The trash must be daemon-owned and accessible only to that owner;
+  Spur creates it that way and checks it before unmounting. A failed move keeps
+  the rootfs. A changed entry is moved back when possible; if that also fails,
+  it remains quarantined and the error is logged. Before moving the tree,
+  Spur persists its expected inode in a private retirement record under
+  ``spur:owners/spur:retired:<trash-name>``. A mismatch never gains authority
+  from the contents currently occupying that name.
+* The trash is emptied in the background after ``spurd`` starts serving,
+  without a job lock or a deletion time limit. Each tree gets a fresh thread
+  and bind-source check after retirement and before deletion. These checks use
+  the retired path and inode, so a new run with the same job id does not keep
+  unrelated old trash. A held tree or an uncertain inventory remains in trash.
+  Stopping ``spurd`` halts traversal at its next boundary. The next startup
+  resumes only entries matching trusted retirement records, with the same
+  holder checks; unmarked or mismatched leftovers remain for administrator
+  recovery. A busy mount left in staging is never crossed.
+  Normal and recovered container completions also schedule background trash
+  cleanup, so root filesystems retired after startup can be reclaimed.
+  The cleanup epoch is guarded from configuration through startup and the
+  serving lifetime. An early startup error or cancellation stops queued
+  reclamation even before the background handle is spawned.
+* Failed overlay preparation uses guarded rollback before extraction fallback.
+  An unsafe unmount or changed ownership stops setup and retains the partial
+  tree. Successful rollback retires that tree and extraction uses a fresh
+  directory; holders of the old tree are checked before background deletion.
+  Overlay writes and the work directory share one tmpfs.
+
+Container rootfs decisions are logged as ``retained container rootfs:
+<reason>``, ``retained locally owned directories``, ``kept container
+rootfs: <reason>``, ``queued orphan container rootfs for background deletion``,
+``deleting orphan container rootfs``, ``deleted orphan container rootfs`` or
+``failed to delete orphan container rootfs; will reconsider on next startup``. A
+trash that is unsafe logs ``kept container rootfs: the trash is unusable`` for
+each rootfs (left as it was) and ``skipped unsafe or unreadable container
+trash`` for its contents; an entry in it that cannot be opened logs ``skipped
+unexpected container trash entry``. A finished background run logs ``background
+container rootfs cleanup finished deleted=<n> kept=<n> failed=<n>``.
+
+Directories kept because the activity inventory was uncertain, or the
+controller did not confirm them (per batch of 128 job ids), are logged with a
+count (``retained directories: <reason>``); directories left when the time runs out
+log ``retained remaining directories`` with the reason. Each path is logged at
+debug level. Directories still in use log ``retained locally owned directories``
+or ``retained job spool: runtime session, cgroup or process still holds it``;
+removals log ``deleted orphan job spool``. The pass ends with ``startup job
+spool cleanup finished deleted=<n> retained=<n> errors=<n> queued_rootfs=<n>``,
+where ``queued_rootfs`` counts trash entries left for the background run,
+including those from an earlier start.
+
 Quick Start: Two-Node Cluster
 -----------------------------
 

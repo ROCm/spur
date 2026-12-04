@@ -261,6 +261,36 @@ from the checkout's protocol definition and uses the configured test binaries.
 Containers, the temporary image, and remote build files are removed at teardown.
 The pytest temporary directory retains the result and agent log for each case.
 
+Startup spool cleanup
+~~~~~~~~~~~~~~~~~~~~~
+
+``test_startup_spool_cleanup.py`` runs a rootful ``spurd`` with real cgroups on
+the first configured native-host node. That node needs cgroup v2, ``sudo``
+access, and mount namespaces. Container cases also need ``mksquashfs`` on the
+test runner and ``unsquashfs`` on the node; the base-mount cases need
+``open_tree`` and ``move_mount`` support with mount privileges.
+
+The cases plant explicit crash leftovers with trusted ownership records and
+check that confirmed orphans are removed while pending jobs, process holders,
+mounts, symlinks, and populated cgroups are protected. Real container jobs
+exercise ownership creation and survival across two agent restarts. Named
+containers and roots with missing, mismatched, unsupported or unsafe records
+remain intact; foreign bind mounts and unsafe trash cannot redirect deletion.
+Confirmed root filesystems are unmounted during startup and deleted in the
+background after the agent serves.
+
+The test writes to the node's real ``/var/spool/spur`` and
+``/sys/fs/cgroup/spur`` and starts the controller at job id 1000. Pre-existing
+``job<N>`` directories below that id can be treated as absent and deleted if no
+local owner protects them. Container root filesystems additionally require
+matching automatic provenance. Run only on disposable nodes; multiple test
+nodes on one host need separate PID, mount and cgroup namespaces and private
+spool directories.
+
+.. code-block:: bash
+
+   pytest tests/native_host/e2e/test_startup_spool_cleanup.py -v
+
 End-to-End Tests (Kubernetes)
 -----------------------------
 

@@ -12,12 +12,14 @@ a controller-driven k0s layer whose k0s process is owned by systemd, not by
 
 ### Rootfs
 
-- `setup_rootfs` loop-mounts the squashfs read-only under a tmpfs overlay (no
-  disk copy) only for a root agent and an unnamed container. A non-root agent,
-  a named container, or an overlay failure falls back to `unsquashfs`
-  extraction.
-- Named containers reuse an existing rootfs directory across jobs. Unnamed
-  ones are torn down after the job (`cleanup_rootfs`).
+- `setup_rootfs` attempts a read-only squashfs mount with a writable overlay
+  only for a root agent and an unnamed container. A non-root agent, a named
+  container, or a safely rolled-back overlay preparation failure uses `unsquashfs` extraction.
+- Named containers preserve their rootfs across jobs and agent restarts, even
+  when their names resemble automatic job/step roots. Normal teardown and the
+  startup orphan pass require matching automatic provenance; legacy unmarked
+  roots remain untouched. Setup/record coupling is in `crates/spurd/AGENTS.md`;
+  startup ordering and safe mount handling are in the job execution notes.
 - `mksquashfs` (import) and `unsquashfs` (extraction) both come from
   `squashfs-tools`; a missing tool fails with an install hint.
 
@@ -192,3 +194,14 @@ replicated; the provisioning clock is leader-local (see
   control-plane nodes write the provisioner manifest into k0s's
   manifest-deployer directory (`K0S_MANIFESTS_DIR`), which k0s applies and
   reconciles, giving PVC support.
+
+Overlay upper data and work are siblings on the same tmpfs under `upper/`.
+Failed setup delegates rollback to guarded rootfs retirement; unsafe unmounts
+or changed identities stop fallback. Successful retirement frees the original
+path for extraction, and background deletion checks holders of the retired tree.
+
+`setup_rootfs_under` chooses overlay only after `overlay_cleanup_available`
+checks the pinned base directory's mount propagation and cleanup syscalls.
+Shared or uncertain parents select extraction before layer creation, so normal
+completion can retire the root without unsafe unmounts. Guarded rollback still
+handles policy or mount changes after the capability probe.

@@ -26,6 +26,7 @@ separately because they are reached by genuinely different setups:
     node; concurrent `srun --overlap` steps run one container per node.
 """
 
+import json
 import shlex
 import threading
 import time
@@ -1075,22 +1076,25 @@ class TestSrunContainerStepSupervision:
         assert out.count("tick 1\n") == 1, f"the step must not have been restarted:\n{out}"
 
     def test_pty_container_step_survives_an_agent_restart(self, step_container_cluster):
-        # The combination of gaps 1 and 2: a fresh per-step container built
-        # for an interactive PTY session must be just as durable as either
-        # one alone.
         cluster = step_container_cluster
         img = cluster.step_container_image
         job_name = f"pty-container-restart-{time.time_ns()}"
         node = cluster.node_names[0]
+        progress = f"{cluster.remote_dir}/{job_name}.out"
         result: dict = {}
 
         def run():
-            result["code"], result["out"] = cluster.srun_with_exit([
+            command = cluster._cli_command([
+                "srun",
                 "-N", "1", "-w", node, "-t", "0:02", "-J", job_name, "--pty",
                 f"--container-image={img}",
                 "bash", "-c",
                 "i=1; while [ $i -le 20 ]; do echo tick $i; sleep 1; i=$((i+1)); done; echo SURVIVED",
             ])
+            pipeline = f"set -o pipefail; {command} 2>&1 | tee {shlex.quote(progress)}"
+            result["code"], result["out"] = cluster.nodes[0].exec_with_exit(
+                f"bash -c {shlex.quote(pipeline)}"
+            )
 
         thread = threading.Thread(target=run)
         thread.start()
@@ -1106,15 +1110,24 @@ class TestSrunContainerStepSupervision:
             assert job_id, "expected the pty+container job to appear before the restart"
 
             before: set = set()
+            visible = ""
             while time.time() < deadline:
-                # An interactive PTY session's own workload runs under the
-                # shared terminal placeholder, a reserved step id, not a
-                # numbered one of its own.
+                # A provisional descriptor can predate the client's initial PTY response.
+                visible = cluster.nodes[0].read_file(progress)
                 before = _reserved_step_sessions_for_job(cluster, job_id)
-                if before:
+                if before and "tick 1\r\n" in visible:
+                    break
+                if not thread.is_alive():
                     break
                 time.sleep(1)
-            assert before, "expected a supervisor for the pty+container step before the restart"
+            assert before and "tick 1\r\n" in visible, (
+                f"expected an established pty+container session before the restart:\n{visible}"
+            )
+            identities = {}
+            for session in before:
+                path = f"{cluster.state_dir}/runtime/{session}/descriptor.json"
+                descriptor = json.loads(cluster.nodes[0].read_file(path))
+                identities[session] = (descriptor["pid"], descriptor["process_start_ticks"])
 
             cluster.restart_agent(0)
             cluster.wait_agent_serving(0)
@@ -1124,6 +1137,14 @@ class TestSrunContainerStepSupervision:
                 "the pty+container step's supervisor must outlive the agent that spawned it: "
                 f"{sorted(before)} before the restart, {sorted(after)} after"
             )
+            for session, (pid, ticks) in identities.items():
+                path = f"{cluster.state_dir}/runtime/{session}/descriptor.json"
+                descriptor = json.loads(cluster.nodes[0].read_file(path))
+                assert (descriptor["pid"], descriptor["process_start_ticks"]) == (pid, ticks), descriptor
+                stat = cluster.nodes[0].read_file(f"/proc/{pid}/stat")
+                fields = stat.rsplit(")", 1)[-1].split()
+                assert fields and fields[0] not in {"Z", "X"}, stat
+                assert int(fields[19]) == ticks, stat
         finally:
             thread.join(timeout=60)
 
