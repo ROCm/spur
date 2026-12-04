@@ -107,10 +107,43 @@ the long-form subcommands, which take ``--selector`` as comma-separated
    scontrol delete-partition --name gpu
 
 All three require the **Administrator** role (see
-:ref:`privileged-operations`). ``delete`` refuses a partition that still has
-running, completing, or suspended jobs, or that a reservation is bound to with
-``PartitionName=`` (see :doc:`/admin-guide/reservations`). Delete the
-reservation first.
+:ref:`privileged-operations`). ``delete`` refuses a partition that an unfinished
+job still uses, or that a reservation is bound to with ``PartitionName=`` (see
+:doc:`/admin-guide/reservations`; delete the reservation first). The error names
+the lowest-numbered such job and its state:
+
+.. code-block:: text
+
+   partition 'cpu' in use by job 1042 (PENDING)
+
+A job uses every partition in its ``--partition`` list, and the one it runs in,
+until it reaches a final state (completed, failed, cancelled, timed out, node
+failure, deadline, or out of memory). Pending, held, running, completing,
+suspended, requeued, and preempted jobs all count. Cancel the job, move it with
+``scontrol update JobId=<id> Partition=<other>``, or wait for it to finish.
+
+This is stricter than Slurm in two places, because Spur does not rewrite a job's
+partition list when a partition is deleted:
+
+- A running job blocks every partition it listed, not just the one it runs in.
+  Otherwise a requeue or preemption would send it back to pending with a name
+  that no longer exists.
+- A completing job still blocks deletion; Slurm treats it as finished.
+
+``scontrol delete`` of the default partition is allowed and logs a warning; jobs
+submitted without ``-p`` then go to the first remaining partition. ``scontrol requeue`` of a
+finished job that names a deleted partition is refused with the missing name;
+update the job's partition first.
+
+When ``spur.conf`` drops a partition that an unfinished job uses,
+``scontrol reconfigure`` keeps the partition, logs a warning naming the job, and
+tries again on the next reconfigure. Slurm instead kills the running jobs in it,
+and fails pending jobs left with no valid partition; Spur never ends a job
+because of a config edit.
+
+A pending job left behind by a deletion made before this check existed shows the
+reason ``PartitionConfig`` and never starts. Free it with
+``scontrol update JobId=<id> Partition=<existing>``, or cancel it.
 
 A GPU partition can give GPU jobs a default number of CPUs per GPU with
 ``def_cpu_per_gpu`` (Slurm's ``DefCpuPerGPU``; see
