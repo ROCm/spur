@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use tracing::{Level, Subscriber};
-use tracing_subscriber::filter::DynFilterFn;
+use tracing_subscriber::filter::{filter_fn, DynFilterFn, FilterExt, LevelFilter};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
@@ -25,10 +25,18 @@ fn subscriber<W>(env_filter: EnvFilter, writer: W) -> impl Subscriber + Send + S
 where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
-    tracing_subscriber::registry().with(env_filter).with(
+    // The replay span bypasses `env_filter`: a target filter that hides it
+    // would also hide that the events under it are replays.
+    let replay_span = filter_fn(|meta| meta.is_span() && meta.name() == WAL_REPLAY_SPAN)
+        .with_max_level_hint(LevelFilter::INFO);
+    // Without a hint on the replay filter, `and()` drops the hint of
+    // `env_filter` and the global max level becomes TRACE.
+    let replay_events = wal_replay_filter().with_max_level_hint(LevelFilter::TRACE);
+    let output = env_filter.or(replay_span).and(replay_events);
+    tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
-            .with_filter(wal_replay_filter()),
+            .with_filter(output),
     )
 }
 
@@ -76,9 +84,13 @@ mod tests {
     /// Runs `f` under the production subscriber stack with a capturing writer.
     /// The global subscriber is untouched, so tests can run in parallel.
     fn capture(f: impl FnOnce()) -> String {
+        capture_with("info", f)
+    }
+
+    fn capture_with(filter: &str, f: impl FnOnce()) -> String {
         let out = Captured::default();
         let sink = out.clone();
-        let sub = subscriber(EnvFilter::new("info"), move || sink.clone());
+        let sub = subscriber(EnvFilter::new(filter), move || sink.clone());
         tracing::subscriber::with_default(sub, f);
         out.text()
     }
@@ -147,5 +159,32 @@ mod tests {
         });
         assert!(!out.contains("debug-outside"), "{out}");
         assert!(out.contains("info-outside"), "{out}");
+    }
+
+    #[test]
+    fn replay_is_detected_when_the_filter_disables_the_replay_span_target() {
+        let out = capture_with("warn,spurctld::cluster=info", || {
+            tracing::info!(target: "spurctld::cluster", "live-before");
+            {
+                let _g =
+                    tracing::info_span!(target: "spurctld::raft", WAL_REPLAY_SPAN, index = 3u64)
+                        .entered();
+                tracing::info!(target: "spurctld::cluster", "replayed-info");
+                tracing::warn!(target: "spurctld::cluster", "replayed-warn");
+            }
+            tracing::info!(target: "spurctld::cluster", "live-after");
+        });
+        assert!(!out.contains("replayed-info"), "{out}");
+        assert!(out.contains("replayed-warn"), "{out}");
+        assert!(out.contains("live-before"), "{out}");
+        assert!(out.contains("live-after"), "{out}");
+    }
+
+    #[test]
+    fn level_hint_follows_the_env_filter() {
+        for (filter, hint) in [("debug", LevelFilter::DEBUG), ("info", LevelFilter::INFO)] {
+            let sub = subscriber(EnvFilter::new(filter), std::io::sink);
+            assert_eq!(sub.max_level_hint(), Some(hint), "{filter}");
+        }
     }
 }
