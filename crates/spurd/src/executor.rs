@@ -608,6 +608,8 @@ fn prolog_context(cfg: &JobLaunchConfig) -> spur_core::hooks::HookContext {
 /// only the launch's own GPUs and number them from 0, so the selectors follow.
 /// A step with GPUs of its own runs under its own filter or not at all; any
 /// other launch, a container included, is fenced by its job's filter.
+/// Only the plan's values hold node-wide ids: an inherited selector is the
+/// user's, or the fenced batch job's and so already local.
 fn apply_host_device_env(
     env: &mut HashMap<String, String>,
     cfg: &JobLaunchConfig,
@@ -616,10 +618,11 @@ fn apply_host_device_env(
     let Some(plan) = &cfg.host_device_plan else {
         return;
     };
-    env.extend(plan.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let mut plan_env = plan.env.clone();
     if cfg.step_limits.gpus.is_some() || job_has_device_filter {
-        spur_core::task_launch::localize_gpu_selectors(env, &plan.gpu_ids);
+        spur_core::task_launch::localize_gpu_selectors(&mut plan_env, &plan.gpu_ids);
     }
+    env.extend(plan_env);
 }
 
 /// A typed step runs under its own CPUs, not the whole job's; untyped steps
@@ -4766,10 +4769,30 @@ mod tests {
                 gpus: Some(vec![1, 3]),
                 ..Default::default()
             },
-            environment: gpu_env(&[("SPUR_JOB_GPUS", "1,3"), ("ROCR_VISIBLE_DEVICES", "1,3")]),
-            ..gpu_plan_cfg(&[1, 3], &[])
+            ..gpu_plan_cfg(
+                &[1, 3],
+                &[("SPUR_JOB_GPUS", "1,3"), ("ROCR_VISIBLE_DEVICES", "1,3")],
+            )
         };
         let env = host_device_env(&step, false);
+        assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
+        assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
+    }
+
+    /// With `no_gpu_env` the plan sets no selector, so a step inside a fenced
+    /// batch job keeps the batch job's selector, which is already local.
+    #[test]
+    fn an_inherited_selector_is_not_renumbered_again() {
+        let step = JobLaunchConfig {
+            step_id: 0,
+            step_limits: StepLimits {
+                gpus: Some(vec![1, 3]),
+                ..Default::default()
+            },
+            environment: gpu_env(&[("ROCR_VISIBLE_DEVICES", "0,1")]),
+            ..gpu_plan_cfg(&[1, 3], &[("SPUR_JOB_GPUS", "1,3")])
+        };
+        let env = host_device_env(&step, true);
         assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
         assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
     }

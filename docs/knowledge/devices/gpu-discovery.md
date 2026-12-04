@@ -164,9 +164,11 @@ User-visible semantics are in `docs/user-guide/interactive.rst`.
   (including `ZE_AFFINITY_MASK`); user-visible behavior is in
   `docs/user-guide/interactive.rst`. It runs once per launch, in
   `apply_host_device_env` (`spurd/src/executor.rs`), for a step with its own
-  GPUs or when `has_device_filter` finds Spur's filter on the job cgroup. A
-  second pass would read the local numbers as node ids (GPUs 1,3 become
-  `0,0`), so the agent hands a step's node-wide ids to the executor unchanged.
+  GPUs or when `has_device_filter` finds Spur's filter on the job cgroup. It
+  renumbers only `HostInjectionPlan.env`, never the inherited env: a step
+  inherits the batch job's local numbers through srun's export, and a second
+  pass would read them as node ids (GPUs 1,3 become `0,0`). So the agent puts
+  a step's own selectors, `--gpu-bind` included, in the plan's env.
 - The local numbers are positions in `HostInjectionPlan.gpu_ids`, which
   `rocr_ordered_gpu_ids` sorts by KFD topology node: ROCr numbers the GPUs it
   can open in that order. It can differ from the render-minor order of the ids,

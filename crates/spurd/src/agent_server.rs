@@ -9511,10 +9511,7 @@ impl SlurmAgent for AgentService {
                 .map_err(|e| {
                     Status::failed_precondition(format!("device injection plan failed: {}", e))
                 })?;
-            let env = host_plan.env.clone();
-            // Already merged into senv below with correct --gpu-bind precedence;
-            // clear so executor::launch_job doesn't re-apply it and clobber that.
-            host_plan.env.clear();
+            let env = std::mem::take(&mut host_plan.env);
             (env, Some(host_plan), Some(container_plan))
         };
         maybe_deny_gpu_env(&mut gpu_env, &launch_gpus);
@@ -9527,10 +9524,13 @@ impl SlurmAgent for AgentService {
         senv.set_with_slurm_twin("SPUR_NODELIST", &step_nodelist);
         senv.set_with_slurm_twin("SPUR_JOB_NODELIST", &job_nodelist);
         senv.set_with_slurm_twin("SPUR_CPUS_ON_NODE", cpus);
+        spur_core::task_launch::apply_gpu_bind_env(&mut gpu_env, &req.environment, &launch_gpus);
         senv.extend(&gpu_env);
-        let mut bind_env = HashMap::new();
-        spur_core::task_launch::apply_gpu_bind_env(&mut bind_env, &req.environment, &launch_gpus);
-        senv.extend(&bind_env);
+        // The executor renumbers only the plan's env, not what the step inherited.
+        let host_device_plan = host_device_plan.map(|mut plan| {
+            plan.env = gpu_env;
+            plan
+        });
         if let Some(cpu_bind) = spur_core::task_launch::unsupported_cpu_bind(&req.environment) {
             warn!(
                 job_id,
