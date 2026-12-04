@@ -162,11 +162,13 @@ the main network interface (for example ``eth0``) come before the rules of the h
 ``REJECT`` rule of the host in ``FORWARD`` does not stop the packets that these rules
 accept.
 
-If you cannot reboot, first look at the rules that do not belong to Kubernetes.
-kube-router also adds rules without ``KUBE`` in the name: ``FORWARD`` rules with the
-comments ``allow inbound traffic to pods``, ``allow outbound traffic from pods`` and
-``allow outbound node port traffic ...``, and a ``MASQUERADE`` rule that matches the
-``kube-router-*`` ipsets. The filter below removes them too:
+If you cannot reboot, first find out if other software has rules in iptables. The
+commands below are for inspection only. They print the rules that do not belong to
+Kubernetes, and they do not change any rule. kube-router also adds rules without ``KUBE``
+in the name: ``FORWARD`` rules with the comments ``allow inbound traffic to pods``,
+``allow outbound traffic from pods`` and ``allow outbound node port traffic ...``, and a
+``MASQUERADE`` rule that matches the ``kube-router-*`` ipsets. The filter also hides
+these rules from the output:
 
 .. code-block:: bash
 
@@ -180,10 +182,14 @@ example ``iptables v1.8.7`` on Ubuntu 22.04. Then ``iptables-save`` prints
 table, also the rules of other software. If you see this line, look at the rules with
 ``sudo nft list ruleset``. Do not flush the tables. Reboot the host instead.
 
-If no other software (for example Docker or a host firewall in iptables) has rules there,
-flush all tables and destroy the ipsets. The ``ipset`` command is not always installed
-(for example on Ubuntu 22.04 and 24.04). If it is missing, install it first, for example
-with ``sudo apt-get install ipset``:
+If the output shows rules of other software, for example Docker or a host firewall in
+iptables, this page gives no automatic cleanup without a reboot. Reboot the host, or find
+the Kubernetes rules in the full ``iptables-save`` and ``ip6tables-save`` output and
+remove them by hand.
+
+If no other software has rules there, flush all tables and destroy the ipsets. The
+``ipset`` command is not always installed (for example on Ubuntu 22.04 and 24.04). If it is
+missing, install it first, for example with ``sudo apt-get install ipset``:
 
 .. code-block:: bash
 
