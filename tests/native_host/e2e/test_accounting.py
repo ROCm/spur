@@ -1466,6 +1466,31 @@ class TestTwoPartitionQosMaxWallReapplied:
         _assert_limit_holds(c, job_id, "4:00:00")
 
 
+class TestPartitionMaxTimeWithReapply(_UnboundedPartition):
+    """A lowered partition MaxTime keeps a pending job's inherited limit
+    schedulable, and leaves a running job's limit alone."""
+
+    def test_a_lowered_max_time_reaches_only_the_pending_job(self, accounting_cluster):
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=wallcap", "maxwall=240"])
+        time.sleep(15)
+
+        running = _submit_untimed(c, "maxtime-running", "wallcap")
+        script = c.write_file("maxtime-pending.sh", "#!/bin/bash\nsleep 3000\n")
+        pending = parse_job_id(
+            c.sbatch(["-J", "maxtime-pending", "-N", "1", "-q", "wallcap", "-H", script])
+        )
+        assert pending is not None
+        for job_id in (running, pending):
+            assert _wait_time_limit(c, job_id) == "4:00:00"
+        wait_job_state(c, running, "R", timeout=30)
+
+        c.scontrol("update", "PartitionName=default", "MaxTime=00:30:00")
+
+        assert _wait_limit(c, pending, "30:00") == "30:00", "the pending job must fit the new MaxTime"
+        _assert_limit_holds(c, running, "4:00:00")
+
+
 class TestOwnerLimitReappliedAcrossTheSwitch:
     """An owner's limit set once ``reapply_max_wall`` is on reaches a controller
     rebuilt from the log, even when it shortens a limit an operator raised before
