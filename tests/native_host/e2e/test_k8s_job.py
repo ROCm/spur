@@ -857,8 +857,40 @@ def _wait_deployment_ready(c, path: str, name: str, replicas: int, timeout: int 
         wait_until(ready, timeout_s=timeout, interval_s=3, tolerate=(Exception,),
                    desc=f"deployment {name} has {replicas} ready replica(s)")
     except TimeoutError as error:
+        _, reasons = c.k8s_job_kubectl(
+            path, "get pods -o jsonpath='{.items[*].status.containerStatuses[*].state.waiting.reason}'")
+        if any(failure in reasons for failure in IMAGE_PULL_FAILURES):
+            pytest.skip(f"the nodes cannot pull {BUSYBOX_IMAGE}")
         _, pods = c.k8s_job_kubectl(path, "get pods -o wide")
         raise TimeoutError(f"{error}\n{pods}") from error
+
+
+def _assert_pod_stays_within_slice_cpus(c, index: int, job_id: int, path: str, cpus: int) -> None:
+    """Run a pod with more busy threads than the slice has CPUs, and check the slice's CPU use."""
+    node = c.node_names[index]
+    slice_dir = _slice_dir(job_id)
+    threads = cpus + 2
+    _create_deployment(c, path, "burner", 1, f"for i in $(seq {threads}); do (while :; do :; done) & done; wait")
+    _wait_deployment_ready(c, path, "burner", 1)
+
+    def read_usage() -> tuple[float, int]:
+        out = c.nodes[index].exec(f"date +%s.%N; grep '^usage_usec' {slice_dir}/cpu.stat").split()
+        return float(out[0]), int(out[-1])
+
+    window_secs = 20
+    start, used_before = read_usage()
+    wait_until(lambda: time.time() >= start + window_secs, timeout_s=window_secs + 30, interval_s=2,
+               desc=f"a {window_secs} s measuring window on {node}")
+    end, used_after = read_usage()
+    rate = (used_after - used_before) / 1e6 / (end - start)
+    assert rate <= cpus * 1.1, (
+        f"expected a pod with {threads} busy threads to use at most the slice's {cpus} CPUs (+10%), "
+        f"the slice used {rate:.2f} CPUs on average over {end - start:.0f} s"
+    )
+    assert rate >= cpus * 0.5, (
+        f"expected the burner to keep at least half of the slice's {cpus} CPUs busy, got {rate:.2f}; "
+        "the test would prove nothing"
+    )
 
 
 def _assert_slice_matches_job_cgroup(c, index: int, job_id: int) -> None:
@@ -914,11 +946,11 @@ class TestClusterResourceLimits:
     """The whole cluster runs inside a systemd slice ``spurk8s_<job>.slice`` limited to the job's
     allocation on each node. See ``docs/user-guide/kubernetes-clusters.rst``."""
 
-    def test_the_cluster_runs_inside_a_slice_sized_to_the_job_and_kubernetes_reports_it_as_allocatable(
+    def test_the_cluster_is_limited_to_a_slice_sized_to_the_job_and_kubernetes_reports_it_as_allocatable(
         self, k8s_job_cluster,
     ):
-        """One test for the slice and for Allocatable: the cluster fixture is per test, and both
-        need the same two-node cluster, so a single bring-up serves both."""
+        """The slice, Allocatable and, on a node with CPUs set aside, the CPU limit of a pod share
+        one two-node cluster, because the cluster fixture is per test and a bring-up is slow."""
         c = k8s_job_cluster
         c.require_nodes(2)
         nodes = c.node_names[:2]
@@ -939,70 +971,29 @@ class TestClusterResourceLimits:
             )
         _assert_worker_inside_slice(c, worker_index, job)
 
+        slice_dir = _slice_dir(job)
+        cpus = len(expand_cpulist(_cgroup_value(c, worker_index, f"{slice_dir}/cpuset.cpus.effective")))
+        memory = int(_cgroup_value(c, worker_index, f"{slice_dir}/memory.max"))
+        online = int(c.nodes[worker_index].exec("getconf _NPROCESSORS_ONLN").strip())
         code, size, err, path = _fetch_served_kubeconfig(c, str(job), "slice", "root")
         try:
             assert code == 0 and size > 0, f"expected to fetch the kubeconfig (exit {code}):\n{err}"
             worker = _wait_api(c, path, expect_rows=1)[0][0]
             allocatable_cpu = _cpu_quantity(_node_jsonpath(c, path, worker, "{.status.allocatable.cpu}"))
             allocatable_memory = _memory_quantity(_node_jsonpath(c, path, worker, "{.status.allocatable.memory}"))
+            assert allocatable_cpu == cpus, (
+                f"expected Allocatable cpu of {worker} to equal the {cpus} CPUs of the slice, got {allocatable_cpu}"
+            )
+            assert memory * 0.95 <= allocatable_memory <= memory, (
+                f"expected Allocatable memory of {worker} within 5% below the slice's memory.max ({memory}), "
+                f"got {allocatable_memory}"
+            )
+            # A CPU limit shows only on a node with CPUs set aside; a job that gets every CPU has none to see.
+            if cpus < online:
+                _assert_pod_stays_within_slice_cpus(c, worker_index, job, path, cpus)
         finally:
             _drop(c, path)
-        slice_dir = _slice_dir(job)
-        cpus = len(expand_cpulist(_cgroup_value(c, worker_index, f"{slice_dir}/cpuset.cpus.effective")))
-        memory = int(_cgroup_value(c, worker_index, f"{slice_dir}/memory.max"))
-        assert allocatable_cpu == cpus, (
-            f"expected Allocatable cpu of {worker} to equal the {cpus} CPUs of the slice, got {allocatable_cpu}"
-        )
-        assert memory * 0.95 <= allocatable_memory <= memory, (
-            f"expected Allocatable memory of {worker} within 5% below the slice's memory.max ({memory}), "
-            f"got {allocatable_memory}"
-        )
         assert _end_job(c, job, [0, 1]) == "CA"
-
-    def test_a_pod_cannot_use_more_cpu_than_the_slice(self, k8s_job_cluster):
-        """Only meaningful when the slice has fewer CPUs than the node, as with CPUs set aside
-        for node services. A job that gets the whole node skips."""
-        c = k8s_job_cluster
-        node = c.node_names[0]
-        job = _submit(c, "burn", nodelist=[node])
-        _first_script_view(c, job, "burn")
-        slice_dir = _slice_dir(job)
-        cpus = len(expand_cpulist(_cgroup_value(c, 0, f"{slice_dir}/cpuset.cpus.effective")))
-        online = int(c.nodes[0].exec("getconf _NPROCESSORS_ONLN").strip())
-        if cpus >= online:
-            pytest.skip(f"the job's slice has all {online} CPUs of {node}; "
-                        "a CPU limit can only be seen on a node with CPUs set aside")
-
-        code, size, err, path = _fetch_served_kubeconfig(c, str(job), "burn", "root")
-        try:
-            assert code == 0 and size > 0, f"expected to fetch the kubeconfig (exit {code}):\n{err}"
-            _wait_api(c, path, expect_rows=1)
-            threads = cpus + 2
-            _create_deployment(c, path, "burner", 1,
-                               f"for i in $(seq {threads}); do (while :; do :; done) & done; wait")
-            _wait_deployment_ready(c, path, "burner", 1)
-        finally:
-            _drop(c, path)
-
-        def read_usage() -> tuple[float, int]:
-            out = c.nodes[0].exec(f"date +%s.%N; grep '^usage_usec' {slice_dir}/cpu.stat").split()
-            return float(out[0]), int(out[-1])
-
-        window_secs = 20
-        start, used_before = read_usage()
-        wait_until(lambda: time.time() >= start + window_secs, timeout_s=window_secs + 30, interval_s=2,
-                   desc=f"a {window_secs} s measuring window on {node}")
-        end, used_after = read_usage()
-        rate = (used_after - used_before) / 1e6 / (end - start)
-        assert rate <= cpus * 1.1, (
-            f"expected a pod with {threads} busy threads to use at most the slice's {cpus} CPUs (+10%), "
-            f"the slice used {rate:.2f} CPUs on average over {end - start:.0f} s"
-        )
-        assert rate >= cpus * 0.5, (
-            f"expected the burner to keep at least half of the slice's {cpus} CPUs busy, got {rate:.2f}; "
-            "the test would prove nothing"
-        )
-        assert _end_job(c, job, [0]) == "CA"
 
     def test_teardown_removes_the_slice_and_every_container(self, k8s_job_cluster):
         c = k8s_job_cluster
