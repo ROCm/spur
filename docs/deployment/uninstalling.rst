@@ -75,8 +75,8 @@ items. Remove them on each node:
    * - PersistentVolume data in ``/var/lib/local-path-provisioner``
        (``[cluster].local_path_dir``)
      - local-path provisioner
-   * - ``/var/lib/kubelet``, ``/run/k0s``, ``/usr/libexec/k0s``, ``/var/run/cdi``
-     - kubelet, k0s, DRA drivers
+   * - ``/var/lib/kubelet``, ``/run/k0s``, ``/usr/libexec/k0s``
+     - kubelet, k0s
    * - Additional CDI specs ``/etc/cdi/amd-<N>.json``
      - ``spurd`` (hosts with more than one GPU spec)
    * - ``/etc/cni/net.d``, ``/opt/cni/bin``, ``/var/lib/cni``
@@ -104,10 +104,8 @@ items. Remove them on each node:
 .. code-block:: bash
 
    sudo rm -f /usr/local/bin/k0s
-   sudo rm -rf /etc/k0s /var/lib/kubelet /run/k0s /usr/libexec/k0s /var/run/cdi
+   sudo rm -rf /etc/k0s /var/lib/kubelet /run/k0s /usr/libexec/k0s
    sudo rm -rf /var/lib/local-path-provisioner     # deletes all PVC data
-   sudo rm -f /etc/cdi/amd-*.json
-   sudo rmdir /etc/cdi 2>/dev/null || true
 
 Remove the CNI, containerd and pod log directories only if no other software on the host
 uses them, for example Docker or another Kubernetes distribution:
@@ -117,6 +115,18 @@ uses them, for example Docker or another Kubernetes distribution:
    sudo rm -rf /etc/cni/net.d /opt/cni/bin /var/lib/cni
    sudo rmdir /etc/cni /opt/cni 2>/dev/null || true
    sudo rm -rf /opt/containerd /run/containerd /run/nri /var/log/pods /var/log/containers
+
+Other container runtimes and device drivers also write CDI specs to ``/etc/cdi`` and
+``/var/run/cdi``, and other software can use the same file names as Spur. Spur writes
+only ``/etc/cdi/amd.json`` and ``/etc/cdi/amd-<N>.json``, and it writes nothing to
+``/var/run/cdi``. Do not remove ``/var/run/cdi``. A spec that Spur wrote has the
+annotation ``"spur.amd.com/auto-detected": "true"``. Remove only the files that have it:
+
+.. code-block:: bash
+
+   grep -l '"spur.amd.com/auto-detected": "true"' \
+     /etc/cdi/amd.json /etc/cdi/amd-*.json 2>/dev/null | xargs -r sudo rm -f
+   sudo rmdir /etc/cdi 2>/dev/null || true
 
 To remove the iptables rules, the ipsets and the kernel modules, and to set the kernel
 settings back to their values before ``spur k8s up``, reboot the host. ``k0s reset`` also
@@ -198,10 +208,11 @@ that the node has:
    sudo systemctl disable --now k0scontroller   # k0sworker on a worker node
    sudo k0s reset
    sudo rm -f /etc/systemd/system/k0scontroller.service \
-     /etc/systemd/system/k0sworker.service /etc/k0s/token /etc/cdi/amd.json
+     /etc/systemd/system/k0sworker.service /etc/k0s/token
    sudo systemctl daemon-reload
 
-Then do the steps in "Remove what the reset keeps".
+Then do the steps in "Remove what the reset keeps". They also remove the CDI spec
+``/etc/cdi/amd.json`` if Spur wrote it.
 
 Ansible Teardown
 ----------------
