@@ -625,6 +625,8 @@ containerd and every pod) inside a systemd slice named
 - ``AllowedCPUs=`` is the CPUs the job was allocated there.
 - ``MemoryMax=`` is the job's memory limit there. There is no soft limit
   (``MemoryHigh=``) and no task limit.
+- ``MemorySwapMax=0``: the cluster cannot use swap, so a pod that outgrows the
+  limit is killed instead of slowing the node down.
 
 For an exclusive job the numbers are every CPU not set aside for node services
 and the node's schedulable memory, so the ``[[nodes]]`` settings that carve out

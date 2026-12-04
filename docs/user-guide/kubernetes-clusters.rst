@@ -230,8 +230,9 @@ named ``spurk8s_<job id>.slice``.
 - **CPUs.** The cluster runs only on the CPUs your job was allocated on that
   node.
 - **Memory.** The cluster may use at most your job's memory on that node. The
-  limit is hard. A pod that allocates past it is killed for running out of
-  memory, and the node and the rest of the cluster keep running.
+  limit is hard, and the cluster cannot use swap. A pod that allocates past it
+  is killed for running out of memory, and the node and the rest of the cluster
+  keep running.
 - **Kubernetes sees the allocation.** ``kubectl describe node`` shows the
   allocation as the node's ``Allocatable``, so the scheduler places pods within
   it. ``Capacity`` still shows the whole machine. A one-node cluster reserves a
