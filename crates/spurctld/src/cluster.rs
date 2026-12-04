@@ -27,7 +27,7 @@ use spur_core::core_layout::{CoreLayout, NodeCoreSettings};
 use spur_core::end_reason::{Actor, CancelProvenance, LastRequeue, NodeFailure};
 use spur_core::job::{
     effective_gpus, effective_memory_mb, Job, JobId, JobSpec, JobState, NodeCompleteError,
-    PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
+    PendingReason, PreemptPending, RunPlacement, TransitionOutcome, DEFAULT_PRIORITY,
 };
 use spur_core::node::{Node, NodeEvent, NodeSource, NodeState};
 use spur_core::partition::{requested_partition_names, Partition, PreemptMode};
@@ -5588,7 +5588,7 @@ impl ClusterManager {
     /// watchdog on its next pass.
     pub fn reapply_max_wall(&self) -> anyhow::Result<usize> {
         let partitions = self.get_partitions();
-        let lowered: Vec<(JobId, chrono::Duration, u64)> = {
+        let lowered: Vec<(JobId, chrono::Duration, u64, RunPlacement)> = {
             let jobs = self.jobs.read();
             jobs.values()
                 .filter(|j| matches!(j.state, JobState::Pending | JobState::Running))
@@ -5596,16 +5596,22 @@ impl ClusterManager {
                 .filter_map(|j| {
                     let governing = partitions_governing(j, &partitions);
                     let caps = self.wall_caps(&j.spec, &governing);
-                    let limit = lowered_wall_limit(&j.spec, &governing, caps)?;
-                    Some((j.job_id, limit, j.time_limit_writes))
+                    let placement = j.run_placement();
+                    let start_in: &[&Partition] = match placement {
+                        RunPlacement::Waiting => &governing,
+                        RunPlacement::Placed { .. } => &[],
+                    };
+                    let limit = lowered_wall_limit(&j.spec, start_in, caps)?;
+                    Some((j.job_id, limit, j.time_limit_writes, placement))
                 })
                 .collect()
         };
-        for (job_id, limit, writes_seen) in &lowered {
+        for (job_id, limit, writes_seen, computed_for) in &lowered {
             self.propose(WalOperation::JobTimeLimitChange {
                 job_id: *job_id,
                 time_limit_secs: limit.num_seconds(),
                 writes_seen: *writes_seen,
+                computed_for: computed_for.clone(),
             })?;
             info!(
                 job_id,
@@ -10554,6 +10560,7 @@ impl ClusterManager {
                 job_id,
                 time_limit_secs,
                 writes_seen,
+                computed_for,
             } => {
                 if let Some(job) = jobs.get_mut(job_id) {
                     let limit = chrono::Duration::seconds(*time_limit_secs);
@@ -10561,6 +10568,7 @@ impl ClusterManager {
                     let lowers = job.spec.time_limit.is_none_or(|current| limit < current);
                     job.time_limit_writes += 1;
                     if matches!(job.state, JobState::Pending | JobState::Running)
+                        && job.run_placement() == *computed_for
                         && (unchanged || (wall_limit_is_replaceable(&job.spec) && lowers))
                     {
                         job.spec.time_limit = Some(limit);
@@ -14323,26 +14331,31 @@ fn wall_limit_is_replaceable(spec: &JobSpec) -> bool {
 }
 
 /// The partitions whose caps hold `job` now: the one it was placed in, or every
-/// partition it may still start in while it waits. A placed job whose partition has
-/// since been deleted is held by none, never by another partition it requested.
+/// partition it may still start in while it waits. A job is never held by a partition
+/// it did not name, so one whose named partitions were all deleted is held by none.
 fn partitions_governing<'a>(job: &Job, partitions: &'a [Partition]) -> Vec<&'a Partition> {
-    match job.effective_partition.as_deref() {
-        Some(name) => partitions.iter().filter(|p| p.name == name).collect(),
+    if let Some(name) = job.effective_partition.as_deref() {
+        return partitions.iter().filter(|p| p.name == name).collect();
+    }
+    match job.spec.partition.as_deref().filter(|p| !p.is_empty()) {
+        Some(requested) => spur_core::partition::matched_partitions(Some(requested), partitions),
         None => partitions_for_defaulting(&job.spec, partitions),
     }
 }
 
 /// The limit to lower `spec` to now that a `MaxWall` governs it, or `None` when it
 /// already fits, was chosen by someone, or no cap applies. Never lengthens a limit.
+/// `start_in` holds the partitions whose `MaxTime` the limit must still fit for the
+/// job to start; a running job has already started, so it passes none.
 fn lowered_wall_limit(
     spec: &JobSpec,
-    governing: &[&Partition],
+    start_in: &[&Partition],
     caps: WallCaps,
 ) -> Option<chrono::Duration> {
     if !wall_limit_is_replaceable(spec) {
         return None;
     }
-    let cap = chrono::Duration::minutes(i64::from(wall_cap_default(governing, caps)?));
+    let cap = chrono::Duration::minutes(i64::from(wall_cap_default(start_in, caps)?));
     spec.time_limit
         .is_none_or(|current| cap < current)
         .then_some(cap)
@@ -43735,6 +43748,37 @@ state = "UP"
         );
     }
 
+    fn default_partition_only() -> Vec<Partition> {
+        vec![Partition {
+            name: "default".into(),
+            is_default: true,
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn partitions_governing_never_falls_back_to_a_partition_the_job_did_not_name() {
+        let mut spec = basic_spec("named-gone");
+        spec.partition = Some("gpu".into());
+        let partitions = default_partition_only();
+        assert!(super::partitions_governing(&Job::new(1, spec), &partitions).is_empty());
+    }
+
+    #[test]
+    fn partitions_governing_defaults_a_job_that_named_none() {
+        let mut spec = basic_spec("unnamed");
+        spec.partition = None;
+        let partitions = default_partition_only();
+        let governing = super::partitions_governing(&Job::new(1, spec), &partitions);
+        assert_eq!(
+            governing
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["default"]
+        );
+    }
+
     async fn untimed_job_under_burst(cm: &ClusterManager, max_wall: Option<u32>) -> JobId {
         cm.association_cache()
             .insert_allowed_qos("testuser", "research", &["burst"]);
@@ -43888,20 +43932,8 @@ state = "UP"
         if !placed {
             return id;
         }
+        let attempt = reserve_in_cpu(cm, id);
         let res = scalar_alloc(1, 1000);
-        let attempt = cm
-            .reserve_attributed_placement(
-                id,
-                vec!["n1".into()],
-                res.clone(),
-                per_node_for(&["n1"], res.clone()),
-                false,
-                RunAttribution {
-                    effective_partition: Some("cpu".into()),
-                    ..Default::default()
-                },
-            )
-            .expect("reserve");
         cm.activate_job(
             id,
             attempt,
@@ -43914,6 +43946,22 @@ state = "UP"
         .expect("activate");
         settle(cm, id, JobState::Running);
         id
+    }
+
+    fn reserve_in_cpu(cm: &ClusterManager, id: JobId) -> u32 {
+        let res = scalar_alloc(1, 1000);
+        cm.reserve_attributed_placement(
+            id,
+            vec!["n1".into()],
+            res.clone(),
+            per_node_for(&["n1"], res),
+            false,
+            RunAttribution {
+                effective_partition: Some("cpu".into()),
+                ..Default::default()
+            },
+        )
+        .expect("reserve")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -43975,6 +44023,118 @@ state = "UP"
         assert_eq!(
             cm.get_job(id).unwrap().spec.time_limit,
             Some(chrono::Duration::minutes(720))
+        );
+    }
+
+    fn set_partition_max_time(cm: &ClusterManager, name: &str, minutes: u32) {
+        cm.update_partition(
+            name,
+            None,
+            None,
+            None,
+            None,
+            Some(minutes.to_string()),
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            PartitionLimitsUpdate::default(),
+            None,
+        )
+        .unwrap();
+        wait_for("partition MaxTime updated", || {
+            cm.get_partitions()
+                .iter()
+                .any(|p| p.name == name && p.max_time_minutes == Some(minutes))
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_leaves_a_running_job_when_its_partition_max_time_drops() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = job_offered_gpu_and_cpu(&cm, true).await;
+
+        set_partition_max_time(&cm, "cpu", 30);
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 0);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(720))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_keeps_a_pending_job_under_the_max_time_it_must_start_in() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = job_offered_gpu_and_cpu(&cm, false).await;
+
+        set_partition_max_time(&cm, "gpu", 30);
+        set_partition_max_time(&cm, "cpu", 30);
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 1);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(30))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_max_wall_leaves_a_reserved_job_when_its_partition_max_time_drops() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = job_offered_gpu_and_cpu(&cm, false).await;
+        reserve_in_cpu(&cm, id);
+        assert_eq!(cm.get_job(id).unwrap().state, JobState::Pending);
+
+        set_partition_max_time(&cm, "cpu", 30);
+
+        assert_eq!(cm.reapply_max_wall().unwrap(), 0);
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(720))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_time_limit_change_computed_before_the_job_was_placed_is_skipped() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = job_offered_gpu_and_cpu(&cm, true).await;
+        let writes_seen = cm.get_job(id).unwrap().time_limit_writes;
+
+        cm.apply_operation(&WalOperation::JobTimeLimitChange {
+            job_id: id,
+            time_limit_secs: 30 * 60,
+            writes_seen,
+            computed_for: RunPlacement::Waiting,
+        });
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(720))
+        );
+
+        cm.apply_operation(&WalOperation::JobTimeLimitChange {
+            job_id: id,
+            time_limit_secs: 30 * 60,
+            writes_seen: writes_seen + 1,
+            computed_for: RunPlacement::Placed {
+                partition: Some("cpu".into()),
+            },
+        });
+        assert_eq!(
+            cm.get_job(id).unwrap().spec.time_limit,
+            Some(chrono::Duration::minutes(30))
         );
     }
 
@@ -44176,6 +44336,7 @@ state = "UP"
             job_id: id,
             time_limit_secs: 60 * 60,
             writes_seen: 0,
+            computed_for: RunPlacement::Waiting,
         });
 
         assert_eq!(
