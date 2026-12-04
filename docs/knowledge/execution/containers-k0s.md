@@ -398,16 +398,20 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - The job's cgroup directory does not exist when k0s starts: the supervisor creates it only after
   the start gate opens, and a cluster job's script is held at that gate until the cluster is up. So
   the numbers are not read from it. `ClusterBudget::from_allocation` derives them from what the
-  agent recorded at `LaunchJob` (`job_allocation_record`: the tracked job's CPU count, memory budget
-  and `memory_ceiling_mb`, its cores from the allocation ledger, and after a restart the newest
-  attempt's stepd descriptor `resources`), by the functions that configure the job cgroup:
+  agent recorded at `LaunchJob` (`job_allocation_record`: the newest attempt's job-owning stepd
+  descriptor `resources`, which is what the supervisor builds the cgroup from and so what a restart
+  also sees; a numbered step's descriptor never counts. Without a supervisor, the tracked job's CPU
+  count, memory budget and `memory_ceiling_mb` with its cores from the allocation ledger), by the
+  functions that configure the job cgroup:
   `CgroupConfig::limits_for` for memory and swap, `permitted_cores` for the `spur/` root trim
   and `cgroup_limit_files` for the CPU list. Change one of them and the slice follows; do not copy
   their logic. Memory maps to `MemoryMax=`, swap to `MemorySwapMax=`, cores to
   `AllowedCPUs=`; they already include spec cores, `reserved_memory_mb` and the `[[nodes]]` caps.
   Without pinned cores (`constrain_cores = false`) the CPU set is the `spur/` root's
-  `cpuset.cpus.effective`; with cgroups disabled, or no root cpuset known, there is no
-  `AllowedCPUs=` but the memory bound stays. The slice deliberately has `TasksMax=infinity`, not
+  `cpuset.cpus.effective`. That root exists only once a job has passed its gate, so for the first
+  cluster job after a boot the recorded ids are used unchecked, as `setup_cgroup` does when it
+  cannot read the root; with no ids either, or with cgroups disabled, there is no `AllowedCPUs=`
+  but the memory bound stays. The slice deliberately has `TasksMax=infinity`, not
   the job's `pids.max`: a Kubernetes node (kubelet, containerd, a shim and threads per pod) needs
   far more tasks than a small job's limit, and k0s's own unit is `TasksMax=infinity` too. The
   slice never sets `MemoryHigh`: throttling below the hard limit starved the control plane for
@@ -436,8 +440,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - Adoption reads `Slice=` and the quoted arguments back from the unit (`parse_unit`), so a
   re-render is identical. A start for a role already tracked, or whose spurd unit is running but
   not yet adopted, keeps that component's slice and arguments (`confinement_for`): a job's budget
-  is fixed, and if it changed, k0s is not restarted and the slice is not rewritten. A unit of a recorded job with no `Slice=` was
-  started before slices existed; it is adopted as it is, logged once, and runs without limits.
+  is fixed, and if it changed, k0s is not restarted and the slice is not rewritten. If the tracked
+  unit's slice file is gone (a reboot), the next start writes a fresh slice before the unit starts,
+  and a confined unit that still is not running because of the missing file fails its start with
+  that reason (`skipped_unit_reason`), since `systemctl start` of a condition-skipped unit
+  succeeds. A unit of a recorded job with no `Slice=` was started before slices existed; it is
+  adopted as it is, logged once, and runs without limits.
 - A reset stop (`stop_for_job_with`) removes the slice of the job it tore down last: after
   `k0s reset`, stop the slice, delete its unit file, `daemon-reload`. A zero-id stop of a recorded
   job's cluster counts, as it already clears and fences that job. `KillMode=process` leaves shims

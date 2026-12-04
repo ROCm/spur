@@ -1458,6 +1458,24 @@ fn parse_k8s_nodes(output: &str) -> anyhow::Result<Vec<K8sNode>> {
         .collect())
 }
 
+/// Why a confined unit that is not running did not start: systemd skips it, without an error,
+/// when `ConditionPathExists` finds no slice file. `None` when the unit is up or the cause is not
+/// the slice.
+fn skipped_unit_reason(
+    state: &str,
+    confinement: Option<&Confinement>,
+    slice_exists: bool,
+) -> Option<String> {
+    let confinement = confinement.filter(|_| !slice_exists)?;
+    if matches!(state, "active" | "activating" | "reloading") {
+        return None;
+    }
+    Some(format!(
+        "the k0s unit is {state}: its slice file {} is missing, so systemd skips it",
+        confinement.slice
+    ))
+}
+
 type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 /// Answers "what was job N allocated on this node", or `None` when the agent has no record of it.
@@ -1526,7 +1544,10 @@ impl SliceHost {
         let text = render_slice(job, budget);
         if tokio::fs::read_to_string(&path).await.ok().as_deref() != Some(text.as_str()) {
             write_file_atomic(&path, &text).await?;
-            self.systemctl(&["daemon-reload"]).await?;
+            if let Err(e) = self.systemctl(&["daemon-reload"]).await {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(e);
+            }
         }
         self.systemctl(&["start", &name]).await?;
         self.enable_hugetlb(&name).await
@@ -1859,6 +1880,15 @@ impl K0sAgent {
     fn with_host_double(mut self, owned_unit_present: bool) -> Self {
         self.set_host_double(owned_unit_present);
         self
+    }
+
+    /// Test builds only: lets `start` past `host_guard` under the host double; the unit start
+    /// itself is never reached by a test that uses this to hit a refusal.
+    #[cfg(test)]
+    pub(crate) fn allow_start_under_double(&mut self) {
+        self.unit_start = Some(Arc::new(|_| {
+            Box::pin(async { anyhow::bail!("the unit start must not be reached") })
+        }));
     }
 
     /// Test builds only: with a host double installed, `start` and `stop` fail here before they
@@ -2278,19 +2308,28 @@ impl K0sAgent {
         if job == 0 {
             return Ok(JobConfinement::default());
         }
-        if let Some(running) = self
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .filter(|sup| sup.role() == role)
-        {
-            return Ok(JobConfinement {
-                confinement: running.cfg.confinement.clone(),
-                new_slice: None,
-            });
+        let tracked = {
+            let active = self.active.lock().await;
+            active
+                .as_ref()
+                .filter(|sup| sup.role() == role)
+                .map(|sup| sup.cfg.confinement.clone())
+        };
+        // A tracked unit whose slice file is gone (systemd then skips it) is started again with a
+        // fresh slice instead of being left down.
+        if let Some(confinement) = tracked {
+            if self.slice_file_present(confinement.as_ref()).await {
+                return Ok(JobConfinement {
+                    confinement,
+                    new_slice: None,
+                });
+            }
         }
-        if let Some(confinement) = self.live_unit_confinement(role).await {
+        let live = tokio::time::timeout(UNIT_START_TIMEOUT, self.live_unit_confinement(role))
+            .await
+            .ok()
+            .flatten();
+        if let Some(confinement) = live {
             return Ok(JobConfinement {
                 confinement,
                 new_slice: None,
@@ -2331,6 +2370,14 @@ impl K0sAgent {
             .map(|cfg| cfg.confinement)
     }
 
+    async fn slice_file_present(&self, confinement: Option<&Confinement>) -> bool {
+        let Some(confinement) = confinement else {
+            return true;
+        };
+        let file = self.slice_host.unit_dir.join(&confinement.slice);
+        tokio::fs::try_exists(file).await.unwrap_or(false)
+    }
+
     async fn recorded_allocation(&self, job: u32) -> anyhow::Result<JobAllocation> {
         let lookup = self.job_allocation.as_ref().ok_or_else(|| {
             JobNotRecorded(format!(
@@ -2340,7 +2387,7 @@ impl K0sAgent {
         match lookup(job).await {
             Some(allocation) => Ok(allocation),
             None => Err(JobNotRecorded(format!(
-                "cluster job {job}: this agent has no record of the job on this node yet"
+                "cluster job {job}: the job has not been launched on this node yet"
             ))
             .into()),
         }
@@ -2407,6 +2454,13 @@ impl K0sAgent {
         }
         sup.reconcile_once().await?;
         let state = sup.component_state().await;
+        let slice_exists = self.slice_file_present(sup.cfg.confinement.as_ref()).await;
+        if let Some(reason) =
+            skipped_unit_reason(&state, sup.cfg.confinement.as_ref(), slice_exists)
+        {
+            warn!(%reason, "k0s unit did not start");
+            anyhow::bail!(reason);
+        }
         self.status.set_unit_active(state == "active");
         self.status
             .set_restart_count(sup.unit_restart_count().await);
@@ -5960,6 +6014,7 @@ mod tests {
         let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
         let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
         let (started, written) = supervisor_with_unit_on_disk(dir.path(), confined.confinement);
+        leave_slice(dir.path(), 7);
 
         let adopted = adopt_from_disk(&started).await;
         assert_eq!(
@@ -5987,6 +6042,59 @@ mod tests {
             "--system-reserved=cpu=2,memory=5140480Ki"
         );
         assert!(logged(&log).is_empty());
+    }
+
+    #[test]
+    fn a_unit_skipped_for_a_missing_slice_says_so() {
+        let confined = Confinement {
+            slice: "spurk8s_7.slice".to_string(),
+            kubelet_args: Vec::new(),
+        };
+        let reason = skipped_unit_reason("inactive", Some(&confined), false).unwrap();
+        assert!(
+            reason.contains("spurk8s_7.slice") && reason.contains("inactive"),
+            "{reason}"
+        );
+        assert_eq!(skipped_unit_reason("active", Some(&confined), false), None);
+        assert_eq!(skipped_unit_reason("inactive", Some(&confined), true), None);
+        assert_eq!(skipped_unit_reason("inactive", None, false), None);
+    }
+
+    #[tokio::test]
+    async fn a_tracked_unit_whose_slice_file_is_gone_is_started_with_a_fresh_slice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        startable(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let agent = Arc::new(agent);
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            logged(&log),
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+
+        // Tracked and the slice file still there: only the unit is started again.
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        assert_eq!(logged(&log)[3..], ["k0s start"]);
+
+        // The slice file is lost (a reboot): the next start writes it before the unit starts.
+        std::fs::remove_file(dir.path().join("units/spurk8s_7.slice")).unwrap();
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            logged(&log)[4..],
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+        assert!(dir.path().join("units/spurk8s_7.slice").exists());
     }
 
     #[tokio::test]

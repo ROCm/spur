@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_spur_root_keeps_the_recorded_ids() {
+    fn pinned_ids_are_used_when_the_spur_root_does_not_exist_yet() {
         let b =
             ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[4, 5], 1024, 0), None);
         assert_eq!(b.cpus.as_deref(), Some("4,5"));
