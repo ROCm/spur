@@ -435,3 +435,8 @@ WireGuard
 XCP
 yml
 zstd
+nsfs
+subtree
+chroot
+inode
+umask

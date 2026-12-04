@@ -27,6 +27,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
+- Cancel teardown and its controller report run together in a detached task, so
+  dropping the CancelJob RPC cannot interrupt cleanup or lose the report.
 - Jobs run as process-group leaders; signals go to the whole group (`killpg`), not just the
   tracked PID.
 - `AllocationOnly` (a companion node's slice with no user code) must NOT be PID-namespaced:
@@ -103,4 +105,24 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 
 ## Testing
 
+- Startup spool cleanup requires an authoritative controller response; absence
+  is confirmed only below `next_job_id`. See the orphan cleanup section in
+  `docs/knowledge/execution/job-execution.md` for startup ordering and safeguards.
+- Spool and cgroup roots are fixed paths: independent clusters on one host can
+  remove each other's leftovers. Native-host E2E runs need disposable nodes.
+- Reading other processes during startup cleanup needs `CAP_SYS_PTRACE`;
+  uncertain process inventories retain the batch.
+
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
+
+## Cleanup safety boundaries
+
+- Scan all `/proc/<pid>/task/<tid>` state after authoritative queries, outside
+  lifecycle locks. Contention keeps candidates; never wait using stale activity.
+- Fence deletion top-down through pinned directory FDs with daemon ownership and
+  `0700`, under an already protected parent. Keep attachment checks. Different-UID
+  job users cannot detach descendants; daemon-UID and host-root actors are trusted.
+- Missing task inventories or uninspected pinned mount namespaces keep candidates.
+- Classify cwd, roots and descriptors through stable O_PATH pins and their own
+  mount IDs. Unlisted mounts need cached identity; pathname remoteness must not
+  hide local holders behind a remote chroot.
