@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::admission::AdmissionToken;
-use crate::job::{JobId, JobSpec, JobState, PendingReason};
+use crate::job::{JobId, JobSpec, JobState, PendingReason, RunPlacement};
 use crate::k0s::{K0sPhase, K0sRole};
 use crate::node::{NodeSource, NodeState};
 use crate::partition::Partition;
@@ -202,11 +202,13 @@ pub enum WalOperation {
     /// it. Applied as the leader chose while the job's `time_limit_writes` still
     /// equals `writes_seen`, since a replica's unlogged limit may differ from the
     /// leader's; after a later logged write, only to a limit that came from a
-    /// `MaxWall` (or is unset) and only when it shortens it.
+    /// `MaxWall` (or is unset) and only when it shortens it. Skipped once the job's
+    /// placement differs from `computed_for`: the limit was computed for that one.
     JobTimeLimitChange {
         job_id: JobId,
         time_limit_secs: i64,
         writes_seen: u64,
+        computed_for: RunPlacement,
     },
     /// Set a job's time limit to one chosen with `scontrol update`, which no `MaxWall`
     /// replaces later. Applied as the leader allowed it while `time_limit_writes`
@@ -914,11 +916,14 @@ mod job_state_change_wal_tests {
             job_id: 7,
             time_limit_secs: 3600,
             writes_seen: 2,
+            computed_for: RunPlacement::Placed {
+                partition: Some("gpu".into()),
+            },
         };
         let json = serde_json::to_string(&op).unwrap();
         assert_eq!(
             json,
-            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600,"writes_seen":2}}"#
+            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600,"writes_seen":2,"computed_for":{"Placed":{"partition":"gpu"}}}}"#
         );
         let back: WalOperation = serde_json::from_str(&json).unwrap();
         assert!(matches!(
@@ -926,9 +931,20 @@ mod job_state_change_wal_tests {
             WalOperation::JobTimeLimitChange {
                 job_id: 7,
                 time_limit_secs: 3600,
-                writes_seen: 2
-            }
+                writes_seen: 2,
+                computed_for: RunPlacement::Placed { partition: Some(ref p) },
+            } if p == "gpu"
         ));
+        let waiting = WalOperation::JobTimeLimitChange {
+            job_id: 7,
+            time_limit_secs: 3600,
+            writes_seen: 2,
+            computed_for: RunPlacement::Waiting,
+        };
+        assert_eq!(
+            serde_json::to_string(&waiting).unwrap(),
+            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600,"writes_seen":2,"computed_for":"Waiting"}}"#
+        );
     }
 
     #[test]

@@ -17,6 +17,14 @@ pub type JobId = u32;
 /// partition tier) has a factor to scale, rather than collapsing to the floor.
 pub const DEFAULT_PRIORITY: u32 = 1000;
 
+/// Whether a job is still waiting for nodes or holds them in the partition its run is
+/// charged to. The caps that bound its time limit depend on which.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunPlacement {
+    Waiting,
+    Placed { partition: Option<String> },
+}
+
 /// Job states matching Slurm's state model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -1660,6 +1668,15 @@ impl Job {
     pub fn occupies_resources(&self) -> bool {
         self.state == JobState::Running
             || (self.state == JobState::Pending && self.holds_a_placement())
+    }
+
+    pub fn run_placement(&self) -> RunPlacement {
+        if !self.occupies_resources() {
+            return RunPlacement::Waiting;
+        }
+        RunPlacement::Placed {
+            partition: self.effective_partition.clone(),
+        }
     }
 
     /// Whether this job still holds any of its allocation. Unlike

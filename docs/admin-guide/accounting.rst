@@ -874,8 +874,18 @@ new limit.
 For a job submitted to several partitions (``-p gpu,cpu``), a partition QOS
 ``maxwall`` counts only for the partition the job is running in. While the job is
 still pending, the smallest across all the partitions it may start in applies, as at
-submit. If the partition a job is running in is deleted, no partition QOS
-``maxwall`` applies to it any more; its QOS and association ``maxwall`` still do.
+submit. If the partitions a job named are deleted (the one it is running in, or
+every one it may start in while pending), no partition QOS ``maxwall`` applies to
+it any more, and no other partition's takes its place; its QOS and association
+``maxwall`` still do.
+
+A pending job's lowered limit is also kept under the ``MaxTime`` of the partitions
+it may start in (the largest, when it named several), so it stays schedulable. A
+running job has already started, so a partition ``MaxTime`` never shortens it; only
+a ``maxwall`` does. For example, a job inherits a 4-hour ``maxwall`` and has run for
+45 minutes when an administrator lowers its partition's ``MaxTime`` to 30 minutes:
+the running job keeps its 4-hour limit, while a pending job in that partition that
+inherited the same ``maxwall`` is lowered to 30 minutes.
 
 A job past its new limit ends ``TIMEOUT`` through the usual time-limit path:
 SIGTERM, then SIGKILL after ``timeout_kill_wait_secs``. A running job that has
