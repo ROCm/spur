@@ -90,6 +90,15 @@ non-leader gets a not-leader status instead of being bounced again.
   persisted id") rather than orphaning committed state. Restore the identity or
   wipe the raft state dir.
 - `raft.initialize()` runs only on first boot (no vote, log, or snapshot yet).
+- Replay is quiet below WARN. `StoreInner::replay_upto` holds the highest log
+  index on disk at startup, and `delete_conflict_logs_since` lowers it.
+  `apply_to_state_machine` wraps each entry up to it in the `WAL_REPLAY_SPAN`
+  span, and `wal_replay_filter` in `spurctld/src/logging.rs` drops INFO and
+  below under that span. The span must stay enabled under every `RUST_LOG`:
+  `EnvFilter` is a per-layer filter ORed with a span-name filter. As a global
+  layer it disables the span under `warn,spurctld::cluster=info`, and replayed
+  INFO from other targets prints again. Logs from tasks that an apply spawns
+  are outside the span.
 
 ## Breaking-change sensitivity
 
