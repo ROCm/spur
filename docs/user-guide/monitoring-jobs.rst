@@ -1684,8 +1684,9 @@ SIGSTOP and SIGCONT still reach every process of the step.
   final SIGKILL are kept. Each rank is signalled once per signal the
   wrapper receives, except that a signal arriving as a rank starts can end that
   rank or be lost, and two identical signals sent in quick succession can merge
-  into one. A rank without a SIGQUIT handler ends on a forwarded SIGQUIT, as on
-  SIGINT.
+  into one. A rank program without a SIGINT or SIGQUIT handler ends on the
+  forwarded signal. A rank that is a shell script waiting on a foreground
+  command is not ended by either while that command runs.
 - On agents running as root, and in container jobs on any agent, the batch script
   is PID 1 of its PID namespace, so a script without a ``trap`` ignores SIGTERM
   and carries on with its next command until it ends or the SIGKILL arrives. A job

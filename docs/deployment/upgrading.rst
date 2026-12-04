@@ -1306,8 +1306,10 @@ full rule.
   kept. A failed rank now fails its step: the step exits with
   the highest rank status (``128+N`` for a rank killed by signal N). Each rank is
   signalled once per signal the wrapper receives, except that a signal arriving as
-  a rank starts can end that rank or be lost. A rank without a SIGQUIT handler
-  ends on a forwarded SIGQUIT, as on SIGINT.
+  a rank starts can end that rank or be lost. A rank program without a SIGINT or
+  SIGQUIT handler ends on the forwarded signal; a rank that is a shell script
+  waiting on a foreground command is not ended by either while that command
+  runs.
 - **A stop waits for the node's steps.** During a stop with a kill wait, a node
   keeps each step's full wait even when the job's own process there ends first
   (the placeholder on a ``batch-host`` job's other nodes, a batch script that

@@ -55,8 +55,9 @@ Shared types for every other crate. General WAL schema rules are in root
   longer a child of the wrapper (read from `/proc`) and counts it as fully signalled; bash
   reaps at any moment, so this narrows the recycled-pid window without closing it, and
   without a usable `/proc` every recorded rank is signalled. A signal arriving as a rank
-  starts can end that rank or be lost. A rank without a QUIT handler ends on a forwarded
-  QUIT, as on INT.
+  starts can end that rank or be lost. A rank program without an INT or QUIT handler ends on
+  the forwarded signal; a rank that is a shell script waiting on a foreground command is
+  not ended by either while that command runs.
 - Each label filter is `sed -u`, so labelled lines reach the output as they are produced and
   survive a SIGKILL of the step.
 - The wrapper waits for every rank, drains the label filters, and exits with the highest
