@@ -107,6 +107,10 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   `ClusterJobStore` under the supervisor state directory. `AgentService::with_runtime_state_dir`
   points the `K0sAgent` at it. Fence and sidecar rules:
   `docs/knowledge/execution/containers-k0s.md`.
+- A job cluster's k0s unit runs in a slice built from the job cgroup's own limits; the legacy
+  cluster's unit text must stay byte for byte. Never `MemoryHigh` on that slice, and a start whose
+  job cgroup is unknown is refused, not started unconfined. Details:
+  `docs/knowledge/execution/containers-k0s.md`.
 - Only a root agent advertises `CAP_K8S_JOB_CLUSTER` (`advertises_k8s_job_cluster` in `reporter.rs`):
   k0s needs root, so a non-root node gets the same controller back-off as an agent that predates it.
 
@@ -121,6 +125,10 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - `list_k8s_nodes_with` and `status_with` take the unit lookup as a closure (and the kubectl run
   for the first); list and status skip adoption while the fence is held, so a test of that holds
   `K0sAgent.fence`.
+- A cluster job's slice effects go through `SliceHost` (unit directory, cgroup root and a
+  `systemctl` runner), the job's cgroup through `K0sAgent::set_job_cgroup_lookup`, and host
+  CPU and memory through `host_facts`. A test agent defaults to ones that refuse to touch the
+  host; tests inject temp directories and a recorder.
 - Tests point the k0s data directory at a temp dir (`with_k0s_data_dir`); `K0S_DATA_DIR` is
   never read in a test.
 - A test that can reach `release_stepd_tracking` places the socket at

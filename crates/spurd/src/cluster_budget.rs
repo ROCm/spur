@@ -197,6 +197,7 @@ pub fn count_cpus(list: &str) -> anyhow::Result<u32> {
 
 impl HostFacts {
     /// The kubelet counts the host's online CPUs and `MemTotal`, whatever spurd's own affinity.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn read() -> anyhow::Result<Self> {
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
             .context("read the online CPU list")?;

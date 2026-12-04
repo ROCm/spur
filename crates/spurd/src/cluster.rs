@@ -31,6 +31,10 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::cluster_budget::{
+    kubelet_extra_args, render_slice, slice_name, ClusterBudget, HostFacts,
+};
+
 /// Which k0s role this node's spurd-owned unit runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClusterRole {
@@ -150,6 +154,17 @@ pub struct ClusterConfig {
     pub join_token_file: Option<PathBuf>,
     /// Worker kubelet `--node-ip` (its mesh IP) for a native-routing CNI. None = k0s default.
     pub node_ip: Option<String>,
+    /// The slice a cluster job's unit runs in and the kubelet arguments that go with it. None for
+    /// the `spur k8s up` cluster and for a job cluster started before slices existed.
+    pub confinement: Option<Confinement>,
+}
+
+/// A job cluster's parent cgroup, as written into its unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confinement {
+    pub slice: String,
+    /// Kubelet arguments other than `--node-ip`; empty for a role without a kubelet.
+    pub kubelet_args: Vec<String>,
 }
 
 /// Owns and reconciles a single spurd-managed k0s systemd unit.
@@ -198,10 +213,13 @@ impl ClusterSupervisor {
         if let Some(tok) = &self.cfg.join_token_file {
             exec.push_str(&format!(" --token-file={}", tok.display()));
         }
-        if let Some(ip) = &self.cfg.node_ip {
-            // Pin kubelet's node IP to the mesh IP so a native-routing CNI peers over the mesh.
-            exec.push_str(&format!(" --kubelet-extra-args=--node-ip={ip}"));
-        }
+        exec.push_str(&self.kubelet_extra_args_flag());
+        let slice_line = self
+            .cfg
+            .confinement
+            .as_ref()
+            .map(|c| format!("Slice={}\n", c.slice))
+            .unwrap_or_default();
         format!(
             "[Unit]\n\
              Description=k0s {role} {SPURD_UNIT_MARKER}\n\
@@ -211,6 +229,7 @@ impl ClusterSupervisor {
              Wants=network-online.target\n\
              \n\
              [Service]\n\
+             {slice_line}\
              ExecStart={exec}\n\
              Restart=always\n\
              RestartSec=10\n\
@@ -229,6 +248,34 @@ impl ClusterSupervisor {
             bin = self.cfg.k0s_binary.display(),
             exec = exec,
         )
+    }
+
+    /// The one `--kubelet-extra-args` the kubelet reads (a repeated flag keeps only the last):
+    /// the mesh node IP first, then a confined cluster's arguments in quotes so systemd keeps
+    /// them as a single value.
+    fn kubelet_extra_args_flag(&self) -> String {
+        // Pin kubelet's node IP to the mesh IP so a native-routing CNI peers over the mesh.
+        let node_ip = self
+            .cfg
+            .node_ip
+            .as_ref()
+            .map(|ip| format!("--node-ip={ip}"));
+        let confined = self
+            .cfg
+            .confinement
+            .as_ref()
+            .map(|c| c.kubelet_args.as_slice())
+            .unwrap_or_default();
+        if confined.is_empty() {
+            return node_ip
+                .map(|arg| format!(" --kubelet-extra-args={arg}"))
+                .unwrap_or_default();
+        }
+        let words: Vec<String> = node_ip
+            .into_iter()
+            .chain(confined.iter().cloned())
+            .collect();
+        format!(" --kubelet-extra-args=\"{}\"", words.join(" "))
     }
 
     /// One reconcile pass. Returns `Ok(true)` if it changed anything (wrote/enabled/started).
@@ -383,11 +430,7 @@ impl ClusterSupervisor {
         let content = tokio::fs::read_to_string(&path)
             .await
             .with_context(|| format!("read unit file {}", path.display()))?;
-        let exec = content
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("ExecStart="))
-            .context("unit file has no ExecStart= line")?;
-        parse_execstart(exec)
+        parse_unit(&content)
     }
 
     /// Stop + disable the unit; optionally `k0s reset` and purge it. Idempotent. A unit still
@@ -459,15 +502,70 @@ impl ClusterSupervisor {
     }
 }
 
+/// Parse a spurd-rendered unit file: its `ExecStart` (see [`parse_execstart`]) and its `Slice=`.
+fn parse_unit(content: &str) -> anyhow::Result<ClusterConfig> {
+    let exec = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ExecStart="))
+        .context("unit file has no ExecStart= line")?;
+    let mut cfg = parse_execstart(exec)?;
+    let kubelet_args = cfg
+        .confinement
+        .take()
+        .map(|c| c.kubelet_args)
+        .unwrap_or_default();
+    cfg.confinement = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Slice="))
+        .map(|slice| Confinement {
+            slice: slice.to_string(),
+            kubelet_args,
+        });
+    Ok(cfg)
+}
+
+/// Split an `ExecStart` value into words the way systemd does: on whitespace outside double
+/// quotes, with the quotes themselves dropped.
+fn split_exec_words(exec: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    for c in exec.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
 /// Parse a spurd-rendered k0s `ExecStart` value — `<bin> (controller|worker) [--single=true]
-/// [--config=P] [--token-file=P]` — back into a [`ClusterConfig`]. Used to re-adopt a running unit
-/// after a spurd restart (the unit file is the authoritative record of what spurd started).
+/// [--config=P] [--token-file=P] [--kubelet-extra-args=...]` — back into a [`ClusterConfig`].
+/// Used to re-adopt a running unit after a spurd restart (the unit file is the authoritative
+/// record of what spurd started). Kubelet arguments other than `--node-ip` come back as a
+/// [`Confinement`] with an empty slice, which [`parse_unit`] fills from `Slice=`.
 fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
-    let mut parts = exec.split_whitespace();
+    let mut parts = split_exec_words(exec).into_iter();
     let bin = parts.next().context("empty ExecStart")?;
     let subcmd = parts.next().context("ExecStart missing k0s subcommand")?;
-    let rest: Vec<&str> = parts.collect();
-    let role = match subcmd {
+    let rest: Vec<String> = parts.collect();
+    let role = match subcmd.as_str() {
         "worker" => ClusterRole::Worker,
         "controller" if rest.iter().any(|a| a.starts_with("--single")) => ClusterRole::Single,
         "controller" => ClusterRole::Controller,
@@ -477,16 +575,29 @@ fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
         rest.iter()
             .find_map(|a| a.strip_prefix(name).map(PathBuf::from))
     };
-    let node_ip = rest.iter().find_map(|a| {
-        a.strip_prefix("--kubelet-extra-args=--node-ip=")
-            .map(String::from)
-    });
+    let kubelet_words: Vec<&str> = rest
+        .iter()
+        .find_map(|a| a.strip_prefix("--kubelet-extra-args="))
+        .map(|value| value.split_whitespace().collect())
+        .unwrap_or_default();
+    let node_ip = kubelet_words
+        .iter()
+        .find_map(|a| a.strip_prefix("--node-ip=").map(String::from));
+    let kubelet_args: Vec<String> = kubelet_words
+        .iter()
+        .filter(|a| !a.starts_with("--node-ip="))
+        .map(|a| a.to_string())
+        .collect();
     Ok(ClusterConfig {
         role,
         k0s_binary: PathBuf::from(bin),
         k0s_config: flag_value("--config="),
         join_token_file: flag_value("--token-file="),
         node_ip,
+        confinement: (!kubelet_args.is_empty()).then(|| Confinement {
+            slice: String::new(),
+            kubelet_args,
+        }),
     })
 }
 
@@ -614,6 +725,19 @@ impl std::fmt::Display for JobRefused {
 }
 
 impl std::error::Error for JobRefused {}
+
+/// A start that must wait: the job's own cgroup, the source of its limits, is not known on this
+/// node yet. Retryable, never answered by starting the cluster unconfined.
+#[derive(Debug)]
+pub struct JobCgroupUnavailable(String);
+
+impl std::fmt::Display for JobCgroupUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JobCgroupUnavailable {}
 
 /// Which cluster job this node's component belongs to, and which jobs were stopped here. Kept in
 /// spurd's own state directory: `k0s reset` and `stop_untracked` never touch it, and it outlives
@@ -1324,6 +1448,134 @@ fn parse_k8s_nodes(output: &str) -> anyhow::Result<Vec<K8sNode>> {
         .collect())
 }
 
+type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// Answers "where is job N's cgroup on this node", or `None` when it is not known here.
+pub type JobCgroupLookup = Arc<dyn Fn(u32) -> BoxFuture<Option<PathBuf>> + Send + Sync>;
+
+type Systemctl = Arc<dyn Fn(Vec<String>) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
+type HostFactsSource = Arc<dyn Fn() -> anyhow::Result<HostFacts> + Send + Sync>;
+
+/// Bound on one `systemctl` call that creates or removes a job's slice.
+#[cfg_attr(test, allow(dead_code))]
+const SLICE_SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg_attr(test, allow(dead_code))]
+const SLICE_UNIT_DIR: &str = "/run/systemd/system";
+#[cfg_attr(test, allow(dead_code))]
+const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
+
+/// The host effects of a job's slice: its unit file, systemd, and the cgroup files. Directories
+/// and the `systemctl` runner are fields so a test gives it temp directories and a recorder.
+#[derive(Clone)]
+struct SliceHost {
+    unit_dir: PathBuf,
+    cgroup_root: PathBuf,
+    systemctl: Systemctl,
+}
+
+impl SliceHost {
+    #[cfg(not(test))]
+    fn production() -> Self {
+        Self {
+            unit_dir: PathBuf::from(SLICE_UNIT_DIR),
+            cgroup_root: PathBuf::from(CGROUP2_ROOT),
+            systemctl: Arc::new(|args| Box::pin(run_systemctl(args))),
+        }
+    }
+
+    /// A test agent that was not given a host must not reach the real one.
+    #[cfg(test)]
+    fn unreachable() -> Self {
+        Self {
+            unit_dir: PathBuf::from("/nonexistent/spur-test/units"),
+            cgroup_root: PathBuf::from("/nonexistent/spur-test/cgroup"),
+            systemctl: Arc::new(|_| {
+                Box::pin(async { anyhow::bail!("a test double is installed; no systemctl") })
+            }),
+        }
+    }
+
+    fn unit_path(&self, job: u32) -> PathBuf {
+        self.unit_dir.join(slice_name(job))
+    }
+
+    async fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
+        (self.systemctl)(args.iter().map(|a| a.to_string()).collect()).await
+    }
+
+    /// Writes the slice unit and starts it, then lets the kubelet use it as its cgroup root.
+    async fn create(&self, job: u32, budget: &ClusterBudget) -> anyhow::Result<()> {
+        let name = slice_name(job);
+        tokio::fs::create_dir_all(&self.unit_dir)
+            .await
+            .with_context(|| format!("create {}", self.unit_dir.display()))?;
+        write_file_atomic(&self.unit_path(job), &render_slice(job, budget)).await?;
+        self.systemctl(&["daemon-reload"]).await?;
+        self.systemctl(&["start", &name]).await?;
+        self.enable_hugetlb(&name).await
+    }
+
+    /// systemd never enables `hugetlb` for a slice, and the kubelet refuses a cgroup root
+    /// without it; the root and the slice both need it.
+    async fn enable_hugetlb(&self, name: &str) -> anyhow::Result<()> {
+        for dir in [self.cgroup_root.clone(), self.cgroup_root.join(name)] {
+            let file = dir.join("cgroup.subtree_control");
+            tokio::fs::write(&file, "+hugetlb")
+                .await
+                .with_context(|| format!("enable hugetlb in {}", file.display()))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(test))]
+async fn run_systemctl(args: Vec<String>) -> anyhow::Result<()> {
+    within(SLICE_SYSTEMCTL_TIMEOUT, "run systemctl", async {
+        let out = Command::new("systemctl")
+            .args(&args)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "systemctl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Atomic write: temp file in the same dir, then rename.
+async fn write_file_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
+    let mut tmp = OsString::from(path.as_os_str());
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    tokio::fs::write(&tmp, content)
+        .await
+        .with_context(|| format!("write {}", tmp.display()))?;
+    tokio::fs::rename(&tmp, path)
+        .await
+        .with_context(|| format!("install {}", path.display()))
+}
+
+/// How a start confines its component and the slice it must create first.
+#[derive(Debug, Default)]
+struct JobConfinement {
+    confinement: Option<Confinement>,
+    /// Set only when this start creates the slice.
+    new_slice: Option<ClusterBudget>,
+}
+
+fn default_host_facts() -> HostFactsSource {
+    #[cfg(test)]
+    return Arc::new(|| anyhow::bail!("a test double is installed; no host facts"));
+    #[cfg(not(test))]
+    Arc::new(HostFacts::read)
+}
+
 /// RPC-driven owner of this node's k0s component. The spurctld controller
 /// (`cluster_k8s`) drives it via the SlurmAgent Start/Stop/GetClusterComponentStatus RPCs. It
 /// holds the currently-desired `ClusterSupervisor` and heals its unit from a background loop.
@@ -1359,6 +1611,10 @@ pub struct K0sAgent {
     host_double: Option<UnitPresence>,
     #[cfg(test)]
     blocked_host_probes: AtomicU64,
+    /// Where a job's cgroup is on this node; the source of a cluster job's limits.
+    job_cgroup: Option<JobCgroupLookup>,
+    slice_host: SliceHost,
+    host_facts: HostFactsSource,
 }
 
 /// What `adopt_running_unit` found on the host.
@@ -1376,6 +1632,7 @@ enum StartOutcome {
     Started(String),
     Refused(String),
     Undetermined,
+    JobCgroupUnavailable(String),
     Failed(String),
 }
 
@@ -1391,6 +1648,9 @@ impl StartOutcome {
         if err.downcast_ref::<UnitStateUndetermined>().is_some() {
             return Self::Undetermined;
         }
+        if err.downcast_ref::<JobCgroupUnavailable>().is_some() {
+            return Self::JobCgroupUnavailable(err.to_string());
+        }
         Self::Failed(format!("{err:#}"))
     }
 
@@ -1399,6 +1659,7 @@ impl StartOutcome {
             Self::Started(state) => Ok(state),
             Self::Refused(message) => Err(JobRefused(message).into()),
             Self::Undetermined => Err(UnitStateUndetermined.into()),
+            Self::JobCgroupUnavailable(message) => Err(JobCgroupUnavailable(message).into()),
             Self::Failed(message) => Err(anyhow::anyhow!(message)),
         }
     }
@@ -1468,7 +1729,18 @@ impl K0sAgent {
             host_double: None,
             #[cfg(test)]
             blocked_host_probes: AtomicU64::new(0),
+            job_cgroup: None,
+            #[cfg(not(test))]
+            slice_host: SliceHost::production(),
+            #[cfg(test)]
+            slice_host: SliceHost::unreachable(),
+            host_facts: default_host_facts(),
         }
+    }
+
+    /// The agent's own record of its jobs, which a cluster job's limits are read through.
+    pub fn set_job_cgroup_lookup(&mut self, lookup: JobCgroupLookup) {
+        self.job_cgroup = Some(lookup);
     }
 
     /// Where the cluster job record lives: spurd's state directory.
@@ -1578,6 +1850,7 @@ impl K0sAgent {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
     }
 
@@ -1598,6 +1871,7 @@ impl K0sAgent {
                     role = sup.role().as_str(),
                     "adopted already-running k0s unit on startup"
                 );
+                self.note_unconfined_job_cluster(&sup);
                 *self.active.lock().await = Some(sup);
             }
             AdoptOutcome::OwnedUnitPresent => {}
@@ -1615,6 +1889,17 @@ impl K0sAgent {
                     warn!(error = %e, "could not drop the stale cluster job record");
                 }
             }
+        }
+    }
+
+    /// A job's unit with no `Slice=` was started before slices existed. It is adopted as it
+    /// is, since restarting it would kill the running cluster; it stays outside any limit.
+    fn note_unconfined_job_cluster(&self, sup: &ClusterSupervisor) {
+        if sup.cfg.confinement.is_some() {
+            return;
+        }
+        if let Ok(Some(job)) = self.jobs().owner().map(|owner| owner.filter(|j| *j != 0)) {
+            warn!(job, "adopted a cluster job's k0s unit that has no slice; leaving it running without the job's limits");
         }
     }
 
@@ -1713,6 +1998,7 @@ impl K0sAgent {
                 role = sup.role().as_str(),
                 "adopted an untracked k0s unit of the recorded cluster job"
             );
+            self.note_unconfined_job_cluster(&sup);
             *self.active.lock().await = Some(sup);
         }
     }
@@ -1844,6 +2130,9 @@ impl K0sAgent {
         cluster_job_id: u32,
     ) -> anyhow::Result<String> {
         self.host_guard()?;
+        // Before any download or write: a job whose cgroup is not here yet is retried, not run
+        // unconfined.
+        let confined = self.confinement_for(role, cluster_job_id).await?;
         // Make a fresh bare-metal node self-contained: install the pinned/configured k0s if the
         // binary is missing. No-op (no network) when it is already present. A failure here is fatal
         // to start — the systemd unit's ConditionFileIsExecutable would otherwise silently skip.
@@ -1894,6 +2183,7 @@ impl K0sAgent {
             k0s_config,
             join_token_file,
             node_ip,
+            confinement: confined.confinement,
         };
         // Worker/single nodes run pods, so write the GPU CDI spec before k0s starts (best-effort).
         if role != ClusterRole::Controller {
@@ -1906,9 +2196,80 @@ impl K0sAgent {
             if cluster_job_id == 0 {
                 return up.await;
             }
-            within(UNIT_START_TIMEOUT, "enable and start the k0s unit", up).await
+            let confined_up = self.with_slice(cluster_job_id, confined.new_slice.as_ref(), || up);
+            within(
+                UNIT_START_TIMEOUT,
+                "create the slice and start the k0s unit",
+                confined_up,
+            )
+            .await
         })
         .await
+    }
+
+    /// What a job's component runs in. A component this agent already tracks keeps the slice
+    /// (or none) it started with: its budget is fixed, and a changed one must not restart k0s.
+    /// Otherwise the limits are the job cgroup's, read now.
+    async fn confinement_for(&self, role: ClusterRole, job: u32) -> anyhow::Result<JobConfinement> {
+        if job == 0 {
+            return Ok(JobConfinement::default());
+        }
+        if let Some(running) = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .filter(|sup| sup.role() == role)
+        {
+            return Ok(JobConfinement {
+                confinement: running.cfg.confinement.clone(),
+                new_slice: None,
+            });
+        }
+        let budget = self.job_budget(job).await?;
+        let host = (self.host_facts)().context("read the host's CPU and memory")?;
+        let confinement = Confinement {
+            slice: slice_name(job),
+            kubelet_args: kubelet_extra_args(role, job, &budget, host),
+        };
+        Ok(JobConfinement {
+            confinement: Some(confinement),
+            new_slice: Some(budget),
+        })
+    }
+
+    async fn job_budget(&self, job: u32) -> anyhow::Result<ClusterBudget> {
+        let not_yet = |why: String| JobCgroupUnavailable(format!("cluster job {job}: {why}"));
+        let lookup = self
+            .job_cgroup
+            .as_ref()
+            .ok_or_else(|| not_yet("this agent does not track its jobs".into()))?;
+        let dir = lookup(job)
+            .await
+            .ok_or_else(|| not_yet("the job has no cgroup on this node yet".into()))?;
+        let read_dir = dir.clone();
+        let budget = tokio::task::spawn_blocking(move || ClusterBudget::read(&read_dir))
+            .await
+            .context("read the job cgroup")?;
+        budget.map_err(|e| not_yet(format!("cannot read {}: {e:#}", dir.display())).into())
+    }
+
+    /// Creates the job's slice, when this start owns one, and only then runs `up`: nothing of
+    /// the cluster may start outside its limits.
+    async fn with_slice<T, F, Fut>(
+        &self,
+        job: u32,
+        slice: Option<&ClusterBudget>,
+        up: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        if let Some(budget) = slice {
+            self.slice_host.create(job, budget).await?;
+        }
+        up().await
     }
 
     /// Commit the start, then ship the storage addon and launch. Nothing goes under the k0s data
@@ -2726,6 +3087,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: Some(token.clone()),
                 node_ip: None,
+                confinement: None,
             },
             unit_dir: unit_dir.clone(),
         };
@@ -2753,6 +3115,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         });
         let unit = sup.render_unit();
         assert!(unit.contains("ExecStart=/usr/local/bin/k0s controller --single=true"));
@@ -2784,6 +3147,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
         .render_unit();
         assert!(is_spurd_unit(&ours));
@@ -2802,6 +3166,7 @@ mod tests {
             k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
             join_token_file: Some(PathBuf::from("/etc/k0s/token")),
             node_ip: Some("10.44.0.2".to_string()),
+            confinement: None,
         });
         let unit = sup.render_unit();
         assert!(unit.contains("k0s worker"));
@@ -2809,6 +3174,55 @@ mod tests {
         assert!(unit.contains("--token-file=/etc/k0s/token"));
         assert!(unit.contains("--kubelet-extra-args=--node-ip=10.44.0.2"));
         assert_eq!(sup.unit_file_name(), "k0sworker.service");
+    }
+
+    /// A running `spur k8s up` unit carries exactly this text; any difference makes the next
+    /// reconcile rewrite it and a restart follow.
+    #[test]
+    fn the_legacy_unit_text_is_unchanged() {
+        let sup = ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Worker,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
+            join_token_file: Some(PathBuf::from("/etc/k0s/token")),
+            node_ip: Some("10.44.0.2".to_string()),
+            confinement: None,
+        });
+        let golden = "[Unit]\n\
+            Description=k0s k0sworker (managed by spurd)\n\
+            Documentation=https://docs.k0sproject.io\n\
+            ConditionFileIsExecutable=/usr/local/bin/k0s\n\
+            After=network-online.target\n\
+            Wants=network-online.target\n\
+            \n\
+            [Service]\n\
+            ExecStart=/usr/local/bin/k0s worker --config=/etc/k0s/k0s.yaml --token-file=/etc/k0s/token --kubelet-extra-args=--node-ip=10.44.0.2\n\
+            Restart=always\n\
+            RestartSec=10\n\
+            StartLimitIntervalSec=300\n\
+            StartLimitBurst=5\n\
+            Delegate=yes\n\
+            KillMode=process\n\
+            LimitCORE=infinity\n\
+            LimitNOFILE=999999\n\
+            TasksMax=infinity\n\
+            TimeoutStartSec=0\n\
+            \n\
+            [Install]\n\
+            WantedBy=multi-user.target\n";
+        assert_eq!(sup.render_unit(), golden);
+
+        let single = ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Single,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: None,
+            join_token_file: None,
+            node_ip: None,
+            confinement: None,
+        });
+        assert!(single
+            .render_unit()
+            .contains("\nExecStart=/usr/local/bin/k0s controller --single=true\nRestart=always\n"));
     }
 
     #[test]
@@ -2849,6 +3263,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: None,
                 node_ip: None,
+                confinement: None,
             },
             ClusterConfig {
                 role: ClusterRole::Worker,
@@ -2856,6 +3271,7 @@ mod tests {
                 k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
                 join_token_file: Some(PathBuf::from("/etc/k0s/token")),
                 node_ip: Some("10.44.0.2".to_string()),
+                confinement: None,
             },
         ] {
             let unit = ClusterSupervisor::new(cfg.clone()).render_unit();
@@ -2891,6 +3307,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         });
 
         // 1. Fresh apply: unit written, enabled, active.
@@ -2958,6 +3375,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: Some(token.clone()),
                 node_ip: None,
+                confinement: None,
             },
             unit_dir: unit_dir.clone(),
         };
@@ -3030,6 +3448,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
     }
 
@@ -4298,6 +4717,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
     }
 
@@ -5036,5 +5456,338 @@ mod tests {
         );
         assert!(agent.fence.try_lock().is_ok(), "the fence is free again");
         assert!(agent.active.lock().await.is_none());
+    }
+
+    type SystemctlLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn logged(log: &SystemctlLog) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    fn record(log: &SystemctlLog, entry: &str) {
+        log.lock().unwrap().push(entry.to_string());
+    }
+
+    /// Records every systemctl call; `fail_stop` makes `stop <slice>` fail.
+    fn recording_host(dir: &Path, log: &SystemctlLog, fail_stop: bool) -> SliceHost {
+        let log = log.clone();
+        SliceHost {
+            unit_dir: dir.join("units"),
+            cgroup_root: dir.join("cgroup"),
+            systemctl: Arc::new(move |args| {
+                let call = args.join(" ");
+                record(&log, &call);
+                Box::pin(async move {
+                    if fail_stop && call.starts_with("stop ") {
+                        anyhow::bail!("stop refused");
+                    }
+                    Ok(())
+                })
+            }),
+        }
+    }
+
+    fn write_job_cgroup(dir: &Path, cpus: &str, memory_max: &str) -> PathBuf {
+        let job = dir.join("job_cgroup");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("cpuset.cpus"), cpus).unwrap();
+        std::fs::write(job.join("memory.max"), memory_max).unwrap();
+        job
+    }
+
+    /// An agent whose host effects land in `dir` and whose job 7 cgroup is `job_cgroup`.
+    fn confined_agent(dir: &Path, log: &SystemctlLog, job_cgroup: Option<PathBuf>) -> K0sAgent {
+        let mut agent = job_agent(dir);
+        agent.slice_host = recording_host(dir, log, false);
+        agent.host_facts = Arc::new(|| {
+            Ok(HostFacts {
+                cpus: 4,
+                mem_total_bytes: 8 * 1024 * 1024 * 1024,
+            })
+        });
+        agent.set_job_cgroup_lookup(Arc::new(move |job| {
+            let found = job_cgroup.clone().filter(|_| job == 7);
+            Box::pin(async move { found })
+        }));
+        agent
+    }
+
+    fn make_cgroup_dirs(dir: &Path, job: u32) {
+        std::fs::create_dir_all(dir.join("cgroup").join(slice_name(job))).unwrap();
+    }
+
+    fn worker_config(confinement: Option<Confinement>) -> ClusterConfig {
+        ClusterConfig {
+            role: ClusterRole::Worker,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: None,
+            join_token_file: Some(PathBuf::from("/etc/k0s/token")),
+            node_ip: Some("10.44.0.2".to_string()),
+            confinement,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_start_creates_its_slice_before_k0s() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let job_cgroup = write_job_cgroup(dir.path(), "0-1\n", "3221225472\n");
+        let agent = confined_agent(dir.path(), &log, Some(job_cgroup));
+        make_cgroup_dirs(dir.path(), 7);
+
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        assert!(
+            logged(&log).is_empty(),
+            "resolving the budget touches nothing"
+        );
+        agent
+            .with_slice(7, confined.new_slice.as_ref(), || async {
+                record(&log, "k0s start");
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            logged(&log),
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+        let unit = std::fs::read_to_string(dir.path().join("units/spurk8s_7.slice")).unwrap();
+        assert_eq!(unit, render_slice(7, confined.new_slice.as_ref().unwrap()));
+        for control in ["cgroup", "cgroup/spurk8s_7.slice"] {
+            let file = dir.path().join(control).join("cgroup.subtree_control");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "+hugetlb");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slice_that_fails_to_start_keeps_k0s_from_starting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let job_cgroup = write_job_cgroup(dir.path(), "0-1\n", "max\n");
+        let agent = confined_agent(dir.path(), &log, Some(job_cgroup));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+
+        // No slice cgroup directory exists, so enabling hugetlb in it fails.
+        let result = agent
+            .with_slice(7, confined.new_slice.as_ref(), || async {
+                record(&log, "k0s start");
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!logged(&log).contains(&"k0s start".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_worker_slice_and_unit_carry_the_jobs_allocation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let job_cgroup = write_job_cgroup(dir.path(), "0-1\n", "3221225472\n");
+        let agent = confined_agent(dir.path(), &log, Some(job_cgroup));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+
+        assert_eq!(
+            render_slice(7, confined.new_slice.as_ref().unwrap()),
+            "[Unit]\n\
+             Description=k0s cluster job 7 resource limits (managed by spurd)\n\
+             \n\
+             [Slice]\n\
+             AllowedCPUs=0-1\n\
+             MemoryMax=3221225472\n"
+        );
+        let unit = ClusterSupervisor::new(worker_config(confined.confinement)).render_unit();
+        assert_eq!(
+            unit,
+            "[Unit]\n\
+             Description=k0s k0sworker (managed by spurd)\n\
+             Documentation=https://docs.k0sproject.io\n\
+             ConditionFileIsExecutable=/usr/local/bin/k0s\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\
+             \n\
+             [Service]\n\
+             Slice=spurk8s_7.slice\n\
+             ExecStart=/usr/local/bin/k0s worker --token-file=/etc/k0s/token --kubelet-extra-args=\"--node-ip=10.44.0.2 --cgroup-root=/spurk8s_7.slice --runtime-cgroups= --kubelet-cgroups= --system-reserved=cpu=2,memory=5140480Ki\"\n\
+             Restart=always\n\
+             RestartSec=10\n\
+             StartLimitIntervalSec=300\n\
+             StartLimitBurst=5\n\
+             Delegate=yes\n\
+             KillMode=process\n\
+             LimitCORE=infinity\n\
+             LimitNOFILE=999999\n\
+             TasksMax=infinity\n\
+             TimeoutStartSec=0\n\
+             \n\
+             [Install]\n\
+             WantedBy=multi-user.target\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_controller_unit_gets_a_slice_and_no_kubelet_arguments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let job_cgroup = write_job_cgroup(dir.path(), "0-1\n", "max\n");
+        let agent = confined_agent(dir.path(), &log, Some(job_cgroup));
+        let confined = agent
+            .confinement_for(ClusterRole::Controller, 7)
+            .await
+            .unwrap();
+        let unit = ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Controller,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: None,
+            join_token_file: None,
+            node_ip: None,
+            confinement: confined.confinement,
+        })
+        .render_unit();
+        assert!(unit.contains(
+            "[Service]\nSlice=spurk8s_7.slice\nExecStart=/usr/local/bin/k0s controller\nRestart=always\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_job_start_without_a_known_job_cgroup_is_refused_and_retryable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+
+        let unknown = confined_agent(dir.path(), &log, None);
+        let err = unknown
+            .confinement_for(ClusterRole::Worker, 7)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<JobCgroupUnavailable>().is_some(),
+            "{err:#}"
+        );
+
+        let unpinned = write_job_cgroup(dir.path(), "\n", "max\n");
+        let agent = confined_agent(dir.path(), &log, Some(unpinned));
+        let err = agent
+            .confinement_for(ClusterRole::Worker, 7)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<JobCgroupUnavailable>().is_some(),
+            "{err:#}"
+        );
+
+        let relayed = StartOutcome::from_result(Err(err))
+            .into_result()
+            .unwrap_err();
+        assert!(relayed.downcast_ref::<JobCgroupUnavailable>().is_some());
+        assert!(logged(&log).is_empty(), "nothing was created");
+        assert!(!dir.path().join("units").exists());
+    }
+
+    #[test]
+    fn execstart_with_quoted_kubelet_args_round_trips() {
+        let cfg = ClusterConfig {
+            role: ClusterRole::Single,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
+            join_token_file: None,
+            node_ip: Some("10.44.0.2".to_string()),
+            confinement: Some(Confinement {
+                slice: "spurk8s_7.slice".to_string(),
+                kubelet_args: vec![
+                    "--cgroup-root=/spurk8s_7.slice".to_string(),
+                    "--runtime-cgroups=".to_string(),
+                    "--kubelet-cgroups=".to_string(),
+                    "--system-reserved=cpu=2,memory=6189056Ki".to_string(),
+                ],
+            }),
+        };
+        let unit = ClusterSupervisor::new(cfg.clone()).render_unit();
+        let parsed = parse_unit(&unit).unwrap();
+        assert_eq!(parsed.role, ClusterRole::Single);
+        assert_eq!(parsed.k0s_config, cfg.k0s_config);
+        assert_eq!(parsed.node_ip, cfg.node_ip);
+        assert_eq!(parsed.confinement, cfg.confinement);
+        assert_eq!(ClusterSupervisor::new(parsed).render_unit(), unit);
+
+        let words = split_exec_words("/k0s worker --kubelet-extra-args=\"--a=1 --b= --c=2\" --x");
+        assert_eq!(
+            words,
+            [
+                "/k0s",
+                "worker",
+                "--kubelet-extra-args=--a=1 --b= --c=2",
+                "--x"
+            ]
+        );
+    }
+
+    /// A supervisor whose unit file is in `dir`, as an upgraded spurd finds one after a restart.
+    fn supervisor_with_unit_on_disk(
+        dir: &Path,
+        confinement: Option<Confinement>,
+    ) -> (ClusterSupervisor, String) {
+        let mut sup = ClusterSupervisor::new(worker_config(confinement));
+        sup.unit_dir = dir.join("etc-units");
+        std::fs::create_dir_all(&sup.unit_dir).unwrap();
+        let written = sup.render_unit();
+        std::fs::write(sup.unit_path(), &written).unwrap();
+        (sup, written)
+    }
+
+    async fn adopt_from_disk(from: &ClusterSupervisor) -> ClusterSupervisor {
+        let mut adopted = ClusterSupervisor::new(from.read_cfg_from_unit().await.unwrap());
+        adopted.unit_dir = from.unit_dir.clone();
+        adopted
+    }
+
+    #[tokio::test]
+    async fn a_running_job_cluster_is_adopted_without_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let job_cgroup = write_job_cgroup(dir.path(), "0-1\n", "3221225472\n");
+        let agent = confined_agent(dir.path(), &log, Some(job_cgroup.clone()));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        let (started, written) = supervisor_with_unit_on_disk(dir.path(), confined.confinement);
+
+        let adopted = adopt_from_disk(&started).await;
+        assert_eq!(
+            adopted.render_unit(),
+            written,
+            "reconcile would rewrite the unit"
+        );
+
+        // The job's budget changed while the cluster runs: the adopted component keeps its own.
+        *agent.active.lock().await = Some(adopted);
+        std::fs::write(job_cgroup.join("cpuset.cpus"), "0-3\n").unwrap();
+        let again = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        assert!(again.new_slice.is_none(), "no second slice, no restart");
+        assert_eq!(
+            again.confinement.unwrap().kubelet_args.last().unwrap(),
+            "--system-reserved=cpu=2,memory=5140480Ki"
+        );
+        assert!(logged(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cluster_started_without_a_slice_is_left_running() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let job_cgroup = write_job_cgroup(dir.path(), "0-1\n", "3221225472\n");
+        let agent = confined_agent(dir.path(), &log, Some(job_cgroup));
+        agent.admit_start(7).await.unwrap();
+        let (old, written) = supervisor_with_unit_on_disk(dir.path(), None);
+        assert!(!written.contains("Slice="));
+
+        let adopted = adopt_from_disk(&old).await;
+        assert!(
+            adopted.cfg.confinement.is_none(),
+            "no Slice= line, no slice"
+        );
+        assert_eq!(adopted.render_unit(), written);
+
+        *agent.active.lock().await = Some(adopted);
+        let again = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        assert!(again.confinement.is_none() && again.new_slice.is_none());
+        assert!(logged(&log).is_empty());
     }
 }

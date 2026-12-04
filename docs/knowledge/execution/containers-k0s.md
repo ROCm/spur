@@ -389,14 +389,54 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   symlinked targets, and is refused unless the recorded job matches. The
   kubeconfig is an admin credential: never log it or put it in an error.
 
+### Cluster job slice (`cluster_budget.rs`)
+
+- A job cluster's k0s runs in `spurk8s_<job>.slice`, limited to what the job's own cgroup allows
+  on that node. The legacy cluster (job id 0) has no slice, no extra kubelet arguments and the
+  same unit text as before; `the_legacy_unit_text_is_unchanged` pins it, and any change to
+  `render_unit` for it makes the next reconcile rewrite and restart every running legacy cluster.
+- The numbers are read from the job cgroup's files (`ClusterBudget::read`), not from the
+  controller, which knows only a CPU count: `cpuset.cpus` to `AllowedCPUs=`, `memory.max` to
+  `MemoryMax=`, `memory.swap.max` to `MemorySwapMax=`, `pids.max` to `TasksMax=`. They already
+  include spec cores, `reserved_memory_mb` and the `[[nodes]]` caps. The slice never sets
+  `MemoryHigh`: throttling below the hard limit starved the control plane for minutes without an
+  OOM kill. A job cgroup with no `cpuset.cpus` (cores not pinned) cannot be mirrored, so the start
+  is refused.
+- The job's cgroup directory comes from `K0sAgent`'s `JobCgroupLookup`, which the agent answers
+  from its tracked job, or after a restart from the job's stepd descriptor. A start whose cgroup
+  is not known or readable fails with `JobCgroupUnavailable` (`Unavailable`) and is retried by the
+  controller; it is never started unconfined. The check runs before any download or write.
+- The slice name has no dash: a dash is hierarchy in systemd and leaves implicit parent slices
+  behind. The unit lives under `/run/systemd/system`, so a reboot leaves nothing.
+- The start order is: slice unit written, `daemon-reload`, slice started, `+hugetlb` written
+  into the cgroup root's and the slice's `cgroup.subtree_control`, then the k0s unit
+  (`with_slice`). systemd never enables `hugetlb` for a slice and the kubelet refuses a cgroup
+  root without it.
+- For roles worker and single the unit gets `Slice=` and one quoted `--kubelet-extra-args`
+  (a repeated flag keeps only the last, so `--node-ip` joins it). `--cgroup-root` makes the
+  kubelet build `kubepods` under the slice. The empty `--runtime-cgroups` and `--kubelet-cgroups`
+  keep the kubelet in the unit; without them k0s moves it into the host's containerd cgroup.
+  `--system-reserved` is host CPUs and `MemTotal` minus the allocation (minus the kubelet's
+  100Mi eviction margin) so `Allocatable`, not `Capacity`, equals the allocation; the kubelet
+  also sizes `kubepods` from it. `--reserved-cpus` is refused by the kubelet next to k0s's
+  reserved-cgroup settings. Role single adds `SINGLE_NODE_CONTROL_PLANE_RESERVE_BYTES` to the
+  memory reserve because the control plane shares the parent. A controller gets only `Slice=`.
+- Adoption reads `Slice=` and the quoted arguments back from the unit (`parse_unit`), so a
+  re-render is identical. A start for a role already tracked keeps the tracked component's slice
+  and arguments (`confinement_for`): a job's budget is fixed, and if it changed, k0s is not
+  restarted and the slice is not rewritten. A unit of a recorded job with no `Slice=` was
+  started before slices existed; it is adopted as it is, logged once, and runs without limits.
+- Never write devices here: the device allow-list is not part of the slice.
+
 ### Pitfalls
 
 - `SPURD_UNIT_MARKER` (`"(managed by spurd)"` in the unit `Description`) is
   the only way to tell a spurd unit from one written by `k0s install`, which
   uses the same unit names. Changing it disowns every existing unit: they are
   treated as foreign and never healed.
-- `parse_execstart` must round-trip `render_unit` byte for byte. Change both
-  together, or reconcile rewrites the unit every tick.
+- `parse_unit` (`parse_execstart` plus `Slice=`) must round-trip `render_unit` byte for byte,
+  including the quoted `--kubelet-extra-args`. Change both together, or reconcile rewrites the
+  unit every tick.
 - `k0s reset` wipes etcd, certificates and containerd state host-wide. It runs
   only after the unit is confirmed stopped. The unit file and join token are
   purged even if the reset fails, since a token minted against the torn-down

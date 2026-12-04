@@ -1005,6 +1005,41 @@ fn read_live_cpus(cgroup_root: &std::path::Path, job_id: u32, run_attempt: u32) 
         .map_or(LiveCpus::Unknown, LiveCpus::Running)
 }
 
+/// A job's cgroup directory on this node, for a cluster job's limits: the tracked job's own
+/// path, or after a restart its supervisor's. Only an existing directory counts.
+async fn job_cgroup_dir(
+    running: &RunningJobs,
+    stepds: &Mutex<StepdMap>,
+    job_id: u32,
+) -> Option<std::path::PathBuf> {
+    let tracked = running
+        .lock()
+        .await
+        .get(&job_id)
+        .and_then(|job| job.cgroup_path.clone());
+    let path = match tracked {
+        Some(path) => path,
+        None => {
+            let sessions = stepds.lock().await;
+            let latest = stepds_for_job(&sessions, job_id)
+                .into_iter()
+                .max_by_key(|descriptor| descriptor.run_attempt)?;
+            executor::expected_cgroup_path(job_id, latest.run_attempt)
+        }
+    };
+    path.is_dir().then_some(path)
+}
+
+fn job_cgroup_lookup(
+    running: RunningJobs,
+    stepds: Arc<Mutex<StepdMap>>,
+) -> crate::cluster::JobCgroupLookup {
+    Arc::new(move |job_id| {
+        let (running, stepds) = (running.clone(), stepds.clone());
+        Box::pin(async move { job_cgroup_dir(&running, &stepds, job_id).await })
+    })
+}
+
 /// Every supervisor a job currently holds. Job-level operations (signal,
 /// cancel, teardown) act on all of its steps, not just the batch one.
 fn stepds_for_job(sessions: &StepdMap, job_id: u32) -> Vec<crate::stepd::StepdDescriptor> {
@@ -4870,6 +4905,10 @@ impl AgentService {
             None
         };
 
+        let stepds = Arc::new(Mutex::new(HashMap::new()));
+        let mut k0s = crate::cluster::K0sAgent::from_config(cluster);
+        k0s.set_job_cgroup_lookup(job_cgroup_lookup(running.clone(), stepds.clone()));
+
         Self {
             reporter,
             running,
@@ -4881,7 +4920,7 @@ impl AgentService {
             limits,
             cgroup,
             device_registry,
-            k0s: Arc::new(crate::cluster::K0sAgent::from_config(cluster)),
+            k0s: Arc::new(k0s),
             active_steps: Arc::new(Mutex::new(HashMap::new())),
             step_completions: crate::step_completion::StepCompletions::new(),
             live_ptys: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -4892,7 +4931,7 @@ impl AgentService {
             step_launches: crate::job_lifecycle::StepLaunchLifecycle::default(),
             pending_step_shares: crate::step_resources::PendingStepShares::default(),
             step_claims: crate::step_resources::StepClaims::default(),
-            stepds: Arc::new(Mutex::new(HashMap::new())),
+            stepds,
             #[cfg(test)]
             force_legacy_launch: true,
             stepd_state_dir: std::env::var("SPUR_STEPD_STATE_DIR")
@@ -11198,7 +11237,9 @@ impl SlurmAgent for AgentService {
             }
             Err(e)
                 if e.downcast_ref::<crate::cluster::UnitStateUndetermined>()
-                    .is_some() =>
+                    .is_some()
+                    || e.downcast_ref::<crate::cluster::JobCgroupUnavailable>()
+                        .is_some() =>
             {
                 Err(Status::unavailable(e.to_string()))
             }
