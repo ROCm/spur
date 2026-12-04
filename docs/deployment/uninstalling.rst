@@ -60,8 +60,27 @@ On each node, make sure that the reset is complete before you continue:
 Remove what the reset keeps
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``k0s reset`` removes the cluster state in ``/var/lib/k0s``. It does not remove these
-items. Remove them on each node:
+A successful ``k0s reset`` removes these items. This list is for k0s ``v1.36.2+k0s.0``,
+the version that Spur installs by default:
+
+* ``/var/lib/k0s``, with the cluster state, the k0s component binaries and the kubelet
+  root directory ``/var/lib/k0s/kubelet``
+* ``/run/k0s``
+* The CNI config files ``10-kuberouter.conflist``, ``10-calico.conflist`` and
+  ``calico-kubeconfig`` in ``/etc/cni/net.d``
+* The ``kube-bridge`` network interface
+* The k0s systemd unit
+
+If ``/var/lib/k0s`` or ``/run/k0s`` still exists after ``spur k8s down --reset``, the reset
+failed on that node. For example, if ``k0s reset`` cannot unmount a volume in
+``/var/lib/k0s``, it does not delete ``/var/lib/k0s`` (with the kubelet root directory) and
+``/run/k0s``. The CNI config files and the ``kube-bridge`` interface can also stay.
+``spurd`` then does not write the ``k0s component stopped`` line and does not delete
+``/etc/cdi/amd.json``. Run ``sudo k0s reset`` on that node, find the cause in its output,
+and run it again until it completes without errors.
+
+``k0s reset`` does not remove the items below, also when it is successful. Remove them on
+each node:
 
 .. list-table::
    :header-rows: 1
@@ -75,11 +94,14 @@ items. Remove them on each node:
    * - PersistentVolume data in ``/var/lib/local-path-provisioner``
        (``[cluster].local_path_dir``)
      - local-path provisioner
-   * - ``/var/lib/kubelet``, ``/run/k0s``, ``/usr/libexec/k0s``
-     - kubelet, k0s
-   * - Additional CDI specs ``/etc/cdi/amd-<N>.json``
-     - ``spurd`` (hosts with more than one GPU spec)
-   * - ``/etc/cni/net.d``, ``/opt/cni/bin``, ``/var/lib/cni``
+   * - ``/var/lib/kubelet``, ``/usr/libexec/k0s``
+     - k0s and Kubernetes components while the cluster runs. ``/var/lib/kubelet`` is not
+       the kubelet root directory of k0s.
+   * - CDI specs ``/etc/cdi/amd-<N>.json``, and ``/etc/cdi/amd.json`` after a failed or
+       manual reset
+     - ``spurd`` (``amd-<N>.json`` only on hosts with more than one GPU spec)
+   * - ``/etc/cni/net.d`` (the directory and other files), ``/opt/cni/bin``,
+       ``/var/lib/cni``
      - k0s CNI
    * - ``/opt/containerd``, ``/run/containerd``, ``/run/nri``, ``/var/log/pods``,
        ``/var/log/containers``
@@ -104,7 +126,7 @@ items. Remove them on each node:
 .. code-block:: bash
 
    sudo rm -f /usr/local/bin/k0s
-   sudo rm -rf /etc/k0s /var/lib/kubelet /run/k0s /usr/libexec/k0s
+   sudo rm -rf /etc/k0s /var/lib/kubelet /usr/libexec/k0s
    sudo rm -rf /var/lib/local-path-provisioner     # deletes all PVC data
 
 Remove the CNI, containerd and pod log directories only if no other software on the host
