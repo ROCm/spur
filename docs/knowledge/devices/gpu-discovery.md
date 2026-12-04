@@ -155,14 +155,23 @@ User-visible semantics are in `docs/user-guide/interactive.rst`.
   GPUs deny regardless of bind mode, so `map_gpu`/`mask_gpu` cannot name a device
   the job was not granted.
 - Per-task slicing (`PER_TASK_GPU_VISIBILITY_BASH`) splits `SPUR_LOCAL_GPUS`
-  (set only inside a GPU-fenced step) or else `SPUR_JOB_GPUS` evenly across the
+  (set only behind a device filter) or else `SPUR_JOB_GPUS` evenly across the
   node's tasks and exports each slice as `ROCR_VISIBLE_DEVICES`,
   `CUDA_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, with `HIP_VISIBLE_DEVICES`
   renumbered. `ZE_AFFINITY_MASK` is not split. The slice is env-only: all tasks
   share the job's cgroup and device filter.
 - Inside a fence, `localize_gpu_selectors` renumbers the runtime selectors
   (including `ZE_AFFINITY_MASK`); user-visible behavior is in
-  `docs/user-guide/interactive.rst`.
+  `docs/user-guide/interactive.rst`. It runs once per launch, in
+  `apply_host_device_env` (`spurd/src/executor.rs`), for a step with its own
+  GPUs or when `has_device_filter` finds Spur's filter on the job cgroup. A
+  second pass would read the local numbers as node ids (GPUs 1,3 become
+  `0,0`), so the agent hands a step's node-wide ids to the executor unchanged.
+- The local numbers are positions in `HostInjectionPlan.gpu_ids`, which
+  `rocr_ordered_gpu_ids` sorts by KFD topology node: ROCr numbers the GPUs it
+  can open in that order. It can differ from the render-minor order of the ids,
+  also between two boots of the same node. Without a KFD node for every GPU,
+  `gpu_ids` keeps the allocation order.
 
 ## 8. Annotations
 

@@ -554,8 +554,10 @@ works unchanged. The most useful are below.
    * - ``SPUR_CPUS_ON_NODE``
      - CPUs allocated on the current node.
    * - ``SPUR_LOCAL_GPUS``
-     - Set only inside a step that holds its own GPU share: the step's GPUs
-       renumbered from ``0`` to match what the GPU runtime sees there.
+     - Set only where a device filter fences the launch to its GPUs (a step
+       that holds its own GPU share, or any launch of a job under a root
+       ``spurd`` with ``constrain_devices``): the GPUs of ``SPUR_JOB_GPUS``, in
+       the same order, as the GPU runtime numbers them there, from ``0``.
        ``SPUR_JOB_GPUS`` keeps the node's own ids in every case.
    * - ``SPUR_PROCID``
      - The task's global rank (twin ``SLURM_PROCID``).
