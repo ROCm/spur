@@ -615,6 +615,47 @@ legacy ``spur k8s up`` start, because no stop for that job arrives. Clear the
 node's cluster data as the refusal message says, then restart ``spurd``: at
 startup, with no k0s unit and an empty ``/var/lib/k0s``, it drops the record.
 
+Resource limits
+~~~~~~~~~~~~~~~
+
+On every node of a job, ``spurd`` runs the whole cluster (k0s, the kubelet,
+containerd and every pod) inside a systemd slice named
+``spurk8s_<job id>.slice``, limited to the job's allocation on that node:
+
+- ``AllowedCPUs=`` is the CPUs the job was allocated there.
+- ``MemoryMax=`` is the job's memory limit there. There is no soft limit
+  (``MemoryHigh=``) and no task limit.
+
+For an exclusive job the numbers are every CPU not set aside for node services
+and the node's schedulable memory, so the ``[[nodes]]`` settings that carve out
+a node (``core_spec_count``, ``cpu_spec_list``, ``reserved_memory_mb``,
+``cpus`` and ``memory_mb``) are already in them; see
+:doc:`/admin-guide/configuration`. The partition's per-node caps
+(``max_tres_per_node``, ``max_mem_per_node``) decide whether an exclusive job
+may run on a node; they do not shrink it, so the cluster gets the whole
+allocation. See :doc:`/admin-guide/partition-resource-limits`.
+
+The kubelet is told to build its pods under the slice and to reserve the rest
+of the machine, so Kubernetes reports the allocation as the node's
+``Allocatable`` while ``Capacity`` stays the machine's. A pod, privileged or
+not, cannot exceed the slice; one that allocates past the memory limit is killed
+and the node survives. Disk I/O, network and devices are not limited. The job
+script runs in the job's own cgroup, limited separately to the same numbers.
+
+The slice unit file is ``/run/systemd/system/spurk8s_<job id>.slice``. It is
+removed at teardown after ``k0s reset``, and ``spurd`` removes the slices of
+jobs that no longer exist when it starts. The job's k0s unit refuses to start
+when that file is gone, which is what happens after a reboot, so a node never
+runs a cluster without its limits; the next start of the job writes the slice
+again.
+
+The limit keeps a cluster within its allocation. It is not a security boundary
+against the cluster's owner, who has root on the job's nodes. Clusters from
+``spur k8s up`` are not confined.
+
+If a start is refused because the agent has no record of the job yet, nothing
+needs doing: the controller retries it by itself.
+
 Command reference
 -----------------
 

@@ -217,6 +217,36 @@ cluster.
    ``[cluster] allow_admin_kubeconfig = true``, because the caller's name is
    then only a claim. See :doc:`/deployment/managed-kubernetes`.
 
+Resource limits
+---------------
+
+The cluster may use what your job was allocated on each node, and no more.
+Because a cluster job is exclusive, that is every CPU the administrator has not
+set aside for node services and the node's schedulable memory. The limit covers
+the whole cluster on that node: Kubernetes itself and every pod, including
+privileged pods. For people who look, the node holds them in a systemd slice
+named ``spurk8s_<job id>.slice``.
+
+- **CPUs.** The cluster runs only on the CPUs your job was allocated on that
+  node.
+- **Memory.** The cluster may use at most your job's memory on that node. The
+  limit is hard. A pod that allocates past it is killed for running out of
+  memory, and the node and the rest of the cluster keep running.
+- **Kubernetes sees the allocation.** ``kubectl describe node`` shows the
+  allocation as the node's ``Allocatable``, so the scheduler places pods within
+  it. ``Capacity`` still shows the whole machine. A one-node cluster reserves a
+  further 1024 MiB of ``Allocatable`` memory for its control plane.
+- **Your script is limited separately.** The job script runs in the job's own
+  cgroup under the same numbers, so the script and the cluster do not share one
+  budget: each may reach the limit.
+
+Not limited: disk I/O, network bandwidth, and devices (an exclusive job holds
+every device of its nodes, so a pod can use any of them). The number of
+processes is not limited either. You have root on the nodes, so the limit keeps
+a cluster within its allocation and is not a security boundary against you.
+
+The cluster from ``spur k8s up`` is not limited this way.
+
 Worked example
 --------------
 

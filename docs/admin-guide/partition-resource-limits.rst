@@ -68,6 +68,10 @@ limit:
 - Lowering a cap does not stop running jobs. New jobs wait until usage drops
   below the new limit.
 
+For a Kubernetes cluster job (``sbatch --k8s``), a per-node cap decides whether
+the exclusive job may run on a node. It does not shrink the job: the cluster
+gets the job's whole allocation (see :doc:`/deployment/managed-kubernetes`).
+
 ``max_cpus_per_node`` is shorthand for the ``cpu`` key, matching Slurm's
 ``MaxCPUsPerNode``. Use only one of the two. Setting both is a load error, even
 when the values are the same. In ``spur.conf``, ``max_cpus_per_node = 0`` and
