@@ -188,8 +188,14 @@ A queue with no cluster job prints the usual columns, and an explicit
 
 ``squeue --k8s`` lists only cluster jobs, with ``K8S_CLUSTER``, ``K8S_PHASE``
 and ``K8S_CONTROL_PLANE`` before ``NODELIST(REASON)``. It combines with the
-other filters (``--me``, ``-u``, ``-t``, ``-p``). An explicit ``-o``/``-O``
-still chooses the columns. With no cluster jobs it prints only the header.
+other filters (``--me``, ``-u``, ``-t``, ``-p``). With ``--long`` it also shows
+``STATE`` and ``TIME_LIMIT``. An explicit ``-o``/``-O`` chooses the columns, and
+``--start`` keeps its own layout over both ``--k8s`` and ``--long``. With no
+cluster jobs it prints only the header. Against a controller that predates
+cluster jobs, ``--k8s`` fails with an error rather than listing every job.
+
+For a cluster job the last column of a plain ``squeue`` line is the phase, so
+scripts should select columns with ``-o`` or ``-O``.
 
 Four fields are available through ``-O``. A job that is not a cluster job
 prints an empty value. A cluster job prints ``-`` for a value the controller

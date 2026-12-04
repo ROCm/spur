@@ -121,23 +121,23 @@ const DEFAULT_CLUSTER_FORMAT: &str = "%.18i %.9P %.8j %.8u %.2t %10M %6D %-20R %
 const LONG_FORMAT: &str = "%.18i %.9P %.8j %.8u %.8T %.10M %.9l %.6D %R";
 const LONG_CLUSTER_FORMAT: &str = "%.18i %.9P %.8j %.8u %.8T %.10M %.9l %.6D %-20R %-20@ %^";
 const K8S_FORMAT: &str = "%.18i %.9P %.8j %.8u %.2t %10M %6D %-20@ %-12^ %-20& %R";
+const LONG_K8S_FORMAT: &str = "%.18i %.9P %.8j %.8u %.8T %.10M %.9l %.6D %-20@ %-12^ %-20& %R";
 
-/// The format string for a run without `-o`/`-O`, or `None` when the user chose
-/// the columns. Only the default and `--long` layouts grow the cluster columns,
-/// and only when a listed job is a cluster job.
-fn layout_format(args: &SqueueArgs, cluster_job_listed: bool) -> Option<&'static str> {
-    if args.format.is_some() || args.format2.is_some() {
-        return None;
+/// The layout for a run without `-o`/`-O`: the columns to print, and the
+/// extended columns to print instead when a listed job is a cluster job. Only
+/// the default and `--long` layouts extend; `--start` is a different question
+/// and wins over `--k8s`.
+fn layout_formats(args: &SqueueArgs) -> (&'static str, Option<&'static str>) {
+    match (args.start, args.k8s, args.long) {
+        (true, ..) => (START_FORMAT, None),
+        (_, true, true) => (LONG_K8S_FORMAT, None),
+        (_, true, false) => (K8S_FORMAT, None),
+        (_, _, true) => (LONG_FORMAT, Some(LONG_CLUSTER_FORMAT)),
+        (_, _, false) => (
+            format_engine::SQUEUE_DEFAULT_FORMAT,
+            Some(DEFAULT_CLUSTER_FORMAT),
+        ),
     }
-    let format = match (args.start, args.k8s, args.long, cluster_job_listed) {
-        (true, ..) => START_FORMAT,
-        (_, true, ..) => K8S_FORMAT,
-        (_, _, true, false) => LONG_FORMAT,
-        (_, _, true, true) => LONG_CLUSTER_FORMAT,
-        (_, _, false, false) => format_engine::SQUEUE_DEFAULT_FORMAT,
-        (_, _, false, true) => DEFAULT_CLUSTER_FORMAT,
-    };
-    Some(format)
 }
 
 pub async fn main() -> Result<()> {
@@ -186,6 +186,7 @@ fn plan_query(
     // -O/--Format selects columns by field name; it cannot be combined with the
     // %-form (clap enforces the conflict), and it overrides the --long/--start
     // default layouts.
+    let (plain, extended) = layout_formats(args);
     let fields = if let Some(f2) = args.format2.as_deref() {
         format_engine::parse_format2(f2, &squeue_field_spec, &format_engine::squeue_header)
             .map_err(|e| {
@@ -195,15 +196,13 @@ fn plan_query(
                 )
             })?
     } else {
-        let fmt = match args.format.as_deref() {
-            Some(f) => f,
-            None => layout_format(args, false).unwrap_or(format_engine::SQUEUE_DEFAULT_FORMAT),
-        };
+        let fmt = args.format.as_deref().unwrap_or(plain);
         format_engine::parse_format(fmt, &format_engine::squeue_header)
     };
-    let cluster_fields = layout_format(args, true)
-        .filter(|extended| Some(*extended) != layout_format(args, false))
-        .map(|extended| format_engine::parse_format(extended, &format_engine::squeue_header));
+    let explicit_columns = args.format.is_some() || args.format2.is_some();
+    let cluster_fields = extended
+        .filter(|_| !explicit_columns)
+        .map(|fmt| format_engine::parse_format(fmt, &format_engine::squeue_header));
 
     let states = match args.states.as_deref() {
         Some(s) => parse_states_arg(s)?,
@@ -260,6 +259,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
+    crate::resource_opts::require_k8s_job_capability(&mut client, plan.k8s_only).await?;
 
     let response = client
         .get_jobs(GetJobsRequest {
@@ -433,7 +433,8 @@ fn parse_sort_arg(s: &str) -> Result<Vec<SortKey>> {
             (Some(c), None) => c,
             _ => anyhow::bail!("Invalid sort specification: {token}"),
         };
-        if format_engine::squeue_header(spec) == "?" {
+        // The cluster columns use punctuation specs that exist only for `-o`/`-O`.
+        if !spec.is_ascii_alphabetic() || format_engine::squeue_header(spec) == "?" {
             anyhow::bail!("Invalid sort specification: {token}");
         }
         keys.push(SortKey { spec, descending });
@@ -715,6 +716,7 @@ fn squeue_field_spec(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
     use spur_proto::proto::JobState as P;
 
     /// Fails the lookup so every plan built without `--me` proves it never asks.
@@ -804,24 +806,30 @@ mod tests {
         lines
     }
 
+    // Literal copies of the layouts before cluster jobs existed, so a change to
+    // the constants the code uses cannot pass unnoticed.
+    const PRE_CLUSTER_DEFAULT: &str = "%.18i %.9P %.8j %.8u %.2t %10M %6D %R";
+    const PRE_CLUSTER_LONG: &str = "%.18i %.9P %.8j %.8u %.8T %.10M %.9l %.6D %R";
+
+    fn pre_cluster_row(fmt: &str, job: &spur_proto::proto::JobInfo) -> String {
+        let tokens = format_engine::parse_format(fmt, &format_engine::squeue_header);
+        format_engine::format_row(&tokens, &|spec| resolve_job_field(job, spec))
+    }
+
     #[test]
     fn a_queue_without_cluster_jobs_keeps_the_default_layout() {
-        let plan = plan_from(&["squeue"]);
-        let lines = render(&plan, &[ordinary_job(7)]);
-        assert_eq!(
-            lines[0],
-            header_for_fmt(format_engine::SQUEUE_DEFAULT_FORMAT)
-        );
-        assert!(!lines[0].contains("K8S"));
-        let default = format_engine::parse_format(
-            format_engine::SQUEUE_DEFAULT_FORMAT,
-            &format_engine::squeue_header,
-        );
         let job = ordinary_job(7);
-        assert_eq!(
-            lines[1],
-            format_engine::format_row(&default, &|spec| resolve_job_field(&job, spec))
-        );
+        for (argv, literal) in [
+            (vec!["squeue"], PRE_CLUSTER_DEFAULT),
+            (vec!["squeue", "--long"], PRE_CLUSTER_LONG),
+        ] {
+            let lines = render(&plan_from(&argv), std::slice::from_ref(&job));
+            assert_eq!(lines[0], header_for_fmt(literal), "{argv:?}");
+            assert!(!lines[0].contains("K8S"), "{argv:?}");
+            assert_eq!(lines[1], pre_cluster_row(literal, &job), "{argv:?}");
+            let empty = render(&plan_from(&argv), &[]);
+            assert_eq!(empty, vec![header_for_fmt(literal)], "{argv:?}");
+        }
     }
 
     #[test]
@@ -866,6 +874,99 @@ mod tests {
         assert!(plan.cluster_fields.is_none());
         let lines = render(&plan, &[cluster_job(8, "ready")]);
         assert_eq!(lines[0], header_for_fmt(START_FORMAT));
+    }
+
+    #[test]
+    fn the_k8s_flag_combines_with_long() {
+        let plan = plan_from(&["squeue", "--k8s", "--long"]);
+        assert!(plan.k8s_only);
+        assert!(plan.cluster_fields.is_none());
+        let lines = render(&plan, &[cluster_job(8, "ready")]);
+        assert_eq!(
+            lines[0],
+            "             JOBID PARTITION     NAME     USER    STATE       TIME TIME_LIMI  NODES K8S_CLUSTER          K8S_PHASE    K8S_CONTROL_PLANE    NODELIST(REASON)"
+        );
+        assert!(
+            lines[1].ends_with("dev                  ready        gpu01                gpu[01-02]"),
+            "{}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn start_wins_over_the_k8s_layouts_but_still_filters() {
+        for argv in [
+            vec!["squeue", "--start", "--k8s"],
+            vec!["squeue", "--start", "--k8s", "--long"],
+        ] {
+            let plan = plan_from(&argv);
+            assert!(plan.k8s_only, "{argv:?}");
+            assert_eq!(plan_header(&plan), header_for_fmt(START_FORMAT), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn sort_rejects_the_cluster_column_specs() {
+        for spec in ["@", "^", "&", "~", "-@"] {
+            let err = parse_sort_arg(spec).expect_err(spec);
+            assert!(
+                err.to_string().contains("Invalid sort specification"),
+                "{err}"
+            );
+        }
+        assert!(parse_sort_arg("P,-i").is_ok());
+    }
+
+    #[test]
+    fn unsupported_o_field_error_lists_names_not_spec_characters() {
+        let args = SqueueArgs::try_parse_from(["squeue", "-O", "Bogus"]).unwrap();
+        let err = plan_query(&args, || Ok(String::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("K8sCluster"), "{err}");
+        assert!(!err.contains(['@', '^', '&', '~']), "{err}");
+    }
+
+    fn argv_to(addr: std::net::SocketAddr, rest: &[&str]) -> Vec<String> {
+        ["squeue", "--controller"]
+            .into_iter()
+            .map(String::from)
+            .chain([format!("http://{addr}")])
+            .chain(rest.iter().map(|s| s.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn the_k8s_flag_is_refused_by_a_controller_without_cluster_jobs() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        let err = main_with_args(argv_to(addr, &["--k8s"]))
+            .await
+            .expect_err("an old controller would list every job");
+        assert!(
+            err.to_string()
+                .contains("does not support Kubernetes cluster jobs yet"),
+            "{err}"
+        );
+        assert!(capture.get_jobs_k8s_only().is_empty());
+
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]);
+        main_with_args(argv_to(addr, &["--k8s"]))
+            .await
+            .expect("a controller with the capability is asked");
+        assert_eq!(capture.get_jobs_k8s_only(), vec![true]);
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn a_plain_squeue_asks_for_no_capabilities() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_error(tonic::Code::Unavailable);
+        main_with_args(argv_to(addr, &[]))
+            .await
+            .expect("a plain squeue never pings");
+        assert_eq!(capture.get_jobs_k8s_only(), vec![false]);
     }
 
     #[test]

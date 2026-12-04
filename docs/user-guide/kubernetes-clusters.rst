@@ -167,16 +167,19 @@ columns whenever the queue holds one. The nodes are in ``NODELIST``:
 
 .. code-block:: text
 
-   JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)     K8S_CLUSTER          K8S_PHASE
-      41       gpu dev-clust    alice  R       5:02      3 gpu[01-03]           dev                  ready
+                JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)     K8S_CLUSTER          K8S_PHASE
+                   41       gpu  dev-job    alice  R       5:02      3 gpu[01-03]           dev                  ready
+
+For a cluster job the last column of a plain ``squeue`` line is the phase, so
+scripts should select columns with ``-o`` or ``-O``.
 
 ``squeue --k8s`` lists only cluster jobs and adds ``K8S_CONTROL_PLANE``. It
 combines with the other filters, such as ``--me``:
 
 .. code-block:: text
 
-   JOBID PARTITION     NAME     USER ST       TIME  NODES K8S_CLUSTER          K8S_PHASE    K8S_CONTROL_PLANE    NODELIST(REASON)
-      41       gpu dev-clust    alice  R       5:02      3 dev                  ready        gpu01                gpu[01-03]
+                JOBID PARTITION     NAME     USER ST       TIME  NODES K8S_CLUSTER          K8S_PHASE    K8S_CONTROL_PLANE    NODELIST(REASON)
+                   41       gpu  dev-job    alice  R       5:02      3 dev                  ready        gpu01                gpu[01-03]
 
 ``K8S_PHASE`` shows ``-`` until the controller reports one. The columns are also
 available as ``-O`` fields (``K8sCluster``, ``K8sPhase``, ``K8sControlPlane``,
@@ -311,8 +314,8 @@ Limitations
   count you need.
 - Nodes must be exclusive. A cluster cannot run on shared nodes.
 - k0s is the only distribution.
-- No command lists or deletes clusters. ``squeue --k8s`` lists cluster jobs
-  and ``scancel`` deletes a cluster.
+- ``squeue --k8s`` lists the clusters. No command deletes a cluster other than
+  ``scancel``.
 - A node that still holds Kubernetes data from another cluster cannot start a
   cluster job, and the job fails at the provisioning timeout. An administrator
   must clear the node; see :ref:`k8s-job-admin`.
