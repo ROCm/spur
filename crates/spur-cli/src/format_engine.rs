@@ -500,6 +500,10 @@ pub fn squeue_header(spec: char) -> &'static str {
         'A' => "ARRAY_JOB_ID",
         'Y' => "SCHEDNODES",
         'W' => "BORROWED",
+        '@' => "K8S_CLUSTER",
+        '^' => "K8S_PHASE",
+        '&' => "K8S_CONTROL_PLANE",
+        '~' => "K8S_API",
         _ => "?",
     }
 }

@@ -91,6 +91,10 @@ pub struct SqueueArgs {
     #[arg(long)]
     pub start: bool,
 
+    /// Show only Kubernetes cluster jobs, with the cluster's name and phase
+    #[arg(long)]
+    pub k8s: bool,
+
     /// Controller address
     #[arg(
         long,
@@ -104,6 +108,38 @@ pub struct SqueueArgs {
 /// start and the nodes the scheduler is holding.
 const START_FORMAT: &str = "%.18i %.9P %.8j %.8u %.2t %.19S %.6D %20Y %R";
 
+// Cluster columns use non-letter specs because every letter is a Slurm
+// specifier; `-O` names map to these, and the engine accepts them after `%`.
+const SPEC_K8S_CLUSTER: char = '@';
+const SPEC_K8S_PHASE: char = '^';
+const SPEC_K8S_CONTROL_PLANE: char = '&';
+const SPEC_K8S_API: char = '~';
+
+/// The default layout plus the cluster columns; NODELIST(REASON) gets a
+/// minimum width so the trailing columns line up.
+const DEFAULT_CLUSTER_FORMAT: &str = "%.18i %.9P %.8j %.8u %.2t %10M %6D %-20R %-20@ %^";
+const LONG_FORMAT: &str = "%.18i %.9P %.8j %.8u %.8T %.10M %.9l %.6D %R";
+const LONG_CLUSTER_FORMAT: &str = "%.18i %.9P %.8j %.8u %.8T %.10M %.9l %.6D %-20R %-20@ %^";
+const K8S_FORMAT: &str = "%.18i %.9P %.8j %.8u %.2t %10M %6D %-20@ %-12^ %-20& %R";
+
+/// The format string for a run without `-o`/`-O`, or `None` when the user chose
+/// the columns. Only the default and `--long` layouts grow the cluster columns,
+/// and only when a listed job is a cluster job.
+fn layout_format(args: &SqueueArgs, cluster_job_listed: bool) -> Option<&'static str> {
+    if args.format.is_some() || args.format2.is_some() {
+        return None;
+    }
+    let format = match (args.start, args.k8s, args.long, cluster_job_listed) {
+        (true, ..) => START_FORMAT,
+        (_, true, ..) => K8S_FORMAT,
+        (_, _, true, false) => LONG_FORMAT,
+        (_, _, true, true) => LONG_CLUSTER_FORMAT,
+        (_, _, false, false) => format_engine::SQUEUE_DEFAULT_FORMAT,
+        (_, _, false, true) => DEFAULT_CLUSTER_FORMAT,
+    };
+    Some(format)
+}
+
 pub async fn main() -> Result<()> {
     main_with_args(std::env::args().collect()).await
 }
@@ -116,9 +152,26 @@ pub async fn main() -> Result<()> {
 #[derive(Debug)]
 struct QueryPlan {
     fields: Vec<format_engine::FormatToken>,
+    /// The layout to use instead of `fields` when a listed job is a cluster
+    /// job; `None` when the layout never changes.
+    cluster_fields: Option<Vec<format_engine::FormatToken>>,
+    k8s_only: bool,
     states: Vec<spur_proto::proto::JobState>,
     sort_keys: Vec<SortKey>,
     user: String,
+}
+
+impl QueryPlan {
+    fn fields_for(&self, jobs: &[spur_proto::proto::JobInfo]) -> &[format_engine::FormatToken] {
+        match &self.cluster_fields {
+            Some(extended) if jobs.iter().any(is_cluster_job) => extended,
+            _ => &self.fields,
+        }
+    }
+}
+
+fn is_cluster_job(job: &spur_proto::proto::JobInfo) -> bool {
+    job.k8s.is_some()
 }
 
 /// `--start` supplies a default format, state filter, and sort order; each is
@@ -142,17 +195,15 @@ fn plan_query(
                 )
             })?
     } else {
-        let fmt = if let Some(ref f) = args.format {
-            f.clone()
-        } else if args.start {
-            START_FORMAT.to_string()
-        } else if args.long {
-            "%.18i %.9P %.8j %.8u %.8T %.10M %.9l %.6D %R".to_string()
-        } else {
-            format_engine::SQUEUE_DEFAULT_FORMAT.to_string()
+        let fmt = match args.format.as_deref() {
+            Some(f) => f,
+            None => layout_format(args, false).unwrap_or(format_engine::SQUEUE_DEFAULT_FORMAT),
         };
-        format_engine::parse_format(&fmt, &format_engine::squeue_header)
+        format_engine::parse_format(fmt, &format_engine::squeue_header)
     };
+    let cluster_fields = layout_format(args, true)
+        .filter(|extended| Some(*extended) != layout_format(args, false))
+        .map(|extended| format_engine::parse_format(extended, &format_engine::squeue_header));
 
     let states = match args.states.as_deref() {
         Some(s) => parse_states_arg(s)?,
@@ -177,6 +228,8 @@ fn plan_query(
 
     Ok(QueryPlan {
         fields,
+        cluster_fields,
+        k8s_only: args.k8s,
         states,
         sort_keys,
         user,
@@ -186,12 +239,7 @@ fn plan_query(
 pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let args = crate::clap_exit::parse_or_exit::<SqueueArgs>(&args);
 
-    let QueryPlan {
-        fields,
-        states,
-        sort_keys,
-        user,
-    } = plan_query(&args, crate::interactive::current_user)?;
+    let plan = plan_query(&args, crate::interactive::current_user)?;
 
     let job_ids = args
         .jobs
@@ -215,8 +263,8 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
 
     let response = client
         .get_jobs(GetJobsRequest {
-            states: states.iter().map(|s| *s as i32).collect(),
-            user,
+            states: plan.states.iter().map(|s| *s as i32).collect(),
+            user: plan.user.clone(),
             partition: args.partition.unwrap_or_default(),
             account: args.account.unwrap_or_default(),
             job_ids,
@@ -224,22 +272,23 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             nodes,
             qos: args.qos.unwrap_or_default(),
             reservation: args.reservation.unwrap_or_default(),
-            k8s_only: false,
+            k8s_only: plan.k8s_only,
         })
         .await
         .context("failed to get jobs")?;
 
     let mut jobs = response.into_inner().jobs;
-    sort_jobs(&mut jobs, &sort_keys);
+    sort_jobs(&mut jobs, &plan.sort_keys);
+    let fields = plan.fields_for(&jobs);
 
     // Print header
     if !args.noheader {
-        println!("{}", format_engine::format_header(&fields));
+        println!("{}", format_engine::format_header(fields));
     }
 
     // Print rows
     for job in &jobs {
-        let row = format_engine::format_row(&fields, &|spec| resolve_job_field(job, spec));
+        let row = format_engine::format_row(fields, &|spec| resolve_job_field(job, spec));
         println!("{}", row);
     }
 
@@ -314,7 +363,29 @@ fn resolve_job_field(job: &spur_proto::proto::JobInfo, spec: char) -> String {
         // Whether this run took borrowed capacity, and so may be reclaimed for a
         // job that holds a quota claim on it.
         'W' => if job.idle_fill { "yes" } else { "no" }.into(),
+        SPEC_K8S_CLUSTER | SPEC_K8S_PHASE | SPEC_K8S_CONTROL_PLANE | SPEC_K8S_API => {
+            resolve_cluster_field(job, spec)
+        }
         _ => "?".into(),
+    }
+}
+
+/// Empty for an ordinary job; `-` for a cluster value the controller has not
+/// filled in yet.
+fn resolve_cluster_field(job: &spur_proto::proto::JobInfo, spec: char) -> String {
+    let Some(cluster) = job.k8s.as_ref() else {
+        return String::new();
+    };
+    let value = match spec {
+        SPEC_K8S_CLUSTER => cluster.name.clone(),
+        SPEC_K8S_PHASE => cluster.phase.clone(),
+        SPEC_K8S_CONTROL_PLANE => spur_core::hostlist::compress(&cluster.control_plane_nodes),
+        _ => cluster.api_endpoint.clone(),
+    };
+    if value.is_empty() {
+        "-".into()
+    } else {
+        value
     }
 }
 
@@ -570,6 +641,10 @@ const SUPPORTED_O_FIELDS: &[&str] = &[
     "EndTime",
     "GRES",
     "JobID",
+    "K8sApi",
+    "K8sCluster",
+    "K8sControlPlane",
+    "K8sPhase",
     "Name",
     "NodeList",
     "NumCPUs",
@@ -607,6 +682,10 @@ fn squeue_field_spec(name: &str) -> Option<char> {
         // Slurm's `tres-per-node` is a hidden alias sharing the GRES printer.
         "gres" | "tres-per-node" => 'b',
         "jobid" => 'i',
+        "k8sapi" => SPEC_K8S_API,
+        "k8scluster" => SPEC_K8S_CLUSTER,
+        "k8scontrolplane" => SPEC_K8S_CONTROL_PLANE,
+        "k8sphase" => SPEC_K8S_PHASE,
         "name" => 'j',
         "nodelist" => 'N',
         "numcpus" => 'C',
@@ -679,6 +758,202 @@ mod tests {
             job_id,
             state: P::JobPending as i32,
             ..Default::default()
+        }
+    }
+
+    fn cluster_job(job_id: u32, phase: &str) -> spur_proto::proto::JobInfo {
+        spur_proto::proto::JobInfo {
+            job_id,
+            name: "dev-cluster".into(),
+            user: "alice".into(),
+            partition: "gpu".into(),
+            state: P::JobRunning as i32,
+            num_nodes: 2,
+            nodelist: "gpu[01-02]".into(),
+            k8s: Some(spur_proto::proto::K8sClusterInfo {
+                name: "dev".into(),
+                distro: "k0s".into(),
+                phase: phase.into(),
+                control_plane_nodes: vec!["gpu01".into()],
+                api_endpoint: "https://192.0.2.11:6443".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn ordinary_job(job_id: u32) -> spur_proto::proto::JobInfo {
+        spur_proto::proto::JobInfo {
+            job_id,
+            name: "train".into(),
+            user: "alice".into(),
+            partition: "gpu".into(),
+            state: P::JobRunning as i32,
+            num_nodes: 1,
+            nodelist: "gpu03".into(),
+            ..Default::default()
+        }
+    }
+
+    fn render(plan: &QueryPlan, jobs: &[spur_proto::proto::JobInfo]) -> Vec<String> {
+        let fields = plan.fields_for(jobs);
+        let mut lines = vec![format_engine::format_header(fields)];
+        lines.extend(
+            jobs.iter()
+                .map(|j| format_engine::format_row(fields, &|spec| resolve_job_field(j, spec))),
+        );
+        lines
+    }
+
+    #[test]
+    fn a_queue_without_cluster_jobs_keeps_the_default_layout() {
+        let plan = plan_from(&["squeue"]);
+        let lines = render(&plan, &[ordinary_job(7)]);
+        assert_eq!(
+            lines[0],
+            header_for_fmt(format_engine::SQUEUE_DEFAULT_FORMAT)
+        );
+        assert!(!lines[0].contains("K8S"));
+        let default = format_engine::parse_format(
+            format_engine::SQUEUE_DEFAULT_FORMAT,
+            &format_engine::squeue_header,
+        );
+        let job = ordinary_job(7);
+        assert_eq!(
+            lines[1],
+            format_engine::format_row(&default, &|spec| resolve_job_field(&job, spec))
+        );
+    }
+
+    #[test]
+    fn a_listed_cluster_job_adds_the_two_trailing_columns() {
+        let jobs = [ordinary_job(7), cluster_job(8, "ready")];
+        let lines = render(&plan_from(&["squeue"]), &jobs);
+        assert_eq!(
+            lines,
+            vec![
+                "             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)     K8S_CLUSTER          K8S_PHASE",
+                "                 7       gpu    train    alice  R       0:00      1 gpu03",
+                "                 8       gpu dev-clus    alice  R       0:00      2 gpu[01-02]           dev                  ready",
+            ]
+        );
+
+        let long = render(&plan_from(&["squeue", "--long"]), &jobs);
+        assert!(
+            long[0].ends_with("K8S_CLUSTER          K8S_PHASE"),
+            "{}",
+            long[0]
+        );
+        let long_plain = render(&plan_from(&["squeue", "--long"]), &[ordinary_job(7)]);
+        assert!(!long_plain[0].contains("K8S"));
+    }
+
+    #[test]
+    fn an_explicit_format_is_never_extended() {
+        let jobs = [cluster_job(8, "ready")];
+        let o = render(&plan_from(&["squeue", "-o", "%i %N"]), &jobs);
+        assert_eq!(o[0], "JOBID NODELIST");
+        let big_o = render(&plan_from(&["squeue", "-O", "JobID,NodeList"]), &jobs);
+        assert!(!big_o[0].contains("K8S"), "{}", big_o[0]);
+        assert!(plan_from(&["squeue", "-o", "%i"]).cluster_fields.is_none());
+        assert!(plan_from(&["squeue", "-O", "JobID"])
+            .cluster_fields
+            .is_none());
+    }
+
+    #[test]
+    fn start_layout_is_never_extended() {
+        let plan = plan_from(&["squeue", "--start"]);
+        assert!(plan.cluster_fields.is_none());
+        let lines = render(&plan, &[cluster_job(8, "ready")]);
+        assert_eq!(lines[0], header_for_fmt(START_FORMAT));
+    }
+
+    #[test]
+    fn the_k8s_flag_requests_only_cluster_jobs_and_uses_its_layout() {
+        let plan = plan_from(&["squeue", "--k8s", "-u", "bob", "-t", "R"]);
+        assert!(plan.k8s_only);
+        assert_eq!(plan.user, "bob");
+        assert_eq!(plan.states, vec![P::JobRunning]);
+        assert!(plan.cluster_fields.is_none());
+        let lines = render(&plan, &[]);
+        assert_eq!(
+            lines,
+            vec![
+                "             JOBID PARTITION     NAME     USER ST       TIME  NODES K8S_CLUSTER          K8S_PHASE    K8S_CONTROL_PLANE    NODELIST(REASON)"
+            ]
+        );
+        let row = render(&plan, &[cluster_job(8, "ready")]);
+        assert!(
+            row[1].ends_with("dev                  ready        gpu01                gpu[01-02]"),
+            "{}",
+            row[1]
+        );
+        assert!(!plan_from(&["squeue"]).k8s_only);
+        assert_eq!(
+            render(
+                &plan_from(&["squeue", "--k8s", "-O", "JobID,K8sPhase"]),
+                &[]
+            )[0],
+            "JOBID               K8S_PHASE"
+        );
+    }
+
+    #[test]
+    fn cluster_fields_resolve_from_job_info() {
+        let ready = cluster_job(8, "ready");
+        assert_eq!(resolve_job_field(&ready, SPEC_K8S_CLUSTER), "dev");
+        assert_eq!(resolve_job_field(&ready, SPEC_K8S_PHASE), "ready");
+        assert_eq!(resolve_job_field(&ready, SPEC_K8S_CONTROL_PLANE), "gpu01");
+        assert_eq!(
+            resolve_job_field(&ready, SPEC_K8S_API),
+            "https://192.0.2.11:6443"
+        );
+
+        let mut forming = cluster_job(9, "");
+        forming.k8s.as_mut().unwrap().api_endpoint.clear();
+        forming.k8s.as_mut().unwrap().control_plane_nodes.clear();
+        assert_eq!(resolve_job_field(&forming, SPEC_K8S_PHASE), "-");
+        assert_eq!(resolve_job_field(&forming, SPEC_K8S_API), "-");
+        assert_eq!(resolve_job_field(&forming, SPEC_K8S_CONTROL_PLANE), "-");
+
+        let plain = ordinary_job(7);
+        for spec in [
+            SPEC_K8S_CLUSTER,
+            SPEC_K8S_PHASE,
+            SPEC_K8S_CONTROL_PLANE,
+            SPEC_K8S_API,
+        ] {
+            assert_eq!(resolve_job_field(&plain, spec), "");
+        }
+
+        let mut multi = cluster_job(10, "ready");
+        multi.k8s.as_mut().unwrap().control_plane_nodes =
+            vec!["gpu01".into(), "gpu02".into(), "gpu03".into()];
+        assert_eq!(
+            resolve_job_field(&multi, SPEC_K8S_CONTROL_PLANE),
+            "gpu[01-03]"
+        );
+    }
+
+    #[test]
+    fn the_cluster_fields_are_selectable_with_capital_o() {
+        let plan = plan_from(&[
+            "squeue",
+            "-O",
+            "jobid:6,K8sCluster:12,k8sPHASE:10,K8sControlPlane:18,K8sApi",
+        ]);
+        assert_eq!(
+            plan_header(&plan),
+            "JOBID K8S_CLUSTER K8S_PHASE K8S_CONTROL_PLANE K8S_API"
+        );
+        let job = cluster_job(8, "ready");
+        let row = format_engine::format_row(&plan.fields, &|spec| resolve_job_field(&job, spec));
+        assert_eq!(
+            row,
+            "8     dev         ready     gpu01             https://192.0.2.11:6443"
+        );
+        for name in ["K8sCluster", "K8sPhase", "K8sControlPlane", "K8sApi"] {
+            assert!(SUPPORTED_O_FIELDS.contains(&name));
         }
     }
 

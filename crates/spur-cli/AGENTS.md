@@ -41,6 +41,12 @@ Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`.
   `--k8s job.sh` does not swallow the script; the consequence is that `--k8s k0s` reads `k0s`
   as the script.
 
+- `squeue` appends the cluster columns to its default and `--long` layouts only when a listed
+  job is a cluster job; explicit `-o`/`-O` and `--start` are never extended. The layout is
+  chosen after the fetch (`QueryPlan::fields_for`) from formats parsed before it, so format
+  errors still surface before any network I/O. The cluster specs are non-letter chars (every
+  letter is a Slurm specifier).
+
 ## Environment variable precedence
 
 General CLI > env > defaults ordering is in
