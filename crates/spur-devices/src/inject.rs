@@ -97,8 +97,8 @@ pub struct HostInjectionPlan {
     pub env: HashMap<String, String>,
     pub visible_devices: Vec<String>,
     pub device_paths: Vec<String>,
-    /// GPU ids whose device nodes `visible_devices` stages, in the order ROCr
-    /// numbers them.
+    /// The plan's GPU ids in the order the GPU runtimes number them inside a
+    /// device fence; see `rocr_ordered_gpu_ids`.
     #[serde(default)]
     pub gpu_ids: Vec<u32>,
 }
@@ -138,7 +138,8 @@ pub(crate) fn device_ids_for_gres(devices: &[&DeviceEntry], gres_name: &str) -> 
 
 /// The ids of the `gres_name` GPUs in the order ROCr numbers them, which is the
 /// order of their KFD topology nodes under `sysfs`. If that order is not known
-/// for each of them, the ids are in ascending order.
+/// for each of them (no KFD, as on other vendors' GPUs), the ids keep the order
+/// of `devices`, which is the order of `SPUR_JOB_GPUS`.
 pub(crate) fn rocr_ordered_gpu_ids(
     devices: &[&DeviceEntry],
     gres_name: &str,
@@ -151,8 +152,10 @@ pub(crate) fn rocr_ordered_gpu_ids(
         .map(|d| Some((*kfd_nodes.get(&render_minor(d)?)?, d.device_id)))
         .collect();
     let Some(mut by_kfd_node) = by_kfd_node else {
-        let mut ids = device_ids_for_gres(devices, gres_name);
-        ids.sort_unstable();
+        let ids = device_ids_for_gres(devices, gres_name);
+        if !kfd_nodes.is_empty() {
+            debug!(?ids, "a GPU has no KFD node; ranking in allocation order");
+        }
         return ids;
     };
     by_kfd_node.sort_unstable();
@@ -709,19 +712,19 @@ mod tests {
     }
 
     #[test]
-    fn rocr_order_is_the_id_order_without_a_kfd_node_for_each_gpu() {
+    fn rocr_order_is_the_allocation_order_without_a_kfd_node_for_each_gpu() {
         let gpus: Vec<DeviceEntry> = (0..3).map(gpu_with_render_node).collect();
         let no_topology = tempfile::tempdir().unwrap();
         let order = rocr_ordered_gpu_ids(&[&gpus[2], &gpus[1]], "gpu", no_topology.path());
-        assert_eq!(order, [1, 2]);
+        assert_eq!(order, [2, 1]);
 
         let partial = tempfile::tempdir().unwrap();
         write_kfd_topology(partial.path(), &[144, 128]);
         let order = rocr_ordered_gpu_ids(&[&gpus[2], &gpus[1]], "gpu", partial.path());
-        assert_eq!(order, [1, 2]);
+        assert_eq!(order, [2, 1]);
 
         let order = rocr_ordered_gpu_ids(&[&gpu_device_entry(1), &gpus[0]], "gpu", partial.path());
-        assert_eq!(order, [0, 1]);
+        assert_eq!(order, [1, 0]);
     }
 
     #[test]

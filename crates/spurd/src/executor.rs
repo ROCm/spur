@@ -618,7 +618,7 @@ fn apply_host_device_env(
     };
     env.extend(plan.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     if cfg.step_limits.gpus.is_some() || job_has_device_filter {
-        spur_core::task_launch::localize_gpu_selectors(env);
+        spur_core::task_launch::localize_gpu_selectors(env, &plan.gpu_ids);
     }
 }
 
@@ -4693,7 +4693,7 @@ mod tests {
             .collect()
     }
 
-    /// A launch whose plan holds `gpus`.
+    /// A launch whose plan holds `gpus`, in the order the runtimes number them.
     fn gpu_plan_cfg(gpus: &[u32], plan_env: &[(&str, &str)]) -> JobLaunchConfig {
         JobLaunchConfig {
             host_device_plan: Some(spur_devices::inject::HostInjectionPlan {
@@ -4772,6 +4772,19 @@ mod tests {
         let env = host_device_env(&step, false);
         assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
         assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
+    }
+
+    /// ROCr numbers the GPUs in KFD topology order; on some nodes GPU 2 comes
+    /// before GPU 1, so a job on GPUs 1 and 2 sees GPU 1 as index 1.
+    #[test]
+    fn gpu_numbers_follow_the_plans_runtime_order() {
+        let cfg = gpu_plan_cfg(
+            &[2, 1],
+            &[("SPUR_JOB_GPUS", "1,2"), ("ROCR_VISIBLE_DEVICES", "1,2")],
+        );
+        let env = host_device_env(&cfg, true);
+        assert_eq!(env["ROCR_VISIBLE_DEVICES"], "1,0");
+        assert_eq!(env["SPUR_LOCAL_GPUS"], "1,0");
     }
 
     #[test]
