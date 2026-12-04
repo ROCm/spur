@@ -8,6 +8,7 @@ Handles SSH connections, binary deployment, cluster startup/teardown,
 and CLI wrappers for interacting with the running cluster.
 """
 
+import concurrent.futures
 import contextlib
 import os
 import re
@@ -114,10 +115,15 @@ def ensure_any_docker_image(node: "SshNode", images: tuple[str, ...]) -> str:
     raise RuntimeError(f"none of {images} could be pulled on {node.host}")
 
 
+# Every cluster's remote working directory starts with this, so processes and job state of
+# an earlier test run are recognisable.
+E2E_DIR_PREFIX = "/tmp/spur-e2e-"  # nosec B108
+
+
 def make_remote_dir() -> str:
     """Generate a unique remote working directory path."""
     # Lives on the disposable test VMs, unique per run and removed at teardown.
-    return f"/tmp/spur-e2e-{os.getpid()}-{time.time_ns()}"  # nosec B108
+    return f"{E2E_DIR_PREFIX}{os.getpid()}-{time.time_ns()}"
 
 
 def deep_merge(base: dict, overrides: dict) -> dict:
@@ -224,6 +230,387 @@ def isolate_controller(cluster: "SpurCluster", node_index: int):
             controller.exec_allow_fail(f"sudo iptables -D {rule}")
 
 
+# The product's per-job cgroup parent (CGROUP_ROOT in crates/spurd/src/executor.rs);
+# a non-root agent has no delegated location of its own, it just fails to create there.
+SPUR_CGROUP_ROOT = "/sys/fs/cgroup/spur"
+
+# Where spurd keeps `job<ID>` spool directories (`job_spool_candidates` in
+# crates/spurd/src/executor.rs): the first for a root agent, both for a regular user.
+# The product fixes them, so a test cluster cannot be given a spool of its own.
+SPUR_SPOOL_ROOTS = ("/var/spool/spur", "/tmp/spur")
+
+# Written under remote_dir on each node: the start stamp (its mtime, on the node's own
+# clock, is when this cluster's agents were first launched) and the `job_<id>_<attempt>`
+# names of the job cgroups whose supervisors were seen alive during teardown.
+START_STAMP_NAME = "started.stamp"
+OWNED_CGROUPS_NAME = "owned-cgroups"
+
+# The scheduler defaults (crates/spur-core/src/config.rs) the drain bound falls back to,
+# the floor spurd applies to a configured kill wait, the slack on top of the longest wait,
+# and the cap on the whole drain.
+DEFAULT_KILL_WAIT_SECS = 5
+DEFAULT_TIMEOUT_KILL_WAIT_SECS = 30
+MIN_KILL_WAIT_SECS = 5
+DRAIN_MARGIN_SECS = 15
+DRAIN_CAP_SECS = 60
+
+# Upper bounds (seconds) for the remote commands of one phase. The scripts bound their
+# own loops; these only guard against an ssh channel that never answers.
+PROBE_TIMEOUT = 30
+FINAL_CLEANUP_TIMEOUT = 90
+STALE_CLEANUP_TIMEOUT = 90
+
+# Processes whose command line may mention a cluster directory but that are never
+# job workload: container/k8s runtimes, the database, sshd.
+_SWEEP_PROTECTED_COMM = (
+    "sshd|k0s|kubelet|containerd*|dockerd|docker-proxy|runc|etcd|kube-*|postgres*"
+)
+
+# Shell functions shared by the teardown and the start-up cleanup. A caller sets `cg_root`
+# (the parent of the `job_<id>_<attempt>` cgroups) first. They never act outside
+# `$cg_root/job_*`, never rm -rf a cgroup (cgroupfs control files cannot be removed) and
+# treat a cgroup as populated while any pid it lists still has a /proc entry.
+_JOB_STATE_FUNCTIONS = r"""
+cg_members() {
+  local d
+  for d in $(find "$1" -type d 2>/dev/null); do cat "$d/cgroup.procs" 2>/dev/null; done
+}
+cg_populated() {
+  local p
+  for p in $(cg_members "$1"); do [ -d "/proc/$p" ] && return 0; done
+  return 1
+}
+cg_kill() {
+  local j=$1 d pid
+  for d in $(find "$j" -type d 2>/dev/null); do echo 0 > "$d/cgroup.freeze" 2>/dev/null; done
+  if [ -e "$j/cgroup.kill" ] && echo 1 > "$j/cgroup.kill" 2>/dev/null; then return 0; fi
+  for pid in $(cg_members "$j"); do
+    if [ "$pid" -gt 1 ] && [ "$pid" != "$$" ]; then kill -KILL "$pid" 2>/dev/null; fi
+  done
+}
+cg_reap() {
+  local i=0 pending j
+  while [ "$i" -lt 100 ]; do
+    pending=0
+    for j in "$@"; do
+      if cg_populated "$j"; then
+        pending=1
+        if [ $((i % 20)) -eq 0 ]; then cg_kill "$j"; fi
+      fi
+    done
+    [ "$pending" -eq 0 ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+}
+cg_remove() {
+  local d err rc=0
+  for d in $(find "$1" -depth -type d 2>/dev/null); do
+    case $d in "$cg_root"/job_*) ;; *) continue;; esac
+    if err=$(rmdir "$d" 2>&1); then
+      echo "REMOVED cgroup $d"
+    else
+      echo "WARN could not remove cgroup $d: $err"; rc=1
+    fi
+  done
+  return $rc
+}
+cg_job_dirs() {
+  local j
+  [ -d "$cg_root" ] || return 0
+  for j in "$cg_root"/job_[0-9]*_[0-9]*; do
+    if [ -d "$j" ] && [ ! -L "$j" ] && [[ ${j##*/} =~ ^job_[0-9]+_[0-9]+$ ]]; then echo "$j"; fi
+  done
+}
+refers_to() {
+  local p=$1 dir=$2 cwd
+  grep -aqF -- "$dir" "/proc/$p/cmdline" "/proc/$p/environ" 2>/dev/null && return 0
+  cwd=$(readlink "/proc/$p/cwd" 2>/dev/null) || return 1
+  case $cwd in "$dir"|"$dir"/*) return 0;; esac
+  return 1
+}
+any_member_refers_to() {
+  local p
+  for p in $(cg_members "$1"); do refers_to "$p" "$2" && return 0; done
+  return 1
+}
+reap_procs() {
+  local pids=$* p alive i=0
+  [ -n "$pids" ] || return 0
+  kill -CONT $pids 2>/dev/null; kill -TERM $pids 2>/dev/null
+  while [ "$i" -lt 10 ]; do
+    alive=""
+    for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+    [ -n "$alive" ] || return 0
+    sleep 0.2
+    i=$((i + 1))
+  done
+  kill -KILL $alive 2>/dev/null
+}
+spool_holders() {
+  find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -lname '*' -printf '%l\n' 2>/dev/null
+}
+spool_dirs() {
+  local root d
+  for root in "$@"; do
+    for d in "$root"/job[0-9]*; do
+      if [ -d "$d" ] && [ ! -L "$d" ] && [[ ${d##*/} =~ ^job[0-9]+$ ]]; then echo "$d"; fi
+    done
+  done
+}
+spool_held() {
+  local l
+  while IFS= read -r l; do
+    case $l in "$1"|"$1"/*) return 0;; esac
+  done <<< "$holders"
+  return 1
+}
+spool_remove() {
+  if [ -n "$holders" ] && spool_held "$1"; then echo "LEFT spool $1: a live process has it open"; return 0; fi
+  rm -rf -- "$1" 2>/dev/null
+  if [ -e "$1" ]; then echo "WARN could not remove spool $1"; else echo "REMOVED spool $1"; fi
+}
+"""
+
+# Run as `bash -c SCRIPT _ STEPD_RE AGENT_RE STATE_DIR OWNED_FILE`. Reports whether this
+# cluster's agent is up and how many of its supervisors run (`STEPDS live=N stopped=M`,
+# stopped meaning SIGSTOPped), and records the cgroup each supervisor owns (its command line
+# is `spurstepd STATE_DIR JOB_ID ATTEMPT ...`) so that teardown can tell this cluster's job
+# cgroups from anyone else's after the supervisors are gone.
+STEPD_PROBE_SCRIPT = r"""
+sre=$1; are=$2; state=$3; owned=$4
+if pgrep -f -- "$are" >/dev/null 2>&1; then echo "AGENT alive"; else echo "AGENT dead"; fi
+live=0; stopped=0
+for p in $(pgrep -f -- "$sre"); do
+  st=$(ps -o stat= -p "$p" 2>/dev/null) || continue
+  case $st in T*) stopped=$((stopped + 1));; *) live=$((live + 1));; esac
+  mapfile -t a < <(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null)
+  if [ "${a[1]}" = "$state" ] && [ -n "${a[2]}" ] && [ -n "${a[3]}" ]; then
+    echo "job_${a[2]}_${a[3]}" >> "$owned"
+  fi
+done
+echo "STEPDS live=$live stopped=$stopped"
+"""
+
+# Run as `bash -c SCRIPT _ MODE BUDGET STEPD_RE BIN_DIR` with the CLI environment set. MODE
+# `jobs` first cancels every unfinished job and waits for the controller to list none; both
+# modes then wait for this cluster's supervisors on the node to be gone, so each one finishes
+# its own teardown (cgroup, spool, epilog). Bounded by BUDGET seconds; always exits 0 unless
+# the controller cannot be asked.
+DRAIN_SCRIPT = r"""
+mode=$1; budget=$2; sre=$3; bin=$4
+end=$((SECONDS + budget))
+live_stepds() {
+  local p st n=0
+  for p in $(pgrep -f -- "$sre"); do
+    st=$(ps -o stat= -p "$p" 2>/dev/null) || continue
+    case $st in T*) ;; *) n=$((n + 1));; esac
+  done
+  echo $n
+}
+if [ "$mode" = jobs ]; then
+  ids=$(timeout 10 "$bin/squeue" -h -o %i 2>/dev/null) || { echo "DRAIN controller-unreachable"; exit 3; }
+  ids=$(echo $ids)
+  if [ -n "$ids" ]; then
+    echo "DRAIN cancelling $ids"
+    timeout 30 "$bin/scancel" $ids >/dev/null 2>&1
+  fi
+  left=""
+  while [ "$SECONDS" -lt "$end" ]; do
+    left=$(timeout 10 "$bin/squeue" -h -o %i 2>/dev/null) || { echo "DRAIN lost-controller"; left=""; break; }
+    [ -z "$left" ] && break
+    sleep 0.3
+  done
+  [ -z "$left" ] || echo "DRAIN jobs-left $(echo $left)"
+fi
+while [ "$SECONDS" -lt "$end" ]; do
+  [ "$(live_stepds)" -eq 0 ] && break
+  sleep 0.3
+done
+echo "DRAIN stepds-left $(live_stepds)"
+"""
+
+# Run as `bash -c SCRIPT _ REMOTE_DIR STEPD_RE CG_ROOT STAMP OWNED_FILE SPOOL_ROOT...` once the
+# daemons are dead. Kills this cluster's supervisors, then acts on what is still left, each time
+# only with evidence that it is this cluster's:
+#  - a `job_*` cgroup is killed and removed if a process below it refers to REMOTE_DIR (command
+#    line, environment or cwd), or if its name is in OWNED_FILE and it was created at or after the
+#    STAMP file's mtime (an older namesake is someone else's); an empty one is removed only if it
+#    was created at or after that mtime; any other is left alone;
+#  - a `job<N>` spool dir created at or after STAMP is removed unless a live process has its
+#    cwd or an open file in it.
+# Prints REMOVED / LEFT / WARN lines.
+FINAL_CLEANUP_SCRIPT = (
+    _JOB_STATE_FUNCTIONS
+    + r"""
+remote=$1; sre=$2; cg_root=$3; stamp=$4; owned=$5; shift 5
+reap_procs $(pgrep -f -- "$sre")
+
+stamp_epoch=$(stat -c %Y "$stamp" 2>/dev/null) || stamp_epoch=""
+born_at_or_after_stamp() {
+  local b
+  [ -n "$stamp_epoch" ] || return 1
+  b=$(stat -c %W "$1" 2>/dev/null)
+  case $b in ''|0|*[!0-9]*) b=$(stat -c %Z "$1" 2>/dev/null);; esac
+  case $b in ''|*[!0-9]*) return 1;; esac
+  [ "$b" -ge "$stamp_epoch" ]
+}
+
+targets=()
+for j in $(cg_job_dirs); do
+  if any_member_refers_to "$j" "$remote"; then
+    targets+=("$j")
+  elif grep -qxF -- "${j##*/}" "$owned" 2>/dev/null && born_at_or_after_stamp "$j"; then
+    targets+=("$j")
+  elif ! cg_populated "$j" && born_at_or_after_stamp "$j"; then
+    targets+=("$j")
+  else
+    echo "LEFT cgroup $j: no evidence it belongs to this test cluster"
+  fi
+done
+if [ "${#targets[@]}" -gt 0 ]; then
+  cg_reap "${targets[@]}"
+  for j in "${targets[@]}"; do cg_remove "$j"; done
+fi
+
+holders=$(spool_holders)
+for d in $(spool_dirs "$@"); do
+  if born_at_or_after_stamp "$d"; then
+    spool_remove "$d"
+  else
+    echo "LEFT spool $d: not created by this test cluster"
+  fi
+done
+exit 0
+"""
+)
+
+# Run as `bash -c SCRIPT _ CG_ROOT E2E_PREFIX STEPD_RE SPOOL_ROOT...` before a cluster starts, to
+# clear what a dead earlier run left that would collide with this cluster's job ids (they
+# restart at 1):
+#  - supervisors of an earlier e2e cluster (command line under E2E_PREFIX) are killed;
+#  - a populated `job_*` cgroup is killed and removed only if a process in it refers to
+#    E2E_PREFIX, else it is left; an empty one is removed;
+#  - a `job<N>` spool dir is removed unless a live process has its cwd or an open file in it.
+STALE_CLEANUP_SCRIPT = (
+    _JOB_STATE_FUNCTIONS
+    + r"""
+cg_root=$1; prefix=$2; sre=$3; shift 3
+reap_procs $(pgrep -f -- "$sre")
+
+targets=()
+for j in $(cg_job_dirs); do
+  if ! cg_populated "$j"; then
+    targets+=("$j")
+  elif any_member_refers_to "$j" "$prefix"; then
+    targets+=("$j")
+  else
+    echo "LEFT cgroup $j: populated, with no sign of an earlier test cluster"
+  fi
+done
+if [ "${#targets[@]}" -gt 0 ]; then
+  cg_reap "${targets[@]}"
+  for j in "${targets[@]}"; do cg_remove "$j"; done
+fi
+
+holders=$(spool_holders)
+for d in $(spool_dirs "$@"); do spool_remove "$d"; done
+exit 0
+"""
+)
+
+# Run as `bash -c SCRIPT _ DIR REGEX`. Finds processes tied to the cluster dir DIR
+# by command line / environment (REGEX, bracketed so grep cannot match itself) or
+# by cwd (DIR as a glob prefix), never the collecting shell, its ancestors, their
+# direct children, pid 1 or protected runtimes. CONT+TERM, bounded wait, KILL.
+PROCESS_SWEEP_SCRIPT = r"""
+dir=$1; re=$2
+ppid_of() { local s; s=$(cat /proc/$1/stat 2>/dev/null) || return 1; s=${s##*) }; set -- $s; echo "$2"; }
+anc=" $$ "; p=$$
+while :; do
+  p=$(ppid_of "$p") || break
+  [ "${p:-0}" -gt 1 ] || break
+  anc="$anc$p "
+done
+cand=$(
+  { grep -alE -- "$re" /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null | sed 's#^/proc/\([0-9]*\)/.*#\1#'
+    find /proc/[0-9]* -maxdepth 1 -name cwd -lname "$dir*" 2>/dev/null | sed 's#^/proc/\([0-9]*\)/.*#\1#'
+  } | sort -un
+)
+pids=""
+for p in $cand; do
+  [ "$p" -gt 1 ] || continue
+  case $anc in *" $p "*) continue;; esac
+  pp=$(ppid_of "$p") || continue
+  case $anc in *" $pp "*) continue;; esac
+  comm=$(cat /proc/$p/comm 2>/dev/null) || continue
+  case $comm in @COMM@) continue;; esac
+  pids="$pids $p"
+done
+[ -n "$pids" ] || exit 0
+echo "sweeping:$pids"
+kill -CONT $pids 2>/dev/null; kill -TERM $pids 2>/dev/null
+i=0
+while [ "$i" -lt 25 ]; do
+  alive=""
+  for p in $pids; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+  [ -n "$alive" ] || exit 0
+  sleep 0.2
+  i=$((i + 1))
+done
+echo "killing:$alive"
+kill -KILL $alive 2>/dev/null
+exit 0
+""".replace("@COMM@", _SWEEP_PROTECTED_COMM)
+
+
+def bracket_regex(text: str) -> str:
+    """An ERE matching *text* literally whose own text cannot match itself
+    (the first character is bracketed, as is every non-word character)."""
+    out = []
+    for i, ch in enumerate(text):
+        out.append(f"[{ch}]" if (i == 0 or not (ch.isalnum() or ch == "_")) else ch)
+    return "".join(out)
+
+
+def bash_script_command(script: str, *args: str, runner: str = "") -> str:
+    """A remote command running *script* with *args* as `$1`, `$2`, ... under *runner*."""
+    quoted = " ".join(shlex.quote(a) for a in args)
+    return f"{runner}bash -c {shlex.quote(script)} _ {quoted}".rstrip()
+
+
+def privilege_probe(sudo_prefix: str, always: bool) -> str:
+    """Shell that defines `priv`, which runs its arguments as root when sudo works on the node
+    (always, for a root agent) and as the ssh user otherwise, with one probe per call."""
+    elevated = f'priv() {{ {sudo_prefix}"$@"; }}'
+    if always:
+        return elevated
+    return f'if {sudo_prefix}true >/dev/null 2>&1; then {elevated}; else priv() {{ "$@"; }}; fi'
+
+
+def stepd_regex(state_dir: str) -> str:
+    """Matches the command line of a supervisor spurd started with *state_dir*."""
+    return bracket_regex(f"spurstepd {state_dir} ")
+
+
+def kill_wait_bound_secs(scheduler_overrides: dict) -> int:
+    """How long a teardown waits for jobs to stop: the longest kill wait the cluster is
+    configured with, plus a margin, capped."""
+    waits = (
+        scheduler_overrides.get("kill_wait_secs", DEFAULT_KILL_WAIT_SECS),
+        scheduler_overrides.get("timeout_kill_wait_secs", DEFAULT_TIMEOUT_KILL_WAIT_SECS),
+    )
+    longest = max(max(int(w), MIN_KILL_WAIT_SECS) for w in waits)
+    return min(longest + DRAIN_MARGIN_SECS, DRAIN_CAP_SECS)
+
+
+def process_sweep_command(remote_dir: str, sudo_prefix: str = "") -> str:
+    """Remote command that kills job processes that belong to the cluster in *remote_dir*."""
+    return bash_script_command(
+        PROCESS_SWEEP_SCRIPT, remote_dir, bracket_regex(remote_dir), runner=sudo_prefix
+    )
+
+
 class SshNode:
     """SSH connection to a single test node."""
 
@@ -270,7 +657,7 @@ class SshNode:
                 if time.time() > deadline:
                     stdout.channel.close()
                     return -1, stdout.read().decode(), stderr.read().decode()
-                time.sleep(1)
+                time.sleep(0.1)
         exit_code = stdout.channel.recv_exit_status()
         return exit_code, stdout.read().decode(), stderr.read().decode()
 
@@ -426,6 +813,10 @@ class SpurCluster:
         self._pg_container = f"spur-e2e-pg-{os.getpid()}-{time.time_ns()}"
         self._pg_port: int | None = None
         self.cli_env: dict[str, str] = {}
+        # Whether this cluster ever launched a controller / agents. Teardown only drains jobs and
+        # cleans job cgroups and spool dirs for a cluster that did.
+        self._controller_started = False
+        self._agents_started = False
         self.daemon_env: dict[str, str] = {}
         self.controller_env: dict[str, str] = {}
         # Node indices running spurctld. Only index 0 outside start_ha().
@@ -493,6 +884,7 @@ class SpurCluster:
             self._kill_controller(broad=True)
             self._kill_agents(use_sudo=False, broad=True)
             self._kill_agents(use_sudo=True, broad=True)  # best-effort for rootful
+            self._clear_stale_job_state()
         if self.accounting_enabled:
             self._start_postgres()
         self.start_controller(config_overrides, kill_stale=False)
@@ -567,15 +959,142 @@ class SpurCluster:
         self.start(config_overrides, agent_as_root=agent_as_root, agent_labels=agent_labels)
 
     def teardown(self):
-        """Kill all daemons and remove the working directory."""
+        """Stop jobs gracefully, kill all daemons, clean what is left and remove the working
+        directory. Best effort: a failure of the cleanup is logged, never raised."""
+        if self._agents_started:
+            self._drain_jobs()
         self.stop()
-        # Detached supervisors survive stop(), so reap them or they leak across
-        # tests — at teardown, not stop_agents(), so a test can still watch one survive.
-        rm_prefix = self._sudo_prefix() if self.agent_as_root else ""
-        for node in self.nodes:
-            self._pkill(node, f"{self.bin_dir}/spurstepd", use_sudo=self.agent_as_root)
-            node.exec_allow_fail(f"{rm_prefix}rm -rf '{self.remote_dir}'")
+        if self._agents_started:
+            self._final_cleanup()
+        else:
+            self._on_all_nodes(
+                "remove the working dir", lambda i: self._privileged(i, [f"rm -rf '{self.remote_dir}'"]),
+                PROBE_TIMEOUT,
+            )
         logger.info("Cluster torn down")
+
+    # --- Teardown and start-up cleanup ---
+
+    def _node_label(self, index: int) -> str:
+        return self.node_names[index] if index < len(self.node_names) else self.nodes[index].host
+
+    def _on_all_nodes(
+        self, what: str, command_for, timeout: int, indices: list[int] | None = None
+    ) -> dict[int, tuple[int, str]]:
+        """Run `command_for(index)` on the nodes in parallel, one bounded ssh command each.
+        Returns each answering node's (exit code, output); a node that fails is logged."""
+        targets = list(range(len(self.nodes))) if indices is None else indices
+        if not targets:
+            return {}
+
+        def run(index: int):
+            try:
+                return index, self.nodes[index].exec_with_exit(command_for(index), timeout=timeout)
+            except Exception as e:  # cleanup must not mask the test's own result
+                logger.warning("%s on %s failed: %s", what, self._node_label(index), e)
+                return index, None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            return {i: r for i, r in pool.map(run, targets) if r is not None}
+
+    def _privileged(self, index: int, commands: list[str]) -> str:
+        """One remote command line running each of *commands* through `priv` (root when sudo is
+        available on the node, always for a root agent)."""
+        probe = privilege_probe(self._sudo_prefix(), always=self.agent_as_root)
+        return "; ".join([probe, *(f"priv {c}" for c in commands)])
+
+    def _state_paths(self) -> tuple[str, str]:
+        return f"{self.remote_dir}/{START_STAMP_NAME}", f"{self.remote_dir}/{OWNED_CGROUPS_NAME}"
+
+    def _log_cleanup_output(self, index: int, output: str):
+        for line in output.splitlines():
+            if line.startswith("WARN "):
+                logger.warning("job state cleanup on %s: %s", self._node_label(index), line[5:])
+            elif line.startswith(("REMOVED ", "LEFT ", "DRAIN ")):
+                logger.info("job state cleanup on %s: %s", self._node_label(index), line)
+
+    def _drain_jobs(self):
+        """Cancel every unfinished job and wait, bounded, until no job is listed and none of this
+        cluster's supervisors is left, so each supervisor removes its own cgroup and spool dir.
+
+        Skipped when there is nobody to drain through: no controller was started, the controller
+        does not answer, an agent that hosts a supervisor is down, or a supervisor is frozen
+        (the kill below handles those)."""
+        _, owned = self._state_paths()
+        probes = self._on_all_nodes(
+            "supervisor probe",
+            lambda i: bash_script_command(
+                STEPD_PROBE_SCRIPT, stepd_regex(self.state_dir),
+                bracket_regex(f"spurd -f {self.etc_dir}/spur.conf"), self.state_dir, owned,
+            ),
+            PROBE_TIMEOUT,
+        )
+        hosting, stopped, agent_down = [], False, False
+        for i, (_, out) in probes.items():
+            live = re.search(r"STEPDS live=(\d+) stopped=(\d+)", out)
+            if not live or (int(live.group(1)) + int(live.group(2))) == 0:
+                continue
+            hosting.append(i)
+            stopped = stopped or int(live.group(2)) > 0
+            agent_down = agent_down or "AGENT alive" not in out
+        if not hosting:
+            return
+        if not self._controller_started or stopped or agent_down:
+            logger.info(
+                "not draining jobs (controller started: %s, frozen supervisor: %s, agent down: %s)",
+                self._controller_started, stopped, agent_down,
+            )
+            return
+        budget = kill_wait_bound_secs(self.config_overrides.get("scheduler", {}))
+        regex = stepd_regex(self.state_dir)
+        env = " ".join(self._cli_env_assignments())
+
+        def drain(index: int, mode: str) -> str:
+            return f"{env} " + bash_script_command(DRAIN_SCRIPT, mode, str(budget), regex, self.bin_dir)
+
+        first = self._on_all_nodes("job drain", lambda i: drain(i, "jobs"), budget + 60, indices=[0])
+        for i, (code, out) in first.items():
+            self._log_cleanup_output(i, out)
+        if not first or first[0][0] == 3:
+            return
+        rest = [i for i in hosting if i != 0]
+        for i, (_, out) in self._on_all_nodes(
+            "supervisor drain", lambda i: drain(i, "stepds"), budget + 20, indices=rest
+        ).items():
+            self._log_cleanup_output(i, out)
+
+    def _final_cleanup(self):
+        """Kill this cluster's supervisors, clean job cgroups and spool dirs that are provably
+        this cluster's, sweep its stray processes and remove the working directory."""
+        stamp, owned = self._state_paths()
+
+        def command(index: int) -> str:
+            final = bash_script_command(
+                FINAL_CLEANUP_SCRIPT, self.remote_dir, stepd_regex(self.state_dir),
+                SPUR_CGROUP_ROOT, stamp, owned, *SPUR_SPOOL_ROOTS,
+            )
+            sweep = process_sweep_command(self.remote_dir)
+            return self._privileged(index, [final, sweep, f"rm -rf '{self.remote_dir}'"])
+
+        for i, (_, out) in self._on_all_nodes("final cleanup", command, FINAL_CLEANUP_TIMEOUT).items():
+            self._log_cleanup_output(i, out)
+
+    def _clear_stale_job_state(self):
+        """Before a cluster starts: remove what a dead earlier run left that would collide with
+        this cluster's job ids (they restart at 1). Populated job cgroups with no sign of an
+        earlier test cluster, and spool dirs a live process has open, are left and logged."""
+
+        def command(index: int) -> str:
+            stale = bash_script_command(
+                STALE_CLEANUP_SCRIPT, SPUR_CGROUP_ROOT, E2E_DIR_PREFIX,
+                bracket_regex(f"spurstepd {E2E_DIR_PREFIX}"), *SPUR_SPOOL_ROOTS,
+            )
+            return self._privileged(index, [stale])
+
+        for i, (_, out) in self._on_all_nodes(
+            "stale job state cleanup", command, STALE_CLEANUP_TIMEOUT
+        ).items():
+            self._log_cleanup_output(i, out)
 
     # --- CLI wrappers ---
 
@@ -1082,6 +1601,24 @@ class SpurCluster:
             )
             pid = node.exec(cmd).strip()
             logger.info("spurauthd started on %s (pid %s)", name, pid)
+
+    def job_node_indices(self, job_id: int) -> list[int]:
+        """Indices into ``self.nodes`` of the nodes the job is allocated, from its NodeList.
+
+        Empty while the job has no allocation yet. Raises if the controller names a node
+        the cluster does not know, rather than guessing.
+        """
+        show = self.scontrol("show", "job", str(job_id))
+        # Anchored: ReqNodeList=/ExcNodeList= also contain "NodeList=".
+        match = re.search(r"(?<![A-Za-z])NodeList=(\S+)", show)
+        if not match or match.group(1) == "(null)":
+            return []
+        indices = []
+        for name in expand_nodelist(match.group(1)):
+            if name not in self.node_names:
+                raise RuntimeError(f"job {job_id} NodeList names {name!r}, not one of {self.node_names}")
+            indices.append(self.node_names.index(name))
+        return sorted(indices)
 
     def debug_job(self, job_id: int) -> str:
         """Collect diagnostic info for a failed job."""
@@ -1666,6 +2203,7 @@ tar -C "$R" -czf '{local_tar}' .
         self._start_controller_on(0)
 
     def _start_controller_on(self, index: int):
+        self._controller_started = True
         self._wait_port_free(self.nodes[index], CONTROLLER_PORT)
         listen = f"[::]:{CONTROLLER_PORT}"
         extra = self._daemon_env_assignments(self.controller_env)
@@ -1725,6 +2263,7 @@ tar -C "$R" -czf '{local_tar}' .
             self._kill_controller(broad=True)
             self._kill_agents(use_sudo=False, broad=True)
             self._kill_agents(use_sudo=True, broad=True)  # best-effort for rootful
+            self._clear_stale_job_state()
         self.config_overrides = config_overrides or {}
         # Agent-only hosts (beyond n_controllers) never get the HA rewrite
         # below, so write the shared config everywhere first.
@@ -1936,8 +2475,11 @@ tar -C "$R" -czf '{local_tar}' .
         )
 
     def _start_agents(self):
+        self._agents_started = True
+        stamp, _ = self._state_paths()
         for i, node in enumerate(self.nodes):
-            cmd = self._spurd_start_cmd(i)
+            # The first launch stamps the node's own clock: job state older than this is not this cluster's.
+            cmd = f"[ -e '{stamp}' ] || touch '{stamp}'; {self._spurd_start_cmd(i)}"
             pid = node.exec(cmd).strip()
             logger.info(
                 "spurd started on %s (pid %s, root=%s)",
@@ -1995,6 +2537,28 @@ for v in SPUR_CPUS_ON_NODE SPUR_CPUS_PER_GPU SLURM_CPUS_PER_GPU SPUR_MEM_PER_GPU
 done
 echo RESOURCE_PROBE_OK
 """
+
+
+def expand_nodelist(nodelist: str) -> list[str]:
+    """Expand a compressed hostlist such as ``node[1-3,5]`` into node names.
+
+    Commas inside brackets separate ranges; only top-level commas separate entries.
+    """
+    names: list[str] = []
+    for part in re.split(r",(?![^\[]*\])", nodelist):
+        part = part.strip()
+        match = re.match(r"^(.*)\[([^\]]+)\](.*)$", part)
+        if not match:
+            if part:
+                names.append(part)
+            continue
+        prefix, ranges, suffix = match.groups()
+        for token in ranges.split(","):
+            lo, _, hi = token.strip().partition("-")
+            width = len(lo)
+            for n in range(int(lo), int(hi or lo) + 1):
+                names.append(f"{prefix}{str(n).zfill(width)}{suffix}")
+    return names
 
 
 def key_values(output: str) -> dict[str, str]:

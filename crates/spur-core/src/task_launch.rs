@@ -337,22 +337,66 @@ fn parse_mask_cpu_list(mask: &str) -> Vec<String> {
     parse_map_cpu_list(mask)
 }
 
-fn mask_cpu_bind_bash_prefix(masks: &[&str]) -> String {
+/// How one rank is pinned: statements that must run before it starts, and the
+/// program prefix (`taskset ...`) that goes in front of its command.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CpuLaunch {
+    setup: String,
+    launcher: String,
+}
+
+/// What a wrapper does when the CPU list does not cover a rank.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// No rank has started: the wrapper ends.
+    Exit,
+    /// Ranks may already run: they get TERM and the wrapper waits for them, then
+    /// fails.
+    StopRanks,
+}
+
+impl Refusal {
+    fn bash(self) -> &'static str {
+        match self {
+            Refusal::Exit => "exit 1",
+            Refusal::StopRanks => "_SPUR_FAILED=1; _spur_on_signal TERM; break",
+        }
+    }
+}
+
+/// Setup that picks rank `SPUR_TASK_OFFSET + SPUR_LOCALID` out of a list and
+/// refuses a rank the list does not cover.
+fn cpu_list_setup(var: &str, kind: &str, what: &str, entries: &str, refusal: Refusal) -> String {
+    let refuse = refusal.bash();
+    format!(
+        "{var}=({entries})\n\
+         _CPU_IDX=$((SPUR_TASK_OFFSET + SPUR_LOCALID))\n\
+         if [ \"$_CPU_IDX\" -ge ${{#{var}[@]}} ]; then\n  \
+           echo \"{kind}: rank $_CPU_IDX exceeds CPU {what} (len ${{#{var}[@]}})\" >&2\n  \
+           {refuse}\n\
+         fi\n",
+    )
+}
+
+fn mask_cpu_bind_launch(masks: &[&str], refusal: Refusal) -> CpuLaunch {
     if masks.len() > 1 {
-        let entries = masks.join(" ");
-        format!(
-            "_CPU_MASK=({entries})\n  \
-             _CPU_IDX=$((SPUR_TASK_OFFSET + SPUR_LOCALID))\n  \
-             if [ \"$_CPU_IDX\" -ge ${{#_CPU_MASK[@]}} ]; then\n    \
-               echo \"mask_cpu: rank $_CPU_IDX exceeds CPU mask list (len ${{#_CPU_MASK[@]}})\" >&2\n    \
-               exit 1\n  \
-             fi\n  \
-             taskset ${{_CPU_MASK[$_CPU_IDX]}} "
-        )
-    } else if let Some(mask) = masks.first() {
-        format!("taskset {mask} ")
-    } else {
-        String::new()
+        return CpuLaunch {
+            setup: cpu_list_setup(
+                "_CPU_MASK",
+                "mask_cpu",
+                "mask list",
+                &masks.join(" "),
+                refusal,
+            ),
+            launcher: "taskset ${_CPU_MASK[$_CPU_IDX]} ".to_string(),
+        };
+    }
+    match masks.first() {
+        Some(mask) => CpuLaunch {
+            setup: String::new(),
+            launcher: format!("taskset {mask} "),
+        },
+        None => CpuLaunch::default(),
     }
 }
 
@@ -403,33 +447,28 @@ pub fn mask_cpu_bind_error(source: &HashMap<String, String>, num_tasks: u32) -> 
     }
 }
 
-/// Bash prefix that pins a task to CPUs per `map_cpu`, `mask_cpu`, or `rank`.
-fn cpu_bind_bash_prefix(bind: &CpuBind, map_cpus: &[&str]) -> String {
+/// Bash that pins a task to CPUs per `map_cpu`, `mask_cpu`, or `rank`.
+fn cpu_bind_launch(bind: &CpuBind, map_cpus: &[&str], refusal: Refusal) -> CpuLaunch {
     match bind {
-        CpuBind::Rank => "taskset -c $((SPUR_TASK_OFFSET + SPUR_LOCALID)) ".to_string(),
-        CpuBind::Map(_) if !map_cpus.is_empty() => {
-            let entries = map_cpus.join(" ");
-            format!(
-                "_CPU_MAP=({entries})\n  \
-                 _CPU_IDX=$((SPUR_TASK_OFFSET + SPUR_LOCALID))\n  \
-                 if [ \"$_CPU_IDX\" -ge ${{#_CPU_MAP[@]}} ]; then\n    \
-                   echo \"map_cpu: rank $_CPU_IDX exceeds CPU map (len ${{#_CPU_MAP[@]}})\" >&2\n    \
-                   exit 1\n  \
-                 fi\n  \
-                 taskset -c ${{_CPU_MAP[$_CPU_IDX]}} "
-            )
-        }
-        CpuBind::Map(_) => String::new(),
+        CpuBind::Rank => CpuLaunch {
+            setup: String::new(),
+            launcher: "taskset -c $((SPUR_TASK_OFFSET + SPUR_LOCALID)) ".to_string(),
+        },
+        CpuBind::Map(_) if !map_cpus.is_empty() => CpuLaunch {
+            setup: cpu_list_setup("_CPU_MAP", "map_cpu", "map", &map_cpus.join(" "), refusal),
+            launcher: "taskset -c ${_CPU_MAP[$_CPU_IDX]} ".to_string(),
+        },
+        CpuBind::Map(_) => CpuLaunch::default(),
         CpuBind::Mask(mask) => {
             let masks: Vec<&str> = mask
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            mask_cpu_bind_bash_prefix(&masks)
+            mask_cpu_bind_launch(&masks, refusal)
         }
         CpuBind::None | CpuBind::Cores | CpuBind::Threads | CpuBind::Sockets | CpuBind::Ldoms => {
-            String::new()
+            CpuLaunch::default()
         }
     }
 }
@@ -498,6 +537,7 @@ fn bash_single_quote(value: &str) -> String {
 fn mpi_launch_preamble() -> &'static str {
     concat!(
         "if [ -f \"${HOME}/spur/mpi/env.sh\" ]; then . \"${HOME}/spur/mpi/env.sh\"; fi\n",
+        "set +eu\n",
         "if [ -z \"${SPUR_MPIRUN:-}\" ]; then\n",
         "  if command -v mpirun >/dev/null 2>&1; then SPUR_MPIRUN=$(command -v mpirun)\n",
         "  elif [ -n \"${OPAL_PREFIX:-}\" ] && [ -x \"${OPAL_PREFIX}/bin/mpirun\" ]; then SPUR_MPIRUN=\"${OPAL_PREFIX}/bin/mpirun\"\n",
@@ -525,21 +565,20 @@ pub fn build_mpi_mpirun_wrapper(user_command: &str, total_tasks: u32, is_driver:
         // by the job, not this process.
         return "#!/bin/bash\nexit 0\n".to_string();
     }
-    let quoted = user_command;
+    let mpirun =
+        format!("\"$SPUR_MPIRUN\" -np \"$_TOTAL_TASKS\" --bind-to none $_SPUR_TAG {user_command}");
     format!(
         concat!(
             "#!/bin/bash\n",
+            "set +eu\n",
             "_TOTAL_TASKS={total_tasks}\n",
             "{preamble}",
-            "if [ \"$SPUR_LABEL\" = \"1\" ]; then\n",
-            "  \"$SPUR_MPIRUN\" -np \"$_TOTAL_TASKS\" --bind-to none --tag-output {quoted}\n",
-            "else\n",
-            "  \"$SPUR_MPIRUN\" -np \"$_TOTAL_TASKS\" --bind-to none {quoted}\n",
-            "fi\n",
+            "if [ \"$SPUR_LABEL\" = \"1\" ]; then _SPUR_TAG=--tag-output; else _SPUR_TAG=; fi\n",
+            "{launch}",
         ),
         total_tasks = total_tasks,
         preamble = mpi_launch_preamble(),
-        quoted = quoted,
+        launch = exec_or_forward(&mpirun),
     )
 }
 
@@ -556,6 +595,7 @@ fn mpi_direct_task_preamble(indent: &str) -> String {
             "{indent}export SLURM_STEPID=${{SLURM_STEPID:-0}}\n",
             "{indent}export OMPI_MCA_ess='^singleton,^slurm,^srun'\n",
             "{indent}if [ -f \"${{HOME}}/spur/mpi/env.sh\" ]; then . \"${{HOME}}/spur/mpi/env.sh\"; fi\n",
+            "{indent}set +eu\n",
             "{indent}export PMIX_SERVER_URI4=${{PMIX_SERVER_URI4:-$PMIX_SERVER_URI}}\n",
             "{indent}export PMIX_SERVER_URI3=${{PMIX_SERVER_URI3:-$PMIX_SERVER_URI}}\n",
         ),
@@ -593,6 +633,260 @@ const PER_TASK_GPU_VISIBILITY_BASH: &str = r#"  if [ -n "$SPUR_JOB_GPUS" ]; then
   fi
 "#;
 
+// QUIT is forwarded like INT: a rank without a handler ends on it (status 131),
+// as a rank started directly by the supervisor would.
+macro_rules! forwarded_signals {
+    () => {
+        "TERM INT HUP QUIT USR1 USR2"
+    };
+}
+
+/// Bash that installs the signal forwarder a multi-rank wrapper needs.
+///
+/// The supervisor signals only the wrapper, so the wrapper hands every received
+/// signal to every rank itself. Received signals go into a log and each rank
+/// keeps a cursor into it, so a receipt reaches a rank exactly once whether the
+/// rank was already running or starts later. Bash runs a trap handler only
+/// between commands, and `_SPUR_BUSY` keeps a handler that interrupts a
+/// forwarding pass to appending, leaving the pass to deliver it before it ends.
+///
+/// A pass signals only ranks that are still children of the wrapper, read from
+/// `/proc` with builtins only: the signal path must not fork, since a job at its
+/// process limit could not signal at all. Bash reaps a rank from its SIGCHLD handler
+/// at any moment, so this narrows the window in which a recycled pid is signalled
+/// without closing it; without a usable `/proc` every recorded rank is signalled.
+fn forwarding_preamble() -> &'static str {
+    concat!(
+        "_SPUR_PIDS=()\n",
+        "_SPUR_SEDS=()\n",
+        "_SPUR_SIGS=()\n",
+        "_SPUR_SENT=()\n",
+        "_SPUR_BUSY=0\n",
+        "_SPUR_INTR=0\n",
+        "_SPUR_FAILED=0\n",
+        "_spur_is_child() {\n",
+        "  local k v\n",
+        "  while read -r k v; do\n",
+        "    [ \"$k\" = PPid: ] && [ \"$v\" = \"$$\" ] && return 0\n",
+        "  done 2>/dev/null < \"/proc/$1/status\"\n",
+        "  return 1\n",
+        "}\n",
+        "declare -F _spur_proc_ok >/dev/null 2>&1 || _spur_proc_ok() {\n",
+        "  local k v\n",
+        "  while read -r k v; do\n",
+        "    [ \"$k\" = Pid: ] && [ \"$v\" = \"$$\" ] && return 0\n",
+        "  done 2>/dev/null < /proc/self/status\n",
+        "  return 1\n",
+        "}\n",
+        "if _spur_proc_ok; then _SPUR_PROC=1; else _SPUR_PROC=0; fi\n",
+        "_spur_pending() {\n",
+        "  local i\n",
+        "  for i in \"${!_SPUR_PIDS[@]}\"; do\n",
+        "    [ \"${_SPUR_SENT[$i]:-0}\" -lt \"${#_SPUR_SIGS[@]}\" ] && return 0\n",
+        "  done\n",
+        "  return 1\n",
+        "}\n",
+        "_spur_forward_pass() {\n",
+        "  _spur_pending || return 0\n",
+        "  local i n\n",
+        "  n=${#_SPUR_SIGS[@]}\n",
+        "  for i in \"${!_SPUR_PIDS[@]}\"; do\n",
+        "    if [ \"$_SPUR_PROC\" = 1 ] && ! _spur_is_child \"${_SPUR_PIDS[$i]}\"; then\n",
+        "      _SPUR_SENT[$i]=$n\n",
+        "      continue\n",
+        "    fi\n",
+        "    while [ \"${_SPUR_SENT[$i]:-0}\" -lt \"$n\" ]; do\n",
+        "      kill -s \"${_SPUR_SIGS[${_SPUR_SENT[$i]:-0}]}\" \"${_SPUR_PIDS[$i]}\" 2>/dev/null\n",
+        "      _SPUR_SENT[$i]=$(( ${_SPUR_SENT[$i]:-0} + 1 ))\n",
+        "    done\n",
+        "  done\n",
+        "}\n",
+        "_spur_flush() {\n",
+        "  [ \"$_SPUR_BUSY\" = 0 ] || return 0\n",
+        "  while :; do\n",
+        "    _SPUR_BUSY=1\n",
+        "    _spur_forward_pass\n",
+        "    _SPUR_BUSY=0\n",
+        "    _spur_pending || return 0\n",
+        "  done\n",
+        "}\n",
+        "_spur_on_signal() {\n",
+        "  _SPUR_SIGS+=(\"$1\")\n",
+        "  _SPUR_INTR=1\n",
+        "  _spur_flush\n",
+        "}\n",
+        "for _SPUR_S in ",
+        forwarded_signals!(),
+        "; do trap \"_spur_on_signal $_SPUR_S\" \"$_SPUR_S\"; done\n",
+    )
+}
+
+/// Bash that waits for every rank and exits with the worst rank status.
+///
+/// A trapped signal interrupts `wait` with a status above 128 that is not the
+/// rank's, so `_spur_reap` waits again while the rank lives. When the rank died
+/// in the gap, bash has already reaped it and a further `wait` returns its saved
+/// status; a status of 127 there means an earlier `wait` had consumed it. A rank
+/// that itself exits 127 in that gap is indistinguishable (bash < 5.1 has no
+/// `wait -p`) and is reported with the interrupted status instead.
+///
+/// Only the newest process substitution can be waited on, so the label filters
+/// are drained by waiting when bash allows it. A filter bash will not wait on
+/// (status 127) is polled only while it is still a child of the wrapper, so a
+/// pid that was reaped and reused elsewhere cannot hold the wrapper.
+fn forwarding_wait() -> &'static str {
+    concat!(
+        "_SPUR_RC=0\n",
+        "_spur_reap() {\n",
+        "  local n\n",
+        "  _SPUR_INTR=0\n",
+        "  wait \"$1\"; _SPUR_ST=$?\n",
+        "  while [ \"$_SPUR_ST\" -gt 128 ] && [ \"$_SPUR_INTR\" = 1 ]; do\n",
+        "    _SPUR_INTR=0\n",
+        "    if kill -0 \"$1\" 2>/dev/null; then\n",
+        "      wait \"$1\"; _SPUR_ST=$?\n",
+        "      continue\n",
+        "    fi\n",
+        "    while :; do\n",
+        "      _SPUR_INTR=0\n",
+        "      wait \"$1\" 2>/dev/null; n=$?\n",
+        "      [ \"$n\" -eq 127 ] && break\n",
+        "      _SPUR_ST=$n\n",
+        "      [ \"$n\" -gt 128 ] && [ \"$_SPUR_INTR\" = 1 ] || break\n",
+        "    done\n",
+        "    break\n",
+        "  done\n",
+        "}\n",
+        "for _SPUR_I in \"${!_SPUR_PIDS[@]}\"; do\n",
+        "  _spur_reap \"${_SPUR_PIDS[$_SPUR_I]}\"\n",
+        "  unset \"_SPUR_PIDS[$_SPUR_I]\"\n",
+        "  [ \"$_SPUR_ST\" -le \"$_SPUR_RC\" ] || _SPUR_RC=$_SPUR_ST\n",
+        "done\n",
+        "_spur_drain() {\n",
+        "  local n\n",
+        "  while :; do\n",
+        "    _SPUR_INTR=0\n",
+        "    wait \"$1\" 2>/dev/null; n=$?\n",
+        "    [ \"$n\" -gt 128 ] && [ \"$_SPUR_INTR\" = 1 ] || break\n",
+        "  done\n",
+        "  [ \"$n\" -eq 127 ] || return 0\n",
+        "  while _spur_is_child \"$1\"; do sleep 0.05; done\n",
+        "}\n",
+        "for _SPUR_P in \"${_SPUR_SEDS[@]}\"; do\n",
+        "  _spur_drain \"$_SPUR_P\"\n",
+        "done\n",
+        "[ \"$_SPUR_FAILED\" = 0 ] || exit 1\n",
+        "exit \"$_SPUR_RC\"\n",
+    )
+}
+
+/// The rank itself, as a subshell that execs so `$!` is the rank.
+///
+/// A non-interactive bash starts a background command with INT and QUIT
+/// ignored, and an ignored signal survives the exec. `trap - INT QUIT` puts both
+/// back to the dispositions the wrapper itself started with. A background child
+/// also gets stdin on /dev/null, which `0<&0` undoes for the one rank that may
+/// read the step's input.
+fn rank_subshell(command: &str, keep_stdin: bool) -> String {
+    let stdin = if keep_stdin { " 0<&0" } else { "" };
+    format!("( trap - INT QUIT; exec {command} ){stdin}")
+}
+
+/// Start `command` as a background rank whose output is prefixed with `[label] `.
+///
+/// The label `sed` is a process substitution so `$!` is the rank, not the
+/// filter; it ignores the forwarded signals so a stop that reaches it cannot
+/// cut the rank's final lines short, and the wrapper waits for it to drain.
+/// `sed -u` writes each line as it is read: block buffering would hold output
+/// back while the rank runs and lose it when the filter is SIGKILLed.
+fn labelled_rank_launch(indent: &str, command: &str, label: &str, keep_stdin: bool) -> String {
+    [
+        format!(
+            "exec {{_SPUR_FD}}> >(trap '' {}; exec sed -u \"s/^/[{label}] /\")",
+            forwarded_signals!()
+        ),
+        "_SPUR_SEDS+=($!)".to_string(),
+        format!(
+            "{} >&$_SPUR_FD 2>&1 {{_SPUR_FD}}>&- &",
+            rank_subshell(command, keep_stdin)
+        ),
+        "_SPUR_PIDS+=($!)".to_string(),
+        "exec {_SPUR_FD}>&-".to_string(),
+        "_spur_flush".to_string(),
+    ]
+    .iter()
+    .map(|line| format!("{indent}{line}\n"))
+    .collect()
+}
+
+/// Start `command` as a background rank and register it with the forwarder.
+fn plain_rank_launch(indent: &str, command: &str, keep_stdin: bool) -> String {
+    format!(
+        "{indent}{} &\n{indent}_SPUR_PIDS+=($!)\n{indent}_spur_flush\n",
+        rank_subshell(command, keep_stdin)
+    )
+}
+
+/// The whole forwarding wrapper body for a single rank.
+fn forward_one_rank(command: &str, label: Option<&str>) -> String {
+    let launch = match label {
+        Some(label) => labelled_rank_launch("", command, label, true),
+        None => plain_rank_launch("", command, true),
+    };
+    format!("{}{launch}{}", forwarding_preamble(), forwarding_wait())
+}
+
+/// Defined only if absent so a test can pose as init without being PID 1.
+const INIT_PREDICATE: &str =
+    "declare -F _spur_is_init >/dev/null 2>&1 || _spur_is_init() { [ \"$$\" -eq 1 ]; }\n";
+
+/// Run `command` as the wrapper's last act: `exec` it, unless the wrapper is
+/// PID 1 of its PID namespace. There the kernel drops every signal the program
+/// has no handler for, so the wrapper stays and forwards to an ordinary child.
+fn exec_or_forward(command: &str) -> String {
+    format!(
+        "{INIT_PREDICATE}if _spur_is_init; then\n{}else\nexec {command}\nfi\n",
+        forward_one_rank(command, None)
+    )
+}
+
+/// `lines` (each already newline-terminated) shifted right by `indent`.
+fn indent_lines(lines: &str, indent: &str) -> String {
+    lines
+        .lines()
+        .map(|line| format!("{indent}{line}\n"))
+        .collect()
+}
+
+/// CPU pinning for the bind the step's environment asks for.
+fn cpu_launch(environment: Option<&HashMap<String, String>>, refusal: Refusal) -> CpuLaunch {
+    let bind = environment.map(parse_cpu_bind).unwrap_or(CpuBind::None);
+    let map_cpus: Vec<&str> = match &bind {
+        CpuBind::Map(list) | CpuBind::Mask(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    cpu_bind_launch(&bind, &map_cpus, refusal)
+}
+
+/// The labelled or plain start of one rank inside a per-task loop.
+fn loop_rank_launch(rank_command: &str) -> String {
+    let mut launch = String::from("  if [ \"$SPUR_LABEL\" = \"1\" ]; then\n");
+    launch.push_str(&labelled_rank_launch(
+        "    ",
+        rank_command,
+        "$SPUR_PROCID",
+        false,
+    ));
+    launch.push_str("  else\n");
+    launch.push_str(&plain_rank_launch("    ", rank_command, false));
+    launch.push_str("  fi\n");
+    launch
+}
+
 /// Fork one process per local rank, injecting per-rank `PMIx_server_setup_fork` env.
 pub fn build_multi_task_pmix_wrapper(
     user_script_path: &str,
@@ -608,25 +902,12 @@ pub fn build_multi_task_pmix_wrapper(
     }
 
     let quoted = bash_single_quote(user_script_path);
-    let bind = environment.map(parse_cpu_bind).unwrap_or(CpuBind::None);
-    let map_cpus: Vec<&str> = match &bind {
-        CpuBind::Map(list) => list
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect(),
-        CpuBind::Mask(mask) => mask
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    };
-    let taskset_prefix = cpu_bind_bash_prefix(&bind, &map_cpus);
-    let mut wrapper = String::from("#!/bin/bash\n");
+    let cpu = cpu_launch(environment, Refusal::StopRanks);
+    let mut wrapper = String::from("#!/bin/bash\nset +eu\n");
     wrapper.push_str(&format!(
         "_TASKS_ON_NODE={tasks_on_node}\nSPUR_TASK_OFFSET=${{SPUR_TASK_OFFSET:-0}}\n"
     ));
+    wrapper.push_str(forwarding_preamble());
     wrapper.push_str("for SPUR_LOCALID in $(seq 0 $((_TASKS_ON_NODE - 1))); do\n");
     wrapper.push_str("  export SPUR_LOCALID\n");
     wrapper.push_str(SpurEnv::per_task_bash_exports());
@@ -640,15 +921,10 @@ pub fn build_multi_task_pmix_wrapper(
     wrapper.push_str("  esac\n");
 
     wrapper.push_str(PER_TASK_GPU_VISIBILITY_BASH);
-
-    wrapper.push_str("  if [ \"$SPUR_LABEL\" = \"1\" ]; then\n");
-    wrapper.push_str(&format!(
-        "    {taskset_prefix}bash {quoted} 2>&1 | sed \"s/^/[$SPUR_PROCID] /\" &\n"
-    ));
-    wrapper.push_str("  else\n");
-    wrapper.push_str(&format!("    {taskset_prefix}bash {quoted} &\n"));
-    wrapper.push_str("  fi\n");
-    wrapper.push_str("done\nwait\n");
+    wrapper.push_str(&indent_lines(&cpu.setup, "  "));
+    wrapper.push_str(&loop_rank_launch(&format!("{}bash {quoted}", cpu.launcher)));
+    wrapper.push_str("done\n");
+    wrapper.push_str(forwarding_wait());
     Ok(wrapper)
 }
 
@@ -663,39 +939,24 @@ pub fn build_multi_task_wrapper(
     environment: Option<&HashMap<String, String>>,
 ) -> String {
     let escaped = user_script_path.replace('"', "\\\"");
-    let bind = environment.map(parse_cpu_bind).unwrap_or(CpuBind::None);
-    let map_cpus: Vec<&str> = match &bind {
-        CpuBind::Map(list) => list
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect(),
-        CpuBind::Mask(mask) => mask
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    };
-    let taskset_prefix = cpu_bind_bash_prefix(&bind, &map_cpus);
-    let mut wrapper = String::from("#!/bin/bash\n");
+    let cpu = cpu_launch(environment, Refusal::StopRanks);
+    let mut wrapper = String::from("#!/bin/bash\nset +eu\n");
     wrapper.push_str(&format!(
         "_TASKS_ON_NODE={tasks_on_node}\nSPUR_TASK_OFFSET=${{SPUR_TASK_OFFSET:-0}}\n"
     ));
+    wrapper.push_str(forwarding_preamble());
     wrapper.push_str("for SPUR_LOCALID in $(seq 0 $((_TASKS_ON_NODE - 1))); do\n");
     wrapper.push_str("  export SPUR_LOCALID\n");
     wrapper.push_str(SpurEnv::per_task_bash_exports());
 
     wrapper.push_str(PER_TASK_GPU_VISIBILITY_BASH);
-
-    wrapper.push_str("  if [ \"$SPUR_LABEL\" = \"1\" ]; then\n");
-    wrapper.push_str(&format!(
-        "    {taskset_prefix}bash \"{escaped}\" 2>&1 | sed \"s/^/[$SPUR_PROCID] /\" &\n"
-    ));
-    wrapper.push_str("  else\n");
-    wrapper.push_str(&format!("    {taskset_prefix}bash \"{escaped}\" &\n"));
-    wrapper.push_str("  fi\n");
-    wrapper.push_str("done\nwait\n");
+    wrapper.push_str(&indent_lines(&cpu.setup, "  "));
+    wrapper.push_str(&loop_rank_launch(&format!(
+        "{}bash \"{escaped}\"",
+        cpu.launcher
+    )));
+    wrapper.push_str("done\n");
+    wrapper.push_str(forwarding_wait());
     wrapper
 }
 
@@ -712,31 +973,16 @@ pub fn build_single_task_wrapper(
     mpi: bool,
 ) -> String {
     let escaped = user_script_path.replace('"', "\\\"");
-    let bind = environment.map(parse_cpu_bind).unwrap_or(CpuBind::None);
-    let map_cpus: Vec<&str> = match &bind {
-        CpuBind::Map(list) => list
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect(),
-        CpuBind::Mask(mask) => mask
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    };
-    let taskset_prefix = cpu_bind_bash_prefix(&bind, &map_cpus);
-    let mut wrapper = String::from("#!/bin/bash\n");
+    let cpu = cpu_launch(environment, Refusal::Exit);
+    let command = format!("{}bash \"{escaped}\"", cpu.launcher);
+    let mut wrapper = String::from("#!/bin/bash\nset +eu\n");
     if mpi {
         wrapper.push_str(&mpi_direct_task_preamble(""));
     }
-    if label {
-        wrapper.push_str(&format!(
-            "{taskset_prefix}bash \"{escaped}\" 2>&1 | sed \"s/^/[{procid}] /\"\n"
-        ));
-    } else {
-        wrapper.push_str(&format!("{taskset_prefix}bash \"{escaped}\"\n"));
+    wrapper.push_str(&cpu.setup);
+    match label {
+        true => wrapper.push_str(&forward_one_rank(&command, Some(&procid.to_string()))),
+        false => wrapper.push_str(&exec_or_forward(&command)),
     }
     wrapper
 }
@@ -977,7 +1223,7 @@ mod tests {
     fn multi_task_wrapper_honors_spur_label_env() {
         let script = build_multi_task_wrapper("/tmp/work.sh", 1, None);
         assert!(script.contains("SPUR_LABEL"));
-        assert!(script.contains("sed \"s/^/[$SPUR_PROCID] /\""));
+        assert!(script.contains("sed -u \"s/^/[$SPUR_PROCID] /\""));
     }
 
     #[test]
@@ -1366,7 +1612,7 @@ mod tests {
     #[test]
     fn labeled_single_task_wrapper_applies_sed_prefix() {
         let script = build_single_task_wrapper("/tmp/step.sh", 4, None, true, false);
-        assert!(script.contains("sed \"s/^/[4] /\""));
+        assert!(script.contains("sed -u \"s/^/[4] /\""));
     }
 
     #[test]
@@ -1387,7 +1633,10 @@ mod tests {
         let script = build_single_task_wrapper("/tmp/step.sh", 0, None, false, false);
         assert!(!script.contains("spur/mpi/env.sh"), "{script}");
         assert!(!script.contains("PMIX_SERVER_URI4"), "{script}");
-        assert!(script.ends_with("\nbash \"/tmp/step.sh\"\n"), "{script}");
+        assert!(
+            script.ends_with("else\nexec bash \"/tmp/step.sh\"\nfi\n"),
+            "{script}"
+        );
     }
 
     #[test]
@@ -1397,10 +1646,64 @@ mod tests {
         let script = build_single_task_wrapper("/tmp/step.sh", 0, Some(&env), false, true);
         assert!(script.contains("_CPU_MAP=(0 4)"), "{script}");
         assert!(!script.contains("exec _CPU_MAP"), "{script}");
+        let check = script.find("exit 1").expect("bounds check");
+        let launch = script
+            .find("exec taskset -c ${_CPU_MAP[$_CPU_IDX]} bash \"/tmp/step.sh\"\n")
+            .expect("pinned exec");
+        assert!(check < launch, "{script}");
+    }
+
+    #[test]
+    fn cpu_pinning_keeps_its_setup_apart_from_the_launcher() {
+        let mut env = HashMap::new();
+        env.insert("SPUR_CPU_BIND".into(), "map_cpu:0,4".into());
+        let map = cpu_launch(Some(&env), Refusal::Exit);
+        assert!(map.setup.starts_with("_CPU_MAP=(0 4)\n"), "{}", map.setup);
+        assert!(map.setup.ends_with("fi\n"), "{}", map.setup);
+        assert_eq!(map.launcher, "taskset -c ${_CPU_MAP[$_CPU_IDX]} ");
+
+        env.insert("SPUR_CPU_BIND".into(), "mask_cpu:0x3,0xc".into());
+        let mask = cpu_launch(Some(&env), Refusal::Exit);
         assert!(
-            script.ends_with("taskset -c ${_CPU_MAP[$_CPU_IDX]} bash \"/tmp/step.sh\"\n"),
-            "{script}"
+            mask.setup.starts_with("_CPU_MASK=(0x3 0xc)\n"),
+            "{}",
+            mask.setup
         );
+        assert!(mask.setup.contains("mask_cpu: rank"), "{}", mask.setup);
+        assert_eq!(mask.launcher, "taskset ${_CPU_MASK[$_CPU_IDX]} ");
+
+        env.insert("SPUR_CPU_BIND".into(), "mask_cpu:0x3".into());
+        let one = cpu_launch(Some(&env), Refusal::Exit);
+        assert_eq!(one.setup, "");
+        assert_eq!(one.launcher, "taskset 0x3 ");
+    }
+
+    #[test]
+    fn a_lone_rank_runs_its_script_after_the_mask_cpu_bounds_check() {
+        let mut env = HashMap::new();
+        env.insert("SPUR_CPU_BIND".into(), "mask_cpu:0x3,0xc".into());
+        let script = build_single_task_wrapper("/tmp/step.sh", 0, Some(&env), false, false);
+        let check = script.find("exit 1").expect("bounds check");
+        let launch = script
+            .find("exec taskset ${_CPU_MASK[$_CPU_IDX]} bash \"/tmp/step.sh\"\n")
+            .expect("pinned exec");
+        assert!(check < launch, "{script}");
+    }
+
+    #[test]
+    fn every_wrapper_clears_errexit_and_nounset_first() {
+        let mut rank = HashMap::new();
+        rank.insert("PMIX_RANK".into(), "0".into());
+        let wrappers = [
+            build_multi_task_wrapper("/tmp/work.sh", 2, None),
+            build_multi_task_pmix_wrapper("/tmp/work.sh", 1, &[rank], None).expect("pmix"),
+            build_single_task_wrapper("/tmp/step.sh", 0, None, false, false),
+            build_single_task_wrapper("/tmp/step.sh", 0, None, true, false),
+            build_mpi_mpirun_wrapper("true", 2, true),
+        ];
+        for script in wrappers {
+            assert!(script.starts_with("#!/bin/bash\nset +eu\n"), "{script}");
+        }
     }
 
     #[test]
@@ -1434,8 +1737,1448 @@ mod tests {
     fn multi_task_wrapper_waits_for_all_children() {
         let script = build_multi_task_wrapper("/tmp/work.sh", 3, None);
         assert!(
-            script.contains("done\nwait\n"),
-            "wrapper must wait for children"
+            script.contains("done\n_SPUR_RC=0\n") && script.contains("exit \"$_SPUR_RC\""),
+            "wrapper must wait for children and report their status"
         );
+    }
+}
+
+#[cfg(test)]
+mod wrapper_signal_tests {
+    use std::collections::HashMap;
+    use std::fs::{self, File};
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    use super::{
+        build_mpi_mpirun_wrapper, build_multi_task_pmix_wrapper, build_multi_task_wrapper,
+        build_single_task_wrapper, forwarding_preamble, forwarding_wait,
+    };
+
+    type WrapperBuilder = Box<dyn Fn(&str) -> String>;
+
+    const POLLS: u32 = 1000;
+    const TICK: Duration = Duration::from_millis(10);
+
+    /// Rank stand-in: logs every forwarded signal to `got.<rank>`, announces
+    /// itself with `ready.<rank>` once its traps are in, then runs `@TAIL@`.
+    /// `@ON_SIGNAL@` runs inside each handler after the signal is logged.
+    const RANK_SCRIPT: &str = r#"#!/bin/bash
+ulimit -c 0
+N=${SPUR_LOCALID:-0}
+D="@DIR@"
+echo $$ > "$D/pid.$N"
+h() { echo $1 >> "$D/got.$N"; @ON_SIGNAL@; }
+for s in TERM INT HUP QUIT USR1 USR2; do
+  trap "h $s" $s
+done
+touch "$D/ready.$N"
+@TAIL@
+"#;
+
+    /// Rank stand-in with no handlers at all: it only reports ready and then
+    /// becomes `sleep`, so a signal it was not given a handler for ends it.
+    /// No child runs between the two, or bash would defer the signal until it ended.
+    /// It must not run `ulimit -c 0`: that replaces the rig's `RLIMIT_CORE` of 1,
+    /// which is the only value that stops a piped `core_pattern` helper.
+    const BARE_RANK_SCRIPT: &str = r#"#!/bin/bash
+N=${SPUR_LOCALID:-0}
+D="@DIR@"
+echo $$ > "$D/pid.$N"
+: > "$D/ready.$N"
+exec sleep 600
+"#;
+
+    const WAIT_FOR_GO: &str = r#"while [ ! -e "$D/go" ]; do sleep 0.02; done
+[ -e "$D/kill.$N" ] && kill -s $(cat "$D/kill.$N") $$
+exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
+
+    const EXIT_ON_SIGNAL_FILE: &str = r#"[ -e "$D/onsig.$N" ] && exit $(cat "$D/onsig.$N")"#;
+
+    fn proc_text(path: &str) -> String {
+        fs::read_to_string(path)
+            .map(|text| text.trim().to_string())
+            .unwrap_or_else(|error| format!("<{error}>"))
+    }
+
+    fn children_of(pid: u32) -> Vec<u32> {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        tasks
+            .flatten()
+            .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+            .flat_map(|children| {
+                children
+                    .split_whitespace()
+                    .filter_map(|child| child.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .collect()
+    }
+
+    /// One line per process: state, parent and signal masks from `status`, the
+    /// soft core limit from `limits`, and the command line.
+    fn describe_process(pid: u32) -> String {
+        let status = proc_text(&format!("/proc/{pid}/status"));
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        let core_limit = proc_text(&format!("/proc/{pid}/limits"))
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .map(|line| {
+                line.split_whitespace()
+                    .skip(4)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+            .unwrap_or_default();
+        format!(
+            "pid {pid} ppid {} state {} SigBlk {} SigIgn {} SigCgt {} SigPnd {} ShdPnd {} core {core_limit} cmd {}\n",
+            field("PPid"),
+            field("State"),
+            field("SigBlk"),
+            field("SigIgn"),
+            field("SigCgt"),
+            field("SigPnd"),
+            field("ShdPnd"),
+            cmdline.trim()
+        )
+    }
+
+    struct Rig {
+        dir: tempfile::TempDir,
+        child: Option<Child>,
+        /// Which iteration of a looping test this rig serves, for failure output.
+        context: String,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let rig = Rig {
+                dir: tempfile::tempdir().expect("tempdir"),
+                child: None,
+                context: String::new(),
+            };
+            rig.write_rank(EXIT_ON_SIGNAL_FILE, WAIT_FOR_GO);
+            // Sourced by every bash the wrapper starts: records each kill the
+            // wrapper issues so a test can count what the sender did.
+            let log = rig.dir_str();
+            rig.put(
+                "env.sh",
+                &format!("kill() {{ echo \"$*\" >> \"{log}/kills\"; builtin kill \"$@\"; }}\n"),
+            );
+            rig
+        }
+
+        fn dir_str(&self) -> String {
+            self.dir.path().to_str().expect("utf8 dir").to_string()
+        }
+
+        /// Make the wrapper believe it is PID 1.
+        fn pose_as_init(&self) {
+            let mut env = self.read("env.sh");
+            env.push_str("_spur_is_init() { return 0; }\n");
+            self.put("env.sh", &env);
+        }
+
+        /// Record every `wait` the wrapper issues in `waits`.
+        fn log_waits(&self) {
+            let mut env = self.read("env.sh");
+            let log = self.dir_str();
+            env.push_str(&format!(
+                "wait() {{ echo \"$*\" >> \"{log}/waits\"; builtin wait \"$@\"; }}\n"
+            ));
+            self.put("env.sh", &env);
+        }
+
+        fn wait_for_wait_on(&self, pid: u32) {
+            let want = pid.to_string();
+            for _ in 0..POLLS {
+                if self.read("waits").lines().any(|line| line == want) {
+                    return;
+                }
+                sleep(TICK);
+            }
+            panic!("never waited on {pid}\n{}", self.diagnostics());
+        }
+
+        fn wait_for_rank_exit(&self, rank: u32) {
+            let gone = format!("/proc/{}", self.rank_pid(rank));
+            for _ in 0..POLLS {
+                if !std::path::Path::new(&gone).exists() {
+                    return;
+                }
+                sleep(TICK);
+            }
+            panic!("rank {rank} never went away\n{}", self.diagnostics());
+        }
+
+        fn write_bare_rank(&self) {
+            self.put(
+                "rank.sh",
+                &BARE_RANK_SCRIPT.replace("@DIR@", &self.dir_str()),
+            );
+        }
+
+        fn feed_stdin(&self, text: &str) {
+            self.put("stdin", text);
+        }
+
+        /// `(signal, pid)` of every `kill -s` the wrapper issued.
+        fn sent(&self) -> Vec<(String, u32)> {
+            self.read("kills")
+                .lines()
+                .filter_map(|line| {
+                    let mut words = line.split_whitespace();
+                    (words.next() == Some("-s")).then_some(())?;
+                    let sig = words.next()?.to_string();
+                    Some((sig, words.next()?.parse().ok()?))
+                })
+                .collect()
+        }
+
+        /// A handler-less rank must start with neither INT nor QUIT ignored. Read
+        /// from the program the rank execs into: bash always ignores QUIT for
+        /// itself and only restores the original disposition in what it execs.
+        fn assert_int_and_quit_not_ignored(&self, rank: u32) {
+            let pid = self.rank_pid(rank);
+            let comm = format!("/proc/{pid}/comm");
+            for _ in 0..POLLS {
+                if proc_text(&comm) == "sleep" {
+                    break;
+                }
+                sleep(TICK);
+            }
+            let status = proc_text(&format!("/proc/{pid}/status"));
+            let ignored = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigIgn:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .unwrap_or_else(|| panic!("rank {rank} has no SigIgn\n{}", self.diagnostics()));
+            let int_and_quit = (1 << (libc::SIGINT - 1)) | (1 << (libc::SIGQUIT - 1));
+            assert_eq!(
+                ignored & int_and_quit,
+                0,
+                "rank {rank} (pid {pid}, comm {}) SigIgn {ignored:#x}\n{}",
+                proc_text(&comm),
+                self.diagnostics()
+            );
+        }
+
+        fn rank_pid(&self, rank: u32) -> u32 {
+            self.read(&format!("pid.{rank}"))
+                .trim()
+                .parse()
+                .expect("rank pid")
+        }
+
+        fn assert_sent_once(&self, signal: &str, ranks: &[u32]) {
+            let mut want: Vec<u32> = ranks.iter().map(|r| self.rank_pid(*r)).collect();
+            want.sort_unstable();
+            let mut got: Vec<u32> = self
+                .sent()
+                .into_iter()
+                .filter(|(sig, _)| sig == signal)
+                .map(|(_, pid)| pid)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "{signal} sends: {:?}", self.sent());
+        }
+
+        /// What the supervisor's reap does after the wrapper is gone.
+        fn kill_group(&self) {
+            let _ = Command::new("/bin/bash")
+                .args(["-c", &format!("kill -KILL -- -{}", self.pid())])
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn put(&self, name: &str, contents: &str) {
+            fs::write(self.path(name), contents).expect("write fixture");
+        }
+
+        fn write_rank(&self, on_signal: &str, tail: &str) {
+            let dir = self.dir_str();
+            let script = RANK_SCRIPT
+                .replace("@DIR@", &dir)
+                .replace(
+                    "@ON_SIGNAL@",
+                    if on_signal.is_empty() { ":" } else { on_signal },
+                )
+                .replace("@TAIL@", tail);
+            self.put("rank.sh", &script);
+        }
+
+        fn rank_path(&self) -> String {
+            self.path("rank.sh").to_str().expect("utf8").to_string()
+        }
+
+        fn spawn(&mut self, wrapper: &str, env: &[(&str, &str)]) {
+            self.put("wrapper.sh", wrapper);
+            let home = self.dir_str();
+            let out = File::create(self.path("out")).expect("out");
+            let err = File::create(self.path("err")).expect("err");
+            let stdin = match File::open(self.path("stdin")) {
+                Ok(file) => Stdio::from(file),
+                Err(_) => Stdio::null(),
+            };
+            let mut cmd = Command::new("/bin/bash");
+            cmd.arg(self.path("wrapper.sh"))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &home)
+                .env("BASH_ENV", self.path("env.sh"))
+                .envs(env.iter().copied())
+                .current_dir(self.dir.path())
+                .stdin(stdin)
+                .stdout(out)
+                .stderr(err)
+                .process_group(0);
+            start_like_the_agent(&mut cmd);
+            self.child = Some(cmd.spawn().expect("spawn wrapper"));
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.as_ref().expect("spawned").id()
+        }
+
+        fn signal(&self, pid: u32, name: &str) {
+            let status = Command::new("/bin/bash")
+                .args(["-c", &format!("kill -s {name} {pid}")])
+                .status()
+                .expect("kill");
+            assert!(status.success(), "kill -s {name} {pid}");
+        }
+
+        fn wait_for(&self, name: &str) {
+            let path = self.path(name);
+            for _ in 0..POLLS {
+                if path.exists() {
+                    return;
+                }
+                sleep(TICK);
+            }
+            panic!("{name} never appeared\n{}", self.diagnostics());
+        }
+
+        fn wait_for_lines(&self, name: &str, lines: usize) {
+            for _ in 0..POLLS {
+                if self.read(name).lines().count() >= lines {
+                    return;
+                }
+                sleep(TICK);
+            }
+            panic!("{name} never reached {lines} lines\n{}", self.diagnostics());
+        }
+
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.path(name)).unwrap_or_default()
+        }
+
+        /// The wrapper's `/proc` stat fields after its command name, starting at the state.
+        fn wrapper_stat(&self) -> Option<Vec<String>> {
+            let stat = fs::read_to_string(format!("/proc/{}/stat", self.pid())).ok()?;
+            let close = stat.rfind(')')?;
+            Some(
+                stat[close + 1..]
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect(),
+            )
+        }
+
+        /// The wrapper's wait status once it has exited. It is read from `/proc`,
+        /// not by reaping, so its pid and process group stay ours until `Drop`.
+        fn exit_status(&self) -> Option<i32> {
+            let stat = self.wrapper_stat()?;
+            if stat.first().map(String::as_str) != Some("Z") {
+                return None;
+            }
+            let wait_status: i32 = stat.get(49)?.parse().ok()?;
+            Some(match wait_status & 0x7f {
+                0 => (wait_status >> 8) & 0xff,
+                signal => 128 + signal,
+            })
+        }
+
+        fn alive(&self) -> bool {
+            self.exit_status().is_none()
+        }
+
+        fn wait_exit(&self) -> i32 {
+            for _ in 0..POLLS {
+                if let Some(code) = self.exit_status() {
+                    return code;
+                }
+                sleep(TICK);
+            }
+            panic!(
+                "wrapper never exited after {POLLS} polls\n{}",
+                self.diagnostics()
+            );
+        }
+
+        fn release(&self) {
+            self.put("go", "");
+        }
+
+        fn diagnostics(&self) -> String {
+            format!(
+                "{}\nstderr:\n{}\nstdout:\n{}\nkills: {:?}\nmarkers: {}\n{}",
+                self.context,
+                self.read("err"),
+                self.read("out"),
+                self.sent(),
+                self.markers(),
+                self.process_report()
+            )
+        }
+
+        fn markers(&self) -> String {
+            let mut names: Vec<String> = fs::read_dir(self.dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names.join(" ")
+        }
+
+        /// The wrapper's process tree with the signal masks and core-dump settings
+        /// that tell a rank that never got a signal from one stuck dumping core.
+        fn process_report(&self) -> String {
+            let mut out = String::new();
+            let mut pending = vec![self.pid()];
+            let mut seen = Vec::new();
+            while let Some(pid) = pending.pop() {
+                if seen.contains(&pid) {
+                    continue;
+                }
+                seen.push(pid);
+                out.push_str(&describe_process(pid));
+                pending.extend(children_of(pid));
+            }
+            out.push_str(&format!(
+                "test process: {}\ncore_pattern: {} core_pipe_limit: {}\n",
+                describe_process(std::process::id()),
+                proc_text("/proc/sys/kernel/core_pattern"),
+                proc_text("/proc/sys/kernel/core_pipe_limit"),
+            ));
+            out
+        }
+
+        /// Processes in the wrapper's group other than the wrapper itself.
+        fn group_members(&self) -> Vec<(u32, String)> {
+            let pgid = self.pid();
+            let mut found = Vec::new();
+            let Ok(entries) = fs::read_dir("/proc") else {
+                return found;
+            };
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+                    continue;
+                };
+                let comm = stat[open + 1..close].to_string();
+                let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+                if pid != pgid && rest.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(pgid) {
+                    found.push((pid, comm));
+                }
+            }
+            found
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            if self.child.is_none() {
+                return;
+            }
+            self.kill_group();
+            if let Some(mut child) = self.child.take() {
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn two_rank_wrapper(rig: &Rig) -> String {
+        build_multi_task_wrapper(&rig.rank_path(), 2, None)
+    }
+
+    /// Starts the wrapper the way the agent does: it resets these to default
+    /// before exec, and bash cannot undo a signal ignored at its start, so a
+    /// runner that ignores them must not leak in. `RLIMIT_CORE` of exactly 1 is
+    /// the one value that also stops a piped `core_pattern` helper, which would
+    /// otherwise hold a QUIT-killed rank alive until it has taken the dump.
+    fn start_like_the_agent(cmd: &mut Command) {
+        use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+        // SAFETY: only async-signal-safe sigaction and setrlimit calls run between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let dfl = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+                for sig in [
+                    Signal::SIGINT,
+                    Signal::SIGQUIT,
+                    Signal::SIGHUP,
+                    Signal::SIGPIPE,
+                ] {
+                    let _ = sigaction(sig, &dfl);
+                }
+                let one = libc::rlimit {
+                    rlim_cur: 1,
+                    rlim_max: 1,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &one);
+                Ok(())
+            });
+        }
+    }
+
+    fn start_two_ranks(rig: &mut Rig) {
+        let wrapper = two_rank_wrapper(rig);
+        rig.spawn(&wrapper, &[]);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+    }
+
+    #[test]
+    fn every_rank_gets_the_forwarded_term() {
+        let mut rig = Rig::new();
+        start_two_ranks(&mut rig);
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.wait_for_lines("got.1", 1);
+
+        assert!(rig.alive(), "the wrapper must outlive its running ranks");
+        assert_eq!(rig.read("got.0"), "TERM\n");
+        assert_eq!(rig.read("got.1"), "TERM\n");
+
+        rig.release();
+        assert_eq!(rig.wait_exit(), 0);
+        assert_eq!(rig.read("got.0"), "TERM\n");
+        assert_eq!(rig.read("got.1"), "TERM\n");
+        rig.assert_sent_once("TERM", &[0, 1]);
+    }
+
+    #[test]
+    fn a_repeated_signal_is_forwarded_each_time() {
+        let mut rig = Rig::new();
+        start_two_ranks(&mut rig);
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.wait_for_lines("got.1", 1);
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 2);
+        rig.wait_for_lines("got.1", 2);
+
+        rig.release();
+        assert_eq!(rig.wait_exit(), 0);
+        assert_eq!(rig.read("got.0"), "TERM\nTERM\n");
+        assert_eq!(rig.read("got.1"), "TERM\nTERM\n");
+        let sent = rig.sent();
+        for rank in 0..2 {
+            let to_rank = sent
+                .iter()
+                .filter(|(_, p)| *p == rig.rank_pid(rank))
+                .count();
+            assert_eq!(to_rank, 2, "rank {rank}: {sent:?}");
+        }
+    }
+
+    /// Parks every rank after the first in its GPU setup (the `tr` it runs)
+    /// until the returned fifo is opened; returns the fifo and the `PATH` that
+    /// finds the stand-in. Needs `SPUR_JOB_GPUS` in the wrapper's environment.
+    fn hold_later_ranks(rig: &Rig) -> (PathBuf, String) {
+        let dir = rig.dir_str();
+        let fifo = rig.path("gate");
+        let made = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(made.success());
+        fs::create_dir(rig.path("bin")).expect("bin dir");
+        let shim = format!(
+            "#!/bin/bash\n\
+             if [ \"${{SPUR_LOCALID:-0}}\" -ge 1 ]; then\n  touch \"{dir}/reached\"\n  read -r _ < \"{dir}/gate\"\nfi\n\
+             PATH=/usr/bin:/bin exec tr \"$@\"\n"
+        );
+        put_executable(rig, "bin/tr", &shim);
+        (fifo, format!("{dir}/bin:/usr/bin:/bin"))
+    }
+
+    #[test]
+    fn late_rank_gets_the_forwarded_signal() {
+        let mut rig = Rig::new();
+        let (fifo, path) = hold_later_ranks(&rig);
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_JOB_GPUS", "0,1"), ("PATH", &path)]);
+        rig.wait_for("ready.0");
+        rig.wait_for("reached");
+
+        rig.signal(rig.pid(), "USR1");
+        let gate = fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .expect("open gate");
+        drop(gate);
+        rig.wait_for_lines("got.0", 1);
+        rig.release();
+
+        let code = rig.wait_exit();
+        let usr1: Vec<u32> = rig
+            .sent()
+            .into_iter()
+            .filter(|(sig, _)| sig == "USR1")
+            .map(|(_, pid)| pid)
+            .collect();
+        let mut distinct = usr1.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            usr1.len(),
+            2,
+            "one send per rank, late rank included: {usr1:?}"
+        );
+        assert_eq!(distinct.len(), 2, "no rank signalled twice: {usr1:?}");
+        assert!(usr1.contains(&rig.rank_pid(0)), "{usr1:?}");
+        assert_eq!(rig.read("got.0"), "USR1\n", "{}", rig.diagnostics());
+        let late = rig.read("got.1");
+        assert!(late.lines().count() <= 1, "late rank got {late:?}");
+        // A rank forked after the signal may lose it to the window before it
+        // execs its program, so it either ran on, unsignalled, or was ended.
+        if rig.path("ready.1").exists() {
+            assert_eq!(code, 0);
+        } else {
+            assert_eq!(code, 128 + 10, "a rank forked after the signal ends by it");
+        }
+        let left: Vec<_> = rig
+            .group_members()
+            .into_iter()
+            .filter(|(_, comm)| comm == "bash" || comm == "sleep")
+            .collect();
+        assert!(left.is_empty(), "stray processes: {left:?}");
+    }
+
+    #[test]
+    fn wrapper_exits_with_the_worst_rank_status() {
+        let mut rig = Rig::new();
+        rig.put("code.0", "3");
+        rig.put("code.1", "0");
+        rig.release();
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[]);
+        assert_eq!(rig.wait_exit(), 3);
+    }
+
+    #[test]
+    fn a_signalled_rank_sets_the_status() {
+        let mut rig = Rig::new();
+        rig.put("kill.0", "SEGV");
+        rig.release();
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[]);
+        assert_eq!(rig.wait_exit(), 139);
+    }
+
+    #[test]
+    fn a_rank_exiting_during_a_forward_keeps_its_own_status() {
+        let mut rig = Rig::new();
+        rig.put("onsig.0", "7");
+        start_two_ranks(&mut rig);
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.1", 1);
+        rig.release();
+        assert_eq!(rig.wait_exit(), 7);
+    }
+
+    #[test]
+    fn an_exited_rank_is_not_signalled_again() {
+        let mut rig = Rig::new();
+        rig.log_waits();
+        rig.put("onsig.0", "0");
+        start_two_ranks(&mut rig);
+
+        rig.signal(rig.pid(), "TERM");
+        // The wrapper only waits on rank 1 once rank 0 is reaped and dropped.
+        rig.wait_for_wait_on(rig.rank_pid(1));
+        // Two TERMs arriving before the rank's trap runs would coalesce into one.
+        rig.wait_for_lines("got.1", 1);
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.1", 2);
+
+        let to_dead = rig
+            .sent()
+            .into_iter()
+            .filter(|(_, pid)| *pid == rig.rank_pid(0))
+            .count();
+        assert_eq!(to_dead, 1, "{:?}", rig.sent());
+        rig.release();
+        assert_eq!(rig.wait_exit(), 0);
+    }
+
+    /// Each rank leaves when its own `go.<rank>` appears, with `code.<rank>`.
+    const EXIT_WHEN_ITS_GO_APPEARS: &str = r#"while [ ! -e "$D/go.$N" ]; do sleep 0.02; done
+exit $(cat "$D/code.$N" 2>/dev/null || echo 0)"#;
+
+    /// Rank 1 exits with 3 while rank 0 keeps running; a TERM then reaches only
+    /// rank 0, and the wrapper still reports the worst status.
+    fn assert_no_signal_to_a_rank_that_exited_first(
+        rig: &mut Rig,
+        wrapper: &str,
+        env: &[(&str, &str)],
+    ) {
+        rig.write_rank("", EXIT_WHEN_ITS_GO_APPEARS);
+        rig.put("code.1", "3");
+        rig.spawn(wrapper, env);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+
+        let exited = rig.rank_pid(1);
+        rig.put("go.1", "");
+        let gone = format!("/proc/{exited}");
+        for _ in 0..POLLS {
+            if !std::path::Path::new(&gone).exists() {
+                break;
+            }
+            sleep(TICK);
+        }
+        assert!(
+            !std::path::Path::new(&gone).exists(),
+            "{}",
+            rig.diagnostics()
+        );
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.put("go.0", "");
+        assert_eq!(rig.wait_exit(), 3, "{}", rig.diagnostics());
+
+        let sent = rig.sent();
+        assert!(
+            sent.contains(&("TERM".to_string(), rig.rank_pid(0))),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().all(|(_, pid)| *pid != exited),
+            "signalled the exited rank {exited}: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_rank_that_exited_first_out_of_order_is_not_signalled_again() {
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        assert_no_signal_to_a_rank_that_exited_first(&mut rig, &wrapper, &[]);
+    }
+
+    #[test]
+    fn a_pmix_rank_that_exited_first_is_not_signalled_again() {
+        let mut rig = Rig::new();
+        let envs = [HashMap::new(), HashMap::new()];
+        let wrapper =
+            build_multi_task_pmix_wrapper(&rig.rank_path(), 2, &envs, None).expect("pmix wrapper");
+        assert_no_signal_to_a_rank_that_exited_first(&mut rig, &wrapper, &[]);
+    }
+
+    #[test]
+    fn a_labelled_rank_that_exited_first_is_not_signalled_again() {
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        assert_no_signal_to_a_rank_that_exited_first(&mut rig, &wrapper, &[("SPUR_LABEL", "1")]);
+    }
+
+    /// Lowers the wrapper's process limit to one, so that any fork it attempts
+    /// fails. Not enforced for root, so the caller skips there.
+    fn forbid_forks(pid: u32) {
+        let one = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: prlimit only reads the struct it is given and passes no old limit back.
+        let set = unsafe {
+            libc::prlimit(
+                pid as libc::pid_t,
+                libc::RLIMIT_NPROC,
+                &one,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(set, 0, "prlimit: {}", std::io::Error::last_os_error());
+    }
+
+    fn assert_a_signal_needs_no_fork(env: &[(&str, &str)]) {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: RLIMIT_NPROC is not enforced for root");
+            return;
+        }
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, env);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+
+        forbid_forks(rig.pid());
+        rig.signal(rig.pid(), "TERM");
+
+        rig.wait_for_lines("got.0", 1);
+        rig.wait_for_lines("got.1", 1);
+        assert!(!rig.read("err").contains("fork"), "{}", rig.diagnostics());
+        rig.assert_sent_once("TERM", &[0, 1]);
+    }
+
+    #[test]
+    fn forwarding_a_signal_needs_no_fork() {
+        assert_a_signal_needs_no_fork(&[]);
+    }
+
+    #[test]
+    fn forwarding_a_signal_needs_no_fork_with_labelled_ranks() {
+        assert_a_signal_needs_no_fork(&[("SPUR_LABEL", "1")]);
+    }
+
+    /// The text of the shell function `name` in the forwarding preamble.
+    fn preamble_function(name: &str) -> String {
+        let preamble = forwarding_preamble();
+        let start = preamble
+            .find(&format!("{name}() {{\n"))
+            .unwrap_or_else(|| panic!("no {name} in the preamble"));
+        let rest = &preamble[start..];
+        rest[..rest.find("\n}\n").expect("function end") + 3].to_string()
+    }
+
+    #[test]
+    fn the_signal_path_runs_only_builtins() {
+        for name in [
+            "_spur_on_signal",
+            "_spur_flush",
+            "_spur_pending",
+            "_spur_forward_pass",
+            "_spur_is_child",
+        ] {
+            let body = preamble_function(name).replace("$((", "").replace("||", "");
+            for forbidden in ["$(", "`", "|", "<(", ">(", "sleep", "grep", "cat "] {
+                assert!(
+                    !body.contains(forbidden),
+                    "{name} contains {forbidden}:\n{body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_usable_proc_every_recorded_rank_is_signalled() {
+        let mut rig = Rig::new();
+        let degraded = "_spur_proc_ok() { return 1; }\n";
+        let env = rig.read("env.sh");
+        rig.put("env.sh", &format!("{env}{degraded}"));
+        rig.write_rank("", EXIT_WHEN_ITS_GO_APPEARS);
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[]);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+        rig.put("go.1", "");
+        rig.wait_for_rank_exit(1);
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.put("go.0", "");
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        rig.assert_sent_once("TERM", &[0, 1]);
+    }
+
+    #[test]
+    fn pmix_wrapper_forwards_too() {
+        let mut rig = Rig::new();
+        let envs = [HashMap::new(), HashMap::new()];
+        let wrapper =
+            build_multi_task_pmix_wrapper(&rig.rank_path(), 2, &envs, None).expect("pmix wrapper");
+        rig.spawn(&wrapper, &[]);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.wait_for_lines("got.1", 1);
+        assert!(rig.alive());
+        assert_eq!(rig.read("got.0"), "TERM\n");
+        assert_eq!(rig.read("got.1"), "TERM\n");
+
+        rig.release();
+        assert_eq!(rig.wait_exit(), 0);
+    }
+
+    /// Written by a child process: a file this process held open for writing
+    /// while another test thread forked would fail to exec with ETXTBSY.
+    fn put_executable(rig: &Rig, name: &str, contents: &str) {
+        let path = rig.path(name);
+        let status = Command::new("/bin/bash")
+            .arg("-c")
+            .arg("printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"")
+            .arg("put")
+            .arg(contents)
+            .arg(&path)
+            .status()
+            .expect("write executable");
+        assert!(status.success());
+    }
+
+    fn wait_for_seds(rig: &Rig, count: usize) -> Vec<u32> {
+        for _ in 0..POLLS {
+            let seds: Vec<u32> = rig
+                .group_members()
+                .into_iter()
+                .filter(|(_, comm)| comm == "sed")
+                .map(|(pid, _)| pid)
+                .collect();
+            if seds.len() == count {
+                return seds;
+            }
+            sleep(TICK);
+        }
+        panic!("never saw {count} label processes\n{}", rig.diagnostics());
+    }
+
+    #[test]
+    fn labelled_ranks_survive_a_stop_signal() {
+        let mut rig = Rig::new();
+        rig.write_rank(
+            "for i in 1 2 3 4 5; do echo line$i; sleep 0.02; done; exit 0",
+            WAIT_FOR_GO,
+        );
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+
+        let seds = wait_for_seds(&rig, 2);
+        // Filters first: once the wrapper is told, the ranks may finish and
+        // the filters go with them.
+        for sed in seds {
+            rig.signal(sed, "TERM");
+        }
+        rig.signal(rig.pid(), "TERM");
+
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        let out = rig.read("out");
+        for rank in 0..2 {
+            for line in 1..=5 {
+                let want = format!("[{rank}] line{line}\n");
+                assert!(out.contains(&want), "missing {want:?} in\n{out}");
+            }
+        }
+    }
+
+    const PRINT_THEN_WAIT_FOR_GO: &str =
+        r#"echo "live$N"; while [ ! -e "$D/go" ]; do sleep 0.02; done; exit 0"#;
+
+    fn wait_for_output(rig: &Rig, wanted: &[String]) {
+        for _ in 0..POLLS {
+            let out = rig.read("out");
+            if wanted.iter().all(|line| out.contains(line.as_str())) {
+                return;
+            }
+            sleep(TICK);
+        }
+        panic!("{wanted:?} never reached the output\n{}", rig.diagnostics());
+    }
+
+    fn assert_labelled_output_is_live(
+        rig: &mut Rig,
+        wrapper: &str,
+        env: &[(&str, &str)],
+        ranks: u32,
+    ) {
+        rig.write_rank("", PRINT_THEN_WAIT_FOR_GO);
+        rig.spawn(wrapper, env);
+        let wanted: Vec<String> = (0..ranks).map(|r| format!("[{r}] live{r}\n")).collect();
+        wait_for_output(rig, &wanted);
+        assert!(rig.alive(), "the ranks are still blocked");
+
+        rig.release();
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+    }
+
+    #[test]
+    fn labelled_output_is_live_while_the_rank_runs() {
+        let mut rig = Rig::new();
+        let wrapper = build_multi_task_wrapper(&rig.rank_path(), 1, None);
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[("SPUR_LABEL", "1")], 1);
+    }
+
+    #[test]
+    fn labelled_output_is_live_for_two_ranks() {
+        let mut rig = Rig::new();
+        let wrapper = two_rank_wrapper(&rig);
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[("SPUR_LABEL", "1")], 2);
+    }
+
+    #[test]
+    fn labelled_output_is_live_for_the_pmix_wrapper() {
+        let mut rig = Rig::new();
+        let envs = [HashMap::new(), HashMap::new()];
+        let wrapper =
+            build_multi_task_pmix_wrapper(&rig.rank_path(), 2, &envs, None).expect("pmix wrapper");
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[("SPUR_LABEL", "1")], 2);
+    }
+
+    #[test]
+    fn labelled_output_is_live_for_a_single_rank() {
+        let mut rig = Rig::new();
+        let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
+        assert_labelled_output_is_live(&mut rig, &wrapper, &[], 1);
+    }
+
+    #[test]
+    fn labelled_output_written_before_a_kill_survives() {
+        let mut rig = Rig::new();
+        rig.write_rank(
+            "",
+            r#"for i in 1 2 3 4 5; do echo "line$i"; done; touch "$D/printed.$N"; sleep 600"#,
+        );
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        rig.wait_for("printed.0");
+        rig.wait_for("printed.1");
+        let seds = wait_for_seds(&rig, 2);
+
+        // Give a live filter time to pass the lines on; a buffering one never does.
+        let wanted: Vec<String> = (0..2).map(|r| format!("[{r}] line5\n")).collect();
+        for _ in 0..POLLS {
+            let out = rig.read("out");
+            if wanted.iter().all(|line| out.contains(line.as_str())) {
+                break;
+            }
+            sleep(TICK);
+        }
+
+        for sed in seds {
+            rig.signal(sed, "KILL");
+        }
+        for rank in 0..2 {
+            rig.signal(rig.rank_pid(rank), "KILL");
+        }
+        rig.wait_exit();
+
+        let out = rig.read("out");
+        for rank in 0..2 {
+            for line in 1..=5 {
+                let want = format!("[{rank}] line{line}\n");
+                assert!(out.contains(&want), "missing {want:?} in\n{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn labelled_output_is_complete_when_ranks_exit() {
+        let mut rig = Rig::new();
+        // Only rank 0 is chatty: two filters flushing 4 KiB blocks into one
+        // file can split each other's lines.
+        rig.write_rank("", "[ $N = 0 ] && seq 1 3000; exit 0");
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        rig.kill_group();
+
+        let out = rig.read("out");
+        let numbers: Vec<u32> = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("[0] "))
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        assert_eq!(numbers, (1..=3000).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn the_wrapper_outlives_a_label_filter_that_has_not_drained() {
+        let mut rig = Rig::new();
+        rig.write_rank(
+            "",
+            "while [ ! -e \"$D/go\" ]; do sleep 0.02; done; echo payload; exit 0",
+        );
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        rig.wait_for("ready.0");
+        rig.wait_for("ready.1");
+        let seds = wait_for_seds(&rig, 2);
+        // A stopped filter cannot read what its rank is about to write.
+        for sed in &seds {
+            rig.signal(*sed, "STOP");
+        }
+
+        rig.release();
+        for rank in 0..2 {
+            let proc = format!("/proc/{}", rig.rank_pid(rank));
+            for _ in 0..POLLS {
+                if !PathBuf::from(&proc).exists() {
+                    break;
+                }
+                sleep(TICK);
+            }
+        }
+        for _ in 0..30 {
+            assert!(rig.alive(), "the wrapper left before its filters drained");
+            sleep(TICK);
+        }
+        assert_eq!(rig.read("out"), "");
+
+        for sed in &seds {
+            rig.signal(*sed, "CONT");
+        }
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        let out = rig.read("out");
+        assert!(out.contains("[0] payload\n"), "{out}");
+        assert!(out.contains("[1] payload\n"), "{out}");
+    }
+
+    /// A live process that is not the wrapper's child, ended on drop.
+    struct Stranger(Child);
+
+    impl Drop for Stranger {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn the_drain_does_not_poll_a_pid_that_is_not_the_wrappers_child() {
+        let stranger = Stranger(
+            Command::new("sleep")
+                .arg("600")
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn stranger"),
+        );
+        let mut rig = Rig::new();
+        let wrapper = format!(
+            "#!/bin/bash\nset +eu\n{}_SPUR_SEDS=({})\n{}",
+            forwarding_preamble(),
+            stranger.0.id(),
+            forwarding_wait()
+        );
+        rig.spawn(&wrapper, &[]);
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        assert_eq!(rig.read("err"), "");
+    }
+
+    #[test]
+    fn labelled_ranks_leave_stderr_empty() {
+        let mut rig = Rig::new();
+        rig.write_rank("", "echo hi; exit 0");
+        let wrapper = build_multi_task_wrapper(&rig.rank_path(), 3, None);
+        rig.spawn(&wrapper, &[("SPUR_LABEL", "1")]);
+        assert_eq!(rig.wait_exit(), 0);
+        assert_eq!(rig.read("err"), "");
+        assert_eq!(rig.read("out").lines().count(), 3);
+    }
+
+    #[test]
+    fn errexit_in_the_environment_does_not_end_the_wrapper() {
+        let mut rig = Rig::new();
+        rig.put("code.0", "2");
+        rig.put("code.1", "7");
+        rig.release();
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SHELLOPTS", "errexit")]);
+        assert_eq!(rig.wait_exit(), 7, "{}", rig.diagnostics());
+    }
+
+    #[test]
+    fn nounset_in_the_environment_does_not_end_the_wrapper() {
+        let mut rig = Rig::new();
+        rig.put("code.0", "2");
+        rig.put("code.1", "7");
+        rig.release();
+        let wrapper = two_rank_wrapper(&rig);
+        rig.spawn(&wrapper, &[("SHELLOPTS", "errexit:nounset")]);
+        assert_eq!(rig.wait_exit(), 7, "{}", rig.diagnostics());
+    }
+
+    #[test]
+    fn an_mpi_env_script_cannot_turn_errexit_or_nounset_back_on() {
+        let builders: [(&str, WrapperBuilder); 3] = [
+            (
+                "single",
+                Box::new(|path| build_single_task_wrapper(path, 0, None, false, true)),
+            ),
+            (
+                "pmix",
+                Box::new(|path| {
+                    let envs = [HashMap::new(), HashMap::new()];
+                    build_multi_task_pmix_wrapper(path, 2, &envs, None).expect("pmix wrapper")
+                }),
+            ),
+            (
+                "mpirun",
+                Box::new(|path| build_mpi_mpirun_wrapper(&format!("bash {path}"), 2, true)),
+            ),
+        ];
+        for (name, build) in builders {
+            let mut rig = Rig::new();
+            fs::create_dir_all(rig.path("spur/mpi")).expect("mpi dir");
+            rig.put("spur/mpi/env.sh", "set -eu\n");
+            rig.put("code.0", "3");
+            rig.release();
+            let mpirun = mpirun_standin(&rig);
+            rig.spawn(&build(&rig.rank_path()), &[("SPUR_MPIRUN", &mpirun)]);
+            assert_eq!(rig.wait_exit(), 3, "{name}\n{}", rig.diagnostics());
+        }
+    }
+
+    #[test]
+    fn a_bad_cpu_list_for_a_later_rank_stops_the_ranks_already_started() {
+        let mut rig = Rig::new();
+        let (fifo, path) = hold_later_ranks(&rig);
+        put_executable(&rig, "bin/taskset", "#!/bin/bash\nshift 2\nexec \"$@\"\n");
+        let env = HashMap::from([("SPUR_CPU_BIND".to_string(), "map_cpu:0".to_string())]);
+        let wrapper = build_multi_task_wrapper(&rig.rank_path(), 2, Some(&env));
+        rig.spawn(&wrapper, &[("SPUR_JOB_GPUS", "0,1"), ("PATH", &path)]);
+        rig.wait_for("ready.0");
+        rig.wait_for("reached");
+
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo)
+                .expect("open gate"),
+        );
+        rig.wait_for_lines("got.0", 1);
+        assert!(rig.alive(), "the wrapper must wait for the rank it stopped");
+        assert!(!rig.path("ready.1").exists());
+
+        rig.release();
+        assert_eq!(rig.wait_exit(), 1, "{}", rig.diagnostics());
+        assert_eq!(rig.read("got.0"), "TERM\n");
+        rig.assert_sent_once("TERM", &[0]);
+        assert!(
+            rig.read("err").contains("map_cpu: rank 1 exceeds CPU map"),
+            "{}",
+            rig.diagnostics()
+        );
+    }
+
+    fn assert_wrapper_execs_the_rank(wrapper: impl Fn(&str) -> String) {
+        let mut rig = Rig::new();
+        rig.write_rank("", ":");
+        let script = wrapper(&rig.rank_path());
+        rig.spawn(&script, &[]);
+        let pid = rig.pid();
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        assert_eq!(rig.read("pid.0").trim(), pid.to_string());
+    }
+
+    #[test]
+    fn single_rank_without_label_execs() {
+        assert_wrapper_execs_the_rank(|path| {
+            build_single_task_wrapper(path, 0, None, false, false)
+        });
+    }
+
+    #[test]
+    fn single_rank_with_mpi_execs_after_the_preamble() {
+        assert_wrapper_execs_the_rank(|path| build_single_task_wrapper(path, 0, None, false, true));
+    }
+
+    /// `mpirun` stand-in that becomes the rank stand-in, so its pid is the rank's.
+    fn mpirun_standin(rig: &Rig) -> String {
+        let rank = rig.rank_path();
+        put_executable(
+            rig,
+            "mpirun.sh",
+            &format!("#!/bin/bash\nexec bash \"{rank}\"\n"),
+        );
+        format!("{}/mpirun.sh", rig.dir_str())
+    }
+
+    #[test]
+    fn mpirun_driver_execs_mpirun() {
+        for label in ["0", "1"] {
+            let mut rig = Rig::new();
+            rig.write_rank("", ":");
+            let mpirun = mpirun_standin(&rig);
+            let wrapper = build_mpi_mpirun_wrapper("true", 2, true);
+            rig.spawn(&wrapper, &[("SPUR_MPIRUN", &mpirun), ("SPUR_LABEL", label)]);
+            let pid = rig.pid();
+            assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+            assert_eq!(rig.read("pid.0").trim(), pid.to_string(), "label={label}");
+        }
+    }
+
+    #[test]
+    fn single_rank_with_label_forwards() {
+        let mut rig = Rig::new();
+        rig.put("code.0", "5");
+        let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
+        rig.spawn(&wrapper, &[]);
+        rig.wait_for("ready.0");
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.release();
+
+        assert_eq!(rig.wait_exit(), 5, "{}", rig.diagnostics());
+        assert_eq!(rig.read("got.0"), "TERM\n");
+        rig.assert_sent_once("TERM", &[0]);
+    }
+
+    const READ_ONE_LINE: &str = r#"read -r line; echo "$line" > "$D/line"; exit 0"#;
+
+    #[test]
+    fn single_labelled_rank_keeps_the_wrappers_stdin() {
+        let mut rig = Rig::new();
+        rig.write_rank("", READ_ONE_LINE);
+        rig.feed_stdin("hello\n");
+        let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
+        rig.spawn(&wrapper, &[]);
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        assert_eq!(rig.read("line"), "hello\n");
+    }
+
+    /// Signals a rank without a handler ends on, with the wrapper status it yields.
+    const HANDLERLESS_ENDS: [(&str, i32); 2] = [("INT", 130), ("QUIT", 131)];
+
+    #[test]
+    fn single_labelled_rank_ends_on_a_forwarded_int_or_quit() {
+        for (signal, status) in HANDLERLESS_ENDS {
+            let mut rig = Rig::new();
+            rig.write_bare_rank();
+            rig.context = format!("single labelled rank, {signal}");
+            let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, true, false);
+            rig.spawn(&wrapper, &[]);
+            rig.wait_for("ready.0");
+            rig.assert_int_and_quit_not_ignored(0);
+            rig.signal(rig.pid(), signal);
+            assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
+        }
+    }
+
+    #[test]
+    fn multi_rank_wrappers_end_handlerless_ranks_on_a_forwarded_int_or_quit() {
+        let wrappers: [(&str, WrapperBuilder); 3] = [
+            (
+                "0",
+                Box::new(|path| build_multi_task_wrapper(path, 2, None)),
+            ),
+            (
+                "1",
+                Box::new(|path| build_multi_task_wrapper(path, 2, None)),
+            ),
+            (
+                "0",
+                Box::new(|path| {
+                    let envs = [HashMap::new(), HashMap::new()];
+                    build_multi_task_pmix_wrapper(path, 2, &envs, None).expect("pmix wrapper")
+                }),
+            ),
+        ];
+        for (index, (label, build)) in wrappers.iter().enumerate() {
+            for (signal, status) in HANDLERLESS_ENDS {
+                let mut rig = Rig::new();
+                rig.write_bare_rank();
+                rig.context = format!("multi-rank wrapper #{index}, {signal}, label={label}");
+                rig.spawn(&build(&rig.rank_path()), &[("SPUR_LABEL", label)]);
+                rig.wait_for("ready.0");
+                rig.wait_for("ready.1");
+                rig.assert_int_and_quit_not_ignored(0);
+                rig.assert_int_and_quit_not_ignored(1);
+                rig.signal(rig.pid(), signal);
+                assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
+            }
+        }
+    }
+
+    /// A wrapper that believes it is PID 1 must keep running and forward,
+    /// since an exec'd program would be PID 1 and drop unhandled signals.
+    fn assert_init_wrapper_forwards(build: impl Fn(&Rig) -> (String, Vec<(&'static str, String)>)) {
+        let mut rig = Rig::new();
+        rig.pose_as_init();
+        rig.put("code.0", "5");
+        let (wrapper, env) = build(&rig);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        rig.spawn(&wrapper, &env);
+        rig.wait_for("ready.0");
+        assert_ne!(rig.rank_pid(0), rig.pid(), "the wrapper must not exec");
+
+        rig.signal(rig.pid(), "TERM");
+        rig.wait_for_lines("got.0", 1);
+        rig.release();
+
+        assert_eq!(rig.wait_exit(), 5, "{}", rig.diagnostics());
+        assert_eq!(rig.read("got.0"), "TERM\n");
+        rig.assert_sent_once("TERM", &[0]);
+    }
+
+    #[test]
+    fn single_rank_as_init_forwards() {
+        for mpi in [false, true] {
+            assert_init_wrapper_forwards(|rig| {
+                (
+                    build_single_task_wrapper(&rig.rank_path(), 0, None, false, mpi),
+                    Vec::new(),
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn mpirun_driver_as_init_forwards() {
+        assert_init_wrapper_forwards(|rig| {
+            (
+                build_mpi_mpirun_wrapper("true", 2, true),
+                vec![("SPUR_MPIRUN", mpirun_standin(rig))],
+            )
+        });
+    }
+
+    #[test]
+    fn single_rank_as_init_keeps_stdin_and_default_int_quit() {
+        let mut rig = Rig::new();
+        rig.pose_as_init();
+        rig.write_rank("", READ_ONE_LINE);
+        rig.feed_stdin("hello\n");
+        let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, false, false);
+        rig.spawn(&wrapper, &[]);
+        assert_eq!(rig.wait_exit(), 0, "{}", rig.diagnostics());
+        assert_eq!(rig.read("line"), "hello\n");
+
+        for (signal, status) in HANDLERLESS_ENDS {
+            let mut rig = Rig::new();
+            rig.pose_as_init();
+            rig.write_bare_rank();
+            rig.context = format!("single rank as init, {signal}");
+            let wrapper = build_single_task_wrapper(&rig.rank_path(), 0, None, false, false);
+            rig.spawn(&wrapper, &[]);
+            rig.wait_for("ready.0");
+            rig.assert_int_and_quit_not_ignored(0);
+            rig.signal(rig.pid(), signal);
+            assert_eq!(rig.wait_exit(), status, "{}", rig.diagnostics());
+        }
     }
 }

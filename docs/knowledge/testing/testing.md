@@ -88,6 +88,14 @@ deterministic and independent.
 - **Rootful agents**: cgroup, k0s, and WireGuard tests need spurd as root
   (`agent_as_root=True` wraps it in sudo). Call `root_agent_preflight()` first
   so missing sudo skips instead of failing.
+- **Running a module as user and as root**: the `cluster` and
+  `accounting_cluster` fixtures read the `agent_as_root` fixture (default
+  `False`). A module overrides it with `params=[False, True]` to run each of its
+  tests twice, ids `user-spurd` and `root-spurd`, as `test_preemption_grace.py`
+  does. A rootful `spurd` runs batch scripts and `srun` steps behind namespace
+  launchers (`unshare`, `nsenter`), which only the root variants exercise;
+  `_assert_agent_runs_as_root` fails the run if `spurd` is not root, so a root
+  variant cannot pass without them.
 - **Container images**: `build_container_image()` needs `mksquashfs` on the
   runner; `build_imported_container_image()` goes through the real
   `spur image import` path. Both skip when prerequisites are missing.
