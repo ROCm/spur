@@ -623,8 +623,8 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        is shorter than the limit it has, so a changed cap reaches jobs already
        submitted. Applies only to a limit a ``MaxWall`` supplied at submit or a
        job with no limit; a ``-t`` or ``scontrol update`` limit is left alone, and
-       a limit is never lengthened. A pending job is also kept under its
-       partition's ``MaxTime``; a running job is not. Off by default because it
+       a limit is never lengthened. A job still waiting for nodes is also kept
+       under its partition's ``MaxTime``; a running job is not. Off by default because it
        can end a running job at once. See :ref:`reapply-max-wall`.
    * - ``enforce_part_limits``
      - string
