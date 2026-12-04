@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use spur_core::accounting::{MAX_JOB_HISTORY_FETCH, MAX_JOB_HISTORY_ROWS};
 use spur_proto::proto::GetJobHistoryRequest;
@@ -27,11 +28,11 @@ pub struct SacctArgs {
     #[arg(short = 'A', long)]
     pub account: Option<String>,
 
-    /// Start time filter (e.g., "2024-01-01", "now-7days")
+    /// Window start: show jobs still running or ended at or after it (e.g., "2024-01-01", "now-7days")
     #[arg(short = 'S', long)]
     pub starttime: Option<String>,
 
-    /// End time filter
+    /// Window end: show jobs submitted before it
     #[arg(short = 'E', long)]
     pub endtime: Option<String>,
 
@@ -383,17 +384,31 @@ fn history_request(
         .map(crate::squeue::parse_states_arg)
         .transpose()?
         .unwrap_or_default();
-    let time_arg =
-        |t: &Option<String>| t.as_deref().and_then(parse_time_arg).map(datetime_to_proto);
+    let window_start = args.starttime.as_deref().and_then(parse_time_arg);
+    let window_end = args.endtime.as_deref().and_then(parse_time_arg);
+    ensure_window_in_order(window_start, window_end)?;
     Ok(GetJobHistoryRequest {
         user: args.user.clone().unwrap_or_default(),
         account: args.account.clone().unwrap_or_default(),
-        start_after: time_arg(&args.starttime),
-        start_before: time_arg(&args.endtime),
+        start_after: window_start.map(datetime_to_proto),
+        start_before: window_end.map(datetime_to_proto),
         states: states.into_iter().map(|state| state as i32).collect(),
         job_ids,
         limit: page.fetch,
     })
+}
+
+/// The controller refuses a backwards window too; failing here keeps Slurm's wording.
+fn ensure_window_in_order(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> Result<()> {
+    let Some((start, end)) = start.zip(end).filter(|(start, end)| start > end) else {
+        return Ok(());
+    };
+    const SLURM_TIME: &str = "%Y-%m-%dT%H:%M:%S";
+    anyhow::bail!(
+        "sacct: Start time ({}) requested is after end time ({}).",
+        start.format(SLURM_TIME),
+        end.format(SLURM_TIME)
+    )
 }
 
 fn take_visible<T>(mut rows: Vec<T>, show: u32) -> (Vec<T>, bool) {
@@ -1122,6 +1137,24 @@ mod tests {
         assert_eq!(req.states.len(), 2);
         assert!(req.start_after.is_some());
         assert!(req.start_before.is_none());
+    }
+
+    #[test]
+    fn a_window_that_ends_before_it_starts_is_an_error() {
+        let err = job_history_request(&parse(&["-S", "2026-07-25", "-E", "2026-07-01"]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "sacct: Start time (2026-07-25T00:00:00) requested is after end time (2026-07-01T00:00:00)."
+        );
+    }
+
+    #[test]
+    fn a_window_may_start_and_end_at_the_same_instant() {
+        let req = request(&parse(&["-S", "2026-07-25", "-E", "2026-07-25"]));
+        assert_eq!(req.start_after, Some(utc_midnight(2026, 7, 25)));
+        assert_eq!(req.start_before, req.start_after);
     }
 
     #[test]

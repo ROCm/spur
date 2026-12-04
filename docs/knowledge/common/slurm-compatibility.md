@@ -20,6 +20,13 @@ not here.
 - `sacct -a`/`--allusers` is accepted. The default already shows every job the
   caller may read, so `-a` only matters against `-u`; the last of `-a`/`-u`
   wins, as in Slurm.
+- `sacct -S`/`-E` select jobs active at any point in the window
+  (`push_active_in_window`), as in Slurm. `-S` later than `-E` is an error, as
+  in Slurm, because the overlap rule would return the jobs spanning the gap:
+  `ensure_window_in_order` words it for `sacct`, and the controller's
+  `history_window` refuses it for every other client. A client that clips rows
+  to the window must check `selected_by_overlap` on the response, which a
+  controller that still selects by start time leaves unset.
 - `sacct --format` fails on a name Slurm does not know either
   (`parse_named_format_strict`), but a Slurm field Spur lacks
   (`SLURM_ONLY_FORMAT_FIELDS`) prints `N/A`, so Slurm scripts keep their column
