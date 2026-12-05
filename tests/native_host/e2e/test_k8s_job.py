@@ -98,6 +98,11 @@ EXIT_TAIL = 'echo "SCRIPT_DONE"\n'
 # --- helpers ----------------------------------------------------------------
 
 
+MIB = 1024 * 1024
+WORKER_OVERHEAD_BYTES = 512 * MIB
+KUBELET_EVICTION_MARGIN_BYTES = 100 * MIB
+
+
 def _submit(c, name, *, nodelist, tail=HOLD_TAIL, script=True, **kwargs) -> int:
     """Submit a cluster job pinned to *nodelist*. With *script* its first lines are
     :data:`PROBE_HEAD`, then *tail*; with ``script=False`` it holds the cluster up."""
@@ -984,9 +989,15 @@ class TestClusterResourceLimits:
             assert allocatable_cpu == cpus, (
                 f"expected Allocatable cpu of {worker} to equal the {cpus} CPUs of the slice, got {allocatable_cpu}"
             )
-            assert memory * 0.95 <= allocatable_memory <= memory, (
-                f"expected Allocatable memory of {worker} within 5% below the slice's memory.max ({memory}), "
-                f"got {allocatable_memory}"
+            expected = memory - WORKER_OVERHEAD_BYTES - KUBELET_EVICTION_MARGIN_BYTES
+            assert abs(allocatable_memory - expected) <= 16 * MIB, (
+                f"expected Allocatable memory of {worker} to be the slice's memory.max ({memory}) less the "
+                f"worker's overhead reserve and the eviction margin ({expected}), got {allocatable_memory}"
+            )
+            pods_cap = c.nodes[worker_index].exec_allow_fail(
+                f"cat {slice_dir}/kubepods*/memory.max 2>&1").split()
+            assert pods_cap and pods_cap[0].isdigit() and int(pods_cap[0]) < memory, (
+                f"expected the pods' memory.max on {worker} to be below the slice's ({memory}), got {pods_cap}"
             )
             # A CPU limit shows only on a node with CPUs set aside; a job that gets every CPU has none to see.
             if cpus < online:
@@ -1000,7 +1011,8 @@ class TestClusterResourceLimits:
         count = min(2, len(c.nodes))
         nodes = c.node_names[:count]
         indices = list(range(count))
-        job = c.k8s_job_submit("slice-tear", nodelist=nodes, control_plane=1 if count == 2 else None)
+        job = c.k8s_job_submit("slice-tear", nodes=count, nodelist=nodes,
+                               control_plane=1 if count == 2 else None)
         c.wait_k8s_job_phase(job, "ready", timeout=BRING_UP_SECS)
         code, size, err, path = _fetch_served_kubeconfig(c, str(job), "slice-tear", "root")
         try:
