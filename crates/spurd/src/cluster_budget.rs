@@ -236,7 +236,8 @@ fn system_reserved(
         });
     }
     let memory = host_mem - allocated + overhead;
-    reserved.push(format!("memory={}Ki", memory / 1024));
+    // Rounded up: the pods' cap must never exceed `allocated - overhead`.
+    reserved.push(format!("memory={}Ki", (memory + 1023) / 1024));
     Ok(reserved)
 }
 
@@ -572,6 +573,26 @@ mod tests {
         let pods_cap_kib = 8131960 - 4461944;
         assert_eq!(pods_cap_kib, 3584 * 1024);
         assert_eq!(pods_cap_kib - 100 * 1024, 3484 * 1024, "Allocatable");
+    }
+
+    #[test]
+    fn the_reserve_rounds_so_the_pods_cap_never_exceeds_the_intent() {
+        let allocated = 4096 * 1024 * 1024 + 1;
+        let args = kubelet_extra_args(
+            ClusterRole::Worker,
+            7,
+            &budget(None, None, Some(allocated)),
+            &host(4),
+        )
+        .unwrap();
+        let reserved_kib: u64 = args
+            .last()
+            .and_then(|a| a.strip_prefix("--system-reserved=memory="))
+            .and_then(|a| a.strip_suffix("Ki"))
+            .and_then(|a| a.parse().ok())
+            .unwrap();
+        let cap = 8 * GIB - reserved_kib * 1024;
+        assert!(cap <= allocated - WORKER_OVERHEAD_RESERVE_BYTES as u64);
     }
 
     #[test]

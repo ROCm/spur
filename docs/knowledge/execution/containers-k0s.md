@@ -458,22 +458,30 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   job's cluster counts, as it already clears and fences that job. `KillMode=process` leaves shims
   and pods behind until the reset kills them, and the slice stop then removes their cgroups, so
   the order matters. The slice is stopped by name whether or not its file exists, since a slice
-  stays active when its file is removed under it. A failed reset keeps the slice for the retry. A
+  stays active when its file is removed under it. A failed reset keeps the slice and the owner for the retry. A
   slice that will not stop is logged and its file kept, and the stop still succeeds, so the node
   returns to the pool.
 - The slice's cgroup is the truth for "the cluster is gone from this node"
-  (`settle_job_slice`): `systemctl stop` of a slice leaves processes in sub-cgroups of a
-  `KillMode=process` unit running. After the reset step, whatever it did, `SliceHost::empty`
-  writes `1` to the job's `cgroup.kill` (path from the job id alone) and waits, bounded, for
-  `cgroup.events` `populated 0` (it covers the subtree). A stop reports success and releases the
-  owner only when the slice is empty or has no cgroup; otherwise it fails and the next stop
-  retries. A failed reset with the data directory also gone still succeeds once the slice is
-  empty: the node holds nothing of the cluster any more. Data left keeps it a failed stop.
+  (`settle_job_slice`, also for a zero-id stop of a recorded job): `systemctl stop` of a slice
+  leaves processes in sub-cgroups of a `KillMode=process` unit running. After the reset step,
+  whatever it did, `SliceHost::empty` writes `1` to the job's `cgroup.kill` (path from the job id
+  alone; needs Linux 5.14) and waits, bounded, for `cgroup.events` `populated 0` (it covers the
+  subtree). A stop reports success and releases the owner only when the slice is empty or has no
+  cgroup; otherwise it fails and the next stop retries.
+- Killing is not a cleanup: mounts under `/run/k0s`, network namespaces and veths stay. So a slice
+  that held processes is followed by one more `k0s reset` in the same stop, which must succeed
+  before the owner is released. Until it does, the reset is owed: `SliceHost::owe_reset` leaves
+  `spurk8s_<job>.slice.reset-owed` beside the slice unit (under `/run`, so a reboot, which also
+  clears those mounts and namespaces, clears it), and `stop_job_with` treats it like leftover
+  cluster data when deciding to run the reset again. The sweep removes it with an orphan slice.
+  A failed reset on a slice that never held processes fails the stop as before; there is no
+  forgiveness for a reset that failed because the data directory is already gone.
 - `sweep_orphan_slices` runs at spurd start, after adoption: every `spurk8s_*.slice` of a job other
   than the recorded owner is emptied with the same kill, then stopped and its file removed, also
   while a k0s unit is present. It considers the unit files and the slice units systemd has loaded,
   so an active slice whose file is gone is found too. A slice that cannot be emptied is left for
-  the next sweep.
+  the next sweep (each such slice delays startup by the 15 s wait). A slice named by the tracked
+  unit is never swept.
 - Never write devices here: the device allow-list is not part of the slice.
 
 ### Pitfalls
