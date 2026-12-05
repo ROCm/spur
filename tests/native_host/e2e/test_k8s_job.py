@@ -810,9 +810,21 @@ def _top_level_kubepods(c, index: int) -> set[str]:
     return set(c.nodes[index].exec_allow_fail("ls -d /sys/fs/cgroup/kubepods* 2>/dev/null").split())
 
 
-def _pids(c, index: int, process: str) -> list[str]:
-    """PIDs of the processes named exactly *process* (``comm`` is cut at 15 characters)."""
-    return c.nodes[index].exec_allow_fail(f"pgrep -x {process}").split()
+def _k0s_pids(c, index: int, process: str) -> list[str]:
+    """PIDs of the processes named exactly *process* (``comm`` is cut at 15 characters) whose
+    command line refers to k0s's directories, so a kubelet or container shim of another runtime
+    on the host (Docker, a host kubelet) is not counted."""
+    script = (f"for p in $(pgrep -x {process}); do "
+              "if tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -e /run/k0s -e /var/lib/k0s; "
+              "then echo $p; fi; done")
+    return c.nodes[index].exec_allow_fail(script).split()
+
+
+def _slice_processes(c, index: int, job_id: int) -> list[str]:
+    """``<pid> <name>`` of every process whose cgroup is under the job's slice."""
+    script = (f"for f in $(grep -ls 'spurk8s_{job_id}.slice' /proc/[0-9]*/cgroup); do "
+              "p=${f#/proc/}; p=${p%/cgroup}; echo \"$p $(cat /proc/$p/comm 2>/dev/null)\"; done")
+    return [line.strip() for line in c.nodes[index].exec_allow_fail(script).splitlines() if line.strip()]
 
 
 def _cgroup_of_pid(c, index: int, pid: str) -> str:
@@ -927,8 +939,8 @@ def _assert_worker_inside_slice(c, index: int, job_id: int) -> None:
     wait_until(lambda: _pod_cgroups(c, index, job_id), timeout_s=120, interval_s=3,
                desc=f"a pod cgroup under {_slice_dir(job_id)}/kubepods* on {node}", tolerate=(Exception,))
     for process in ("kubelet", "containerd-shim"):
-        pids = _pids(c, index, process)
-        assert pids, f"expected a {process} process on {node}"
+        pids = _k0s_pids(c, index, process)
+        assert pids, f"expected a k0s {process} process on {node}"
         for pid in pids:
             cgroup = _cgroup_of_pid(c, index, pid)
             assert cgroup.startswith(prefix), (
@@ -938,9 +950,11 @@ def _assert_worker_inside_slice(c, index: int, job_id: int) -> None:
 
 def _container_residue(c, index: int, job_id: int) -> list[str]:
     """What a cluster job's teardown must have removed besides the k0s units and data
-    directory (see :meth:`k8s_node_leftovers`): its processes, mounts and slice."""
-    found = [f"{process} is running" for process in ("containerd-shim", "kubelet") if _pids(c, index, process)]
-    mounts = c.nodes[index].exec_allow_fail("grep -E ' (/var/lib/k0s|/var/lib/kubelet)(/| )' /proc/mounts")
+    directory (see :meth:`k8s_node_leftovers`): its processes, mounts and slice. Processes are
+    those whose cgroup is under the job's slice, so containers of other software on the host
+    are not counted."""
+    found = [f"process {line} is still in the slice" for line in _slice_processes(c, index, job_id)]
+    mounts = c.nodes[index].exec_allow_fail("grep -E ' (/var/lib/k0s|/run/k0s)(/| )' /proc/mounts")
     found += [f"mount {line}" for line in mounts.splitlines() if line.strip()]
     found += [f"slice {path}" for path in c.k8s_job_slices(index, job_id)]
     return found
@@ -1024,7 +1038,8 @@ class TestClusterResourceLimits:
             _drop(c, path)
         for index in indices:
             assert c.k8s_job_slices(index, job), f"expected the job's slice on {c.node_names[index]} while it runs"
-        assert any(_pids(c, index, "containerd-shim") for index in indices), (
+        assert any(line.endswith("containerd-shim") for index in indices
+                   for line in _slice_processes(c, index, job)), (
             f"expected containers running on {nodes} before the cancel"
         )
 
