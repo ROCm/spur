@@ -659,7 +659,11 @@ agent kills whatever is left in the job's slice and resets again, and the node
 returns only after a reset has succeeded. The debt is the file
 ``/run/systemd/system/spurk8s_<job id>.slice.reset-owed``; no new cluster starts
 on the node while it exists. If the k0s binary is gone, run ``k0s reset`` by hand
-and remove that file. Killing the slice's processes needs Linux 5.14 or later.
+and remove that file; the same applies when the reset keeps failing. ``spurd``
+retries a debt that no job record names once at each start, and a start is
+refused (and retried by the controller) until it has run. After removing the
+file by hand, restart ``spurd`` if the node still reports that it belongs to a
+cluster job. Killing the slice's processes needs Linux 5.14 or later.
 ``spurd`` removes the slices of
 jobs that no longer exist when it starts. The job's k0s unit refuses to start
 when that file is gone, which is what happens after a reboot, so a node never

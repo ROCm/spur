@@ -483,8 +483,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   reset keeps the owner while the marker exists (the controller sends one when a job cluster
   degrades at provisioning; its teardown later resets). Startup adoption keeps the recorded owner
   while its marker exists, and `admit_start` and a legacy start refuse while another job's marker
-  exists (`refuse_while_reset_owed`). A marker whose job has no owner record and no k0s unit is
-  reset once in the background at spurd start. A node whose start was never committed has no
+  exists (`refuse_while_reset_owed`); a marker is the starting job's own only when that job is the
+  recorded owner, so with no owner every start is refused as retryable (`JobNotRecorded`). A
+  marker whose job has no owner record and no k0s unit is reset once in the background at spurd
+  start; the decision and the `ownerless_reset` flag are taken under the fence, and
+  `refuse_while_reset_owed` and `commit_start` refuse while it is set, so a start cannot land
+  during the reset, which itself runs without the fence. A node whose start was never committed has no
   marker, so it is freed without a reset. The legacy cluster never has a marker.
 - `sweep_orphan_slices` runs at spurd start, after adoption: every `spurk8s_*.slice` of a job other
   than the recorded owner is emptied with the same kill, then stopped and its file removed, also

@@ -736,8 +736,16 @@ impl std::fmt::Display for JobRefused {
 
 impl std::error::Error for JobRefused {}
 
+fn reset_pending() -> JobNotRecorded {
+    JobNotRecorded(format!(
+        "node {}: a reset of an earlier cluster is still running or owed on this node; retry",
+        kubernetes_node_name()
+    ))
+}
+
 /// A start that must wait: this agent has no record of the job on this node, the source of its
-/// limits. Retryable, never answered by starting the cluster unconfined.
+/// limits, or a reset of an earlier cluster is still owed or running here. Retryable, never
+/// answered by starting the cluster unconfined.
 #[derive(Debug)]
 pub struct JobNotRecorded(String);
 
@@ -1835,6 +1843,8 @@ pub struct K0sAgent {
     /// Held across a stop's fence write and a start's final check plus unit start, so the two
     /// cannot interleave. Never held across a download or `k0s reset`.
     fence: Mutex<()>,
+    /// Set, under the fence, while spurd runs the reset of a cluster nobody will stop.
+    ownerless_reset: std::sync::atomic::AtomicBool,
     /// The one job cluster start in flight on this agent.
     start_slot: std::sync::Mutex<Option<InFlightStart>>,
     /// Test double: `Some(presence)` answers the live-unit probe, `host_guard` makes `start` and
@@ -1963,6 +1973,7 @@ impl K0sAgent {
             kubeconfig_root: PathBuf::from(spur_core::k8s_job::K8S_JOB_RUN_DIR),
             k0s_data_dir: PathBuf::from(spur_core::k0s::K0S_DATA_DIR),
             fence: Mutex::new(()),
+            ownerless_reset: std::sync::atomic::AtomicBool::new(false),
             start_slot: std::sync::Mutex::new(None),
             #[cfg(test)]
             host_double: None,
@@ -2336,10 +2347,10 @@ impl K0sAgent {
         let _fence = self.fence.lock().await;
         match self.jobs().owner() {
             Ok(Some(job)) => Err(owned_by_other_refusal(job).into()),
-            Ok(None) => self.refuse_while_reset_owed(None).await,
+            Ok(None) => self.refuse_while_reset_owed(None, None).await,
             Err(e) => {
                 warn!(error = %e, "starting the legacy cluster: the cluster job record is unreadable");
-                Ok(())
+                self.refuse_while_reset_owed(None, None).await
             }
         }
     }
@@ -2722,22 +2733,39 @@ impl K0sAgent {
         if let Some(refusal) = start_refusal(job, stopped, recorded, running) {
             return Err(refusal.into());
         }
-        self.refuse_while_reset_owed(Some(job)).await?;
+        self.refuse_while_reset_owed(Some(job), recorded).await?;
         if recorded.is_none() {
             self.refuse_leftover_cluster_data().await?;
         }
         jobs.set_owner(job).context("record the cluster job")
     }
 
-    /// A node that started a job's k0s owes a reset until one succeeds; another cluster would
-    /// start on top of its mounts and network namespaces. `own` is the job being started.
-    async fn refuse_while_reset_owed(&self, own: Option<u32>) -> anyhow::Result<()> {
+    /// A node that started a job's k0s owes a reset until one succeeds; a cluster started now
+    /// would sit on its mounts and network namespaces. A marker is the starting job's own only
+    /// when that job is the recorded owner; with no owner nothing may start, the marker's own
+    /// job included, until the reset has run. Caller holds the fence.
+    async fn refuse_while_reset_owed(
+        &self,
+        job: Option<u32>,
+        recorded: Option<u32>,
+    ) -> anyhow::Result<()> {
+        if self
+            .ownerless_reset
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(reset_pending().into());
+        }
+        let own = job.filter(|job| Some(*job) == recorded);
         let owed = self.slice_host.owed_jobs().await;
         let Some(other) = owed.into_iter().find(|job| Some(*job) != own) else {
             return Ok(());
         };
+        if recorded.is_none() {
+            return Err(reset_pending().into());
+        }
         Err(JobRefused(format!(
-            "node {node}: a reset is still owed for cluster job {other}; on this node, as root,              run `{k0s} reset` and remove {marker} before starting a cluster",
+            "node {node}: a reset is still owed for cluster job {other}; on this node, as root, \
+             run `{k0s} reset` and remove {marker} before starting a cluster",
             node = kubernetes_node_name(),
             k0s = self.k0s_binary.display(),
             marker = self.slice_host.reset_owed_path(other).display()
@@ -2793,6 +2821,12 @@ impl K0sAgent {
             // before it writes anything (`admit_start`).
             discard_files(written).await;
             return Err(stopped_refusal(job).into());
+        }
+        if self
+            .ownerless_reset
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(reset_pending().into());
         }
         let recorded = jobs.owner().context("read the cluster job record")?;
         let presence = self.component_presence(recorded).await;
@@ -3012,7 +3046,7 @@ impl K0sAgent {
     /// A marker whose job has no owner record and no k0s unit is a reset nobody will ask for:
     /// the retried stop finds no job. Kill what is left, reset once, and only then forget it.
     pub async fn reset_ownerless_markers(&self) {
-        if !self.enabled {
+        if !self.enabled || self.slice_host.owed_jobs().await.is_empty() {
             return;
         }
         let presence = self.live_unit_presence().await;
@@ -3020,29 +3054,48 @@ impl K0sAgent {
             .await;
     }
 
+    /// The decision and the in-flight flag are taken under the fence a start's admission and commit
+    /// share, so no start lands between them; the fence is not held over the reset itself. A live
+    /// unit (`presence`) is the only guard against resetting a running cluster.
     async fn reset_ownerless_markers_with<F, Fut>(&self, presence: UnitPresence, reset: F)
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        let recorded = match self.jobs().owner() {
-            Ok(recorded) => recorded,
-            Err(e) => {
-                warn!(error = %e, "not resetting an owed cluster job: the cluster job record is unreadable");
+        let owed = {
+            let _fence = self.fence.lock().await;
+            let recorded = match self.jobs().owner() {
+                Ok(recorded) => recorded,
+                Err(e) => {
+                    warn!(error = %e, "not resetting an owed cluster job: the cluster job record is unreadable");
+                    return;
+                }
+            };
+            let owed: Vec<u32> = self
+                .slice_host
+                .owed_jobs()
+                .await
+                .into_iter()
+                .filter(|job| Some(*job) != recorded)
+                .collect();
+            if owed.is_empty() || presence != UnitPresence::None {
                 return;
             }
+            self.ownerless_reset
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            owed
         };
-        let owed: Vec<u32> = self
-            .slice_host
-            .owed_jobs()
-            .await
-            .into_iter()
-            .filter(|job| Some(*job) != recorded)
-            .collect();
-        if owed.is_empty() || presence != UnitPresence::None {
-            return;
-        }
-        for job in &owed {
+        self.run_ownerless_reset(&owed, reset).await;
+        self.ownerless_reset
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn run_ownerless_reset<F, Fut>(&self, owed: &[u32], reset: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        for job in owed {
             if let Err(e) = self.slice_host.empty(*job).await {
                 warn!(job, error = %e, "the owed cluster job's slice still holds processes; keeping its reset owed");
                 return;
@@ -3054,8 +3107,8 @@ impl K0sAgent {
             return;
         }
         for job in owed {
-            self.slice_host.remove(job).await;
-            self.slice_host.clear_reset_owed(job).await;
+            self.slice_host.remove(*job).await;
+            self.slice_host.clear_reset_owed(*job).await;
         }
     }
 
@@ -7528,14 +7581,61 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
         let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(9).await.unwrap();
         agent.slice_host.owe_reset(7).await.unwrap();
 
-        let job = agent.admit_start(8).await.unwrap_err();
+        let job = agent.admit_start(9).await.unwrap_err();
         assert!(was_refused(&job), "{job:#}");
         assert!(job.to_string().contains("job 7"), "{job:#}");
+        assert!(!job.to_string().contains("  "), "{job}");
+    }
+
+    fn must_wait(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<JobNotRecorded>().is_some()
+    }
+
+    #[tokio::test]
+    async fn a_start_of_the_marked_job_is_refused_when_no_owner_is_recorded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.slice_host.owe_reset(7).await.unwrap();
+
+        let own = agent.admit_start(7).await.unwrap_err();
+        assert!(must_wait(&own), "retryable: {own:#}");
+        let other = agent.admit_start(8).await.unwrap_err();
+        assert!(must_wait(&other), "{other:#}");
         let legacy = agent.refuse_legacy_start_over_job().await.unwrap_err();
-        assert!(was_refused(&legacy), "{legacy:#}");
-        agent.admit_start(7).await.unwrap();
+        assert!(must_wait(&legacy), "{legacy:#}");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_start_cannot_interleave_with_the_ownerless_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(9).await.unwrap();
+        agent.slice_host.owe_reset(3).await.unwrap();
+        let seen = AtomicBool::new(false);
+
+        agent
+            .reset_ownerless_markers_with(UnitPresence::None, || async {
+                let own = agent.admit_start(9).await.unwrap_err();
+                assert!(must_wait(&own), "{own:#}");
+                let committed = agent
+                    .commit_start(9, &[], || async { Ok(()) })
+                    .await
+                    .unwrap_err();
+                assert!(must_wait(&committed), "{committed:#}");
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+
+        assert!(seen.load(Ordering::SeqCst));
+        assert!(!owed_marker(dir.path(), 3).exists());
+        agent.admit_start(9).await.unwrap();
     }
 
     #[tokio::test]
