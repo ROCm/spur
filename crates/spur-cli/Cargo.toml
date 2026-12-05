@@ -33,6 +33,7 @@ shlex = { workspace = true }
 [dev-dependencies]
 flate2 = { workspace = true }
 serial_test = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 zstd = { workspace = true }
 

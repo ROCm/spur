@@ -23,6 +23,15 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
 - Default-deny root applies only when `spurd` itself runs as root. It must run
   before anything spawns: the uid comes from the wire, and the privilege drop
   treats uid 0 as "nothing to drop". `RunCommand` steps pass the same gate.
+- A Kubernetes cluster job (`JobSpec.k8s`) is re-checked in `process_assignment_inner`
+  before its placement is charged (`cluster_job_start_refusal`): `k8s_start_grant`
+  decides from the sources the controller can re-read for the owner. An owner none of
+  them permits has the job held with the reason and cancelled by the system; a source
+  that cannot be read yet (accounting cache cold, group lookup failed) backs the job
+  off and never cancels it. A node without `CAP_K8S_JOB_CLUSTER` (too old, or `spurd` not
+  running as root) defers the job the same way (`defer_job_without_spending_requeues`): the
+  job stays pending with the reason naming the nodes and never spends `max_batch_requeue`,
+  so it starts by itself once the agents are fixed.
 
 ## 2. Agent-side launch
 
@@ -70,6 +79,17 @@ Every production launch runs under `spurstepd`. The agent writes the
   agent sends `Start`, which it does on the controller's `StartJob` RPC. The
   controller sends `StartJob` only after committing the job Running, so an
   `srun` on the script's first line cannot race the job's bookkeeping.
+- A Kubernetes cluster job's script is not released at dispatch: `process_assignment_inner`
+  skips `start_job_on_nodes` for `JobSpec.k8s`, so the job is `Running` while the supervisor
+  holds the script, and the lifecycle loop (`k8s_job_lifecycle`) sends `StartJob` once the
+  cluster is up. The launch carries `start_gate_timeout_secs` (provisioning timeout plus
+  `START_GATE_SLACK_SECS`, so the controller's timeout fires first) and `apply_k8s_job_env`
+  sets `KUBECONFIG`, `SPUR_K8S_NAME`, `SPUR_K8S_API` on the dispatched copy of the spec only.
+  Every job that dispatches a script holds it, `salloc --k8s` included (its script is
+  `sleep infinity`, dispatched like a batch script). Only a standalone `srun` allocation on
+  native nodes (`srun_job` with `srun_step_dispatch`) has no dispatched script and holds nothing.
+  The time the cluster takes to come up counts against the job's time limit, which runs from
+  `start_time`.
 
 ## 4. Workload launch
 
@@ -193,7 +213,9 @@ carries it as `script_placement` (empty from older controllers).
 2. Otherwise `JobSpec.script_placement`, else `[controller] script_placement`
    (default `auto`). `auto` is a text scan: `BatchHost` when the script itself
    calls `srun`, `mpirun`, or `mpiexec`. srun and salloc jobs always use the
-   scan, as do SpurJobs, whose missing script scans as `AllNodes`.
+   scan, as do SpurJobs, whose missing script scans as `AllNodes`. A cluster job
+   (`JobSpec.k8s`) with no requested placement and a configured default of `auto`
+   resolves to `BatchHost` (`requested_placement`), so its script runs once.
 
 On `BatchHost`, every node but the one at `task_offset` 0 runs
 `batch_companion_hold_script` with stdio on `/dev/null`, holding its slice for

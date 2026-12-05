@@ -27,6 +27,27 @@ Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`.
   without a GPU request are rejected client-side.
 - Env-backed flags must go through the `env_defaults.rs` `apply_*` helpers so
   `was_cli_set()` keeps CLI values winning.
+- The `--k8s*` flags (`k8s_job_opts.rs`, shared by sbatch and salloc) are validated once by
+  `K8sJobArgs::resolve` before any RPC, and `K8sJobArgs::spec` fails rather than submit
+  unresolved flags as an ordinary job. A controller that predates cluster jobs would run
+  `--k8s` as an ordinary job, so `require_k8s_job_capability` must run before the submit RPC
+  and before `spur k8s status|kubeconfig` addresses a job's cluster (an old controller ignores
+  the job fields and answers for the `spur k8s up` cluster).
+  A bare `status`/`kubeconfig` skips the check and makes no extra RPC.
+- `sbatch --k8s` picks its body in `choose_body_source` order: `--wrap`, then a script file,
+  then piped stdin, then, with no script on a terminal, the built-in `WAIT_SCRIPT`; empty
+  stdin also becomes the wait script. `#SBATCH --k8s*` directives are read only from a script
+  file, never from stdin. `--k8s` takes its value only as `--k8s=k0s` (`require_equals`) so that
+  `--k8s job.sh` does not swallow the script; the consequence is that `--k8s k0s` reads `k0s`
+  as the script.
+
+- `squeue` appends the cluster columns to its default and `--long` layouts only when a listed
+  job is a cluster job; explicit `-o`/`-O` and `--start` are never extended. The layout is
+  chosen after the fetch (`QueryPlan::fields_for`) from formats parsed before it, so format
+  errors still surface before any network I/O. The cluster specs are non-letter chars (every
+  letter is a Slurm specifier), so `-S` rejects them. `--k8s` calls
+  `resource_opts::require_k8s_job_capability` before `get_jobs`: an old controller drops
+  `k8s_only` and would list every job. A plain `squeue` makes no extra RPC.
 
 ## Environment variable precedence
 

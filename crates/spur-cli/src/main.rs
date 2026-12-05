@@ -17,6 +17,7 @@ mod interactive;
 mod job_id_arg;
 mod jobtime;
 mod k8s;
+mod k8s_job_opts;
 #[cfg(test)]
 mod mock_agent;
 #[cfg(test)]
@@ -332,7 +333,7 @@ fn write_usage<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
     )?;
     writeln!(
         w,
-        "  k8s         Manage the SPUR-provisioned k0s cluster (up/down/status/kubeconfig)"
+        "  k8s         Manage k0s clusters (up/down/status/kubeconfig; job: sbatch --k8s)"
     )?;
     writeln!(
         w,

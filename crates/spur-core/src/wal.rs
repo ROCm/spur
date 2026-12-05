@@ -481,6 +481,8 @@ pub enum WalOperation {
         role: K0sRole,
         mesh_ip: String,
         pod_cidr: String,
+        #[serde(default)]
+        cluster_job: Option<JobId>,
     },
     K0sSetPhase {
         phase: K0sPhase,
@@ -552,6 +554,27 @@ pub enum WalOperation {
         signal: i32,
         run_attempt: u32,
         at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// Upsert the Kubernetes cluster that belongs to a cluster job. Only a `Provisioning` set
+    /// creates a record, and a record in `Down` accepts only another `Down` set; every other set
+    /// is dropped. The name and node lists never change after creation, `reset_requested` never
+    /// changes once `Down`, and `script_released` never goes back to `false`. Replay is idempotent.
+    K8sJobClusterSet {
+        job_id: JobId,
+        name: String,
+        phase: K0sPhase,
+        #[serde(default)]
+        control_plane_nodes: Vec<String>,
+        #[serde(default)]
+        member_nodes: Vec<String>,
+        #[serde(default)]
+        reset_requested: bool,
+        #[serde(default)]
+        script_released: bool,
+    },
+    /// Drop a cluster job's Kubernetes cluster record; absent is not an error.
+    K8sJobClusterRemove {
+        job_id: JobId,
     },
 }
 
@@ -759,7 +782,9 @@ impl WalOperation {
             | Self::NodeK0sClear { .. }
             | Self::NodeK0sSetError { .. }
             | Self::K0sMemberNodesAdd { .. }
-            | Self::K0sMemberNodesRemove { .. } => None,
+            | Self::K0sMemberNodesRemove { .. }
+            | Self::K8sJobClusterSet { .. }
+            | Self::K8sJobClusterRemove { .. } => None,
         }
     }
 
@@ -811,7 +836,9 @@ impl WalOperation {
             | Self::NodeK0sClear { .. }
             | Self::NodeK0sSetError { .. }
             | Self::K0sMemberNodesAdd { .. }
-            | Self::K0sMemberNodesRemove { .. } => return,
+            | Self::K0sMemberNodesRemove { .. }
+            | Self::K8sJobClusterSet { .. }
+            | Self::K8sJobClusterRemove { .. } => return,
         };
         slot.get_or_insert(now);
     }
@@ -1702,6 +1729,7 @@ mod deregistration_wal_tests {
             role: K0sRole::Worker,
             mesh_ip: "10.44.0.2".into(),
             pod_cidr: "10.42.2.0/24".into(),
+            cluster_job: None,
         };
         let back: WalOperation =
             serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
@@ -1711,6 +1739,7 @@ mod deregistration_wal_tests {
                 role,
                 mesh_ip,
                 pod_cidr,
+                ..
             } => {
                 assert_eq!(name, "gpu-node-1");
                 assert_eq!(role, K0sRole::Worker);
