@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::job::JobId;
+
 /// k0s release SPUR installs/runs by default — pinned to a known-good version and bumped with each
 /// spur release. Override per node via `[cluster] k0s_version` (accepts a tag or "latest").
 pub const K0S_PINNED_VERSION: &str = "v1.36.2+k0s.0";
@@ -17,6 +19,10 @@ pub const K0S_DEFAULT_BINARY: &str = "/usr/local/bin/k0s";
 
 /// The GitHub repo k0s releases come from.
 pub const K0S_REPO: &str = "k0sproject/k0s";
+
+/// Where k0s keeps etcd, the CA and kubelet state unless started with `--data-dir`; spurd starts it
+/// without one.
+pub const K0S_DATA_DIR: &str = "/var/lib/k0s";
 
 /// k0s's manifest-deployer directory (under the default data-dir). Any manifest written to a
 /// `<stack>/` subdirectory here is applied + reconciled by the k0s controller automatically, so SPUR
@@ -371,7 +377,7 @@ pub enum K0sPhase {
 }
 
 /// Cluster-wide k0s state held in the replicated raft state machine.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct K0sClusterState {
     #[serde(default)]
     pub phase: K0sPhase,
@@ -409,5 +415,31 @@ impl K0sClusterState {
     /// Whether `name` is in scope for enrollment. An empty `member_nodes` means the whole inventory.
     pub fn is_member(&self, name: &str) -> bool {
         self.member_nodes.is_empty() || self.member_nodes.iter().any(|n| n == name)
+    }
+}
+
+/// The Kubernetes cluster that belongs to a cluster job, keyed by that job's id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct K8sJobCluster {
+    pub job_id: JobId,
+    pub name: String,
+    pub state: K0sClusterState,
+    /// The job's script has been released to run. Once set it stays set.
+    #[serde(default)]
+    pub script_released: bool,
+}
+
+impl K8sJobCluster {
+    /// Every node the cluster lists, as a member or as a control plane. The one definition of
+    /// "this node is spoken for", so the legacy cluster and its admin paths cannot disagree.
+    pub fn listed_nodes(&self) -> impl Iterator<Item = &String> {
+        self.state
+            .member_nodes
+            .iter()
+            .chain(&self.state.control_plane_nodes)
+    }
+
+    pub fn lists(&self, node: &str) -> bool {
+        self.listed_nodes().any(|n| n == node)
     }
 }

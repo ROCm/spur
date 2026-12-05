@@ -112,6 +112,14 @@ The per-mode outcomes are in `docs/admin-guide/configuration.rst`
   must resolve to `Role::Administrator`; an anonymous caller passes because
   `caller_is_privileged` returns true when there is no identity. This keeps
   no-auth deployments working and makes the check inert for anonymous callers.
+- **A job cluster's kubeconfig** (`ClusterKubeconfig` with `job_id`/`cluster_name`) is the
+  cluster's admin credential: the job's owner or an Administrator (an Operator who is not the
+  owner is denied), and never a scoped one. A caller who cannot see the job (`private_data`
+  `jobs`) gets the same `NotFound` as for a missing job, before any authorization, so existence
+  is not revealed. Without a verified identity the caller name is client-asserted, so it is
+  served only under `[cluster] allow_admin_kubeconfig`, as the legacy admin kubeconfig.
+  `ClusterStatus` for a job cluster follows job visibility (`caller_may_see_job`) and answers
+  `NotFound` to a hidden job. A bare request takes the legacy path unchanged.
 - **Operator bar** (`caller_is_operator()`): acting on other users' jobs
   (cancel, suspend, resume, priority override). Needs a verified identity whose
   role operates jobs; anonymous callers never pass.
@@ -122,7 +130,8 @@ The per-mode outcomes are in `docs/admin-guide/configuration.rst`
   client-supplied value, so `user = "root"` passes. This is a boundary only
   under `required`.
 - **Agent**: controller-only RPCs (launch, run, cancel, suspend, kubeconfig,
-  join token, start/stop cluster component, drain/delete k8s node, apply mesh)
+  join token, start/stop cluster component, install k8s kubeconfig, list/drain/delete
+  k8s node, apply mesh)
   require `Identity::is_controller()` (subject `CONTROLLER_SUBJECT`).
   A valid user credential authenticates but cannot drive them. An anonymous
   caller is not refused (`require_controller` returns ok with no identity).

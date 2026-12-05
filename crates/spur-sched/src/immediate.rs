@@ -364,6 +364,7 @@ impl<'a> PlacementProjection<'a> {
             node.alloc_resources
                 .devices
                 .clone_from(&original.alloc_resources.devices);
+            node.k0s_role = original.k0s_role;
         }
         self.usage.clone_from(self.original.partition_node_usage);
     }
@@ -371,6 +372,13 @@ impl<'a> PlacementProjection<'a> {
     pub fn release(&mut self, name: &str, allocation: &ResourceAllocations) {
         if let Some(&i) = self.indices.get(name) {
             self.nodes[i].release(allocation);
+        }
+    }
+
+    /// Treats a node as no longer claimed by k0s for this trial; `reset` restores the claim.
+    pub fn release_k0s_role(&mut self, name: &str) {
+        if let Some(&i) = self.indices.get(name) {
+            self.nodes[i].k0s_role = None;
         }
     }
 
@@ -403,6 +411,7 @@ pub fn placement_node(node: &Node) -> Node {
     copy.capabilities = node.capabilities.clone();
     copy.weight = node.weight;
     copy.k0s_role = node.k0s_role;
+    copy.k0s_cluster_job = node.k0s_cluster_job;
     copy.layout_error = node.layout_error.clone();
     copy.layout_enforce_error = node.layout_enforce_error.clone();
     copy.core_layout = node.core_layout.clone();

@@ -13,6 +13,7 @@ subtrees:
               - file: user-guide/interactive
               - file: user-guide/monitoring-jobs
               - file: user-guide/running-containers
+              - file: user-guide/kubernetes-clusters
               - file: user-guide/slurm-compatibility
       - file: admin-guide/index
         subtrees:

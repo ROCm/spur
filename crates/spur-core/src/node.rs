@@ -282,6 +282,11 @@ pub const CAP_PER_GPU_OPTIONS: &str = "per-gpu-options";
 /// Agent capability: the agent places a batch script by `LaunchJobRequest.script_placement`.
 pub const CAP_SCRIPT_PLACEMENT: &str = "script-placement";
 
+/// Capability of the agent (only as root) and of the controller: `cluster_job_id` on the cluster
+/// component requests, `InstallK8sKubeconfig`, `ListK8sNodes`, and
+/// `LaunchJobRequest.start_gate_timeout_secs`.
+pub const CAP_K8S_JOB_CLUSTER: &str = "k8s-job-cluster";
+
 /// Controller capability: `CreateReservationRequest.partition` is stored and
 /// applied. A controller without it would silently create an unbound
 /// reservation, so the CLI refuses a reservation partition instead.
@@ -418,6 +423,10 @@ pub struct Node {
     /// Why this node blocked convergence when the cluster went `degraded` (surfaced in status).
     #[serde(default)]
     pub k0s_last_error: Option<String>,
+    /// The cluster job whose Kubernetes cluster this node belongs to; `None` with a role set means
+    /// the legacy cluster.
+    #[serde(default)]
+    pub k0s_cluster_job: Option<crate::job::JobId>,
 
     /// The node's core layout, derived from its topology and `NodeConfig`.
     /// Never persisted.
@@ -501,6 +510,7 @@ impl Node {
             k0s_mesh_ip: None,
             k0s_pod_cidr: None,
             k0s_last_error: None,
+            k0s_cluster_job: None,
             core_layout: None,
             layout_error: None,
             spec_memory_mb: 0,

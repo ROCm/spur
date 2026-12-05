@@ -72,9 +72,15 @@ pub(crate) struct StepCapture {
     /// Number of `SubmitJob` calls the mock received, so a test can assert a
     /// client-side refusal never reached the controller.
     submit_job_calls: Arc<AtomicU32>,
+    /// The `JobSpec` of every `SubmitJob` the mock received.
+    submitted_specs: Arc<Mutex<Vec<proto::JobSpec>>>,
     /// When set, `ping` fails with this code instead of answering capabilities.
     ping_error: Arc<Mutex<Option<tonic::Code>>>,
     cancel_job_calls: Arc<AtomicU32>,
+    /// `(job_id, cluster_name)` of every `ClusterStatus` the mock received.
+    cluster_status_requests: Arc<Mutex<Vec<(u32, String)>>>,
+    /// `(job_id, cluster_name)` of every `ClusterKubeconfig` the mock received.
+    cluster_kubeconfig_requests: Arc<Mutex<Vec<(u32, String)>>>,
     /// `(job_id, exit_code, user)` for every `CompleteJob` the mock received.
     complete_job_calls: Arc<Mutex<Vec<(u32, i32, String)>>>,
     complete_job_error: Arc<Mutex<Option<tonic::Code>>>,
@@ -341,6 +347,10 @@ impl StepCapture {
         self.submit_job_calls.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn submitted_specs(&self) -> Vec<proto::JobSpec> {
+        self.submitted_specs.lock().unwrap().clone()
+    }
+
     /// Make `ping` fail, as an unreachable or overloaded controller would.
     pub(crate) fn set_ping_error(&self, code: tonic::Code) {
         *self.ping_error.lock().unwrap() = Some(code);
@@ -348,6 +358,14 @@ impl StepCapture {
 
     pub(crate) fn set_get_job_sequence(&self, seq: Vec<proto::JobInfo>) {
         *self.get_job_sequence.lock().unwrap() = seq;
+    }
+
+    pub(crate) fn cluster_status_requests(&self) -> Vec<(u32, String)> {
+        self.cluster_status_requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn cluster_kubeconfig_requests(&self) -> Vec<(u32, String)> {
+        self.cluster_kubeconfig_requests.lock().unwrap().clone()
     }
 
     pub(crate) fn cancel_job_calls(&self) -> u32 {
@@ -410,6 +428,32 @@ mock_controller_impl! {
                 capabilities: self.capture.ping_capabilities.lock().unwrap().clone(),
                 ..Default::default()
             }))
+        }
+
+        async fn cluster_status(
+            &self,
+            request: tonic::Request<proto::ClusterStatusRequest>,
+        ) -> Result<tonic::Response<proto::ClusterStatusResponse>, tonic::Status> {
+            let request = request.into_inner();
+            self.capture
+                .cluster_status_requests
+                .lock()
+                .unwrap()
+                .push((request.job_id, request.cluster_name));
+            Ok(tonic::Response::new(proto::ClusterStatusResponse::default()))
+        }
+
+        async fn cluster_kubeconfig(
+            &self,
+            request: tonic::Request<proto::ClusterKubeconfigRequest>,
+        ) -> Result<tonic::Response<proto::ClusterKubeconfigResponse>, tonic::Status> {
+            let request = request.into_inner();
+            self.capture
+                .cluster_kubeconfig_requests
+                .lock()
+                .unwrap()
+                .push((request.job_id, request.cluster_name));
+            Ok(tonic::Response::new(proto::ClusterKubeconfigResponse::default()))
         }
 
         async fn validate_block_file(
@@ -501,9 +545,12 @@ mock_controller_impl! {
 
         async fn submit_job(
             &self,
-            _request: tonic::Request<proto::SubmitJobRequest>,
+            request: tonic::Request<proto::SubmitJobRequest>,
         ) -> Result<tonic::Response<proto::SubmitJobResponse>, tonic::Status> {
             self.capture.submit_job_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(spec) = request.into_inner().spec {
+                self.capture.submitted_specs.lock().unwrap().push(spec);
+            }
             Ok(tonic::Response::new(proto::SubmitJobResponse {
                 job_id: self.capture.submit_job_id.load(Ordering::SeqCst),
                 warnings: Vec::new(),
@@ -707,8 +754,6 @@ mock_controller_impl! {
         exec_in_job(proto::ExecInJobRequest) -> proto::ExecInJobResponse;
         cluster_up(proto::ClusterUpRequest) -> proto::ClusterUpResponse;
         cluster_down(proto::ClusterDownRequest) -> proto::ClusterDownResponse;
-        cluster_status(proto::ClusterStatusRequest) -> proto::ClusterStatusResponse;
-        cluster_kubeconfig(proto::ClusterKubeconfigRequest) -> proto::ClusterKubeconfigResponse;
         cluster_add_nodes(proto::ClusterAddNodesRequest) -> proto::ClusterAddNodesResponse;
         cluster_remove_nodes(proto::ClusterRemoveNodesRequest) -> proto::ClusterRemoveNodesResponse;
     }
