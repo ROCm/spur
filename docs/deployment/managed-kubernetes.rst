@@ -609,6 +609,13 @@ succeeds. ``scontrol delete node`` is refused for the node in the meantime.
 Bring the agent back; the controller then retries the stop. The k0s
 configuration files under ``/etc/k0s`` stay on the node.
 
+If the reset keeps failing with ``directory not empty`` under ``/run/k0s``,
+mounts of the old cluster are still in place while its data directory is
+already gone. On that node, as root, run ``umount`` on everything mounted under
+``/run/k0s`` and ``/var/lib/k0s``; the next retry then succeeds and the node
+returns. ``spur k8s status <job id>`` shows the reset error while the job is
+known, and the ``spurd`` log shows it afterwards.
+
 A node that kept the record of a job the controller no longer knows (for
 example after the controller state was rebuilt) refuses every cluster job and
 legacy ``spur k8s up`` start, because no stop for that job arrives. Clear the
