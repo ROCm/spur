@@ -235,8 +235,11 @@ named ``spurk8s_<job id>.slice``.
   keep running.
 - **Kubernetes sees the allocation.** ``kubectl describe node`` shows the
   allocation as the node's ``Allocatable``, so the scheduler places pods within
-  it. ``Capacity`` still shows the whole machine. A one-node cluster reserves a
-  further 1024 MiB of ``Allocatable`` memory for its control plane.
+  it. ``Capacity`` still shows the whole machine. On each node part of the
+  allocation's memory is held back for Kubernetes itself: 512 MiB on a worker
+  and 1536 MiB on a one-node cluster. ``Allocatable`` is lower than the
+  allocation by that much plus the usual 100 MiB eviction margin. A pod that
+  outgrows what is left is evicted or killed.
 - **Your script is limited separately.** The job script runs in the job's own
   cgroup under the same numbers, so the script and the cluster do not share one
   budget: each may reach the limit.

@@ -638,14 +638,23 @@ may run on a node; they do not shrink it, so the cluster gets the whole
 allocation. See :doc:`/admin-guide/partition-resource-limits`.
 
 The kubelet is told to build its pods under the slice and to reserve the rest
-of the machine, so Kubernetes reports the allocation as the node's
-``Allocatable`` while ``Capacity`` stays the machine's. A pod, privileged or
-not, cannot exceed the slice; one that allocates past the memory limit is killed
-and the node survives. Disk I/O, network and devices are not limited. The job
-script runs in the job's own cgroup, limited separately to the same numbers.
+of the machine, so Kubernetes reports the allocation, less a memory margin, as
+the node's ``Allocatable`` while ``Capacity`` stays the machine's. On each node
+part of the allocation's memory is held back for Kubernetes itself (k0s, the
+kubelet and containerd): 512 MiB on a worker, 1536 MiB on a one-node cluster,
+which also runs the control plane. ``Allocatable`` is lower than the allocation
+by that much plus the usual 100 MiB eviction margin. The pods' own memory limit
+is the allocation minus the held-back part, so a pod that outgrows what is left
+is evicted or killed before the slice itself runs short. A job whose memory on a
+node is not larger than the held-back part plus 256 MiB is refused at start. A
+pod, privileged or not, cannot exceed the slice. Disk I/O, network and devices
+are not limited. The job script runs in the job's own cgroup, limited
+separately to the same numbers.
 
 The slice unit file is ``/run/systemd/system/spurk8s_<job id>.slice``. It is
-removed at teardown after ``k0s reset``, and ``spurd`` removes the slices of
+removed at teardown after ``k0s reset``. Teardown kills any process still in the
+slice and returns the node only once the slice is empty; if processes remain,
+the stop fails and is retried. ``spurd`` removes the slices of
 jobs that no longer exist when it starts. The job's k0s unit refuses to start
 when that file is gone, which is what happens after a reboot, so a node never
 runs a cluster without its limits; the next start of the job writes the slice
