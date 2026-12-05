@@ -2404,9 +2404,15 @@ impl K0sAgent {
             }
         }
         let (budget, host) = self.slice_budget(job).await?;
+        let kubelet_args = kubelet_extra_args(role, job, &budget, &host).map_err(|e| {
+            JobRefused(format!(
+                "node {}: cluster job {job}: {e}",
+                kubernetes_node_name()
+            ))
+        })?;
         let confinement = Confinement {
             slice: slice_name(job),
-            kubelet_args: kubelet_extra_args(role, job, &budget, &host),
+            kubelet_args,
         };
         Ok(JobConfinement {
             confinement: Some(confinement),
@@ -6087,7 +6093,7 @@ mod tests {
              \n\
              [Service]\n\
              Slice=spurk8s_7.slice\n\
-             ExecStart=/usr/local/bin/k0s worker --token-file=/etc/k0s/token --kubelet-extra-args=\"--node-ip=10.44.0.2 --cgroup-root=/spurk8s_7.slice --runtime-cgroups= --kubelet-cgroups= --system-reserved=cpu=2,memory=5140480Ki\"\n\
+             ExecStart=/usr/local/bin/k0s worker --token-file=/etc/k0s/token --kubelet-extra-args=\"--node-ip=10.44.0.2 --cgroup-root=/spurk8s_7.slice --runtime-cgroups= --kubelet-cgroups= --system-reserved=cpu=2,memory=5767168Ki\"\n\
              Restart=always\n\
              RestartSec=10\n\
              StartLimitIntervalSec=300\n\
@@ -6144,7 +6150,7 @@ mod tests {
                     "--cgroup-root=/spurk8s_7.slice".to_string(),
                     "--runtime-cgroups=".to_string(),
                     "--kubelet-cgroups=".to_string(),
-                    "--system-reserved=cpu=2,memory=6189056Ki".to_string(),
+                    "--system-reserved=cpu=2,memory=6815744Ki".to_string(),
                 ],
             }),
         };
@@ -6219,7 +6225,7 @@ mod tests {
         assert!(again.new_slice.is_none(), "no second slice, no restart");
         assert_eq!(
             again.confinement.unwrap().kubelet_args.last().unwrap(),
-            "--system-reserved=cpu=2,memory=5140480Ki"
+            "--system-reserved=cpu=2,memory=5767168Ki"
         );
         assert!(logged(&log).is_empty());
     }

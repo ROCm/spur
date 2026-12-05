@@ -14,13 +14,45 @@ use crate::cluster::{ClusterRole, SPURD_UNIT_MARKER};
 const SLICE_PREFIX: &str = "spurk8s_";
 const SLICE_SUFFIX: &str = ".slice";
 
-/// The kubelet's default hard-eviction memory margin; the allocatable figure excludes it, so the
-/// reserve does too.
-const KUBELET_EVICTION_MARGIN_BYTES: i128 = 100 * 1024 * 1024;
+/// Memory of the slice that lives outside the pods' cgroup: k0s, the kubelet and containerd.
+/// Measured about 0.3 GiB on a worker. Holding it back keeps the pods' cap below the slice's
+/// limit, so eviction and the pods' own OOM kill act before the slice thrashes.
+pub const WORKER_OVERHEAD_RESERVE_BYTES: i128 = 512 * 1024 * 1024;
 
-/// A single-node cluster shares one parent between the control plane and its pods; this much of
-/// the allocation stays with the control plane (measured 0.7 to 1.5 GiB with pods running).
-pub const SINGLE_NODE_CONTROL_PLANE_RESERVE_BYTES: i128 = 1024 * 1024 * 1024;
+/// A single-node cluster also runs the whole control plane beside the pods (measured 0.7 to
+/// 1.5 GiB with pods running).
+pub const SINGLE_NODE_OVERHEAD_RESERVE_BYTES: i128 = 1536 * 1024 * 1024;
+
+/// The pods need at least this much above the overhead reserve to be worth starting.
+const MIN_POD_HEADROOM_BYTES: i128 = 256 * 1024 * 1024;
+
+/// The allocation is too small to hold the overhead of a Kubernetes node and any pod.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AllocationTooSmall {
+    pub allocated_bytes: u64,
+    pub minimum_bytes: u64,
+}
+
+impl std::fmt::Display for AllocationTooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the memory allocation of {} MiB is too small for a Kubernetes node; it needs more than {} MiB",
+            self.allocated_bytes / (1024 * 1024),
+            self.minimum_bytes / (1024 * 1024)
+        )
+    }
+}
+
+impl std::error::Error for AllocationTooSmall {}
+
+fn overhead_reserve(role: ClusterRole) -> i128 {
+    if role == ClusterRole::Single {
+        SINGLE_NODE_OVERHEAD_RESERVE_BYTES
+    } else {
+        WORKER_OVERHEAD_RESERVE_BYTES
+    }
+}
 
 /// What the agent recorded for a job on this node when it launched it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -155,29 +187,35 @@ pub fn render_slice(job: u32, budget: &ClusterBudget) -> String {
 
 /// Arguments for the kubelet inside the slice; none for a role without a kubelet. The empty
 /// runtime and kubelet cgroups keep the kubelet in the k0s unit instead of the host's
-/// containerd; the reservation makes `Allocatable` the allocation.
+/// containerd; the reservation puts the pods' cgroup below the slice's memory limit.
 pub fn kubelet_extra_args(
     role: ClusterRole,
     job: u32,
     budget: &ClusterBudget,
     host: &HostFacts,
-) -> Vec<String> {
+) -> Result<Vec<String>, AllocationTooSmall> {
     if role == ClusterRole::Controller {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut args = vec![
         format!("--cgroup-root=/{}", slice_name(job)),
         "--runtime-cgroups=".to_string(),
         "--kubelet-cgroups=".to_string(),
     ];
-    let reserved = system_reserved(role, budget, host);
-    if !reserved.is_empty() {
-        args.push(format!("--system-reserved={}", reserved.join(",")));
-    }
-    args
+    let reserved = system_reserved(role, budget, host)?;
+    args.push(format!("--system-reserved={}", reserved.join(",")));
+    Ok(args)
 }
 
-fn system_reserved(role: ClusterRole, budget: &ClusterBudget, host: &HostFacts) -> Vec<String> {
+/// The kubelet sets the pods' cgroup limit to `capacity - system-reserved - kube-reserved` and
+/// `Allocatable` to that minus the hard-eviction margin (100 MiB). Reserving
+/// `capacity - allocated + overhead` therefore caps the pods at `allocated - overhead`: with a
+/// 4096 MiB worker allocation the pods get 3584 MiB and `Allocatable` is 3484 MiB.
+fn system_reserved(
+    role: ClusterRole,
+    budget: &ClusterBudget,
+    host: &HostFacts,
+) -> Result<Vec<String>, AllocationTooSmall> {
     let mut reserved = Vec::new();
     if let Some(count) = budget.cpu_count {
         let cpus = i64::from(host.cpus) - i64::from(count);
@@ -189,18 +227,17 @@ fn system_reserved(role: ClusterRole, budget: &ClusterBudget, host: &HostFacts) 
     let allocated = budget
         .memory_max_bytes
         .map_or(host_mem, |max| i128::from(max).min(host_mem));
-    let control_plane = if role == ClusterRole::Single {
-        SINGLE_NODE_CONTROL_PLANE_RESERVE_BYTES
-    } else {
-        0
-    };
-    // Never more than the host has, whatever the job's own limit is.
-    let memory =
-        (host_mem - allocated - KUBELET_EVICTION_MARGIN_BYTES + control_plane).min(host_mem);
-    if memory > 0 {
-        reserved.push(format!("memory={}Ki", memory / 1024));
+    let overhead = overhead_reserve(role);
+    let minimum = overhead + MIN_POD_HEADROOM_BYTES;
+    if allocated <= minimum {
+        return Err(AllocationTooSmall {
+            allocated_bytes: u64::try_from(allocated).unwrap_or(0),
+            minimum_bytes: u64::try_from(minimum).unwrap_or(u64::MAX),
+        });
     }
-    reserved
+    let memory = host_mem - allocated + overhead;
+    reserved.push(format!("memory={}Ki", memory / 1024));
+    Ok(reserved)
 }
 
 /// `MemTotal` of `/proc/meminfo`, in bytes.
@@ -448,78 +485,119 @@ mod tests {
             7,
             &budget(Some("0-1"), Some(2), Some(3 * GIB)),
             &host(4),
-        );
+        )
+        .unwrap();
         assert_eq!(
             args,
             vec![
                 "--cgroup-root=/spurk8s_7.slice",
                 "--runtime-cgroups=",
                 "--kubelet-cgroups=",
-                "--system-reserved=cpu=2,memory=5140480Ki",
+                "--system-reserved=cpu=2,memory=5767168Ki",
             ]
         );
     }
 
     #[test]
-    fn a_single_node_cluster_adds_the_control_plane_reserve() {
+    fn a_single_node_cluster_holds_back_the_control_plane_too() {
         let args = kubelet_extra_args(
             ClusterRole::Single,
             7,
             &budget(Some("0-1"), Some(2), Some(3 * GIB)),
             &host(4),
-        );
+        )
+        .unwrap();
         assert_eq!(
             args.last().map(String::as_str),
-            Some("--system-reserved=cpu=2,memory=6189056Ki")
+            Some("--system-reserved=cpu=2,memory=6815744Ki")
         );
     }
 
     #[test]
-    fn a_zero_reserve_component_is_omitted() {
+    fn an_unbounded_allocation_still_reserves_the_overhead() {
         let worker = kubelet_extra_args(
             ClusterRole::Worker,
             7,
             &budget(Some("0-1"), Some(2), None),
             &host(2),
+        )
+        .unwrap();
+        assert_eq!(
+            worker.last().map(String::as_str),
+            Some("--system-reserved=memory=524288Ki")
         );
-        assert_eq!(worker.len(), 3, "no --system-reserved: {worker:?}");
         let single = kubelet_extra_args(
             ClusterRole::Single,
             7,
             &budget(Some("0-1"), Some(2), None),
             &host(2),
-        );
+        )
+        .unwrap();
         assert_eq!(
             single.last().map(String::as_str),
-            Some("--system-reserved=memory=946176Ki")
+            Some("--system-reserved=memory=1572864Ki")
         );
         let no_cpu_bound = kubelet_extra_args(
             ClusterRole::Worker,
             7,
             &budget(None, None, Some(3 * GIB)),
             &host(4),
-        );
+        )
+        .unwrap();
         assert_eq!(
             no_cpu_bound.last().map(String::as_str),
-            Some("--system-reserved=memory=5140480Ki")
+            Some("--system-reserved=memory=5767168Ki")
         );
     }
 
     #[test]
-    fn the_memory_reserve_never_exceeds_the_host() {
-        let tiny = kubelet_extra_args(
+    fn the_pods_cap_sits_the_overhead_below_the_slice_limit() {
+        // The kubelet's pods cgroup limit is capacity - system-reserved.
+        let measured = HostFacts {
+            cpus: 4,
+            mem_total_bytes: 8131960 * 1024,
+            spur_root_cpus: None,
+        };
+        let args = kubelet_extra_args(
+            ClusterRole::Worker,
+            7,
+            &budget(None, None, Some(4096 * 1024 * 1024)),
+            &measured,
+        )
+        .unwrap();
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("--system-reserved=memory=4461944Ki")
+        );
+        let pods_cap_kib = 8131960 - 4461944;
+        assert_eq!(pods_cap_kib, 3584 * 1024);
+        assert_eq!(pods_cap_kib - 100 * 1024, 3484 * 1024, "Allocatable");
+    }
+
+    #[test]
+    fn an_allocation_too_small_for_the_overhead_is_refused() {
+        let err = kubelet_extra_args(
             ClusterRole::Single,
             7,
-            &budget(None, None, Some(1024 * 1024)),
+            &budget(None, None, Some(1792 * 1024 * 1024)),
+            &host(4),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            AllocationTooSmall {
+                allocated_bytes: 1792 * 1024 * 1024,
+                minimum_bytes: 1792 * 1024 * 1024,
+            }
+        );
+        assert!(err.to_string().contains("1792 MiB"), "{err}");
+        let worker = kubelet_extra_args(
+            ClusterRole::Worker,
+            7,
+            &budget(None, None, Some(1792 * 1024 * 1024)),
             &host(4),
         );
-        let reserve: u64 = tiny
-            .last()
-            .and_then(|a| a.strip_prefix("--system-reserved=memory="))
-            .and_then(|a| a.strip_suffix("Ki"))
-            .and_then(|a| a.parse().ok())
-            .unwrap();
-        assert!(reserve * 1024 <= 8 * GIB);
+        assert!(worker.is_ok());
     }
 
     #[test]
@@ -530,6 +608,7 @@ mod tests {
             &budget(Some("0"), Some(1), None),
             &host(4)
         )
+        .unwrap()
         .is_empty());
     }
 
