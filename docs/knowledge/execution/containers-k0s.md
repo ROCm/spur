@@ -434,11 +434,14 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   (a repeated flag keeps only the last, so `--node-ip` joins it). `--cgroup-root` makes the
   kubelet build `kubepods` under the slice. The empty `--runtime-cgroups` and `--kubelet-cgroups`
   keep the kubelet in the unit; without them k0s moves it into the host's containerd cgroup.
-  `--system-reserved` is host CPUs and `MemTotal` minus the allocation (minus the kubelet's
-  100Mi eviction margin) so `Allocatable`, not `Capacity`, equals the allocation; the kubelet
-  also sizes `kubepods` from it. `--reserved-cpus` is refused by the kubelet next to k0s's
-  reserved-cgroup settings. Role single adds `SINGLE_NODE_CONTROL_PLANE_RESERVE_BYTES` to the
-  memory reserve because the control plane shares the parent. A controller gets only `Slice=`.
+  `--system-reserved` memory is `MemTotal - allocation + overhead`, so the `kubepods` limit
+  (`Capacity - system-reserved`) is the allocation minus the overhead
+  (`WORKER_OVERHEAD_RESERVE_BYTES`, or `SINGLE_NODE_OVERHEAD_RESERVE_BYTES` for role single, whose
+  control plane shares the slice) and `Allocatable` is that minus the 100Mi eviction margin. The
+  pods' cap must sit below the slice's `MemoryMax`: otherwise the kubelet's eviction never fires and
+  the kernel thrashes inside the slice before the pods' own OOM kill acts. An allocation not above
+  the overhead plus 256Mi is refused as a `JobRefused` (non-retryable). `--reserved-cpus` is
+  refused by the kubelet next to k0s's reserved-cgroup settings. A controller gets only `Slice=`.
 - Adoption reads `Slice=` and the quoted arguments back from the unit (`parse_unit`), so a
   re-render is identical. A start for a role already tracked, or whose spurd unit is running but
   not yet adopted, keeps that component's slice and arguments (`confinement_for`): a job's budget
@@ -458,10 +461,19 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   stays active when its file is removed under it. A failed reset keeps the slice for the retry. A
   slice that will not stop is logged and its file kept, and the stop still succeeds, so the node
   returns to the pool.
-- `sweep_orphan_slices` runs at spurd start, after adoption: with no k0s unit on the host, a
-  `spurk8s_*.slice` of any job other than the recorded owner is stopped and its file removed. It
-  considers the unit files and the slice units systemd has loaded, so an active slice whose file
-  is gone is found too. A host with a k0s unit sweeps nothing.
+- The slice's cgroup is the truth for "the cluster is gone from this node"
+  (`settle_job_slice`): `systemctl stop` of a slice leaves processes in sub-cgroups of a
+  `KillMode=process` unit running. After the reset step, whatever it did, `SliceHost::empty`
+  writes `1` to the job's `cgroup.kill` (path from the job id alone) and waits, bounded, for
+  `cgroup.events` `populated 0` (it covers the subtree). A stop reports success and releases the
+  owner only when the slice is empty or has no cgroup; otherwise it fails and the next stop
+  retries. A failed reset with the data directory also gone still succeeds once the slice is
+  empty: the node holds nothing of the cluster any more. Data left keeps it a failed stop.
+- `sweep_orphan_slices` runs at spurd start, after adoption: every `spurk8s_*.slice` of a job other
+  than the recorded owner is emptied with the same kill, then stopped and its file removed, also
+  while a k0s unit is present. It considers the unit files and the slice units systemd has loaded,
+  so an active slice whose file is gone is found too. A slice that cannot be emptied is left for
+  the next sweep.
 - Never write devices here: the device allow-list is not part of the slice.
 
 ### Pitfalls

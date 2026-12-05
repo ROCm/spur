@@ -1493,6 +1493,13 @@ type UnitStartHook = Arc<dyn Fn(String) -> BoxFuture<anyhow::Result<String>> + S
 type Systemctl = Arc<dyn Fn(Vec<String>) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
 /// Names of the `spurk8s_*.slice` units systemd has loaded, active or not.
 type LoadedSlices = Arc<dyn Fn() -> BoxFuture<anyhow::Result<Vec<String>>> + Send + Sync>;
+/// One wait between two looks at a slice's `cgroup.events`.
+type Pause = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
+/// Looks at a killed slice for 15 s: `cgroup.kill` is SIGKILL, so only processes stuck in the
+/// kernel outlast it.
+const SLICE_EMPTY_POLLS: u32 = 75;
+#[cfg_attr(test, allow(dead_code))]
+const SLICE_EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 type HostFactsSource = Arc<dyn Fn() -> anyhow::Result<HostFacts> + Send + Sync>;
 
 /// Bound on one `systemctl` call that creates or removes a job's slice.
@@ -1511,6 +1518,7 @@ struct SliceHost {
     cgroup_root: PathBuf,
     systemctl: Systemctl,
     loaded: LoadedSlices,
+    pause: Pause,
 }
 
 impl SliceHost {
@@ -1521,6 +1529,7 @@ impl SliceHost {
             cgroup_root: PathBuf::from(CGROUP2_ROOT),
             systemctl: Arc::new(|args| Box::pin(run_systemctl(args))),
             loaded: Arc::new(|| Box::pin(list_loaded_slices())),
+            pause: Arc::new(|| Box::pin(tokio::time::sleep(SLICE_EMPTY_POLL_INTERVAL))),
         }
     }
 
@@ -1534,6 +1543,40 @@ impl SliceHost {
                 Box::pin(async { anyhow::bail!("a test double is installed; no systemctl") })
             }),
             loaded: Arc::new(|| Box::pin(async { Ok(Vec::new()) })),
+            pause: Arc::new(|| Box::pin(async {})),
+        }
+    }
+
+    /// Kills every process in the job's slice and waits, bounded, until its subtree is empty.
+    /// Succeeds at once when the slice holds nothing or does not exist. The path comes from the
+    /// job id alone: `cgroup.kill` of that one directory is the only thing written.
+    async fn empty(&self, job: u32) -> anyhow::Result<()> {
+        if !self.populated(job).await? {
+            return Ok(());
+        }
+        let name = slice_name(job);
+        let kill = self.cgroup_root.join(&name).join("cgroup.kill");
+        for _ in 0..SLICE_EMPTY_POLLS {
+            match tokio::fs::write(&kill, "1").await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("kill {}", kill.display())),
+            }
+            (self.pause)().await;
+            if !self.populated(job).await? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the processes of {name} did not exit after being killed")
+    }
+
+    /// `cgroup.events` reports the whole subtree; a slice with no cgroup holds nothing.
+    async fn populated(&self, job: u32) -> anyhow::Result<bool> {
+        let events = self.cgroup_root.join(slice_name(job)).join("cgroup.events");
+        match tokio::fs::read_to_string(&events).await {
+            Ok(text) => Ok(text.lines().any(|line| line.trim() == "populated 1")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("read {}", events.display())),
         }
     }
 
@@ -2835,18 +2878,10 @@ impl K0sAgent {
         Ok(())
     }
 
-    /// Startup sweep: a slice left by a crash, whose job this node no longer records and whose
-    /// k0s unit is gone, is stopped and removed. The recorded job's slice is kept.
+    /// Startup sweep: every slice but the recorded job's belongs to no job on this node. Its
+    /// processes are killed first, so removing the slice leaves nothing running.
     pub async fn sweep_orphan_slices(&self) {
         if !self.enabled {
-            return;
-        }
-        let presence = self.live_unit_presence().await;
-        self.sweep_slices_with(presence).await;
-    }
-
-    async fn sweep_slices_with(&self, presence: UnitPresence) {
-        if presence != UnitPresence::None {
             return;
         }
         let (recorded, slices) = match (
@@ -2868,6 +2903,10 @@ impl K0sAgent {
                 job,
                 "removing the slice of a cluster job this node no longer runs"
             );
+            if let Err(e) = self.slice_host.empty(job).await {
+                warn!(job, error = %e, "the orphan slice still holds processes; leaving it to the next sweep");
+                continue;
+            }
             self.slice_host.remove(job).await;
         }
     }
@@ -2951,10 +2990,15 @@ impl K0sAgent {
         let present = presence != UnitPresence::None;
         let rerun_reset =
             reset && recorded == Some(job) && !present && self.cluster_data_left().await?;
-        match plan_stop(job, recorded, present, rerun_reset) {
+        let stopped = match plan_stop(job, recorded, present, rerun_reset) {
             StopPlan::Refuse(refusal) => return Err(refusal.into()),
-            StopPlan::NothingToStop => {}
-            StopPlan::Stop => stop().await?,
+            StopPlan::NothingToStop => Ok(()),
+            StopPlan::Stop => stop().await,
+        };
+        if reset {
+            self.settle_job_slice(job, stopped).await?;
+        } else {
+            stopped?;
         }
         let _fence = self.fence.lock().await;
         let owner = self.jobs().owner().context("read the cluster job record")?;
@@ -2962,6 +3006,27 @@ impl K0sAgent {
             self.release_job(job)?;
         }
         Ok(Some(job))
+    }
+
+    /// The slice is the source of truth for whether the job's cluster is gone: whatever the
+    /// reset did, what is left in the slice is killed, and the stop succeeds only once it is
+    /// empty. A failed reset is forgiven only when no cluster data is left either: the node
+    /// then holds nothing of the cluster.
+    async fn settle_job_slice(&self, job: u32, stopped: anyhow::Result<()>) -> anyhow::Result<()> {
+        if let Err(e) = &stopped {
+            if unit_left_running(e) {
+                return stopped;
+            }
+        }
+        self.slice_host.empty(job).await?;
+        let Err(reset_error) = stopped else {
+            return Ok(());
+        };
+        if self.cluster_data_left().await.unwrap_or(true) {
+            return Err(reset_error);
+        }
+        warn!(job, error = %reset_error, "the reset failed, but the node holds nothing of the cluster any more");
+        Ok(())
     }
 
     /// Stop + disable this node's component (optionally `k0s reset`). If there is no tracked
@@ -5315,6 +5380,7 @@ mod tests {
         let agent = job_agent(dir.path());
         agent.admit_start(7).await.unwrap();
         mark_running(&agent).await;
+        leave_cluster_data(dir.path());
 
         let failed = agent
             .stop_job_with(
@@ -5838,6 +5904,7 @@ mod tests {
                 })
             }),
             loaded: Arc::new(|| Box::pin(async { Ok(Vec::new()) })),
+            pause: Arc::new(|| Box::pin(async {})),
         }
     }
 
@@ -6684,6 +6751,7 @@ mod tests {
         let agent = confined_agent(dir.path(), &log, None);
         agent.admit_start(7).await.unwrap();
         leave_slice(dir.path(), 7);
+        leave_cluster_data(dir.path());
 
         let result = agent
             .stop_for_job_with(
@@ -6827,14 +6895,234 @@ mod tests {
         assert_eq!(logged(&log), ["stop spurk8s_3.slice", "daemon-reload"]);
     }
 
+    /// Gives `pause` the effect of the kernel on a killed slice: `cgroup.events` turns to
+    /// `populated 0` once `cgroup.kill` holds `1`. Without it the processes never leave.
+    fn with_kernel(mut host: SliceHost, kills: bool) -> SliceHost {
+        let root = host.cgroup_root.clone();
+        host.pause = Arc::new(move || {
+            if kills {
+                for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                    let dir = entry.path();
+                    let kill = std::fs::read_to_string(dir.join("cgroup.kill"));
+                    if kill.is_ok_and(|text| text == "1") {
+                        std::fs::write(dir.join("cgroup.events"), "populated 0\nfrozen 0\n")
+                            .unwrap();
+                    }
+                }
+            }
+            Box::pin(async {})
+        });
+        host
+    }
+
+    fn populate_slice(dir: &Path, job: u32) {
+        make_cgroup_dirs(dir, job);
+        std::fs::write(
+            dir.join("cgroup")
+                .join(slice_name(job))
+                .join("cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+    }
+
+    fn kill_file(dir: &Path, job: u32) -> PathBuf {
+        dir.join("cgroup").join(slice_name(job)).join("cgroup.kill")
+    }
+
+    fn kernel_agent(dir: &Path, log: &SystemctlLog, kills: bool) -> K0sAgent {
+        let mut agent = confined_agent(dir, log, None);
+        agent.slice_host = with_kernel(recording_host(dir, log, false), kills);
+        agent
+    }
+
     #[tokio::test]
-    async fn startup_keeps_every_slice_while_a_k0s_unit_exists() {
+    async fn a_stop_does_not_release_a_node_whose_slice_still_holds_processes() {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
-        let agent = confined_agent(dir.path(), &log, None);
-        leave_slice(dir.path(), 3);
+        let agent = kernel_agent(dir.path(), &log, false);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+        populate_slice(dir.path(), 7);
 
-        agent.sweep_slices_with(UnitPresence::Live).await;
+        let result = agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
+            .await;
+
+        assert!(result.is_err(), "nothing to reset is not success by itself");
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(logged(&log).is_empty(), "the slice is not stopped");
+        assert!(slice_file(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_stop_kills_what_is_left_in_the_slice_after_a_failed_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+        populate_slice(dir.path(), 7);
+
+        agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { anyhow::bail!("k0s reset failed") },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(kill_file(dir.path(), 7)).unwrap(),
+            "1"
+        );
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert_eq!(logged(&log), ["stop spurk8s_7.slice", "daemon-reload"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reset_with_data_left_still_fails_after_the_slice_is_emptied() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        leave_cluster_data(dir.path());
+        populate_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { anyhow::bail!("k0s reset failed") },
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_stop_fails_and_keeps_the_owner_when_the_slice_cannot_be_emptied() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = kernel_agent(dir.path(), &log, false);
+        agent.admit_start(7).await.unwrap();
+        populate_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("spurk8s_7.slice"), "{message}");
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(logged(&log).is_empty());
+
+        agent.slice_host = with_kernel(recording_host(dir.path(), &log, false), true);
+        agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_with_no_slice_cgroup_succeeds_as_before() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, false);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert_eq!(logged(&log), ["stop spurk8s_7.slice", "daemon-reload"]);
+    }
+
+    #[tokio::test]
+    async fn the_kill_path_comes_from_the_job_id_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        for job in [7, 70, 8] {
+            populate_slice(dir.path(), job);
+        }
+
+        agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        assert!(kill_file(dir.path(), 7).exists());
+        for other in [70, 8] {
+            assert!(!kill_file(dir.path(), other).exists(), "job {other}");
+        }
+        assert!(!dir.path().join("cgroup/cgroup.kill").exists());
+    }
+
+    #[tokio::test]
+    async fn startup_sweeps_every_slice_but_the_owners_and_kills_what_runs_in_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = kernel_agent(dir.path(), &log, true);
+        agent.set_enabled(true);
+        agent.admit_start(7).await.unwrap();
+        for job in [3, 7] {
+            leave_slice(dir.path(), job);
+            populate_slice(dir.path(), job);
+        }
+
+        agent.sweep_orphan_slices().await;
+
+        assert!(kill_file(dir.path(), 3).exists());
+        assert!(!kill_file(dir.path(), 7).exists());
+        assert!(!slice_file(dir.path(), 3).exists());
+        assert!(slice_file(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_an_orphan_slice_that_cannot_be_emptied() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = kernel_agent(dir.path(), &log, false);
+        agent.set_enabled(true);
+        leave_slice(dir.path(), 3);
+        populate_slice(dir.path(), 3);
+
+        agent.sweep_orphan_slices().await;
+
         assert!(slice_file(dir.path(), 3).exists());
         assert!(logged(&log).is_empty());
     }
