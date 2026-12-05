@@ -990,8 +990,11 @@ class SpurCluster:
         With no *script* the job only holds the cluster up. The submission must
         succeed; use :meth:`cli_as_user_with_exit` to test a refusal. The job
         output goes to :meth:`k8s_job_output_path` on the node the script runs on."""
+        # Both streams go to the job's own file: a root job's default stderr file in the
+        # shared home (spur-<jobid>.out) would block a later test's job with the same id.
+        output = self.k8s_job_output_path(name)
         args = ["sbatch", "--k8s", "--k8s-name", name, "-J", name, "-N", str(nodes),
-                "--exclusive", "-t", str(minutes), "-o", self.k8s_job_output_path(name)]
+                "--exclusive", "-t", str(minutes), "-o", output, "-e", output]
         if nodelist:
             args += ["-w", ",".join(nodelist)]
         if control_plane is not None:
