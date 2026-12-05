@@ -827,6 +827,10 @@ pub struct JobSpec {
     /// Where the batch script runs; `None` leaves it to the cluster default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_placement: Option<crate::script_placement::ScriptPlacement>,
+
+    /// Present when the job is a Kubernetes cluster rather than a batch script.
+    #[serde(default)]
+    pub k8s: Option<crate::k8s_job::K8sJobSpec>,
 }
 
 impl Default for JobSpec {
@@ -910,11 +914,19 @@ impl Default for JobSpec {
             submit_line: None,
             client_keepalive: false,
             script_placement: None,
+            k8s: None,
         }
     }
 }
 
 impl JobSpec {
+    /// Whether a job that has started may be put back to pending under the same id.
+    /// A Kubernetes cluster job may not: its agents refuse to start a cluster again for an
+    /// id they stopped, and its cluster record is final once down.
+    pub fn may_run_again_after_start(&self) -> bool {
+        self.k8s.is_none()
+    }
+
     /// A batch submission (sbatch, FFI, REST). srun and salloc synthesize a
     /// script too, so its presence alone does not make one.
     pub fn is_batch(&self) -> bool {
@@ -1371,6 +1383,12 @@ impl Job {
     pub fn state_reason(&self) -> String {
         if let Some(ref desc) = self.pending_reason_desc {
             return desc.clone();
+        }
+        // A cluster job the controller failed has no pending reason; the detail is its verdict.
+        if self.state == JobState::Failed && self.spec.k8s.is_some() {
+            if let Some(ref detail) = self.launch_failure_detail {
+                return detail.clone();
+            }
         }
         if self.pending_reason == PendingReason::JobLaunchFailure {
             if let Some(ref detail) = self.launch_failure_detail {
@@ -2081,6 +2099,46 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_spec_without_k8s_field_deserializes() {
+        let mut json = serde_json::to_value(JobSpec::default()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("k8s").is_some());
+        let spec: JobSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(spec.k8s, None);
+    }
+
+    #[test]
+    fn only_a_job_without_a_cluster_request_may_run_again_after_start() {
+        assert!(JobSpec::default().may_run_again_after_start());
+        let cluster = JobSpec {
+            k8s: Some(crate::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: crate::k8s_job::K8sDistro::K0s,
+                control_plane: 1,
+                submit_grant_unverifiable: false,
+            }),
+            ..Default::default()
+        };
+        assert!(!cluster.may_run_again_after_start());
+    }
+
+    #[test]
+    fn job_spec_k8s_round_trips_json() {
+        let spec = JobSpec {
+            k8s: Some(crate::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: crate::k8s_job::K8sDistro::K0s,
+                control_plane: 3,
+                submit_grant_unverifiable: false,
+            }),
+            ..JobSpec::default()
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#""distro":"k0s""#), "{json}");
+        let back: JobSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.k8s, spec.k8s);
+    }
 
     fn make_job() -> Job {
         Job::new(
@@ -3837,6 +3895,22 @@ mod tests {
         );
         assert_eq!(
             job.state_reason_display(),
+            "JobLaunchFailure (PMIx prepare failed: n1: connect failed)"
+        );
+    }
+
+    #[test]
+    fn a_failed_ordinary_job_does_not_show_the_launch_failure_detail_as_its_reason() {
+        let mut job = make_job();
+        assert!(job.spec.k8s.is_none());
+        job.launch_failure_detail = Some("PMIx prepare failed: n1: connect failed".into());
+        job.state = JobState::Failed;
+        assert_eq!(job.state_reason(), job.pending_reason.display());
+
+        job.set_pending_reason(PendingReason::JobLaunchFailure);
+        job.launch_failure_detail = Some("PMIx prepare failed: n1: connect failed".into());
+        assert_eq!(
+            job.state_reason(),
             "JobLaunchFailure (PMIx prepare failed: n1: connect failed)"
         );
     }

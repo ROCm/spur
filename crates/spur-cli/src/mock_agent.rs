@@ -225,10 +225,13 @@ mock_agent_impl! {
             -> proto::StopClusterComponentResponse;
         get_cluster_component_status(proto::GetClusterComponentStatusRequest)
             -> proto::GetClusterComponentStatusResponse;
+        install_k8s_kubeconfig(proto::InstallK8sKubeconfigRequest)
+            -> proto::InstallK8sKubeconfigResponse;
         create_k0s_join_token(proto::CreateK0sJoinTokenRequest)
             -> proto::CreateK0sJoinTokenResponse;
         drain_k8s_node(proto::DrainK8sNodeRequest) -> proto::DrainK8sNodeResponse;
         delete_k8s_node(proto::DeleteK8sNodeRequest) -> proto::DeleteK8sNodeResponse;
+        list_k8s_nodes(proto::ListK8sNodesRequest) -> proto::ListK8sNodesResponse;
         get_kubeconfig(proto::GetKubeconfigRequest) -> proto::GetKubeconfigResponse;
         apply_mesh(proto::MeshMembership) -> proto::ApplyMeshResponse;
     }

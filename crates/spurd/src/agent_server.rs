@@ -168,6 +168,8 @@ struct StepdLaunchOptions {
     cred_kid: String,
     cred_digest: String,
     pty_step_id: Option<spur_core::step::StepId>,
+    /// 0 = the supervisor's default; only a launch that holds a workload at its gate uses it.
+    start_gate_timeout_secs: u32,
 }
 
 /// `spurstepd` is expected to be installed alongside `spurd`; the bare-name
@@ -367,6 +369,7 @@ async fn launch_stepd(
     launch_spec.cred_kid = options.cred_kid;
     launch_spec.cred_digest = options.cred_digest;
     launch_spec.pty_step_id = options.pty_step_id;
+    launch_spec.start_gate_timeout_secs = options.start_gate_timeout_secs;
     let store = crate::stepd::StepdStore::new(state_dir);
     let intended_session_dir = store.session_dir(config.job_id, run_attempt, launch_spec.step_id);
     let session_dir = store
@@ -1002,6 +1005,72 @@ fn read_live_cpus(cgroup_root: &std::path::Path, job_id: u32, run_attempt: u32) 
         .map_or(LiveCpus::Unknown, LiveCpus::Running)
 }
 
+/// What this agent recorded for `job_id` when it launched the job on this node, from the record
+/// the job cgroup is configured from: the supervisor reads `setup_cgroup`'s inputs from its
+/// descriptor's `resources`, so the newest attempt's job-owning descriptor comes first. Only a
+/// descriptor that owns the job's lifetime counts: a numbered step's `resources` are its share.
+/// Without one (no supervisor) the tracked job's CPU count, memory budget and ceiling are used,
+/// with its cores from the allocation ledger. All of it exists from `LaunchJob`, before the start
+/// gate opens and before the job's cgroup does.
+async fn job_allocation_record(
+    running: &RunningJobs,
+    allocation: &Mutex<NodeAllocation>,
+    stepds: &Mutex<StepdMap>,
+    job_id: u32,
+) -> Option<crate::cluster_budget::JobAllocation> {
+    let tracked = running.lock().await.get(&job_id).map(|job| {
+        (
+            job.run_attempt,
+            job.cpus,
+            job.memory_mb,
+            job.memory_ceiling_mb,
+        )
+    });
+    let descriptor = {
+        let sessions = stepds.lock().await;
+        stepds_for_job(&sessions, job_id)
+            .into_iter()
+            .filter(|d| spur_core::step::owns_job_lifetime(d.step_id))
+            .max_by_key(|d| d.run_attempt)
+    };
+    // A re-dispatch's descriptor exists before its tracked entry replaces the old attempt's.
+    let current =
+        descriptor.filter(|d| tracked.is_none_or(|(attempt, ..)| d.run_attempt >= attempt));
+    if let Some(descriptor) = current {
+        let resources = descriptor.resources;
+        return Some(crate::cluster_budget::JobAllocation {
+            cpus: resources.cpus,
+            memory_mb: resources.memory_mb,
+            memory_ceiling_mb: resources.memory_ceiling_mb,
+            cpu_ids: resources.cpu_ids,
+        });
+    }
+    let (run_attempt, cpus, memory_mb, memory_ceiling_mb) = tracked?;
+    let cpu_ids = allocation
+        .lock()
+        .await
+        .owner_cpu_ids(job_id, run_attempt)
+        .map(<[u32]>::to_vec)
+        .unwrap_or_default();
+    Some(crate::cluster_budget::JobAllocation {
+        cpus,
+        memory_mb,
+        memory_ceiling_mb,
+        cpu_ids,
+    })
+}
+
+fn job_allocation_lookup(
+    running: RunningJobs,
+    allocation: Arc<Mutex<NodeAllocation>>,
+    stepds: Arc<Mutex<StepdMap>>,
+) -> crate::cluster::JobAllocationLookup {
+    Arc::new(move |job_id| {
+        let (running, allocation, stepds) = (running.clone(), allocation.clone(), stepds.clone());
+        Box::pin(async move { job_allocation_record(&running, &allocation, &stepds, job_id).await })
+    })
+}
+
 /// Every supervisor a job currently holds. Job-level operations (signal,
 /// cancel, teardown) act on all of its steps, not just the batch one.
 fn stepds_for_job(sessions: &StepdMap, job_id: u32) -> Vec<crate::stepd::StepdDescriptor> {
@@ -1349,6 +1418,33 @@ fn cleanup_unstarted_stepd(
             warn!(path = %session_dir.display(), %error, "failed to remove unstarted stepd state");
         }
     }
+}
+
+/// What a `StartJob` learns from the supervisor before deciding whether to release it.
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseState {
+    /// The supervisor answered that it still holds its workload.
+    AtGate,
+    /// The supervisor answered and has already been released, or never had a gate.
+    Released,
+    /// The supervisor accepted the connection and did not answer: it is busy launching the
+    /// script, which a gate never is.
+    Launching,
+    /// No supervisor could be reached or understood.
+    Unreachable,
+}
+
+fn release_state(answer: &std::io::Result<crate::stepd::StepdSnapshot>) -> ReleaseState {
+    match answer {
+        Ok(snapshot) if snapshot.awaiting_release() => ReleaseState::AtGate,
+        Ok(_) => ReleaseState::Released,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => ReleaseState::Launching,
+        Err(_) => ReleaseState::Unreachable,
+    }
+}
+
+async fn supervisor_release_state(descriptor: &crate::stepd::StepdDescriptor) -> ReleaseState {
+    release_state(&crate::stepd::query_state(descriptor, uuid::Uuid::new_v4().to_string()).await)
 }
 
 async fn wait_for_stepd(descriptor: &crate::stepd::StepdDescriptor) -> std::io::Result<()> {
@@ -4840,10 +4936,20 @@ impl AgentService {
             None
         };
 
+        let stepds = Arc::new(Mutex::new(HashMap::new()));
+        let allocation = Arc::new(Mutex::new(allocation));
+        let mut k0s = crate::cluster::K0sAgent::from_config(cluster);
+        k0s.set_cgroup_config(cgroup.clone());
+        k0s.set_job_allocation_lookup(job_allocation_lookup(
+            running.clone(),
+            allocation.clone(),
+            stepds.clone(),
+        ));
+
         Self {
             reporter,
             running,
-            allocation: Arc::new(Mutex::new(allocation)),
+            allocation,
             spank: Arc::new(spank),
             plugstack_path,
             mpi_host: Arc::new(MpiPluginHost::new(mpi)),
@@ -4851,7 +4957,7 @@ impl AgentService {
             limits,
             cgroup,
             device_registry,
-            k0s: Arc::new(crate::cluster::K0sAgent::from_config(cluster)),
+            k0s: Arc::new(k0s),
             active_steps: Arc::new(Mutex::new(HashMap::new())),
             step_completions: crate::step_completion::StepCompletions::new(),
             live_ptys: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -4862,7 +4968,7 @@ impl AgentService {
             step_launches: crate::job_lifecycle::StepLaunchLifecycle::default(),
             pending_step_shares: crate::step_resources::PendingStepShares::default(),
             step_claims: crate::step_resources::StepClaims::default(),
-            stepds: Arc::new(Mutex::new(HashMap::new())),
+            stepds,
             #[cfg(test)]
             force_legacy_launch: true,
             stepd_state_dir: std::env::var("SPUR_STEPD_STATE_DIR")
@@ -4924,6 +5030,7 @@ impl AgentService {
 
     pub fn with_runtime_state_dir(mut self, state_dir: impl Into<std::path::PathBuf>) -> Self {
         self.stepd_state_dir = state_dir.into();
+        self.k0s.set_state_dir(&self.stepd_state_dir);
         self
     }
 
@@ -5515,6 +5622,7 @@ impl AgentService {
                 cred_kid: persist_cred.1,
                 cred_digest: persist_cred.2,
                 pty_step_id: None,
+                start_gate_timeout_secs: 0,
             },
             &admission,
         )
@@ -5675,6 +5783,7 @@ impl AgentService {
                 cred_kid: String::new(),
                 cred_digest: String::new(),
                 pty_step_id: Some(pty_step_id),
+                start_gate_timeout_secs: 0,
             },
             &admission,
         )
@@ -7980,6 +8089,7 @@ impl SlurmAgent for AgentService {
                     cred_kid: persist_cred.1,
                     cred_digest: persist_cred.2,
                     pty_step_id: None,
+                    start_gate_timeout_secs: req.start_gate_timeout_secs,
                 },
                 &admission,
             )
@@ -8262,6 +8372,18 @@ impl SlurmAgent for AgentService {
         }
 
         for descriptor in &gated {
+            // A repeated release (a controller failover, a partly failed earlier one) must not
+            // run the failure paths below against a supervisor that is already running the script
+            // or is still launching it.
+            match supervisor_release_state(descriptor).await {
+                ReleaseState::Released => continue,
+                ReleaseState::Launching => {
+                    return Err(Status::unavailable(format!(
+                        "job {job_id} is already launching on this node"
+                    )));
+                }
+                ReleaseState::AtGate | ReleaseState::Unreachable => {}
+            }
             self.ensure_node_cleanup_ready()?;
             if descriptor.resources.fabric_binding.is_some()
                 || descriptor.resources.gpu_binding.is_some()
@@ -9003,6 +9125,7 @@ impl SlurmAgent for AgentService {
                     cred_kid: String::new(),
                     cred_digest: String::new(),
                     pty_step_id: None,
+                    start_gate_timeout_secs: 0,
                 },
                 &admission,
             )
@@ -11132,7 +11255,13 @@ impl SlurmAgent for AgentService {
             .ok_or_else(|| Status::invalid_argument(format!("unknown role: {}", req.role)))?;
         match self
             .k0s
-            .start(role, req.join_token, req.k0s_config, req.node_ip)
+            .start(
+                role,
+                req.join_token,
+                req.k0s_config,
+                req.node_ip,
+                req.cluster_job_id,
+            )
             .await
         {
             Ok(state) => Ok(Response::new(StartClusterComponentResponse {
@@ -11140,10 +11269,20 @@ impl SlurmAgent for AgentService {
                 component_state: state,
                 message: String::new(),
             })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
+            Err(e)
+                if e.downcast_ref::<crate::cluster::UnitStateUndetermined>()
+                    .is_some()
+                    || e.downcast_ref::<crate::cluster::JobNotRecorded>().is_some() =>
+            {
+                Err(Status::unavailable(e.to_string()))
+            }
             Err(e) => Ok(Response::new(StartClusterComponentResponse {
                 started: false,
                 component_state: "failed".to_string(),
-                message: e.to_string(),
+                message: format!("{e:#}"),
             })),
         }
     }
@@ -11153,14 +11292,18 @@ impl SlurmAgent for AgentService {
         request: Request<StopClusterComponentRequest>,
     ) -> Result<Response<StopClusterComponentResponse>, Status> {
         Self::require_controller(&request)?;
-        match self.k0s.stop(request.into_inner().reset).await {
+        let req = request.into_inner();
+        match self.k0s.stop_for_job(req.reset, req.cluster_job_id).await {
             Ok(()) => Ok(Response::new(StopClusterComponentResponse {
                 stopped: true,
                 message: String::new(),
             })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e) => Ok(Response::new(StopClusterComponentResponse {
                 stopped: false,
-                message: e.to_string(),
+                message: format!("{e:#}"),
             })),
         }
     }
@@ -11170,12 +11313,44 @@ impl SlurmAgent for AgentService {
         _request: Request<GetClusterComponentStatusRequest>,
     ) -> Result<Response<GetClusterComponentStatusResponse>, Status> {
         let status = self.k0s.status().await;
+        let kubernetes_node_name = if status.role.is_empty() {
+            String::new()
+        } else {
+            crate::cluster::kubernetes_node_name()
+        };
         Ok(Response::new(GetClusterComponentStatusResponse {
             role: status.role,
             component_state: status.state,
             enabled: status.enabled,
             spurd_owned: status.spurd_owned,
+            kubernetes_node_name,
+            cluster_job_id: status.cluster_job,
         }))
+    }
+
+    async fn install_k8s_kubeconfig(
+        &self,
+        request: Request<InstallK8sKubeconfigRequest>,
+    ) -> Result<Response<InstallK8sKubeconfigResponse>, Status> {
+        Self::require_controller(&request)?;
+        let req = request.into_inner();
+        match self
+            .k0s
+            .install_kubeconfig(req.cluster_job_id, req.uid, req.gid, &req.kubeconfig)
+            .await
+        {
+            Ok(()) => Ok(Response::new(InstallK8sKubeconfigResponse {
+                installed: true,
+                message: String::new(),
+            })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
+            Err(e) => Ok(Response::new(InstallK8sKubeconfigResponse {
+                installed: false,
+                message: format!("{e:#}"),
+            })),
+        }
     }
 
     async fn create_k0s_join_token(
@@ -11186,10 +11361,13 @@ impl SlurmAgent for AgentService {
         let req = request.into_inner();
         match self
             .k0s
-            .create_join_token(&req.role, req.expiry_seconds)
+            .create_join_token(req.cluster_job_id, &req.role, req.expiry_seconds)
             .await
         {
             Ok(join_token) => Ok(Response::new(CreateK0sJoinTokenResponse { join_token })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e) => Err(Status::internal(format!("k0s token create failed: {e}"))),
         }
     }
@@ -11236,6 +11414,29 @@ impl SlurmAgent for AgentService {
         }
     }
 
+    async fn list_k8s_nodes(
+        &self,
+        request: Request<spur_proto::proto::ListK8sNodesRequest>,
+    ) -> Result<Response<spur_proto::proto::ListK8sNodesResponse>, Status> {
+        Self::require_controller(&request)?;
+        let req = request.into_inner();
+        match self.k0s.list_k8s_nodes(req.cluster_job_id).await {
+            Ok(nodes) => Ok(Response::new(spur_proto::proto::ListK8sNodesResponse {
+                nodes: nodes
+                    .into_iter()
+                    .map(|n| spur_proto::proto::K8sNodeCondition {
+                        name: n.name,
+                        ready: n.ready,
+                    })
+                    .collect(),
+            })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
+            Err(e) => Err(Status::unavailable(format!("{e:#}"))),
+        }
+    }
+
     async fn get_kubeconfig(
         &self,
         request: Request<GetKubeconfigRequest>,
@@ -11247,14 +11448,22 @@ impl SlurmAgent for AgentService {
         // `is_k0s_admin` + `allow_admin_kubeconfig`; requiring the controller here keeps that from
         // being sidestepped by dialing the agent directly.
         let result = if req.user.is_empty() {
-            self.k0s.admin_kubeconfig().await
+            self.k0s.admin_kubeconfig(req.cluster_job_id).await
         } else {
             self.k0s
-                .user_kubeconfig(&req.user, &req.namespace, &req.service_account)
+                .user_kubeconfig(
+                    req.cluster_job_id,
+                    &req.user,
+                    &req.namespace,
+                    &req.service_account,
+                )
                 .await
         };
         match result {
             Ok(kubeconfig) => Ok(Response::new(GetKubeconfigResponse { kubeconfig })),
+            Err(e) if e.downcast_ref::<crate::cluster::JobRefused>().is_some() => {
+                Err(Status::failed_precondition(e.to_string()))
+            }
             Err(e) => Err(Status::internal(format!("get kubeconfig failed: {e}"))),
         }
     }
@@ -14020,6 +14229,7 @@ mod tests {
                 cred_kid: String::new(),
                 cred_digest: String::new(),
                 pty_step_id: None,
+                start_gate_timeout_secs: 0,
             },
             &wrong,
         )
@@ -17359,6 +17569,7 @@ mod tests {
             signal: None,
             job_pid,
             cgroup_path: String::new(),
+            start_acknowledged: false,
         }
     }
 
@@ -21160,13 +21371,36 @@ mod tests {
         let svc = cluster_test_service();
 
         let err = svc
-            .stop_cluster_component(as_user(StopClusterComponentRequest { reset: true }))
+            .stop_cluster_component(as_user(StopClusterComponentRequest {
+                reset: true,
+                ..Default::default()
+            }))
             .await
             .expect_err("a user token must not stop the cluster component");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
 
         AgentService::require_controller(&as_controller(StopClusterComponentRequest::default()))
             .expect("the controller passes the gate");
+    }
+
+    #[tokio::test]
+    async fn list_k8s_nodes_requires_controller_and_a_control_plane_component() {
+        let state = tempfile::TempDir::new().unwrap();
+        let svc = cluster_job_service(state.path());
+        let err = svc
+            .list_k8s_nodes(as_user(spur_proto::proto::ListK8sNodesRequest::default()))
+            .await
+            .expect_err("a user token must not list the cluster's nodes");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // No component runs here, so the refusal comes before any k0s command.
+        let err = svc
+            .list_k8s_nodes(as_controller(
+                spur_proto::proto::ListK8sNodesRequest::default(),
+            ))
+            .await
+            .expect_err("no control-plane component runs on this node");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
     }
 
     #[tokio::test]
@@ -21213,6 +21447,150 @@ mod tests {
             "the controller request must exit before any k0s command: {}",
             resp.message
         );
+    }
+
+    // The agent carries a host double: its unit probe answers "no live spurd unit" and any step
+    // that would reach systemctl, k0s or /etc fails, so a regression that drops the job id fails
+    // the test instead of touching the machine running it. Kubeconfigs, the k0s binary and its data dir go under the state dir.
+    fn cluster_job_service(state_dir: &std::path::Path) -> AgentService {
+        let mut svc = cluster_test_service().with_runtime_state_dir(state_dir);
+        let k0s = Arc::get_mut(&mut svc.k0s).expect("the agent is not shared yet");
+        k0s.set_host_double(false);
+        k0s.set_kubeconfig_root(state_dir.join("run"));
+        k0s.set_k0s_paths(state_dir.join("no-k0s"), state_dir.join("k0s-data"));
+        svc
+    }
+
+    // With nothing running a stop for a job is a pure record write. The record proves the job id
+    // reached the agent and that the agent keeps its state under the supervisor state directory.
+    #[tokio::test]
+    async fn stop_cluster_component_passes_the_cluster_job_to_the_agent() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+
+        let resp = svc
+            .stop_cluster_component(as_controller(StopClusterComponentRequest {
+                reset: false,
+                cluster_job_id: 9,
+            }))
+            .await
+            .expect("a stop with nothing running converges")
+            .into_inner();
+        assert!(resp.stopped, "{}", resp.message);
+        let record = std::fs::read_to_string(dir.path().join("k8s-cluster").join("stopped"))
+            .expect("the stopped job is recorded under the state directory");
+        assert_eq!(record.trim(), "9");
+    }
+
+    // The job is already stopped here, so the start is refused at its first check; enabling the
+    // agent is what lets the request reach it. Without the job id the start would hit the host
+    // double and report started=false instead of this refusal.
+    #[tokio::test]
+    async fn start_cluster_component_passes_the_cluster_job_to_the_agent() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut svc = cluster_job_service(dir.path());
+        Arc::get_mut(&mut svc.k0s)
+            .expect("the agent is not shared yet")
+            .set_enabled(true);
+        svc.stop_cluster_component(as_controller(StopClusterComponentRequest {
+            reset: false,
+            cluster_job_id: 7,
+        }))
+        .await
+        .expect("fence job 7");
+
+        let err = svc
+            .start_cluster_component(as_controller(StartClusterComponentRequest {
+                role: "single".into(),
+                cluster_job_id: 7,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("job 7 was stopped here");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message().contains("already stopped"),
+            "{}",
+            err.message()
+        );
+    }
+
+    // The controller does not retry a FailedPrecondition, so a request for a job that does not own
+    // the node must come back with that code, and before any k0s command (the node owns no job).
+    #[tokio::test]
+    async fn kubeconfig_and_join_token_for_another_job_are_failed_precondition() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+
+        let err = svc
+            .get_kubeconfig(as_controller(GetKubeconfigRequest {
+                cluster_job_id: 8,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("job 8 does not own this node");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        let err = svc
+            .create_k0s_join_token(as_controller(CreateK0sJoinTokenRequest {
+                cluster_job_id: 8,
+                role: "worker".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("job 8 does not own this node");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    // The reply carries the whole error chain, so an unreadable record is named for the operator.
+    #[tokio::test]
+    async fn stop_cluster_component_reports_the_file_behind_an_unreadable_record() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+        let job_file = dir.path().join("k8s-cluster").join("job");
+        std::fs::create_dir_all(job_file.parent().expect("has a parent")).expect("record dir");
+        std::fs::write(&job_file, "seven").expect("damaged record");
+
+        let resp = svc
+            .stop_cluster_component(as_controller(StopClusterComponentRequest {
+                reset: false,
+                cluster_job_id: 8,
+            }))
+            .await
+            .expect("a failed stop is a reply, not a status")
+            .into_inner();
+        assert!(!resp.stopped);
+        assert!(
+            resp.message.contains(&job_file.display().to_string()),
+            "{}",
+            resp.message
+        );
+    }
+
+    #[tokio::test]
+    async fn install_k8s_kubeconfig_requires_controller() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let svc = cluster_job_service(dir.path());
+        let msg = || InstallK8sKubeconfigRequest {
+            cluster_job_id: 7,
+            uid: 1000,
+            gid: 1000,
+            kubeconfig: "secret-kubeconfig".into(),
+        };
+
+        let err = svc
+            .install_k8s_kubeconfig(as_user(msg()))
+            .await
+            .expect_err("a user token must not install a kubeconfig");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // No component belongs to job 7, so the controller's request is refused before any write.
+        let err = svc
+            .install_k8s_kubeconfig(as_controller(msg()))
+            .await
+            .expect_err("no component belongs to job 7");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(!err.message().contains("secret-kubeconfig"));
     }
 
     #[tokio::test]
@@ -21269,6 +21647,299 @@ mod tests {
         });
         req.extensions_mut().insert(controller_identity());
         req
+    }
+
+    /// A descriptor whose socket sits where `release_stepd_tracking` derives its state
+    /// directory from (`dir`) and whose cgroup is a path inside `dir`, so nothing a start
+    /// triggers can reach the host.
+    fn confined_descriptor(
+        dir: &std::path::Path,
+        job_id: u32,
+        step_id: spur_core::step::StepId,
+    ) -> crate::stepd::StepdDescriptor {
+        let session = dir.join("runtime").join(format!("{job_id}.1.{step_id}"));
+        std::fs::create_dir_all(&session).expect("session dir");
+        crate::stepd::StepdDescriptor::new(
+            job_id,
+            1,
+            step_id,
+            0,
+            0,
+            session.join("runtime.sock"),
+            dir.join(format!("job_{job_id}_1")),
+        )
+    }
+
+    /// Tracks a numbered step of the job beside its supervisor. `release_stepd_tracking` reaps
+    /// the job's cgroup under the real cgroup root once the job's last session goes, and that
+    /// path cannot be redirected, so a sibling keeps every release in these tests from it.
+    async fn keep_job_tracked(service: &AgentService, dir: &std::path::Path, job_id: u32) {
+        let step = confined_descriptor(dir, job_id, 1);
+        service.stepds.lock().await.insert(stepd_key(&step), step);
+    }
+
+    /// A confined descriptor bound to a GPU the fixture's inventory no longer matches, so the
+    /// binding check in `start_job` fails whenever it runs.
+    fn stale_binding_descriptor(
+        dir: &std::path::Path,
+        job_id: u32,
+        binding: spur_core::gpu_binding::GpuBinding,
+    ) -> crate::stepd::StepdDescriptor {
+        let mut descriptor = confined_descriptor(dir, job_id, spur_core::step::STEP_BATCH);
+        descriptor.resources.gpu_binding = Some(binding);
+        descriptor.resources.devices.set("gpu", vec![42]);
+        descriptor
+    }
+
+    fn drift_the_inventory(service: &AgentService) {
+        let mut live = service.reporter.snapshot_resources();
+        live.devices[0].topology.as_mut().unwrap().numa_node = Some(1);
+        service.reporter.update_resources(live);
+    }
+
+    #[tokio::test]
+    async fn start_job_at_the_gate_behaves_as_before() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (service, binding, _) = gpu_dispatch_fixture();
+        let service = service.with_runtime_state_dir(dir.path());
+
+        // Still gated and the binding drifted: the supervisor is stopped and forgotten.
+        keep_job_tracked(&service, dir.path(), 601).await;
+        let drifted = stale_binding_descriptor(dir.path(), 601, binding);
+        let listener = tokio::net::UnixListener::bind(&drifted.socket_path).expect("bind");
+        let gate_descriptor = drifted.clone();
+        tokio::spawn(
+            async move { crate::stepd::serve_launch_gate(&listener, &gate_descriptor).await },
+        );
+        service
+            .stepds
+            .lock()
+            .await
+            .insert(stepd_key(&drifted), drifted);
+        drift_the_inventory(&service);
+        let error = service
+            .start_job(controller_start(601, 1))
+            .await
+            .expect_err("the drifted binding refuses the release");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(!service
+            .stepds
+            .lock()
+            .await
+            .contains_key(&(601, spur_core::step::STEP_BATCH)));
+
+        // Still gated and nothing drifted: the gate is released.
+        keep_job_tracked(&service, dir.path(), 602).await;
+        let plain = confined_descriptor(dir.path(), 602, spur_core::step::STEP_BATCH);
+        let listener = tokio::net::UnixListener::bind(&plain.socket_path).expect("bind");
+        let gate_descriptor = plain.clone();
+        let gate = tokio::spawn(async move {
+            crate::stepd::serve_launch_gate(&listener, &gate_descriptor).await
+        });
+        service.stepds.lock().await.insert(stepd_key(&plain), plain);
+        service
+            .start_job(controller_start(602, 1))
+            .await
+            .expect("a gated supervisor is released");
+        gate.await.expect("the gate closes once released");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_job_for_a_released_job_is_a_no_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (service, binding, _) = gpu_dispatch_fixture();
+        let service = service.with_runtime_state_dir(dir.path());
+        keep_job_tracked(&service, dir.path(), 603).await;
+        let descriptor = stale_binding_descriptor(dir.path(), 603, binding);
+        let listener = tokio::net::UnixListener::bind(&descriptor.socket_path).expect("bind");
+        let child = tokio::process::Command::new("sleep")
+            .arg("3600")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn dummy workload");
+        let pid = child.id().expect("pid");
+        let session = Arc::new(crate::stepd::Stepd::new(
+            executor::RunningJob::Managed { child },
+            603,
+            1,
+            spur_core::step::STEP_BATCH,
+        ));
+        let supervisor_descriptor = descriptor.clone();
+        let supervisor = tokio::spawn(async move {
+            crate::stepd::serve_launch_gate(&listener, &supervisor_descriptor).await;
+            let _ = crate::stepd::run_supervisor(listener, supervisor_descriptor, session).await;
+        });
+        crate::stepd::start_job(&descriptor, "first".into())
+            .await
+            .expect("the first release");
+        // The released supervisor reports its workload before the repeat arrives.
+        let released = loop {
+            let snapshot = crate::stepd::query_state(&descriptor, "probe".into())
+                .await
+                .expect("a supervisor past its gate answers");
+            if !snapshot.awaiting_release() {
+                break snapshot;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(released.job_pid, pid as i32);
+
+        service
+            .stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor);
+        drift_the_inventory(&service);
+        service
+            .start_job(controller_start(603, 1))
+            .await
+            .expect("a repeated release of a running job succeeds");
+        assert!(
+            service
+                .stepds
+                .lock()
+                .await
+                .contains_key(&(603, spur_core::step::STEP_BATCH)),
+            "the running supervisor stays tracked"
+        );
+        supervisor.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_job_that_cannot_query_a_launching_supervisor_stops_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (service, binding, _) = gpu_dispatch_fixture();
+        let service = service.with_runtime_state_dir(dir.path());
+        keep_job_tracked(&service, dir.path(), 604).await;
+        let descriptor = stale_binding_descriptor(dir.path(), 604, binding);
+        let listener = tokio::net::UnixListener::bind(&descriptor.socket_path).expect("bind");
+        // Accepts and never answers, as a supervisor does while it runs its prolog.
+        tokio::spawn(async move {
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            std::future::pending::<()>().await;
+        });
+        service
+            .stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor);
+        drift_the_inventory(&service);
+
+        let error = service
+            .start_job(controller_start(604, 1))
+            .await
+            .expect_err("a supervisor that does not answer is not at its gate");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(
+            service
+                .stepds
+                .lock()
+                .await
+                .contains_key(&(604, spur_core::step::STEP_BATCH)),
+            "the launching supervisor stays tracked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_job_leaves_an_allocation_only_supervisor_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (service, binding, _) = gpu_dispatch_fixture();
+        let service = service.with_runtime_state_dir(dir.path());
+        keep_job_tracked(&service, dir.path(), 605).await;
+        let mut descriptor = stale_binding_descriptor(dir.path(), 605, binding);
+        descriptor.step_id = spur_core::step::STEP_EXTERN;
+        let listener = tokio::net::UnixListener::bind(&descriptor.socket_path).expect("bind");
+        let session = Arc::new(crate::stepd::Stepd::new(
+            executor::RunningJob::AllocationOnly,
+            605,
+            1,
+            spur_core::step::STEP_EXTERN,
+        ));
+        let supervisor_descriptor = descriptor.clone();
+        let supervisor = tokio::spawn(async move {
+            let _ = crate::stepd::run_supervisor(listener, supervisor_descriptor, session).await;
+        });
+        service
+            .stepds
+            .lock()
+            .await
+            .insert(stepd_key(&descriptor), descriptor.clone());
+
+        // It has no gate, so the first start runs the binding check and sends `Start` as ever.
+        let before = loop {
+            match crate::stepd::query_state(&descriptor, "probe".into()).await {
+                Ok(snapshot) => break snapshot,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        };
+        assert!(before.awaiting_release());
+        service
+            .start_job(controller_start(605, 1))
+            .await
+            .expect("the first start of an allocation succeeds");
+        let after = crate::stepd::query_state(&descriptor, "probe".into())
+            .await
+            .expect("the supervisor answers");
+        assert!(!after.awaiting_release(), "the start is recorded");
+
+        drift_the_inventory(&service);
+        service
+            .start_job(controller_start(605, 1))
+            .await
+            .expect("a repeated start is left alone");
+        assert!(
+            service
+                .stepds
+                .lock()
+                .await
+                .contains_key(&(605, spur_core::step::STEP_EXTERN)),
+            "the running allocation stays tracked"
+        );
+        supervisor.abort();
+    }
+
+    #[test]
+    fn only_a_timeout_reads_as_a_launching_supervisor() {
+        let at_gate = crate::stepd::StepdSnapshot {
+            job_id: 1,
+            run_attempt: 1,
+            step_id: spur_core::step::STEP_BATCH,
+            active: true,
+            exit_code: None,
+            signal: None,
+            job_pid: 0,
+            cgroup_path: String::new(),
+            start_acknowledged: false,
+        };
+        let running = crate::stepd::StepdSnapshot {
+            job_pid: 4242,
+            ..at_gate.clone()
+        };
+        let started_allocation = crate::stepd::StepdSnapshot {
+            start_acknowledged: true,
+            ..at_gate.clone()
+        };
+        let io_error = |kind| Err(std::io::Error::new(kind, "x"));
+        assert_eq!(release_state(&Ok(at_gate)), ReleaseState::AtGate);
+        assert_eq!(release_state(&Ok(running)), ReleaseState::Released);
+        assert_eq!(
+            release_state(&Ok(started_allocation)),
+            ReleaseState::Released
+        );
+        assert_eq!(
+            release_state(&io_error(std::io::ErrorKind::TimedOut)),
+            ReleaseState::Launching
+        );
+        assert_eq!(
+            release_state(&io_error(std::io::ErrorKind::NotFound)),
+            ReleaseState::Unreachable
+        );
+        assert_eq!(
+            release_state(&io_error(std::io::ErrorKind::ConnectionRefused)),
+            ReleaseState::Unreachable
+        );
     }
 
     #[tokio::test]
@@ -29984,5 +30655,261 @@ mod tests {
             "non-interactive bridge dropped output after input close, got: {text:?}"
         );
         assert!(got_exit, "bridge did not report an exit status");
+    }
+
+    fn record_descriptor(
+        dir: &std::path::Path,
+        job_id: u32,
+        run_attempt: u32,
+        step_id: spur_core::step::StepId,
+        cpu_ids: Vec<u32>,
+    ) -> crate::stepd::StepdDescriptor {
+        let mut descriptor = crate::stepd::StepdDescriptor::new(
+            job_id,
+            run_attempt,
+            step_id,
+            0,
+            0,
+            dir.join(format!("{job_id}-{run_attempt}-{step_id}.sock")),
+            std::path::PathBuf::new(),
+        );
+        descriptor.resources = crate::stepd::StepdJobResources {
+            cpus: 2,
+            memory_mb: 3072,
+            memory_ceiling_mb: 7941,
+            cpu_ids,
+            ..Default::default()
+        };
+        descriptor
+    }
+
+    fn ledger_with_job(job_id: u32, run_attempt: u32) -> Arc<Mutex<NodeAllocation>> {
+        let resources = ResourceSet {
+            cpus: 8,
+            memory_mb: 16384,
+            ..ResourceSet::default()
+        };
+        let mut ledger = NodeAllocation::new("test-node".into(), &resources);
+        ledger
+            .allocate_for_job(job_id, run_attempt, 2, 3072, &[])
+            .expect("allocation");
+        Arc::new(Mutex::new(ledger))
+    }
+
+    fn empty_ledger() -> Arc<Mutex<NodeAllocation>> {
+        Arc::new(Mutex::new(NodeAllocation::new(
+            "test-node".into(),
+            &ResourceSet::default(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn a_tracked_job_is_recorded_with_its_launch_budget_and_ledger_cores() {
+        let running = new_running_jobs();
+        let mut tracked = TrackedJob::allocation_only(None);
+        tracked.cpus = 2;
+        tracked.memory_mb = 3072;
+        tracked.memory_ceiling_mb = 7941;
+        tracked.run_attempt = 1;
+        running.lock().await.insert(7, tracked);
+        let ledger = ledger_with_job(7, 1);
+        let expected_cpus = ledger
+            .lock()
+            .await
+            .owner_cpu_ids(7, 1)
+            .map(<[u32]>::to_vec)
+            .unwrap();
+        let stepds = Arc::new(Mutex::new(HashMap::new()));
+
+        let record = job_allocation_record(&running, &ledger, &stepds, 7)
+            .await
+            .expect("a record");
+
+        assert_eq!(record.cpus, 2);
+        assert_eq!(record.memory_mb, 3072);
+        assert_eq!(record.memory_ceiling_mb, 7941);
+        assert_eq!(record.cpu_ids, expected_cpus);
+        assert_eq!(record.cpu_ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_job_at_its_start_gate_has_a_record_without_a_cgroup() {
+        // The supervisor creates the job's cgroup only after the gate opens; the record must not
+        // depend on it.
+        let running = new_running_jobs();
+        let mut tracked = TrackedJob::allocation_only(None);
+        tracked.cpus = 2;
+        tracked.memory_mb = 3072;
+        tracked.run_attempt = 1;
+        assert!(tracked.cgroup_path.is_none());
+        running.lock().await.insert(7, tracked);
+        let stepds = Arc::new(Mutex::new(HashMap::new()));
+
+        let record = job_allocation_record(&running, &ledger_with_job(7, 1), &stepds, 7).await;
+
+        assert!(record.is_some());
+    }
+
+    fn tracked_attempt(run_attempt: u32) -> TrackedJob {
+        let mut tracked = TrackedJob::allocation_only(None);
+        tracked.cpus = 2;
+        tracked.memory_mb = 1024;
+        tracked.memory_ceiling_mb = 0;
+        tracked.run_attempt = run_attempt;
+        tracked
+    }
+
+    fn sessions_of(descriptors: Vec<crate::stepd::StepdDescriptor>) -> Arc<Mutex<StepdMap>> {
+        let mut sessions: StepdMap = HashMap::new();
+        for descriptor in descriptors {
+            sessions.insert(stepd_key(&descriptor), descriptor);
+        }
+        Arc::new(Mutex::new(sessions))
+    }
+
+    #[tokio::test]
+    async fn the_job_owning_descriptor_is_the_record_the_job_cgroup_is_built_from() {
+        // After a restart the tracked entry is rebuilt and the ledger replayed; the replayed ledger
+        // may differ from what the supervisor was launched with, which is what the cgroup uses.
+        let state = tempfile::tempdir().expect("state");
+        let running = new_running_jobs();
+        running.lock().await.insert(7, tracked_attempt(2));
+        let stepds = sessions_of(vec![
+            record_descriptor(state.path(), 7, 1, spur_core::step::STEP_BATCH, vec![4, 5]),
+            record_descriptor(state.path(), 7, 2, spur_core::step::STEP_BATCH, vec![6, 7]),
+        ]);
+        let ledger = ledger_with_job(7, 2);
+        assert_ne!(
+            ledger.lock().await.owner_cpu_ids(7, 2).map(<[u32]>::to_vec),
+            Some(vec![6, 7]),
+            "the fixture ledger must differ from the descriptor"
+        );
+
+        let record = job_allocation_record(&running, &ledger, &stepds, 7)
+            .await
+            .expect("a record");
+
+        assert_eq!(record.cpu_ids, vec![6, 7]);
+        assert_eq!(record.memory_mb, 3072);
+        assert_eq!(record.memory_ceiling_mb, 7941);
+    }
+
+    #[tokio::test]
+    async fn a_step_descriptor_is_not_taken_for_the_job() {
+        let state = tempfile::tempdir().expect("state");
+        let step = record_descriptor(state.path(), 7, 1, 3, vec![6, 7]);
+        let stepds = sessions_of(vec![step]);
+
+        let alone = job_allocation_record(&new_running_jobs(), &empty_ledger(), &stepds, 7).await;
+        assert!(alone.is_none(), "a numbered step is not the job");
+
+        let running = new_running_jobs();
+        running.lock().await.insert(7, tracked_attempt(1));
+        let record = job_allocation_record(&running, &ledger_with_job(7, 1), &stepds, 7)
+            .await
+            .expect("the tracked job is the record");
+        assert_eq!(record.memory_mb, 1024, "from the tracked job, not the step");
+        assert_ne!(record.cpu_ids, vec![6, 7]);
+    }
+
+    #[tokio::test]
+    async fn a_redispatchs_descriptor_wins_over_the_old_attempts_tracked_entry() {
+        let state = tempfile::tempdir().expect("state");
+        let running = new_running_jobs();
+        running.lock().await.insert(7, tracked_attempt(1));
+        let stepds = sessions_of(vec![record_descriptor(
+            state.path(),
+            7,
+            2,
+            spur_core::step::STEP_BATCH,
+            vec![2, 3],
+        )]);
+
+        let record = job_allocation_record(&running, &empty_ledger(), &stepds, 7)
+            .await
+            .expect("a record");
+        assert_eq!(record.cpu_ids, vec![2, 3]);
+
+        let older = sessions_of(vec![record_descriptor(
+            state.path(),
+            7,
+            1,
+            spur_core::step::STEP_BATCH,
+            vec![2, 3],
+        )]);
+        running.lock().await.insert(7, tracked_attempt(2));
+        let record = job_allocation_record(&running, &empty_ledger(), &older, 7)
+            .await
+            .expect("a record");
+        assert_eq!(record.memory_mb, 1024, "an older descriptor does not count");
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_only_record_is_used_before_the_tracked_entry_exists() {
+        let state = tempfile::tempdir().expect("state");
+        let stepds = sessions_of(vec![
+            record_descriptor(state.path(), 7, 1, spur_core::step::STEP_BATCH, vec![4, 5]),
+            record_descriptor(state.path(), 7, 2, spur_core::step::STEP_BATCH, vec![0, 1]),
+        ]);
+
+        let record = job_allocation_record(&new_running_jobs(), &empty_ledger(), &stepds, 7)
+            .await
+            .expect("a record");
+
+        assert_eq!(record.cpu_ids, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn start_cluster_component_without_a_record_of_the_job_is_unavailable() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut svc = cluster_job_service(dir.path());
+        let k0s = Arc::get_mut(&mut svc.k0s).expect("the agent is not shared yet");
+        k0s.set_enabled(true);
+        k0s.allow_start_under_double();
+
+        let err = svc
+            .start_cluster_component(as_controller(StartClusterComponentRequest {
+                role: "worker".into(),
+                cluster_job_id: 7,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("no record of job 7 on this node");
+
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            err.message().contains("not been launched"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_with_no_cores_is_still_a_record() {
+        let state = tempfile::tempdir().expect("state");
+        let descriptor =
+            record_descriptor(state.path(), 7, 1, spur_core::step::STEP_BATCH, Vec::new());
+        let mut sessions: StepdMap = HashMap::new();
+        sessions.insert(stepd_key(&descriptor), descriptor);
+        let stepds = Arc::new(Mutex::new(sessions));
+
+        let record = job_allocation_record(&new_running_jobs(), &empty_ledger(), &stepds, 7)
+            .await
+            .expect("a record");
+
+        assert!(record.cpu_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_with_neither_a_tracked_entry_nor_a_descriptor_has_no_record() {
+        let state = tempfile::tempdir().expect("state");
+        let other = record_descriptor(state.path(), 8, 1, spur_core::step::STEP_BATCH, vec![0]);
+        let mut sessions: StepdMap = HashMap::new();
+        sessions.insert(stepd_key(&other), other);
+        let stepds = Arc::new(Mutex::new(sessions));
+
+        let record = job_allocation_record(&new_running_jobs(), &empty_ledger(), &stepds, 7).await;
+
+        assert!(record.is_none());
     }
 }

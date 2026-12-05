@@ -73,6 +73,10 @@ Common flags:
    * - ``--reservation``
      - ``-R``
      - Filter by reservation (comma-separated list).
+   * - ``--k8s``
+     -
+     - Show only Kubernetes cluster jobs, with the cluster's name and phase
+       (see :ref:`squeue-k8s`).
    * - ``--format``
      - ``-o``
      - Custom column format (see below).
@@ -170,6 +174,58 @@ is a normalized float, ``%Q`` the integer); Spur exposes the integer under both.
    squeue -p gpu -o "%.18i %.9P %.8T %.10M %R"
    squeue --states=PD,R --noheader
 
+.. _squeue-k8s:
+
+Kubernetes cluster jobs
+~~~~~~~~~~~~~~~~~~~~~~~
+
+A job submitted with ``sbatch --k8s`` is a Kubernetes cluster
+(see :doc:`kubernetes-clusters`). When at least one listed job is a cluster
+job, the default and ``--long`` layouts append two columns, ``K8S_CLUSTER`` and
+``K8S_PHASE``, and give ``NODELIST(REASON)`` a minimum width so they line up.
+A queue with no cluster job prints the usual columns, and an explicit
+``-o``/``-O`` or ``--start`` is never changed.
+
+``squeue --k8s`` lists only cluster jobs, with ``K8S_CLUSTER``, ``K8S_PHASE``
+and ``K8S_CONTROL_PLANE`` before ``NODELIST(REASON)``. It combines with the
+other filters (``--me``, ``-u``, ``-t``, ``-p``). With ``--long`` it also shows
+``STATE`` and ``TIME_LIMIT``. An explicit ``-o``/``-O`` chooses the columns, and
+``--start`` keeps its own layout over both ``--k8s`` and ``--long``. With no
+cluster jobs it prints only the header. Against a controller that predates
+cluster jobs, ``--k8s`` fails with an error rather than listing every job.
+
+For a cluster job the last column of a plain ``squeue`` line is the phase, so
+scripts should select columns with ``-o`` or ``-O``.
+
+Four fields are available through ``-O``. A job that is not a cluster job
+prints an empty value. A cluster job prints ``-`` for a value the controller
+has not set yet, such as the phase before the cluster exists.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 22 52
+
+   * - ``-O`` field
+     - Column
+     - Value
+   * - ``K8sCluster``
+     - ``K8S_CLUSTER``
+     - The cluster's name.
+   * - ``K8sPhase``
+     - ``K8S_PHASE``
+     - ``provisioning``, ``ready``, ``degraded``, or ``down``.
+   * - ``K8sControlPlane``
+     - ``K8S_CONTROL_PLANE``
+     - The control-plane nodes, as a hostlist.
+   * - ``K8sApi``
+     - ``K8S_API``
+     - The API server endpoint.
+
+.. code-block:: bash
+
+   squeue --k8s
+   squeue -O "JobID,K8sCluster,K8sPhase,K8sApi"
+
 Verbose field names — ``squeue -O``/``--Format``
 ------------------------------------------------
 
@@ -192,7 +248,8 @@ is an error, matching Slurm.
    squeue -O "JobID:.18,Priority,Reason"
 
 Supported field names: ``Account``, ``ArrayJobID``, ``Command``, ``Comment``,
-``EndTime``, ``GRES``, ``JobID``, ``Name``, ``NodeList``, ``NumCPUs``,
+``EndTime``, ``GRES``, ``JobID``, ``K8sApi``, ``K8sCluster``,
+``K8sControlPlane``, ``K8sPhase``, ``Name``, ``NodeList``, ``NumCPUs``,
 ``NumNodes``, ``Partition``, ``Priority``, ``PriorityLong``, ``QOS``,
 ``Reason``, ``ReasonList``, ``Reservation``, ``SchedNodes``, ``StartTime``,
 ``State``, ``StateCompact``, ``SubmitTime``, ``TimeLeft``, ``TimeLimit``,
@@ -971,6 +1028,13 @@ is the projected end of its grace, not the time it finished: use ``job_state``
 to tell whether a job has ended. The same job object also reports
 ``cpus_per_gpu`` and ``memory_per_gpu``, both ``null`` when the job did not
 request them.
+
+Kubernetes cluster jobs
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For a job run with ``--k8s``, ``scontrol show job`` adds a line with
+``K8sCluster``, ``K8sDistro``, ``K8sPhase``, ``K8sControlPlane``, and
+``K8sApi``. See :doc:`kubernetes-clusters`.
 
 .. _preemption-grace-user:
 

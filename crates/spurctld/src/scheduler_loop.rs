@@ -32,7 +32,9 @@ use crate::raft::RaftHandle;
 use crate::victim_order::{victim_facts, RankKey, VictimOrder};
 
 mod preemption;
-use preemption::{satisfiable_victim_set, Snapshot as PreemptionSnapshot, VictimPool};
+use preemption::{
+    awaits_cluster_teardown, satisfiable_victim_set, Snapshot as PreemptionSnapshot, VictimPool,
+};
 use spur_sched::immediate::SearchBudget;
 
 /// Upper bound on a single CancelJob RPC (connect + call) when the caller
@@ -545,6 +547,15 @@ async fn process_assignment_inner(
         }
     }
 
+    if let Some(refusal) = cluster_job_start_refusal(&cluster, &spec, &placement_nodes, |user| {
+        crate::k8s_submit::lookup_owner_groups(&user)
+    })
+    .await
+    {
+        refuse_cluster_job_start(&cluster, &job, refusal);
+        return false;
+    }
+
     // Run PrologSlurmctld before any node is touched. In Slurm it gates node
     // access: a failure must abort admission before allocations are registered,
     // the node prolog (prolog_slurmd) runs, or anything launches. The job is
@@ -707,7 +718,12 @@ async fn process_assignment_inner(
     };
 
     let dispatched = dispatch_spec.is_some();
-    if let Some(dspec) = dispatch_spec {
+    if let Some(mut dspec) = dispatch_spec {
+        // The stored spec keeps the user's environment; only what reaches the agent is rewritten.
+        if let Some(k8s) = dspec.k8s.clone() {
+            let api_host = crate::k8s_job_lifecycle::planned_api_host(&cluster, &k8s, &all_nodes);
+            crate::k8s_job_lifecycle::apply_k8s_job_env(&mut dspec, job_id, &api_host);
+        }
         match confirm_dispatch_on_nodes(
             cluster.clone(),
             job_id,
@@ -757,9 +773,11 @@ async fn process_assignment_inner(
         return false;
     }
 
+    // A cluster job's script waits for its cluster; the lifecycle loop releases it.
+    let released_here = dispatched && job.spec.k8s.is_none();
     // The job is Running and committed, so anything it launches can now be
     // resolved by the controller. Only here is the workload let go.
-    if dispatched && !start_job_on_nodes(&cluster, job_id, run_attempt, &dispatch_nodes).await {
+    if released_here && !start_job_on_nodes(&cluster, job_id, run_attempt, &dispatch_nodes).await {
         cancel_job_on_nodes(&cluster, job_id, run_attempt, &dispatch_nodes, 0).await;
         // Already Running, so without a transition it would hold its nodes. Both
         // calls name this attempt: the awaits above give a requeue time to land.
@@ -780,7 +798,7 @@ async fn process_assignment_inner(
 /// took it. A node that does not leaves its supervisor at the gate, where it
 /// times out — so the caller has to tear the run down rather than leave a job
 /// Running with nothing behind it on some of its nodes.
-async fn start_job_on_nodes(
+pub(crate) async fn start_job_on_nodes(
     cluster: &Arc<ClusterManager>,
     job_id: spur_core::job::JobId,
     run_attempt: u32,
@@ -1790,6 +1808,14 @@ async fn try_preempt_with_handoffs<'j>(
                 break;
             }
         }
+        if !waiting_on_release {
+            waiting_on_release = awaits_cluster_teardown(
+                &snapshot.tearing_down,
+                pending.job_id,
+                |_| Some(prepared.scope()),
+                budget,
+            )?;
+        }
         if waiting_on_release {
             continue;
         }
@@ -2288,13 +2314,19 @@ fn reclaimers<'j>(
 }
 
 /// The unscheduled jobs to forward to federated peers: those still within their
-/// limits after this pass's starts and the evictions in flight.
-fn federation_candidates(
+/// limits after this pass's starts and the evictions in flight. A cluster job stays
+/// home: an older peer drops the cluster request and would run it as an ordinary job.
+pub(crate) fn federation_candidates(
     limits: &LimitAdmission<'_>,
     unscheduled: &[&spur_core::job::Job],
 ) -> Vec<spur_core::job::Job> {
     limits
-        .fitting(unscheduled.iter().copied())
+        .fitting(
+            unscheduled
+                .iter()
+                .copied()
+                .filter(|job| job.spec.k8s.is_none()),
+        )
         .into_iter()
         .cloned()
         .collect()
@@ -2436,6 +2468,15 @@ pub(crate) async fn reclaim_for_unplaced(
 
     for reclaimer in unplaced {
         if !fits(reclaimer) {
+            continue;
+        }
+        let tearing = awaits_cluster_teardown(
+            &snapshot.tearing_down,
+            reclaimer.job_id,
+            |b| spur_sched::immediate::PlacementScope::new(reclaimer, &snapshot.nodes, b),
+            budget,
+        );
+        if tearing != Some(false) {
             continue;
         }
         // An opportunistic reclaimer displaces only opportunistic work strictly
@@ -2949,6 +2990,7 @@ fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
         cpus_per_gpu: s.cpus_per_gpu,
         memory_per_gpu_mb: s.memory_per_gpu_mb.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(s.script_placement),
+        k8s: s.k8s.as_ref().map(crate::server::k8s_spec_to_proto),
     }
 }
 
@@ -2984,6 +3026,8 @@ struct AgentDispatchParams<'a> {
     /// unknown at dispatch time.
     node_memory_ceiling_mb: u64,
     script_placement: ResolvedPlacement,
+    /// 0 keeps the agent's default gate timeout; a cluster job holds its script far longer.
+    start_gate_timeout_secs: u32,
 }
 
 /// Resolved output paths reported by an agent after a successful launch.
@@ -3240,6 +3284,8 @@ async fn dispatch_to_agent(
         cpus_per_gpu: spec.cpus_per_gpu,
         memory_per_gpu_mb: spec.memory_per_gpu_mb.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(spec.script_placement),
+        // The agent runs the job's script; the controller alone drives the cluster.
+        k8s: None,
     };
 
     let response = client
@@ -3262,6 +3308,7 @@ async fn dispatch_to_agent(
             layout_revision: Some(params.layout_revision),
             node_memory_ceiling_mb: params.node_memory_ceiling_mb,
             script_placement: params.script_placement.to_string(),
+            start_gate_timeout_secs: params.start_gate_timeout_secs,
         })
         .await
         .map_err(dispatch_error_from_status)?;
@@ -3642,9 +3689,121 @@ fn refuse_run_placement(
                 run_attempt,
                 spare_requeue_budget,
             ) {
-                error!(job_id, error = %e, "failed to back off for an agent without script placement");
+                error!(job_id, error = %e, "failed to back off a job whose placement was refused");
             }
         }
+    }
+}
+
+/// Assignments are handled one after another, so a hung directory lookup would stall every job's
+/// start; past this bound the owner's groups count as unreadable and the job waits.
+const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn group_lookup_within<F>(bound: Duration, lookup: F) -> Result<Vec<String>, String>
+where
+    F: std::future::Future<Output = Result<Vec<String>, String>>,
+{
+    tokio::time::timeout(bound, lookup)
+        .await
+        .unwrap_or_else(|_| Err("the group lookup did not answer in time".to_string()))
+}
+
+/// Re-checked at start: the owner's permission may have been revoked since submit, and an agent
+/// that cannot run a cluster job must not be charged for one.
+pub(crate) async fn cluster_job_start_refusal<F>(
+    cluster: &ClusterManager,
+    spec: &spur_core::job::JobSpec,
+    nodes: &[Node],
+    lookup_groups: F,
+) -> Option<crate::k8s_submit::K8sStartRefusal>
+where
+    F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
+{
+    cluster_job_start_refusal_within(
+        OWNER_GROUP_LOOKUP_TIMEOUT,
+        cluster,
+        spec,
+        nodes,
+        lookup_groups,
+    )
+    .await
+}
+
+async fn cluster_job_start_refusal_within<F>(
+    lookup_bound: Duration,
+    cluster: &ClusterManager,
+    spec: &spur_core::job::JobSpec,
+    nodes: &[Node],
+    lookup_groups: F,
+) -> Option<crate::k8s_submit::K8sStartRefusal>
+where
+    F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
+{
+    spec.k8s.as_ref()?;
+    // Checked here as well as at submit: a failover can leave a controller that booted without
+    // the lifecycle loop.
+    if !cluster.cluster_loops_started() {
+        return Some(crate::k8s_submit::K8sStartRefusal::FeatureOff(
+            crate::k8s_submit::FEATURE_OFF_MESSAGE.to_string(),
+        ));
+    }
+    let groups = if crate::k8s_submit::owner_groups_wanted(&cluster.config().auth) {
+        let user = spec.user.clone();
+        // An NSS lookup can block on the network; keep it off the scheduler's runtime threads.
+        let lookup = async {
+            tokio::task::spawn_blocking(move || lookup_groups(user))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        };
+        group_lookup_within(lookup_bound, lookup).await
+    } else {
+        Ok(Vec::new())
+    };
+    let evidence = crate::k8s_submit::read_owner_evidence(cluster, spec, groups);
+    crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence)
+}
+
+/// Waits for a condition outside the job's control (an unreadable permission source, an agent that
+/// cannot host it). It never spends the requeue budget, so the job resumes on its own once the
+/// condition clears instead of parking at `max_batch_requeue`.
+fn defer_job_without_spending_requeues(
+    cluster: &ClusterManager,
+    job: &spur_core::job::Job,
+    detail: String,
+) {
+    let job_id = job.job_id;
+    warn!(job_id, "{detail}");
+    let _ = cluster.set_job_launch_failure_detail(job_id, detail);
+    let run_attempt = job.run_attempt.saturating_add(1);
+    if let Err(e) = cluster.backoff_pending_job_after_dispatch_failure(job_id, run_attempt, true) {
+        error!(job_id, error = %e, "failed to defer a cluster job that cannot start yet");
+    }
+}
+
+/// An owner who may no longer run a cluster job, or a controller that does not run them, ends the
+/// job. A condition that can clear (an unreadable permission source, an unsupported agent) only
+/// delays it.
+fn refuse_cluster_job_start(
+    cluster: &ClusterManager,
+    job: &spur_core::job::Job,
+    refusal: crate::k8s_submit::K8sStartRefusal,
+) {
+    use crate::k8s_submit::K8sStartRefusal;
+
+    let job_id = job.job_id;
+    let detail = match refusal {
+        K8sStartRefusal::OwnerUndetermined(detail) | K8sStartRefusal::AgentsUnsupported(detail) => {
+            return defer_job_without_spending_requeues(cluster, job, detail);
+        }
+        K8sStartRefusal::OwnerNotPermitted(detail) | K8sStartRefusal::FeatureOff(detail) => detail,
+    };
+    warn!(job_id, "{detail}");
+    let run_attempt = job.run_attempt.saturating_add(1);
+    if let Err(e) = cluster.hold_job_for_launch_failure(job_id, Some(&detail), run_attempt) {
+        error!(job_id, error = %e, "failed to record why a cluster job was refused");
+    }
+    if let Err(e) = cluster.cancel_job_as_system(job_id) {
+        error!(job_id, error = %e, reason = %detail, "failed to cancel a refused cluster job");
     }
 }
 
@@ -3732,6 +3891,11 @@ async fn confirm_dispatch_on_nodes(
     let modex_fence_timeout_secs = cluster.config().mpi.modex_fence_timeout_secs;
     let modex_verify_timeout_secs = cluster.config().mpi.modex_verify_timeout_secs;
     let dispatch_timeout = dispatch_deadline(&cluster);
+
+    let start_gate_timeout_secs = crate::k8s_job_lifecycle::start_gate_timeout_for(
+        &spec,
+        cluster.k8s_provisioning_timeout_secs(),
+    );
 
     // As this run's reservation recorded it.
     let script_placement = cluster.get_job(job_id).map_or_else(
@@ -3868,6 +4032,7 @@ async fn confirm_dispatch_on_nodes(
                 layout_revision: delivery.revision,
                 node_memory_ceiling_mb,
                 script_placement,
+                start_gate_timeout_secs,
             };
             let pmix_plan = match build_pmix_plan_proto(&params, &spec, tasks_per_node) {
                 Ok(Some(plan)) => plan,
@@ -3959,6 +4124,7 @@ async fn confirm_dispatch_on_nodes(
                 layout_revision: delivery.revision,
                 node_memory_ceiling_mb,
                 script_placement,
+                start_gate_timeout_secs,
             };
             let dispatch = dispatch_to_agent(&agent_addr, &params);
             // The join below drains every node, so one agent that accepts the call and never answers
@@ -5136,6 +5302,26 @@ pub(crate) mod tests {
         build_exclusive_allocation, build_node_allocation, ResourceAllocations, ResourceSet,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn federation_forward_conversion_carries_the_k8s_request() {
+        let spec = JobSpec {
+            k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: spur_core::k8s_job::K8sDistro::K0s,
+                control_plane: 3,
+                submit_grant_unverifiable: false,
+            }),
+            ..Default::default()
+        };
+        let wire = core_spec_to_proto(&spec)
+            .k8s
+            .expect("k8s request forwarded");
+        assert_eq!(wire.name, "dev");
+        assert_eq!(wire.distro, "k0s");
+        assert_eq!(wire.control_plane, 3);
+        assert!(core_spec_to_proto(&JobSpec::default()).k8s.is_none());
+    }
 
     #[test]
     fn stall_reporter_reports_a_stalled_leader_once_per_window() {
@@ -7625,6 +7811,7 @@ pub(crate) mod tests {
             /// start_job fails, standing in for a node that confirmed its
             /// launch but could not then release the workload.
             reject_start: bool,
+            start_calls: Arc<AtomicU32>,
             cancelled_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
             cancel_requests: Arc<std::sync::Mutex<Vec<spur_proto::proto::AgentCancelJobRequest>>>,
             signal_requests: Arc<std::sync::Mutex<Vec<spur_proto::proto::AgentSignalJobRequest>>>,
@@ -7648,6 +7835,7 @@ pub(crate) mod tests {
                 &self,
                 _request: tonic::Request<spur_proto::proto::AgentStartJobRequest>,
             ) -> Result<tonic::Response<()>, tonic::Status> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
                 if self.reject_start {
                     return Err(tonic::Status::internal("job has not been started yet"));
                 }
@@ -7898,6 +8086,16 @@ pub(crate) mod tests {
                 Err(tonic::Status::unimplemented("not used in tests"))
             }
 
+            async fn install_k8s_kubeconfig(
+                &self,
+                _request: tonic::Request<spur_proto::proto::InstallK8sKubeconfigRequest>,
+            ) -> Result<
+                tonic::Response<spur_proto::proto::InstallK8sKubeconfigResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used in tests"))
+            }
+
             async fn create_k0s_join_token(
                 &self,
                 _request: tonic::Request<spur_proto::proto::CreateK0sJoinTokenRequest>,
@@ -7918,6 +8116,14 @@ pub(crate) mod tests {
                 &self,
                 _request: tonic::Request<spur_proto::proto::DeleteK8sNodeRequest>,
             ) -> Result<tonic::Response<spur_proto::proto::DeleteK8sNodeResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used in tests"))
+            }
+
+            async fn list_k8s_nodes(
+                &self,
+                _request: tonic::Request<spur_proto::proto::ListK8sNodesRequest>,
+            ) -> Result<tonic::Response<spur_proto::proto::ListK8sNodesResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("not used in tests"))
             }
@@ -8030,6 +8236,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8076,6 +8283,7 @@ pub(crate) mod tests {
                 fanout_calls: capture.then(|| fanout_calls.clone()),
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8099,9 +8307,19 @@ pub(crate) mod tests {
             std::net::SocketAddr,
             Arc<std::sync::Mutex<Vec<spur_proto::proto::LaunchJobRequest>>>,
         ) {
+            let (addr, launches, _) = spawn_mock_agent_counting_starts().await;
+            (addr, launches)
+        }
+
+        async fn spawn_mock_agent_counting_starts() -> (
+            std::net::SocketAddr,
+            Arc<std::sync::Mutex<Vec<spur_proto::proto::LaunchJobRequest>>>,
+            Arc<AtomicU32>,
+        ) {
             let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let addr = incoming.local_addr().unwrap();
             let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicU32::new(0));
             let agent = MockAgent {
                 cancel_calls: Arc::new(AtomicU32::new(0)),
                 release_pmix_calls: Arc::new(AtomicU32::new(0)),
@@ -8112,6 +8330,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: Some(launches.clone()),
                 reject_start: false,
+                start_calls: starts.clone(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8128,7 +8347,7 @@ pub(crate) mod tests {
                     .serve_with_incoming(incoming)
                     .await;
             });
-            (addr, launches)
+            (addr, launches, starts)
         }
 
         /// Mock agent whose launch_job always fails with `status`.
@@ -8147,6 +8366,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8182,6 +8402,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8217,6 +8438,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: true,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: Default::default(),
@@ -8256,6 +8478,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: cancelled_attempts.clone(),
                 cancel_requests: Default::default(),
@@ -8295,6 +8518,7 @@ pub(crate) mod tests {
                 fanout_calls: None,
                 launch_requests: None,
                 reject_start: false,
+                start_calls: Default::default(),
                 cancel_delay: Duration::ZERO,
                 cancelled_attempts: Default::default(),
                 cancel_requests: cancel_requests.clone(),
@@ -10874,6 +11098,397 @@ pub(crate) mod tests {
             );
         }
 
+        fn cluster_jobs_config() -> SlurmConfig {
+            let mut config = test_config();
+            config.cluster.enabled = true;
+            config
+        }
+
+        fn cluster_job_spec(name: &str, owner: &str) -> JobSpec {
+            JobSpec {
+                user: owner.into(),
+                exclusive: true,
+                k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                    name: name.into(),
+                    distro: spur_core::k8s_job::K8sDistro::K0s,
+                    control_plane: 1,
+                    submit_grant_unverifiable: false,
+                }),
+                ..batch_spec(name, 1)
+            }
+        }
+
+        fn cluster_capable() -> Vec<String> {
+            vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn job_start_fails_when_owner_is_no_longer_an_operator() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = cluster_jobs_config();
+            config.auth.cluster_admins = vec!["erin".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("alice", "Operator");
+
+            let revoked = submit_and_wait(&cm, cluster_job_spec("revoked", "alice"));
+            cm.association_cache().insert_admin_level("alice", "None");
+            assert!(
+                !process_assignment(cm.clone(), assignment(revoked, &["n1"]), false).await,
+                "the loaded accounting cache no longer grants the owner an operator level"
+            );
+            wait_for("cluster job cancelled", || {
+                cm.get_job(revoked)
+                    .is_some_and(|j| j.state == JobState::Cancelled)
+            });
+            let job = cm.get_job(revoked).unwrap();
+            assert!(
+                job.state_reason().contains("no longer permitted"),
+                "{}",
+                job.state_reason()
+            );
+            assert!(!job.holds_a_placement());
+
+            for owner in ["root", "erin"] {
+                let id = submit_and_wait(&cm, cluster_job_spec(&format!("ok-{owner}"), owner));
+                assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                cm.cancel_job_as_system(id).unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_starts_for_a_cached_operator() {
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("olga", "Operator");
+
+            let id = submit_and_wait(&cm, cluster_job_spec("op", "olga"));
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(cm.get_job(id).unwrap().holds_a_placement());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_start_gate_keeps_the_timeout_the_controller_booted_with() {
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
+            let booted = cm.config().cluster.k8s_provisioning_timeout_secs;
+            let (addr, launches, _) = spawn_mock_agent_counting_starts().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("olga", "Operator");
+            let mut lowered = (*cm.config()).clone();
+            lowered.cluster.k8s_provisioning_timeout_secs = 1;
+            cm.replace_config_for_test(lowered);
+
+            let id = submit_and_wait(&cm, cluster_job_spec("dev", "olga"));
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+
+            let launches = launches.lock().unwrap();
+            assert_eq!(
+                launches[0].start_gate_timeout_secs as u64,
+                booted + crate::k8s_job_lifecycle::START_GATE_SLACK_SECS
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_is_not_released_at_dispatch() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
+            let (addr, launches, starts) = spawn_mock_agent_counting_starts().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            cm.association_cache()
+                .insert_admin_level("olga", "Operator");
+
+            let mut spec = cluster_job_spec("dev", "olga");
+            spec.environment
+                .insert("KUBECONFIG".into(), "/tmp/mine".into());
+            let id = submit_and_wait(&cm, spec);
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Running);
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                job.spec.environment.get("KUBECONFIG").map(String::as_str),
+                Some("/tmp/mine"),
+                "the stored spec keeps the user's value"
+            );
+            let launches = launches.lock().unwrap();
+            assert_eq!(launches.len(), 1);
+            let request = &launches[0];
+            assert_eq!(
+                request.start_gate_timeout_secs as u64,
+                cm.config().cluster.k8s_provisioning_timeout_secs
+                    + crate::k8s_job_lifecycle::START_GATE_SLACK_SECS
+            );
+            let env = &request.spec.as_ref().unwrap().environment;
+            assert_eq!(env["KUBECONFIG"], format!("/run/spur/k8s/{id}/kubeconfig"));
+            assert_eq!(env["SPUR_K8S_NAME"], "dev");
+            assert!(env["SPUR_K8S_API"].starts_with("https://"));
+            assert!(env["SPUR_K8S_API"].ends_with(":6443"));
+            let k8s = job.spec.k8s.as_ref().unwrap();
+            let planned = crate::k8s_job_lifecycle::planned_api_host(&cm, k8s, &["n1".into()]);
+            assert_eq!(
+                env["SPUR_K8S_API"],
+                crate::k8s_job_lifecycle::api_endpoint(&planned)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_ordinary_job_is_released_at_dispatch_as_before() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, launches, starts) = spawn_mock_agent_counting_starts().await;
+            register_node_at(&cm, "n1", addr);
+
+            let id = submit_and_wait(&cm, batch_spec("plain", 1));
+            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+
+            assert_eq!(cm.get_job(id).unwrap().state, JobState::Running);
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            let launches = launches.lock().unwrap();
+            assert_eq!(launches[0].start_gate_timeout_secs, 0);
+            assert!(launches[0].spec.as_ref().unwrap().environment.is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_waits_while_the_accounting_cache_is_cold() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let mut config = cluster_jobs_config();
+            config.accounting.database_url = "postgres://unused".into();
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, launches) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+            assert!(!cm.association_cache().is_loaded());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("cold", "olga"));
+            assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            wait_for("back-off applied", || {
+                cm.get_job(id)
+                    .is_some_and(|j| j.pending_reason == PendingReason::JobLaunchFailure)
+            });
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert!(!job.holds_a_placement());
+            assert!(
+                job.state_reason().contains("waiting to check"),
+                "{}",
+                job.state_reason()
+            );
+            assert!(launches.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_group_lookup_that_does_not_answer_is_undetermined() {
+            use crate::k8s_submit::K8sStartRefusal;
+
+            let answer = group_lookup_within(Duration::ZERO, std::future::pending()).await;
+            assert!(answer.is_err());
+            let prompt =
+                group_lookup_within(Duration::from_secs(5), async { Ok(vec!["ops".into()]) });
+            assert_eq!(prompt.await, Ok(vec!["ops".to_string()]));
+
+            let dir = TempDir::new().unwrap();
+            let mut config = cluster_jobs_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let spec = cluster_job_spec("hung", "gina");
+            let lookup = |_user: String| Err("the group lookup did not answer in time".to_string());
+            assert!(matches!(
+                cluster_job_start_refusal(&cm, &spec, &[], lookup).await,
+                Some(K8sStartRefusal::OwnerUndetermined(_))
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_undetermined_owner_never_spends_the_requeue_budget() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let mut config = cluster_jobs_config();
+            config.accounting.database_url = "postgres://unused".into();
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("patient", "olga"));
+            let refusals = crate::cluster::MAX_SPARED_DISPATCHES + 4;
+            for attempt in 1..=refusals {
+                assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                wait_for("deferral recorded", || {
+                    cm.get_job(id).is_some_and(|j| j.run_attempt >= attempt)
+                });
+            }
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.requeue_count, 0);
+            assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_starts_for_a_group_based_operator() {
+            use crate::k8s_submit::K8sStartRefusal;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = cluster_jobs_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let spec = cluster_job_spec("grp", "gina");
+            let refusal = |lookup: fn(String) -> Result<Vec<String>, String>| {
+                cluster_job_start_refusal(&cm, &spec, &[], lookup)
+            };
+
+            assert_eq!(refusal(|_| Ok(vec!["ops".into()])).await, None);
+            assert!(matches!(
+                refusal(|_| Ok(vec!["users".into()])).await,
+                Some(K8sStartRefusal::OwnerNotPermitted(_))
+            ));
+            assert!(matches!(
+                refusal(|_| Err("nss unreachable".into())).await,
+                Some(K8sStartRefusal::OwnerUndetermined(_))
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_is_not_started_when_the_feature_is_off() {
+            use crate::k8s_submit::K8sStartRefusal;
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = test_config();
+            config.cluster.enabled = false;
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, launches) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+
+            // A controller that never accepted the job, e.g. one reached by a failover.
+            let id = 50;
+            let spec = cluster_job_spec("off", "root");
+            crate::raft::StateMachineApply::apply_operation(
+                &*cm,
+                &spur_core::wal::WalOperation::JobSubmit {
+                    job_id: id,
+                    spec: Box::new(spec.clone()),
+                },
+            );
+            assert!(matches!(
+                cluster_job_start_refusal(&cm, &spec, &[], |_| Ok(Vec::new())).await,
+                Some(K8sStartRefusal::FeatureOff(_))
+            ));
+
+            assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            wait_for("job cancelled", || {
+                cm.get_job(id)
+                    .is_some_and(|j| j.state == JobState::Cancelled)
+            });
+            assert!(launches.lock().unwrap().is_empty());
+
+            let ordinary = submit_and_wait(&cm, batch_spec("ordinary", 1));
+            assert!(process_assignment(cm.clone(), assignment(ordinary, &["n1"]), false).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_start_check_bounds_a_group_lookup_that_never_completes() {
+            use crate::k8s_submit::K8sStartRefusal;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = cluster_jobs_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let spec = cluster_job_spec("hung", "gina");
+            let (release, stuck) = std::sync::mpsc::channel::<()>();
+            let lookup = move |_user: String| {
+                let _ = stuck.recv();
+                Ok(vec!["ops".to_string()])
+            };
+
+            let refusal =
+                cluster_job_start_refusal_within(Duration::ZERO, &cm, &spec, &[], lookup).await;
+            drop(release);
+            assert!(matches!(
+                refusal,
+                Some(K8sStartRefusal::OwnerUndetermined(_))
+            ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_is_not_started_on_an_agent_without_the_capability() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
+            let (old, old_launches) = spawn_mock_agent_capturing_launches().await;
+            let (current, _) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", old, Vec::new());
+            register_node_with_capabilities(&cm, "n2", current, cluster_capable());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("needs-agent", "root"));
+            assert!(!process_assignment(cm.clone(), assignment(id, &["n1", "n2"]), false).await);
+            wait_for("back-off applied", || {
+                cm.get_job(id)
+                    .is_some_and(|j| j.pending_reason == PendingReason::JobLaunchFailure)
+            });
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert!(!job.holds_a_placement());
+            assert!(
+                job.state_reason().contains(
+                    "the spurd on n1 does not support Kubernetes cluster jobs: \
+                     it must be a version that supports them and run as root"
+                ),
+                "{}",
+                job.state_reason()
+            );
+            assert!(old_launches.lock().unwrap().is_empty());
+
+            let ordinary = submit_and_wait(&cm, batch_spec("ordinary", 1));
+            assert!(process_assignment(cm.clone(), assignment(ordinary, &["n1"]), false).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_on_unsupported_agents_never_spends_the_requeue_budget() {
+            use spur_core::job::{JobState, PendingReason};
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster_with_config(&dir, cluster_jobs_config()).await;
+            let (old, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", old, Vec::new());
+
+            let id = submit_and_wait(&cm, cluster_job_spec("needs-agent", "root"));
+            let refusals = crate::cluster::MAX_SPARED_DISPATCHES
+                + cm.config().controller.max_batch_requeue
+                + 3;
+            for attempt in 1..=refusals {
+                assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                wait_for("deferral recorded", || {
+                    cm.get_job(id).is_some_and(|j| j.run_attempt >= attempt)
+                });
+            }
+            let job = cm.get_job(id).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.requeue_count, 0);
+            assert_eq!(job.pending_reason, PendingReason::JobLaunchFailure);
+            assert!(
+                job.state_reason()
+                    .contains("the spurd on n1 does not support"),
+                "{}",
+                job.state_reason()
+            );
+        }
+
         fn placement_capable() -> Vec<String> {
             vec![spur_core::node::CAP_SCRIPT_PLACEMENT.to_string()]
         }
@@ -12039,6 +12654,357 @@ pub(crate) mod tests {
 
             fn last_log_index(raft: &crate::raft::SpurRaft) -> Option<u64> {
                 raft.metrics().borrow().last_log_index
+            }
+
+            fn claim_node_for_cluster_job(
+                cm: &ClusterManager,
+                job_id: spur_core::job::JobId,
+                node: &str,
+            ) {
+                use spur_core::k0s::{K0sPhase, K0sRole};
+                use spur_core::wal::WalOperation;
+
+                for phase in [K0sPhase::Provisioning, K0sPhase::Ready] {
+                    cm.apply_operation(&WalOperation::K8sJobClusterSet {
+                        job_id,
+                        name: "train".into(),
+                        phase,
+                        control_plane_nodes: vec![node.into()],
+                        member_nodes: vec![node.into()],
+                        reset_requested: false,
+                        script_released: false,
+                    });
+                }
+                cm.apply_operation(&WalOperation::NodeK0sAssign {
+                    name: node.into(),
+                    role: K0sRole::Controller,
+                    mesh_ip: "10.44.0.1".into(),
+                    pod_cidr: "10.42.1.0/24".into(),
+                    cluster_job: Some(job_id),
+                });
+            }
+
+            /// A preempted cluster job on n1 whose node still holds its role, an ordinary job on
+            /// n2 that either path could evict instead, and the job the cluster was evicted for.
+            async fn preempted_cluster_awaiting_teardown(
+                cm: &Arc<ClusterManager>,
+            ) -> (spur_core::job::JobId, Job, Job) {
+                let (addr, _cancels, _signals) = spawn_mock_agent_recording_requests().await;
+                register_node_with_capabilities(cm, "n1", addr, cluster_capable());
+                register_node_with_capabilities(cm, "n2", addr, cluster_capable());
+                insert_qos_pair(cm, 0);
+                let mut cluster_spec = cluster_job_spec("train", "testuser");
+                cluster_spec.qos = Some("low".into());
+                let cluster_job = submit_and_wait(cm, cluster_spec);
+                start_on(cm, cluster_job, "n1");
+                claim_node_for_cluster_job(cm, cluster_job, "n1");
+                let bystander = run_victim(cm, "bystander", "n2", None);
+                let hunter = submit_preemptor(cm);
+
+                let attempt = cm.get_job(cluster_job).unwrap().run_attempt;
+                cm.preempt_job_for_observation(
+                    cluster_job,
+                    attempt,
+                    PreemptMode::Cancel,
+                    hunter.job_id,
+                    None,
+                    None,
+                )
+                .expect("preempt the cluster job");
+                cm.node_complete(cluster_job, "n1", 0, 0, attempt)
+                    .expect("release the cluster job's node");
+                assert!(!cm.get_job(cluster_job).unwrap().holds_allocation());
+                assert!(cm.get_node("n1").unwrap().is_k0s_reserved());
+                (cluster_job, bystander, hunter)
+            }
+
+            fn pinned_hunter(cm: &ClusterManager, nodes: Option<&str>) -> Job {
+                let spec = JobSpec {
+                    name: "hunter".into(),
+                    user: "testuser".into(),
+                    work_dir: "/tmp".into(),
+                    qos: Some("high".into()),
+                    cpus_per_task: 4,
+                    nodelist: nodes.map(Into::into),
+                    ..Default::default()
+                };
+                let job_id = submit_and_wait(cm, spec);
+                cm.get_job(job_id).unwrap()
+            }
+
+            /// The loop's pass, then its evictions, for whatever is pending. Returns what the
+            /// pass started.
+            async fn evict_in_pass(cm: &Arc<ClusterManager>) -> Vec<spur_core::job::JobId> {
+                let mut pass = test_pass(cm);
+                pass.after_placement(cm).await;
+                pass.started()
+            }
+
+            async fn pass_cluster(mode: &str) -> (TempDir, Arc<ClusterManager>) {
+                let mut config = preempting_config(mode);
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                (dir, cm)
+            }
+
+            async fn cluster_victim_on(
+                cm: &Arc<ClusterManager>,
+                qos: &str,
+                nodes: &[&str],
+            ) -> spur_core::job::JobId {
+                let (addr, _cancels, _signals) = spawn_mock_agent_recording_requests().await;
+                for node in nodes {
+                    register_node_with_capabilities(cm, node, addr, cluster_capable());
+                }
+                let mut spec = cluster_job_spec("train", "testuser");
+                spec.qos = Some(qos.into());
+                spec.cpus_per_task = 4;
+                spec.nodelist = Some(nodes.join(","));
+                spec.num_nodes = nodes.len() as u32;
+                let job = submit_and_wait(cm, spec);
+                let alloc = ResourceAllocations::with_scalar(4, 0);
+                let per_node = nodes
+                    .iter()
+                    .map(|n| (n.to_string(), alloc.clone()))
+                    .collect();
+                let names = nodes.iter().map(|n| n.to_string()).collect();
+                cm.start_job(job, names, alloc, per_node).unwrap();
+                settle(cm, job, JobState::Running);
+                for node in nodes {
+                    claim_node_for_cluster_job(cm, job, node);
+                }
+                job
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_preempts_an_ordinary_victim_for_a_pinned_preemptor() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                let (addr, _c, _s) = spawn_mock_agent_recording_requests().await;
+                register_node_at(&cm, "node1", addr);
+                insert_qos_pair(&cm, 0);
+                let victim = run_victim(&cm, "victim", "node1", None);
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim.job_id).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_preempts_a_running_cluster_job_for_a_pinned_preemptor() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                let victim = cluster_victim_on(&cm, "low", &["node1"]).await;
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_cancels_a_cluster_job_whose_qos_would_requeue_an_ordinary_job() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                cm.qos_cache().insert(Qos {
+                    name: "lowrq".into(),
+                    priority: 100,
+                    preempt_mode: Some(spur_core::accounting::QosPreemptMode::Requeue),
+                    ..Default::default()
+                });
+                let mut high = cm.qos_cache().get("high").expect("high QOS inserted");
+                high.preempt.push("lowrq".into());
+                cm.qos_cache().insert(high);
+                let victim = cluster_victim_on(&cm, "lowrq", &["node1"]).await;
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+                assert_ne!(victim.state, JobState::Pending);
+                assert!(!victim.spec.may_run_again_after_start());
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_preempts_the_whole_cluster_job_for_one_of_its_nodes() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                let victim = cluster_victim_on(&cm, "low", &["node1", "node2"]).await;
+                let hunter = pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, Some(hunter.job_id));
+                assert_ne!(victim.state, JobState::Running);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_starts_an_unpinned_preemptor_on_a_free_node_and_preempts_nothing() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                let victim = cluster_victim_on(&cm, "low", &["node1"]).await;
+                let (addr, _c, _s) = spawn_mock_agent_recording_requests().await;
+                register_node_at(&cm, "node2", addr);
+                let hunter = pinned_hunter(&cm, None);
+
+                assert_eq!(evict_in_pass(&cm).await, vec![hunter.job_id]);
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, None);
+                assert_eq!(victim.state, JobState::Running);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_leaves_a_legacy_clusters_node_alone() {
+                use spur_core::k0s::K0sRole;
+
+                let (_dir, cm) = pass_cluster("cancel").await;
+                let (addr, _c, _s) = spawn_mock_agent_recording_requests().await;
+                register_node_at(&cm, "node1", addr);
+                insert_qos_pair(&cm, 0);
+                let bystander = run_victim(&cm, "bystander", "node1", None);
+                cm.apply_operation(&spur_core::wal::WalOperation::NodeK0sAssign {
+                    name: "node1".into(),
+                    role: K0sRole::Controller,
+                    mesh_ip: "10.44.0.1".into(),
+                    pod_cidr: "10.42.1.0/24".into(),
+                    cluster_job: None,
+                });
+                pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_eq!(bystander.preempted_by, None);
+                assert_eq!(bystander.state, JobState::Running);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_pass_leaves_a_cluster_job_its_preemptor_may_not_preempt() {
+                let (_dir, cm) = pass_cluster("cancel").await;
+                insert_qos_pair(&cm, 0);
+                cm.qos_cache().insert(Qos {
+                    name: "other".into(),
+                    priority: 100,
+                    ..Default::default()
+                });
+                let victim = cluster_victim_on(&cm, "other", &["node1"]).await;
+                pinned_hunter(&cm, Some("node1"));
+
+                assert!(evict_in_pass(&cm).await.is_empty());
+
+                let victim = cm.get_job(victim).unwrap();
+                assert_eq!(victim.preempted_by, None);
+                assert_eq!(victim.state, JobState::Running);
+            }
+
+            fn mark_down(cm: &ClusterManager, node: &str) {
+                cm.apply_operation(&spur_core::wal::WalOperation::NodeStateChange {
+                    name: node.into(),
+                    old_state: NodeState::Idle,
+                    new_state: NodeState::Down,
+                    reason: Some("heartbeat timeout".into()),
+                    admin_locked: false,
+                    reason_uid: None,
+                    reason_time: None,
+                    at: None,
+                });
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_preemptor_waits_for_a_preempted_clusters_teardown_instead_of_evicting_another_job(
+            ) {
+                let mut config = preempting_config("cancel");
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (_, bystander, hunter) = preempted_cluster_awaiting_teardown(&cm).await;
+
+                preempt_for(&cm, &hunter).await;
+
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_eq!(bystander.state, JobState::Running);
+                assert_eq!(bystander.preempted_by, None);
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_down_node_of_a_preempted_cluster_does_not_hold_the_preemptor_back() {
+                let mut config = preempting_config("cancel");
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (_, bystander, hunter) = preempted_cluster_awaiting_teardown(&cm).await;
+                mark_down(&cm, "n1");
+                assert!(cm.get_node("n1").unwrap().is_k0s_reserved());
+
+                preempt_for(&cm, &hunter).await;
+
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_ne!(bystander.state, JobState::Running);
+                assert_eq!(bystander.preempted_by, Some(hunter.job_id));
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_reclaimer_waits_for_a_reclaimed_clusters_teardown_instead_of_evicting_another_job(
+            ) {
+                let mut config = preempting_config("cancel");
+                config.cluster.enabled = true;
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (_, bystander, hunter) = preempted_cluster_awaiting_teardown(&cm).await;
+                cm.qos_cache().insert(Qos {
+                    name: "low".into(),
+                    priority: 1,
+                    idle_fill_preemptable: true,
+                    ..Default::default()
+                });
+
+                let (freed, freed_for) = reclaim_once(&cm, &hunter).await;
+
+                assert!(freed.is_empty());
+                assert_eq!(freed_for, None);
+                let bystander = cm.get_job(bystander.job_id).unwrap();
+                assert_eq!(bystander.state, JobState::Running);
+            }
+
+            async fn reclaim_once(
+                cm: &Arc<ClusterManager>,
+                reclaimer: &Job,
+            ) -> (Vec<String>, Option<spur_core::job::JobId>) {
+                let nodes = cm.get_nodes();
+                let partitions = cm.get_partitions();
+                let reservations = cm.get_reservations();
+                let busy_until = HashMap::new();
+                let partition_node_usage = PartitionNodeUsage::new();
+                let state = ClusterState {
+                    nodes: &nodes,
+                    partitions: &partitions,
+                    reservations: &reservations,
+                    topology: None,
+                    fabric: None,
+                    busy_until: &busy_until,
+                    preemption_handoffs: &HashMap::new(),
+                    partition_node_usage: &partition_node_usage,
+                    script_placement_default: Default::default(),
+                };
+                let mut sched = cm.config().scheduler.clone();
+                sched.idle_fill_exempt_secs = 0;
+                reclaim_for_unplaced(
+                    cm,
+                    &[reclaimer],
+                    &HashSet::new(),
+                    &state,
+                    &sched,
+                    &[],
+                    &mut SearchBudget::default(),
+                    |_| true,
+                )
+                .await
             }
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

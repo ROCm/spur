@@ -395,6 +395,22 @@ message JobSpec {
   // Where the batch script runs: "auto", "batch-host", or "all-nodes".
   // Empty leaves it to the cluster's [controller] script_placement.
   string script_placement = 90;
+  // Set when the job is a Kubernetes cluster rather than a batch script.
+  K8sClusterSpec k8s = 91;
+}
+
+message K8sClusterSpec {
+  string name = 1;
+  string distro = 2;         // "k0s"; empty means "k0s"
+  uint32 control_plane = 3;  // 1, 3 or 5; 0 means 1
+}
+
+message K8sClusterInfo {
+  string name = 1;
+  string distro = 2;
+  string phase = 3;
+  repeated string control_plane_nodes = 4;
+  string api_endpoint = 5;
 }
 
 message JobInfo {
@@ -544,6 +560,8 @@ message JobInfo {
   // and as resolved for the current run ("" until the run starts).
   string script_placement = 97;
   string resolved_script_placement = 98;
+  // Set when the job is a Kubernetes cluster.
+  K8sClusterInfo k8s = 99;
 }
 
 // Slurm's Sockets/CoresPerSocket/ThreadsPerCore, from the agent's CPU topology
@@ -814,6 +832,9 @@ service SlurmAgent {
   rpc StartClusterComponent(StartClusterComponentRequest) returns (StartClusterComponentResponse);
   rpc StopClusterComponent(StopClusterComponentRequest) returns (StopClusterComponentResponse);
   rpc GetClusterComponentStatus(GetClusterComponentStatusRequest) returns (GetClusterComponentStatusResponse);
+  // Controller-only: write the job's kubeconfig where the job's user can read it. Refused unless
+  // the agent's cluster component belongs to `cluster_job_id`.
+  rpc InstallK8sKubeconfig(InstallK8sKubeconfigRequest) returns (InstallK8sKubeconfigResponse);
 
   // -- Control-plane-only cluster admin: the controller calls these on
   //    the control-plane node's agent, which shells `k0s` against the running
@@ -826,6 +847,10 @@ service SlurmAgent {
   // Delete a (drained, stopped) k8s Node object by name (shells `k0s kubectl delete node`).
   // Control-plane-only. Called after the component is stopped so the kubelet can't re-register.
   rpc DeleteK8sNode(DeleteK8sNodeRequest) returns (DeleteK8sNodeResponse);
+  // Controller-only: the cluster's registered Kubernetes nodes and whether each is Ready, read
+  // through `k0s kubectl` on a control-plane node. Refused unless this node runs a control-plane
+  // component of the cluster (`cluster_job_id`).
+  rpc ListK8sNodes(ListK8sNodesRequest) returns (ListK8sNodesResponse);
   rpc GetKubeconfig(GetKubeconfigRequest) returns (GetKubeconfigResponse);
 
   // Apply the full-mesh WireGuard membership on this node: the controller pushes the
@@ -899,6 +924,8 @@ message GetJobsRequest {
   string qos = 8;
   // Filter: only jobs in one of these reservations (comma-separated).
   string reservation = 9;
+  // Filter: only jobs that request a Kubernetes cluster.
+  bool k8s_only = 10;
 }
 
 message GetJobsResponse {
@@ -1376,6 +1403,9 @@ message LaunchJobRequest {
   // Where the batch script runs, as the controller resolved it: "batch-host" (task_offset 0
   // only) or "all-nodes". Empty from older controllers; the agent then reads it off the script.
   string script_placement = 17;
+  // How long the supervisor holds the job at its start gate before giving up, in seconds.
+  // 0 = the agent's default.
+  uint32 start_gate_timeout_secs = 18;
 }
 
 // Why a launch was rejected, when the controller's response depends on it.
@@ -1585,7 +1615,11 @@ message ClusterDownResponse {
   string message = 2;
 }
 
-message ClusterStatusRequest {}
+message ClusterStatusRequest {
+  // Address a job's cluster by job id or cluster name; both unset = the cluster brought up with `spur k8s up`.
+  uint32 job_id = 1;
+  string cluster_name = 2;
+}
 message ClusterStatusResponse {
   // "down" | "provisioning" | "ready" | "degraded"
   string phase = 1;
@@ -1645,6 +1679,9 @@ message ClusterKubeconfigRequest {
   string user = 1;
   string caller = 2;   // For authorization; empty is treated as root (internal).
   bool admin = 3;      // Request the cluster-admin kubeconfig (cluster admin required).
+  // Address a job's cluster by job id or cluster name; both unset = the cluster brought up with `spur k8s up`.
+  uint32 job_id = 4;
+  string cluster_name = 5;
 }
 message ClusterKubeconfigResponse {
   // Admin kubeconfig YAML (server rewritten to the control-plane's mesh IP), or the scoped kubeconfig
@@ -1662,6 +1699,8 @@ message StartClusterComponentRequest {
   optional string k0s_config = 3;
   // Worker kubelet --node-ip (its mesh IP) for native-routing CNIs. Empty = k0s picks the default.
   optional string node_ip = 4;
+  // The job this cluster belongs to. 0 = the cluster brought up with `spur k8s up`.
+  uint32 cluster_job_id = 5;
 }
 message StartClusterComponentResponse {
   bool started = 1;
@@ -1671,9 +1710,23 @@ message StartClusterComponentResponse {
 
 message StopClusterComponentRequest {
   bool reset = 1;              // also `k0s reset` (destructive)
+  // The job this cluster belongs to. 0 = the cluster brought up with `spur k8s up`.
+  uint32 cluster_job_id = 2;
 }
 message StopClusterComponentResponse {
   bool stopped = 1;
+  string message = 2;
+}
+
+// Installs the job's admin kubeconfig on the node hosting its cluster, owned by the job's user.
+message InstallK8sKubeconfigRequest {
+  uint32 cluster_job_id = 1;
+  uint32 uid = 2;            // owner of the file: the job's user
+  uint32 gid = 3;
+  string kubeconfig = 4;     // admin credential: never log
+}
+message InstallK8sKubeconfigResponse {
+  bool installed = 1;
   string message = 2;
 }
 
@@ -1685,6 +1738,13 @@ message GetClusterComponentStatusResponse {
   // The running unit was written by spurd, not by `k0s install` or an operator. Agents that
   // predate this field always report false.
   bool spurd_owned = 4;
+  // The name this node's kubelet registers under in the cluster's API (the lowercased OS
+  // hostname), set whenever a k0s component runs here. Empty from agents that predate this
+  // field, and when the hostname cannot be read.
+  string kubernetes_node_name = 5;
+  // The cluster job this node's component belongs to; 0 when no job owns it (the `spur k8s up`
+  // cluster, an operator's k0s, or an agent that predates this field).
+  uint32 cluster_job_id = 6;
 }
 
 // -- Control-plane-only cluster admin messages --
@@ -1692,6 +1752,9 @@ message GetClusterComponentStatusResponse {
 message CreateK0sJoinTokenRequest {
   string role = 1;             // "worker" | "controller"
   uint64 expiry_seconds = 2;   // token lifetime; 0 = k0s default
+  // The job the cluster belongs to. Non-zero: refused unless this node's component belongs to it.
+  // 0 = the cluster brought up with `spur k8s up`; the agent does not check.
+  uint32 cluster_job_id = 3;
 }
 message CreateK0sJoinTokenResponse {
   // k0s join token (bearer secret — never log).
@@ -1716,6 +1779,17 @@ message DeleteK8sNodeResponse {
   string message = 2;               // detail on failure
 }
 
+message ListK8sNodesRequest {
+  uint32 cluster_job_id = 1;        // the job the cluster belongs to; 0 = the cluster brought up with `spur k8s up`
+}
+message K8sNodeCondition {
+  string name = 1;                  // the Kubernetes node name
+  bool ready = 2;                   // its Ready condition is True
+}
+message ListK8sNodesResponse {
+  repeated K8sNodeCondition nodes = 1;
+}
+
 message GetKubeconfigRequest {
   // Empty `user` -> the cluster-admin kubeconfig (namespace/service_account ignored). When `user` is
   // set, the control-plane node mints a scoped kubeconfig: a bound token for `service_account` in
@@ -1724,6 +1798,9 @@ message GetKubeconfigRequest {
   string user = 1;
   string namespace = 2;
   string service_account = 3;
+  // The job the cluster belongs to. Non-zero: refused unless this node's component belongs to it.
+  // 0 = the cluster brought up with `spur k8s up`; the agent does not check.
+  uint32 cluster_job_id = 4;
 }
 message GetKubeconfigResponse {
   // Admin (or scoped) kubeconfig YAML read/minted on the control-plane node.

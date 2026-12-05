@@ -1125,7 +1125,7 @@ async fn spawn_job_process(
 
 /// Render a job's cgroup-v2 control files as (filename, content) pairs. Pure so
 /// the layout is testable without a cgroupfs; values come from `limits_for`.
-fn cgroup_limit_files(limits: &CgroupLimits) -> Vec<(&'static str, String)> {
+pub(crate) fn cgroup_limit_files(limits: &CgroupLimits) -> Vec<(&'static str, String)> {
     let mut files: Vec<(&'static str, String)> = Vec::new();
     if let Some(quota) = limits.cpu_quota_us {
         files.push(("cpu.max", format!("{} {}", quota, limits.cpu_period_us)));
@@ -1541,7 +1541,7 @@ fn parse_cpu_list(spec: &str) -> std::collections::BTreeSet<u32> {
 
 /// Cores from `requested` the parent cgroup permits. A child cpuset must be a
 /// subset: an id the parent lacks fails ERANGE and leaves the job unpinned.
-fn permitted_cores(requested: &[u32], parent_effective: &str) -> Vec<u32> {
+pub(crate) fn permitted_cores(requested: &[u32], parent_effective: &str) -> Vec<u32> {
     let allowed = parse_cpu_list(parent_effective);
     requested
         .iter()

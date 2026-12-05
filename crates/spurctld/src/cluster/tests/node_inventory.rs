@@ -518,6 +518,31 @@ fn node_inventory_apply_refuses_busy_reserved_and_k0s_nodes_atomically() {
 }
 
 #[test]
+fn inventory_removal_of_a_job_cluster_node_names_the_job() {
+    let dir = TempDir::new().unwrap();
+    let cm = ClusterManager::new(test_config(), dir.path()).unwrap();
+    cm.apply_operation(&inventory_registration("n1"));
+    {
+        let mut nodes = cm.nodes.write();
+        let node = nodes.get_mut("n1").unwrap();
+        node.k0s_role = Some(spur_core::k0s::K0sRole::Worker);
+        node.k0s_cluster_job = Some(7);
+    }
+    cm.k0s.write().phase = spur_core::k0s::K0sPhase::Ready;
+    cm.k0s.write().member_nodes = vec!["n1".into()];
+
+    let error = cm
+        .apply_operation(&inventory_update(&[]))
+        .node_inventory_error
+        .unwrap();
+
+    assert!(error.contains("job 7"), "{error}");
+    assert!(error.contains("stop is confirmed"), "{error}");
+    assert!(!error.contains("spur k8s"), "{error}");
+    assert!(cm.get_node("n1").is_some());
+}
+
+#[test]
 fn committed_node_inventory_fences_late_registration_placement_and_reservation() {
     let dir = TempDir::new().unwrap();
     let cm = ClusterManager::new(test_config(), dir.path()).unwrap();
@@ -861,7 +886,7 @@ async fn reconfigure_node_inventory_preserves_kubernetes_then_retries() {
         try_register_node(&cm, "n1", 4, 8000).unwrap();
         try_register_node(&cm, "n2", 4, 8000).unwrap();
         if assigned_role {
-            cm.assign_node_k0s("n2", K0sRole::Worker, "192.0.2.2", "192.0.2.0/24")
+            cm.assign_node_k0s("n2", K0sRole::Worker, "192.0.2.2", "192.0.2.0/24", None)
                 .unwrap();
         } else {
             cm.set_k0s_phase(
