@@ -468,17 +468,27 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   alone; needs Linux 5.14) and waits, bounded, for `cgroup.events` `populated 0` (it covers the
   subtree). A stop reports success and releases the owner only when the slice is empty or has no
   cgroup; otherwise it fails and the next stop retries.
-- Killing is not a cleanup: mounts under `/run/k0s`, network namespaces and veths stay. So a slice
-  that held processes is followed by one more `k0s reset` in the same stop, which must succeed
-  before the owner is released. Until it does, the reset is owed: `SliceHost::owe_reset` leaves
-  `spurk8s_<job>.slice.reset-owed` beside the slice unit (under `/run`, so a reboot, which also
-  clears those mounts and namespaces, clears it), and `stop_job_with` treats it like leftover
-  cluster data when deciding to run the reset again. The sweep removes it with an orphan slice.
-  A failed reset on a slice that never held processes fails the stop as before; there is no
-  forgiveness for a reset that failed because the data directory is already gone.
+- One rule: a node that started a job's k0s owes a reset until one has succeeded. Killing is not
+  a cleanup (mounts under `/run/k0s`, network namespaces and veths stay), and a failed reset can
+  leave an empty slice and no data, so only a succeeded `k0s reset` clears the debt.
+  `SliceHost::owe_reset` writes `spurk8s_<job>.slice.reset-owed` beside the slice unit when the
+  start is committed (`with_slice`, right after the slice is in place) and when startup or a
+  later RPC adopts a running job unit; only `settle_job_slice` removes it, after a reset
+  succeeded, and `reset_ownerless_markers` at startup. The file is under `/run`, so a reboot,
+  which also clears those mounts and namespaces, clears it; persistent data is covered by the
+  leftover-data rule.
+- A marker counts like leftover cluster data: `stop_job_with` runs the reset (again) for it, and
+  the stop succeeds only when the slice is empty and, if a marker exists, a reset succeeded in
+  that stop. A slice that held processes gets one more reset after the kill. A stop without
+  reset keeps the owner while the marker exists (the controller sends one when a job cluster
+  degrades at provisioning; its teardown later resets). Startup adoption keeps the recorded owner
+  while its marker exists, and `admit_start` and a legacy start refuse while another job's marker
+  exists (`refuse_while_reset_owed`). A marker whose job has no owner record and no k0s unit is
+  reset once in the background at spurd start. A node whose start was never committed has no
+  marker, so it is freed without a reset. The legacy cluster never has a marker.
 - `sweep_orphan_slices` runs at spurd start, after adoption: every `spurk8s_*.slice` of a job other
   than the recorded owner is emptied with the same kill, then stopped and its file removed, also
-  while a k0s unit is present. It considers the unit files and the slice units systemd has loaded,
+  while a k0s unit is present; it never deletes a marker. It considers the unit files and the slice units systemd has loaded,
   so an active slice whose file is gone is found too. A slice that cannot be emptied is left for
   the next sweep (each such slice delays startup by the 15 s wait). A slice named by the tracked
   unit is never swept.

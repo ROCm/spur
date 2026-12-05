@@ -1493,6 +1493,9 @@ type UnitStartHook = Arc<dyn Fn(String) -> BoxFuture<anyhow::Result<String>> + S
 type Systemctl = Arc<dyn Fn(Vec<String>) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
 /// Names of the `spurk8s_*.slice` units systemd has loaded, active or not.
 type LoadedSlices = Arc<dyn Fn() -> BoxFuture<anyhow::Result<Vec<String>>> + Send + Sync>;
+/// Bound on the reset spurd runs at startup for a cluster job nobody will stop.
+const OWED_RESET_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// One wait between two looks at a slice's `cgroup.events`.
 type Pause = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
 /// Looks at a killed slice for 15 s: `cgroup.kill` is SIGKILL, so only processes stuck in the
@@ -1570,14 +1573,14 @@ impl SliceHost {
         anyhow::bail!("the processes of {name} did not exit after being killed")
     }
 
-    /// Remembers that a reset has not succeeded since the job's slice held processes. The
-    /// file sits beside the slice unit under `/run`, which a reboot clears together with the
-    /// mounts and network namespaces the reset would remove.
     fn reset_owed_path(&self, job: u32) -> PathBuf {
         self.unit_dir
             .join(format!("{}.reset-owed", slice_name(job)))
     }
 
+    /// Records that this node started the job's k0s and owes a reset until one succeeds. The file
+    /// sits beside the slice unit under `/run`, which a reboot clears together with the mounts
+    /// and network namespaces the reset would remove.
     async fn owe_reset(&self, job: u32) -> anyhow::Result<()> {
         let path = self.reset_owed_path(job);
         tokio::fs::create_dir_all(&self.unit_dir)
@@ -1592,6 +1595,23 @@ impl SliceHost {
         tokio::fs::try_exists(self.reset_owed_path(job))
             .await
             .unwrap_or(false)
+    }
+
+    /// Jobs whose reset is owed on this node.
+    async fn owed_jobs(&self) -> Vec<u32> {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.unit_dir).await else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let owed = name
+                .to_string_lossy()
+                .strip_suffix(".reset-owed")
+                .and_then(slice_job);
+            jobs.extend(owed);
+        }
+        jobs
     }
 
     async fn clear_reset_owed(&self, job: u32) {
@@ -2107,11 +2127,15 @@ impl K0sAgent {
                     "adopted already-running k0s unit on startup"
                 );
                 self.note_unconfined_job_cluster(&sup);
+                self.owe_reset_of_recorded_job().await;
                 *self.active.lock().await = Some(sup);
             }
             AdoptOutcome::OwnedUnitPresent => {}
             AdoptOutcome::NoUnit => {
-                // Data left means a reset may still be owed; the job's retried stop releases it.
+                // Data left or an owed reset means the job's retried stop must still find its owner.
+                if self.recorded_job_owes_reset().await {
+                    return;
+                }
                 match self.cluster_data_left().await {
                     Ok(false) => {}
                     Ok(true) => return,
@@ -2124,6 +2148,23 @@ impl K0sAgent {
                     warn!(error = %e, "could not drop the stale cluster job record");
                 }
             }
+        }
+    }
+
+    async fn recorded_job_owes_reset(&self) -> bool {
+        match self.jobs().owner() {
+            Ok(Some(job)) if job != 0 => self.slice_host.reset_owed(job).await,
+            _ => false,
+        }
+    }
+
+    /// A running job unit started by a build that wrote no marker still owes its reset.
+    async fn owe_reset_of_recorded_job(&self) {
+        let Ok(Some(job)) = self.jobs().owner().map(|owner| owner.filter(|j| *j != 0)) else {
+            return;
+        };
+        if let Err(e) = self.slice_host.owe_reset(job).await {
+            warn!(job, error = %e, "could not record that the adopted cluster job's reset is owed");
         }
     }
 
@@ -2234,6 +2275,7 @@ impl K0sAgent {
                 "adopted an untracked k0s unit of the recorded cluster job"
             );
             self.note_unconfined_job_cluster(&sup);
+            self.owe_reset_of_recorded_job().await;
             *self.active.lock().await = Some(sup);
         }
     }
@@ -2294,7 +2336,7 @@ impl K0sAgent {
         let _fence = self.fence.lock().await;
         match self.jobs().owner() {
             Ok(Some(job)) => Err(owned_by_other_refusal(job).into()),
-            Ok(None) => Ok(()),
+            Ok(None) => self.refuse_while_reset_owed(None).await,
             Err(e) => {
                 warn!(error = %e, "starting the legacy cluster: the cluster job record is unreadable");
                 Ok(())
@@ -2588,6 +2630,7 @@ impl K0sAgent {
         if let Some(budget) = slice {
             self.slice_host.create(job, budget).await?;
         }
+        self.slice_host.owe_reset(job).await?;
         up().await
     }
 
@@ -2679,10 +2722,27 @@ impl K0sAgent {
         if let Some(refusal) = start_refusal(job, stopped, recorded, running) {
             return Err(refusal.into());
         }
+        self.refuse_while_reset_owed(Some(job)).await?;
         if recorded.is_none() {
             self.refuse_leftover_cluster_data().await?;
         }
         jobs.set_owner(job).context("record the cluster job")
+    }
+
+    /// A node that started a job's k0s owes a reset until one succeeds; another cluster would
+    /// start on top of its mounts and network namespaces. `own` is the job being started.
+    async fn refuse_while_reset_owed(&self, own: Option<u32>) -> anyhow::Result<()> {
+        let owed = self.slice_host.owed_jobs().await;
+        let Some(other) = owed.into_iter().find(|job| Some(*job) != own) else {
+            return Ok(());
+        };
+        Err(JobRefused(format!(
+            "node {node}: a reset is still owed for cluster job {other}; on this node, as root,              run `{k0s} reset` and remove {marker} before starting a cluster",
+            node = kubernetes_node_name(),
+            k0s = self.k0s_binary.display(),
+            marker = self.slice_host.reset_owed_path(other).display()
+        ))
+        .into())
     }
 
     /// No record means no cluster of this agent's is on the node, so data under the k0s data
@@ -2946,6 +3006,55 @@ impl K0sAgent {
                 continue;
             }
             self.slice_host.remove(job).await;
+        }
+    }
+
+    /// A marker whose job has no owner record and no k0s unit is a reset nobody will ask for:
+    /// the retried stop finds no job. Kill what is left, reset once, and only then forget it.
+    pub async fn reset_ownerless_markers(&self) {
+        if !self.enabled {
+            return;
+        }
+        let presence = self.live_unit_presence().await;
+        self.reset_ownerless_markers_with(presence, || self.stop(true))
+            .await;
+    }
+
+    async fn reset_ownerless_markers_with<F, Fut>(&self, presence: UnitPresence, reset: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let recorded = match self.jobs().owner() {
+            Ok(recorded) => recorded,
+            Err(e) => {
+                warn!(error = %e, "not resetting an owed cluster job: the cluster job record is unreadable");
+                return;
+            }
+        };
+        let owed: Vec<u32> = self
+            .slice_host
+            .owed_jobs()
+            .await
+            .into_iter()
+            .filter(|job| Some(*job) != recorded)
+            .collect();
+        if owed.is_empty() || presence != UnitPresence::None {
+            return;
+        }
+        for job in &owed {
+            if let Err(e) = self.slice_host.empty(*job).await {
+                warn!(job, error = %e, "the owed cluster job's slice still holds processes; keeping its reset owed");
+                return;
+            }
+        }
+        let result = within(OWED_RESET_TIMEOUT, "reset for an owed cluster job", reset()).await;
+        if let Err(e) = result {
+            warn!(error = %e, "the reset owed by an earlier cluster job failed; it stays owed");
+            return;
+        }
+        for job in owed {
+            self.slice_host.remove(job).await;
             self.slice_host.clear_reset_owed(job).await;
         }
     }
@@ -3007,11 +3116,16 @@ impl K0sAgent {
             let fenced = self.fence_recorded_job().await?;
             let stopped = stop().await;
             match fenced.filter(|_| reset) {
-                Some(fenced) => self.settle_job_slice(fenced, stopped, &mut stop).await?,
+                Some(fenced) => {
+                    self.settle_job_slice(fenced, Some(stopped), &mut stop)
+                        .await?
+                }
                 None => stopped?,
             }
             if let Some(fenced) = fenced {
-                self.release_fenced(fenced).await?;
+                if reset || !self.slice_host.reset_owed(fenced).await {
+                    self.release_fenced(fenced).await?;
+                }
             }
             return Ok(fenced);
         }
@@ -3037,58 +3151,59 @@ impl K0sAgent {
             && (self.cluster_data_left().await? || self.slice_host.reset_owed(job).await);
         let stopped = match plan_stop(job, recorded, present, rerun_reset) {
             StopPlan::Refuse(refusal) => return Err(refusal.into()),
-            StopPlan::NothingToStop => Ok(()),
-            StopPlan::Stop => stop().await,
+            StopPlan::NothingToStop => None,
+            StopPlan::Stop => Some(stop().await),
         };
         if reset {
             self.settle_job_slice(job, stopped, &mut stop).await?;
-        } else {
+        } else if let Some(stopped) = stopped {
             stopped?;
         }
+        let owed = !reset && self.slice_host.reset_owed(job).await;
         let _fence = self.fence.lock().await;
         let owner = self.jobs().owner().context("read the cluster job record")?;
-        if owner == Some(job) {
+        if owner == Some(job) && !owed {
             self.release_job(job)?;
         }
         Ok(Some(job))
     }
 
-    /// The slice is the source of truth for whether the job's cluster is gone: whatever the
-    /// reset did, what is left in the slice is killed, and the stop succeeds only once it is
-    /// empty. Killing is not a cleanup (mounts, network namespaces and veths stay), so a slice
-    /// that held processes is followed by one more reset, which must succeed; until it does the
-    /// reset stays owed (`SliceHost::owe_reset`) across stops and restarts.
+    /// A node that started a job's k0s owes a reset until one succeeds (`SliceHost::owe_reset`),
+    /// so an owed reset runs like leftover data would: after the slice is emptied of what a
+    /// failed teardown left (`cgroup.kill`), the stop succeeds only when the slice is empty and
+    /// a reset has succeeded in it. `stopped` is None when no reset ran yet.
     async fn settle_job_slice<F, Fut>(
         &self,
         job: u32,
-        stopped: anyhow::Result<()>,
+        stopped: Option<anyhow::Result<()>>,
         stop: &mut F,
     ) -> anyhow::Result<()>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        if let Err(e) = &stopped {
+        if let Some(Err(e)) = &stopped {
             if unit_left_running(e) {
-                return stopped;
+                return stopped.unwrap_or(Ok(()));
             }
+            warn!(job, error = %e, "the reset failed");
         }
+        let owed = self.slice_host.reset_owed(job).await;
         let was_populated = self.slice_host.populated(job).await?;
-        if was_populated {
-            self.slice_host.owe_reset(job).await?;
-        }
         self.slice_host.empty(job).await?;
         let reset = match stopped {
-            Err(e) if was_populated => {
-                warn!(job, error = %e, "the reset failed and the slice held processes; resetting again after killing them");
-                stop().await
-            }
-            Ok(()) if was_populated => stop().await,
-            other => other,
+            Some(result) if !was_populated => Some(result),
+            None if !owed && !was_populated => None,
+            _ => Some(stop().await),
         };
-        reset?;
-        self.slice_host.clear_reset_owed(job).await;
-        Ok(())
+        match reset {
+            Some(Err(e)) => Err(e),
+            Some(Ok(())) => {
+                self.slice_host.clear_reset_owed(job).await;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// Stop + disable this node's component (optionally `k0s reset`). If there is no tracked
@@ -7253,52 +7368,127 @@ mod tests {
         assert_eq!(resets.load(Ordering::SeqCst), 1);
     }
 
+    /// A job-7 cluster started through the product's start path on a temp host: the slice, the
+    /// marker and the (recorded) unit start are real, k0s and systemd are doubles.
+    async fn started_agent(dir: &Path, log: &SystemctlLog, kills: bool) -> Arc<K0sAgent> {
+        let mut agent = confined_agent(dir, log, Some(recorded_job()));
+        agent.slice_host = with_kernel(recording_host(dir, log, false), kills);
+        startable(&mut agent, dir, log);
+        make_cgroup_dirs(dir, 7);
+        let agent = Arc::new(agent);
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        // What a reset that failed late leaves: no cluster data, so only the marker remembers.
+        let _ = std::fs::remove_dir_all(dir.join("k0s-data"));
+        log.lock().unwrap().clear();
+        agent
+    }
+
+    /// The same node after a spurd restart: a new agent over the same directories.
+    fn restarted_agent(dir: &Path, log: &SystemctlLog, kills: bool) -> K0sAgent {
+        let mut agent = kernel_agent(dir, log, kills);
+        agent.set_enabled(true);
+        agent
+    }
+
     #[tokio::test]
-    async fn a_failed_reset_after_the_kill_keeps_the_node_until_a_reset_succeeds() {
+    async fn a_committed_job_start_marks_the_node_as_owing_a_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let _agent = started_agent(dir.path(), &log, true).await;
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_was_never_committed_owes_no_reset() {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
         let agent = kernel_agent(dir.path(), &log, true);
         agent.admit_start(7).await.unwrap();
-        populate_slice(dir.path(), 7);
+        let resets = std::sync::atomic::AtomicUsize::new(0);
 
-        let failed = agent
-            .stop_for_job_with(
-                7,
-                true,
-                || async { UnitPresence::Live },
-                || async { anyhow::bail!("k0s reset failed") },
-            )
-            .await;
-        assert!(failed.is_err());
-        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
-        assert!(owed_marker(dir.path(), 7).exists());
-        assert!(logged(&log).is_empty(), "the slice is not removed");
-
-        let reset_again = AtomicBool::new(false);
         agent
             .stop_for_job_with(
                 7,
                 true,
                 || async { UnitPresence::None },
                 || async {
-                    reset_again.store(true, Ordering::SeqCst);
+                    resets.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
             )
             .await
             .unwrap();
-        assert!(reset_again.load(Ordering::SeqCst), "the owed reset ran");
+
+        assert_eq!(resets.load(Ordering::SeqCst), 0, "nothing was ever started");
         assert_eq!(agent.cluster_job().await.unwrap(), None);
         assert!(!owed_marker(dir.path(), 7).exists());
     }
 
     #[tokio::test]
-    async fn an_owed_reset_survives_a_restart_of_the_agent() {
+    async fn a_failed_reset_with_an_empty_slice_is_retried_until_it_succeeds() {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
-        let agent = kernel_agent(dir.path(), &log, true);
-        agent.admit_start(7).await.unwrap();
+        let agent = started_agent(dir.path(), &log, true).await;
+        let fail = || async { anyhow::bail!("k0s reset failed") };
+
+        for presence in [UnitPresence::Live, UnitPresence::None] {
+            let result = agent
+                .stop_for_job_with(7, true, || async move { presence }, fail)
+                .await;
+            assert!(result.is_err());
+            assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+            assert!(owed_marker(dir.path(), 7).exists());
+        }
+
+        agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert!(!owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_kill_that_emptied_the_slice_is_followed_by_a_reset_that_must_succeed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = started_agent(dir.path(), &log, true).await;
         populate_slice(dir.path(), 7);
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+
+        let result = agent
+            .stop_for_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    match resets.fetch_add(1, Ordering::SeqCst) {
+                        1 => anyhow::bail!("k0s reset failed"),
+                        _ => Ok(()),
+                    }
+                },
+            )
+            .await;
+
+        assert!(result.is_err(), "the reset after the kill failed");
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_owner_while_a_reset_is_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = started_agent(dir.path(), &log, true).await;
         let failed = agent
             .stop_for_job_with(
                 7,
@@ -7308,8 +7498,14 @@ mod tests {
             )
             .await;
         assert!(failed.is_err());
+        drop(agent);
 
-        let restarted = kernel_agent(dir.path(), &log, true);
+        let restarted = restarted_agent(dir.path(), &log, true);
+        restarted.adopt(AdoptOutcome::NoUnit).await;
+        restarted.sweep_orphan_slices().await;
+        assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
+        assert!(owed_marker(dir.path(), 7).exists());
+
         let reset_again = AtomicBool::new(false);
         restarted
             .stop_for_job_with(
@@ -7323,8 +7519,116 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(reset_again.load(Ordering::SeqCst));
+        assert!(reset_again.load(Ordering::SeqCst), "the owed reset ran");
         assert_eq!(restarted.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_while_another_jobs_reset_is_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.slice_host.owe_reset(7).await.unwrap();
+
+        let job = agent.admit_start(8).await.unwrap_err();
+        assert!(was_refused(&job), "{job:#}");
+        assert!(job.to_string().contains("job 7"), "{job:#}");
+        let legacy = agent.refuse_legacy_start_over_job().await.unwrap_err();
+        assert!(was_refused(&legacy), "{legacy:#}");
+        agent.admit_start(7).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ownerless_marker_is_reset_at_startup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        leave_slice(dir.path(), 3);
+        agent.slice_host.owe_reset(3).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(UnitPresence::None, || async {
+                anyhow::bail!("k0s reset failed")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists(), "kept after a failure");
+
+        agent
+            .reset_ownerless_markers_with(UnitPresence::Live, || async {
+                panic!("a live k0s unit is never reset")
+            })
+            .await;
+
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+        agent
+            .reset_ownerless_markers_with(UnitPresence::None, || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        assert!(!owed_marker(dir.path(), 3).exists());
+        assert!(!slice_file(dir.path(), 3).exists());
+    }
+
+    #[tokio::test]
+    async fn a_marker_of_the_recorded_owner_is_not_reset_at_startup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        agent.slice_host.owe_reset(7).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(UnitPresence::None, || async {
+                panic!("the owner's stop runs this reset")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn adopting_a_running_job_unit_marks_the_reset_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        assert!(!owed_marker(dir.path(), 7).exists());
+
+        agent
+            .adopt(AdoptOutcome::Running(marker_supervisor()))
+            .await;
+
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_reset_keeps_the_owner_while_a_reset_is_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = started_agent(dir.path(), &log, true).await;
+
+        agent
+            .stop_for_job_with(
+                7,
+                false,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+
+        agent
+            .stop_for_job_with(
+                0,
+                false,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
     }
 
     #[tokio::test]

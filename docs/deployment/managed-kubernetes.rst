@@ -653,10 +653,13 @@ separately to the same numbers.
 
 The slice unit file is ``/run/systemd/system/spurk8s_<job id>.slice``. It is
 removed at teardown after ``k0s reset``. Teardown kills any process still in the
-slice and returns the node only once the slice is empty; if processes remain,
-the stop fails and is retried. If the reset fails, the agent kills whatever is
-left in the job's slice and resets again; the node returns only after a reset
-has succeeded. Killing the slice's processes needs Linux 5.14 or later.
+slice and returns the node only once the slice is empty. A node that started a
+job's cluster owes a reset until one has succeeded, so if the reset fails the
+agent kills whatever is left in the job's slice and resets again, and the node
+returns only after a reset has succeeded. The debt is the file
+``/run/systemd/system/spurk8s_<job id>.slice.reset-owed``; no new cluster starts
+on the node while it exists. If the k0s binary is gone, run ``k0s reset`` by hand
+and remove that file. Killing the slice's processes needs Linux 5.14 or later.
 ``spurd`` removes the slices of
 jobs that no longer exist when it starts. The job's k0s unit refuses to start
 when that file is gone, which is what happens after a reboot, so a node never
