@@ -6,8 +6,6 @@ is reported as a launch failure rather than a script exit or a kill."""
 
 import time
 
-import pytest
-
 from cluster import job_state, parse_job_id, wait_job
 
 
@@ -26,6 +24,24 @@ def _reason_line(cluster, job_id: int) -> str:
             return line
     print(f"scontrol job {job_id}:\n{show}")
     return show
+
+
+def _exit_code_line(cluster, job_id: int) -> str:
+    show = cluster.scontrol("show", "job", str(job_id))
+    line = next((line for line in show.splitlines() if "ExitCode=" in line), "")
+    print(f"scontrol job {job_id}: {line.strip()}")
+    return line
+
+
+def _prolog_failing_on(node_id: int, delay: int = 0) -> str:
+    """Exits 10 + the node id on that node only, so the detail names the node."""
+    return (
+        "#!/bin/bash\n"
+        f'if [ "$SPUR_NODEID" = "{node_id}" ]; then\n'
+        f"  sleep {delay}\n"
+        "  exit $((10 + SPUR_NODEID))\n"
+        "fi\n"
+    )
 
 
 def _stdout_report(cluster, path: str) -> str:
@@ -209,16 +225,21 @@ class TestLaunchFailureReason:
         job_id = parse_job_id(cluster.sbatch(["-J", "restart-refused", "-N", "1", script]))
         assert job_id is not None
         deadline = time.time() + 60
+        held = False
         while time.time() < deadline:
             running = job_state(cluster.squeue_all(), job_id) == "R"
-            if running and "PRESENT" in _marker_report(cluster, started):
+            held = running and "PRESENT" in _marker_report(cluster, started)
+            if held:
                 break
             time.sleep(1)
+        assert held, "the job never reached R with its prolog held"
 
         cluster.stop_agents()
         for node in cluster.nodes:
             node.exec(f"touch {release}")
         deadline = time.time() + 30
+        settled = False
+        failure = supervisors = ""
         while time.time() < deadline:
             failure = " ".join(
                 node.exec_allow_fail(
@@ -228,78 +249,93 @@ class TestLaunchFailureReason:
                 for node in cluster.nodes
             ).strip()
             supervisors = " ".join(
-                node.exec_allow_fail("pgrep -c -f '[s]purstepd' || true").strip()
+                node.exec_allow_fail(
+                    f"pgrep -c -f '[s]purstepd [^ ]+ {job_id} ' || true"
+                ).strip()
                 for node in cluster.nodes
             )
-            if failure and supervisors.split() == ["0"] * len(cluster.nodes):
+            settled = bool(failure) and supervisors.split() == ["0"] * len(cluster.nodes)
+            if settled:
                 break
             time.sleep(1)
         print(f"while the agents were down: failure.txt={failure!r} supervisors={supervisors}")
+        assert settled, "the supervisor did not record its failure and exit while the agents were down"
         cluster.start_agents(kill_stale=False)
         for index in range(len(cluster.nodes)):
             cluster.wait_agent_serving(index)
 
         state = wait_job(cluster, job_id, timeout=90)
         reason = _reason_line(cluster, job_id)
-        show = cluster.scontrol("show", "job", str(job_id))
-        exit_line = next((line for line in show.splitlines() if "ExitCode=" in line), "")
-        print(f"scontrol job {job_id}: {exit_line.strip()}")
+        exit_line = _exit_code_line(cluster, job_id)
         marker = _marker_report(cluster, marker_path)
-        for index in range(len(cluster.nodes)):
-            for line in cluster.spurd_log(index).splitlines():
-                if "supervisor lost while the agent was down" in line:
-                    print(f"spurd node{index}: {line.strip()}")
+        lost = [
+            line.strip()
+            for index in range(len(cluster.nodes))
+            for line in cluster.spurd_log(index).splitlines()
+            if "supervisor lost while the agent was down" in line
+        ]
+        for line in lost:
+            print(f"spurd: {line}")
         print(f"state={state}")
+        assert lost, "the restarted agent never found the supervisor lost"
         assert state == "F"
         assert "PRESENT" not in marker
         assert "JobLaunchFailure" in reason
         assert "RaisedSignal" not in reason
+        assert "ExitCode=1:0" in exit_line
 
-    def test_a_companion_launch_failure_does_not_relabel_the_script(self, unstarted_cluster):
-        cluster = unstarted_cluster
-        if len(cluster.nodes) < 2:
-            pytest.skip("needs two nodes")
-        prolog = cluster.write_file(
-            "hooks/task-prolog-companion.sh",
-            "#!/bin/bash\n"
-            "if [ \"${SPUR_NODEID:-0}\" != \"0\" ]; then\n"
-            "  echo \"companion refused this launch\" >&2\n"
-            "  exit 1\n"
-            "fi\n"
-            "exit 0\n",
-            all_nodes=True,
-        )
-        cluster.start({"hooks": {"task_prolog": prolog}})
-        script = cluster.write_file(
-            "companion-runs.sh",
-            "#!/bin/bash\n"
-            "echo SCRIPT_RAN\n"
-            f"echo SCRIPT_RAN > {cluster.remote_dir}/companion-ran\n"
-            "exit 1\n",
-        )
+    def _two_node_job(self, cluster, name: str, prolog: str, script: str, *args: str):
+        cluster.require_nodes(2)
+        hook = cluster.write_file(f"hooks/{name}-prolog.sh", prolog, all_nodes=True)
+        cluster.start({"hooks": {"task_prolog": hook}})
+        out_path = f"{cluster.remote_dir}/{name}.out"
         job_id = parse_job_id(
             cluster.sbatch(
-                [
-                    "-J",
-                    "companion-fail",
-                    "-N",
-                    "2",
-                    "-o",
-                    f"{cluster.remote_dir}/companion.out",
-                    script,
-                ]
+                ["-J", name, "-N", "2", "-o", out_path, *args,
+                 cluster.write_file(f"{name}.sh", script)]
             )
         )
         assert job_id is not None
-        state = wait_job(cluster, job_id, timeout=90)
+        state = wait_job(cluster, job_id, timeout=120)
         reason = _reason_line(cluster, job_id)
-        show = cluster.scontrol("show", "job", str(job_id))
-        print(show)
-        marker = _marker_report(cluster, f"{cluster.remote_dir}/companion-ran")
-        body = cluster.read_output_on_any_node(f"{cluster.remote_dir}/companion.out")
+        exit_line = _exit_code_line(cluster, job_id)
+        body = cluster.read_output_on_any_node(out_path)
         print(f"state={state} stdout_body={body!r}")
+        return state, reason, exit_line, body
+
+    def test_a_batch_node_that_could_not_start_its_copy_is_a_launch_failure(
+        self, unstarted_cluster
+    ):
+        # No srun, so every node runs a copy; node 1's sleep makes node 0 report first.
+        state, reason, exit_line, _ = self._two_node_job(
+            unstarted_cluster, "batch-copy", _prolog_failing_on(0), "#!/bin/bash\nsleep 60\n"
+        )
+        assert state == "F"
+        assert "JobLaunchFailure" in reason
+        assert "exit status: 10" in reason
+        assert "ExitCode=1:0" in exit_line
+
+    def test_the_copy_that_ended_the_job_names_the_launch_failure(self, unstarted_cluster):
+        state, reason, exit_line, _ = self._two_node_job(
+            unstarted_cluster, "other-copy", _prolog_failing_on(1), "#!/bin/bash\nsleep 60\n"
+        )
+        assert state == "F"
+        assert "JobLaunchFailure" in reason
+        assert "exit status: 11" in reason
+        assert "ExitCode=1:0" in exit_line
+
+    def test_a_companion_launch_failure_does_not_relabel_the_batch_script(
+        self, unstarted_cluster
+    ):
+        state, reason, exit_line, body = self._two_node_job(
+            unstarted_cluster,
+            "companion",
+            _prolog_failing_on(1, delay=5),
+            "#!/bin/bash\necho SCRIPT_RAN\nexit 1\n",
+            "--script-placement=batch-host",
+        )
         assert state == "F"
         assert "SCRIPT_RAN" in body
-        assert "PRESENT" in marker
         assert "NonZeroExitCode" in reason
         assert "JobLaunchFailure" not in reason
+        assert "ExitCode=1:0" in exit_line
