@@ -26,7 +26,7 @@ const QUERY_BATCH_SIZE: usize = 128;
 const QUERY_RETRY_INITIAL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 const QUERY_RETRY_MAX: Duration = Duration::from_secs(5);
 // Startup waits this long at most for a leader; the agent is registered but not yet serving.
-const QUERY_RETRY_WINDOW: Duration = Duration::from_secs(20);
+const QUERY_RETRY_WINDOW: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 20_000 });
 pub(crate) const STARTUP_CLEANUP_BUDGET: Duration = Duration::from_secs(60);
 
 pub(crate) struct ActivityPaths {
@@ -123,6 +123,16 @@ pub(crate) async fn run(
             retain_remaining(&candidates, "controller query unavailable", &mut summary);
             break;
         };
+        // An older controller drops the request flag; no later batch can be authoritative either.
+        if !response.authoritative {
+            retain_remaining(
+                &candidates,
+                "controller is too old to confirm job state",
+                &mut summary,
+            );
+            warn!("stopped startup spool queries: the controller does not support authoritative job queries");
+            break;
+        }
         let confirmed = controller_confirmed(&response, batch);
         if response.authoritative && !response.unrestricted_visibility && !reported_hidden_jobs {
             let reported: HashSet<_> = response.jobs.iter().map(|job| job.job_id).collect();

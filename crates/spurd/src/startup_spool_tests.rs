@@ -331,6 +331,37 @@ async fn startup_spool_retries_a_controller_without_a_leader_within_its_budget()
 }
 
 #[tokio::test]
+async fn startup_spool_stops_retrying_a_leaderless_controller_after_its_window() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    controller
+        .state
+        .spool_unavailable_until
+        .store(usize::MAX, Ordering::SeqCst);
+    let fixture = SpoolFixture::new(&controller, &[1, 2]);
+    let summary = fixture.run().await;
+    assert_eq!((summary.deleted, summary.retained), (0, 2));
+    assert!(fixture.exists(1) && fixture.exists(2));
+    assert!(controller.state.spool_queries.lock().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn startup_spool_stops_at_the_first_reply_from_an_older_controller() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    controller
+        .state
+        .spool_response
+        .lock()
+        .unwrap()
+        .authoritative = false;
+    let fixture = SpoolFixture::new(&controller, &(1..=300).collect::<Vec<_>>());
+    let summary = fixture.run().await;
+    assert_eq!((summary.deleted, summary.retained), (0, 300));
+    assert_eq!(controller.state.spool_queries.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn startup_spool_preserves_all_attempts_steps_and_replay_sessions() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);

@@ -179,8 +179,9 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   surviving ``spurstepd`` for the job, a populated job cgroup, any process with
   ``SPUR_JOB_ID``, ``SPUR_JOBID``, ``SLURM_JOB_ID`` or ``SLURM_JOBID`` set to
   the job's id, or any process with its working directory or an open file
-  inside it. Bind mounts that export a spool subtree or an alias of its parent
-  also protect the source, even without an open file or working directory there.
+  inside it. Bind mounts that export a spool subtree or an alias of its parent,
+  in the agent's or a live process's mount namespace, also protect the source,
+  even without an open file or working directory there.
 * A spool root is scanned only if it is owned by the ``spurd`` user and not
   writable by group or others; otherwise ``skipped unsafe or unreadable spool
   root`` is logged and it is left alone.
@@ -230,6 +231,8 @@ Log messages, at info or warn level unless noted:
 * ``retained remaining job spools`` and ``stopped startup spool cleanup at its
   time budget`` when the 60 seconds run out; ``startup spool cleanup worker
   exceeded its time budget`` with the number of undecided directories.
+* ``stopped startup spool queries: the controller does not support
+  authoritative job queries`` while a controller is older than the agent.
 * ``skipped startup job spool cleanup: cgroups are disabled`` (or ``cgroup v2 is
   unavailable``), ``skipped unsafe
   or unreadable spool root``, ``startup spool discovery failed`` and ``stopped
