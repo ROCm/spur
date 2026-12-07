@@ -354,11 +354,13 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   list; with no recorded job it heals as before.
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
   or stop for a non-zero job fail with an error naming the file (no repair, no
-  `FailedPrecondition`); a zero-id stop ignores an unreadable owner file, but with a recorded
-  owner it fails before stopping when the stopped-job file is unreadable (it must fence that job
-  first), and a zero-id start ignores one too (with a warning), and is refused only by a readable record. The
-  kubeconfig root's existing directory and its parent must be owned by the agent's user and
-  not group- or world-writable.
+  `FailedPrecondition`). A zero-id start, like a kubeconfig or join-token request
+  (`require_cluster_job`), is refused when the owner file is unreadable, so a legacy start cannot
+  stamp over a cluster job whose record is damaged. Only the zero-id stop stays permissive and
+  ignores an unreadable owner file, since a stop must always be possible; with a recorded owner it
+  still fails before stopping when the stopped-job file is unreadable (it must fence that job
+  first). The kubeconfig root's existing directory and its parent must be owned by the agent's user
+  and not group- or world-writable.
 - A recorded job is stale at startup only when no live spurd unit exists (`adoption_plan`) and
   the k0s data directory is empty (`cluster_data_left`): a unit that is restarting, enabled but not
   started yet or unparseable keeps its record, and so does left data, which a reset may still owe. A zero-id stop drops
@@ -375,10 +377,11 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   timeout; the node then needs its cluster data removed. The refusal text names the agent's
   configured `k0s_binary`, since `k0s` may not be on root's `PATH`.
 - `GetClusterComponentStatus` reports the recorded job (`cluster_job_id`, 0 for none or an
-  unreadable record). `GetKubeconfig` and `CreateK0sJoinToken` with a non-zero `cluster_job_id`
-  are refused (`FailedPrecondition`) unless this node's component belongs to it
-  (`require_cluster_job`); 0 is not checked. A controller counts a member's component as a job
-  cluster's only when the reported id equals the job.
+  unreadable record). `GetKubeconfig` and `CreateK0sJoinToken` are refused (`FailedPrecondition`)
+  unless this node's component belongs to the requested `cluster_job_id` (`require_cluster_job`):
+  job 0 is the legacy cluster and matches only a node with no recorded job, so a legacy kubeconfig
+  or join-token request on a node a cluster job owns is refused. A controller counts a member's
+  component as a job cluster's only when the reported id equals the job.
 - `ListK8sNodes` runs `k0s kubectl get nodes -o json` (`LIST_NODES_TIMEOUT`, with a shorter
   `--request-timeout`, under the controller's `LIST_NODES_WAIT`; kubectl is killed on drop) and is refused (`FailedPrecondition`) unless
   this node's tracked component is a controller or single-node one that belongs to the requested

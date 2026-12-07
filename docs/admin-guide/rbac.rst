@@ -110,24 +110,24 @@ Kubernetes cluster jobs
 -----------------------
 
 ``sbatch --k8s`` and ``salloc --k8s`` run a Kubernetes cluster as a job, and
-the job's owner has root on its nodes. Only an **Operator** or
-**Administrator** may submit one, from any binding source above. A caller may
-submit for themselves, or for another user only if accounting lists that user
-as an Operator or Administrator. Anyone else is refused with
+the job's owner has root on its nodes. Only a **verified** Operator or
+**Administrator** may submit one, from any binding source above, and only as
+themselves: the owner is always the submitter. Anyone else is refused with
 ``PermissionDenied``.
 
 Spur checks this again when the job starts, using the owner's accounting level,
-``cluster_admins``, and group membership. An owner who has lost the role has the job cancelled with
-a reason. If accounting has not loaded or the group lookup fails, the job waits
-instead. A grant that rested only on the submitter's credential (a JWT
-``admin`` claim or a native UID 0 credential) cannot be re-read at start and
-stands.
+root, ``cluster_admins``, and group membership. An owner who has lost the role
+has the job cancelled with a reason. If accounting has not loaded or the group
+lookup fails, the job waits instead. A grant that rested only on the submitter's
+credential (a JWT ``admin`` claim or a native UID 0 credential) cannot be
+re-read at start and stands.
 
 A job cluster's admin kubeconfig (``spur k8s kubeconfig <job id | name>``) goes
 to the job's owner and to Administrators, not to other Operators.
 
-With no verified identity the owner name is client-asserted: Spur accepts a
-cluster job only for ``root`` or an owner that accounting lists as an Operator,
-and the restriction is enforceable only under ``mode = "required"``. See
+A verified identity is required. With none (``[auth] mode`` permissive) the owner
+name is client-asserted, so the submit is refused; only ``mode = "disabled"``,
+which turns authentication off entirely, admits a cluster job without one, and
+then the start check permits the owner as well. See
 :doc:`/deployment/managed-kubernetes` for the prerequisites and
 :doc:`/user-guide/kubernetes-clusters` for the user view.
