@@ -3589,7 +3589,9 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - Restart
      - How long a node may stay in provisioning before it is marked Degraded.
        For a cluster job, also how long the job waits for every node to join
-       before it ends ``FAILED``.
+       before it ends ``FAILED``. Capped at ``21480`` (6 hours minus the agent
+       start-gate slack); a larger value is clamped, with a warning at startup,
+       so the controller timeout always fires before the agent gives up.
    * - ``k8s_drift_correction``
      - bool
      - ``true``

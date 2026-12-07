@@ -1332,7 +1332,20 @@ impl ClusterManager {
         let association_cache = Arc::new(AssociationCache::new());
 
         let cluster_loops_started = config.cluster.enabled;
-        let k8s_provisioning_timeout_secs = config.cluster.k8s_provisioning_timeout_secs;
+        let configured_provisioning_timeout = config.cluster.k8s_provisioning_timeout_secs;
+        let k8s_provisioning_timeout_secs =
+            spur_core::config::effective_k8s_provisioning_timeout_secs(
+                configured_provisioning_timeout,
+            );
+        if cluster_loops_started && k8s_provisioning_timeout_secs != configured_provisioning_timeout
+        {
+            warn!(
+                configured = configured_provisioning_timeout,
+                effective = k8s_provisioning_timeout_secs,
+                "cluster.k8s_provisioning_timeout_secs is above the agent start-gate cap; using the \
+                 effective value so the controller's timeout fires before the agent gives up"
+            );
+        }
         let cm = Self {
             cluster_loops_started,
             k8s_provisioning_timeout_secs,
@@ -6026,7 +6039,7 @@ impl ClusterManager {
         self.k8s_job_clusters.read().get(&job_id).cloned()
     }
 
-    /// Every job cluster, ascending job id.
+    /// Whether a job cluster's record exists and is not `Down`, so a role may be assigned under it.
     fn job_cluster_is_live(&self, job_id: JobId) -> bool {
         self.k8s_job_clusters
             .read()
@@ -6034,6 +6047,7 @@ impl ClusterManager {
             .is_some_and(|c| c.state.phase != spur_core::k0s::K0sPhase::Down)
     }
 
+    /// Every job cluster, ascending job id.
     pub fn k8s_job_clusters(&self) -> Vec<K8sJobCluster> {
         self.k8s_job_clusters.read().values().cloned().collect()
     }
