@@ -654,7 +654,15 @@ fn refuse_if_hides_entry_script(
 }
 
 fn bind_mount(rootfs: &Path, source: &Path, target: &str, readonly: bool) -> anyhow::Result<()> {
-    bind_mount_withholding(rootfs, source, target, readonly, None)
+    bind_mount_withholding(rootfs, source, target, readonly, None, MountOrigin::Node)
+}
+
+/// Only a user's mount is held to the entry-script rule; the node's own binds (home,
+/// devices, DNS files, `mounts.d`) go where the node puts them, a home of `/` included.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MountOrigin {
+    User,
+    Node,
 }
 
 /// Bind `source` after pinning it with an `O_PATH` descriptor: the withheld
@@ -666,6 +674,7 @@ fn bind_mount_withholding(
     target: &str,
     readonly: bool,
     withheld: Option<&Path>,
+    origin: MountOrigin,
 ) -> anyhow::Result<()> {
     let pin = nix::fcntl::open(
         source,
@@ -680,7 +689,9 @@ fn bind_mount_withholding(
         refuse_if_exposes(&real, &source.display().to_string(), socket)?;
     }
     let point = create_mount_target(rootfs, target, &pinned)?;
-    refuse_if_hides_entry_script(rootfs, &point, target)?;
+    if origin == MountOrigin::User {
+        refuse_if_hides_entry_script(rootfs, &point, target)?;
+    }
     nix::mount::mount(
         Some(&pinned),
         &fd_path(&point),
@@ -927,8 +938,15 @@ pub fn mount_user_binds(
                 if !source.exists() {
                     bail!("user mount {m}: source {path} does not exist on this node");
                 }
-                bind_mount_withholding(rootfs, source, &m.target, m.readonly, withheld)
-                    .with_context(|| format!("user mount {m}"))?;
+                bind_mount_withholding(
+                    rootfs,
+                    source,
+                    &m.target,
+                    m.readonly,
+                    withheld,
+                    MountOrigin::User,
+                )
+                .with_context(|| format!("user mount {m}"))?;
             }
             MountFrom::Tmpfs { size_bytes } => {
                 tmpfs_mount(rootfs, &m.target, *size_bytes, m.readonly)
@@ -973,7 +991,7 @@ fn tmpfs_options(size_bytes: Option<u64>) -> String {
 pub fn mount_home(rootfs: &Path, home_dir: &str, withheld: Option<&Path>) -> anyhow::Result<()> {
     let source = Path::new(home_dir);
     if source.is_dir() {
-        bind_mount_withholding(rootfs, source, home_dir, false, withheld)
+        bind_mount_withholding(rootfs, source, home_dir, false, withheld, MountOrigin::Node)
             .with_context(|| format!("mount home {}", home_dir))?;
     }
     Ok(())
@@ -1056,6 +1074,8 @@ pub(crate) fn write_entry_script(
     content: &str,
 ) -> std::io::Result<PathBuf> {
     let root = crate::scratch::ScratchDir::open(rootfs)?;
+    // The default workdir, which images such as scratch or distroless lack.
+    crate::scratch::open_dir_in_root(&root, Path::new("tmp"), 0o1777)?;
     let dir = crate::scratch::open_dir_in_root(
         &root,
         Path::new(spur_core::container_mount::ENTRY_SCRIPT_DIR),
@@ -1571,9 +1591,15 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_on_tmp_cannot_hide_the_entry_script() {
-        let mounts = parse_mounts(&["tmpfs:/tmp".into()]).unwrap();
-        assert!(!Path::new(&entry_script_path("spur_job_7.sh")).starts_with(&mounts[0].target));
+    fn an_image_without_tmp_gets_one_for_the_default_workdir() {
+        use std::os::unix::fs::PermissionsExt;
+        let rootfs = tempfile::tempdir().unwrap();
+
+        write_entry_script(rootfs.path(), "spur_job_7.sh", "x").expect("write entry script");
+
+        let tmp = std::fs::metadata(rootfs.path().join("tmp")).unwrap();
+        assert!(tmp.is_dir());
+        assert_eq!(tmp.permissions().mode() & 0o7777, 0o1777);
     }
 
     #[test]
@@ -2085,6 +2111,20 @@ mod tests {
 
         for target in ["/cache", "/data", "/alias", "/data/nested"] {
             entry_guard(rootfs.path(), target).unwrap_or_else(|e| panic!("{target}: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn a_home_that_lands_on_the_entry_script_directory_is_not_refused_for_it() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let inside = rootfs.path().join(home.path().strip_prefix("/").unwrap());
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/.spur", &inside).unwrap();
+
+        match mount_home(rootfs.path(), &home.path().display().to_string(), None) {
+            Ok(()) => nix::mount::umount(&rootfs.path().join(".spur")).unwrap(),
+            Err(e) => assert!(!format!("{e:#}").contains("entry script"), "{e:#}"),
         }
     }
 
