@@ -5,7 +5,7 @@ use crate::agent_server::AgentService;
 use crate::spool_fs::{
     budget_exhausted, directory_names, kept_reason, open_child, open_directory, JobSpool, SpoolRoot,
 };
-use nix::fcntl::{openat, OFlag};
+use nix::fcntl::{openat, openat2, OFlag, OpenHow, ResolveFlag};
 use nix::sys::stat::Mode;
 use spur_core::job::JobState;
 use spur_proto::proto::GetJobsResponse;
@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -705,60 +705,107 @@ fn mount_namespace(process: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn inspect_namespace_pins(process: &Path, inventory: &mut Inventory) -> io::Result<()> {
-    let table = match fs::read_to_string(process.join("mountinfo")) {
-        Ok(table) => table,
+    let info = match fs::read_to_string(process.join("mountinfo")) {
+        Ok(info) => info,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    for line in table.lines() {
+    let mut mounts = Vec::new();
+    for line in info.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
         };
-        if right.split_whitespace().next() != Some("nsfs") {
-            continue;
-        }
         let fields: Vec<_> = left.split_whitespace().collect();
-        let id = fields
-            .first()
-            .and_then(|field| field.parse::<u64>().ok())
-            .ok_or_else(|| io::Error::other("invalid namespace mount id"))?;
-        let point = fields
-            .get(4)
-            .ok_or_else(|| io::Error::other("invalid namespace mount point"))?;
-        let point = point
-            .replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\");
-        let point = Path::new(&point)
+        let (Some(id), Some(point), Some(fstype)) = (
+            fields.first().and_then(|field| field.parse::<u64>().ok()),
+            fields.get(4),
+            right.split_whitespace().next(),
+        ) else {
+            return Err(io::Error::other("invalid mount table entry"));
+        };
+        mounts.push((id, PathBuf::from(unescape_mount_path(point)), fstype));
+    }
+    let pins: Vec<_> = mounts
+        .iter()
+        .filter(|(_, _, fstype)| *fstype == "nsfs")
+        .collect();
+    if pins.is_empty() {
+        return Ok(());
+    }
+    // A FUSE or network mount above a pin could stall the lookup indefinitely.
+    if pins.iter().any(|(_, point, _)| {
+        mounts.iter().any(|(_, above, fstype)| {
+            above != point && point.starts_with(above) && is_remote_or_fuse(fstype)
+        })
+    }) {
+        return Err(io::Error::other(
+            "a namespace pin lies below a FUSE or network mount",
+        ));
+    }
+    let root = open_task_root(process)?;
+    for (id, point, _) in pins {
+        let relative = point
             .strip_prefix("/")
             .map_err(|_| io::Error::other("relative namespace mount point"))?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(process.join("root").join(point))?;
-        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
-        let opened_id = info
-            .lines()
-            .find_map(|line| line.strip_prefix("mnt_id:"))
-            .and_then(|id| id.trim().parse::<u64>().ok());
-        if opened_id != Some(id) {
-            return Err(io::Error::other(
-                "namespace mount changed during inspection",
-            ));
-        }
-        // NS_GET_NSTYPE distinguishes mount namespaces from ordinary network namespace pins.
-        let kind = unsafe { libc::ioctl(file.as_raw_fd(), 0xb703) };
-        if kind < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if kind == libc::CLONE_NEWNS {
-            inventory
-                .namespaces
-                .insert(PathBuf::from(format!("mnt:[{}]", file.metadata()?.ino())));
+        if let Some(namespace) = pinned_mount_namespace(&root, relative, *id)? {
+            inventory.namespaces.insert(namespace);
         }
     }
     Ok(())
+}
+
+fn open_task_root(process: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(process.join("root"))
+}
+
+/// The task controls every component below its root, so resolution never follows a link out of it.
+fn pinned_mount_namespace(root: &File, point: &Path, id: u64) -> io::Result<Option<PathBuf>> {
+    let pin: File = openat2(
+        root,
+        point,
+        OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+            .resolve(
+                ResolveFlag::RESOLVE_IN_ROOT
+                    | ResolveFlag::RESOLVE_NO_SYMLINKS
+                    | ResolveFlag::RESOLVE_NO_MAGICLINKS,
+            ),
+    )?
+    .into();
+    if crate::spool_fs::mount_id(&pin)? != id {
+        return Err(io::Error::other(
+            "namespace mount changed during inspection",
+        ));
+    }
+    let target = fs::read_link(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
+    Ok(target
+        .as_os_str()
+        .as_bytes()
+        .starts_with(b"mnt:[")
+        .then_some(target))
+}
+
+fn is_remote_or_fuse(fstype: &str) -> bool {
+    fstype.starts_with("fuse")
+        || matches!(
+            fstype,
+            "nfs"
+                | "nfs4"
+                | "cifs"
+                | "smb3"
+                | "smbfs"
+                | "ceph"
+                | "9p"
+                | "afs"
+                | "glusterfs"
+                | "lustre"
+                | "gpfs"
+                | "beegfs"
+                | "virtiofs"
+        )
 }
 
 fn read_process_stat(process: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -1186,5 +1233,51 @@ mod tests {
         };
         protect_holder(&path, &[], &holders, &mut inventory).unwrap();
         assert_eq!(inventory.namespaces, HashSet::from([expected]));
+    }
+
+    fn empty_inventory() -> Inventory {
+        Inventory {
+            protected: HashSet::new(),
+            held: HashSet::new(),
+            namespaces: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_namespace_pin_is_never_resolved_through_a_task_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let task = directory.path().join("task");
+        let root = directory.path().join("rootfs");
+        fs::create_dir_all(&task).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join("outside/pin"), "").unwrap();
+        symlink("outside", root.join("link")).unwrap();
+        symlink(&root, task.join("root")).unwrap();
+        fs::write(
+            task.join("mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n30 1 0:4 mnt:[1] /link/pin rw - nsfs nsfs rw\n",
+        )
+        .unwrap();
+
+        let error = inspect_namespace_pins(&task, &mut empty_inventory()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn a_namespace_pin_below_a_fuse_mount_is_refused_before_any_lookup() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+             20 1 0:50 / /home/u rw - fuse.sshfs remote rw\n\
+             30 20 0:4 mnt:[1] /home/u/pin rw - nsfs nsfs rw\n",
+        )
+        .unwrap();
+
+        let error = inspect_namespace_pins(directory.path(), &mut empty_inventory()).unwrap_err();
+        assert!(
+            error.to_string().contains("FUSE or network mount"),
+            "{error}"
+        );
     }
 }

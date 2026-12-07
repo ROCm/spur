@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-// Bounds descriptors held by one walk; a deeper user tree is kept, not deleted.
+// Bounds descriptors held by one walk; a deeper user tree is left partly removed and fenced.
 pub(crate) const MAX_SPOOL_DEPTH: usize = 256;
 const READ_CHUNK: usize = 1024;
 const MAX_RESCANS: u8 = 2;
