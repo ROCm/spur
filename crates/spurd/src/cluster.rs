@@ -2061,12 +2061,10 @@ impl K0sAgent {
         self.live_unit_presence().await
     }
 
-    /// Refuses a request for cluster job `job` unless this node's component belongs to it. Job 0
-    /// is the `spur k8s up` cluster and is not checked.
+    /// Refuses a request for cluster job `job` unless this node's component belongs to it. Job 0 is
+    /// the `spur k8s up` cluster and matches only a node with no cluster-job record, so a legacy
+    /// kubeconfig or join-token request is refused on a node whose k0s belongs to a job cluster.
     async fn require_cluster_job(&self, job: u32) -> anyhow::Result<()> {
-        if job == 0 {
-            return Ok(());
-        }
         self.adopt_untracked_job_unit_for(Some(job), || self.find_running_unit())
             .await;
         let recorded = self.jobs().owner().context("read the cluster job record")?;
@@ -4381,6 +4379,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_kubeconfig_and_token_are_refused_on_a_job_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        *agent.active.lock().await = Some(marker_with_role(ClusterRole::Controller));
+
+        // Job 0 is the legacy cluster; this node's k0s belongs to job 7, so every legacy request
+        // is refused before it can read job 7's admin credentials or mint a token.
+        let err = agent
+            .admin_kubeconfig(0)
+            .await
+            .expect_err("job 7 owns this node");
+        assert!(was_refused(&err), "{err:#}");
+        let err = agent
+            .user_kubeconfig(0, "alice", "ns", "sa")
+            .await
+            .expect_err("job 7 owns this node");
+        assert!(was_refused(&err), "{err:#}");
+        let err = agent
+            .create_join_token(0, "worker", 0)
+            .await
+            .expect_err("job 7 owns this node");
+        assert!(was_refused(&err), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn a_failing_kubectl_is_not_a_refusal() {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = job_agent(dir.path());
@@ -4775,14 +4799,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_job_check_passes_for_the_owner_and_for_job_zero() {
+    async fn the_job_check_passes_for_the_owner_and_only_job_zero_without_a_record() {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = job_agent(dir.path());
+        // Job 0 (legacy) is allowed on a node with no cluster-job record.
         agent.require_cluster_job(0).await.unwrap();
 
         agent.admit_start(7).await.unwrap();
         agent.require_cluster_job(7).await.unwrap();
-        agent.require_cluster_job(0).await.unwrap();
+        // Once job 7 owns the node, a legacy (job 0) request is refused like any other job's.
+        assert!(agent.require_cluster_job(0).await.is_err());
         assert!(agent.require_cluster_job(8).await.is_err());
     }
 
