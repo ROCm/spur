@@ -9511,10 +9511,7 @@ impl SlurmAgent for AgentService {
                 .map_err(|e| {
                     Status::failed_precondition(format!("device injection plan failed: {}", e))
                 })?;
-            let env = host_plan.env.clone();
-            // Already merged into senv below with correct --gpu-bind precedence;
-            // clear so executor::launch_job doesn't re-apply it and clobber that.
-            host_plan.env.clear();
+            let env = std::mem::take(&mut host_plan.env);
             (env, Some(host_plan), Some(container_plan))
         };
         maybe_deny_gpu_env(&mut gpu_env, &launch_gpus);
@@ -9527,10 +9524,13 @@ impl SlurmAgent for AgentService {
         senv.set_with_slurm_twin("SPUR_NODELIST", &step_nodelist);
         senv.set_with_slurm_twin("SPUR_JOB_NODELIST", &job_nodelist);
         senv.set_with_slurm_twin("SPUR_CPUS_ON_NODE", cpus);
+        spur_core::task_launch::apply_gpu_bind_env(&mut gpu_env, &req.environment, &launch_gpus);
         senv.extend(&gpu_env);
-        let mut bind_env = HashMap::new();
-        spur_core::task_launch::apply_gpu_bind_env(&mut bind_env, &req.environment, &launch_gpus);
-        senv.extend(&bind_env);
+        // The executor renumbers only the plan's env, not what the step inherited.
+        let host_device_plan = host_device_plan.map(|mut plan| {
+            plan.env = gpu_env;
+            plan
+        });
         if let Some(cpu_bind) = spur_core::task_launch::unsupported_cpu_bind(&req.environment) {
             warn!(
                 job_id,
@@ -9741,9 +9741,6 @@ impl SlurmAgent for AgentService {
         let _step_script_guard = step_script_cleanup;
 
         let mut env = senv.into_map();
-        if step_limits.gpus.is_some() {
-            spur_core::task_launch::localize_gpu_selectors(&mut env);
-        }
         if num_tasks > 1 && step_mpi {
             mpi_plugin::strip_launcher_mpi_env(&mut env);
         }
@@ -11126,6 +11123,7 @@ impl SlurmAgent for AgentService {
         &self,
         request: Request<StartClusterComponentRequest>,
     ) -> Result<Response<StartClusterComponentResponse>, Status> {
+        Self::require_controller(&request)?;
         let req = request.into_inner();
         let role = crate::cluster::ClusterRole::parse_role(&req.role)
             .ok_or_else(|| Status::invalid_argument(format!("unknown role: {}", req.role)))?;
@@ -11151,6 +11149,7 @@ impl SlurmAgent for AgentService {
         &self,
         request: Request<StopClusterComponentRequest>,
     ) -> Result<Response<StopClusterComponentResponse>, Status> {
+        Self::require_controller(&request)?;
         match self.k0s.stop(request.into_inner().reset).await {
             Ok(()) => Ok(Response::new(StopClusterComponentResponse {
                 stopped: true,
@@ -11196,6 +11195,7 @@ impl SlurmAgent for AgentService {
         &self,
         request: Request<DrainK8sNodeRequest>,
     ) -> Result<Response<DrainK8sNodeResponse>, Status> {
+        Self::require_controller(&request)?;
         let req = request.into_inner();
         match self
             .k0s
@@ -11219,6 +11219,7 @@ impl SlurmAgent for AgentService {
         &self,
         request: Request<DeleteK8sNodeRequest>,
     ) -> Result<Response<DeleteK8sNodeResponse>, Status> {
+        Self::require_controller(&request)?;
         let req = request.into_inner();
         match self.k0s.delete_node(&req.node).await {
             Ok(()) => Ok(Response::new(DeleteK8sNodeResponse {
@@ -11259,6 +11260,7 @@ impl SlurmAgent for AgentService {
         &self,
         request: Request<MeshMembership>,
     ) -> Result<Response<ApplyMeshResponse>, Status> {
+        Self::require_controller(&request)?;
         // Use the interface spurd resolved at startup (via the reporter), not a fresh env read
         // that would ignore spur.conf and could diverge from the rest of spurd.
         let iface = self.reporter.wg_iface.clone();
@@ -12558,9 +12560,10 @@ impl AgentService {
 
     /// Refuse a controller-only RPC unless the verified caller is the cluster controller.
     ///
-    /// These RPCs (launch/run/cancel/suspend, kubeconfig, join-token) drive work and secrets that
-    /// only the control plane may request; a valid *user* token — which verifies identically to the
-    /// controller's under the shared cluster key — must not reach them by dialing the agent directly.
+    /// These RPCs (launch/run/cancel/suspend, kubeconfig, join-token, cluster component and
+    /// k8s-node control, mesh apply) drive work and secrets that only the control plane may
+    /// request; a valid *user* token — which verifies identically to the controller's under the
+    /// shared cluster key — must not reach them by dialing the agent directly.
     /// An unauthenticated caller is tolerated only under `permissive`/`disabled` (there is no
     /// identity to check), matching the rest of the agent's no-auth behavior.
     fn require_controller<T>(request: &Request<T>) -> Result<(), Status> {
@@ -21101,6 +21104,126 @@ mod tests {
             .await
             .expect_err("a user token must not release a gated job");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    fn cluster_test_service() -> AgentService {
+        AgentService::new(
+            test_reporter(),
+            HooksConfig::default(),
+            Arc::new(Mutex::new(DeviceRegistry::new())),
+            spur_core::config::MemlockLimit::Unlimited,
+        )
+    }
+
+    fn as_user<T>(msg: T) -> Request<T> {
+        let mut req = Request::new(msg);
+        req.extensions_mut().insert(user_identity("attacker"));
+        req
+    }
+
+    fn as_controller<T>(msg: T) -> Request<T> {
+        let mut req = Request::new(msg);
+        req.extensions_mut().insert(controller_identity());
+        req
+    }
+
+    #[tokio::test]
+    async fn start_cluster_component_requires_controller() {
+        let svc = cluster_test_service();
+        // An unknown role makes the handler fail before it reaches k0s, so a request that clears
+        // the gate is observable without touching systemd.
+        let msg = || StartClusterComponentRequest {
+            role: "no-such-role".into(),
+            ..Default::default()
+        };
+
+        let err = svc
+            .start_cluster_component(as_user(msg()))
+            .await
+            .expect_err("a user token must not start the cluster component");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let err = svc
+            .start_cluster_component(as_controller(msg()))
+            .await
+            .expect_err("the unknown role is rejected after the gate");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    // The controller path of stop_cluster_component runs systemctl and apply_mesh runs `wg`, so
+    // only the refusal is driven through the handler; the controller side is the gate itself.
+    #[tokio::test]
+    async fn stop_cluster_component_requires_controller() {
+        let svc = cluster_test_service();
+
+        let err = svc
+            .stop_cluster_component(as_user(StopClusterComponentRequest { reset: true }))
+            .await
+            .expect_err("a user token must not stop the cluster component");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        AgentService::require_controller(&as_controller(StopClusterComponentRequest::default()))
+            .expect("the controller passes the gate");
+    }
+
+    #[tokio::test]
+    async fn drain_k8s_node_requires_controller() {
+        let svc = cluster_test_service();
+        // An empty node name is refused by the drain itself before any k0s command runs.
+        let err = svc
+            .drain_k8s_node(as_user(DrainK8sNodeRequest::default()))
+            .await
+            .expect_err("a user token must not drain a node");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let resp = svc
+            .drain_k8s_node(as_controller(DrainK8sNodeRequest::default()))
+            .await
+            .expect("the controller passes the gate")
+            .into_inner();
+        assert!(!resp.drained);
+        assert!(
+            resp.message.contains("non-empty node name"),
+            "the controller request must exit before any k0s command: {}",
+            resp.message
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_k8s_node_requires_controller() {
+        let svc = cluster_test_service();
+        // An empty node name is refused by the delete itself before any k0s command runs.
+        let err = svc
+            .delete_k8s_node(as_user(DeleteK8sNodeRequest::default()))
+            .await
+            .expect_err("a user token must not delete a node");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let resp = svc
+            .delete_k8s_node(as_controller(DeleteK8sNodeRequest::default()))
+            .await
+            .expect("the controller passes the gate")
+            .into_inner();
+        assert!(!resp.deleted);
+        assert!(
+            resp.message.contains("non-empty node name"),
+            "the controller request must exit before any k0s command: {}",
+            resp.message
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_mesh_requires_controller() {
+        let svc = cluster_test_service();
+
+        let err = svc
+            .apply_mesh(as_user(MeshMembership::default()))
+            .await
+            .expect_err("a user token must not reprogram the mesh");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        AgentService::require_controller(&as_controller(MeshMembership::default()))
+            .expect("the controller passes the gate");
     }
 
     async fn svc_holding(descriptor: crate::stepd::StepdDescriptor) -> AgentService {
