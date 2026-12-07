@@ -3326,25 +3326,18 @@ impl SlurmController for ControllerService {
         // `Job::derived_completion`.
         let completion_result = if !req.reporting_node.is_empty() && reports_whole_job(req.step_id)
         {
-            let launch_detail =
-                spur_core::end_reason::launch_failure_detail_from_message(&req.message);
-            Some(match launch_detail {
-                Some(detail) => self.cluster.node_complete_with_launch_detail(
-                    req.job_id,
-                    &req.reporting_node,
-                    req.exit_code,
-                    req.signal,
-                    req.run_attempt,
-                    Some(detail),
-                ),
-                None => self.cluster.node_complete(
-                    req.job_id,
-                    &req.reporting_node,
-                    req.exit_code,
-                    req.signal,
-                    req.run_attempt,
-                ),
-            })
+            let launch_detail = req
+                .launch_failure
+                .as_deref()
+                .and_then(spur_core::end_reason::recorded_launch_failure_detail);
+            Some(self.cluster.node_complete_with_launch_detail(
+                req.job_id,
+                &req.reporting_node,
+                req.exit_code,
+                req.signal,
+                req.run_attempt,
+                launch_detail,
+            ))
         } else {
             None
         };
@@ -13426,6 +13419,43 @@ mod tests {
         assert!(
             n2_cancelled.lock().unwrap().is_empty(),
             "the failed copy has already ended"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_could_not_start_names_its_launch_failure_up_to_the_cap() {
+        use spur_core::end_reason::MAX_LAUNCH_FAILURE_DETAIL_BYTES;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_cancel_recording_agent().await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+        let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+        let detail = format!("TaskProlog failed: {}", "x".repeat(2000));
+
+        svc.report_job_status(Request::new(ReportJobStatusRequest {
+            job_id,
+            state: JobState::Failed.to_proto_i32(),
+            exit_code: 1,
+            reporting_node: "n1".into(),
+            run_attempt,
+            launch_failure: Some(detail.clone()),
+            ..Default::default()
+        }))
+        .await
+        .expect("completion report accepted");
+        report_node_exit(&svc, job_id, "n2", 0).await;
+
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert_eq!((job.state, job.exit_code), (JobState::Failed, Some(1)));
+        assert_eq!(
+            job.pending_reason,
+            spur_core::job::PendingReason::JobLaunchFailure
+        );
+        assert_eq!(
+            job.launch_failure_detail.as_deref(),
+            Some(&detail[..MAX_LAUNCH_FAILURE_DETAIL_BYTES])
         );
     }
 

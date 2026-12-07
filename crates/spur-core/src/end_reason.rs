@@ -212,16 +212,15 @@ impl Job {
     }
 }
 
-/// Prefix on `ReportJobStatusRequest.message` when the supervisor died before
-/// the batch script started; any other message is not a launch failure.
-pub const LAUNCH_FAILURE_MESSAGE_PREFIX: &str = "launch_failure:";
+/// Longest launch-failure detail kept. It goes into the Raft log and the
+/// accounting row, and a node controls its length.
+pub const MAX_LAUNCH_FAILURE_DETAIL_BYTES: usize = 1024;
 
-pub fn format_launch_failure_message(reason: &str) -> String {
-    format!("{LAUNCH_FAILURE_MESSAGE_PREFIX} {reason}")
-}
-
-pub fn launch_failure_detail_from_message(message: &str) -> Option<String> {
-    let detail = message.strip_prefix(LAUNCH_FAILURE_MESSAGE_PREFIX)?.trim();
+/// A node's launch-failure detail as recorded: trimmed, cut on a character
+/// boundary at [`MAX_LAUNCH_FAILURE_DETAIL_BYTES`], `None` when empty.
+pub fn recorded_launch_failure_detail(detail: &str) -> Option<String> {
+    let detail = detail.trim();
+    let detail = &detail[..detail.floor_char_boundary(MAX_LAUNCH_FAILURE_DETAIL_BYTES)];
     (!detail.is_empty()).then(|| detail.to_string())
 }
 
@@ -547,15 +546,32 @@ mod tests {
                 Some("open stdout: permission denied".into())
             )
         );
+    }
+
+    #[test]
+    fn a_launch_failure_detail_is_kept_up_to_the_cap() {
+        let at_cap = "x".repeat(MAX_LAUNCH_FAILURE_DETAIL_BYTES);
         assert_eq!(
-            launch_failure_detail_from_message(&format_launch_failure_message(
-                "open stdout: permission denied"
-            ))
-            .as_deref(),
-            Some("open stdout: permission denied")
+            recorded_launch_failure_detail(&at_cap).as_deref(),
+            Some(at_cap.as_str())
         );
-        assert_eq!(launch_failure_detail_from_message("exit_code=1"), None);
-        assert_eq!(launch_failure_detail_from_message("launch_failure:"), None);
+        let over = format!("{at_cap}tail");
+        assert_eq!(
+            recorded_launch_failure_detail(&over).as_deref(),
+            Some(at_cap.as_str())
+        );
+        assert_eq!(
+            recorded_launch_failure_detail("  open stdout: denied\n").as_deref(),
+            Some("open stdout: denied")
+        );
+        assert_eq!(recorded_launch_failure_detail(" \n"), None);
+    }
+
+    #[test]
+    fn a_launch_failure_detail_is_cut_on_a_character_boundary() {
+        let straddling = format!("{}é", "x".repeat(MAX_LAUNCH_FAILURE_DETAIL_BYTES - 1));
+        let recorded = recorded_launch_failure_detail(&straddling).expect("non-empty detail");
+        assert_eq!(recorded, "x".repeat(MAX_LAUNCH_FAILURE_DETAIL_BYTES - 1));
     }
 
     #[test]

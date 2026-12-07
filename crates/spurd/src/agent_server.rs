@@ -7422,14 +7422,10 @@ pub(crate) async fn report_completion(controller_addr: &str, report: CompletionR
     // state<->exit_code agreement. The controller rederives the true Failed /
     // RaisedSignal outcome from the reported `signal`.
     let state = spur_core::job::JobState::completion_state_for_exit_code(exit_code).to_proto_i32();
-    let message = match &launch_failure {
-        Some(reason) => spur_core::end_reason::format_launch_failure_message(reason),
-        None => format!("exit_code={exit_code}"),
-    };
 
     let result = retry_controller_rpc(move |attempt| {
         let node_token = node_token.clone();
-        let message = message.clone();
+        let launch_failure = launch_failure.clone();
         async move {
             let channel = spur_client::connect_channel(controller_addr)
                 .await
@@ -7451,13 +7447,14 @@ pub(crate) async fn report_completion(controller_addr: &str, report: CompletionR
                 state,
                 exit_code,
                 signal,
-                message,
+                message: format!("exit_code={exit_code}"),
                 drain_node: drain.is_some(),
                 drain_reason: drain.as_ref().map(|d| d.reason.clone()).unwrap_or_default(),
                 reporting_node: reporting_node.to_string(),
                 run_attempt,
                 node_token,
                 pty_step_id,
+                launch_failure,
             };
             client.report_job_status(req).await.map_err(|e| {
                 warn!(

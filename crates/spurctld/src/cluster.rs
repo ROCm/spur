@@ -3579,7 +3579,8 @@ impl ClusterManager {
         true
     }
 
-    /// Record completion from one allocated node (multi-node COMPLETING flow).
+    /// [`Self::node_complete_with_launch_detail`] for a script that ran.
+    #[cfg(test)]
     pub fn node_complete(
         &self,
         job_id: JobId,
@@ -3598,8 +3599,8 @@ impl ClusterManager {
         )
     }
 
-    /// As [`Self::node_complete`], plus the supervisor's own reason when it died
-    /// before the batch script started. `None` for a script that ran.
+    /// Record completion from one allocated node (multi-node COMPLETING flow), with
+    /// the supervisor's own reason when it died before the batch script started.
     pub(crate) fn node_complete_with_launch_detail(
         &self,
         job_id: JobId,
