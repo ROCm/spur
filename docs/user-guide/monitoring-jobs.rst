@@ -745,10 +745,16 @@ example ``sacct -n -s FAILED,NODE_FAIL --format=Reason`` piped through
        the node and the removal reason.
    * - ``JobLaunchFailure``
      - NODE_FAIL or FAILED
-     - The job could not be started on every node, or the node accepted it and
-       the supervisor died before the batch script started. The detail says
-       why. A script that itself exits or is signalled stays
-       ``NonZeroExitCode`` or ``RaisedSignal``.
+     - The job could not be started on every node (NODE_FAIL), or a node
+       accepted the job but could not start the batch script there, for
+       example because a ``TaskProlog`` failed (FAILED). The detail says why. The
+       FAILED case has ExitCode ``1:0`` and is not requeued. On a multi-node
+       job the detail comes from the node whose exit is the job's: the first
+       node whose copy failed when every node runs the script, otherwise the
+       batch host. A script that itself exits or is signalled stays
+       ``NonZeroExitCode`` or ``RaisedSignal``, as does a supervisor that was
+       killed without recording why. A cancel, time limit or OOM kill still
+       takes precedence.
 
 ``EndedBy`` is the user who cancelled the job, for ``UserCancel`` and
 ``AdminCancel``; a ``SystemCancel`` has no user and, like every other reason,
