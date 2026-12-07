@@ -1422,13 +1422,14 @@ impl ControllerService {
             identity.map(|id| id.user.as_str()),
             self.caller_is_operator(identity),
             &spec.user,
-            self.cluster.association_cache().is_operator(&spec.user),
+            self.cluster.config().auth.mode == spur_core::config::AuthMode::Disabled,
         );
         if permitted {
             return Ok(());
         }
         Err(Status::permission_denied(
-            "Kubernetes cluster jobs are limited to Spur Operators and Administrators",
+            "Kubernetes cluster jobs require a verified Operator or Administrator identity \
+             (or [auth] mode = \"disabled\")",
         ))
     }
 
@@ -7034,6 +7035,7 @@ fn reservation_rpc_status(err: ReservationError) -> Status {
 fn submit_rpc_status(err: crate::cluster::SubmitError) -> Status {
     match err {
         crate::cluster::SubmitError::InvalidArgument(m) => Status::invalid_argument(m),
+        crate::cluster::SubmitError::AlreadyExists(m) => Status::already_exists(m),
         crate::cluster::SubmitError::Unavailable(m) => Status::unavailable(m),
         crate::cluster::SubmitError::Internal(m) => Status::internal(m),
     }
@@ -8293,7 +8295,8 @@ mod tests {
         assert_eq!(status.code(), Code::PermissionDenied);
         assert_eq!(
             status.message(),
-            "Kubernetes cluster jobs are limited to Spur Operators and Administrators"
+            "Kubernetes cluster jobs require a verified Operator or Administrator identity \
+             (or [auth] mode = \"disabled\")"
         );
         assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), None);
     }
@@ -8332,23 +8335,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn submit_k8s_job_without_identity_allowed_for_root_owner_only() {
+    async fn submit_k8s_job_refused_without_verified_identity() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
+        assert_eq!(
+            svc.cluster.config().auth.mode,
+            spur_core::config::AuthMode::Permissive
+        );
         register_plain_node(&svc, "n1", 6818).await;
-        let request = |user: &str| {
+        svc.cluster
+            .association_cache()
+            .insert_admin_level("olga", "Operator");
+        for claimed in ["mallory", "root", "olga"] {
             let mut spec = k8s_submit_spec("dev");
-            spec.user = user.into();
-            Request::new(SubmitJobRequest { spec: Some(spec) })
-        };
-        let status = svc
-            .submit_job(request("mallory"))
+            spec.user = claimed.into();
+            let status = svc
+                .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
+                .await
+                .expect_err("a client-asserted owner may not get a cluster job");
+            assert_eq!(status.code(), Code::PermissionDenied, "{claimed}");
+            assert!(status.message().contains("verified"), "{claimed}");
+        }
+        assert_eq!(svc.cluster.live_k8s_cluster_job("dev"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_without_identity_allowed_when_auth_disabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = step_test_config();
+        config.auth.mode = spur_core::config::AuthMode::Disabled;
+        let svc = test_service_with(&dir, config).await;
+        register_plain_node(&svc, "n1", 6818).await;
+        let mut spec = k8s_submit_spec("dev");
+        spec.user = "root".into();
+        svc.submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
             .await
-            .expect_err("a client-named plain owner is refused");
-        assert_eq!(status.code(), Code::PermissionDenied);
-        svc.submit_job(request("root"))
-            .await
-            .expect("root may own a cluster job without a verified identity");
+            .expect("with auth disabled there is no identity to require");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8375,6 +8397,15 @@ mod tests {
         let status = submit_rpc_status(SubmitError::invalid("partition 'gpu' not found"));
         assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(status.message(), "partition 'gpu' not found");
+    }
+
+    #[test]
+    fn submit_rpc_status_maps_already_exists() {
+        use crate::cluster::SubmitError;
+
+        let status = submit_rpc_status(SubmitError::already_exists("cluster name in use"));
+        assert_eq!(status.code(), Code::AlreadyExists);
+        assert_eq!(status.message(), "cluster name in use");
     }
 
     #[test]
