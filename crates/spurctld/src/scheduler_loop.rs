@@ -3699,10 +3699,7 @@ fn refuse_run_placement(
 /// start; past this bound the owner's groups count as unreadable and the job waits.
 pub(crate) const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) async fn group_lookup_within<F>(
-    bound: Duration,
-    lookup: F,
-) -> Result<Vec<String>, String>
+async fn group_lookup_within<F>(bound: Duration, lookup: F) -> Result<Vec<String>, String>
 where
     F: std::future::Future<Output = Result<Vec<String>, String>>,
 {
@@ -3763,7 +3760,10 @@ where
         Ok(Vec::new())
     };
     let evidence = crate::k8s_submit::read_owner_evidence(cluster, spec, groups);
-    crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence)
+    // Honour disabled auth at start as submit does: the site turned identity off, so the owner
+    // name is client-asserted and the start must not cancel what submit admitted.
+    let auth_disabled = cluster.config().auth.mode == spur_core::config::AuthMode::Disabled;
+    crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence, auth_disabled)
 }
 
 /// Waits for a condition outside the job's control (an unreadable permission source, an agent that
