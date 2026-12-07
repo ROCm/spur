@@ -616,9 +616,7 @@ impl std::fmt::Display for JobRefused {
 impl std::error::Error for JobRefused {}
 
 /// Which cluster job this node's component belongs to, and which jobs were stopped here. Kept in
-/// spurd's own state directory: `k0s reset` and `stop_untracked` never touch it, and it outlives
-/// a spurd restart. The unit file cannot hold it, since `reconcile_once` rewrites that from
-/// `render_unit`.
+/// spurd's state directory, not the unit file, which `reconcile_once` rewrites from `render_unit`.
 #[derive(Clone, Debug)]
 struct ClusterJobStore {
     dir: PathBuf,
@@ -784,9 +782,8 @@ enum StopPlan {
     Stop,
 }
 
-/// What a stop for `job` does. Job 0 always stops. A component with no recorded job is the legacy
-/// cluster's, so a job's stop leaves it alone. `rerun_reset` (reset asked, data left) makes the
-/// recorded job's stop run with no component: the record outlives a failed reset.
+/// What a stop for `job` does. Job 0 always stops; a component with no recorded job is the legacy
+/// cluster's and is left alone; `rerun_reset` runs the recorded job's stop with no component.
 fn plan_stop(
     job: u32,
     recorded: Option<u32>,
@@ -807,9 +804,8 @@ fn plan_stop(
     }
 }
 
-/// What a failed `systemctl` call says about the host: no binary, or a host not booted with
-/// systemd (a container), means there are no units; any other failure may be transient, so the
-/// unit's owner is unknown.
+/// What a failed `systemctl` call says about the host: no binary or no systemd means no units; any
+/// other failure may be transient, so the unit's owner is unknown.
 fn probe_failure_owner(spawn_error: Option<&std::io::Error>, booted: bool) -> UnitOwner {
     let no_binary = spawn_error.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     if no_binary || !booted {
@@ -828,9 +824,8 @@ fn systemd_runtime_dir_exists(dir: &Path) -> bool {
     dir.is_dir()
 }
 
-/// Whether a k0s unit is a component on the node: spurd's and enabled or not stopped. A unit file
-/// that is disabled and inactive/failed is what `systemctl disable --now` leaves behind and is
-/// not one. A unit whose writer could not be told counts (fail closed; a retry converges).
+/// Whether a k0s unit is a live component of spurd's: enabled or not stopped. An unknown owner
+/// counts, so the check fails closed and a retry converges.
 fn unit_is_live(owner: UnitOwner, enabled: bool, active_state: &str) -> bool {
     match owner {
         UnitOwner::Absent | UnitOwner::Foreign | UnitOwner::NoSystemd => false,
@@ -962,9 +957,8 @@ fn public_dir_refusal(meta: &std::fs::Metadata, euid: u32) -> Option<&'static st
     (meta.permissions().mode() & 0o022 != 0).then_some("is writable by group or others")
 }
 
-/// Creates `path` and any missing parents world-searchable, whatever the umask: the job's user
-/// must be able to walk to its own kubeconfig. `path` and its parent, when they already exist,
-/// are verified with `public_dir_refusal`; higher ancestors (`/run`) are the system's.
+/// Creates `path` and missing parents world-searchable regardless of umask, so the job's user can
+/// reach its kubeconfig. An existing `path` and its parent are checked by `public_dir_refusal`.
 fn create_public_dirs(path: &Path, euid: u32) -> std::io::Result<()> {
     create_public_dirs_from(path, euid, 0)
 }
@@ -1214,9 +1208,8 @@ pub struct K8sNode {
     pub ready: bool,
 }
 
-/// The name this node's kubelet registers under: k0s passes no `--hostname-override`, so it is
-/// the OS hostname lowercased, whatever name spurd registered with the controller. Empty when
-/// the hostname cannot be read.
+/// The name this node's kubelet registers under: the lowercased OS hostname, since k0s passes no
+/// `--hostname-override`. Empty when the hostname cannot be read.
 pub fn kubernetes_node_name() -> String {
     kubernetes_node_name_from(hostname::get)
 }
@@ -1352,9 +1345,8 @@ pub struct K0sAgent {
     fence: Mutex<()>,
     /// The one job cluster start in flight on this agent.
     start_slot: std::sync::Mutex<Option<InFlightStart>>,
-    /// Test double: `Some(presence)` answers the live-unit probe, `host_guard` makes `start` and
-    /// `stop` fail before they reach systemd, `k0s` or `/etc`, and `host_probes_blocked` makes
-    /// `status` and the unit lookups (`observe_units`, so `find_running_unit`) report no unit.
+    /// Test double: `Some(presence)` answers the live-unit probe; `host_guard` makes `start` and `stop`
+    /// fail before reaching systemd, `k0s` or `/etc`; `host_probes_blocked` hides units from `status`.
     #[cfg(test)]
     host_double: Option<UnitPresence>,
     #[cfg(test)]
@@ -1535,9 +1527,8 @@ impl K0sAgent {
         Ok(())
     }
 
-    /// True when a host double is installed: the read-only unit probes (`observe_units`,
-    /// `status`) then report nothing instead of asking systemd, and the count lets a test see
-    /// that a request path reached them.
+    /// True when a host double is installed, so the read-only unit probes report nothing instead of
+    /// asking systemd.
     fn host_probes_blocked(&self) -> bool {
         #[cfg(test)]
         if self.host_double.is_some() {
@@ -1685,9 +1676,8 @@ impl K0sAgent {
         }
     }
 
-    /// Adopt a live spurd unit of the recorded job that no component tracks (a start cut off after
-    /// the unit started, or spurd killed mid-start). `asked` is the job an RPC is for; the heal
-    /// tick passes `None`. The caller holds the fence, so a start or stop cannot interleave.
+    /// Adopt a live spurd unit of the recorded job that no component tracks (a start cut off after the
+    /// unit started). `asked` is the RPC's job; the heal tick passes `None`. The caller holds the fence.
     async fn adopt_untracked_job_unit<F, Fut>(&self, asked: Option<u32>, find: F)
     where
         F: FnOnce() -> Fut,
@@ -1795,11 +1785,8 @@ impl K0sAgent {
         }
     }
 
-    /// Runs `work` for `job` as its own task and waits for it, so the controller's connection
-    /// going away cannot leave a started unit untracked. One start is in flight at a time: a
-    /// second caller for the same job waits on the first one's outcome. The task ends when `work`
-    /// does, and its in-flight marker is cleared however it ends; `work` bounds its own unit
-    /// start (`UNIT_START_TIMEOUT`) and its downloads have timeouts.
+    /// Runs `work` for `job` as its own task so a dropped controller connection cannot leave a started
+    /// unit untracked. One start per job is in flight; a second caller waits on its outcome.
     async fn run_detached<F, Fut>(self: &Arc<Self>, job: u32, work: F) -> anyhow::Result<String>
     where
         F: FnOnce(Arc<Self>) -> Fut,
@@ -1911,9 +1898,8 @@ impl K0sAgent {
         .await
     }
 
-    /// Commit the start, then ship the storage addon and launch. Nothing goes under the k0s data
-    /// directory before the commit, so a start refused because its job was stopped leaves the
-    /// node free of cluster data.
+    /// Commit the start, then ship the storage addon and launch. Nothing goes under the k0s data dir
+    /// before the commit, so a start refused for a stopped job leaves the node clean.
     async fn launch_committed<T, F, Fut>(
         &self,
         job: u32,
@@ -2007,9 +1993,8 @@ impl K0sAgent {
             .with_context(|| format!("read the k0s data directory {}", dir.display()))
     }
 
-    /// Second check, immediately before the unit starts, under the fence a stop's record write
-    /// shares. The owner is written again: a zero-id stop during the download may have dropped it.
-    /// Only a refusal because the job was stopped removes the files this start wrote (`written`).
+    /// Second check just before the unit starts, under the fence a stop's record write shares. It
+    /// rewrites the owner (a zero-id stop may have dropped it); a refusal removes only `written` files.
     async fn commit_start<T, F, Fut>(
         &self,
         job: u32,
@@ -2175,9 +2160,8 @@ impl K0sAgent {
         .await
     }
 
-    /// A stop with job id 0 on a node with a recorded job is that job's stop: fencing it first
-    /// makes an in-flight `bring_up` finish before the stop proceeds, and keeps a late start out.
-    /// With no recorded job (or an unreadable record) nothing is taken before the stop.
+    /// A zero-id stop on a node with a recorded job is that job's stop: fencing it first lets an
+    /// in-flight `bring_up` finish and keeps a late start out. With no record nothing is fenced.
     async fn fence_recorded_job(&self) -> anyhow::Result<Option<u32>> {
         let _fence = self.fence.lock().await;
         let jobs = self.jobs();
@@ -2208,10 +2192,8 @@ impl K0sAgent {
         }
     }
 
-    /// A stop for a cluster job first records that the job is stopped here, so a start still on its
-    /// way cannot bring the unit back afterwards, then stops the component only if it is the
-    /// job's (`plan_stop`). The job's record and kubeconfig go once nothing of it is left. A job
-    /// id of 0 stops whatever runs; it fences only a recorded job (`fence_recorded_job`).
+    /// A stop for a cluster job records it as stopped first, so a start still on its way cannot revive
+    /// the unit, then stops the component only if it is the job's (`plan_stop`). Job 0 stops whatever runs.
     async fn stop_job_with<P, PFut, F, Fut>(
         &self,
         job: u32,
@@ -2528,9 +2510,8 @@ impl K0sAgent {
         Ok(())
     }
 
-    /// The cluster's registered Kubernetes nodes and their Ready state, read through `k0s kubectl`
-    /// on this control-plane node. Refused unless this node runs a control-plane component of the
-    /// cluster `job` (0 = the legacy cluster). A kubectl failure (API server not up yet) is an error.
+    /// The cluster's registered Kubernetes nodes and their Ready state, read via `k0s kubectl`. Refused
+    /// unless this node runs a control-plane component of `job` (0 = the legacy cluster).
     pub async fn list_k8s_nodes(&self, job: u32) -> anyhow::Result<Vec<K8sNode>> {
         let binary = self.k0s_binary.clone();
         self.list_k8s_nodes_with(job, || self.find_running_unit(), || run_list_nodes(binary))

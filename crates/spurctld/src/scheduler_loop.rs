@@ -3766,9 +3766,8 @@ where
     crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence, auth_disabled)
 }
 
-/// Waits for a condition outside the job's control (an unreadable permission source, an agent that
-/// cannot host it). It never spends the requeue budget, so the job resumes on its own once the
-/// condition clears instead of parking at `max_batch_requeue`.
+/// Waits for a condition outside the job's control without spending the requeue budget, so the job
+/// resumes once it clears instead of parking at `max_batch_requeue`.
 fn defer_job_without_spending_requeues(
     cluster: &ClusterManager,
     job: &spur_core::job::Job,
@@ -3784,8 +3783,7 @@ fn defer_job_without_spending_requeues(
 }
 
 /// An owner who may no longer run a cluster job, or a controller that does not run them, ends the
-/// job. A condition that can clear (an unreadable permission source, an unsupported agent) only
-/// delays it.
+/// job; a condition that can clear only delays it.
 fn refuse_cluster_job_start(
     cluster: &ClusterManager,
     job: &spur_core::job::Job,

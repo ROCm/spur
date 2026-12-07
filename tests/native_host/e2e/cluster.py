@@ -960,9 +960,8 @@ class SpurCluster:
         raise TimeoutError(f"k0s did not reach {requirement} within {timeout}s:\n{last}")
 
     # --- Kubernetes cluster jobs (sbatch --k8s) ---
-    #
-    # A cluster job's owner gets root on its nodes, so a verified owner is required. The harness
-    # has no identity provider, so the cluster-job fixtures run with auth disabled and submit as root.
+    # Fixtures run with auth disabled and submit as root: a cluster job's owner gets root on its nodes,
+    # so a verified owner is required, and the harness has no identity provider.
 
     def cli_as_user_with_exit(
         self, run_as: str | None, args: list[str], *, close_stdin: bool = False,
@@ -970,10 +969,8 @@ class SpurCluster:
     ) -> tuple[int, str]:
         """Like :meth:`cli_as_user`, but returns ``(exit_code, stdout+stderr)``.
 
-        *close_stdin* gives the command an empty stdin. ``sbatch`` with no script
-        reads one from stdin unless it is a terminal, and an ssh exec channel is
-        neither. The redirect applies to the command itself, never to ``sudo``, so
-        a password line cannot become a job script whether or not sudo prompts."""
+        *close_stdin* gives the command an empty stdin, so ``sbatch`` with no script cannot read a
+        sudo password line as the job script."""
         cmd = self._cli_command(args, run_as=run_as, extra_env=extra_env, close_stdin=close_stdin)
         return self.nodes[0].exec_with_exit(cmd)
 
@@ -987,9 +984,8 @@ class SpurCluster:
     ) -> int:
         """Submit ``sbatch --k8s --k8s-name <name> --exclusive`` and return the job id.
 
-        With no *script* the job only holds the cluster up. The submission must
-        succeed; use :meth:`cli_as_user_with_exit` to test a refusal. The job
-        output goes to :meth:`k8s_job_output_path` on the node the script runs on."""
+        With no *script* the job only holds the cluster up. The submission must succeed; use
+        :meth:`cli_as_user_with_exit` to test a refusal."""
         # Both streams go to the job's own file: a root job's default stderr file in the
         # shared home (spur-<jobid>.out) would block a later test's job with the same id.
         output = self.k8s_job_output_path(name)
@@ -1053,9 +1049,8 @@ class SpurCluster:
         return self.read_output_on_any_node(path)
 
     def k8s_node_leftovers(self, node_index: int, job_id: int | str | None = None) -> list[str]:
-        """What a finished cluster job left of k0s on a node (empty when clean): a running or
-        spurd-written k0s unit, the k0s data directory, the job's kubeconfig directory.
-        ``/etc/k0s`` is not checked: a reset leaves its config files behind."""
+        """What a finished cluster job left of k0s on a node (empty when clean). ``/etc/k0s`` is not
+        checked: a reset leaves its config files behind."""
         paths = [K0S_DATA_DIR]
         if job_id is not None:
             paths.append(f"{K8S_JOB_RUN_DIR}/{job_id}")
@@ -1111,9 +1106,8 @@ class SpurCluster:
     def k8s_job_kubeconfig_to_file(
         self, ref: str, path: str, *, run_as: str = "root", node_index: int = 0,
     ) -> tuple[int, int, str]:
-        """``spur k8s kubeconfig <ref>`` as *run_as*, written to *path* on a node (mode 0600,
-        owned by the ssh user). Returns ``(exit code, bytes written, stderr)``; the content is
-        a credential and is never returned or logged."""
+        """``spur k8s kubeconfig <ref>`` as *run_as*, written to *path* on a node (mode 0600).
+        Returns ``(exit code, bytes written, stderr)``; the credential is never returned."""
         cmd = self._cli_command(["spur", "k8s", "kubeconfig", ref], run_as=run_as)
         code, out = self.nodes[node_index].exec_with_exit(
             f"(umask 077; {cmd} > '{path}' 2> '{path}.err'); rc=$?; "

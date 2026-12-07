@@ -221,9 +221,8 @@ pub struct SubmitGrant {
     pub unverifiable: bool,
 }
 
-/// The submit verdict plus whether the grant is unverifiable. The flag needs positive evidence:
-/// the credential granted the caller and every source a start can read was read and says no.
-/// An unreadable source never sets it, since that would make a revocable grant permanent.
+/// The submit verdict plus whether the grant is unverifiable. The flag needs positive evidence; an
+/// unreadable source never sets it, since that would make a revocable grant permanent.
 pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGrant {
     let SubmitInputs {
         caller,
@@ -268,11 +267,8 @@ pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGr
     }
 }
 
-/// The owner-privilege re-check: start runs it, and submit runs it to decide whether its own
-/// verdict (`k8s_submit_permitted`) can be re-read later. It exists to catch a revoked owner: a
-/// grant that came from the caller's credential
-/// (`submit_grant_unverifiable`) stands, disabled auth (the site turned identity off) permits any
-/// owner, root always runs, and an unreadable source defers rather than cancels.
+/// The owner-privilege re-check, run at start and at submit to decide whether the submit verdict can
+/// be re-read. It catches a revoked owner; an unreadable source defers rather than cancels.
 pub fn evaluate_grant(
     owner: &str,
     evidence: OwnerEvidence,

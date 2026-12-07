@@ -1028,9 +1028,8 @@ impl StepdSnapshot {
         }
     }
 
-    /// Whether the supervisor has not yet been released: a released workload has a pid, a
-    /// finished one is no longer active, and an allocation-only one has acknowledged a `Start`.
-    /// The gate answers with [`Self::at_gate`].
+    /// Whether the supervisor has not yet been released: a released workload has a pid and an
+    /// allocation-only one has acknowledged a `Start`. The gate answers with [`Self::at_gate`].
     pub fn awaiting_release(&self) -> bool {
         self.active
             && self.job_pid == 0

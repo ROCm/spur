@@ -920,9 +920,8 @@ impl Default for JobSpec {
 }
 
 impl JobSpec {
-    /// Whether a job that has started may be put back to pending under the same id.
-    /// A Kubernetes cluster job may not: its agents refuse to start a cluster again for an
-    /// id they stopped, and its cluster record is final once down.
+    /// Whether a started job may be put back to pending under the same id. A Kubernetes cluster job
+    /// may not: its agents refuse to restart a cluster for a stopped id.
     pub fn may_run_again_after_start(&self) -> bool {
         self.k8s.is_none()
     }

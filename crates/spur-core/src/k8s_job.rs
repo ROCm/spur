@@ -46,9 +46,8 @@ pub struct K8sJobSpec {
     #[serde(default)]
     pub distro: K8sDistro,
     pub control_plane: u32,
-    /// Set only by the controller at submit, never from a client: the caller's authorization came
-    /// from their credential (an admin claim or a native uid-0 mint), which the controller cannot
-    /// re-read when the job starts.
+    /// Set only by the controller at submit, never from a client: the grant came from the caller's
+    /// credential, which the controller cannot re-read at start.
     #[serde(default)]
     pub submit_grant_unverifiable: bool,
 }
