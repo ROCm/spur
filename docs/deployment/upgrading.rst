@@ -411,9 +411,12 @@ Follow this order for any cluster upgrade:
 1. **Rebuild all binaries together** from the same source tree — they share a Raft
    WAL schema and must stay version-matched.
 2. **Upgrade controllers before agents.** Both playbooks do this automatically, one
-   controller at a time to preserve quorum. An agent retains leftover job spool
-   directories when the queried controller cannot establish authoritative state
-   (see :doc:`native-host`).
+   controller at a time to preserve quorum. A controller older than the agent
+   never reports authoritative job state, so agents remove no leftover job
+   spools until every controller is upgraded (see :doc:`native-host`).
+   Completion and startup cleanup now refuse a spool root that is not owned by
+   the ``spurd`` user or is writable by group or others; check the mode of
+   ``/var/spool/spur`` (and ``/tmp/spur`` for non-root agents) before upgrading.
 3. **Drain agents before swapping binaries.** The rolling playbook drains automatically; a
    running job blocks the swap unless you force it. The exception is
    ``spur_in_place_upgrade=true``, which deliberately never drains and relies on

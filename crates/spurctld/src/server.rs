@@ -2242,7 +2242,9 @@ impl SlurmController for ControllerService {
             return Ok(response);
         }
         if authoritative && !self.raft.ensure_leader().await {
-            return Err(self.not_leader_status());
+            return Err(Status::unavailable(
+                "leader could not confirm quorum for authoritative job state",
+            ));
         }
         let forward = !authoritative && self.prepare_read(&request);
         let meta = request.metadata().clone();
