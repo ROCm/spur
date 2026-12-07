@@ -1576,6 +1576,19 @@ pub(crate) fn record_executor_failure(
     }
 }
 
+/// The workload ran, so this stays out of the failure file, which the agent
+/// reads as "the script never started".
+fn report_error_after_launch(
+    job_id: u32,
+    stderr_path: &str,
+    uid: u32,
+    gid: u32,
+    error: &dyn std::fmt::Display,
+) {
+    tracing::warn!(job_id, %error, "supervisor failed after the workload was launched");
+    report_to_job_stderr(stderr_path, uid, gid, error);
+}
+
 fn report_to_job_stderr(stderr_path: &str, uid: u32, gid: u32, error: &dyn std::fmt::Display) {
     if stderr_path.is_empty() {
         return;
@@ -1587,7 +1600,7 @@ fn report_to_job_stderr(stderr_path: &str, uid: u32, gid: u32, error: &dyn std::
         crate::executor::append_as_user(uid, gid, stderr_path, line.as_bytes())
     {
         tracing::warn!(%write_error, stderr_path,
-            "failed to report a launch failure to the job's error stream");
+            "failed to report a supervisor error to the job's error stream");
     }
 }
 
@@ -3111,9 +3124,7 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
     if let Err(error) = result {
         let _ = std::fs::remove_file(&socket_path);
         teardown(cgroup, cleanup_timeout_secs).await?;
-        // The workload ran, so this stays out of the failure file, which the
-        // agent reads as "the script never started".
-        tracing::warn!(job_id, %error, "supervisor failed after the workload was launched");
+        report_error_after_launch(job_id, &stderr_path, fail_uid, fail_gid, &error);
         return Err(error.into());
     }
     let snapshot = session.snapshot().await;
@@ -3427,8 +3438,8 @@ impl StepdStore {
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
-    /// The recorded reason, only while no workload was ever published: older
-    /// supervisors also wrote the file for errors after the script started.
+    /// The recorded reason, only while no workload pid was published, which also
+    /// discounts a file an older supervisor wrote for an error after publishing it.
     pub(crate) fn launch_failure(
         &self,
         job_id: u32,
@@ -7297,6 +7308,24 @@ mod tests {
         assert!(!session_dir.join(FAILURE_FILE).exists());
         let reported = fs::read_to_string(&stderr_path).expect("read the error stream");
         assert!(reported.contains("did not join its cgroup"));
+    }
+
+    #[test]
+    fn a_supervisor_error_after_launch_reaches_the_job_s_stream() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let stderr_path = temp.path().join("job.err");
+        fs::write(&stderr_path, b"SCRIPT_RAN\n").expect("seed the error stream");
+
+        report_error_after_launch(
+            47,
+            stderr_path.to_str().expect("utf-8 path"),
+            0,
+            0,
+            &io::Error::other("waitpid failed"),
+        );
+
+        let reported = fs::read_to_string(&stderr_path).expect("read the error stream");
+        assert_eq!(reported, "SCRIPT_RAN\nspurstepd: waitpid failed\n");
     }
 
     #[test]
