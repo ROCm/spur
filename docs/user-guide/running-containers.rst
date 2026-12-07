@@ -183,14 +183,20 @@ A mount Spur cannot read is rejected when the job is submitted or the ``srun``
 step is created, and the error names it. That covers an unknown flag, a relative
 source or destination, an empty entry in a list, ``ro`` with ``rw``, a
 destination with ``..`` in it, more than 64 mounts, and a reserved or repeated
-destination. Mounts are only checked when the job or step
-has a container image, since they are not used otherwise. The SpurJob
-``volumes`` field takes the same forms and is checked the same way.
+destination. Mounts are checked whether or not the job has a container image,
+because a Kubernetes partition runs a job without one in a default image and
+applies its mounts. The SpurJob ``volumes`` field takes the same forms and is
+checked the same way.
 
 During a rolling upgrade, a ``tmpfs:`` mount is only applied by a spurd that
-supports it. A job that asks for one stays pending until every node it was
-placed on has been upgraded, and an ``srun`` step that asks for one is refused on
-a node that has not.
+supports it. A job that asks for one is not started on a node that has not been
+upgraded. It goes back to pending with the reason ``JobLaunchFailure (a tmpfs
+container mount needs a newer spurd on <nodes>)`` and is retried. The scheduler
+does not prefer upgraded nodes, so it can pick the same nodes again, and after
+about ten refusals the job is held with the reason ``JobHoldMaxRequeue``. Once
+those nodes are upgraded, ``scontrol release <jobid>`` lets it run. An ``srun``
+step that asks for a ``tmpfs:`` mount is refused on a node that has not been
+upgraded.
 
 A destination the image turns into ``/.spur`` or a folder above it, for example
 through a link, is refused when the container starts, so a mount can never hide
@@ -200,8 +206,8 @@ On a native node, a bind source that does not exist fails the job or step. The
 reason, naming the mount, is in the node agent's log, so ask your cluster
 administrator if the job's output does not explain the failure. A ``pvc:`` mount
 on a native node is refused at launch: the job stays pending, is retried, and is
-held after repeated failures. Spur never drops a mount and runs the job without
-it.
+held after repeated failures. Spur never drops a mount from a job's container and
+runs the job without it.
 
 On Kubernetes partitions, a bind source that does not exist on the node is
 created as an empty directory, so a wrong source path gives the job an empty
@@ -220,7 +226,9 @@ directory instead of an error.
      another mount;
    - more than 64 mounts in one request;
    - an empty entry inside a list, such as ``a,,b`` or a trailing comma;
-   - a path containing a comma, which is now split into two mounts.
+   - a path containing a comma, which is now split into two mounts;
+   - any of these on a job without a container image, whose mounts used to be
+     ignored.
 
    The SpurJob ``volumes`` field is checked the same way, so a volume with one
    of these forms now fails the whole SpurJob at submit.
