@@ -2235,7 +2235,8 @@ impl SlurmController for ControllerService {
                 Status::deadline_exceeded("authoritative job query forwarding timed out")
             })??;
             if !response.get_ref().authoritative {
-                return Err(Status::unavailable(
+                // An older leader cannot answer this until it is upgraded; retrying will not help.
+                return Err(Status::failed_precondition(
                     "leader did not establish authoritative job state",
                 ));
             }
@@ -11509,7 +11510,7 @@ mod tests {
                 "/slurm.SlurmController/GetJobs".into(),
             ));
         let status = svc.get_jobs(request).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
         assert!(
             status.message().contains("did not establish authoritative"),
             "{status}"

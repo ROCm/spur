@@ -398,8 +398,8 @@ surviving workloads:
   and by inode (for holders on the spool's filesystem), so hardlinks and bind
   mounts are recognised. Bind exports of spool subtrees and aliases of their
   parent directories protect the source even without cwd/fd holders. All
-  cwd, roots and descriptors use stable `O_PATH` pins for their path, `fdinfo`
-  mount ID and cached inode identity, including network/FUSE holders. No forced
+  cwd, roots and descriptors use stable `O_PATH` pins for their path and cached
+  inode identity, including network/FUSE holders. No forced
   filesystem refresh is requested. Mount tables resolve references absent from
   a task's chroot view; displayed paths cannot classify a holder's filesystem.
   A process that is exiting mid-scan is skipped. Only `stat` reads treat `ESRCH`
@@ -410,10 +410,11 @@ surviving workloads:
 
 Unsafe or unreadable roots, uncertain activity information, unknown job states,
 non-authoritative responses and restricted missing-job responses cause folders
-to be retained with a log message. A failed controller query stops further
-batches and startup continues.
+to be retained with a log message. A transport failure, `Unavailable` or
+`DeadlineExceeded` is retried with backoff for up to 20 seconds; any other
+failed controller query stops further batches and startup continues.
 
-Automatic deletion is skipped when cgroups are disabled. Traversal streams
+Automatic deletion is skipped when cgroups are disabled or cgroup v2 is absent. Traversal streams
 directory entries and stops at 256 levels (the inode check holds two
 descriptors per level, deletion one); deletion is depth-first, so a deeper tree
 may be partly removed before it is kept. A directory that keeps refilling is
@@ -434,8 +435,8 @@ completion or change node-drain policy.
 ### Cleanup retirement safeguards
 
 Activity is refreshed after controller queries and inspects all task directories,
-not only process leaders. Incomplete task scans or uninspected mount namespaces
-held through descriptors or nsfs mounts retain candidates. Proc scans hold no job
+not only process leaders. Incomplete task scans retain candidates; a mount
+namespace no live task is in (held by a descriptor or nsfs mount) is not a holder. Proc scans hold no job
 lifecycle lock; lock contention retains candidates instead of aging the snapshot.
 Deletion takes directories top-down into daemon ownership with mode `0700` and
 checks captured attachments. This fences different-UID users; daemon-UID and
@@ -447,7 +448,7 @@ Mount inventories are scoped by both namespace and task root: `mountinfo` is
 filtered through the task's chroot. The cached `RootIdentity` includes the mount
 ID; stable views are combined and a foreign namespace needs a complete root
 view before deletion. A namespace visible only through partial chroots cannot
-prove the absence of exported sources or namespace pins. Unreadable same-UID
+prove the absence of exported sources. Unreadable same-UID
 processes remain possible holders even when automatic rootfs storage is private.
 
 `claim_job_spool_dir` creates a missing spool root through its pinned parent

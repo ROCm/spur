@@ -242,7 +242,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - Fence deletion top-down through pinned directory FDs with daemon ownership and
   `0700`, under an already protected parent. Keep attachment checks. Different-UID
   job users cannot detach descendants; daemon-UID and host-root actors are trusted.
-- Missing task inventories or uninspected pinned mount namespaces keep candidates.
-- Classify cwd, roots and descriptors through stable O_PATH pins and their own
-  mount IDs. Unlisted mounts need cached identity; pathname remoteness must not
-  hide local holders behind a remote chroot.
+- Missing task inventories keep candidates. A mount namespace no live task is in
+  (an nsfs bind or descriptor) is not a holder; live tasks' namespaces need complete views.
+- Classify cwd, roots and descriptors through stable O_PATH pins by path and
+  cached inode identity; pathname remoteness must not hide local holders behind a
+  remote chroot.

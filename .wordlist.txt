@@ -372,6 +372,7 @@ subdirectory
 submitter's
 submitters
 subnet
+subtree
 sudo
 symlink
 symlinks
@@ -445,8 +446,3 @@ Pensando
 ionic
 uverbs
 HCA
-nsfs
-subtree
-chroot
-inode
-umask
