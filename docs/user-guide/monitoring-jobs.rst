@@ -178,6 +178,10 @@ SUSPENDED, COMPLETING**.
 ``%p`` and ``%Q`` both render the integer priority. Slurm splits these (``%p``
 is a normalized float, ``%Q`` the integer); Spur exposes the integer under both.
 
+Quote the format string in the shell when it holds ``%&``, as in
+``squeue -o "%i %&"``, because an unquoted ``&`` runs the command in the
+background.
+
 .. code-block:: bash
 
    spur queue -u alice -t R

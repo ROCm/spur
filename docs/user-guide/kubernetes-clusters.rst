@@ -182,7 +182,6 @@ combines with the other filters, such as ``--me``:
 .. code-block:: text
 
    $ squeue --k8s --me
-
                 JOBID PARTITION     NAME     USER ST       TIME  NODES K8S_CLUSTER          K8S_PHASE    K8S_CONTROL_PLANE    NODELIST(REASON)
                    41       gpu  dev-job    alice  R       5:02      3 dev                  ready        gpu01                gpu[01-03]
 
