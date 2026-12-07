@@ -2114,6 +2114,33 @@ pub fn resource_to_proto(r: &ResourceSet) -> ProtoResourceSet {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_transient_spool_query_failures_are_retried() {
+        use crate::controller_auth::ConnectAuthError;
+        let status = |status: tonic::Status| anyhow::Error::new(ConnectAuthError::Status(status));
+        assert!(spool_query_retryable(&status(tonic::Status::unavailable(
+            "election"
+        ))));
+        assert!(spool_query_retryable(&status(
+            tonic::Status::deadline_exceeded("slow")
+        )));
+        for permanent in [
+            tonic::Status::failed_precondition("old leader"),
+            tonic::Status::internal("forward failed"),
+            tonic::Status::permission_denied("not allowed"),
+            tonic::Status::resource_exhausted("goaway"),
+        ] {
+            assert!(!spool_query_retryable(&status(permanent)));
+        }
+        assert!(!spool_query_retryable(&anyhow::anyhow!(
+            "not an RPC failure"
+        )));
+        assert!(spool_query_retryable(
+            &status(tonic::Status::unavailable("election"))
+                .context("startup job spool query failed")
+        ));
+    }
     fn observed_topology(domain: &str) -> spur_devices::topology::DeviceTopology {
         use spur_devices::topology::*;
         DeviceTopology {

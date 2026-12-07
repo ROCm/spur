@@ -397,7 +397,8 @@ surviving workloads:
 - a working directory or open file inside a spool protects it, matched by path
   and by inode (for holders on the spool's filesystem), so hardlinks and bind
   mounts are recognised. Bind exports of spool subtrees and aliases of their
-  parent directories protect the source even without cwd/fd holders. All
+  parent directories in the agent's or a live task's mount namespace protect
+  the source even without cwd/fd holders. All
   cwd, roots and descriptors use stable `O_PATH` pins for their path and cached
   inode identity, including network/FUSE holders. No forced
   filesystem refresh is requested. Mount tables resolve references absent from
