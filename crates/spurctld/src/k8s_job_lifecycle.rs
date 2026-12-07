@@ -23,8 +23,9 @@ pub(crate) const KUBECONFIG_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const KUBECONFIG_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long past the provisioning timeout a cluster job's script is held at the agent's start
-/// gate, so the controller's own timeout always fires first.
-pub(crate) const START_GATE_SLACK_SECS: u64 = 120;
+/// gate, so the controller's own timeout always fires first. Shared with config validation, which
+/// keeps `k8s_provisioning_timeout_secs + START_GATE_SLACK_SECS` below the agent's cap.
+pub(crate) use spur_core::config::START_GATE_SLACK_SECS;
 
 const API_PORT: u16 = 6443;
 

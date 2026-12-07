@@ -1716,6 +1716,15 @@ fn default_k8s_provisioning_timeout_secs() -> u64 {
     600
 }
 
+/// Slack the controller adds to `k8s_provisioning_timeout_secs` for the agent's start-gate hold, so
+/// the agent does not give up on a cluster job before the controller's own provisioning timeout.
+pub const START_GATE_SLACK_SECS: u64 = 120;
+
+/// The agent caps a start-gate hold at this (`spurd`'s `MAX_START_GATE_TIMEOUT`). The controller's
+/// `k8s_provisioning_timeout_secs + START_GATE_SLACK_SECS` must stay below it, or the cap would fire
+/// before the controller's timeout; config validation enforces that.
+pub const MAX_START_GATE_TIMEOUT_SECS: u64 = 6 * 3600;
+
 impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
@@ -3075,6 +3084,23 @@ impl SlurmConfig {
                         .into(),
                 });
             }
+            // The agent caps its start-gate hold at MAX_START_GATE_TIMEOUT_SECS, so the controller's
+            // timeout plus the slack it sends must stay under the cap or the agent gives up first.
+            let gate_hold = self
+                .cluster
+                .k8s_provisioning_timeout_secs
+                .saturating_add(START_GATE_SLACK_SECS);
+            if gate_hold >= MAX_START_GATE_TIMEOUT_SECS {
+                return Err(ConfigError::InvalidValue {
+                    field: "cluster.k8s_provisioning_timeout_secs".into(),
+                    value: format!(
+                        "{} (with the {START_GATE_SLACK_SECS}s start-gate slack it reaches the \
+                         agent's {MAX_START_GATE_TIMEOUT_SECS}s start-gate cap, which would fire \
+                         before the controller's provisioning timeout)",
+                        self.cluster.k8s_provisioning_timeout_secs
+                    ),
+                });
+            }
             // An unrecognized value would ride into the generated k0s config's `network.provider`
             // unchecked and only fail once k0s rejects it at bootstrap.
             if !matches!(self.cluster.cni.as_str(), "kuberouter" | "calico") {
@@ -4329,6 +4355,19 @@ cni_mtu = 1400
             "cluster_name=\"t\"\n[cluster]\nenabled=true\nk8s_provisioning_timeout_secs=0\n"
         )
         .is_err());
+        // A provisioning timeout that, with the start-gate slack, reaches the agent's cap is
+        // rejected so the agent cap cannot fire before the controller's timeout.
+        let at_cap = MAX_START_GATE_TIMEOUT_SECS - START_GATE_SLACK_SECS;
+        assert!(SlurmConfig::load_from_str(&format!(
+            "cluster_name=\"t\"\n[cluster]\nenabled=true\nk8s_provisioning_timeout_secs={at_cap}\n"
+        ))
+        .is_err());
+        // Just under the cap is accepted.
+        assert!(SlurmConfig::load_from_str(&format!(
+            "cluster_name=\"t\"\n[cluster]\nenabled=true\nk8s_provisioning_timeout_secs={}\n",
+            at_cap - 1
+        ))
+        .is_ok());
         // Unknown cni is rejected; "kuberouter" and "calico" are accepted.
         assert!(SlurmConfig::load_from_str(
             "cluster_name=\"t\"\n[cluster]\nenabled=true\ncni=\"flannel\"\n"

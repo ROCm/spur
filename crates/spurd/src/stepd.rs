@@ -810,8 +810,10 @@ const CONTROL_REQUEST_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// supervisor holding the job's resources; a launch may override it per job.
 const START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Ceiling on a controller-requested gate hold, so a bad value cannot strand a supervisor and the
-/// job's resources indefinitely.
-const MAX_START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// job's resources indefinitely. Shared with `spurctld`'s config validation, which keeps the
+/// controller's provisioning timeout plus slack below it.
+const MAX_START_GATE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(spur_core::config::MAX_START_GATE_TIMEOUT_SECS);
 
 /// How long a supervisor holds a job at its start gate: the requested seconds capped at
 /// `MAX_START_GATE_TIMEOUT`, or `START_GATE_TIMEOUT` when none was requested.
