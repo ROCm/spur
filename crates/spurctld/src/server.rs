@@ -7265,9 +7265,8 @@ struct JobKubeconfigAsk<'a> {
     unverified_allowed: bool,
 }
 
-/// The kubeconfig is the cluster's admin credential: the owner (who has root on its nodes) or an
-/// Administrator. Without a verified identity the caller name is client-asserted, so, as for the
-/// legacy admin kubeconfig, it is served only when `allow_admin_kubeconfig` is on.
+/// The kubeconfig is the cluster's admin credential: the owner or an Administrator. Without a verified
+/// identity the caller is client-asserted, so it is served only when `allow_admin_kubeconfig` is on.
 fn authorize_job_kubeconfig(ask: &JobKubeconfigAsk) -> Result<(), Status> {
     let entitled = ask.is_admin || (!ask.caller.is_empty() && ask.caller == ask.owner);
     if !entitled {

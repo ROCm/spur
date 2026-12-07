@@ -119,9 +119,8 @@ pub enum LaunchGate {
     Failed(String),
 }
 
-/// `start_errors`: each node's last recorded k0s start error, to say why a node did not join.
-/// `joined`: member nodes that have joined the cluster, which for a worker or single node means
-/// its Kubernetes node is Ready in the cluster's API, not only that its k0s component is active.
+/// `start_errors`: each node's last recorded k0s start error. `joined`: member nodes that joined,
+/// which for a worker or single node means its Kubernetes node is Ready, not only its k0s component.
 pub fn launch_gate(
     members: &[String],
     joined: &HashSet<String>,
@@ -220,9 +219,8 @@ fn is_timestamp_token(token: &str) -> bool {
         && token.chars().all(is_clock_char)
 }
 
-/// Whether a node-list failure is worth a log line: only when it differs, by `list_error_key`,
-/// from the last one logged for the cluster, so a cluster stuck on one error logs it once.
-/// Records `current`.
+/// Whether a node-list failure is worth a log line: only when `list_error_key` differs from the last
+/// one logged, so a cluster stuck on one error logs it once. Records `current`.
 pub(crate) fn should_log_list_error(last: &mut Option<String>, current: Option<&str>) -> bool {
     let key = current.map(list_error_key);
     let changed = *last != key;
@@ -754,9 +752,8 @@ impl LifecycleOps for LiveOps {
     }
 }
 
-/// A tick acts only once `caught_up` confirms this controller leads and has applied every
-/// committed entry. A restarted leader first holds the last snapshot's state; acting on it
-/// would end live jobs or recreate records of jobs that already ended. Returns whether it ticked.
+/// A tick acts only once `caught_up` confirms this controller leads and has applied every committed
+/// entry, since a restarted leader's snapshot state could end live jobs. Returns whether it ticked.
 pub(crate) async fn tick_when_caught_up(
     caught_up: impl std::future::Future<Output = bool>,
     cluster: &Arc<ClusterManager>,

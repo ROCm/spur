@@ -673,13 +673,11 @@ impl K0sRoleCounts {
 /// Thread-safe via RwLock. The scheduler and gRPC server both access this.
 /// State recovery happens through Raft log replay (via `StateMachineApply`).
 pub struct ClusterManager {
-    /// Whether this controller booted with the cluster loops (`cluster_k8s::run`,
-    /// `k8s_job_lifecycle::run`) enabled. Fixed at construction: `reconfigure()` cannot start or
-    /// stop a loop, so gates on those loops must not read the live config.
+    /// Whether this controller booted with the cluster loops enabled. Fixed at construction, since
+    /// `reconfigure()` cannot start or stop a loop, so gates on the loops must not read live config.
     cluster_loops_started: bool,
-    /// The provisioning timeout the lifecycle loop runs with, fixed at construction like the loop.
-    /// The agent's start gate is derived from it, so a live config change must not move one
-    /// without the other.
+    /// The provisioning timeout the lifecycle loop runs with, fixed at construction. The agent's start
+    /// gate derives from it, so a live config change must not move one without the other.
     k8s_provisioning_timeout_secs: u64,
     /// Live cluster configuration, swapped wholesale by `reconfigure()`.
     ///
@@ -12540,9 +12538,8 @@ fn cap_never_runs_desc(
     )
 }
 
-/// The node map the structural gate judges a job against. With QOS preemption on, a node held
-/// by a running cluster job counts as free: preempting that job releases it, and the victim
-/// search, not this gate, decides whether it may. Legacy-cluster and finished-job claims stay.
+/// The node map the structural gate judges a job against. With QOS preemption on, a node held by a
+/// running cluster job counts as free, since the victim search decides whether it may be preempted.
 fn nodes_for_structural_gate<'a>(
     nodes: &'a HashMap<String, Node>,
     jobs: &HashMap<JobId, Job>,
@@ -13987,10 +13984,8 @@ fn job_can_hold_cluster_record(job: &Job) -> bool {
     job.spec.k8s.is_some() && matches!(job.state, JobState::Running | JobState::Suspended)
 }
 
-/// What a `K8sJobClusterSet` leaves in the table. A stale read-modify-write must not revive a
-/// `Down` cluster, resurrect a removed record, rewind the phase, or undo the fixed fields: name,
-/// node lists, and a released script. A `Down` record keeps its lists and only OR-gains a
-/// requested reset. `None` leaves the table as it is.
+/// What a `K8sJobClusterSet` leaves in the table: a stale read-modify-write must not revive a `Down`
+/// cluster, resurrect a removed record, rewind the phase or rewrite fixed fields. `None` leaves it.
 fn next_job_cluster(
     existing: Option<&K8sJobCluster>,
     incoming: K8sJobCluster,

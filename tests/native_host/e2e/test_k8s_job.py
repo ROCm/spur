@@ -9,21 +9,14 @@ joined, and tears the cluster down when the job ends. See
 
 Conventions of this file:
 
-- A cluster job needs a verified owner, and the harness has no identity provider, so these
-  fixtures run with ``[auth] mode = "disabled"`` (which admits any owner) and submit as root; the
-  ssh user is the "other, unprivileged" account. One test uses permissive mode to check that a
-  submit with no verified identity is refused. ``[cluster] allow_admin_kubeconfig`` is on,
-  otherwise the owner could not fetch the job's kubeconfig over RPC.
-- Spur node names come from the harness (``cluster.node_names``); the Kubernetes node name can
-  differ (an FQDN), so a test reads the OS hostname where it compares against ``kubectl``.
-- ``K8sPhase=ready`` only means the k0s units are active, and it lags the cluster by up to the
-  controller's 30 s reconcile tick, so the script can run while it still reads ``provisioning``.
-  Tests wait for the phase instead of reading it once. The script gate is what waits for
-  nodes Ready, so tests read ``kubectl get nodes`` from the script's own first lines.
-- In a multi-node cluster the control-plane node runs no pods and is not in
-  ``kubectl get nodes``.
-- Fixtures end every submitted cluster job, the admin cluster, and force a k0s reset on every
-  node afterwards, so a failed test cannot leave k0s on a shared node (see conftest).
+- Fixtures run with ``[auth] mode = "disabled"`` and submit as root, since the harness has no
+  identity provider; one test uses permissive mode for the no-identity refusal.
+  ``[cluster] allow_admin_kubeconfig`` is on so the owner can fetch the kubeconfig over RPC.
+- The Kubernetes node name can differ from the Spur node name (an FQDN), so a test compares the
+  OS hostname against ``kubectl``.
+- ``K8sPhase=ready`` lags the cluster by up to the 30 s reconcile tick, so tests wait for the
+  phase; the script gate waits for nodes Ready, so tests read ``kubectl get nodes`` from the script.
+- In a multi-node cluster the control-plane node runs no pods and is not in ``kubectl get nodes``.
 
 Needs rootful spurd (sudo), k0s on the nodes or the internet to fetch it, and the internet for
 workload images. 1 node runs most scenarios; those marked in the test docstrings need 2.
@@ -661,9 +654,8 @@ class TestSuspendAndRequeueRefused:
 @pytest.mark.k0s
 class TestProvisioningFailure:
     def test_cluster_that_cannot_start_fails_cleanly(self, k8s_job_unstartable_cluster):
-        """k0s is neither at its configured path nor installable on any node (see the fixture),
-        so no node joins. The job ends FAILED at the short provisioning timeout. A node's last
-        start error may be part of the reason; it is not required here."""
+        """k0s is neither at its configured path nor installable on any node (see the fixture), so
+        no node joins and the job ends FAILED at the short provisioning timeout."""
         c = k8s_job_unstartable_cluster
         count = min(2, len(c.nodes))
         nodes = c.node_names[:count]
@@ -694,9 +686,8 @@ class TestProvisioningFailure:
 @pytest.mark.k0s
 class TestRegularUserAgent:
     def test_cluster_job_on_a_non_root_agent_stays_pending_and_names_the_node(self, k8s_job_user_cluster):
-        """k0s needs root. A non-root spurd does not advertise cluster job support, so the job is
-        refused at start: it stays pending with a reason that names the node, nothing reaches the
-        node, and it can be cancelled."""
+        """k0s needs root, so a non-root spurd refuses the job at start: it stays pending with a
+        reason that names the node, and it can be cancelled."""
         c = k8s_job_user_cluster
         node = c.node_names[0]
         if c.nodes[0].user == "root":

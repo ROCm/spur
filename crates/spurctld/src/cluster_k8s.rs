@@ -207,10 +207,8 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
     }
 }
 
-/// Whether a cluster may be acted on this tick. Every cluster waits for the confirmed, caught-up
-/// leader (asked at most once per tick), because a restarted leader's state can predate the job's
-/// end or a legacy membership change; each turn then re-reads the record. The mesh push keeps the
-/// loop's plain `is_leader()` gate.
+/// Whether a cluster may be acted on this tick: each waits for the confirmed, caught-up leader (asked
+/// at most once per tick), since a restarted leader's state can predate the job's end.
 struct CatchUpGate<'a, L> {
     leader: &'a L,
     confirmed: Option<bool>,
@@ -288,18 +286,13 @@ fn metrics_label(legacy_cluster_name: &str, key: ClusterKey) -> &str {
     }
 }
 
-/// The view a cluster is reconciled on. Its record is re-read at its turn, after the catch-up gate:
-/// a `Down` written since the tick began must not get another assign and start pass, a removed
-/// record (or one whose job has ended) is skipped (`None`), and the legacy cluster likewise uses the
-/// re-read state rather than the tick-top view so a restarted leader cannot act on stale membership.
+/// The view a cluster is reconciled on, re-read at its turn after the catch-up gate so a `Down` written
+/// since the tick began or a restarted leader's stale state is not acted on. `None` skips it.
 fn view_for_turn<'a>(
     cluster: &ClusterManager,
     view: &'a ClusterView,
 ) -> Option<std::borrow::Cow<'a, ClusterView>> {
     use std::borrow::Cow;
-    // Re-read the record at the cluster's turn, after the catch-up gate, for the legacy cluster as
-    // well as job clusters: a restarted leader must not act on a tick-top view that predates its
-    // applied log tail.
     let state = cluster.k8s_cluster_state(view.key)?;
     if state.phase != K0sPhase::Down && !owner_job_is_alive(cluster, view.key) {
         return None;
@@ -504,9 +497,9 @@ pub(crate) fn provision_assignments(
     }
     nodes.sort_by(|a, b| a.name.cmp(&b.name)); // deterministic
 
-    // Bootstrap control-plane (etcd seed; takes `.1` unless another cluster's node holds it). Recorded bootstrap outranks a scanned
-    // role (secondary CPs also carry `Controller`) so `.1` stays put across a 1->3 grow. The
-    // configured control-plane pin names the legacy cluster's node only.
+    // Bootstrap control-plane (etcd seed, takes `.1` unless another cluster's node holds it). A recorded
+    // bootstrap outranks a scanned role so `.1` stays put across a 1->3 grow. The configured pin is the
+    // legacy cluster's only.
     let configured = match key {
         ClusterKey::Legacy => net.control_plane_node.clone(),
         ClusterKey::Job(_) => None,
@@ -1953,9 +1946,8 @@ async fn mint_join_token(
     bound_job_cluster_call(key, AGENT_TIMEOUT, mint).await
 }
 
-/// A job cluster's agent call, bounded as a whole: one control-plane agent that accepts and never
-/// answers must not stall the reconcile of every other cluster, their teardown included. The
-/// legacy cluster's call keeps its own bounds.
+/// A job cluster's agent call, bounded as a whole so one control-plane agent that accepts and never
+/// answers cannot stall every other cluster's reconcile or teardown.
 async fn bound_job_cluster_call<T>(
     key: ClusterKey,
     limit: Duration,

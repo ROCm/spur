@@ -8296,9 +8296,8 @@ impl SlurmAgent for AgentService {
         }
 
         for descriptor in &gated {
-            // A repeated release (a controller failover, a partly failed earlier one) must not
-            // run the failure paths below against a supervisor that is already running the script
-            // or is still launching it.
+            // A repeated release (failover, a partly failed earlier one) must not run the failure paths
+            // below against a supervisor that is already running or still launching the script.
             match supervisor_release_state(descriptor).await {
                 ReleaseState::Released => continue,
                 ReleaseState::Launching => {
@@ -21369,9 +21368,8 @@ mod tests {
         );
     }
 
-    // The agent carries a host double: its unit probe answers "no live spurd unit" and any step
-    // that would reach systemctl, k0s or /etc fails, so a regression that drops the job id fails
-    // the test instead of touching the machine running it. Kubeconfigs, the k0s binary and its data dir go under the state dir.
+    // The agent carries a host double so a regression that drops the job id fails the test instead of
+    // touching the host. Kubeconfigs, the k0s binary and its data dir go under the state dir.
     fn cluster_job_service(state_dir: &std::path::Path) -> AgentService {
         let mut svc = cluster_test_service().with_runtime_state_dir(state_dir);
         let k0s = Arc::get_mut(&mut svc.k0s).expect("the agent is not shared yet");
@@ -21381,8 +21379,7 @@ mod tests {
         svc
     }
 
-    // With nothing running a stop for a job is a pure record write. The record proves the job id
-    // reached the agent and that the agent keeps its state under the supervisor state directory.
+    // With nothing running, a stop is a pure record write, which shows the job id reached the agent.
     #[tokio::test]
     async fn stop_cluster_component_passes_the_cluster_job_to_the_agent() {
         let dir = tempfile::tempdir().expect("state dir");
@@ -21402,9 +21399,8 @@ mod tests {
         assert_eq!(record.trim(), "9");
     }
 
-    // The job is already stopped here, so the start is refused at its first check; enabling the
-    // agent is what lets the request reach it. Without the job id the start would hit the host
-    // double and report started=false instead of this refusal.
+    // The job is already stopped here, so the start is refused at its first check; without the job id
+    // it would hit the host double and report started=false.
     #[tokio::test]
     async fn start_cluster_component_passes_the_cluster_job_to_the_agent() {
         let dir = tempfile::tempdir().expect("state dir");
@@ -21569,9 +21565,8 @@ mod tests {
         req
     }
 
-    /// A descriptor whose socket sits where `release_stepd_tracking` derives its state
-    /// directory from (`dir`) and whose cgroup is a path inside `dir`, so nothing a start
-    /// triggers can reach the host.
+    /// A descriptor whose socket and cgroup sit inside `dir`, so nothing a start triggers can reach
+    /// the host.
     fn confined_descriptor(
         dir: &std::path::Path,
         job_id: u32,
@@ -21590,9 +21585,8 @@ mod tests {
         )
     }
 
-    /// Tracks a numbered step of the job beside its supervisor. `release_stepd_tracking` reaps
-    /// the job's cgroup under the real cgroup root once the job's last session goes, and that
-    /// path cannot be redirected, so a sibling keeps every release in these tests from it.
+    /// Tracks a numbered step beside the job's supervisor, so `release_stepd_tracking` does not reap the
+    /// job's cgroup under the real cgroup root, which cannot be redirected.
     async fn keep_job_tracked(service: &AgentService, dir: &std::path::Path, job_id: u32) {
         let step = confined_descriptor(dir, job_id, 1);
         service.stepds.lock().await.insert(stepd_key(&step), step);

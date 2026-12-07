@@ -364,9 +364,8 @@ def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
         # No binary at this path and no such release to install: k0s cannot start on any node.
         cluster["k0s_binary"] = f"{c.remote_dir}/no-such-k0s"
         cluster["k0s_version"] = NO_SUCH_K0S_VERSION
-    # A cluster job needs a verified owner; the harness has no identity provider, so it runs with
-    # auth disabled (which admits any owner) for the scenarios that submit one. The refusal test
-    # uses permissive mode to observe the no-identity refusal instead.
+    # A cluster job needs a verified owner and the harness has no identity provider, so it runs with
+    # auth disabled; the refusal test uses permissive mode to observe the no-identity refusal.
     auth = {"allow_root_jobs": True, "mode": auth_mode}
     try:
         c.start(config_overrides={"cluster": cluster, "auth": auth},
@@ -378,9 +377,8 @@ def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
 
 
 def _finish_k8s_job_cluster(c):
-    """End every cluster job the test submitted and the admin cluster, and wait for k0s to
-    leave every node, while the controller still runs. A forced reset after the daemons stop
-    is the backstop, so a failed test cannot leave k0s on a shared node."""
+    """End every cluster job and the admin cluster while the controller still runs. A forced reset
+    after the daemons stop is the backstop, so a failed test cannot leave k0s on a shared node."""
     try:
         for job_id in c.k8s_job_ids:
             c.k8s_job_cancel(job_id)
@@ -429,9 +427,8 @@ def k8s_job_cluster_by_agent(request, ssh_nodes, remote_bin_dir):
 
 @pytest.fixture
 def k8s_job_user_cluster(ssh_nodes, remote_bin_dir):
-    """Cluster jobs enabled, spurd as the (non-root) ssh user. Such an agent does not
-    advertise cluster job support, so a cluster job is refused at start and stays pending
-    with a reason that names the node."""
+    """Cluster jobs enabled, spurd as the (non-root) ssh user. Such an agent does not advertise
+    cluster job support, so a cluster job stays pending."""
     c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=False,
                                provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS)
     yield c
@@ -451,9 +448,8 @@ def k8s_job_unstartable_cluster(ssh_nodes, remote_bin_dir):
 
 @pytest.fixture
 def k8s_job_upgrade_cluster(ssh_nodes, remote_bin_dir):
-    """For the upgrade test: skips unless a previous release's binaries are given
-    (``SPUR_TEST_BASELINE_BINARIES_DIR``). The config leaves out ``allow_admin_kubeconfig``,
-    which a previous release may not know."""
+    """For the upgrade test: skips unless ``SPUR_TEST_BASELINE_BINARIES_DIR`` is set. The config
+    leaves out ``allow_admin_kubeconfig``, which a previous release may not know."""
     if not os.environ.get("SPUR_TEST_BASELINE_BINARIES_DIR", "").strip():
         pytest.skip(
             "off by default: CI does not provide baseline binaries; set "
