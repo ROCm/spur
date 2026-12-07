@@ -197,7 +197,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
 
         let mut gate = CatchUpGate::new(raft.as_ref());
         for view in &views {
-            if !gate.allows(view.key).await {
+            if !gate.allows().await {
                 continue;
             }
             let runtime = runtimes.entry(view.key).or_default();
@@ -207,10 +207,10 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
     }
 }
 
-/// Whether a cluster may be acted on this tick. A job cluster waits for the confirmed, caught-up
-/// leader (asked at most once per tick, only when a job cluster is reached), because a restarted
-/// leader's state can predate the job's end; its turn then re-reads the record. The legacy
-/// cluster keeps the loop's plain `is_leader()` gate.
+/// Whether a cluster may be acted on this tick. Every cluster waits for the confirmed, caught-up
+/// leader (asked at most once per tick), because a restarted leader's state can predate the job's
+/// end or a legacy membership change; each turn then re-reads the record. The mesh push keeps the
+/// loop's plain `is_leader()` gate.
 struct CatchUpGate<'a, L> {
     leader: &'a L,
     confirmed: Option<bool>,
@@ -224,10 +224,7 @@ impl<'a, L: Leadership> CatchUpGate<'a, L> {
         }
     }
 
-    async fn allows(&mut self, key: ClusterKey) -> bool {
-        if key == ClusterKey::Legacy {
-            return true;
-        }
+    async fn allows(&mut self) -> bool {
         if let Some(confirmed) = self.confirmed {
             return confirmed;
         }
@@ -5142,16 +5139,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_clusters_wait_for_the_caught_up_leader_and_legacy_does_not() {
+    async fn every_cluster_waits_for_the_caught_up_leader() {
         let behind = CountingLeader {
             caught_up: false,
             asked: Default::default(),
         };
         let mut gate = CatchUpGate::new(&behind);
-        assert!(gate.allows(ClusterKey::Legacy).await);
-        assert_eq!(behind.asked.get(), 0, "legacy never asks");
-        assert!(!gate.allows(ClusterKey::Job(1)).await);
-        assert!(!gate.allows(ClusterKey::Job(2)).await);
+        assert!(!gate.allows().await);
+        assert!(!gate.allows().await);
+        assert!(!gate.allows().await);
         assert_eq!(behind.asked.get(), 1, "asked once per tick");
 
         let ready = CountingLeader {
@@ -5159,8 +5155,8 @@ mod tests {
             asked: Default::default(),
         };
         let mut gate = CatchUpGate::new(&ready);
-        assert!(gate.allows(ClusterKey::Job(1)).await);
-        assert!(gate.allows(ClusterKey::Job(2)).await);
+        assert!(gate.allows().await);
+        assert!(gate.allows().await);
         assert_eq!(ready.asked.get(), 1);
     }
 

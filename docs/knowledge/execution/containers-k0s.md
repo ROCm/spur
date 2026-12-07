@@ -192,9 +192,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   restart the state machine holds the last snapshot until the log tail applies, and a stale
   view would end a live job or recreate the record of one that ended. The lifecycle loop
   (`tick_when_caught_up`) ticks only when `RaftHandle::ensure_leader` succeeds, which waits for
-  the apply and is bounded. The reconcile loop asks the same once per tick, lazily, before the
-  first `ClusterKey::Job` view (`CatchUpGate`), and `view_for_turn` then re-reads the record. The
-  legacy cluster and the mesh push keep the plain `is_leader()` gate. A non-`Down` job cluster
+  the apply and is bounded. The reconcile loop asks the same once per tick, lazily, on the first
+  view of any cluster (`CatchUpGate`), legacy included, and `view_for_turn` then re-reads the
+  record. Only the mesh push keeps the plain `is_leader()` gate. A non-`Down` job cluster
   is skipped unless its job is `Running` or `Suspended` (`owner_job_is_alive`): between the job's
   end and the record going `Down` its nodes can already belong to another job.
 - **A job cluster counts a member's component only when its agent reports that job.** The agent's
