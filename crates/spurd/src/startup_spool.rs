@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const QUERY_BATCH_SIZE: usize = 128;
+const QUERY_RETRY_INITIAL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
+const QUERY_RETRY_MAX: Duration = Duration::from_secs(5);
 pub(crate) const STARTUP_CLEANUP_BUDGET: Duration = Duration::from_secs(60);
 
 pub(crate) struct ActivityPaths {
@@ -110,19 +112,9 @@ pub(crate) async fn run(
             warn!("stopped startup spool cleanup at its time budget; startup will continue");
             break;
         }
-        let query = service.reporter.query_spool_jobs(batch.to_vec());
-        let response = match tokio::time::timeout_at(deadline.into(), query).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                retain_remaining(&candidates, "controller query unavailable", &mut summary);
-                warn!(%error, "stopped startup spool queries; startup will continue");
-                break;
-            }
-            Err(_) => {
-                retain_remaining(&candidates, "cleanup time budget exhausted", &mut summary);
-                warn!("stopped startup spool cleanup at its time budget; startup will continue");
-                break;
-            }
+        let Some(response) = query_with_retry(service, batch, deadline).await else {
+            retain_remaining(&candidates, "controller query unavailable", &mut summary);
+            break;
         };
         let confirmed = controller_confirmed(&response, batch);
         if response.authoritative && !response.unrestricted_visibility && !reported_hidden_jobs {
@@ -249,6 +241,36 @@ async fn fresh_inventory(
         .map_err(|_| budget_exhausted())?
         .map_err(io::Error::other)?;
     Ok((candidates, Arc::new(inventory?)))
+}
+
+async fn query_with_retry(
+    service: &AgentService,
+    batch: &[u32],
+    deadline: Instant,
+) -> Option<GetJobsResponse> {
+    let mut backoff = QUERY_RETRY_INITIAL;
+    loop {
+        let query = service.reporter.query_spool_jobs(batch.to_vec());
+        match tokio::time::timeout_at(deadline.into(), query).await {
+            Ok(Ok(response)) => return Some(response),
+            Ok(Err(error))
+                if crate::reporter::spool_query_retryable(&error)
+                    && Instant::now() + backoff < deadline =>
+            {
+                debug!(%error, "retrying startup spool query");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(QUERY_RETRY_MAX);
+            }
+            Ok(Err(error)) => {
+                warn!(%error, "stopped startup spool queries; startup will continue");
+                return None;
+            }
+            Err(_) => {
+                warn!("stopped startup spool cleanup at its time budget; startup will continue");
+                return None;
+            }
+        }
+    }
 }
 
 fn retain_remaining(

@@ -190,34 +190,18 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   a launch sent to the node in that window is refused and retried later,
   possibly on the same node, and new steps of jobs already running there fail
   until the pass ends.
-* After each controller reply, ``spurd`` inspects every thread's environment,
-  working directory, root, descriptors and mount namespace before taking job
-  locks. Missing task inventories or pinned mount namespaces absent from the scan keep
-  the candidates. Without ``CAP_SYS_PTRACE`` these reads can fail and the
-  directories are retained. A stuck process read holds no job lock. Contention
-  on a job's lifecycle also keeps its directories rather than waiting with an
-  outdated activity snapshot. Every holder is pinned with ``O_PATH`` so its
-  path, mount and inode identity describe the same object, including working
-  directories, roots and descriptors. Pinned inode identities use cached
-  metadata without requesting a filesystem refresh, even for network/FUSE
-  holders or mounts absent from a chroot view.
-  Tasks sharing a mount namespace can have different chroot views. Cleanup
-  inspects each distinct root view and retains candidates if a complete view
-  of a foreign namespace cannot be established. An unprivileged agent can
-  retain data when another process with the same user identity denies these
-  reads; private storage alone does not prove that process holds no files.
-* Newly created spool roots use mode ``0755`` regardless of the daemon's
-  umask. Existing roots retain their permissions; an unsafe parent requires
-  an administrator to correct it before cleanup can proceed.
-* Before deleting contents, Spur takes each directory through its pinned handle
-  into daemon ownership with mode ``0700``, starting at the job directory and
-  proceeding under already protected parents. This prevents a different job
-  user moving an opened descendant outside the deletion boundary. Attachment
-  checks stop traversal when a directory has moved. A failed fence retains the
-  remaining tree, which can already be partly removed or have changed directory
-  permissions. Completion cleanup also refuses unsafe parent roots.
-  These permission fences protect against different user identities; processes
-  with the daemon's identity or host administration privileges remain trusted.
+* ``spurd`` reads every process's environment, working directory, root, open
+  files and mount namespace to find holders. It needs ``CAP_SYS_PTRACE`` for
+  this; when a read fails or a view is incomplete the directories are kept. On a
+  cgroup v1 host every pass logs ``retained directories: activity inventory
+  uncertain``, which is expected.
+* New spool roots are created with mode ``0755``. An existing root that is not
+  owned by the ``spurd`` user or is writable by group or others is left alone,
+  and spools in it are not removed at job end either; fix it with ``chown``
+  and ``chmod go-w``.
+* Before deleting, Spur makes each directory owned by itself with mode ``0700``
+  so another user cannot move parts of the tree out of the way. If deletion
+  stops partway, the rest stays in that state for an administrator to remove.
   Do not modify Spur's internal directories while cleanup is running.
 * Symlinks in the spool path (for example ``/var/spool`` on another disk) are
   followed. A ``job<id>`` entry that is itself a symlink, a spool containing a

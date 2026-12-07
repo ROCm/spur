@@ -15,6 +15,7 @@ struct ControllerState {
     spool_response: std::sync::Mutex<spur_proto::proto::GetJobsResponse>,
     spool_queries: std::sync::Mutex<Vec<spur_proto::proto::GetJobsRequest>>,
     spool_fail_at: std::sync::atomic::AtomicUsize,
+    spool_unavailable_until: std::sync::atomic::AtomicUsize,
     spool_query_barrier:
         std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
@@ -38,6 +39,9 @@ macro_rules! cleanup_controller_impl {
                 if let Some((entered, release)) = barrier {
                     entered.notify_one();
                     release.notified().await;
+                }
+                if count <= self.0.spool_unavailable_until.load(Ordering::SeqCst) {
+                    return Err(Status::unavailable("no leader elected yet"));
                 }
                 if self.0.spool_fail_at.load(Ordering::SeqCst) == count {
                     return Err(Status::permission_denied("spool query refused by fixture"));
