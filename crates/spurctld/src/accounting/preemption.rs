@@ -113,16 +113,19 @@ fn cause_deltas(old: &CauseCounts, new: &CauseCounts) -> anyhow::Result<Vec<serd
 }
 
 // The caller owns the transaction, including the checkpoint and rollup deltas.
-pub(super) async fn write(conn: &mut PgConnection, checkpoint: &Checkpoint) -> anyhow::Result<()> {
+pub(super) async fn write(
+    connection: &mut PgConnection,
+    checkpoint: &Checkpoint,
+) -> anyhow::Result<()> {
     let revision = checkpoint.usage.revision();
     if revision == 0 {
         return Ok(());
     }
     sqlx::query("INSERT INTO preemption_checkpoints (job_id, incarnation, user_name, account) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
         .bind(i64::from(checkpoint.job_id)).bind(&checkpoint.incarnation)
-        .bind(&checkpoint.user).bind(&checkpoint.account).execute(&mut *conn).await?;
+        .bind(&checkpoint.user).bind(&checkpoint.account).execute(&mut *connection).await?;
     let old = sqlx::query("SELECT user_name, account, used::text, unused::text, open::text, unused_by_cause FROM preemption_checkpoints WHERE job_id=$1 AND incarnation=$2 FOR UPDATE")
-        .bind(i64::from(checkpoint.job_id)).bind(&checkpoint.incarnation).fetch_one(&mut *conn).await?;
+        .bind(i64::from(checkpoint.job_id)).bind(&checkpoint.incarnation).fetch_one(&mut *connection).await?;
     let used: u64 = old.try_get::<String, _>("used")?.parse()?;
     let unused: u64 = old.try_get::<String, _>("unused")?.parse()?;
     let open: u64 = old.try_get::<String, _>("open")?.parse()?;
@@ -143,24 +146,24 @@ pub(super) async fn write(conn: &mut PgConnection, checkpoint: &Checkpoint) -> a
     )
     .bind(old.try_get::<String, _>("user_name")?)
     .bind(old.try_get::<String, _>("account")?)
-    .execute(&mut *conn)
+    .execute(&mut *connection)
     .await?;
     sqlx::query("UPDATE preemption_rollups SET used=used+$3::text::numeric, unused=unused+$4::text::numeric, open=open+$5::text::numeric WHERE user_name=$1 AND account=$2")
         .bind(old.try_get::<String, _>("user_name")?).bind(old.try_get::<String, _>("account")?)
         .bind((i128::from(new.used)-i128::from(used)).to_string())
         .bind((i128::from(new.unused_total())-i128::from(unused)).to_string())
         .bind((i128::from(new.open)-i128::from(open)).to_string())
-        .execute(&mut *conn).await?;
+        .execute(&mut *connection).await?;
     if !deltas.is_empty() {
         sqlx::query("INSERT INTO preemption_cause_rollups (user_name, account, reason, initiator, count) SELECT $1,$2,cause.reason,cause.initiator,cause.count::numeric FROM jsonb_to_recordset($3) AS cause(reason text, initiator text, count text) ON CONFLICT (user_name, account, reason, initiator) DO UPDATE SET count=preemption_cause_rollups.count+EXCLUDED.count")
         .bind(old.try_get::<String, _>("user_name")?).bind(old.try_get::<String, _>("account")?)
-        .bind(sqlx::types::Json(deltas)).execute(&mut *conn).await?;
+        .bind(sqlx::types::Json(deltas)).execute(&mut *connection).await?;
     }
     sqlx::query("UPDATE preemption_checkpoints SET used=$3::text::numeric, unused=$4::text::numeric, open=$5::text::numeric, unused_by_cause=$6 WHERE job_id=$1 AND incarnation=$2")
         .bind(i64::from(checkpoint.job_id)).bind(&checkpoint.incarnation)
         .bind(new.used.to_string()).bind(new.unused_total().to_string()).bind(new.open.to_string())
         .bind(sqlx::types::Json(&new.unused))
-        .execute(&mut *conn).await?;
+        .execute(&mut *connection).await?;
     Ok(())
 }
 
@@ -536,11 +539,11 @@ mod tests {
         let search = format!("SET search_path TO {schema}");
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
-            .after_connect(move |conn, _| {
+            .after_connect(move |connection, _| {
                 let search = search.clone();
                 Box::pin(async move {
                     sqlx::query(sqlx::AssertSqlSafe(search))
-                        .execute(conn)
+                        .execute(connection)
                         .await?;
                     Ok(())
                 })

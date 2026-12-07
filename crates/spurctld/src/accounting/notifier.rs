@@ -127,8 +127,8 @@ impl AccountingNotifier {
         tokio::spawn(async move {
             let _guard = InFlightGuard(inflight);
             let write = || async {
-                let mut conn = pool.acquire().await?;
-                super::db::record_job_start(&mut conn, &record).await
+                let mut connection = pool.acquire().await?;
+                super::db::record_job_start(&mut connection, &record).await
             };
             if let Err(e) = retry_with_backoff(write, RETRY_ATTEMPTS, RETRY_BACKOFF).await {
                 error!(job_id, error = %e, "failed to record job start in accounting after retries");
@@ -171,8 +171,8 @@ impl AccountingNotifier {
         tokio::spawn(async move {
             let _guard = InFlightGuard(inflight);
             let write = || async {
-                let mut conn = pool.acquire().await?;
-                super::db::record_txn(&mut conn, &record).await
+                let mut connection = pool.acquire().await?;
+                super::db::record_txn(&mut connection, &record).await
             };
             match retry_with_backoff(write, attempts, RETRY_BACKOFF).await {
                 Ok(()) => spur_core::audit_metrics::inc_rows_written(),

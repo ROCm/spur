@@ -2583,7 +2583,7 @@ mod tests {
         use openraft::RaftNetwork;
         use spur_core::job::JobSpec;
 
-        let mut conn = SpurNetworkConnection {
+        let mut connection = SpurNetworkConnection {
             addr: "http://127.0.0.1:1".into(),
             client: None,
         };
@@ -2614,7 +2614,7 @@ mod tests {
         };
 
         let option = RPCOption::new(std::time::Duration::from_secs(5));
-        let result = conn.append_entries(rpc, option).await;
+        let result = connection.append_entries(rpc, option).await;
 
         let err = result.expect_err("oversized batch should be rejected");
         match err {
@@ -2630,7 +2630,7 @@ mod tests {
         use openraft::network::RPCOption;
         use openraft::RaftNetwork;
 
-        let mut conn = SpurNetworkConnection {
+        let mut connection = SpurNetworkConnection {
             addr: "http://127.0.0.1:1".into(),
             client: None,
         };
@@ -2654,7 +2654,7 @@ mod tests {
         };
 
         let option = RPCOption::new(std::time::Duration::from_secs(5));
-        let result = conn.append_entries(rpc, option).await;
+        let result = connection.append_entries(rpc, option).await;
 
         // Small batch passes the size guard but fails to connect (bogus address).
         // The error should be Unreachable (connection failure), NOT PayloadTooLarge.

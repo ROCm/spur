@@ -361,7 +361,10 @@ pub fn allocated_cpus(
 /// one borrowed from an open `Transaction` (`Transaction` derefs to
 /// `PgConnection`) to run this alongside other writes atomically, as
 /// reconciliation's backfill-then-finalize does.
-pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> anyhow::Result<()> {
+pub async fn record_job_start(
+    connection: &mut PgConnection,
+    rec: &JobStartRecord,
+) -> anyhow::Result<()> {
     // job_id reuse after a Raft wipe means a conflict is a new, unrelated job.
     sqlx::query(
         r#"
@@ -423,7 +426,7 @@ pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> 
     .bind(&rec.nodelist)
     .bind(rec.time_limit_secs)
     .bind(rec.alloc_cpus.map(|c| i64::try_from(c).unwrap_or(i64::MAX)))
-    .execute(&mut *conn)
+    .execute(&mut *connection)
     .await?;
 
     // If end_time is already set, the end notification arrived first and skipped
@@ -432,12 +435,12 @@ pub async fn record_job_start(conn: &mut PgConnection, rec: &JobStartRecord) -> 
         "SELECT user_name, account, start_time, num_tasks, cpus_per_task, alloc_cpus, total_gpus, qos, end_time, state, idle_fill FROM jobs WHERE job_id = $1",
     )
     .bind(rec.job_id as i64)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *connection)
     .await?;
 
     let end_time: Option<DateTime<Utc>> = row.get("end_time");
     if let Some(end_time) = end_time {
-        update_usage(conn, row, end_time, rec.job_id as i64).await?;
+        update_usage(connection, row, end_time, rec.job_id as i64).await?;
     }
 
     Ok(())
@@ -515,7 +518,10 @@ impl JobSubmission {
 
 /// Record a job completion in the database. See `record_job_start` for why
 /// this takes a `&mut PgConnection` rather than a `&PgPool`.
-pub async fn record_job_end(conn: &mut PgConnection, rec: &JobEndRecord) -> anyhow::Result<()> {
+pub async fn record_job_end(
+    connection: &mut PgConnection,
+    rec: &JobEndRecord,
+) -> anyhow::Result<()> {
     let sub = rec.submission.as_ref();
     let preemption_usage = rec
         .preemption_usage
@@ -584,10 +590,10 @@ pub async fn record_job_end(conn: &mut PgConnection, rec: &JobEndRecord) -> anyh
     .bind(sub.and_then(|s| s.time_limit_secs))
     .bind(preemption_usage)
     .bind(&rec.nodelist)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *connection)
     .await?;
 
-    update_usage(conn, row, rec.end_time, rec.job_id as i64).await?;
+    update_usage(connection, row, rec.end_time, rec.job_id as i64).await?;
 
     Ok(())
 }
@@ -681,7 +687,7 @@ fn job_cpu_seconds(
 /// applied at most once per job via a `usage_recorded` flag on the job row,
 /// so a reconcile pass that re-finalizes a job cannot double-bill it.
 async fn update_usage(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     row: PgRow,
     end_time: DateTime<Utc>,
     job_id: i64,
@@ -704,7 +710,7 @@ async fn update_usage(
         "UPDATE jobs SET usage_recorded = TRUE WHERE job_id = $1 AND NOT usage_recorded",
     )
     .bind(job_id)
-    .execute(&mut *conn)
+    .execute(&mut *connection)
     .await?;
     if claimed.rows_affected() == 0 {
         return Ok(());
@@ -723,7 +729,7 @@ async fn update_usage(
     let usage_factor: f64 = if !qos_name.is_empty() {
         sqlx::query_scalar("SELECT usage_factor FROM qos WHERE name = $1")
             .bind(&qos_name)
-            .fetch_optional(&mut *conn)
+            .fetch_optional(&mut *connection)
             .await?
             .map(|v: f32| (v as f64).clamp(0.0, 1000.0))
             .unwrap_or(1.0)
@@ -757,7 +763,7 @@ async fn update_usage(
     .bind(period_end)
     .bind(cpu_seconds)
     .bind(gpu_seconds)
-    .execute(&mut *conn)
+    .execute(&mut *connection)
     .await?;
 
     Ok(())
@@ -979,7 +985,7 @@ pub struct TxnFilter<'a> {
 /// `record_job_start`: callers can acquire a standalone connection or borrow
 /// one from an open transaction.
 pub async fn record_txn(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     rec: &super::txn::TxnRecord,
 ) -> anyhow::Result<()> {
     sqlx::query(
@@ -999,7 +1005,7 @@ pub async fn record_txn(
     .bind(rec.outcome.as_str())
     .bind(&rec.details)
     .bind(&rec.peer_addr)
-    .execute(&mut *conn)
+    .execute(&mut *connection)
     .await?;
     Ok(())
 }
@@ -1300,7 +1306,7 @@ pub async fn get_fairshare_usage_offsets(
 }
 
 async fn get_fairshare_usage_offset(
-    conn: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+    connection: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     user: &str,
     account: &str,
 ) -> anyhow::Result<(i64, i64)> {
@@ -1309,7 +1315,7 @@ async fn get_fairshare_usage_offset(
     )
     .bind(user)
     .bind(account)
-    .fetch_optional(conn)
+    .fetch_optional(connection)
     .await?;
     Ok(row.unwrap_or((0, 0)))
 }
@@ -1621,7 +1627,7 @@ impl UpsertTable {
 /// take the schema default on insert — the partial-patch contract). No `updates`
 /// = create-if-absent. Table is a closed enum, columns `&'static str` — injection-safe.
 async fn upsert_row(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     table: UpsertTable,
     keys: &[(&'static str, SqlVal<'_>)],
     updates: &[(&'static str, SqlVal<'_>)],
@@ -1640,8 +1646,10 @@ async fn upsert_row(
         push_bound(&mut pq, *val);
     }
     pq.push(" FOR UPDATE");
-    let before: Option<serde_json::Value> =
-        pq.build_query_scalar().fetch_optional(&mut *conn).await?;
+    let before: Option<serde_json::Value> = pq
+        .build_query_scalar()
+        .fetch_optional(&mut *connection)
+        .await?;
 
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("INSERT INTO ");
     qb.push(table.name()).push(" (");
@@ -1683,7 +1691,7 @@ async fn upsert_row(
     qb.push(" RETURNING (xmax = 0), to_jsonb(");
     qb.push(table.name()).push(".*)");
     let row: Option<(bool, serde_json::Value)> =
-        qb.build_query_as().fetch_optional(&mut *conn).await?;
+        qb.build_query_as().fetch_optional(&mut *connection).await?;
 
     let Some((inserted, after)) = row else {
         // `DO NOTHING` matched an existing row and returned none.
@@ -1716,7 +1724,7 @@ pub struct AccountUpdate<'a> {
 /// sends just the restated fields, so unset columns are preserved; `add` sets
 /// all of them.
 pub async fn upsert_account<'a>(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     name: &'a str,
     u: AccountUpdate<'a>,
 ) -> anyhow::Result<Upsert> {
@@ -1743,25 +1751,25 @@ pub async fn upsert_account<'a>(
     if let Some(v) = u.allowed_qos {
         updates.push(("allowed_qos", SqlVal::NullText(v)));
     }
-    upsert_row(conn, UpsertTable::Accounts, &keys, &updates).await
+    upsert_row(connection, UpsertTable::Accounts, &keys, &updates).await
 }
 
 /// Delete an account.
-pub async fn delete_account(conn: &mut PgConnection, name: &str) -> anyhow::Result<()> {
+pub async fn delete_account(connection: &mut PgConnection, name: &str) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM account_coordinators WHERE account = $1")
         .bind(name)
-        .execute(&mut *conn)
+        .execute(&mut *connection)
         .await?;
     sqlx::query("DELETE FROM accounts WHERE name = $1")
         .bind(name)
-        .execute(&mut *conn)
+        .execute(&mut *connection)
         .await?;
     Ok(())
 }
 
 /// Rows inserted. Zero means this user already coordinates the account.
 pub async fn add_coordinator(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     user: &str,
     account: &str,
 ) -> anyhow::Result<u64> {
@@ -1771,20 +1779,20 @@ pub async fn add_coordinator(
     )
     .bind(user)
     .bind(account)
-    .execute(&mut *conn)
+    .execute(&mut *connection)
     .await?;
     Ok(res.rows_affected())
 }
 
 pub async fn remove_coordinator(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     user: &str,
     account: &str,
 ) -> anyhow::Result<u64> {
     let res = sqlx::query("DELETE FROM account_coordinators WHERE user_name = $1 AND account = $2")
         .bind(user)
         .bind(account)
-        .execute(&mut *conn)
+        .execute(&mut *connection)
         .await?;
     Ok(res.rows_affected())
 }
@@ -1841,7 +1849,7 @@ pub struct AccountRecord {
 /// dedupe; the caller's per-user advisory lock serializes concurrent `add_user`s
 /// so two can't double-insert. (`remove_user` takes no lock but only deletes.)
 async fn upsert_association(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     user: &str,
     account: &str,
     updates: &[(&'static str, SqlVal<'_>)],
@@ -1859,7 +1867,7 @@ async fn upsert_association(
     qb.push(" WHERE user_name = ").push_bind(user);
     qb.push(" AND account = ").push_bind(account);
     qb.push(" AND (partition_name IS NULL OR partition_name = '')");
-    let updated = qb.build().execute(&mut *conn).await?;
+    let updated = qb.build().execute(&mut *connection).await?;
     if updated.rows_affected() > 0 {
         return Ok(());
     }
@@ -1876,7 +1884,7 @@ async fn upsert_association(
         push_bound(&mut qb, *val);
     }
     qb.push(")");
-    qb.build().execute(&mut *conn).await?;
+    qb.build().execute(&mut *connection).await?;
     Ok(())
 }
 
@@ -1903,7 +1911,7 @@ pub struct UserUpdate<'a> {
 /// user's others), `Some(false)` clears it, `None` preserves it but still defaults a
 /// brand-new user's first account. Limits/QOS live in a separate association row.
 pub async fn add_user<'a>(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     user: &'a str,
     account: &'a str,
     u: UserUpdate<'a>,
@@ -1914,7 +1922,7 @@ pub async fn add_user<'a>(
     // transaction-scoped, so it needs the caller's transaction to hold it.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
         .bind(user)
-        .execute(&mut *conn)
+        .execute(&mut *connection)
         .await?;
 
     // Clear the default on the user's other rows *before* the upsert sets it
@@ -1927,7 +1935,7 @@ pub async fn add_user<'a>(
         )
         .bind(user)
         .bind(account)
-        .execute(&mut *conn)
+        .execute(&mut *connection)
         .await?;
     }
 
@@ -1956,7 +1964,7 @@ pub async fn add_user<'a>(
     .bind(account)
     .bind(u.admin_level)
     .bind(u.is_default)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *connection)
     .await?;
     let outcome = Upserted::from_xmax(Some(inserted));
 
@@ -1987,7 +1995,7 @@ pub async fn add_user<'a>(
     }
     // Touch the association row (limits/QOS) only when a field was restated.
     if !assoc.is_empty() {
-        upsert_association(&mut *conn, user, account, &assoc).await?;
+        upsert_association(&mut *connection, user, account, &assoc).await?;
     }
 
     Ok(outcome)
@@ -1995,7 +2003,7 @@ pub async fn add_user<'a>(
 
 /// Remove a user from one account, or every account when `account` is empty.
 pub async fn remove_user(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     user: &str,
     account: &str,
 ) -> anyhow::Result<u64> {
@@ -2006,18 +2014,18 @@ pub async fn remove_user(
     )
     .bind(user)
     .bind(account)
-    .execute(&mut *conn)
+    .execute(&mut *connection)
     .await?;
     let associations =
         sqlx::query("DELETE FROM associations WHERE user_name = $1 AND ($2 = '' OR account = $2)")
             .bind(user)
             .bind(account)
-            .execute(&mut *conn)
+            .execute(&mut *connection)
             .await?;
     let users = sqlx::query("DELETE FROM users WHERE name = $1 AND ($2 = '' OR account = $2)")
         .bind(user)
         .bind(account)
-        .execute(&mut *conn)
+        .execute(&mut *connection)
         .await?;
     Ok(associations.rows_affected() + users.rows_affected())
 }
@@ -2188,7 +2196,7 @@ pub struct QosUpdate<'a> {
 /// just the restated fields, so unset columns are preserved; `add` sets all of
 /// them.
 pub async fn upsert_qos<'a>(
-    conn: &mut PgConnection,
+    connection: &mut PgConnection,
     name: &'a str,
     u: QosUpdate<'a>,
 ) -> anyhow::Result<Upsert> {
@@ -2248,22 +2256,22 @@ pub async fn upsert_qos<'a>(
     if let Some(v) = u.flags {
         updates.push(("flags", SqlVal::Text(v)));
     }
-    upsert_row(conn, UpsertTable::Qos, &keys, &updates).await
+    upsert_row(connection, UpsertTable::Qos, &keys, &updates).await
 }
 
 /// Delete a QOS.
-pub async fn delete_qos(conn: &mut PgConnection, name: &str) -> anyhow::Result<()> {
+pub async fn delete_qos(connection: &mut PgConnection, name: &str) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM qos WHERE name = $1")
         .bind(name)
-        .execute(&mut *conn)
+        .execute(&mut *connection)
         .await?;
     Ok(())
 }
 
-pub async fn user_exists(conn: &mut PgConnection, name: &str) -> anyhow::Result<bool> {
+pub async fn user_exists(connection: &mut PgConnection, name: &str) -> anyhow::Result<bool> {
     let row = sqlx::query("SELECT 1 FROM users WHERE name = $1 LIMIT 1")
         .bind(name)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *connection)
         .await?;
     Ok(row.is_some())
 }
@@ -2440,9 +2448,9 @@ mod job_history_tests {
         start_time: DateTime<Utc>,
         reservation: &str,
     ) -> anyhow::Result<()> {
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_job_start(
-            &mut conn,
+            &mut connection,
             &JobStartRecord {
                 job_id,
                 name: name.to_string(),
@@ -2476,9 +2484,9 @@ mod job_history_tests {
         exit_signal: i32,
         derived_exit_code: i32,
     ) -> anyhow::Result<()> {
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_job_end(
-            &mut conn,
+            &mut connection,
             &JobEndRecord {
                 exit_code,
                 exit_signal,
@@ -2496,9 +2504,9 @@ mod job_history_tests {
         let job_id = test_job_id(97);
         let user = format!("alloc-billing-{job_id}");
         let start_time = Utc::now() - Duration::seconds(100);
-        let mut conn = pool.acquire().await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
         record_job_start(
-            &mut conn,
+            &mut connection,
             &JobStartRecord {
                 job_id,
                 name: "exclusive".into(),
@@ -2523,7 +2531,7 @@ mod job_history_tests {
         .await
         .unwrap();
         record_job_end(
-            &mut conn,
+            &mut connection,
             &end_record(job_id, "COMPLETED", start_time + Duration::seconds(100)),
         )
         .await
@@ -2562,18 +2570,18 @@ mod job_history_tests {
         }
     }
 
-    /// Seeds one job through the real start/end path on `conn`, so the EXPLAIN test
+    /// Seeds one job through the real start/end path on `connection`, so the EXPLAIN test
     /// can build its fixture inside a transaction that rolls back. `end = None`
     /// leaves the job running with a NULL end_time.
     async fn seed_job(
-        conn: &mut PgConnection,
+        connection: &mut PgConnection,
         job_id: JobId,
         qos: &str,
         start_time: DateTime<Utc>,
         end: Option<DateTime<Utc>>,
     ) -> anyhow::Result<()> {
         record_job_start(
-            conn,
+            connection,
             &JobStartRecord {
                 job_id,
                 name: "fixture".to_string(),
@@ -2597,7 +2605,7 @@ mod job_history_tests {
         )
         .await?;
         if let Some(end_time) = end {
-            record_job_end(conn, &end_record(job_id, "COMPLETED", end_time)).await?;
+            record_job_end(connection, &end_record(job_id, "COMPLETED", end_time)).await?;
         }
         Ok(())
     }
@@ -2725,11 +2733,14 @@ mod job_history_tests {
         Ok(())
     }
 
-    async fn stored_nodelist(conn: &mut PgConnection, job_id: JobId) -> anyhow::Result<String> {
+    async fn stored_nodelist(
+        connection: &mut PgConnection,
+        job_id: JobId,
+    ) -> anyhow::Result<String> {
         Ok(
             sqlx::query_scalar("SELECT nodelist FROM jobs WHERE job_id = $1")
                 .bind(i64::from(job_id))
-                .fetch_one(conn)
+                .fetch_one(connection)
                 .await?,
         )
     }
@@ -3031,9 +3042,9 @@ mod job_history_tests {
         let t0 = Utc::now() - Duration::hours(1);
         start(&pool, id, "reason", &user, "", "", 1, 1, 1, 0, t0, t0, "").await?;
 
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_job_end(
-            &mut conn,
+            &mut connection,
             &JobEndRecord {
                 exit_code: 127,
                 reason: Some(EndReason::NonZeroExitCode),
@@ -3120,12 +3131,12 @@ mod job_history_tests {
             .await
         };
 
-        let mut conn = pool.acquire().await?;
-        record_job_start(&mut conn, &record("node[001-002]")).await?;
+        let mut connection = pool.acquire().await?;
+        record_job_start(&mut connection, &record("node[001-002]")).await?;
         let first = history(pool.clone()).await?;
-        record_job_start(&mut conn, &record("node[007,010]")).await?;
+        record_job_start(&mut connection, &record("node[007,010]")).await?;
         let restarted = history(pool.clone()).await?;
-        drop(conn);
+        drop(connection);
         delete_jobs(&pool, &[id]).await.ok();
 
         assert_eq!(first.len(), 1);
@@ -3210,9 +3221,9 @@ mod job_history_tests {
         let t0 = Utc::now() - Duration::hours(2);
         start(&pool, id, "wide", &user, "", "", 1, 1, 1, 0, t0, t0, "").await?;
 
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_job_end(
-            &mut conn,
+            &mut connection,
             &JobEndRecord {
                 preempted_by: Some(preempter),
                 preempt_mode: "requeue".into(),
@@ -3221,7 +3232,7 @@ mod job_history_tests {
             },
         )
         .await?;
-        drop(conn);
+        drop(connection);
 
         let history = get_job_history(
             &pool,
@@ -3761,11 +3772,11 @@ mod job_history_tests {
     #[ignore = "requires DATABASE_URL and PostgreSQL"]
     async fn upsert_qos_reports_whether_it_created_or_updated() -> anyhow::Result<()> {
         let pool = test_pool().await?;
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         let name = format!("spur_upsert_{}", std::process::id());
         sqlx::query("DELETE FROM qos WHERE name = $1")
             .bind(&name)
-            .execute(&mut *conn)
+            .execute(&mut *connection)
             .await?;
 
         let wall = |m: i32| QosUpdate {
@@ -3773,7 +3784,7 @@ mod job_history_tests {
             ..Default::default()
         };
 
-        let created = upsert_qos(&mut conn, &name, wall(60)).await?;
+        let created = upsert_qos(&mut connection, &name, wall(60)).await?;
         assert_eq!(created.outcome, Upserted::Created, "first write inserts");
         assert_eq!(
             created.changed,
@@ -3783,7 +3794,7 @@ mod job_history_tests {
 
         // The `sacctmgr modify qos ... set maxwall=120` case: a real UPDATE,
         // and the pair a reader needs to answer "what did it used to be".
-        let updated = upsert_qos(&mut conn, &name, wall(120)).await?;
+        let updated = upsert_qos(&mut connection, &name, wall(120)).await?;
         assert_eq!(updated.outcome, Upserted::Updated);
         assert_eq!(
             updated.changed,
@@ -3792,17 +3803,17 @@ mod job_history_tests {
         );
 
         // Restating the same value touches the row but changes nothing.
-        let same = upsert_qos(&mut conn, &name, wall(120)).await?;
+        let same = upsert_qos(&mut connection, &name, wall(120)).await?;
         assert_eq!(same.outcome, Upserted::Updated);
         assert_eq!(same.changed, serde_json::json!({}), "no column moved");
 
         // No fields restated, so the statement is ON CONFLICT DO NOTHING.
-        let untouched = upsert_qos(&mut conn, &name, QosUpdate::default()).await?;
+        let untouched = upsert_qos(&mut connection, &name, QosUpdate::default()).await?;
         assert_eq!(untouched.outcome, Upserted::Unchanged);
 
         sqlx::query("DELETE FROM qos WHERE name = $1")
             .bind(&name)
-            .execute(&mut *conn)
+            .execute(&mut *connection)
             .await?;
         Ok(())
     }
@@ -5302,9 +5313,9 @@ mod job_history_tests {
         delete_jobs(&pool, &[timed, unlimited]).await?;
         let now = Utc::now();
 
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_job_start(
-            &mut conn,
+            &mut connection,
             &JobStartRecord {
                 job_id: timed,
                 name: "timed".to_string(),
@@ -5327,11 +5338,11 @@ mod job_history_tests {
             },
         )
         .await?;
-        drop(conn);
+        drop(connection);
 
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_job_start(
-            &mut conn,
+            &mut connection,
             &JobStartRecord {
                 job_id: unlimited,
                 name: "unlimited".to_string(),
@@ -5354,7 +5365,7 @@ mod job_history_tests {
             },
         )
         .await?;
-        drop(conn);
+        drop(connection);
 
         let records = get_job_history(
             &pool,
@@ -5440,9 +5451,9 @@ mod txn_tests {
             .await?;
 
         let now = Utc::now();
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_txn(
-            &mut conn,
+            &mut connection,
             &sample(
                 &entity,
                 TxnAction::Create,
@@ -5452,7 +5463,7 @@ mod txn_tests {
         )
         .await?;
         record_txn(
-            &mut conn,
+            &mut connection,
             &sample(
                 &entity,
                 TxnAction::Delete,
@@ -5536,7 +5547,7 @@ mod txn_tests {
         let v6_entity = format!("{entity}_v6");
         let mut v6 = sample(&v6_entity, TxnAction::Create, TxnOutcome::Success, now);
         v6.peer_addr = "[2001:db8::1]:6817".to_string();
-        record_txn(&mut conn, &v6).await?;
+        record_txn(&mut connection, &v6).await?;
         let by_v6_host = get_transactions(
             &pool,
             &TxnFilter {
@@ -5575,9 +5586,9 @@ mod txn_tests {
             .await?;
 
         let now = Utc::now();
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         record_txn(
-            &mut conn,
+            &mut connection,
             &sample(
                 &entity,
                 TxnAction::Create,
@@ -5587,7 +5598,7 @@ mod txn_tests {
         )
         .await?;
         record_txn(
-            &mut conn,
+            &mut connection,
             &sample(&entity, TxnAction::Update, TxnOutcome::Success, now),
         )
         .await?;
