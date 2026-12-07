@@ -543,8 +543,14 @@ async fn a_job_cluster_turn_reads_its_record_fresh() {
     let legacy = view(&cm, ClusterKey::Legacy);
     cm.set_k0s_phase(K0sPhase::Provisioning, None, Vec::new(), Vec::new(), false)
         .unwrap();
+    // The legacy state read happens at the turn (after the catch-up gate), not at the tick top, so
+    // a change applied since the tick began is seen.
     let turn = view_for_turn(&cm, &legacy).unwrap();
-    assert_eq!(turn.state, legacy.state, "legacy keeps the tick-top view");
+    assert_eq!(turn.state.phase, K0sPhase::Provisioning);
+    assert_ne!(
+        turn.state, legacy.state,
+        "legacy re-reads, not the stale tick-top view"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

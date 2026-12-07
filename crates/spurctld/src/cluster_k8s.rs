@@ -288,18 +288,18 @@ fn metrics_label(legacy_cluster_name: &str, key: ClusterKey) -> &str {
     }
 }
 
-/// The view a cluster is reconciled on. A job cluster's turn comes after the legacy cluster's probes,
-/// so its record is re-read: a `Down` written since the tick began must not get another assign and
-/// start pass, and a removed record, or one whose job has ended, is skipped (`None`). Legacy keeps the
-/// tick-top view.
+/// The view a cluster is reconciled on. Its record is re-read at its turn, after the catch-up gate:
+/// a `Down` written since the tick began must not get another assign and start pass, a removed
+/// record (or one whose job has ended) is skipped (`None`), and the legacy cluster likewise uses the
+/// re-read state rather than the tick-top view so a restarted leader cannot act on stale membership.
 fn view_for_turn<'a>(
     cluster: &ClusterManager,
     view: &'a ClusterView,
 ) -> Option<std::borrow::Cow<'a, ClusterView>> {
     use std::borrow::Cow;
-    if view.key == ClusterKey::Legacy {
-        return Some(Cow::Borrowed(view));
-    }
+    // Re-read the record at the cluster's turn, after the catch-up gate, for the legacy cluster as
+    // well as job clusters: a restarted leader must not act on a tick-top view that predates its
+    // applied log tail.
     let state = cluster.k8s_cluster_state(view.key)?;
     if state.phase != K0sPhase::Down && !owner_job_is_alive(cluster, view.key) {
         return None;
