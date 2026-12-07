@@ -76,17 +76,18 @@ pub fn parse_list(values: &[String]) -> Result<Vec<(String, MountSpec)>, MountSp
 
 /// Whether any entry asks for a tmpfs, which an agent older than the grammar cannot apply.
 pub fn wants_tmpfs(mounts: &[String]) -> bool {
-    mounts
-        .iter()
-        .flat_map(|value| value.split(','))
-        .any(|entry| entry.trim_start().starts_with("tmpfs:"))
+    parse_list(mounts).is_ok_and(|list| {
+        list.iter()
+            .any(|(_, m)| matches!(m.source, MountSource::Tmpfs { .. }))
+    })
 }
 
-/// The split list, each entry checked, in the form the agents receive.
+/// The split list, each entry checked, in the form the agents receive. Fields are
+/// stored trimmed, since an agent older than the grammar reads them as typed.
 pub fn normalize(values: &[String]) -> Result<Vec<String>, MountSpecError> {
     Ok(parse_list(values)?
         .into_iter()
-        .map(|(spec, _)| spec)
+        .map(|(spec, _)| spec.split(':').map(str::trim).collect::<Vec<_>>().join(":"))
         .collect())
 }
 
@@ -365,6 +366,21 @@ mod tests {
         assert!(!wants_tmpfs(&["/a:/b,pvc:claim:/c".into()]));
         assert!(!wants_tmpfs(&["/tmpfs:/b".into()]));
         assert!(!wants_tmpfs(&[]));
+    }
+
+    #[test]
+    fn a_tmpfs_entry_with_spaces_around_its_fields_is_still_a_tmpfs() {
+        let spaced = ["tmpfs :/c:size=1M:ro".to_string()];
+        assert!(wants_tmpfs(&spaced));
+        assert_eq!(normalize(&spaced).unwrap(), vec!["tmpfs:/c:size=1M:ro"]);
+    }
+
+    #[test]
+    fn normalize_stores_every_field_trimmed() {
+        assert_eq!(
+            normalize(&["/a : /b , /c:/d : ro".into()]).unwrap(),
+            vec!["/a:/b", "/c:/d:ro"]
+        );
     }
 
     #[test]
