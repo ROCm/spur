@@ -1769,15 +1769,15 @@ impl K0sAgent {
     }
 
     /// A zero-id start would overwrite the job's token and config and replace its tracked component.
+    /// Fails closed on an unreadable record: a damaged owner file must not read as "no job here" and
+    /// let a legacy start stamp over a cluster job's k0s.
     async fn refuse_legacy_start_over_job(&self) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
         match self.jobs().owner() {
             Ok(Some(job)) => Err(owned_by_other_refusal(job).into()),
             Ok(None) => Ok(()),
-            Err(e) => {
-                warn!(error = %e, "starting the legacy cluster: the cluster job record is unreadable");
-                Ok(())
-            }
+            Err(e) => Err(anyhow::Error::new(e)
+                .context("refusing a legacy start: this node's cluster job record is unreadable")),
         }
     }
 
@@ -4405,6 +4405,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_damaged_owner_record_refuses_kubeconfig_and_token_but_not_a_stop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store_dir = dir.path().join("state").join(JOB_STATE_DIR);
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join(OWNER_FILE), "not a job id").unwrap();
+
+        let agent = Arc::new(job_agent(dir.path()));
+
+        // A legacy kubeconfig or join token fails closed on a damaged record (`require_cluster_job`):
+        // a damaged record must not read as "no job here" and expose a cluster job's k0s.
+        assert!(agent.admin_kubeconfig(0).await.is_err());
+        assert!(agent.user_kubeconfig(0, "alice", "ns", "sa").await.is_err());
+        assert!(agent.create_join_token(0, "worker", 0).await.is_err());
+
+        // A stop stays permissive: it does not read the owner file, so the damaged record does not
+        // block it (here it reaches the host double rather than refusing on the record).
+        if let Err(e) = agent.stop(false).await {
+            assert!(
+                !format!("{e:#}").contains("unreadable"),
+                "a stop must not fail closed on the record: {e:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_failing_kubectl_is_not_a_refusal() {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = job_agent(dir.path());
@@ -4843,7 +4868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_zero_id_start_ignores_an_unreadable_owner_record() {
+    async fn a_zero_id_start_is_refused_on_an_unreadable_owner_record() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut agent = job_agent(dir.path());
         agent.set_enabled(true);
@@ -4855,12 +4880,13 @@ mod tests {
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::write(&record, "not a job id").unwrap();
 
+        // Fail closed: a damaged record must not read as "no job here" and let a legacy start stamp
+        // over a cluster job's k0s, so it is refused before reaching the host at all.
         let err = Arc::new(agent)
             .start(ClusterRole::Single, None, None, None, 0)
             .await
-            .expect_err("the host double stops the start itself");
-        assert!(!was_refused(&err), "{err:#}");
-        assert!(err.to_string().contains("test double"), "{err:#}");
+            .expect_err("an unreadable record fails the start closed");
+        assert!(err.to_string().contains("unreadable"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&record).unwrap(), "not a job id");
     }
 
