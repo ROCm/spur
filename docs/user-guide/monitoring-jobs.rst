@@ -33,6 +33,8 @@ arguments it shows every active job, or only your own if your site sets
 
 The default columns are ``JOBID PARTITION NAME USER ST TIME NODES
 NODELIST(REASON)``. ``--long``/``-l`` adds the full STATE and TIME_LIMIT.
+When a listed job is a Kubernetes cluster job, two more columns follow; see
+:ref:`squeue-k8s`.
 
 Common flags:
 
@@ -75,7 +77,8 @@ Common flags:
      - Filter by reservation (comma-separated list).
    * - ``--k8s``
      -
-     - Show only Kubernetes cluster jobs, with the cluster's name and phase
+     - Show only Kubernetes cluster jobs, with the cluster's name, phase and
+       control-plane nodes
        (see :ref:`squeue-k8s`).
    * - ``--format``
      - ``-o``
@@ -161,6 +164,14 @@ SUSPENDED, COMPLETING**.
      - PRIORITY
    * - ``%W``
      - BORROWED
+     - ``%@``
+     - K8S_CLUSTER
+   * - ``%^``
+     - K8S_PHASE
+     - ``%&``
+     - K8S_CONTROL_PLANE
+   * - ``%~``
+     - K8S_API
      -
      -
 
@@ -184,7 +195,9 @@ A job submitted with ``sbatch --k8s`` is a Kubernetes cluster
 job, the default and ``--long`` layouts append two columns, ``K8S_CLUSTER`` and
 ``K8S_PHASE``, and give ``NODELIST(REASON)`` a minimum width so they line up.
 A queue with no cluster job prints the usual columns, and an explicit
-``-o``/``-O`` or ``--start`` is never changed.
+``-o``/``-O`` or ``--start`` is never changed. With ``-h``/``--noheader`` the
+default and ``--long`` layouts also stay plain, so a script that parses the
+last field of each line sees the same columns whatever the queue holds.
 
 ``squeue --k8s`` lists only cluster jobs, with ``K8S_CLUSTER``, ``K8S_PHASE``
 and ``K8S_CONTROL_PLANE`` before ``NODELIST(REASON)``. It combines with the
@@ -194,8 +207,9 @@ other filters (``--me``, ``-u``, ``-t``, ``-p``). With ``--long`` it also shows
 cluster jobs it prints only the header. Against a controller that predates
 cluster jobs, ``--k8s`` fails with an error rather than listing every job.
 
-For a cluster job the last column of a plain ``squeue`` line is the phase, so
-scripts should select columns with ``-o`` or ``-O``.
+Without ``-h``, the last column of a plain ``squeue`` line for a cluster
+job is the phase, so scripts should select columns with ``-o`` or ``-O``. The
+cluster columns also work in ``-o`` as ``%@``, ``%^``, ``%&`` and ``%~``.
 
 Four fields are available through ``-O``. A job that is not a cluster job
 prints an empty value. A cluster job prints ``-`` for a value the controller
