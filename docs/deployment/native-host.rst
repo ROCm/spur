@@ -186,8 +186,8 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   writable by group or others; otherwise ``skipped unsafe or unreadable spool
   root`` is logged and it is left alone.
 * The pass is skipped when ``[cgroup] enabled = false`` or the host has no
-  cgroup v2. If no controller leader answers, ``spurd`` retries for up to 20
-  seconds. The pass stops after 60 seconds, keeping whatever it has not
+  cgroup v2. If no controller leader answers, ``spurd`` retries each query for
+  up to 20 seconds. The pass stops after 60 seconds, keeping whatever it has not
   decided, and the next start continues. Heartbeats run during the pass, so
   a launch sent to the node in that window is refused and retried later,
   possibly on the same node, and new steps of jobs already running there fail

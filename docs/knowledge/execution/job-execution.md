@@ -412,7 +412,7 @@ surviving workloads:
 Unsafe or unreadable roots, uncertain activity information, unknown job states,
 non-authoritative responses and restricted missing-job responses cause folders
 to be retained with a log message. A transport failure, `Unavailable` or
-`DeadlineExceeded` is retried with backoff for up to 20 seconds; any other
+`DeadlineExceeded` is retried with backoff for up to 20 seconds per query; any other
 failed controller query stops further batches and startup continues.
 
 Automatic deletion is skipped when cgroups are disabled or cgroup v2 is absent. Traversal streams
