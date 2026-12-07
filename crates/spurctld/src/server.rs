@@ -9255,6 +9255,7 @@ mod tests {
             signal: 0,
             run_attempt: 1,
             at: None,
+            launch_detail: None,
         };
 
         cluster.apply_operation(&copy_exit("n1", 0));

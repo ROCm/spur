@@ -321,6 +321,7 @@ fn per_node_victim_with_a_finished_copy(cm: &ClusterManager) {
         signal: 0,
         run_attempt: 1,
         at: None,
+        launch_detail: None,
     });
     assert!(cm.get_job(1).expect("victim").retained_nodes.contains("n1"));
 }

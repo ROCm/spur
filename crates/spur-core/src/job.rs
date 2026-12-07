@@ -1401,13 +1401,10 @@ impl Job {
     /// of a per-node script, else the batch node (the first allocated). The one
     /// selection both the last report and the completing timeout's force-finish use.
     pub fn reported_outcome(&self) -> ReportedOutcome {
-        let deciding_node = self
-            .first_failed_node
-            .as_deref()
-            .or_else(|| self.allocated_nodes.first().map(String::as_str))
-            .unwrap_or_default();
-        let (derived_state, exit_code, raw_signal) =
-            Self::derived_completion(&self.node_completions, deciding_node);
+        let (derived_state, exit_code, raw_signal) = Self::derived_completion(
+            &self.node_completions,
+            self.deciding_node().unwrap_or_default(),
+        );
         // spurd flags an OOM kill with a sentinel bit in the signal; strip it so
         // the stored signal is the real SIGKILL and the state says OUT_OF_MEMORY.
         let signal = raw_signal & !OOM_SIGNAL_FLAG;
@@ -1425,6 +1422,14 @@ impl Job {
             signal,
             reason,
         }
+    }
+
+    /// The node whose exit is the run's: the first failed copy of a per-node
+    /// script, else the batch node.
+    pub fn deciding_node(&self) -> Option<&str> {
+        self.first_failed_node
+            .as_deref()
+            .or_else(|| self.allocated_nodes.first().map(String::as_str))
     }
 
     /// Derive a job's `ExitCode` and state from per-node completions, matching

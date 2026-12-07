@@ -3667,6 +3667,7 @@ impl ClusterManager {
                 signal,
                 run_attempt,
                 at: None,
+                launch_detail,
             }
         } else {
             WalOperation::JobNodeComplete {
@@ -9628,9 +9629,9 @@ impl ClusterManager {
                 signal: exit.signal,
             },
         );
-        // Only the batch script's node. A companion that failed to launch must not
-        // relabel a script that ran on the primary.
-        if job.allocated_nodes.first().map(String::as_str) == Some(exit.node) {
+        // Only from the node whose exit becomes the run's, so the reason and the
+        // exit code always describe the same node.
+        if job.deciding_node() == Some(exit.node) {
             if let Some(detail) = exit.launch_detail.filter(|d| !d.is_empty()) {
                 job.launch_failure_detail = Some(detail.to_string());
             }
@@ -10567,6 +10568,7 @@ impl ClusterManager {
                 exit_code,
                 signal,
                 run_attempt,
+                launch_detail,
                 ..
             }
             | WalOperation::JobCopyExited {
@@ -10575,14 +10577,11 @@ impl ClusterManager {
                 exit_code,
                 signal,
                 run_attempt,
+                launch_detail,
                 ..
             } => {
                 let Some(job) = jobs.get_mut(job_id) else {
                     return ClientResponse::default();
-                };
-                let launch_detail = match op {
-                    WalOperation::JobNodeComplete { launch_detail, .. } => launch_detail.as_deref(),
-                    _ => None,
                 };
                 let exit = NodeExit {
                     node: node_name,
@@ -10590,7 +10589,7 @@ impl ClusterManager {
                     signal: *signal,
                     run_attempt: *run_attempt,
                     copy_exit: matches!(op, WalOperation::JobCopyExited { .. }),
-                    launch_detail,
+                    launch_detail: launch_detail.as_deref(),
                 };
                 let effect =
                     Self::apply_node_exit(job, &mut nodes, &self.steps.read(), &exit, timestamp);
@@ -23812,6 +23811,33 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_never_started_ends_a_per_node_job_as_a_launch_failure() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+
+        cm.node_complete_with_launch_detail(
+            job_id,
+            "n1",
+            1,
+            0,
+            0,
+            Some("TaskProlog failed".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            cm.get_job(job_id).unwrap().first_failed_node.as_deref(),
+            Some("n1"),
+            "sent as a copy exit"
+        );
+        cm.node_complete(job_id, "n2", 0, 15, 0).unwrap();
+
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!((job.state, job.exit_code), (JobState::Failed, Some(1)));
+        assert_eq!(job.state_reason(), "JobLaunchFailure (TaskProlog failed)");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_older_leaders_node_report_ends_a_per_node_run_as_it_did_there() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
@@ -23964,6 +23990,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         };
 
         cm.apply_operation(&copy_exit(3));
@@ -24472,25 +24499,66 @@ state = "UP"
             assert_eq!((charged(&nodes, "n1"), charged(&nodes, "n2")), (0, 0));
         }
 
+        fn refused<'a>(node: &'a str, detail: &'a str, copy_exit: bool) -> NodeExit<'a> {
+            NodeExit {
+                launch_detail: Some(detail),
+                ..exit(node, 1, copy_exit)
+            }
+        }
+
+        fn batch_host_run(names: &[&str]) -> (Job, HashMap<String, Node>) {
+            let (mut job, nodes) = per_node_run(names);
+            job.resolved_placement = Some(ResolvedPlacement::BatchHost);
+            (job, nodes)
+        }
+
         #[test]
-        fn only_the_batch_node_can_name_a_launch_failure() {
+        fn the_first_failed_copy_names_the_launch_failure_not_the_batch_node() {
             let (mut job, mut nodes) = per_node_run(&["n1", "n2"]);
-            let companion = NodeExit {
-                launch_detail: Some("pivot_root failed"),
-                ..exit("n2", 1, false)
-            };
-            apply(&mut job, &mut nodes, &Steps::new(), companion);
+            let steps = Steps::new();
+            apply(&mut job, &mut nodes, &steps, refused("n2", "on n2", true));
+
+            let effect = apply(&mut job, &mut nodes, &steps, refused("n1", "on n1", false));
+
+            let finalized = effect.finalized.expect("both nodes reported");
+            assert_eq!(finalized.reason, EndReason::JobLaunchFailure);
+            assert_eq!(finalized.reason_detail.as_deref(), Some("on n2"));
+            assert_eq!(job.exit_code, Some(1));
+        }
+
+        #[test]
+        fn a_launch_failure_after_a_copy_failed_does_not_relabel_its_exit() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2"]);
+            let steps = Steps::new();
+            apply(&mut job, &mut nodes, &steps, exit("n2", 3, true));
+
+            let effect = apply(&mut job, &mut nodes, &steps, refused("n1", "on n1", false));
+
+            let finalized = effect.finalized.expect("both nodes reported");
+            assert_eq!(finalized.reason, EndReason::NonZeroExitCode);
+            assert_eq!(job.exit_code, Some(3));
+            assert!(job.launch_failure_detail.is_none());
+        }
+
+        #[test]
+        fn under_batch_host_only_the_batch_node_names_a_launch_failure() {
+            let (mut job, mut nodes) = batch_host_run(&["n1", "n2"]);
+            let steps = Steps::new();
+            apply(&mut job, &mut nodes, &steps, refused("n2", "on n2", false));
             assert!(job.launch_failure_detail.is_none());
 
-            let batch = NodeExit {
-                launch_detail: Some("pivot_root failed"),
-                ..exit("n1", 1, false)
-            };
-            apply(&mut job, &mut nodes, &Steps::new(), batch);
+            let effect = apply(&mut job, &mut nodes, &steps, exit("n1", 1, false));
             assert_eq!(
-                job.launch_failure_detail.as_deref(),
-                Some("pivot_root failed")
+                effect.finalized.map(|f| f.reason),
+                Some(EndReason::NonZeroExitCode)
             );
+
+            let (mut job, mut nodes) = batch_host_run(&["n1", "n2"]);
+            apply(&mut job, &mut nodes, &steps, refused("n1", "on n1", false));
+            let effect = apply(&mut job, &mut nodes, &steps, exit("n2", 0, false));
+            let finalized = effect.finalized.expect("both nodes reported");
+            assert_eq!(finalized.reason, EndReason::JobLaunchFailure);
+            assert_eq!(finalized.reason_detail.as_deref(), Some("on n1"));
         }
 
         #[test]
