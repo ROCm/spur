@@ -513,7 +513,7 @@ Cluster jobs
 ------------
 
 A job can also request a Kubernetes cluster of its own (``JobSpec.k8s`` in the
-gRPC and REST submit APIs). The job's owner becomes root on its nodes, so the
+gRPC and REST submit API). The job's owner becomes root on its nodes, so the
 controller restricts who may submit one:
 
 - Only a **verified** Operator or Administrator may submit a cluster job, and only
