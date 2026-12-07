@@ -5295,10 +5295,10 @@ mod tests {
         )
         .unwrap();
         let container = JobLaunchConfig {
-            container: Some(ContainerLaunchConfig {
-                config: container_config,
-                rootfs: PathBuf::from("/tmp/rootfs"),
-            }),
+            container: Some(ContainerLaunchConfig::new(
+                container_config,
+                PathBuf::from("/tmp/rootfs"),
+            )),
             ..gpu_plan_cfg(
                 &[2, 3],
                 &[("SPUR_JOB_GPUS", "2,3"), ("ROCR_VISIBLE_DEVICES", "2,3")],
