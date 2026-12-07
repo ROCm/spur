@@ -927,6 +927,13 @@ fn is_deleted_node(status: &tonic::Status) -> bool {
 
 /// Whether a connect/RPC failure means the dialed endpoint is unreachable or wedged,
 /// as opposed to a healthy host answering with an application-level rejection.
+/// A failed spool query worth retrying, e.g. while the controllers elect a leader.
+pub(crate) fn spool_query_retryable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::controller_auth::ConnectAuthError>()
+        .is_some_and(is_transport_failure)
+}
+
 fn is_transport_failure(e: &crate::controller_auth::ConnectAuthError) -> bool {
     match e {
         crate::controller_auth::ConnectAuthError::Transport(_) => true,

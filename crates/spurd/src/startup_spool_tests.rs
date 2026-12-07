@@ -318,6 +318,19 @@ async fn startup_spool_stops_after_a_failed_sorted_batch_and_retries_next_startu
 }
 
 #[tokio::test]
+async fn startup_spool_retries_a_controller_without_a_leader_within_its_budget() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    controller
+        .state
+        .spool_unavailable_until
+        .store(2, Ordering::SeqCst);
+    let fixture = SpoolFixture::new(&controller, &[1, 2]);
+    assert_eq!(fixture.run().await.deleted, 2);
+    assert_eq!(controller.state.spool_queries.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn startup_spool_preserves_all_attempts_steps_and_replay_sessions() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);
@@ -1128,14 +1141,6 @@ async fn spool_holders_use_pinned_mounts_across_task_namespace_views() {
                 fs::remove_file(process.join(holder)).unwrap();
             }
             symlink(&alias, process.join(holder)).unwrap();
-            if holder == "fd/9" {
-                fs::create_dir(process.join("fdinfo")).unwrap();
-                fs::write(
-                    process.join("fdinfo/9"),
-                    format!("mnt_id:\t{}\n", if remote { remote_id } else { local_id }),
-                )
-                .unwrap();
-            }
         }
 
         let summary = fixture.run().await;
