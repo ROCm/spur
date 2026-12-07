@@ -9,7 +9,7 @@ use spur_core::job::{JobId, JobSpec};
 pub enum K8sSubmitDenied {
     NotExclusive,
     Requeue,
-    NameInUse(JobId),
+    NameInUse { name: String, job: JobId },
     Unsupported(&'static str),
     Invalid(String),
 }
@@ -24,8 +24,8 @@ impl K8sSubmitDenied {
             Self::Requeue => "a Kubernetes cluster job cannot be requeued: \
                  remove --requeue"
                 .into(),
-            Self::NameInUse(id) => format!(
-                "the cluster name is already used by job {id}, which has not ended: \
+            Self::NameInUse { name, job } => format!(
+                "the cluster name {name:?} is already used by job {job}, which has not ended: \
                  choose another cluster name or wait for that job to end"
             ),
             Self::Unsupported(what) => {
@@ -60,23 +60,26 @@ pub fn k8s_submit_ruling(spec: &JobSpec, name_owner: Option<JobId>) -> Result<()
         return Err(K8sSubmitDenied::Unsupported("container images"));
     }
     match name_owner {
-        Some(id) => Err(K8sSubmitDenied::NameInUse(id)),
+        Some(job) => Err(K8sSubmitDenied::NameInUse {
+            name: k8s.name.clone(),
+            job,
+        }),
         None => Ok(()),
     }
 }
 
-/// Who may own a cluster job: its owner gets root on the job's nodes, so only an
-/// Operator or Administrator may submit one, and only for themselves or another operator.
-/// Without a verified caller (no-auth mode) only root or an accounting operator may own one.
+/// Who may own a cluster job: its owner gets root on the job's nodes, so only a verified
+/// Operator or Administrator may submit one, and only as themselves. Without a verified
+/// caller the owner name is client-asserted, so that is accepted only when auth is disabled.
 pub fn k8s_submit_permitted(
     caller: Option<&str>,
     caller_operates: bool,
     owner: &str,
-    owner_operates: bool,
+    auth_disabled: bool,
 ) -> bool {
     match caller {
-        Some(caller) => caller_operates && (caller == owner || owner_operates),
-        None => owner == "root" || owner_operates,
+        Some(caller) => caller_operates && caller == owner,
+        None => auth_disabled,
     }
 }
 
@@ -189,7 +192,10 @@ mod tests {
     fn ruling_rejects_name_in_use() {
         assert_eq!(
             k8s_submit_ruling(&cluster_spec(), Some(42)),
-            Err(K8sSubmitDenied::NameInUse(42))
+            Err(K8sSubmitDenied::NameInUse {
+                name: "dev".into(),
+                job: 42
+            })
         );
     }
 
@@ -217,7 +223,13 @@ mod tests {
         let cases = [
             (K8sSubmitDenied::NotExclusive, "--exclusive"),
             (K8sSubmitDenied::Requeue, "--requeue"),
-            (K8sSubmitDenied::NameInUse(77), "77"),
+            (
+                K8sSubmitDenied::NameInUse {
+                    name: "dev".into(),
+                    job: 77,
+                },
+                "77",
+            ),
             (K8sSubmitDenied::Unsupported("job arrays"), "job arrays"),
             (
                 K8sSubmitDenied::Invalid("cluster name \"x\" bad".into()),
@@ -228,9 +240,11 @@ mod tests {
             let message = denied.message();
             assert!(message.contains(needle), "{denied:?}: {message}");
         }
-        assert!(K8sSubmitDenied::NameInUse(77)
-            .message()
-            .contains("cluster name"));
+        let in_use = K8sSubmitDenied::NameInUse {
+            name: "dev".into(),
+            job: 77,
+        };
+        assert!(in_use.message().contains("\"dev\""));
     }
 
     #[test]
@@ -241,23 +255,18 @@ mod tests {
     #[test]
     fn denied_for_plain_caller() {
         assert!(!k8s_submit_permitted(Some("alice"), false, "alice", false));
-        assert!(!k8s_submit_permitted(Some("alice"), false, "alice", true));
     }
 
     #[test]
-    fn denied_for_operator_submitting_for_a_plain_owner() {
+    fn denied_for_operator_submitting_for_another_owner() {
         assert!(!k8s_submit_permitted(Some("ops"), true, "alice", false));
+        assert!(!k8s_submit_permitted(Some("ops"), true, "bob", false));
     }
 
     #[test]
-    fn permitted_for_operator_submitting_for_an_operator_owner() {
-        assert!(k8s_submit_permitted(Some("ops"), true, "bob", true));
-    }
-
-    #[test]
-    fn no_identity_permits_root_and_accounting_operators_only() {
-        assert!(k8s_submit_permitted(None, false, "root", false));
+    fn without_verified_identity_only_disabled_auth_permits() {
         assert!(k8s_submit_permitted(None, false, "bob", true));
+        assert!(!k8s_submit_permitted(None, false, "root", false));
         assert!(!k8s_submit_permitted(None, false, "bob", false));
     }
 }
