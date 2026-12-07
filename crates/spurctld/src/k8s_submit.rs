@@ -77,6 +77,12 @@ pub fn k8s_submit_ruling(
     if spec.container_image.is_some() {
         return Err(K8sSubmitDenied::Unsupported("container images"));
     }
+    // An `srun`-dispatched job runs a command, not a held batch script the cluster hands over; the
+    // lifecycle's `still_running`/`cluster_usable` handover does not cover it. A `salloc --k8s`
+    // allocation is interactive without `srun_job`, so this does not block it.
+    if spec.srun_job {
+        return Err(K8sSubmitDenied::Unsupported("srun"));
+    }
     match name_owner {
         Some(job) => Err(K8sSubmitDenied::NameInUse {
             name: k8s.name.clone(),
@@ -783,6 +789,18 @@ mod tests {
         assert_eq!(
             k8s_submit_ruling(&spec, None, true),
             Err(K8sSubmitDenied::Requeue)
+        );
+    }
+
+    #[test]
+    fn ruling_rejects_an_srun_job() {
+        let spec = JobSpec {
+            srun_job: true,
+            ..cluster_spec()
+        };
+        assert_eq!(
+            k8s_submit_ruling(&spec, None, true),
+            Err(K8sSubmitDenied::Unsupported("srun"))
         );
     }
 
