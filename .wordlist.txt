@@ -374,6 +374,7 @@ subdirectory
 submitter's
 submitters
 subnet
+subtree
 sudo
 symlink
 symlinks
@@ -451,8 +452,3 @@ ionic
 uverbs
 HCA
 uplinks
-nsfs
-subtree
-chroot
-inode
-umask

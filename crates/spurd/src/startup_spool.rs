@@ -25,6 +25,8 @@ use tracing::{debug, info, warn};
 const QUERY_BATCH_SIZE: usize = 128;
 const QUERY_RETRY_INITIAL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 const QUERY_RETRY_MAX: Duration = Duration::from_secs(5);
+// Startup waits this long at most for a leader; the agent is registered but not yet serving.
+const QUERY_RETRY_WINDOW: Duration = Duration::from_secs(20);
 pub(crate) const STARTUP_CLEANUP_BUDGET: Duration = Duration::from_secs(60);
 
 pub(crate) struct ActivityPaths {
@@ -71,6 +73,11 @@ pub(crate) async fn run(
     let deadline = Instant::now() + paths.budget;
     if !paths.cgroups_enabled {
         warn!("skipped startup job spool cleanup: cgroups are disabled");
+        summary.log();
+        return summary;
+    }
+    if !cgroup_v2(&paths.cgroup_root) {
+        info!("skipped startup job spool cleanup: cgroup v2 is unavailable");
         summary.log();
         return summary;
     }
@@ -249,13 +256,14 @@ async fn query_with_retry(
     deadline: Instant,
 ) -> Option<GetJobsResponse> {
     let mut backoff = QUERY_RETRY_INITIAL;
+    let give_up = deadline.min(Instant::now() + QUERY_RETRY_WINDOW);
     loop {
         let query = service.reporter.query_spool_jobs(batch.to_vec());
         match tokio::time::timeout_at(deadline.into(), query).await {
             Ok(Ok(response)) => return Some(response),
             Ok(Err(error))
                 if crate::reporter::spool_query_retryable(&error)
-                    && Instant::now() + backoff < deadline =>
+                    && Instant::now() + backoff < give_up =>
             {
                 debug!(%error, "retrying startup spool query");
                 tokio::time::sleep(backoff).await;
@@ -396,7 +404,6 @@ fn clean_inactive(
 struct Inventory {
     protected: HashSet<u32>,
     held: HashSet<(u64, u64)>,
-    namespaces: HashSet<PathBuf>,
 }
 
 fn activity_inventory(
@@ -407,7 +414,6 @@ fn activity_inventory(
     let mut inventory = Inventory {
         protected: retained_sessions(&paths.runtime_root)?,
         held: HashSet::new(),
-        namespaces: HashSet::new(),
     };
     inventory
         .protected
@@ -453,6 +459,12 @@ fn retained_sessions(root: &Path) -> io::Result<HashSet<u32>> {
         protected.insert(id);
     }
     Ok(protected)
+}
+
+// Population is read from cgroup v2 `cgroup.events`; without v2 nothing proves a job idle.
+fn cgroup_v2(root: &Path) -> bool {
+    root.parent()
+        .is_some_and(|parent| parent.join("cgroup.controllers").is_file())
 }
 
 fn populated_jobs(root: &Path) -> io::Result<HashSet<u32>> {
@@ -518,9 +530,6 @@ fn inspect_processes(
 ) -> io::Result<()> {
     let own_namespace = mount_namespace(&paths.proc_root.join("self"))?;
     let own_root = TaskRoot::open_path(Path::new("/"))?;
-    let mut seen_namespaces = HashSet::new();
-    seen_namespaces.extend(own_namespace.clone());
-    inspect_namespace_pins(&paths.proc_root.join("self"), inventory)?;
     let devices: HashSet<u64> = candidates
         .iter()
         .map(|candidate| candidate.spool.device())
@@ -574,7 +583,6 @@ fn inspect_processes(
                     let namespace = namespace
                         .as_ref()
                         .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
-                    seen_namespaces.extend(namespace.clone());
                     let root = root
                         .as_ref()
                         .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
@@ -587,7 +595,6 @@ fn inspect_processes(
                                 Entry::Occupied(entry) => &*entry.into_mut(),
                                 Entry::Vacant(entry) => {
                                     let table = MountTable::read(&task.join("mountinfo"))?;
-                                    inspect_namespace_pins(&task, inventory)?;
                                     if table.mounts.is_empty() {
                                         return Err(io::Error::other("empty mount table"));
                                     }
@@ -659,18 +666,10 @@ fn inspect_processes(
         }
         result?;
     }
-    if !inventory.namespaces.is_subset(&seen_namespaces) {
-        return Err(io::Error::other(
-            "an uninspected mount namespace is held open",
-        ));
-    }
-    if required_namespaces
-        .iter()
-        .chain(&inventory.namespaces)
-        .any(|namespace| {
-            Some(namespace) != own_namespace.as_ref() && !complete_namespaces.contains(namespace)
-        })
-    {
+    // A namespace no process lives in holds nothing in use; only those of live tasks must be complete.
+    if required_namespaces.iter().any(|namespace| {
+        Some(namespace) != own_namespace.as_ref() && !complete_namespaces.contains(namespace)
+    }) {
         return Err(io::Error::other(
             "a mount namespace has no complete root view",
         ));
@@ -731,123 +730,6 @@ fn mount_namespace(process: &Path) -> io::Result<Option<PathBuf>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-fn inspect_namespace_pins(process: &Path, inventory: &mut Inventory) -> io::Result<()> {
-    let info = match fs::read_to_string(process.join("mountinfo")) {
-        Ok(info) => info,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut mounts = Vec::new();
-    for line in info.lines() {
-        let Some((left, right)) = line.split_once(" - ") else {
-            continue;
-        };
-        let fields: Vec<_> = left.split_whitespace().collect();
-        let (Some(id), Some(point), Some(fstype)) = (
-            fields.first().and_then(|field| field.parse::<u64>().ok()),
-            fields.get(4),
-            right.split_whitespace().next(),
-        ) else {
-            return Err(io::Error::other("invalid mount table entry"));
-        };
-        mounts.push((id, PathBuf::from(unescape_mount_path(point)), fstype));
-    }
-    let pins: Vec<_> = mounts
-        .iter()
-        .filter(|(_, _, fstype)| *fstype == "nsfs")
-        .collect();
-    if pins.is_empty() {
-        return Ok(());
-    }
-    // A FUSE or network mount above a pin could stall the lookup; a remote `/` stalls the agent anyway.
-    if pins.iter().any(|(_, point, _)| {
-        mounts.iter().any(|(_, above, fstype)| {
-            above != point
-                && point.starts_with(above)
-                && (fstype.starts_with("fuse")
-                    || (above != Path::new("/") && is_remote_or_fuse(fstype)))
-        })
-    }) {
-        return Err(io::Error::other(
-            "a namespace pin lies below a FUSE or network mount",
-        ));
-    }
-    let root = open_task_root(process)?;
-    for (id, point, _) in pins {
-        let relative = point
-            .strip_prefix("/")
-            .map_err(|_| io::Error::other("relative namespace mount point"))?;
-        if let Some(namespace) = pinned_mount_namespace(&root, relative, *id)? {
-            inventory.namespaces.insert(namespace);
-        }
-    }
-    Ok(())
-}
-
-fn open_task_root(process: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(process.join("root"))
-}
-
-fn pinned_mount_namespace(root: &File, point: &Path, id: u64) -> io::Result<Option<PathBuf>> {
-    let pin = open_beneath(root, point)?;
-    if crate::spool_fs::mount_id(&pin)? != id {
-        return Err(io::Error::other(
-            "namespace mount changed during inspection",
-        ));
-    }
-    let target = fs::read_link(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
-    Ok(target
-        .as_os_str()
-        .as_bytes()
-        .starts_with(b"mnt:[")
-        .then_some(target))
-}
-
-/// The task controls every component below its root, so no component may be a link or `..`.
-fn open_beneath(root: &File, path: &Path) -> io::Result<File> {
-    let mut current = root.try_clone()?;
-    for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(io::Error::other("namespace pin path is not canonical"));
-        };
-        let next: File = openat(
-            &current,
-            name,
-            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?
-        .into();
-        if next.metadata()?.file_type().is_symlink() {
-            return Err(io::Error::from_raw_os_error(libc::ELOOP));
-        }
-        current = next;
-    }
-    Ok(current)
-}
-
-fn is_remote_or_fuse(fstype: &str) -> bool {
-    fstype.starts_with("fuse")
-        || matches!(
-            fstype,
-            "nfs"
-                | "nfs4"
-                | "cifs"
-                | "smb3"
-                | "smbfs"
-                | "ceph"
-                | "9p"
-                | "afs"
-                | "glusterfs"
-                | "lustre"
-                | "gpfs"
-                | "beegfs"
-                | "virtiofs"
-        )
 }
 
 fn read_process_stat(process: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -1184,9 +1066,6 @@ fn protect_holder(
     };
     let target = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     protect_target(&target, candidates, &mut inventory.protected);
-    if target.as_os_str().as_bytes().starts_with(b"mnt:[") {
-        inventory.namespaces.insert(target);
-    }
     // The pin ties path and cached identity to the same object during FD replacement.
     let identity = cached_inode_identity(&file);
     match identity {
@@ -1255,96 +1134,10 @@ mod tests {
         let mut inventory = Inventory {
             protected: HashSet::new(),
             held: HashSet::new(),
-            namespaces: HashSet::new(),
         };
         protect_holder(&sentinel, &[], &holders, &mut inventory).unwrap();
         assert!(inventory.held.contains(&identity));
         let missing = directory.path().join("missing");
         protect_holder(&missing, &[], &holders, &mut inventory).unwrap();
-    }
-
-    #[test]
-    fn namespace_references_are_classified_from_the_pinned_holder() {
-        let namespace = File::open("/proc/self/ns/mnt").unwrap();
-        let path = PathBuf::from(format!("/proc/self/fd/{}", namespace.as_raw_fd()));
-        let expected = fs::read_link(&path).unwrap();
-        let devices = HashSet::new();
-
-        let holders = HolderFilter { devices: &devices };
-        let mut inventory = Inventory {
-            protected: HashSet::new(),
-            held: HashSet::new(),
-            namespaces: HashSet::new(),
-        };
-        protect_holder(&path, &[], &holders, &mut inventory).unwrap();
-        assert_eq!(inventory.namespaces, HashSet::from([expected]));
-    }
-
-    fn empty_inventory() -> Inventory {
-        Inventory {
-            protected: HashSet::new(),
-            held: HashSet::new(),
-            namespaces: HashSet::new(),
-        }
-    }
-
-    #[test]
-    fn a_namespace_pin_is_never_resolved_through_a_task_symlink() {
-        let directory = tempfile::tempdir().unwrap();
-        let task = directory.path().join("task");
-        let root = directory.path().join("rootfs");
-        fs::create_dir_all(&task).unwrap();
-        fs::create_dir_all(root.join("outside")).unwrap();
-        fs::write(root.join("outside/pin"), "").unwrap();
-        symlink("outside", root.join("link")).unwrap();
-        symlink(&root, task.join("root")).unwrap();
-        fs::write(
-            task.join("mountinfo"),
-            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n30 1 0:4 mnt:[1] /link/pin rw - nsfs nsfs rw\n",
-        )
-        .unwrap();
-
-        let error = inspect_namespace_pins(&task, &mut empty_inventory()).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
-    }
-
-    #[test]
-    fn a_namespace_pin_below_a_fuse_mount_is_refused_before_any_lookup() {
-        let directory = tempfile::tempdir().unwrap();
-        fs::write(
-            directory.path().join("mountinfo"),
-            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
-             20 1 0:50 / /home/u rw - fuse.sshfs remote rw\n\
-             30 20 0:4 mnt:[1] /home/u/pin rw - nsfs nsfs rw\n",
-        )
-        .unwrap();
-
-        let error = inspect_namespace_pins(directory.path(), &mut empty_inventory()).unwrap_err();
-        assert!(
-            error.to_string().contains("FUSE or network mount"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_namespace_pin_on_a_network_root_is_still_inspected() {
-        let directory = tempfile::tempdir().unwrap();
-        let task = directory.path().join("task");
-        let root = directory.path().join("rootfs");
-        fs::create_dir_all(&task).unwrap();
-        fs::create_dir_all(root.join("run")).unwrap();
-        fs::write(root.join("run/pin"), "").unwrap();
-        symlink(&root, task.join("root")).unwrap();
-        fs::write(
-            task.join("mountinfo"),
-            "1 0 0:40 / / rw - nfs4 server:/export rw\n4000000000 1 0:4 mnt:[1] /run/pin rw - nsfs nsfs rw\n",
-        )
-        .unwrap();
-
-        let error = inspect_namespace_pins(&task, &mut empty_inventory()).unwrap_err();
-        assert!(
-            error.to_string().contains("namespace mount changed"),
-            "{error}"
-        );
     }
 }

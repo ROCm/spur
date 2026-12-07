@@ -184,24 +184,25 @@ are removed once, each time ``spurd`` starts, before it accepts work:
 * A spool root is scanned only if it is owned by the ``spurd`` user and not
   writable by group or others; otherwise ``skipped unsafe or unreadable spool
   root`` is logged and it is left alone.
-* The pass is skipped when ``[cgroup] enabled = false``; on a cgroup v1 host it
-  runs but removes nothing. It stops after 60 seconds, keeping whatever it has
-  not decided, and the next start continues. Heartbeats run during the pass, so
+* The pass is skipped when ``[cgroup] enabled = false`` or the host has no
+  cgroup v2. If no controller leader answers, ``spurd`` retries for up to 20
+  seconds. The pass stops after 60 seconds, keeping whatever it has not
+  decided, and the next start continues. Heartbeats run during the pass, so
   a launch sent to the node in that window is refused and retried later,
   possibly on the same node, and new steps of jobs already running there fail
   until the pass ends.
 * ``spurd`` reads every process's environment, working directory, root, open
   files and mount namespace to find holders. It needs ``CAP_SYS_PTRACE`` for
-  this; when a read fails or a view is incomplete the directories are kept. On a
-  cgroup v1 host every pass logs ``retained directories: activity inventory
-  uncertain``, which is expected.
+  this; when a read fails or a view is incomplete the directories are kept. A
+  mount namespace that no process lives in, such as one kept by ``snapd`` or
+  ``ip netns``, holds nothing in use and does not stop cleanup.
 * New spool roots are created with mode ``0755``. An existing root that is not
   owned by the ``spurd`` user or is writable by group or others is left alone,
   and spools in it are not removed at job end either; fix it with ``chown``
   and ``chmod go-w``.
 * Before deleting, Spur makes each directory owned by itself with mode ``0700``
   so another user cannot move parts of the tree out of the way. If deletion
-  stops partway, the rest stays in that state for an administrator to remove.
+  stops partway, the rest stays in that state until the next start retries it.
   Do not modify Spur's internal directories while cleanup is running.
 * Symlinks in the spool path (for example ``/var/spool`` on another disk) are
   followed. A ``job<id>`` entry that is itself a symlink, a spool containing a
@@ -229,7 +230,8 @@ Log messages, at info or warn level unless noted:
 * ``retained remaining job spools`` and ``stopped startup spool cleanup at its
   time budget`` when the 60 seconds run out; ``startup spool cleanup worker
   exceeded its time budget`` with the number of undecided directories.
-* ``skipped startup job spool cleanup: cgroups are disabled``, ``skipped unsafe
+* ``skipped startup job spool cleanup: cgroups are disabled`` (or ``cgroup v2 is
+  unavailable``), ``skipped unsafe
   or unreadable spool root``, ``startup spool discovery failed`` and ``stopped
   startup spool queries`` when the pass cannot run.
 * ``deleted orphan job spool``, ``kept job spool: <reason>`` and ``failed to

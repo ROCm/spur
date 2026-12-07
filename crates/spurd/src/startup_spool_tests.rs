@@ -1058,14 +1058,14 @@ async fn a_live_process_without_a_complete_task_inventory_keeps_candidates() {
 }
 
 #[tokio::test]
-async fn an_uninspected_mount_namespace_descriptor_keeps_candidates() {
+async fn a_mount_namespace_held_only_by_a_descriptor_keeps_nothing() {
     let controller = ControllerFixture::new(true);
     spool_response(&controller, true, &[]);
     let fixture = SpoolFixture::new(&controller, &[1]);
     let process = fixture.process(100, &["reader"], b"");
     symlink("/proc/self/ns/mnt", process.join("fd/9")).unwrap();
-    assert_eq!(fixture.run().await.retained, 1);
-    assert!(fixture.exists(1));
+    assert_eq!(fixture.run().await.deleted, 1);
+    assert!(!fixture.exists(1));
 }
 
 #[tokio::test]
