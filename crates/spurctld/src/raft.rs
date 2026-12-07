@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use spur_core::end_reason::{CancelProvenance, EndReason};
-use spur_core::job::{Job, JobState};
+use spur_core::job::{Job, JobId, JobState};
 use spur_core::wal::WalOperation;
 
 pub type NodeId = u64;
@@ -162,6 +162,10 @@ pub struct ClientResponse {
     /// Why a `ReservationCreate` was refused, e.g. its partition no longer exists.
     #[serde(default)]
     pub reservation_rejected: Option<String>,
+    /// Set when a `JobSubmit` was dropped because a live job already holds its Kubernetes
+    /// cluster name; carries that job's id.
+    #[serde(default)]
+    pub k8s_name_taken_by: Option<JobId>,
 }
 
 /// Trait for applying committed Raft entries to the cluster state.

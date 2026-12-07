@@ -158,10 +158,37 @@ impl std::fmt::Display for ReservationError {
 
 impl std::error::Error for ReservationError {}
 
+/// The job in `jobs` that has not ended and whose cluster request uses `name`, lowest id first.
+fn live_k8s_cluster_job_in(jobs: &HashMap<JobId, Job>, name: &str) -> Option<JobId> {
+    jobs.values()
+        .filter(|job| !job.state.is_terminal())
+        .filter(|job| job.spec.k8s.as_ref().is_some_and(|k| k.name == name))
+        .map(|job| job.job_id)
+        .min()
+}
+
+fn k8s_name_in_use(name: &str, job: JobId) -> SubmitError {
+    submit_error_from_k8s_denial(crate::k8s_submit::K8sSubmitDenied::NameInUse {
+        name: name.to_string(),
+        job,
+    })
+}
+
+fn submit_error_from_k8s_denial(denied: crate::k8s_submit::K8sSubmitDenied) -> SubmitError {
+    match denied {
+        crate::k8s_submit::K8sSubmitDenied::NameInUse { .. } => {
+            SubmitError::already_exists(denied.message())
+        }
+        other => SubmitError::invalid(other.message()),
+    }
+}
+
 /// Job submission errors for the gRPC / REST boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitError {
     InvalidArgument(String),
+    /// The request collides with existing state (maps to gRPC `AlreadyExists`).
+    AlreadyExists(String),
     /// A transient condition the client should retry (maps to gRPC `Unavailable`,
     /// REST 503), e.g. a cold association cache right after controller start.
     Unavailable(String),
@@ -373,7 +400,10 @@ fn excluded_node<'a>(job: &Job, nodes: &'a [String]) -> Option<&'a String> {
 impl std::fmt::Display for SubmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidArgument(m) | Self::Unavailable(m) | Self::Internal(m) => f.write_str(m),
+            Self::InvalidArgument(m)
+            | Self::AlreadyExists(m)
+            | Self::Unavailable(m)
+            | Self::Internal(m) => f.write_str(m),
         }
     }
 }
@@ -383,6 +413,10 @@ impl std::error::Error for SubmitError {}
 impl SubmitError {
     pub fn invalid(msg: impl Into<String>) -> Self {
         Self::InvalidArgument(msg.into())
+    }
+
+    pub fn already_exists(msg: impl Into<String>) -> Self {
+        Self::AlreadyExists(msg.into())
     }
 
     pub fn unavailable(msg: impl Into<String>) -> Self {
@@ -1589,13 +1623,7 @@ impl ClusterManager {
 
     /// The job that has not ended and whose cluster request uses `name`, if any.
     pub fn live_k8s_cluster_job(&self, name: &str) -> Option<JobId> {
-        self.jobs
-            .read()
-            .values()
-            .filter(|job| !job.state.is_terminal())
-            .filter(|job| job.spec.k8s.as_ref().is_some_and(|k| k.name == name))
-            .map(|job| job.job_id)
-            .min()
+        live_k8s_cluster_job_in(&self.jobs.read(), name)
     }
 
     /// Submit a new job. If it has an array spec, expand into individual tasks.
@@ -1644,27 +1672,24 @@ impl ClusterManager {
         // count so reported node/GPU counts match the allocation (unless a
         // per-node layout is pinned).
         let requested_nodes = spec.num_nodes.max(1);
-        spec.num_nodes = spec.effective_num_nodes();
+        let effective_nodes = spec.effective_num_nodes();
+        if spec.k8s.is_some() && effective_nodes < requested_nodes {
+            return Err(SubmitError::invalid(format!(
+                "a Kubernetes cluster job needs one task per node: requested {requested_nodes} \
+                 nodes but only {} task(s); raise --ntasks to at least {requested_nodes} \
+                 or lower --nodes",
+                spec.num_tasks
+            )));
+        }
+        spec.num_nodes = effective_nodes;
 
-        // After normalization, so the control-plane count is checked against the nodes the
-        // job really gets. The guard spans the name check through the JobSubmit propose so
-        // two submits cannot both claim one cluster name; ordinary jobs never take it. It is
-        // try-locked because a waiter would park a runtime worker the holder's propose needs.
-        let _k8s_name_guard = match spec.k8s {
-            Some(_) => Some(self.k8s_cluster_name_lock.try_lock().ok_or_else(|| {
-                SubmitError::unavailable(
-                    "another Kubernetes cluster job submission is in progress; retry shortly",
-                )
-            })?),
-            None => None,
-        };
         if let Some(k8s) = spec.k8s.as_ref() {
             crate::k8s_submit::k8s_submit_ruling(
                 &spec,
                 self.live_k8s_cluster_job(&k8s.name),
                 self.cluster_loops_started,
             )
-            .map_err(|denied| SubmitError::invalid(denied.message()))?;
+            .map_err(submit_error_from_k8s_denial)?;
         }
 
         let mut warnings = Vec::new();
@@ -1779,6 +1804,24 @@ impl ClusterManager {
         };
         self.enforce_submit_limits(&spec, &partitions, incoming_tasks)?;
 
+        // Taken after the slow hook so it never stalls other cluster submits, and held through
+        // the propose so this leader cannot start two claims on one name. It is try-locked
+        // because a waiter would park a runtime worker the holder's propose needs.
+        let _k8s_name_guard = match spec.k8s.as_ref() {
+            Some(k8s) => {
+                let guard = self.k8s_cluster_name_lock.try_lock().ok_or_else(|| {
+                    SubmitError::unavailable(
+                        "another Kubernetes cluster job submission is in progress; retry shortly",
+                    )
+                })?;
+                if let Some(job) = self.live_k8s_cluster_job(&k8s.name) {
+                    return Err(k8s_name_in_use(&k8s.name, job));
+                }
+                Some(guard)
+            }
+            None => None,
+        };
+
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let specs =
             expand_job_specs(spec, job_id).map_err(|e| SubmitError::invalid(e.to_string()))?;
@@ -1803,11 +1846,16 @@ impl ClusterManager {
             }
 
             let karma_user = task_spec.user.clone();
-            self.propose(WalOperation::JobSubmit {
-                job_id: task_id,
-                spec: Box::new(task_spec),
-            })
-            .map_err(|e| SubmitError::internal(e.to_string()))?;
+            let cluster_name = task_spec.k8s.as_ref().map(|k| k.name.clone());
+            let applied = self
+                .propose(WalOperation::JobSubmit {
+                    job_id: task_id,
+                    spec: Box::new(task_spec),
+                })
+                .map_err(|e| SubmitError::internal(e.to_string()))?;
+            if let (Some(holder), Some(name)) = (applied.k8s_name_taken_by, cluster_name) {
+                return Err(k8s_name_in_use(&name, holder));
+            }
             if let Some(stats) = self.sched_stats.get() {
                 stats.record_submitted(1);
             }
@@ -6401,14 +6449,24 @@ impl ClusterManager {
         let Some(node) = self.get_node(name) else {
             anyhow::bail!("node '{}' not found", name);
         };
-        // The systemd-owned k0s outlives the node record, so deleting it would leave k0s running on
-        // a node that re-registers as schedulable.
-        if let Some(job_id) = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some()) {
-            anyhow::bail!(
-                "node '{}' belongs to the Kubernetes cluster of job {}; it is released once the \
-                 cluster's k0s stop is confirmed on it",
-                name,
-                job_id
+        // The systemd-owned k0s outlives the node record, so deleting it leaves k0s running on a
+        // node that re-registers as schedulable. Only an explicit admin force overrides, for a
+        // node whose agent is gone and can never confirm its stop.
+        let held_by_job = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some());
+        if let Some(job_id) = held_by_job {
+            if !force {
+                anyhow::bail!(
+                    "node '{}' belongs to the Kubernetes cluster of job {}; it is released once the \
+                     cluster's k0s stop is confirmed on it, or pass --force if its agent is gone",
+                    name,
+                    job_id
+                );
+            }
+            warn!(
+                node = %name,
+                job_id,
+                "force-removing a node whose k0s stop was never confirmed; k0s may still run on it, \
+                 run `k0s reset` on the host before it rejoins"
             );
         }
         if !force && self.node_has_running_jobs(name) {
@@ -6429,7 +6487,24 @@ impl ClusterManager {
         self.k8s_metrics
             .remove_node(&self.config().cluster_name, name);
         self.run_all_finalized_side_effects(&resp);
+        if let Some(job_id) = held_by_job {
+            self.remove_job_cluster_if_drained(job_id);
+        }
         Ok(resp.jobs_finalized)
+    }
+
+    /// Drop a `Down` job cluster's record once no node holds it. The apply keeps the record while
+    /// any node still does, so this is safe to call early.
+    fn remove_job_cluster_if_drained(&self, job_id: JobId) {
+        let down = self
+            .k8s_job_cluster(job_id)
+            .is_some_and(|c| c.state.phase == spur_core::k0s::K0sPhase::Down);
+        if !down {
+            return;
+        }
+        if let Err(e) = self.remove_k8s_job_cluster(job_id) {
+            warn!(job_id, error = %e, "failed to remove the job cluster after a forced node removal");
+        }
     }
 
     /// Reserve the next user step id for `job_id`. Reserving and proposing are
@@ -6690,6 +6765,8 @@ impl ClusterManager {
                 HashSet::new()
             } else {
                 let node_list: Vec<Node> = self.nodes.read().values().cloned().collect();
+                let nodes_by_name: HashMap<_, _> =
+                    node_list.iter().map(|n| (n.name.as_str(), n)).collect();
                 candidates
                     .iter()
                     .filter(|candidate| {
@@ -6703,10 +6780,16 @@ impl ClusterManager {
                                 )
                             })
                         });
-                        let earmarked = freed_by_owner.get(&id).is_some_and(|nodes| {
-                            nodes
+                        let earmarked = freed_by_owner.get(&id).is_some_and(|freed| {
+                            let placement =
+                                spur_sched::node_match::NodePlacement::new(&candidate.job);
+                            freed
                                 .iter()
-                                .any(|node| job_requests_node(&candidate.job, node, &node_list))
+                                .filter_map(|name| nodes_by_name.get(name.as_str()))
+                                .any(|node| {
+                                    placement.allows_name(&node.name)
+                                        && placement.in_partition(node)
+                                })
                         });
                         drains || earmarked
                     })
@@ -9828,6 +9911,22 @@ impl ClusterManager {
 
         match op {
             WalOperation::JobSubmit { job_id, spec } => {
+                // Log order decides who owns a cluster name; the leader-side check is only
+                // an early error and cannot see a proposal that is still in flight.
+                if let Some(k8s) = spec.k8s.as_ref() {
+                    if let Some(holder) = live_k8s_cluster_job_in(&jobs, &k8s.name) {
+                        warn!(
+                            job_id = *job_id,
+                            holder,
+                            cluster = %k8s.name,
+                            "dropping cluster job whose name is already in use"
+                        );
+                        response.k8s_name_taken_by = Some(holder);
+                        self.next_job_id
+                            .store(next_id.max(job_id + 1), Ordering::Relaxed);
+                        return response;
+                    }
+                }
                 let mut job = Job::new(*job_id, (**spec).clone());
                 if let Some(het_group) = spec.het_group {
                     job.het_group = Some(het_group);
@@ -11356,10 +11455,10 @@ impl ClusterManager {
                 pod_cidr,
                 cluster_job,
             } => {
-                // A job cluster's role needs a live record, or a late assign would reserve a
-                // node that nothing reconciles or frees.
+                // A job cluster's role needs a live record (present and not `Down`), or a late
+                // assign would reserve a node that nothing reconciles or frees.
                 if cluster_job.is_some_and(|id| !self.job_cluster_is_live(id)) {
-                    warn!(node = %name, "ignoring a k0s role for a job cluster with no live record");
+                    warn!(node = %name, job = ?cluster_job, "dropping k0s role assign for a job cluster that is missing or down");
                     return response;
                 }
                 // Reuses the `nodes` write guard from the top of this fn.
@@ -11423,7 +11522,10 @@ impl ClusterManager {
                 }
             }
             WalOperation::K8sJobClusterRemove { job_id } => {
-                self.k8s_job_clusters.write().remove(job_id);
+                // A node that still holds the id would be left running k0s that no record tears down.
+                if !nodes.values().any(|n| n.k0s_cluster_job == Some(*job_id)) {
+                    self.k8s_job_clusters.write().remove(job_id);
+                }
             }
             WalOperation::NodeK0sSetError { name, error } => {
                 if let Some(node) = nodes.get_mut(name) {
@@ -11609,7 +11711,8 @@ fn inventory_removals(
         if let Some(job_id) = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some()) {
             anyhow::bail!(
                 "node '{name}' belongs to the Kubernetes cluster of job {job_id}; it is released \
-                 once the cluster's k0s stop is confirmed on it"
+                 once the cluster's k0s stop is confirmed on it, or force-remove it with \
+                 `spur node remove --force` if its agent is gone"
             );
         }
         let k0s_up = k0s.phase != spur_core::k0s::K0sPhase::Down;
@@ -12107,23 +12210,6 @@ enum GateOutcome {
     /// so it is tagged `BurstBufferStageIn` on the next cycle. Do not use this
     /// to bypass tagging in any other gate.
     DropUntagged,
-}
-
-/// Whether `node` is a node this pending job could be placed on: named directly
-/// in its `--nodelist`, or part of a partition it requested. Mirrors the
-/// node-overlap scoping of `preempt_overlaps_pending_nodes` for a single node.
-fn job_requests_node(job: &Job, node: &str, nodes: &[Node]) -> bool {
-    if let Some(ref nodelist) = job.spec.nodelist {
-        return nodelist.split(',').map(str::trim).any(|n| n == node);
-    }
-    let partitions: Vec<&str> = requested_partition_names(job.spec.partition.as_deref()).collect();
-    nodes.iter().any(|n| {
-        n.name == node
-            && (partitions.is_empty()
-                || partitions
-                    .iter()
-                    .any(|p| n.partitions.iter().any(|np| np == p)))
-    })
 }
 
 /// Like [`retain_unblocked`], but skips not-yet-eligible candidates and lets
@@ -13889,7 +13975,8 @@ fn job_can_hold_cluster_record(job: &Job) -> bool {
 
 /// What a `K8sJobClusterSet` leaves in the table. A stale read-modify-write must not revive a
 /// `Down` cluster, resurrect a removed record, rewind the phase, or undo the fixed fields: name,
-/// node lists, reset flag once `Down`, and a released script. `None` leaves the table as it is.
+/// node lists, and a released script. A `Down` record keeps its lists and only OR-gains a
+/// requested reset. `None` leaves the table as it is.
 fn next_job_cluster(
     existing: Option<&K8sJobCluster>,
     incoming: K8sJobCluster,
@@ -13915,7 +14002,8 @@ fn next_job_cluster(
     next.state.member_nodes = current.state.member_nodes.clone();
     next.state.control_plane_nodes = current.state.control_plane_nodes.clone();
     if was_down {
-        next.state.reset_requested = current.state.reset_requested;
+        // `Down` is final, but a later `Down` set still OR-gains a reset request.
+        next.state.reset_requested |= current.state.reset_requested;
         next.script_released = current.script_released;
     } else {
         next.script_released |= current.script_released;
@@ -16787,10 +16875,10 @@ state = "UP"
         }
 
         let later = first + 10;
-        cm.apply_operation(&WalOperation::JobSubmit {
-            job_id: later,
-            spec: Box::new(k8s_cluster_spec("b", "dev")),
-        });
+        // Inserted directly: apply refuses a second live claim on the name.
+        cm.jobs
+            .write()
+            .insert(later, Job::new(later, k8s_cluster_spec("b", "dev")));
         assert_eq!(cm.live_k8s_cluster_job("dev"), Some(first));
         cm.jobs.write().get_mut(&first).unwrap().state = JobState::Completed;
         assert_eq!(cm.live_k8s_cluster_job("dev"), Some(later));
@@ -16824,7 +16912,26 @@ state = "UP"
         let SubmitError::InvalidArgument(msg) = &err else {
             panic!("expected InvalidArgument, got {err:?}");
         };
-        assert!(msg.contains("control-plane"), "got: {msg}");
+        assert!(msg.contains("one task per node"), "got: {msg}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_k8s_job_refuses_node_count_that_would_shrink_to_task_count() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let mut spec = k8s_cluster_spec("a", "dev");
+        spec.num_nodes = 3;
+        spec.num_tasks = 1;
+        let err = cm.submit_job(spec).unwrap_err();
+        let SubmitError::InvalidArgument(msg) = &err else {
+            panic!("expected InvalidArgument, got {err:?}");
+        };
+        assert!(
+            msg.contains("3 nodes") && msg.contains("--ntasks"),
+            "got: {msg}"
+        );
+        assert_eq!(cm.live_k8s_cluster_job("dev"), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16870,10 +16977,37 @@ state = "UP"
         register_node(&cm, "n1", 8, 16000);
         let first = cm.submit_job(k8s_cluster_spec("a", "dev")).unwrap().job_id;
         let err = cm.submit_job(k8s_cluster_spec("b", "dev")).unwrap_err();
-        let SubmitError::InvalidArgument(msg) = &err else {
-            panic!("expected InvalidArgument, got {err:?}");
+        let SubmitError::AlreadyExists(msg) = &err else {
+            panic!("expected AlreadyExists, got {err:?}");
         };
         assert!(msg.contains(&first.to_string()), "got: {msg}");
+        assert!(msg.contains("\"dev\""), "got: {msg}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_drops_later_job_submit_with_a_taken_cluster_name() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let first = cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 7,
+            spec: Box::new(k8s_cluster_spec("a", "dev")),
+        });
+        assert_eq!(first.k8s_name_taken_by, None);
+        let second = cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 8,
+            spec: Box::new(k8s_cluster_spec("b", "dev")),
+        });
+        assert_eq!(second.k8s_name_taken_by, Some(7));
+        assert!(cm.get_job(7).is_some());
+        assert!(cm.get_job(8).is_none());
+        assert_eq!(cm.live_k8s_cluster_job("dev"), Some(7));
+
+        let other_name = cm.apply_operation(&WalOperation::JobSubmit {
+            job_id: 9,
+            spec: Box::new(k8s_cluster_spec("c", "prod")),
+        });
+        assert_eq!(other_name.k8s_name_taken_by, None);
+        assert!(cm.get_job(9).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -34674,6 +34808,26 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn excluding_the_earmarked_node_releases_the_preemptors_grp_node_claim() {
+        let dir = TempDir::new().unwrap();
+        let (cm, preemptor, sibling) = preemptor_with_earmarked_node(&dir).await;
+        cm.update_job(
+            preemptor,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("n2".into()),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(one_pass(&cm).started(), vec![sibling]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_preemptor_releases_its_grp_node_claim_once_its_earmark_expires() {
         let dir = TempDir::new().unwrap();
         let (cm, preemptor, sibling) = preemptor_with_earmarked_node(&dir).await;
@@ -38062,7 +38216,7 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_down_job_cluster_that_asked_for_no_reset_stays_that_way() {
+    async fn a_down_job_cluster_or_gains_a_later_reset_request() {
         use spur_core::k0s::K0sPhase::{Down, Provisioning};
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
@@ -38070,7 +38224,7 @@ state = "UP"
         cm.apply_operation(&job_cluster_set(Provisioning, &["a"], false, false));
         cm.apply_operation(&job_cluster_set(Down, &["a"], false, false));
         cm.apply_operation(&job_cluster_set(Down, &["a"], true, false));
-        assert!(!cm.k8s_job_cluster(7).unwrap().state.reset_requested);
+        assert!(cm.k8s_job_cluster(7).unwrap().state.reset_requested);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -38152,6 +38306,28 @@ state = "UP"
         assert!(cm.k8s_job_clusters().is_empty());
     }
 
+    fn assign_op(node: &str, job: Option<JobId>) -> WalOperation {
+        WalOperation::NodeK0sAssign {
+            name: node.to_string(),
+            role: spur_core::k0s::K0sRole::Worker,
+            mesh_ip: "10.44.0.2".to_string(),
+            pod_cidr: "10.42.2.0/24".to_string(),
+            cluster_job: job,
+        }
+    }
+
+    fn set_op(record: &K8sJobCluster) -> WalOperation {
+        WalOperation::K8sJobClusterSet {
+            job_id: record.job_id,
+            name: record.name.clone(),
+            phase: record.state.phase,
+            control_plane_nodes: record.state.control_plane_nodes.clone(),
+            member_nodes: record.state.member_nodes.clone(),
+            reset_requested: record.state.reset_requested,
+            script_released: record.script_released,
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_provisioning_set_does_not_undo_ready() {
         use spur_core::k0s::K0sPhase::{Degraded, Provisioning, Ready};
@@ -38173,25 +38349,79 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn snapshot_without_job_clusters_restores_empty() {
+    async fn role_assign_for_a_missing_or_down_job_cluster_is_dropped() {
         use spur_core::k0s::K0sPhase;
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        register_node(&cm, "n1", 4, 8000);
-        let snap = cm.snapshot_state().unwrap();
-        let mut json: serde_json::Value = serde_json::from_slice(&snap).unwrap();
-        json.as_object_mut().unwrap().remove("k8s_job_clusters");
-        for node in json["nodes"].as_array_mut().unwrap() {
-            node.as_object_mut().unwrap().remove("k0s_cluster_job");
-        }
-        let old_release = serde_json::to_vec(&json).unwrap();
+        run_cluster_job_unplaced(&cm, 7);
+        register_node(&cm, "w1", 4, 8000);
+
+        cm.apply_operation(&assign_op("w1", Some(7)));
+        assert_eq!(cm.get_node("w1").unwrap().k0s_role, None, "no record");
+
+        cm.apply_operation(&set_op(&job_cluster(7, "train", K0sPhase::Provisioning)));
+        cm.apply_operation(&set_op(&job_cluster(7, "train", K0sPhase::Down)));
+        cm.apply_operation(&assign_op("w1", Some(7)));
+        assert_eq!(cm.get_node("w1").unwrap().k0s_role, None, "Down record");
+
+        cm.apply_operation(&assign_op("w1", None));
+        assert!(cm.get_node("w1").unwrap().k0s_role.is_some(), "legacy");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_cluster_record_is_kept_while_a_node_holds_it() {
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
+        register_node(&cm, "w1", 4, 8000);
+        cm.apply_operation(&set_op(&job_cluster(7, "train", K0sPhase::Provisioning)));
+        cm.apply_operation(&assign_op("w1", Some(7)));
+
+        cm.apply_operation(&WalOperation::K8sJobClusterRemove { job_id: 7 });
+        assert!(cm.k8s_job_cluster(7).is_some());
+
+        cm.apply_operation(&WalOperation::NodeK0sClear {
+            name: "w1".to_string(),
+        });
+        cm.apply_operation(&WalOperation::K8sJobClusterRemove { job_id: 7 });
+        assert!(cm.k8s_job_cluster(7).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn down_job_cluster_keeps_its_lists_and_a_requested_reset() {
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        run_cluster_job_unplaced(&cm, 7);
+        let created = job_cluster(7, "train", K0sPhase::Provisioning);
+        let mut down = job_cluster(7, "train", K0sPhase::Down);
+        down.state.reset_requested = true;
+        cm.apply_operation(&set_op(&created));
+        cm.apply_operation(&set_op(&down));
+
+        let mut later = down.clone();
+        later.state.reset_requested = false;
+        later.state.member_nodes = vec!["other".to_string()];
+        later.state.control_plane_nodes = vec!["other".to_string()];
+        cm.apply_operation(&set_op(&later));
+
+        assert_eq!(cm.k8s_job_cluster(7), Some(down));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_without_job_clusters_restores_empty() {
+        use spur_core::k0s::K0sPhase;
+        // Serialised from a snapshot written before job clusters existed. Never regenerate.
+        const OLD_SNAPSHOT: &str = r#"{"jobs":[],"nodes":[{"name":"n1","hostname":"n1","state":"IDLE","state_reason":null,"reason_uid":null,"reason_time":null,"admin_locked":false,"partitions":["default"],"source":{"type":"NativeHost"},"total_resources":{"cpus":4,"memory_mb":8000,"devices":[],"gpus":[],"generic":{},"generation":0,"fabric_binding_version":0,"block_file_revision":null},"detected_resources":{"cpus":4,"memory_mb":8000,"devices":[],"gpus":[],"generic":{},"generation":0,"fabric_binding_version":0,"block_file_revision":null},"alloc_resources":{"cpus":0,"memory_mb":0,"devices":{},"generation":0,"fabric_binding":null,"gpu_binding":null},"features":[],"labels":{},"arch":"","os":"","cpu_load":0,"free_memory_mb":0,"boot_time":null,"last_busy":null,"agent_start_time":"2026-12-07T20:12:54.106719187Z","last_heartbeat":"2026-12-07T20:12:54.106618580Z","address":"127.0.0.1","port":6818,"wg_pubkey":null,"version":null,"weight":1,"switch_name":null,"k0s_role":null,"k0s_mesh_ip":null,"k0s_pod_cidr":null,"k0s_last_error":null,"reserved_picks":[],"capabilities":[],"agent_instance":null}],"reservations":[],"steps":[],"license_pool":{},"k0s":{"phase":"down","control_plane_node":null,"control_plane_nodes":[],"member_nodes":[],"reset_requested":false}}"#;
+        let old_release = OLD_SNAPSHOT.as_bytes();
 
         let dir2 = TempDir::new().unwrap();
         let cm2 = test_cluster(&dir2).await;
         run_cluster_job_unplaced(&cm2, 3);
         create_job_cluster(&cm2, &job_cluster(3, "stale", K0sPhase::Ready));
         wait_for("stale record applied", || cm2.k8s_job_cluster(3).is_some());
-        cm2.restore_from_snapshot(&old_release).unwrap();
+        cm2.restore_from_snapshot(old_release).unwrap();
 
         assert!(cm2.k8s_job_clusters().is_empty());
         assert!(cm2.get_node("n1").is_some());

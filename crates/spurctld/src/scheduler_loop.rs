@@ -12762,6 +12762,7 @@ pub(crate) mod tests {
                 spec.cpus_per_task = 4;
                 spec.nodelist = Some(nodes.join(","));
                 spec.num_nodes = nodes.len() as u32;
+                spec.num_tasks = nodes.len() as u32;
                 let job = submit_and_wait(cm, spec);
                 let alloc = ResourceAllocations::with_scalar(4, 0);
                 let per_node = nodes
