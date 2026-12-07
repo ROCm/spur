@@ -250,8 +250,12 @@ async fn startup_spool_preserves_missing_jobs_without_unrestricted_visibility() 
     let fixture = SpoolFixture::new(&controller, &[1, 2]);
     assert_eq!(fixture.run().await.deleted, 1);
     assert!(fixture.exists(2));
-    // A legacy empty response has the same conservative absence semantics.
-    *controller.state.spool_response.lock().unwrap() = Default::default();
+    // An authoritative but empty, restricted response still proves no absence.
+    *controller.state.spool_response.lock().unwrap() = spur_proto::proto::GetJobsResponse {
+        authoritative: true,
+        next_job_id: u32::MAX,
+        ..Default::default()
+    };
     assert_eq!(fixture.run().await.deleted, 0);
     assert!(fixture.exists(2));
 }

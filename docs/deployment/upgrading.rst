@@ -417,8 +417,9 @@ Follow this order for any cluster upgrade:
    Completion and startup cleanup now refuse a spool root that is not owned by
    the ``spurd`` user or is writable by group or others, and job spools then
    pile up. Before upgrading, check ``/var/spool/spur`` (and ``/tmp/spur`` for
-   non-root agents) and fix it with, for example, ``chown root
-   /var/spool/spur && chmod 755 /var/spool/spur``.
+   non-root agents) and make it owned by the user ``spurd`` runs as and not
+   writable by others, for example ``chown root /var/spool/spur && chmod 755
+   /var/spool/spur`` for a root agent.
 3. **Drain agents before swapping binaries.** The rolling playbook drains automatically; a
    running job blocks the swap unless you force it. The exception is
    ``spur_in_place_upgrade=true``, which deliberately never drains and relies on
