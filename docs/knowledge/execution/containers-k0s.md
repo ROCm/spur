@@ -129,9 +129,10 @@ replicated; the provisioning clock is leader-local (see
 - Under mesh-native routing, a joining node's kubelet `--node-ip` is pinned to
   its mesh IP in the unit's `ExecStart`, so a native-routing CNI (Calico bird
   mode) peers over the mesh rather than the underlay.
-- On Down, cached join tokens are dropped, since they were minted against the
-  CA a rebuild regenerates. Nodes whose component still runs get
-  `StopClusterComponent` (with `k0s reset` when `reset_requested` is set).
+- On Down of the legacy cluster, cached join tokens are dropped, since they
+  were minted against the CA a rebuild regenerates. Nodes whose component
+  still runs get `StopClusterComponent` (with `k0s reset` when
+  `reset_requested` is set). A job cluster's Down is described below.
 - Worker removal drains, then stops and resets, then deletes the k8s Node
   object. Deleting the Node while the kubelet still runs lets it re-register.
 
@@ -155,7 +156,7 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - **A job cluster's node is freed only after its stop is confirmed.** Legacy
   teardown clears a role even when the stop could not be delivered. A job
   cluster spawns one tracked stop task per roled node (resetting when the
-  record's `reset_requested` is set, which the job lifecycle does; bounded by
+  record's `reset_requested` is set; bounded by
   `JOB_STOP_TIMEOUT` because a reset must not be cut short; the tick never
   awaits it) and clears a role only on an agent-confirmed success
   (`settle_stops`); an unreachable, timed out or failing agent keeps the role
@@ -164,10 +165,18 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   clear is retried, never a second stop (`StopTracker.confirmed`), so a failed
   clear cannot reset a node that may already be schedulable. A stop task
   started by a previous leader runs to its bound and its result is ignored;
-  the new leader re-sends.
+  the new leader re-sends. Losing leadership aborts every in-flight start
+  (`abort_all_starts`), since dropping an `AbortHandle` does not cancel its task.
+- **Only an admin force frees an unconfirmed node.** A node whose agent is gone
+  never confirms its stop, so it keeps the role and the record stays.
+  `remove_node` with `force` removes it anyway, warns, and drops the record
+  when it is `Down` and no node holds it; the operator must run
+  `k0s reset` on the host before it rejoins (`spur k8s down` is legacy-only).
 - **A `Down` job cluster is final and its starts are cancelled first.** The
-  `K8sJobClusterSet` apply keeps `Down` against any other set and creates a
-  record only from `Provisioning`. A `Down` tick aborts in-flight starts, since
+  `K8sJobClusterSet` apply keeps `Down` and its lists against any other set
+  (a `Down` set only adds `reset_requested`) and creates a record only from
+  `Provisioning`. `NodeK0sAssign` for a job whose record is missing or `Down`
+  is dropped, and `K8sJobClusterRemove` is a no-op while a node holds the id. A `Down` tick aborts in-flight starts, since
   one landing after the stop would leave k0s on a freed node, and does not
   remove the record that tick. The record is removed once no node holds a role
   and no stop or start is in flight. `remove_node` refuses a node a job cluster
@@ -181,13 +190,15 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - A job record persists no singular bootstrap: its `control_plane_nodes` (first
   entry is the bootstrap) is fixed when the record is created, a job record
   with none assigns nothing, and the loop writes only `Ready` or `Degraded`
-  to it. `connect_control_plane` dials only roled controllers of the job's own
-  cluster (`control_plane_candidates`); the legacy cluster dials its recorded
-  set.
+  to it. `connect_control_plane` dials only roled controllers of its own
+  cluster (`control_plane_candidates`), legacy included, so a legacy dial never
+  reaches a job's k0s.
 - **The legacy admin paths refuse a job cluster's node.** `cluster_up` and
   `cluster_add_nodes` reject a node a job cluster lists or whose
-  `k0s_cluster_job` is set, and `remove_worker` checks ownership before it
-  drains or stops anything, since a stop with reset would wipe the job's k0s.
+  `k0s_cluster_job` is set (a whole-inventory `cluster_up` drops them from its
+  control-plane candidates and refuses one named explicitly), and
+  `cluster_remove_nodes` and `remove_worker` check ownership before they drain
+  or stop anything, since a stop with reset would wipe the job's k0s.
   `inventory_removals` names the holding job instead of pointing at `spur k8s`
   commands that do nothing for it.
 - **Upgrade every controller before the first cluster job runs.** A controller

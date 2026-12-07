@@ -555,9 +555,8 @@ pub enum WalOperation {
         run_attempt: u32,
         at: Option<chrono::DateTime<chrono::Utc>>,
     },
-    /// Upsert the Kubernetes cluster that belongs to a cluster job. Only a `Provisioning` set
-    /// creates a record, and a record in `Down` accepts only another `Down` set; every other set
-    /// is dropped. Replay is idempotent.
+    /// Upsert a cluster job's Kubernetes cluster. Only a `Provisioning` set creates a record; a
+    /// `Down` record keeps its lists and takes only a `Down` set, which can add a reset request.
     K8sJobClusterSet {
         job_id: JobId,
         name: String,
@@ -569,7 +568,7 @@ pub enum WalOperation {
         #[serde(default)]
         reset_requested: bool,
     },
-    /// Drop a cluster job's Kubernetes cluster record; absent is not an error.
+    /// Drop a cluster job's Kubernetes cluster record. Absent, or still held by a node, is a no-op.
     K8sJobClusterRemove {
         job_id: JobId,
     },

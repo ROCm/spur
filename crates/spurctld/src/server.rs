@@ -5016,7 +5016,13 @@ impl SlurmController for ControllerService {
         };
         refuse_job_cluster_nodes(&self.cluster, &member_nodes)?;
         let candidates: Vec<String> = if member_nodes.is_empty() {
-            nodes.iter().map(|n| n.name.clone()).collect()
+            nodes
+                .iter()
+                .filter(|n| {
+                    crate::cluster_k8s::job_cluster_holding(&self.cluster, &n.name).is_none()
+                })
+                .map(|n| n.name.clone())
+                .collect()
         } else {
             member_nodes.clone()
         };
@@ -5033,6 +5039,13 @@ impl SlurmController for ControllerService {
             .control_plane_node
             .clone()
             .or_else(|| state.control_plane_node.clone());
+        let requested_cp: Vec<String> = req
+            .control_plane_nodes
+            .iter()
+            .chain(&req.control_plane_node)
+            .cloned()
+            .collect();
+        refuse_job_cluster_nodes(&self.cluster, &requested_cp)?;
         // A bare re-up of an assigned cluster targets the recorded set, so it stays idempotent
         // regardless of the config default; an explicit list/replica count is resolved and enforced.
         let cp_set = if assigned && !explicit_override {
@@ -5046,6 +5059,7 @@ impl SlurmController for ControllerService {
             )
             .map_err(Status::invalid_argument)?
         };
+        refuse_job_cluster_nodes(&self.cluster, &cp_set)?;
 
         // A control-plane change after roles are assigned would leave an inconsistent topology
         // (provisioning skips assigned nodes); require `spur k8s down --reset` to re-elect.
@@ -5237,6 +5251,7 @@ impl SlurmController for ControllerService {
         if requested.is_empty() {
             return Err(Status::invalid_argument("no nodes selected; pass --nodes"));
         }
+        refuse_job_cluster_nodes(&self.cluster, &requested)?;
         // Guard against emptying the member set: an empty member_nodes means "whole inventory", so
         // removing every member would flip the scope and re-enroll the very nodes just removed.
         // Checked before the per-node loop so it fires ahead of the control-plane reject.
@@ -17849,6 +17864,9 @@ mod tests {
     }
 
     async fn assign_job_cluster_node(svc: &ControllerService, name: &str) {
+        if svc.cluster.k8s_job_cluster(7).is_none() {
+            list_in_job_cluster(svc, name).await;
+        }
         <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
             &svc.cluster,
             &spur_core::wal::WalOperation::NodeK0sAssign {
@@ -17922,6 +17940,73 @@ mod tests {
             assert!(err.message().contains("job 7"), "{}", err.message());
         }
         assert!(svc.cluster.k0s_state().member_nodes.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn whole_inventory_cluster_up_never_picks_a_job_node_as_control_plane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "a-job-node", 6819).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        list_in_job_cluster(&svc, "a-job-node").await;
+
+        svc.cluster_up(Request::new(ClusterUpRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("a bare up proceeds on the nodes no job holds");
+
+        assert_eq!(svc.cluster.k0s_state().controllers(), vec!["node-a"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_refuses_a_job_node_named_as_control_plane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        list_in_job_cluster(&svc, "job-node").await;
+
+        let by_list = ClusterUpRequest {
+            caller: "root".into(),
+            control_plane_nodes: vec!["job-node".into()],
+            ..Default::default()
+        };
+        let by_pin = ClusterUpRequest {
+            caller: "root".into(),
+            control_plane_node: Some("job-node".into()),
+            ..Default::default()
+        };
+        for req in [by_list, by_pin] {
+            let err = svc
+                .cluster_up(Request::new(req))
+                .await
+                .expect_err("a job node cannot be a legacy control plane");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert!(svc.cluster.k0s_state().controllers().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_remove_nodes_refuses_a_node_a_job_lists_but_has_not_roled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        scoped_assigned_cluster(&svc).await;
+        list_in_job_cluster(&svc, "node-b").await;
+
+        let err = svc
+            .cluster_remove_nodes(Request::new(ClusterRemoveNodesRequest {
+                nodes: "node-b".into(),
+                caller: "root".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a job-listed node must not be drained and reset as a legacy member");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("job 7"), "{}", err.message());
+        assert!(svc.cluster.k0s_state().is_member("node-b"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
