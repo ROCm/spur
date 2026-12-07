@@ -3697,9 +3697,12 @@ fn refuse_run_placement(
 
 /// Assignments are handled one after another, so a hung directory lookup would stall every job's
 /// start; past this bound the owner's groups count as unreadable and the job waits.
-const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn group_lookup_within<F>(bound: Duration, lookup: F) -> Result<Vec<String>, String>
+pub(crate) async fn group_lookup_within<F>(
+    bound: Duration,
+    lookup: F,
+) -> Result<Vec<String>, String>
 where
     F: std::future::Future<Output = Result<Vec<String>, String>>,
 {

@@ -1425,7 +1425,7 @@ impl ControllerService {
     /// A cluster job's owner gets root on its nodes. Runs on the node that handles the
     /// write, after `bind_spec_to_identity`, so `spec.user` is the verified caller. It also sets
     /// `submit_grant_unverifiable` from the same single read, never from the client.
-    fn authorize_k8s_cluster_job(
+    async fn authorize_k8s_cluster_job(
         &self,
         spec: &mut spur_core::job::JobSpec,
         identity: Option<&spur_core::auth::Identity>,
@@ -1433,11 +1433,26 @@ impl ControllerService {
         if spec.k8s.is_none() {
             return Ok(());
         }
-        let auth = &self.cluster.config().auth;
+        let config = self.cluster.config();
+        let auth = &config.auth;
         let cache = self.cluster.association_cache();
         let groups = match identity {
             Some(id) if crate::k8s_submit::owner_groups_wanted(auth) => {
-                crate::k8s_submit::lookup_owner_groups(&id.user)
+                let user = id.user.clone();
+                // An NSS lookup can block on the network; keep it off the runtime threads and bound
+                // it as the start path does, so a hung directory cannot stall the submit handler.
+                let lookup = async {
+                    tokio::task::spawn_blocking(move || {
+                        crate::k8s_submit::lookup_owner_groups(&user)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                };
+                crate::scheduler_loop::group_lookup_within(
+                    crate::scheduler_loop::OWNER_GROUP_LOOKUP_TIMEOUT,
+                    lookup,
+                )
+                .await
             }
             _ => Ok(Vec::new()),
         };
@@ -2152,7 +2167,8 @@ impl SlurmController for ControllerService {
 
         let mut core_spec = proto_to_job_spec(spec)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
-        self.authorize_k8s_cluster_job(&mut core_spec, identity.as_ref())?;
+        self.authorize_k8s_cluster_job(&mut core_spec, identity.as_ref())
+            .await?;
 
         // Clamp a non-privileged caller's base priority to the configured ceiling before it reaches
         // the scheduler, so one submission cannot front-run the whole queue. Non-fatal: clamp + warn.
