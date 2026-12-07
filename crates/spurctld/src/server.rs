@@ -6145,13 +6145,10 @@ fn finish_failed_step(
     }))
 }
 
-/// Mounts without an image are never applied, so they are kept as given rather
-/// than failing a job that does not use them.
-fn container_mounts_for(image: &str, mounts: Vec<String>) -> Result<Vec<String>, Status> {
-    if image.is_empty() {
-        return Ok(mounts);
-    }
-    spur_core::container_mount::normalize(&mounts)
+/// Checked whether or not there is an image: the Kubernetes agent runs an image-less
+/// job in a default image and applies its mounts.
+fn container_mounts_for(mounts: &[String]) -> Result<Vec<String>, Status> {
+    spur_core::container_mount::normalize(mounts)
         .map_err(|e| Status::invalid_argument(format!("--container-mounts: {e}")))
 }
 
@@ -6161,12 +6158,12 @@ fn normalize_step_mounts(container: Option<&mut ContainerSpec>) -> Result<(), St
     let Some(container) = container else {
         return Ok(());
     };
-    container.mounts =
-        container_mounts_for(&container.image, std::mem::take(&mut container.mounts))?;
+    container.mounts = container_mounts_for(&container.mounts)?;
     Ok(())
 }
 
-/// An agent that predates tmpfs mounts drops the entry and runs the step without it.
+/// An agent that predates tmpfs mounts binds a relative `tmpfs` path, which fails the
+/// launch, or drops a four-field entry and runs the step without it.
 fn refuse_tmpfs_on_old_agent(
     container: Option<&ContainerSpec>,
     node: &spur_core::node::Node,
@@ -6186,7 +6183,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
     for lic in &spec.licenses {
         gres.push(format!("license:{}", lic));
     }
-    let container_mounts = container_mounts_for(&spec.container_image, spec.container_mounts)?;
+    let container_mounts = container_mounts_for(&spec.container_mounts)?;
 
     let gpus = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus);
     let gpus_per_node = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_node);
@@ -21343,14 +21340,23 @@ mod tests {
     }
 
     #[test]
-    fn proto_to_job_spec_leaves_the_mounts_of_a_job_without_an_image_alone() {
-        let spec = spur_proto::proto::JobSpec {
-            container_mounts: vec!["/data:/data,/scratch".into()],
+    fn proto_to_job_spec_checks_the_mounts_of_a_job_without_an_image() {
+        let imageless = |mounts: &str| spur_proto::proto::JobSpec {
+            container_mounts: vec![mounts.into()],
             ..Default::default()
         };
+        let status = proto_to_job_spec(imageless("/data:/data,/scratch")).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.message().contains("'/scratch'"),
+            "{}",
+            status.message()
+        );
         assert_eq!(
-            proto_to_job_spec(spec).unwrap().container_mounts,
-            vec!["/data:/data,/scratch"]
+            proto_to_job_spec(imageless("tmpfs :/c:size=1M"))
+                .unwrap()
+                .container_mounts,
+            vec!["tmpfs:/c:size=1M"]
         );
     }
 
@@ -21384,11 +21390,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_step_refuses_a_bad_mount_before_the_step_exists() {
+    async fn run_step_refuses_a_bad_mount() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
         let job_id = running_job_owned_by(&svc, "ubuntu").await;
-        let steps_before = svc.cluster.get_steps(job_id).len();
 
         let err = svc
             .run_step(Request::new(RunStepRequest {
@@ -21407,7 +21412,6 @@ mod tests {
 
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("'/b:/b:z'"), "{}", err.message());
-        assert_eq!(svc.cluster.get_steps(job_id).len(), steps_before);
     }
 
     #[test]

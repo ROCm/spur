@@ -291,8 +291,8 @@ pub const CAP_K8S_JOB_CLUSTER: &str = "k8s-job-cluster";
 /// reservation, so the CLI refuses a reservation partition instead.
 pub const CAP_RESERVATION_PARTITION: &str = "reservation-partition";
 
-/// Agent capability: the agent applies `tmpfs:` container mounts. An older agent drops
-/// the entry, so a job that asks for one is kept off it.
+/// Agent capability: the agent applies `tmpfs:` container mounts. An older agent binds a
+/// relative `tmpfs` path and fails, or drops a four-field entry, so such jobs are kept off it.
 pub const CAP_CONTAINER_TMPFS: &str = "container-tmpfs";
 
 /// Node label carrying the operator's Kubernetes namespace.

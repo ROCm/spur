@@ -9,12 +9,11 @@ use spur_core::node::{Node, CAP_CONTAINER_TMPFS};
 
 use crate::script_placement::PlacementRefusal;
 
-/// Keeps a job that mounts a tmpfs off agents that would drop the entry and run
-/// without it; retried once those agents are upgraded.
+/// Keeps a job that mounts a tmpfs off agents that cannot apply it: an older agent
+/// binds a relative `tmpfs` path and fails, or drops a four-field entry and runs
+/// without it. Retried once those agents are upgraded.
 pub fn require_tmpfs_support(spec: &JobSpec, nodes: &[Node]) -> Result<(), PlacementRefusal> {
-    if spec.container_image.as_deref().unwrap_or("").is_empty()
-        || !wants_tmpfs(&spec.container_mounts)
-    {
+    if !wants_tmpfs(&spec.container_mounts) {
         return Ok(());
     }
     let outdated: Vec<&str> = nodes
@@ -80,12 +79,21 @@ mod tests {
     }
 
     #[test]
-    fn mounts_without_an_image_are_never_applied_so_they_never_gate() {
+    fn a_tmpfs_mount_gates_a_job_without_an_image_too() {
         let old = [node("n1", false)];
 
-        assert_eq!(
-            require_tmpfs_support(&spec(None, &["tmpfs:/cache"]), &old),
-            Ok(())
-        );
+        assert!(require_tmpfs_support(&spec(None, &["tmpfs:/cache"]), &old).is_err());
+        assert!(require_tmpfs_support(&spec(Some(""), &["tmpfs:/cache"]), &old).is_err());
+    }
+
+    #[test]
+    fn a_tmpfs_entry_with_spaces_around_its_fields_is_gated() {
+        let old = [node("n1", false)];
+
+        assert!(require_tmpfs_support(
+            &spec(Some("img.sqsh"), &["tmpfs :/cache:size=64M:ro"]),
+            &old
+        )
+        .is_err());
     }
 }
