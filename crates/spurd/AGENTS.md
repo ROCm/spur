@@ -228,8 +228,10 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 - Startup spool cleanup requires an authoritative controller response; absence
   is confirmed only below `next_job_id`. See the orphan cleanup section in
   `docs/knowledge/execution/job-execution.md` for startup ordering and safeguards.
-- Spool and cgroup roots are fixed paths: independent clusters on one host can
-  remove each other's leftovers. Native-host E2E runs need disposable nodes.
+- Spool, container and cgroup roots are host-wide paths: independent clusters on one
+  host can remove each other's leftovers. Only rootfs dirs marked in
+  `spur:automatic` are candidates; orphans move into `spur:trash` under the job
+  lock and are deleted after the agent serves. Native-host E2E runs need disposable nodes.
 - Reading other processes during startup cleanup needs `CAP_SYS_PTRACE`;
   uncertain process inventories retain the batch.
 

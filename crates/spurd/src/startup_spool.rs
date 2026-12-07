@@ -3,7 +3,8 @@
 
 use crate::agent_server::AgentService;
 use crate::spool_fs::{
-    budget_exhausted, directory_names, kept_reason, open_child, open_directory, JobSpool, SpoolRoot,
+    budget_exhausted, directory_names, kept_reason, open_child, open_directory,
+    unescape_mount_path, Bound, JobSpool, SpoolKind, SpoolRoot,
 };
 use nix::fcntl::{openat, OFlag};
 use nix::sys::stat::Mode;
@@ -18,6 +19,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -36,6 +38,7 @@ pub(crate) struct ActivityPaths {
     pub(crate) cgroups_enabled: bool,
     pub(crate) supervisor_uid: u32,
     pub(crate) budget: Duration,
+    pub(crate) container_root: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) worker_gate: Option<Arc<(tokio::sync::Notify, std::sync::Barrier)>>,
 }
@@ -45,6 +48,7 @@ pub(crate) struct CleanupSummary {
     pub(crate) deleted: usize,
     pub(crate) retained: usize,
     pub(crate) errors: usize,
+    pub(crate) pending_rootfs: Vec<PendingRootfs>,
 }
 
 impl CleanupSummary {
@@ -53,8 +57,16 @@ impl CleanupSummary {
             deleted = self.deleted,
             retained = self.retained,
             errors = self.errors,
+            queued_rootfs = self.pending_rootfs.len(),
             "startup job spool cleanup finished"
         );
+    }
+
+    fn absorb(&mut self, batch: CleanupSummary) {
+        self.deleted += batch.deleted;
+        self.retained += batch.retained;
+        self.errors += batch.errors;
+        self.pending_rootfs.extend(batch.pending_rootfs);
     }
 }
 
@@ -64,11 +76,41 @@ struct Candidate {
     path: PathBuf,
 }
 
+/// A container rootfs in the trash, left for background deletion; its job's path is already free.
+pub(crate) struct PendingRootfs(Candidate);
+
+impl PendingRootfs {
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
+}
+
+impl std::fmt::Debug for PendingRootfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let candidate = &self.0;
+        f.debug_struct("PendingRootfs")
+            .field("job_id", &candidate.spool.job_id)
+            .field("path", &candidate.path)
+            .finish()
+    }
+}
+
 pub(crate) async fn run(
     service: &AgentService,
-    roots: Vec<PathBuf>,
+    spool_roots: Vec<PathBuf>,
     paths: ActivityPaths,
 ) -> CleanupSummary {
+    let roots = spool_roots
+        .into_iter()
+        .map(|root| (root, SpoolKind::Spool))
+        .chain(
+            paths
+                .container_root
+                .clone()
+                .map(|root| (root, SpoolKind::Rootfs)),
+        )
+        .collect();
     let mut summary = CleanupSummary::default();
     let deadline = Instant::now() + paths.budget;
     if !paths.cgroups_enabled {
@@ -81,9 +123,14 @@ pub(crate) async fn run(
         summary.log();
         return summary;
     }
-    let discovery = tokio::task::spawn_blocking(move || discover(roots));
+    let discovery = tokio::task::spawn_blocking(move || discover(roots, deadline));
     let candidates = match tokio::time::timeout_at(deadline.into(), discovery).await {
-        Ok(Ok(candidates)) => candidates,
+        Ok(Ok((candidates, leftovers))) => {
+            summary
+                .pending_rootfs
+                .extend(leftovers.into_iter().map(PendingRootfs));
+            candidates
+        }
         Ok(Err(error)) => {
             warn!(%error, "startup spool discovery failed");
             summary.errors += 1;
@@ -138,7 +185,7 @@ pub(crate) async fn run(
             let reported: HashSet<_> = response.jobs.iter().map(|job| job.job_id).collect();
             if batch.iter().any(|id| !reported.contains(id)) {
                 reported_hidden_jobs = true;
-                info!("retaining job spools the controller does not show: private job data hides other users' jobs from this node");
+                info!("retaining directories the controller does not show: private job data hides other users' jobs from this node");
             }
         }
         let mut eligible = Vec::new();
@@ -147,7 +194,7 @@ pub(crate) async fn run(
             let job_candidates = candidates.remove(&job_id).unwrap_or_default();
             if !confirmed.contains(&job_id) {
                 for candidate in &job_candidates {
-                    debug!(job_id, path = %candidate.path.display(), "retained job spool: controller has not confirmed terminality or absence");
+                    debug!(job_id, path = %candidate.path.display(), "retained {}: controller has not confirmed terminality or absence", candidate.spool.kind.label());
                 }
                 unconfirmed += job_candidates.len();
                 continue;
@@ -157,7 +204,7 @@ pub(crate) async fn run(
         if unconfirmed > 0 {
             info!(
                 count = unconfirmed,
-                "retained job spools: controller has not confirmed terminality or absence"
+                "retained directories: controller has not confirmed terminality or absence"
             );
             summary.retained += unconfirmed;
         }
@@ -204,18 +251,17 @@ pub(crate) async fn run(
             continue;
         }
         let in_flight = eligible.len();
-        #[cfg(test)]
-        let gate = paths.worker_gate.clone();
+        let worker_paths = paths.clone();
         // Keep guards in the worker so cancellation cannot release launch exclusion
         // while blocking filesystem operations still run.
         let worker = tokio::task::spawn_blocking(move || {
             let _guards = guards;
             #[cfg(test)]
-            if let Some(gate) = &gate {
+            if let Some(gate) = &worker_paths.worker_gate {
                 gate.0.notify_one();
                 gate.1.wait();
             }
-            clean_inactive(eligible, &inventory, deadline)
+            clean_inactive(eligible, &worker_paths, &inventory, deadline)
         });
         // A worker stuck in the kernel keeps its guards; its own deadline checks stop late deletions.
         let Ok(worker) = tokio::time::timeout_at(deadline.into(), worker).await else {
@@ -228,11 +274,7 @@ pub(crate) async fn run(
             break;
         };
         match worker {
-            Ok(batch_summary) => {
-                summary.deleted += batch_summary.deleted;
-                summary.retained += batch_summary.retained;
-                summary.errors += batch_summary.errors;
-            }
+            Ok(batch_summary) => summary.absorb(batch_summary),
             Err(error) => {
                 summary.retained += in_flight;
                 summary.errors += 1;
@@ -298,10 +340,10 @@ fn retain_remaining(
 ) {
     let count = candidates.values().map(Vec::len).sum::<usize>();
     for candidate in candidates.values().flatten() {
-        debug!(job_id = candidate.spool.job_id, path = %candidate.path.display(), reason, "retained job spool");
+        debug!(job_id = candidate.spool.job_id, path = %candidate.path.display(), reason, "retained {}", candidate.spool.kind.label());
     }
     if count > 0 {
-        warn!(count, reason, "retained remaining job spools");
+        warn!(count, reason, "retained remaining directories");
     }
     summary.retained += count;
 }
@@ -332,10 +374,14 @@ pub(crate) fn controller_confirmed(response: &GetJobsResponse, batch: &[u32]) ->
         .collect()
 }
 
-fn discover(paths: Vec<PathBuf>) -> Vec<Candidate> {
+fn discover(
+    paths: Vec<(PathBuf, SpoolKind)>,
+    deadline: Instant,
+) -> (Vec<Candidate>, Vec<Candidate>) {
     let mut candidates = Vec::new();
+    let mut leftovers = Vec::new();
     let mut roots = HashSet::new();
-    for path in paths {
+    for (path, kind) in paths {
         let root = match SpoolRoot::open(path.clone()) {
             Ok(root) => Arc::new(root),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -345,11 +391,11 @@ fn discover(paths: Vec<PathBuf>) -> Vec<Candidate> {
             }
         };
         let spools = match root.identity() {
-            Ok(identity) if !roots.insert(identity) => continue,
-            Ok(_) => root.candidates(),
+            Ok(identity) if !roots.insert((identity, kind)) => continue,
+            Ok(_) => root.candidates(kind),
             Err(error) => Err(error),
         };
-        let spools = match spools {
+        let spools = match spools.map(|spools| automatic_only(&root, kind, spools, deadline)) {
             Ok(spools) => spools,
             Err(error) => {
                 warn!(root = %path.display(), %error, "skipped unreadable spool inventory");
@@ -357,58 +403,278 @@ fn discover(paths: Vec<PathBuf>) -> Vec<Candidate> {
             }
         };
         candidates.extend(spools.into_iter().map(|spool| Candidate {
-            path: root.job_path(spool.job_id),
+            path: root.entry_path(&spool),
             root: root.clone(),
             spool,
         }));
+        if kind == SpoolKind::Rootfs {
+            leftovers.extend(trash_leftovers(&root));
+        }
     }
-    candidates
+    (candidates, leftovers)
+}
+
+fn automatic_only(
+    root: &SpoolRoot,
+    kind: SpoolKind,
+    spools: Vec<JobSpool>,
+    deadline: Instant,
+) -> Vec<JobSpool> {
+    if kind != SpoolKind::Rootfs {
+        return spools;
+    }
+    // Past the deadline the agent may be serving; a launch marks before it creates the dir.
+    let prune = if Instant::now() < deadline {
+        root.prune_automatic_markers()
+    } else {
+        Ok(0)
+    };
+    match prune {
+        Ok(0) => {}
+        Ok(pruned) => {
+            debug!(root = %root.path.display(), pruned, "removed markers of vanished container rootfs")
+        }
+        Err(error) => {
+            warn!(root = %root.path.display(), %error, "could not prune automatic rootfs markers")
+        }
+    }
+    spools
+        .into_iter()
+        .filter(|spool| match root.is_automatic_rootfs(spool) {
+            Ok(true) => true,
+            Ok(false) => {
+                info!(path = %root.entry_path(spool).display(), "retained container rootfs: no spur:automatic record");
+                false
+            }
+            Err(error) => {
+                warn!(path = %root.entry_path(spool).display(), %error, "retained container rootfs: its spur:automatic record is unreadable");
+                false
+            }
+        })
+        .collect()
+}
+
+/// Everything waiting in the container trash, for background deletion.
+pub(crate) fn trash_contents(container_root: &Path) -> Vec<PendingRootfs> {
+    let root = match SpoolRoot::open(container_root.to_owned()) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            warn!(root = %container_root.display(), %error, "skipped unsafe or unreadable container root");
+            return Vec::new();
+        }
+    };
+    trash_leftovers(&root)
+        .into_iter()
+        .map(PendingRootfs)
+        .collect()
+}
+
+fn trash_leftovers(root: &SpoolRoot) -> Vec<Candidate> {
+    let (trash, spools) = match root.trash_leftovers() {
+        Ok(Some(found)) => found,
+        Ok(None) => return Vec::new(),
+        Err(error) => {
+            warn!(root = %root.path.display(), %error, "skipped unsafe or unreadable container trash");
+            return Vec::new();
+        }
+    };
+    let trash = Arc::new(trash);
+    spools
+        .into_iter()
+        .map(|spool| Candidate {
+            path: trash.entry_path(&spool),
+            root: trash.clone(),
+            spool,
+        })
+        .collect()
 }
 
 fn clean_inactive(
     candidates: Vec<Candidate>,
+    paths: &ActivityPaths,
     inventory: &Inventory,
     deadline: Instant,
 ) -> CleanupSummary {
     let mut summary = CleanupSummary::default();
+    let bound = Bound::until(deadline);
     for candidate in candidates {
         let job_id = candidate.spool.job_id;
         let path = &candidate.path;
+        let kind = candidate.spool.kind.label();
         let held = if inventory.protected.contains(&job_id) {
             Ok(true)
         } else {
-            candidate
-                .root
-                .holds_any(&candidate.spool, &inventory.held, Some(deadline))
+            match candidate.spool.kind {
+                SpoolKind::Spool => {
+                    candidate
+                        .root
+                        .holds_any(&candidate.spool, &inventory.held, &bound)
+                }
+                // A rootfs is held through its root inode; walking a full image tree is too slow.
+                SpoolKind::Rootfs => Ok(candidate
+                    .spool
+                    .identities()
+                    .any(|identity| inventory.held.contains(&identity))),
+            }
         };
         let result = match held {
             Ok(true) => {
-                info!(job_id, path = %path.display(), "retained job spool: runtime session, cgroup or process still holds it");
+                info!(job_id, path = %path.display(), "retained {kind}: runtime session, cgroup or process still holds it");
                 summary.retained += 1;
                 continue;
             }
             Ok(false) if Instant::now() >= deadline => Err(budget_exhausted()),
-            Ok(false) => candidate.root.delete(&candidate.spool, Some(deadline)),
+            Ok(false) if candidate.spool.kind == SpoolKind::Rootfs => {
+                trash_rootfs(&candidate, paths, &inventory.held, &mut summary);
+                continue;
+            }
+            Ok(false) => candidate.root.delete(&candidate.spool, &bound),
             Err(error) => Err(error),
         };
         match result {
             Ok(()) => {
                 summary.deleted += 1;
-                info!(job_id, path = %path.display(), "deleted orphan job spool");
+                info!(job_id, path = %path.display(), "deleted orphan {kind}");
             }
-            Err(error) => match kept_reason(&error) {
-                Some(reason) => {
-                    summary.retained += 1;
-                    warn!(job_id, path = %path.display(), "kept job spool: {reason}");
-                }
-                None => {
-                    summary.errors += 1;
-                    warn!(job_id, path = %path.display(), %error, "failed to delete orphan job spool; will reconsider on next startup");
-                }
-            },
+            Err(error) => record_failure(&candidate, &error, &mut summary),
         }
     }
     summary
+}
+
+fn record_failure(candidate: &Candidate, error: &io::Error, summary: &mut CleanupSummary) {
+    let (job_id, path) = (candidate.spool.job_id, &candidate.path);
+    let kind = candidate.spool.kind.label();
+    match kept_reason(error) {
+        Some(reason) => {
+            summary.retained += 1;
+            warn!(job_id, path = %path.display(), "kept {kind}: {reason}");
+        }
+        None => {
+            summary.errors += 1;
+            warn!(job_id, path = %path.display(), %error, "failed to delete orphan {kind}; will reconsider on next startup");
+        }
+    }
+}
+
+/// Unmounts an idle orphan rootfs and moves it to the trash for background deletion.
+fn trash_rootfs(
+    candidate: &Candidate,
+    paths: &ActivityPaths,
+    held: &HashSet<(u64, u64)>,
+    summary: &mut CleanupSummary,
+) {
+    let (job_id, path) = (candidate.spool.job_id, &candidate.path);
+    // Checked before unmounting, so an unusable trash leaves the rootfs as it was.
+    let trash = match candidate.root.trash() {
+        Ok(trash) => Arc::new(trash),
+        Err(error) => {
+            warn!(job_id, path = %path.display(), %error, "kept container rootfs: the trash is unusable");
+            summary.errors += 1;
+            return;
+        }
+    };
+    let mountinfo = paths.proc_root.join("self/mountinfo");
+    let (detached, spool) = match unmount_rootfs(candidate, held, &mountinfo) {
+        Ok(unmounted) => unmounted,
+        Err(error) => return record_failure(candidate, &error, summary),
+    };
+    let Some(spool) = spool else {
+        info!(job_id, path = %path.display(), detached, "retained container rootfs: a process holds the directory under its mount");
+        summary.retained += 1;
+        return;
+    };
+    match move_to_trash(&candidate.root, &spool, trash) {
+        Ok(trashed) => {
+            crate::container::unmark_automatic(&candidate.root.path, candidate.spool.name());
+            info!(job_id, path = %path.display(), detached, trash = %trashed.path.display(), "queued orphan container rootfs for background deletion");
+            summary.pending_rootfs.push(PendingRootfs(trashed));
+        }
+        Err(error) => {
+            warn!(job_id, path = %path.display(), detached, %error, "kept container rootfs: could not move it to the trash");
+            match kept_reason(&error) {
+                Some(_) => summary.retained += 1,
+                None => summary.errors += 1,
+            }
+        }
+    }
+}
+
+// Freeing the job's path here, under its lock, keeps a relaunch from reusing the old tree.
+fn move_to_trash(
+    root: &SpoolRoot,
+    spool: &JobSpool,
+    trash: Arc<SpoolRoot>,
+) -> io::Result<Candidate> {
+    let spool = root.move_to(spool, &trash)?;
+    Ok(Candidate {
+        path: trash.entry_path(&spool),
+        root: trash,
+        spool,
+    })
+}
+
+/// Unmounts a confirmed orphan rootfs and reopens it; `None` when a process holds the uncovered directory.
+fn unmount_rootfs(
+    candidate: &Candidate,
+    held: &HashSet<(u64, u64)>,
+    mountinfo: &Path,
+) -> io::Result<(usize, Option<JobSpool>)> {
+    let unmounted = candidate
+        .root
+        .unmount_beneath(&candidate.spool, mountinfo)?;
+    let spool = candidate.root.reopen(&candidate.spool, unmounted)?;
+    // The directory a mount hid is not among the identities discovered for the entry.
+    if spool.identities().any(|id| held.contains(&id)) {
+        return Ok((unmounted.count, None));
+    }
+    Ok((unmounted.count, Some(spool)))
+}
+
+/// Deletes the container rootfs trees in the trash after the agent serves; no job lock is needed.
+pub(crate) async fn delete_pending_rootfs(pending: Vec<PendingRootfs>, stop: Arc<AtomicBool>) {
+    let (mut deleted, mut kept, mut failed) = (0, 0, 0);
+    for PendingRootfs(candidate) in pending {
+        if stop.load(Ordering::Relaxed) {
+            kept += 1;
+            continue;
+        }
+        let job_id = candidate.spool.job_id;
+        let path = candidate.path.clone();
+        info!(job_id, path = %path.display(), "deleting orphan container rootfs");
+        let bound = Bound::until_stopped(stop.clone());
+        let result =
+            tokio::task::spawn_blocking(move || candidate.root.delete(&candidate.spool, &bound))
+                .await;
+        match result {
+            Ok(Ok(())) => {
+                deleted += 1;
+                info!(job_id, path = %path.display(), "deleted orphan container rootfs");
+            }
+            Ok(Err(error)) => match kept_reason(&error) {
+                Some(reason) => {
+                    kept += 1;
+                    warn!(job_id, path = %path.display(), "kept container rootfs: {reason}");
+                }
+                None => {
+                    failed += 1;
+                    warn!(job_id, path = %path.display(), %error, "failed to delete orphan container rootfs; will reconsider on next startup");
+                }
+            },
+            Err(error) => {
+                failed += 1;
+                warn!(job_id, %error, "container rootfs deletion task failed");
+            }
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        info!("stopped container rootfs deletion; the next start finishes the trash");
+    }
+    info!(
+        deleted,
+        kept, failed, "background container rootfs cleanup finished"
+    );
 }
 
 struct Inventory {
@@ -544,7 +810,7 @@ fn inspect_processes(
     let own_root = TaskRoot::open_path(Path::new("/"))?;
     let devices: HashSet<u64> = candidates
         .iter()
-        .map(|candidate| candidate.spool.device())
+        .flat_map(|candidate| candidate.spool.identities().map(|(device, _)| device))
         .collect();
     let host = MountTable::read(&paths.proc_root.join("self/mountinfo"))?;
     let mut namespaces = HashMap::<(PathBuf, RootIdentity), MountView>::new();
@@ -947,14 +1213,6 @@ impl MountTable {
     }
 }
 
-fn unescape_mount_path(point: &str) -> String {
-    point
-        .replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
-}
-
 /// Real and effective uid from `/proc/<pid>/status`; unlike the directory owner, a process cannot fake these.
 fn process_uids(path: &Path) -> io::Result<(u32, u32)> {
     let status = fs::read_to_string(path.join("status"))?;
@@ -1172,5 +1430,108 @@ mod tests {
         assert_eq!(MountTable::read(&path).unwrap().mounts.len(), 1);
         fs::write(&path, format!("{good}\n36 35 98:0 /mnt1\n")).unwrap();
         assert!(MountTable::read(&path).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires unshare with user and mount namespaces"]
+    async fn orphan_rootfs_mounts_are_unmounted_before_deletion_and_kept_if_one_stays() {
+        const CHILD: &str = "SPUR_ROOTFS_MOUNT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!(
+                "{module}::orphan_rootfs_mounts_are_unmounted_before_deletion_and_kept_if_one_stays"
+            );
+            let output = std::process::Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "--propagation",
+                    "private",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--ignored", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "{output:?}"
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let containers = directory.path().join("containers");
+        fs::create_dir(&containers).unwrap();
+        fs::set_permissions(&containers, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut layers = Vec::new();
+        for name in ["job_1", "job_2"] {
+            let base = containers.join(name);
+            for layer in ["lower", "upper", "merged"] {
+                fs::create_dir_all(base.join(layer)).unwrap();
+                nix::mount::mount(
+                    Some("tmpfs"),
+                    &base.join(layer),
+                    Some("tmpfs"),
+                    nix::mount::MsFlags::empty(),
+                    None::<&str>,
+                )
+                .unwrap();
+                fs::write(base.join(layer).join("data"), layer).unwrap();
+            }
+            crate::spool_fs::mark_automatic_rootfs(&containers, std::ffi::OsStr::new(name))
+                .unwrap();
+            layers.push(base);
+        }
+        let mounted_base = containers.join("job_3");
+        crate::spool_fs::mark_automatic_rootfs(&containers, std::ffi::OsStr::new("job_3")).unwrap();
+        fs::create_dir_all(mounted_base.join("underneath")).unwrap();
+        nix::mount::mount(
+            Some("tmpfs"),
+            &mounted_base,
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap();
+        fs::write(mounted_base.join("on-the-mount"), "layer").unwrap();
+        let _busy = fs::File::open(layers[1].join("upper/data")).unwrap();
+        let paths = ActivityPaths {
+            proc_root: "/proc".into(),
+            cgroup_root: PathBuf::new(),
+            runtime_root: PathBuf::new(),
+            cgroups_enabled: true,
+            supervisor_uid: nix::unistd::geteuid().as_raw(),
+            budget: STARTUP_CLEANUP_BUDGET,
+            container_root: Some(containers.clone()),
+            worker_gate: None,
+        };
+        let (candidates, leftovers) = discover(
+            vec![(containers.clone(), SpoolKind::Rootfs)],
+            Instant::now() + STARTUP_CLEANUP_BUDGET,
+        );
+        assert_eq!((candidates.len(), leftovers.len()), (3, 0));
+        // Mount teardown needs the kernel table; unrelated host processes are not fixtures.
+        let inventory = Inventory {
+            protected: HashSet::new(),
+            held: HashSet::new(),
+        };
+        let deadline = Instant::now() + STARTUP_CLEANUP_BUDGET;
+        let summary = clean_inactive(candidates, &paths, &inventory, deadline);
+        assert_eq!(summary.pending_rootfs.len(), 2);
+        assert_eq!(summary.retained, 1);
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        assert!(!mounts.contains(layers[0].to_str().unwrap()));
+        assert!(mounts.contains(layers[1].join("upper").to_str().unwrap()));
+        delete_pending_rootfs(summary.pending_rootfs, Arc::new(AtomicBool::new(false))).await;
+        assert!(!layers[0].exists());
+        assert!(
+            !mounted_base.exists(),
+            "a base that was itself a mount point is removed too"
+        );
+        assert!(layers[1].join("upper/data").is_file());
     }
 }

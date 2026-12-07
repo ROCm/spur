@@ -413,14 +413,15 @@ Follow this order for any cluster upgrade:
 2. **Upgrade controllers before agents.** Both playbooks do this automatically, one
    controller at a time to preserve quorum. A controller older than the agent
    never reports authoritative job state, so agents remove no leftover job
-   spools until every controller is upgraded (see :doc:`native-host`).
-   Completion and startup cleanup now refuse a spool root that is not owned by
-   the ``spurd`` user or is writable by group or others, and job spools then
-   pile up. Before upgrading, check ``/var/spool/spur`` (and ``/tmp/spur`` for
-   non-root agents) and make it owned by the user ``spurd`` runs as and not
-   writable by others, for example
+   spools or container rootfs until every controller is upgraded (see
+   :doc:`native-host`). Completion and startup cleanup now refuse a spool root
+   that is not owned by the ``spurd`` user or is writable by group or others,
+   and job spools then pile up. Before upgrading, check ``/var/spool/spur`` (and
+   ``/tmp/spur`` for non-root agents) and make it owned by the user ``spurd``
+   runs as and not writable by others, for example
    ``chown root /var/spool/spur && chmod 755 /var/spool/spur`` for a root
-   agent.
+   agent. Container leftovers are covered in
+   :ref:`container-rootfs-upgrade-notes`.
 3. **Drain agents before swapping binaries.** The rolling playbook drains automatically; a
    running job blocks the swap unless you force it. The exception is
    ``spur_in_place_upgrade=true``, which deliberately never drains and relies on
@@ -481,6 +482,25 @@ Behavior Changes Between Releases
 
 Some releases change how an existing ``spur.conf`` behaves without that file being
 edited. Review these before rolling binaries out.
+
+.. _container-rootfs-upgrade-notes:
+
+Container names and leftover container root filesystems
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- ``--container-name`` no longer accepts ``job_<id>`` or ``step_<id>_<step>``.
+  An existing named container with such a name stays on disk and ``spur image
+  export`` still works on it, but it can no longer be launched by name; rename
+  its directory under the container directory and launch with the new name.
+- Startup cleanup removes only unnamed root filesystems that the new ``spurd``
+  recorded in ``spur:automatic``. Directories left by a crash before the upgrade
+  are kept. Nothing on disk tells an old unnamed ``job_<id>`` from an old named
+  container of that name, so check with the job's owner first. To reclaim one,
+  confirm its job has ended (after an in-place upgrade a surviving
+  ``spurstepd`` may still use it), stop ``spurd``, unmount every mount at or
+  below it (``findmnt -rn -o TARGET | grep '^<dir>'``, deepest first), then
+  remove it with ``rm -rf --one-file-system <dir>``. The container directory
+  is described in :doc:`native-host`.
 
 .. _gpu-cores-upgrade-notes:
 

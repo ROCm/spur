@@ -421,17 +421,46 @@ descriptors per level, deletion one); deletion is depth-first, so a deeper tree
 may be partly removed before it is kept. A directory that keeps refilling is
 kept. Completion cleanup has its own 60-second budget. Traversal uses `openat2`
 where available and otherwise combines `openat` with no-follow opens and
-descriptor mount IDs. Deletion follows
-neither symlinks nor mount points and shares the per-job launch/teardown lock.
+descriptor mount IDs. Deletion follows neither symlinks nor mount points and
+shares the per-job launch/teardown lock, except for container rootfs trees
+already moved into the trash.
 One spool that cannot be walked or deleted does not hold back the others.
 
 Logs record deletions, retention reasons, errors and the final count. A failed
-or partial deletion is reconsidered on the next startup without a persistent
-retry queue.
+or partial deletion is reconsidered on the next startup; the container trash is
+the only persistent queue, deleted without asking the controller again.
 
-This pass covers job spools. It does not clean container root filesystems, roll
-back failed launches or run epilogs. Deleting a spool does not establish epilog
-completion or change node-drain policy.
+Unnamed container rootfs dirs (`job_<id>`, `step_<id>_<step>`, step ids from
+0; `--container-name` refuses these forms) under `container::container_dir()`
+are candidates too, but only with a marker file in the daemon-private
+`spur:automatic` dir that `setup_rootfs` writes before populating the rootfs
+(legacy and named dirs have none). Markers go with the rootfs on teardown and
+startup prunes markers whose dir is gone. Candidates are keyed by the same job
+id and gated the same way; `/proc/<pid>/root` joins the inventory, and a rootfs
+counts as held when its base or overlay `merged` root inode is held (no full
+walk). Holders are classified with the same pinned per-namespace inventory as
+spools, so a pivoted container's root counts. A mount in the host
+or any scanned namespace whose source is the rootfs or a subtree of it (same
+device, `root` field under the rootfs path) keeps it. Mounts at or beneath the
+base are unmounted deepest-first without `MNT_DETACH`, for up to four rounds;
+any that remain keep it. The entry is then reopened: its identity may change
+only when a mount on the entry itself was removed, and the uncovered directory
+is checked against held inodes. Still in the startup worker, under the job's
+lifecycle lock, the entry is renamed (`RENAME_NOREPLACE`, a wall-clock suffix)
+into `spur:trash` in the container dir (opened beneath the root, owner-only:
+spool-root checks plus no group/other access), so a relaunch never finds the
+old tree at its path; a rename that fails, or whose moved entry no longer
+matches, keeps it in place for the next start (unless moving it back fails too,
+which is logged and leaves it in the trash). The trash is emptied after the
+agent serves, one entry at a time, without the lock, with no time budget and a
+stop flag set when the agent exits by any path. Entries left by an
+interrupted run are found by discovery and deleted without asking the
+controller.
+Binds are matched only on the container dir's filesystem, so a bind of an
+overlay layer's subtree is not detected.
+
+This pass does not roll back failed launches or run epilogs. Deleting a spool
+does not establish epilog completion or change node-drain policy.
 
 ### Cleanup retirement safeguards
 

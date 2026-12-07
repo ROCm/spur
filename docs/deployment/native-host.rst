@@ -163,8 +163,8 @@ The two daemons are configured with command-line flags. The most common are belo
    in use. ``[devices]`` inventory is also re-discovered periodically after
    startup; see :doc:`../admin-guide/configuration`.
 
-Orphan job spool cleanup
-^^^^^^^^^^^^^^^^^^^^^^^^
+Orphan job spool and container rootfs cleanup
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Each job keeps its script and step output in ``/var/spool/spur/job<id>``. A
 ``spurd`` not running as root falls back to ``/tmp/spur/job<id>``
@@ -212,23 +212,67 @@ are removed once, each time ``spurd`` starts, before it accepts work:
 * With ``[auth] plugin = "spur"`` and ``private_data`` including ``jobs``,
   ``spurd`` calls the controller as its own user (``root`` on a standard
   install), which sees only its own jobs unless it is an Operator or
-  Administrator. Other users' directories are then kept and ``retaining job
-  spools the controller does not show`` is logged. Give that user the Operator role (for example through ``operator_groups``)
+  Administrator. Other users' directories are then kept and ``retaining
+  directories the controller does not show`` is logged. Give that user the
+  Operator role (for example through ``operator_groups``)
   to let cleanup proceed; ``allow_uid_zero_administrator = true`` also works but
   makes root on every node a cluster Administrator.
-* Run one ``spurd`` per host. The spool and cgroup roots are fixed, so a second
-  agent from another cluster on the same host could remove the first agent's
-  leftover directories.
+* Run one ``spurd`` per host. The spool, container and cgroup roots are shared
+  by every agent on the host (``SPUR_CONTAINER_DIR`` only moves the container root),
+  so a second agent from another cluster on the same host could remove the
+  first agent's leftover directories.
 
-Log messages, at info or warn level unless noted:
+The same pass handles leftover container root filesystems in the container
+directory: ``$SPUR_CONTAINER_DIR`` if set for ``spurd``, else
+``/var/spool/spur/containers`` if writable, else ``$HOME/.spur/containers``.
+The spool-root rule applies to it too: it must be owned by the ``spurd`` user
+and not writable by group or others.
 
-* ``retained job spools: controller has not confirmed terminality or absence``
+* Only unnamed rootfs directories that this version of ``spurd`` created are
+  considered: ``job_<id>`` for a job and ``step_<id>_<step>`` for a step, each
+  recorded by an empty file in ``spur:automatic`` inside the container
+  directory. ``spurd`` creates that directory owned by itself with mode
+  ``0700``; if it has another owner or mode, launches still work but their
+  root filesystems are not recorded (``could not mark automatic rootfs`` is
+  logged) and startup keeps them. Named containers and
+  directories left by an older version carry no record and are never touched
+  at startup. ``--container-name`` rejects the unnamed forms.
+* The controller confirmation and the job checks above apply. A process whose
+  working directory or root directory is the rootfs, or whose working
+  directory or open file is under its host path, keeps it; this covers a
+  container running in it. A bind mount of
+  the rootfs directory or anything under it on the same filesystem, in the
+  agent's or a running process's mount namespace, keeps it. A bind of something
+  inside an overlay or tmpfs layer is not detected.
+* Every mount at or beneath the rootfs (overlay ``lower``, ``upper`` and
+  ``merged``, or a mount on the directory itself) is unmounted first, without a
+  lazy detach. If one stays mounted the directory is kept, possibly with other
+  layers already unmounted, and ``kept container rootfs: a mount beneath it
+  could not be unmounted`` is logged; the next start tries again.
+* The pass then moves the directory, still under its job's lock, into
+  ``spur:trash`` inside the container directory, so its job's path is free
+  before the agent accepts work. The trash must be owned by the ``spurd`` user
+  and accessible only to it; ``spurd`` creates it that way. If the move fails
+  the directory, now unmounted, is normally kept for the next start; if even
+  moving it back fails it stays in the trash and is deleted later.
+* The trash is emptied in the background after ``spurd`` starts serving, one
+  directory at a time, with no time limit, so a large image does not delay
+  startup; until then it holds the disk space. Stopping ``spurd`` halts the
+  deletion, and every start deletes whatever is left in the trash without
+  asking the controller, even when the pass itself is skipped. A trash entry
+  that holds a mount, a symlinked entry, or a tree deeper than 256 levels logs
+  ``kept container rootfs: <reason>`` on each start and must be removed by hand.
+
+Log messages, at info or warn level unless noted (``<kind>`` is ``job spool``
+or ``container rootfs``):
+
+* ``retained directories: controller has not confirmed terminality or absence``
   and ``retained directories: activity inventory uncertain``, with a count per
   batch of 128 job ids.
 * ``retained directories: local lifecycle is busy`` and ``retained locally owned
-  directories`` for work the agent still tracks; ``retained job spool: runtime
+  directories`` for work the agent still tracks; ``retained <kind>: runtime
   session, cgroup or process still holds it`` for an active holder.
-* ``retained remaining job spools`` and ``stopped startup spool cleanup at its
+* ``retained remaining directories`` and ``stopped startup spool cleanup at its
   time budget`` when the 60 seconds run out; ``startup spool cleanup worker
   exceeded its time budget`` with the number of undecided directories.
 * ``stopped startup spool queries: the controller does not support
@@ -240,8 +284,22 @@ Log messages, at info or warn level unless noted:
 * ``deleted orphan job spool``, ``kept job spool: <reason>`` and ``failed to
   delete orphan job spool; will reconsider on next startup`` per directory.
   Each retained path is also logged at debug level.
-* ``startup job spool cleanup finished deleted=<n> retained=<n> errors=<n>``
-  ends the pass.
+* ``retained container rootfs: no spur:automatic record`` for a named or older
+  directory, and ``... its spur:automatic record is unreadable`` when the record
+  cannot be checked; ``could not prune automatic rootfs markers``,
+  ``failed to remove automatic rootfs marker`` and ``skipped unsafe or
+  unreadable container trash`` for problems with those directories.
+* ``queued orphan container rootfs for background deletion`` when a rootfs moves
+  to the trash; ``kept container rootfs: <reason>`` when it cannot, and
+  ``retained container rootfs: a process holds the directory under its mount``
+  when a holder appears after its mounts are removed. The background run logs
+  ``deleted orphan container rootfs`` or ``failed to delete orphan container
+  rootfs; will reconsider on next startup`` per entry, ``stopped container rootfs
+  deletion; the next start finishes the trash`` when ``spurd`` stops, and
+  ``background container rootfs cleanup finished deleted=<n> kept=<n>
+  failed=<n>``.
+* ``startup job spool cleanup finished deleted=<n> retained=<n> errors=<n>
+  queued_rootfs=<n>`` ends the pass.
 
 Quick Start: Two-Node Cluster
 -----------------------------

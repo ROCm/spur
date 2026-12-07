@@ -4407,6 +4407,8 @@ fn build_container_launch(
         req.auth_socket,
     )
     .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    crate::container::validate_container_name(cfg.name.as_deref())
+        .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
     let image_path =
         crate::container::resolve_image(&req.image, req.resolve_user.as_deref(), Some(req.uid))
@@ -5079,6 +5081,50 @@ async fn run_containerized_step(
     }
 }
 
+/// Background deletion of orphan container rootfs dirs, started after the agent serves.
+pub struct RootfsCleanup {
+    container_root: Option<std::path::PathBuf>,
+}
+
+impl RootfsCleanup {
+    /// Starts the deletions; dropping the returned handle stops them, mid-walk included.
+    pub fn spawn(self) -> RootfsCleanupHandle {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task_stop = stop.clone();
+        // The trash itself is the queue, so trees moved by an overrun or skipped pass are still found.
+        let task = tokio::spawn(async move {
+            let Some(root) = self.container_root else {
+                return;
+            };
+            let pending =
+                tokio::task::spawn_blocking(move || crate::startup_spool::trash_contents(&root))
+                    .await
+                    .unwrap_or_default();
+            crate::startup_spool::delete_pending_rootfs(pending, task_stop).await;
+        });
+        #[cfg(not(test))]
+        drop(task);
+        RootfsCleanupHandle {
+            stop,
+            #[cfg(test)]
+            task,
+        }
+    }
+}
+
+/// Keeps the background deletion bounded by the agent's lifetime, however `main` exits.
+pub struct RootfsCleanupHandle {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RootfsCleanupHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct AgentService {
     pub reporter: Arc<NodeReporter>,
     /// In-memory only: starts empty on every spurd start/restart, regardless
@@ -5662,7 +5708,9 @@ impl AgentService {
         BatchWorkload::Gated
     }
 
-    pub async fn cleanup_startup_job_spools(&self) {
+    /// Runs the startup pass; container rootfs dirs left in the trash are deleted by [`RootfsCleanup::spawn`].
+    pub async fn cleanup_startup_job_spools(&self) -> RootfsCleanup {
+        let container_root = crate::container::container_dir();
         self.cleanup_startup_job_spools_with_inventory(crate::startup_spool::ActivityPaths {
             proc_root: "/proc".into(),
             cgroup_root: executor::CGROUP_ROOT.into(),
@@ -5672,10 +5720,14 @@ impl AgentService {
             cgroups_enabled: self.cgroup.enabled,
             supervisor_uid: nix::unistd::geteuid().as_raw(),
             budget: crate::startup_spool::STARTUP_CLEANUP_BUDGET,
+            container_root: Some(container_root.clone()),
             #[cfg(test)]
             worker_gate: None,
         })
         .await;
+        RootfsCleanup {
+            container_root: Some(container_root),
+        }
     }
 
     pub(crate) async fn cleanup_startup_job_spools_with_inventory(
@@ -8117,6 +8169,8 @@ impl SlurmAgent for AgentService {
                 spec.container_auth_socket,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            crate::container::validate_container_name(cfg.name.as_deref())
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
             let image_path = crate::container::resolve_image(
                 &spec.container_image,
@@ -10660,6 +10714,8 @@ impl SlurmAgent for AgentService {
                 c.auth_socket,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            crate::container::validate_container_name(container_cfg.name.as_deref())
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
             let image_path = crate::container::resolve_image(&c.image, None, Some(step_uid))
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;

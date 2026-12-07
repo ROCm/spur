@@ -277,6 +277,31 @@ def test_startup_deletion_does_not_follow_symlinks_or_noncanonical_names(host):
         assert host.exists(f"{SPOOL}/{name}"), name
 
 
+def test_startup_moves_orphan_container_rootfs_to_trash_and_keeps_pending(host):
+    markers = f"{CONTAINERS}/spur:automatic"
+    host.root(f"mkdir -p {CONTAINERS} && chmod 755 {CONTAINERS}")
+    host.root(f"mkdir -p {shlex.quote(markers)} && chmod 700 {shlex.quote(markers)}")
+    pending = host.submit_held()
+    legacy = ABSENT + 1
+    rootfs = {}
+    for job_id in (ABSENT, pending, legacy):
+        path = f"{CONTAINERS}/job_{job_id}"
+        host.root(f"{scrub(path)}; mkdir -p {path}/usr && echo 'image {job_id}' > {path}/usr/sentinel")
+        host.cleanup_later(f"rm -rf --one-file-system {path}")
+        if job_id != legacy:
+            host.root(f"touch {shlex.quote(markers)}/job_{job_id}")
+        rootfs[job_id] = path
+    log = host.restart()
+    assert f"queued orphan container rootfs for background deletion job_id={ABSENT}" in log, log
+    assert not host.exists(rootfs[ABSENT]), log
+    assert host.read(f"{rootfs[pending]}/usr/sentinel") == f"image {pending}\n"
+    assert host.read(f"{rootfs[legacy]}/usr/sentinel") == f"image {legacy}\n", log
+    assert "retained container rootfs: no spur:automatic record" in log, log
+    trash = f"{CONTAINERS}/spur:trash"
+    wait_until(lambda: host.root(f"ls -A {shlex.quote(trash)}").strip() == "", 60, 1, "container trash emptied")
+    assert host.root(f"stat -c %a {shlex.quote(trash)}").strip() == "700"
+
+
 def test_deletion_error_is_retried_only_after_restart(host):
     orphan = host.plant(ABSENT)
     host.cleanup_later(f"chattr -i {orphan}/sentinel")
