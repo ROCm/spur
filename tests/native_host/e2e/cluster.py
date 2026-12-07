@@ -961,8 +961,8 @@ class SpurCluster:
 
     # --- Kubernetes cluster jobs (sbatch --k8s) ---
     #
-    # A cluster job's owner gets root on its nodes, and with no verified identities
-    # (the harness runs auth=none) only root may own one, so these submit as root.
+    # A cluster job's owner gets root on its nodes, so a verified owner is required. The harness
+    # has no identity provider, so the cluster-job fixtures run with auth disabled and submit as root.
 
     def cli_as_user_with_exit(
         self, run_as: str | None, args: list[str], *, close_stdin: bool = False,
