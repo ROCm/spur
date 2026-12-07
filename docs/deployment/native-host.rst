@@ -224,23 +224,35 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   mount point, or a tree deeper than 256 levels is logged with ``kept job
   spool: <reason>`` for manual removal; a deep tree may be partly removed.
 * With ``[auth] plugin = "spur"`` and ``private_data`` including ``jobs``,
-  ``spurd`` calls the controller as ``root``, which sees only root's own jobs
-  unless it is an Operator or Administrator. Other users' directories are then
-  kept. Give root the Operator role (for example through ``operator_groups``)
+  ``spurd`` calls the controller as its own user (``root`` on a standard
+  install), which sees only its own jobs unless it is an Operator or
+  Administrator. Other users' directories are then kept and ``retaining job
+  spools the controller does not show`` is logged. Give that user the Operator role (for example through ``operator_groups``)
   to let cleanup proceed; ``allow_uid_zero_administrator = true`` also works but
   makes root on every node a cluster Administrator.
 * Run one ``spurd`` per host. The spool and cgroup roots are fixed, so a second
   agent from another cluster on the same host could remove the first agent's
   leftover directories.
 
-Directories kept because the activity inventory was uncertain, or the
-controller did not confirm them (per batch of 128 job ids), are logged with a
-count (``retained job spools: <reason>``); directories left when the time runs out
-log ``retained remaining job spools`` with the reason. Each path is logged at
-debug level. Directories still in use log ``retained locally owned directories``
-or ``retained job spool: runtime session, cgroup or process still holds it``;
-removals log ``deleted orphan job spool``. The pass ends with ``startup job
-spool cleanup finished deleted=<n> retained=<n> errors=<n>``.
+Log messages, at info or warn level unless noted:
+
+* ``retained job spools: controller has not confirmed terminality or absence``
+  and ``retained directories: activity inventory uncertain``, with a count per
+  batch of 128 job ids.
+* ``retained directories: local lifecycle is busy`` and ``retained locally owned
+  directories`` for work the agent still tracks; ``retained job spool: runtime
+  session, cgroup or process still holds it`` for an active holder.
+* ``retained remaining job spools`` and ``stopped startup spool cleanup at its
+  time budget`` when the 60 seconds run out; ``startup spool cleanup worker
+  exceeded its time budget`` with the number of undecided directories.
+* ``skipped startup job spool cleanup: cgroups are disabled``, ``skipped unsafe
+  or unreadable spool root``, ``startup spool discovery failed`` and ``stopped
+  startup spool queries`` when the pass cannot run.
+* ``deleted orphan job spool``, ``kept job spool: <reason>`` and ``failed to
+  delete orphan job spool; will reconsider on next startup`` per directory.
+  Each retained path is also logged at debug level.
+* ``startup job spool cleanup finished deleted=<n> retained=<n> errors=<n>``
+  ends the pass.
 
 Quick Start: Two-Node Cluster
 -----------------------------

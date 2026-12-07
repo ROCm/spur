@@ -5,7 +5,7 @@ use crate::agent_server::AgentService;
 use crate::spool_fs::{
     budget_exhausted, directory_names, kept_reason, open_child, open_directory, JobSpool, SpoolRoot,
 };
-use nix::fcntl::{openat, openat2, OFlag, OpenHow, ResolveFlag};
+use nix::fcntl::{openat, OFlag};
 use nix::sys::stat::Mode;
 use spur_core::job::JobState;
 use spur_proto::proto::GetJobsResponse;
@@ -212,7 +212,10 @@ pub(crate) async fn run(
         let Ok(worker) = tokio::time::timeout_at(deadline.into(), worker).await else {
             summary.retained += in_flight;
             retain_remaining(&candidates, "cleanup time budget exhausted", &mut summary);
-            warn!("startup spool cleanup worker exceeded its time budget; startup will continue");
+            warn!(
+                undecided = in_flight,
+                "startup spool cleanup worker exceeded its time budget; startup will continue"
+            );
             break;
         };
         match worker {
@@ -522,6 +525,8 @@ fn inspect_processes(
         };
         let result = (|| {
             let mut found = false;
+            // Threads share one address space, so its argv and environment are read once.
+            let mut memory_read = false;
             for task in fs::read_dir(process.join("task"))? {
                 if Instant::now() >= deadline {
                     return Err(budget_exhausted());
@@ -581,6 +586,7 @@ fn inspect_processes(
                         &task,
                         paths.supervisor_uid,
                         kernel_thread,
+                        !memory_read,
                         candidates,
                         &holders,
                         inventory,
@@ -613,6 +619,7 @@ fn inspect_processes(
                     return Err(io::Error::other("task root changed during spool inventory"));
                 }
                 result?;
+                memory_read |= !matches!(process_state(&after)?, b"Z" | b"X");
                 required_namespaces.extend(namespace);
             }
             if !found {
@@ -732,10 +739,13 @@ fn inspect_namespace_pins(process: &Path, inventory: &mut Inventory) -> io::Resu
     if pins.is_empty() {
         return Ok(());
     }
-    // A FUSE or network mount above a pin could stall the lookup indefinitely.
+    // A FUSE or network mount above a pin could stall the lookup; a remote `/` stalls the agent anyway.
     if pins.iter().any(|(_, point, _)| {
         mounts.iter().any(|(_, above, fstype)| {
-            above != point && point.starts_with(above) && is_remote_or_fuse(fstype)
+            above != point
+                && point.starts_with(above)
+                && (fstype.starts_with("fuse")
+                    || (above != Path::new("/") && is_remote_or_fuse(fstype)))
         })
     }) {
         return Err(io::Error::other(
@@ -761,20 +771,8 @@ fn open_task_root(process: &Path) -> io::Result<File> {
         .open(process.join("root"))
 }
 
-/// The task controls every component below its root, so resolution never follows a link out of it.
 fn pinned_mount_namespace(root: &File, point: &Path, id: u64) -> io::Result<Option<PathBuf>> {
-    let pin: File = openat2(
-        root,
-        point,
-        OpenHow::new()
-            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
-            .resolve(
-                ResolveFlag::RESOLVE_IN_ROOT
-                    | ResolveFlag::RESOLVE_NO_SYMLINKS
-                    | ResolveFlag::RESOLVE_NO_MAGICLINKS,
-            ),
-    )?
-    .into();
+    let pin = open_beneath(root, point)?;
     if crate::spool_fs::mount_id(&pin)? != id {
         return Err(io::Error::other(
             "namespace mount changed during inspection",
@@ -786,6 +784,28 @@ fn pinned_mount_namespace(root: &File, point: &Path, id: u64) -> io::Result<Opti
         .as_bytes()
         .starts_with(b"mnt:[")
         .then_some(target))
+}
+
+/// The task controls every component below its root, so no component may be a link or `..`.
+fn open_beneath(root: &File, path: &Path) -> io::Result<File> {
+    let mut current = root.try_clone()?;
+    for component in path.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(io::Error::other("namespace pin path is not canonical"));
+        };
+        let next: File = openat(
+            &current,
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
+        if next.metadata()?.file_type().is_symlink() {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        current = next;
+    }
+    Ok(current)
 }
 
 fn is_remote_or_fuse(fstype: &str) -> bool {
@@ -1062,24 +1082,27 @@ fn inspect_process(
     path: &Path,
     supervisor_uid: u32,
     kernel_thread: bool,
+    read_memory: bool,
     candidates: &[Candidate],
     holders: &HolderFilter,
     inventory: &mut Inventory,
 ) -> io::Result<()> {
     let cmdline = fs::read(path.join("cmdline"))?;
-    let comm = fs::read(path.join("comm"))?;
     let args: Vec<_> = cmdline
         .split(|b| *b == 0)
         .filter(|s| !s.is_empty())
         .collect();
-    if is_supervisor(path, supervisor_uid, &comm, &args)? {
+    if read_memory && is_supervisor(path, supervisor_uid, &fs::read(path.join("comm"))?, &args)? {
         let Some(id) = crate::stepd::job_id_from_argv(&args) else {
-            return Err(io::Error::other("unidentified live supervisor"));
+            return Err(io::Error::other(format!(
+                "unidentified live supervisor {}",
+                path.display()
+            )));
         };
         inventory.protected.insert(id);
     }
     // Kernel threads have no userspace environment; newer kernels return ESRCH for it.
-    let environment = if kernel_thread {
+    let environment = if kernel_thread || !read_memory {
         Vec::new()
     } else {
         fs::read(path.join("environ"))?
@@ -1277,6 +1300,28 @@ mod tests {
         let error = inspect_namespace_pins(directory.path(), &mut empty_inventory()).unwrap_err();
         assert!(
             error.to_string().contains("FUSE or network mount"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_namespace_pin_on_a_network_root_is_still_inspected() {
+        let directory = tempfile::tempdir().unwrap();
+        let task = directory.path().join("task");
+        let root = directory.path().join("rootfs");
+        fs::create_dir_all(&task).unwrap();
+        fs::create_dir_all(root.join("run")).unwrap();
+        fs::write(root.join("run/pin"), "").unwrap();
+        symlink(&root, task.join("root")).unwrap();
+        fs::write(
+            task.join("mountinfo"),
+            "1 0 0:40 / / rw - nfs4 server:/export rw\n4000000000 1 0:4 mnt:[1] /run/pin rw - nsfs nsfs rw\n",
+        )
+        .unwrap();
+
+        let error = inspect_namespace_pins(&task, &mut empty_inventory()).unwrap_err();
+        assert!(
+            error.to_string().contains("namespace mount changed"),
             "{error}"
         );
     }

@@ -32,8 +32,6 @@ Each crate has an `AGENTS.md` with crate-local rules. Read it before editing tha
 - Slurm compatibility is a migration bridge, not a design constraint. Only user-facing surfaces (CLI, REST API, FFI) need to stay compatible. Internals should prefer simple, modern defaults; do not inherit legacy complexity.
 - User-facing changes ship with docs. When you change CLI flags, REST/gRPC API surface, config fields, or user-visible behavior, update the pages in `docs/` that describe it. A new feature must always be documented; consider whether it warrants its own page or subsection rather than a passing mention.
 
-- Native-host end-to-end coverage must add or modify pytest tests in `tests/native_host/e2e/` using its existing SSH cluster harness. Do not introduce `tests/local/e2e/` or a separate local daemon harness.
-
 ## Knowledge Base
 
 The knowledge base is `docs/knowledge/<area>/*.md` (cross-crate) plus each crate's `AGENTS.md` (crate-local). It is for agents and maintainers; user-facing docs live in `docs/`.
