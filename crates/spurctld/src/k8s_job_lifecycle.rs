@@ -245,8 +245,8 @@ pub enum Step {
     Nothing,
 }
 
-/// What to do for one cluster job this tick. Decided from replicated state only. A suspended job
-/// keeps its cluster, since the cluster runs outside the job and a resume must find it.
+/// What to do for one cluster job this tick. Decided from replicated state only. A cluster job
+/// cannot be suspended, so the `Suspended` arm only guards against an unexpected state.
 pub fn next_step(job: Option<&Job>, record: Option<&K8sJobCluster>) -> Step {
     if job.is_some_and(|j| j.spec.k8s.is_none()) {
         return Step::Nothing;
