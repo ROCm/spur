@@ -268,8 +268,9 @@ pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGr
     }
 }
 
-/// The owner-privilege predicate shared by submit and start, so the two cannot disagree. The check
-/// exists to catch a revoked owner: a grant that came from the caller's credential
+/// The owner-privilege re-check: start runs it, and submit runs it to decide whether its own
+/// verdict (`k8s_submit_permitted`) can be re-read later. It exists to catch a revoked owner: a
+/// grant that came from the caller's credential
 /// (`submit_grant_unverifiable`) stands, disabled auth (the site turned identity off) permits any
 /// owner, root always runs, and an unreadable source defers rather than cancels.
 pub fn evaluate_grant(

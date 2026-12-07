@@ -568,8 +568,9 @@ Cluster job prerequisites
   state_dir``, default ``/var/spool/spur``) on a node that hosts cluster jobs
   must survive reboots, so not a tmpfs: the record of which job a node's k0s
   belongs to is kept under ``<state dir>/k8s-cluster/``.
-  If that record is damaged, the node refuses cluster jobs until you remove the
-  file there.
+  If that record is damaged, the node refuses cluster jobs and a ``spur k8s up``
+  start until you remove the ``job`` file there. Leave the ``stopped`` file in
+  place.
 - A node must hold no Kubernetes data from another cluster. A cluster job is not
   started on a node left that way, for example by ``spur k8s down`` without
   ``--reset``; the node's start is refused and the job fails at the provisioning
