@@ -106,9 +106,13 @@ fn put_live_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
     put_job_cluster(cm, &live);
 }
 
+/// A role can only be assigned to a live job cluster, so a missing record is created for the node.
 fn assign(cm: &ClusterManager, node: &str, role: K0sRole, ip: &str, job: Option<JobId>) {
     if let Some(id) = job.filter(|id| cm.k8s_job_cluster(*id).is_none()) {
-        put_job_cluster(cm, &job_cluster(id, K0sPhase::Provisioning, &[], &[]));
+        put_job_cluster(
+            cm,
+            &job_cluster(id, K0sPhase::Provisioning, &[node], &[node]),
+        );
     }
     let last_octet = ip.rsplit('.').next().unwrap_or("0");
     cm.assign_node_k0s(node, role, ip, &format!("10.42.{last_octet}.0/24"), job)
@@ -539,8 +543,14 @@ async fn a_job_cluster_turn_reads_its_record_fresh() {
     let legacy = view(&cm, ClusterKey::Legacy);
     cm.set_k0s_phase(K0sPhase::Provisioning, None, Vec::new(), Vec::new(), false)
         .unwrap();
+    // The legacy state read happens at the turn (after the catch-up gate), not at the tick top, so
+    // a change applied since the tick began is seen.
     let turn = view_for_turn(&cm, &legacy).unwrap();
-    assert_eq!(turn.state, legacy.state, "legacy keeps the tick-top view");
+    assert_eq!(turn.state.phase, K0sPhase::Provisioning);
+    assert_ne!(
+        turn.state, legacy.state,
+        "legacy re-reads, not the stale tick-top view"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -589,11 +599,57 @@ async fn remove_node_refused_while_a_job_cluster_holds_it() {
     let (_dir, cm) = cluster_with_nodes(&["j1"]).await;
     assign(&cm, "j1", K0sRole::Worker, "10.44.0.2", Some(7));
 
-    let err = cm.remove_node("j1", true, None).unwrap_err().to_string();
+    let err = cm.remove_node("j1", false, None).unwrap_err().to_string();
 
     assert!(err.contains("job 7"), "{err}");
     assert!(err.contains("stop is confirmed"), "{err}");
     assert!(cm.get_node("j1").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_remove_frees_a_stuck_node_and_drops_the_drained_record() {
+    let (_dir, cm) = cluster_with_nodes(&[]).await;
+    register_unreachable(&cm, "j1");
+    assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+    put_job_cluster(&cm, &job_cluster(7, K0sPhase::Down, &["j1"], &["j1"]));
+
+    cm.remove_node("j1", true, None).unwrap();
+
+    wait_for("node gone", || cm.get_node("j1").is_none());
+    wait_for("record dropped", || cm.k8s_job_cluster(7).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_remove_keeps_the_record_while_another_node_holds_it() {
+    let (_dir, cm) = cluster_with_nodes(&[]).await;
+    register_unreachable(&cm, "j1");
+    register_unreachable(&cm, "j2");
+    let ended = job_cluster(7, K0sPhase::Down, &["j1"], &["j1", "j2"]);
+    put_live_job_cluster(&cm, &ended);
+    assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+    assign(&cm, "j2", K0sRole::Worker, "10.44.0.3", Some(7));
+    set_job_cluster(&cm, &ended);
+
+    cm.remove_node("j1", true, None).unwrap();
+
+    wait_for("node gone", || cm.get_node("j1").is_none());
+    assert!(cm.k8s_job_cluster(7).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_remove_keeps_the_record_of_a_live_cluster() {
+    let (_dir, cm) = cluster_with_nodes(&["j2"]).await;
+    register_unreachable(&cm, "j1");
+    put_job_cluster(
+        &cm,
+        &job_cluster(7, K0sPhase::Ready, &["j1"], &["j1", "j2"]),
+    );
+    assign(&cm, "j1", K0sRole::Controller, "10.44.0.2", Some(7));
+
+    cm.remove_node("j1", true, None).unwrap();
+
+    wait_for("node gone", || cm.get_node("j1").is_none());
+    assert!(cm.k8s_job_cluster(7).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1174,6 +1230,31 @@ async fn a_stop_the_agent_refuses_as_another_clusters_keeps_the_role() {
             .is_some_and(|e| e.contains("cluster of job 9"))
     });
     assert!(cm.get_node("j1").unwrap().is_k0s_reserved());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_control_plane_candidates_exclude_a_node_roled_to_a_job() {
+    let (_dir, cm) = cluster_with_nodes(&["a1", "a2"]).await;
+    put_job_cluster(&cm, &job_cluster(1, K0sPhase::Ready, &["a1"], &["a1"]));
+    assign(&cm, "a1", K0sRole::Controller, "10.44.0.2", Some(1));
+    assign(&cm, "a2", K0sRole::Controller, "10.44.0.3", None);
+    cm.set_k0s_phase(
+        K0sPhase::Ready,
+        Some("a1".into()),
+        vec!["a1".into(), "a2".into()],
+        Vec::new(),
+        false,
+    )
+    .unwrap();
+    wait_for("legacy control plane recorded", || {
+        cm.k8s_cluster_state(ClusterKey::Legacy)
+            .is_some_and(|s| s.control_plane_nodes.len() == 2)
+    });
+
+    let state = cm.k8s_cluster_state(ClusterKey::Legacy).unwrap();
+    let candidates = control_plane_candidates(&cm, ClusterKey::Legacy, &state);
+
+    assert_eq!(candidates, ["a2"]);
 }
 
 mod job_end {

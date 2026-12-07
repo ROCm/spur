@@ -337,8 +337,8 @@ def k8s_calico_direct_cluster(ssh_nodes, remote_bin_dir):
     _reset_k0s_all_nodes(c)
 
 
-# Kubernetes cluster jobs (`sbatch --k8s`). With auth=none only root may own one, and a root
-# job needs allow_root_jobs. The long default leaves room for a node that downloads k0s.
+# Kubernetes cluster jobs (`sbatch --k8s`). A cluster job needs a verified owner, so these run with
+# auth disabled (any owner) and submit as root. The long default leaves room for a node downloading k0s.
 K8S_JOB_PROVISIONING_SECS = 300
 K8S_JOB_SHORT_PROVISIONING_SECS = 60
 # A release that does not exist: spurd's install fails at the checksum manifest, before any download.
@@ -347,7 +347,7 @@ NO_SUCH_K0S_VERSION = "v0.0.0+k0s.0"
 
 def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
                            provisioning_secs: int, unreachable_k0s: bool = False,
-                           admin_kubeconfig: bool = True):
+                           admin_kubeconfig: bool = True, auth_mode: str = "disabled"):
     c = SpurCluster(ssh_nodes, make_remote_dir(), remote_bin_dir)
     c.provision()
     # Every test submits as root with ``sudo -u root``, whatever user spurd runs as.
@@ -364,8 +364,12 @@ def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
         # No binary at this path and no such release to install: k0s cannot start on any node.
         cluster["k0s_binary"] = f"{c.remote_dir}/no-such-k0s"
         cluster["k0s_version"] = NO_SUCH_K0S_VERSION
+    # A cluster job needs a verified owner; the harness has no identity provider, so it runs with
+    # auth disabled (which admits any owner) for the scenarios that submit one. The refusal test
+    # uses permissive mode to observe the no-identity refusal instead.
+    auth = {"allow_root_jobs": True, "mode": auth_mode}
     try:
-        c.start(config_overrides={"cluster": cluster, "auth": {"allow_root_jobs": True}},
+        c.start(config_overrides={"cluster": cluster, "auth": auth},
                 agent_as_root=agent_as_root)
     except Exception:
         c.teardown()
@@ -396,6 +400,17 @@ def k8s_job_cluster(ssh_nodes, remote_bin_dir):
     ones need more (the tests call ``require_nodes``). Skips without sudo."""
     c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
                                provisioning_secs=K8S_JOB_PROVISIONING_SECS)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_cluster_permissive(ssh_nodes, remote_bin_dir):
+    """Like ``k8s_job_cluster`` but with the default permissive auth mode, so a cluster-job submit
+    with no verified identity is refused. For the no-identity refusal test only."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS,
+                               auth_mode="permissive")
     yield c
     _finish_k8s_job_cluster(c)
 

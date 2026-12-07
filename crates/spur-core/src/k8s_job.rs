@@ -26,12 +26,16 @@ pub fn kubeconfig_path(job_id: JobId) -> PathBuf {
 pub enum K8sDistro {
     #[default]
     K0s,
+    /// A distro this binary does not know, so replaying a newer log entry does not fail.
+    #[serde(other)]
+    Unknown,
 }
 
 impl K8sDistro {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::K0s => "k0s",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -89,6 +93,13 @@ fn validate_cluster_name(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_distro_deserializes_instead_of_failing_replay() {
+        let spec: K8sJobSpec =
+            serde_json::from_str(r#"{"name":"dev","distro":"talos","control_plane":1}"#).unwrap();
+        assert_eq!(spec.distro, K8sDistro::Unknown);
+    }
 
     fn spec(name: &str, control_plane: u32) -> K8sJobSpec {
         K8sJobSpec {

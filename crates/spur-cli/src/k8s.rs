@@ -359,8 +359,8 @@ impl ClusterTarget {
     }
 }
 
-/// The controller fetches the kubeconfig from the cluster's control-plane agent before answering;
-/// it bounds only its dial to that agent, not the call, so this is the client's own backstop.
+/// A client backstop for a controller that never answers; the controller already bounds the whole
+/// fetch from the control-plane agent (`KUBECONFIG_FETCH_TIMEOUT`), so this is longer than that.
 const JOB_KUBECONFIG_TIMEOUT: Duration = Duration::from_secs(60);
 /// A status read should be quick; this only guards against a controller that never answers.
 const JOB_STATUS_TIMEOUT: Duration = Duration::from_secs(30);

@@ -149,7 +149,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
         interval.tick().await;
         if !raft.is_leader() {
             last_mesh.clear(); // forget on leadership loss so a new term re-logs the membership
-            runtimes.clear();
+            abort_all_starts(&mut runtimes);
             continue; // only the leader reconciles
         }
         let views = cluster.k8s_cluster_views();
@@ -197,7 +197,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
 
         let mut gate = CatchUpGate::new(raft.as_ref());
         for view in &views {
-            if !gate.allows(view.key).await {
+            if !gate.allows().await {
                 continue;
             }
             let runtime = runtimes.entry(view.key).or_default();
@@ -207,10 +207,10 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>, net: Clust
     }
 }
 
-/// Whether a cluster may be acted on this tick. A job cluster waits for the confirmed, caught-up
-/// leader (asked at most once per tick, only when a job cluster is reached), because a restarted
-/// leader's state can predate the job's end; its turn then re-reads the record. The legacy
-/// cluster keeps the loop's plain `is_leader()` gate.
+/// Whether a cluster may be acted on this tick. Every cluster waits for the confirmed, caught-up
+/// leader (asked at most once per tick), because a restarted leader's state can predate the job's
+/// end or a legacy membership change; each turn then re-reads the record. The mesh push keeps the
+/// loop's plain `is_leader()` gate.
 struct CatchUpGate<'a, L> {
     leader: &'a L,
     confirmed: Option<bool>,
@@ -224,10 +224,7 @@ impl<'a, L: Leadership> CatchUpGate<'a, L> {
         }
     }
 
-    async fn allows(&mut self, key: ClusterKey) -> bool {
-        if key == ClusterKey::Legacy {
-            return true;
-        }
+    async fn allows(&mut self) -> bool {
         if let Some(confirmed) = self.confirmed {
             return confirmed;
         }
@@ -259,11 +256,12 @@ async fn reconcile_cluster(
     let started = Instant::now();
     let errored = reconcile_phase(cluster, net, view, &mut runtime.starts, timed_out).await;
     let cluster_name = cluster.config().cluster_name.clone();
+    let label = metrics_label(&cluster_name, view.key);
     cluster
         .k8s_metrics()
-        .observe_reconcile_duration(&cluster_name, started.elapsed().as_secs_f64());
+        .observe_reconcile_duration(label, started.elapsed().as_secs_f64());
     if errored {
-        cluster.k8s_metrics().record_reconcile_error(&cluster_name);
+        cluster.k8s_metrics().record_reconcile_error(label);
     }
 
     if view.key != ClusterKey::Legacy {
@@ -279,18 +277,29 @@ async fn reconcile_cluster(
     .await;
 }
 
-/// The view a cluster is reconciled on. A job cluster's turn comes after the legacy cluster's probes,
-/// so its record is re-read: a `Down` written since the tick began must not get another assign and
-/// start pass, and a removed record, or one whose job has ended, is skipped (`None`). Legacy keeps the
-/// tick-top view.
+/// `cluster` label for every job cluster's reconcile metrics. One constant keeps the series count
+/// bounded, since a label value per job would leave a dead series behind each torn-down cluster.
+const JOB_METRICS_LABEL: &str = "k8s-job";
+
+fn metrics_label(legacy_cluster_name: &str, key: ClusterKey) -> &str {
+    match key {
+        ClusterKey::Legacy => legacy_cluster_name,
+        ClusterKey::Job(_) => JOB_METRICS_LABEL,
+    }
+}
+
+/// The view a cluster is reconciled on. Its record is re-read at its turn, after the catch-up gate:
+/// a `Down` written since the tick began must not get another assign and start pass, a removed
+/// record (or one whose job has ended) is skipped (`None`), and the legacy cluster likewise uses the
+/// re-read state rather than the tick-top view so a restarted leader cannot act on stale membership.
 fn view_for_turn<'a>(
     cluster: &ClusterManager,
     view: &'a ClusterView,
 ) -> Option<std::borrow::Cow<'a, ClusterView>> {
     use std::borrow::Cow;
-    if view.key == ClusterKey::Legacy {
-        return Some(Cow::Borrowed(view));
-    }
+    // Re-read the record at the cluster's turn, after the catch-up gate, for the legacy cluster as
+    // well as job clusters: a restarted leader must not act on a tick-top view that predates its
+    // applied log tail.
     let state = cluster.k8s_cluster_state(view.key)?;
     if state.phase != K0sPhase::Down && !owner_job_is_alive(cluster, view.key) {
         return None;
@@ -315,7 +324,22 @@ fn owner_job_is_alive(cluster: &ClusterManager, key: ClusterKey) -> bool {
 
 /// Forget the leader-local state of clusters that no longer exist.
 fn retain_live_clusters(runtimes: &mut HashMap<ClusterKey, ClusterRuntime>, views: &[ClusterView]) {
-    runtimes.retain(|key, _| views.iter().any(|v| v.key == *key));
+    runtimes.retain(|key, runtime| {
+        let live = views.iter().any(|v| v.key == *key);
+        if !live {
+            runtime.starts.abort_in_flight_starts();
+        }
+        live
+    });
+}
+
+/// Dropping an `AbortHandle` leaves its task running, so a start the old leader spawned could
+/// still reach an agent after the new leader confirmed a stop. Abort before forgetting.
+fn abort_all_starts(runtimes: &mut HashMap<ClusterKey, ClusterRuntime>) {
+    for runtime in runtimes.values_mut() {
+        runtime.starts.abort_in_flight_starts();
+    }
+    runtimes.clear();
 }
 
 /// A job cluster this controller has no record of, such as one removed after teardown.
@@ -473,14 +497,14 @@ pub(crate) fn provision_assignments(
         warn!(cluster = ?key, "job cluster lists no member or control-plane nodes; assigning nothing");
         return Ok(());
     }
-    let job_members = job_listed_nodes(&cluster.k8s_job_clusters());
+    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
     let (mut nodes, foreign) = split_inventory(cluster.get_nodes(), *key, state, &job_members);
     if nodes.is_empty() {
         return Ok(());
     }
     nodes.sort_by(|a, b| a.name.cmp(&b.name)); // deterministic
 
-    // Bootstrap control-plane (etcd seed, holder of `.1`). Recorded bootstrap outranks a scanned
+    // Bootstrap control-plane (etcd seed; takes `.1` unless another cluster's node holds it). Recorded bootstrap outranks a scanned
     // role (secondary CPs also carry `Controller`) so `.1` stays put across a 1->3 grow. The
     // configured control-plane pin names the legacy cluster's node only.
     let configured = match key {
@@ -505,7 +529,7 @@ pub(crate) fn provision_assignments(
         cp_set.insert(bootstrap.clone());
     }
 
-    // Re-seed the mesh pool from persisted assignments + reserve .1 for the bootstrap controller. An
+    // Re-seed the mesh pool from persisted assignments + reserve .1 for the bootstrap controller (unless another cluster holds it). An
     // already-assigned node's persisted `k0s_mesh_ip` is authoritative, so remember which node owns each
     // in-mesh address to arbitrate newcomer conflicts below.
     let mut pool = AddressPool::new(&net.mesh_cidr)?;
@@ -594,8 +618,8 @@ pub(crate) fn provision_assignments(
         .collect();
 
     let single = nodes.len() == 1;
-    // Two passes so control planes take the lowest mesh IPs deterministically (bootstrap keeps `.1`,
-    // secondary CPs `.2`/`.3`...) regardless of where they sort among workers.
+    // Two passes so control planes take the lowest mesh IPs deterministically (bootstrap takes `.1` unless
+    // another cluster holds it, secondary CPs `.2`/`.3`...) regardless of where they sort among workers.
     let ordered: Vec<_> = nodes
         .iter()
         .filter(|n| cp_set.contains(&n.name))
@@ -618,8 +642,8 @@ pub(crate) fn provision_assignments(
         } else {
             K0sRole::Worker
         };
-        // Adopt the node's real WireGuard address; fall back to `.1` for a not-yet-meshed bootstrap,
-        // else the pool.
+        // Adopt the node's real WireGuard address; fall back to `.1` for a not-yet-meshed bootstrap
+        // when no other cluster holds it, else the pool.
         let mesh_ip = if let Some(addr) = real_ip.get(&node.name) {
             *addr
         } else if node.name == bootstrap && !foreign_addr.contains(&controller_ip) {
@@ -648,9 +672,9 @@ pub(crate) fn provision_assignments(
     Ok(())
 }
 
-/// The nodes listed by any job cluster (`K8sJobCluster::listed_nodes`). A job cluster owns its
-/// listed nodes from the moment it exists, before any of them carries a role.
-fn job_listed_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
+/// The nodes listed by any job cluster, control planes included (`K8sJobCluster::listed_nodes`).
+/// A job cluster owns its listed nodes from the moment it exists, before any of them carries a role.
+fn job_member_nodes(clusters: &[K8sJobCluster]) -> HashSet<String> {
     clusters
         .iter()
         .flat_map(|c| c.listed_nodes().cloned())
@@ -662,7 +686,7 @@ pub(crate) fn nodes_held_by_job_clusters(
     cluster: &ClusterManager,
     nodes: &[spur_core::node::Node],
 ) -> HashSet<String> {
-    let mut held = job_listed_nodes(&cluster.k8s_job_clusters());
+    let mut held = job_member_nodes(&cluster.k8s_job_clusters());
     held.extend(
         nodes
             .iter()
@@ -845,7 +869,7 @@ pub(crate) fn resolve_control_plane_set(
     Ok(set)
 }
 
-/// Move the pinned bootstrap node to the front of the CP set (it holds `.1` + seeds etcd).
+/// Move the pinned bootstrap node to the front of the CP set (it seeds etcd and normally holds `.1`).
 fn order_bootstrap_first(set: &mut [String], pinned_bootstrap: Option<&str>) {
     if let Some(boot) = pinned_bootstrap {
         if let Some(pos) = set.iter().position(|n| n == boot) {
@@ -1535,7 +1559,7 @@ fn nodes_to_leave_alone(
     removing: &HashSet<String>,
     job_clusters: &[K8sJobCluster],
 ) -> HashSet<String> {
-    let mut out = job_listed_nodes(job_clusters);
+    let mut out = job_member_nodes(job_clusters);
     out.extend(removing.iter().cloned());
     out
 }
@@ -1636,7 +1660,7 @@ async fn detect_drift(
     let Some(state) = cluster.k8s_cluster_state(key) else {
         return;
     };
-    let job_members = job_listed_nodes(&cluster.k8s_job_clusters());
+    let job_members = job_member_nodes(&cluster.k8s_job_clusters());
     let nodes = scope_for_drift(cluster.get_nodes(), key, &job_members);
     correction.retain_nodes(&nodes);
     let slice = tracker.next_probe(&state, &nodes, &cluster.k0s_removals_in_flight());
@@ -1858,18 +1882,16 @@ async fn connect_control_plane(
     anyhow::bail!("no reachable control-plane agent ({last_err})")
 }
 
-/// The nodes a control-plane dial may try. A job record that names another cluster's node, or a
-/// node without a control-plane role here, must never lead a dial there.
+/// The nodes a control-plane dial may try. A record that names another cluster's node, or a node
+/// without a control-plane role in this cluster, must never lead a dial there.
 fn control_plane_candidates(
     cluster: &ClusterManager,
     key: ClusterKey,
     state: &K0sClusterState,
 ) -> Vec<String> {
+    let own = control_plane_nodes_of(cluster, key);
     let mut candidates = state.controllers();
-    if matches!(key, ClusterKey::Job(_)) {
-        let own = control_plane_nodes_of(cluster, key);
-        candidates.retain(|n| own.contains(n));
-    }
+    candidates.retain(|n| own.contains(n));
     candidates
 }
 
@@ -2804,13 +2826,12 @@ async fn stop_all_components(cluster: &ClusterManager, key: ClusterKey, reset: b
     }
 }
 
-/// A reset unmounts and deletes cluster data, so a job cluster's stop gets far longer than a status
-/// probe; cutting it short cancels the agent's handler and the reset would restart every tick.
+/// A reset deletes cluster data, so a job cluster's stop outlasts a status probe; cutting it short
+/// cancels the agent's handler and the reset would restart every tick.
 const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// One tick of a `Down` job cluster. Unlike the legacy teardown, a node is freed only once its agent
-/// confirmed the stop: a node that may still run k0s must not take a Spur job, so a failed stop
-/// keeps the role and is retried. Stops run as tasks, so the tick never waits on an agent.
+/// One tick of a `Down` job cluster. A node is freed only on an agent-confirmed stop, since one that
+/// may still run k0s must not take a Spur job; a failed stop keeps the role and is retried.
 fn advance_job_teardown(
     cluster: &ClusterManager,
     key: ClusterKey,
@@ -3450,6 +3471,46 @@ mod tests {
             kept,
             HashSet::from([ClusterKey::Job(8), ClusterKey::Legacy])
         );
+    }
+
+    async fn runtime_with_pending_start(
+        node: &str,
+    ) -> (ClusterRuntime, tokio::task::JoinHandle<()>) {
+        let mut runtime = ClusterRuntime::default();
+        let task = tokio::spawn(std::future::pending::<()>());
+        runtime.starts.track_start(node, task.abort_handle());
+        (runtime, task)
+    }
+
+    #[tokio::test]
+    async fn leadership_loss_aborts_in_flight_starts() {
+        let (legacy, legacy_task) = runtime_with_pending_start("n1").await;
+        let (job, job_task) = runtime_with_pending_start("n2").await;
+        let mut runtimes = HashMap::from([(ClusterKey::Legacy, legacy), (ClusterKey::Job(7), job)]);
+
+        abort_all_starts(&mut runtimes);
+
+        assert!(runtimes.is_empty());
+        assert!(legacy_task.await.unwrap_err().is_cancelled());
+        assert!(job_task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_vanished_cluster_aborts_its_starts() {
+        let (job, task) = runtime_with_pending_start("n2").await;
+        let mut runtimes = HashMap::from([(ClusterKey::Job(7), job)]);
+
+        retain_live_clusters(&mut runtimes, &[]);
+
+        assert!(runtimes.is_empty());
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn job_clusters_share_one_bounded_metrics_label() {
+        assert_eq!(metrics_label("prod", ClusterKey::Legacy), "prod");
+        assert_eq!(metrics_label("prod", ClusterKey::Job(1)), JOB_METRICS_LABEL);
+        assert_eq!(metrics_label("prod", ClusterKey::Job(2)), JOB_METRICS_LABEL);
     }
 
     fn active_set(names: &[&str]) -> HashSet<String> {
@@ -5078,16 +5139,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn job_clusters_wait_for_the_caught_up_leader_and_legacy_does_not() {
+    async fn every_cluster_waits_for_the_caught_up_leader() {
         let behind = CountingLeader {
             caught_up: false,
             asked: Default::default(),
         };
         let mut gate = CatchUpGate::new(&behind);
-        assert!(gate.allows(ClusterKey::Legacy).await);
-        assert_eq!(behind.asked.get(), 0, "legacy never asks");
-        assert!(!gate.allows(ClusterKey::Job(1)).await);
-        assert!(!gate.allows(ClusterKey::Job(2)).await);
+        assert!(!gate.allows().await);
+        assert!(!gate.allows().await);
+        assert!(!gate.allows().await);
         assert_eq!(behind.asked.get(), 1, "asked once per tick");
 
         let ready = CountingLeader {
@@ -5095,8 +5155,8 @@ mod tests {
             asked: Default::default(),
         };
         let mut gate = CatchUpGate::new(&ready);
-        assert!(gate.allows(ClusterKey::Job(1)).await);
-        assert!(gate.allows(ClusterKey::Job(2)).await);
+        assert!(gate.allows().await);
+        assert!(gate.allows().await);
         assert_eq!(ready.asked.get(), 1);
     }
 
@@ -5207,14 +5267,24 @@ mod tests {
     }
 
     #[test]
-    fn job_listed_nodes_unions_every_job_clusters_members() {
+    fn job_member_nodes_unions_every_job_clusters_members() {
         let records = [job_record(1, &["a", "b"]), job_record(2, &["b", "c"])];
-        let got = job_listed_nodes(&records);
+        let got = job_member_nodes(&records);
         assert_eq!(
             got,
             HashSet::from(["a".to_string(), "b".to_string(), "c".to_string()])
         );
-        assert!(job_listed_nodes(&[]).is_empty());
+        assert!(job_member_nodes(&[]).is_empty());
+    }
+
+    #[test]
+    fn job_member_nodes_includes_a_control_plane_outside_the_member_list() {
+        let mut record = job_record(1, &["w"]);
+        record.state.control_plane_nodes = vec!["cp".to_string()];
+
+        let got = job_member_nodes(&[record]);
+
+        assert_eq!(got, HashSet::from(["cp".to_string(), "w".to_string()]));
     }
 
     #[test]
@@ -5268,7 +5338,7 @@ mod tests {
     fn a_node_named_only_as_job_control_plane_is_left_alone_by_legacy() {
         let mut record = job_record(7, &["worker"]);
         record.state.control_plane_nodes = vec!["cp".into()];
-        let claimed = job_listed_nodes(&[record]);
+        let claimed = job_member_nodes(&[record]);
         assert_eq!(
             claimed,
             HashSet::from(["worker".to_string(), "cp".to_string()])

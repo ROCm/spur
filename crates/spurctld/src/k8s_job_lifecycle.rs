@@ -23,8 +23,9 @@ pub(crate) const KUBECONFIG_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const KUBECONFIG_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long past the provisioning timeout a cluster job's script is held at the agent's start
-/// gate, so the controller's own timeout always fires first.
-pub(crate) const START_GATE_SLACK_SECS: u64 = 120;
+/// gate, so the controller's own timeout always fires first. Shared with config validation, which
+/// keeps `k8s_provisioning_timeout_secs + START_GATE_SLACK_SECS` below the agent's cap.
+pub(crate) use spur_core::config::START_GATE_SLACK_SECS;
 
 const API_PORT: u16 = 6443;
 
@@ -244,8 +245,8 @@ pub enum Step {
     Nothing,
 }
 
-/// What to do for one cluster job this tick. Decided from replicated state only. A suspended job
-/// keeps its cluster, since the cluster runs outside the job and a resume must find it.
+/// What to do for one cluster job this tick. Decided from replicated state only. A cluster job
+/// cannot be suspended, so the `Suspended` arm only guards against an unexpected state.
 pub fn next_step(job: Option<&Job>, record: Option<&K8sJobCluster>) -> Step {
     if job.is_some_and(|j| j.spec.k8s.is_none()) {
         return Step::Nothing;

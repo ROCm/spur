@@ -2102,9 +2102,11 @@ mod tests {
 
     #[test]
     fn job_spec_without_k8s_field_deserializes() {
-        let mut json = serde_json::to_value(JobSpec::default()).unwrap();
-        assert!(json.as_object_mut().unwrap().remove("k8s").is_some());
-        let spec: JobSpec = serde_json::from_value(json).unwrap();
+        // Frozen JobSpec JSON from before `k8s` existed; never regenerate it.
+        const PRE_K8S_SPEC: &str = r#"{"name":"fixture","partition":null,"account":null,"user":"alice","uid":1000,"gid":1000,"num_nodes":1,"num_tasks":1,"tasks_per_node":null,"cpus_per_task":1,"memory_per_node_mb":null,"memory_per_cpu_mb":null,"gres":[],"script":null,"argv":[],"script_args":[],"work_dir":"/home/alice","stdout_path":null,"stderr_path":null,"stdin_path":null,"environment":{},"time_limit":null,"time_min":null,"qos":null,"priority":null,"reservation":null,"dependency":[],"nodelist":null,"exclude":null,"constraint":null,"mpi":null,"distribution":null,"het_group":null,"array_spec":null,"array_job_id":null,"array_task_id":null,"array_max_concurrent":null,"requeue":false,"exclusive":false,"hold":false,"interactive":false,"mail_type":[],"mail_user":null,"comment":null,"wckey":null,"container_image":null,"container_mounts":[],"container_workdir":null,"container_name":null,"container_readonly":false,"container_mount_home":false,"container_env":{},"container_entrypoint":null,"container_remap_root":false,"burst_buffer":null,"begin_time":null,"deadline":null,"spread_job":false,"topology":null,"host_network":false,"privileged":false,"host_ipc":false,"shm_size":null,"extra_resources":{},"open_mode":null}"#;
+        let spec: JobSpec = serde_json::from_str(PRE_K8S_SPEC)
+            .expect("a spec without `k8s` must deserialize; the field needs #[serde(default)]");
+        assert_eq!(spec.name, "fixture");
         assert_eq!(spec.k8s, None);
     }
 

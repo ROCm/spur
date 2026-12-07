@@ -1716,6 +1716,27 @@ fn default_k8s_provisioning_timeout_secs() -> u64 {
     600
 }
 
+/// Slack the controller adds to `k8s_provisioning_timeout_secs` for the agent's start-gate hold, so
+/// the agent does not give up on a cluster job before the controller's own provisioning timeout.
+pub const START_GATE_SLACK_SECS: u64 = 120;
+
+/// The agent caps a start-gate hold at this (`spurd`'s `MAX_START_GATE_TIMEOUT`). The controller's
+/// effective `k8s_provisioning_timeout_secs + START_GATE_SLACK_SECS` must stay at or below it, or
+/// the cap would fire before the controller's timeout.
+pub const MAX_START_GATE_TIMEOUT_SECS: u64 = 6 * 3600;
+
+/// The largest provisioning timeout the controller will honour: any larger configured value would,
+/// with the start-gate slack, let the agent's cap fire before the controller's own timeout.
+pub const MAX_K8S_PROVISIONING_TIMEOUT_SECS: u64 =
+    MAX_START_GATE_TIMEOUT_SECS - START_GATE_SLACK_SECS;
+
+/// The provisioning timeout the controller actually uses: the configured value clamped so that it
+/// plus the start-gate slack never exceeds the agent's cap, keeping the controller's own timeout
+/// the one that fires first. A value at the bound is kept as-is.
+pub fn effective_k8s_provisioning_timeout_secs(configured: u64) -> u64 {
+    configured.min(MAX_K8S_PROVISIONING_TIMEOUT_SECS)
+}
+
 impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
@@ -4329,6 +4350,24 @@ cni_mtu = 1400
             "cluster_name=\"t\"\n[cluster]\nenabled=true\nk8s_provisioning_timeout_secs=0\n"
         )
         .is_err());
+        // A large provisioning timeout is accepted (not a config break); the controller clamps the
+        // effective value so the agent's start-gate cap cannot fire before the controller's timeout.
+        assert!(SlurmConfig::load_from_str(&format!(
+            "cluster_name=\"t\"\n[cluster]\nenabled=true\nk8s_provisioning_timeout_secs={}\n",
+            MAX_K8S_PROVISIONING_TIMEOUT_SECS + 100
+        ))
+        .is_ok());
+        assert_eq!(
+            effective_k8s_provisioning_timeout_secs(MAX_K8S_PROVISIONING_TIMEOUT_SECS + 100),
+            MAX_K8S_PROVISIONING_TIMEOUT_SECS,
+            "an over-large timeout is clamped"
+        );
+        // A value exactly at the bound is kept as-is.
+        assert_eq!(
+            effective_k8s_provisioning_timeout_secs(MAX_K8S_PROVISIONING_TIMEOUT_SECS),
+            MAX_K8S_PROVISIONING_TIMEOUT_SECS
+        );
+        assert_eq!(effective_k8s_provisioning_timeout_secs(600), 600);
         // Unknown cni is rejected; "kuberouter" and "calico" are accepted.
         assert!(SlurmConfig::load_from_str(
             "cluster_name=\"t\"\n[cluster]\nenabled=true\ncni=\"flannel\"\n"

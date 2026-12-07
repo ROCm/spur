@@ -3697,7 +3697,7 @@ fn refuse_run_placement(
 
 /// Assignments are handled one after another, so a hung directory lookup would stall every job's
 /// start; past this bound the owner's groups count as unreadable and the job waits.
-const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn group_lookup_within<F>(bound: Duration, lookup: F) -> Result<Vec<String>, String>
 where
@@ -3760,7 +3760,10 @@ where
         Ok(Vec::new())
     };
     let evidence = crate::k8s_submit::read_owner_evidence(cluster, spec, groups);
-    crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence)
+    // Honour disabled auth at start as submit does: the site turned identity off, so the owner
+    // name is client-asserted and the start must not cancel what submit admitted.
+    let auth_disabled = cluster.config().auth.mode == spur_core::config::AuthMode::Disabled;
+    crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence, auth_disabled)
 }
 
 /// Waits for a condition outside the job's control (an unreadable permission source, an agent that
@@ -12762,6 +12765,7 @@ pub(crate) mod tests {
                 spec.cpus_per_task = 4;
                 spec.nodelist = Some(nodes.join(","));
                 spec.num_nodes = nodes.len() as u32;
+                spec.num_tasks = nodes.len() as u32;
                 let job = submit_and_wait(cm, spec);
                 let alloc = ResourceAllocations::with_scalar(4, 0);
                 let per_node = nodes

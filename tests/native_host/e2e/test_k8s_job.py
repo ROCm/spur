@@ -9,10 +9,11 @@ joined, and tears the cluster down when the job ends. See
 
 Conventions of this file:
 
-- The harness runs ``auth = none``. With no verified identities only root may own a cluster
-  job, so cluster jobs are submitted as root (``allow_root_jobs`` is on) and the ssh user is the
-  "other, unprivileged" account. ``[cluster] allow_admin_kubeconfig`` is on, otherwise the
-  owner could not fetch the job's kubeconfig over RPC.
+- A cluster job needs a verified owner, and the harness has no identity provider, so these
+  fixtures run with ``[auth] mode = "disabled"`` (which admits any owner) and submit as root; the
+  ssh user is the "other, unprivileged" account. One test uses permissive mode to check that a
+  submit with no verified identity is refused. ``[cluster] allow_admin_kubeconfig`` is on,
+  otherwise the owner could not fetch the job's kubeconfig over RPC.
 - Spur node names come from the harness (``cluster.node_names``); the Kubernetes node name can
   differ (an FQDN), so a test reads the OS hostname where it compares against ``kubectl``.
 - ``K8sPhase=ready`` only means the k0s units are active, and it lags the cluster by up to the
@@ -285,19 +286,15 @@ class TestSubmitRefusals:
         assert not [row for row in queue if row.strip()], f"a refused submit left a job queued:\n{queue}"
         _assert_nodes_clean(c, range(len(c.nodes)))
 
-    def test_plain_user_is_refused(self, k8s_job_cluster):
-        """Without verified identities only root (or an accounting operator) may own a cluster
-        job, so the unprivileged ssh user is refused even with a correct request."""
-        c = k8s_job_cluster
-        user = c.nodes[0].user
-        if user == "root":
-            pytest.skip("SSH login is root; there is no unprivileged account to submit as")
-        args = ["sbatch", "--k8s", "--k8s-name", "plain-user", "-N", "1", "--exclusive", "-t", "5",
+    def test_unverified_submit_is_refused_under_permissive(self, k8s_job_cluster_permissive):
+        """Under permissive auth the owner name is client-asserted, so a cluster-job submit with no
+        verified identity is refused; only disabled mode (the other scenarios) admits one."""
+        c = k8s_job_cluster_permissive
+        args = ["sbatch", "--k8s", "--k8s-name", "no-identity", "-N", "1", "--exclusive", "-t", "5",
                 "--wrap", "sleep 1"]
-        code, out = c.cli_as_user_with_exit(user, args, close_stdin=True)
-        assert code != 0 and "limited to Spur Operators and Administrators" in out, (
-            f"expected {user} to be refused a cluster job (Operators and Administrators only), "
-            f"got exit {code}:\n{out}"
+        code, out = c.cli_as_user_with_exit("root", args, close_stdin=True)
+        assert code != 0 and "verified Operator or Administrator identity" in out, (
+            f"expected an unverified cluster-job submit to be refused, got exit {code}:\n{out}"
         )
         _assert_nodes_clean(c, range(len(c.nodes)))
 

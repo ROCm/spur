@@ -535,8 +535,8 @@ up`` changes.
    cluster job has root on the job's nodes.** This is why only Operators and
    Administrators may submit one.
 
-Prerequisites
-~~~~~~~~~~~~~
+Cluster job prerequisites
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - ``[cluster] enabled = true`` in the config **every controller is started
   with**. Spur starts the cluster loops at boot, so enabling it takes a
@@ -568,8 +568,9 @@ Prerequisites
   state_dir``, default ``/var/spool/spur``) on a node that hosts cluster jobs
   must survive reboots, so not a tmpfs: the record of which job a node's k0s
   belongs to is kept under ``<state dir>/k8s-cluster/``.
-  If that record is damaged, the node refuses cluster jobs until you remove the
-  file there.
+  If that record is damaged, the node refuses cluster jobs and a ``spur k8s up``
+  start until you remove the ``job`` file there. Leave the ``stopped`` file in
+  place.
 - A node must hold no Kubernetes data from another cluster. A cluster job is not
   started on a node left that way, for example by ``spur k8s down`` without
   ``--reset``; the node's start is refused and the job fails at the provisioning
@@ -589,13 +590,25 @@ Prerequisites
 - ``[cluster] k8s_provisioning_timeout_secs`` (default ``600``) is how long a
   cluster may take to come up. When it passes, the job ends ``FAILED``.
 
+What a cluster job may request
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- The job must be ``--exclusive``, cannot be requeued, and cannot be an array, a
+  heterogeneous job, or a container job.
+- The job needs at least one task per node. A request such as ``-N3 -n1`` is
+  refused rather than shrunk to one node.
+- The cluster name must be a DNS label and unique among jobs that have not ended.
+  A duplicate is refused with the gRPC code ``AlreadyExists`` and the message
+  names the job holding the name.
+
 Who may submit
 ~~~~~~~~~~~~~~
 
 Only Spur Operators and Administrators, checked at submit and again when the
 job starts. See :ref:`rbac-k8s-jobs`. Run the controller with ``[auth] mode =
 "required"``; without verified identities the owner name is client-asserted and
-the restriction cannot be enforced.
+the restriction cannot be enforced (``mode = "disabled"`` also admits a submit,
+since it turns authentication off entirely).
 
 .. _k8s-job-nodes-after:
 
@@ -614,6 +627,27 @@ example after the controller state was rebuilt) refuses every cluster job and
 legacy ``spur k8s up`` start, because no stop for that job arrives. Clear the
 node's cluster data as the refusal message says, then restart ``spurd``: at
 startup, with no k0s unit and an empty ``/var/lib/k0s``, it drops the record.
+
+Releasing a stuck cluster-job node
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a cluster job ends, the controller stops k0s on each of its nodes and frees
+a node only after its agent confirms the stop. A node whose agent has died keeps
+its Kubernetes role, stays out of scheduling, and its reason appears in
+``spur k8s status``; the controller logs a warning and retries every tick.
+
+If the agent will not come back, an Administrator can release the node:
+
+.. code-block:: bash
+
+   spur node remove --force <node>
+
+Without ``--force`` the removal is refused while a job cluster holds the node.
+With it, the node is removed from Spur, any jobs on it are evicted, and the
+job's cluster record is dropped once no node holds it. Spur never confirmed the
+stop, so k0s may still be running on the host. Run ``k0s reset`` on it before it
+rejoins, or it will register as schedulable while still running Kubernetes.
+``spur k8s down`` manages the legacy cluster only and does not reach it.
 
 Command reference
 -----------------
