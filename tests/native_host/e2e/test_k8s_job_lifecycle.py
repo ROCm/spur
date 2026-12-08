@@ -28,6 +28,7 @@ from cluster import (
     retry_until_qos_ready,
     wait_job,
     wait_node_gone,
+    wait_node_state,
     wait_until,
 )
 from test_k8s_job import (
@@ -307,6 +308,17 @@ class TestNodeLoss:
         assert code == 0, f"expected `k0s reset` on {lost_name} to succeed (exit {code}):\n{out}"
         running = [item for item in c.k8s_node_leftovers(lost, job) if item.startswith("unit ")]
         assert not running, f"expected no k0s unit running on {lost_name} after the reset, found {running}"
+
+        # The killed agent left the job's supervisor state on this host. A returning agent lets the
+        # controller reclaim it, and a job that runs there proves later tests get a healthy node.
+        _restart_agent_and_wait(c, lost)
+        wait_node_state(c, lost_name, ("idle",), timeout=120)
+        probe = parse_job_id(c.sbatch(["-J", "rejoin-probe", "-N", "1", "-w", lost_name, "-t", "2",
+                                       "-o", f"{c.remote_dir}/rejoin-probe.out", "--wrap", "true"]))
+        assert probe is not None, f"the probe job pinned to {lost_name} was not accepted"
+        assert wait_job(c, probe, timeout=TEARDOWN_SECS) == "CD", (
+            f"expected a job on the rejoined node {lost_name} to complete:\n{c.debug_job(probe)}"
+        )
 
 
 # --- 3: preemption ----------------------------------------------------------
