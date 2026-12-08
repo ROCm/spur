@@ -249,12 +249,41 @@ Account keys
        account who has no ``qos=`` of their own inherits this list, both for
        ``sacctmgr show user`` and for job admission. Set ``qos=`` empty to clear
        it.
+   * - ``defaultqos``
+     - unset
+     - QOS applied to jobs of users in the account who have no ``defaultqos=`` of
+       their own. Set ``defaultqos=`` empty to clear it.
 
 .. note::
 
    ``modify`` sends only the fields you name; every field you omit is preserved
    (re-read from the stored record, not reset). To lift a numeric limit, set it
    to ``-1``; to clear a text field, set it empty (e.g. ``grptres=``).
+
+Account-level QOS
+~~~~~~~~~~~~~~~~~
+
+Set ``defaultqos=`` and ``qos=`` once on an account instead of on every user.
+Each QOS named must exist, and if both are given the default must be in the
+allow-list.
+
+.. code-block:: bash
+
+   sacctmgr modify account name=ml set defaultqos=normal qos=normal,highprio
+
+A job submitted without ``--qos`` falls back to the account's ``defaultqos``
+when its user association has none; see :ref:`qos-resolution` for the full
+order. The account default:
+
+- only picks a QOS when the job names none. Unlike a user's own
+  ``defaultqos``, it never limits which QOS members may request with ``--qos``.
+- is skipped for a member whose allow-list (their own ``qos=``, or the
+  account's when they have none) excludes it.
+- is not inherited by sub-accounts; only the job's direct account is used, as
+  with the allow-list.
+
+``sacctmgr show user`` and ``show assoc`` list the default a submit applies,
+including one inherited from the account.
 
 Managing users
 --------------
@@ -1482,6 +1511,8 @@ With this setup:
    ``idlefillpreemptable=yes`` on it, which makes its jobs reclaimable even while
    inside quota. It defaults to ``no`` on every QOS.
 
+.. _qos-resolution:
+
 How a job's QOS is resolved
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1489,15 +1520,18 @@ At submit, Spur resolves the job's QOS in this order, matching Slurm:
 
 1. **Explicit** ``--qos`` on the job. The named QOS must exist **and** be
    permitted for the association: present in the user's allow-list, or in the
-   account's allow-list when the user has none, or equal to the association's
-   default. Otherwise the job is rejected with ``QOS 'X' does not exist`` or
+   account's allow-list when the user has none, or equal to the user
+   association's own default. An account default never restricts this.
+   Otherwise the job is rejected with ``QOS 'X' does not exist`` or
    ``QOS 'X' is not permitted for user '…' under account '…'``.
-2. Otherwise the **association's default QOS**, if it still exists. A stale
-   default (deleted QOS) is ignored with a warning.
-3. Otherwise the cluster fallback **``accounting.default_qos``**. A configured
+2. Otherwise the **user association's default QOS**, if it still exists. A
+   stale default (deleted QOS) is ignored with a warning.
+3. Otherwise the **account's default QOS**, if it still exists and the
+   member's allow-list permits it.
+4. Otherwise the cluster fallback **``accounting.default_qos``**. A configured
    fallback that exists but is not permitted for the association is ignored with
    a warning.
-4. Otherwise, if ``accounting.require_qos`` is ``true``, the job is **rejected**
+5. Otherwise, if ``accounting.require_qos`` is ``true``, the job is **rejected**
    (``no QOS specified and no default QOS is configured for this user/account``).
    If ``require_qos`` is ``false``, the job runs with no QOS.
 
