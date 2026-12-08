@@ -257,7 +257,7 @@ impl ClusterSupervisor {
         }
 
         // 2. Ensure enabled (survives reboot).
-        if !self.unit_status_is(&["is-enabled"], "enabled").await {
+        if !self.unit_status_known(&["is-enabled"], "enabled").await? {
             info!(unit = %self.unit_file_name(), "enabling unit");
             self.systemctl(&["enable", &self.unit_file_name()]).await?;
             changed = true;
@@ -265,7 +265,7 @@ impl ClusterSupervisor {
 
         // 3. Ensure active. systemd `Restart=always` handles process crashes; this catches a unit
         //    that was stopped/disabled out-of-band (which Restart= does not cover).
-        if !self.unit_status_is(&["is-active"], "active").await {
+        if !self.unit_status_known(&["is-active"], "active").await? {
             info!(unit = %self.unit_file_name(), "unit not active; starting");
             self.systemctl(&["start", &self.unit_file_name()]).await?;
             changed = true;
@@ -275,9 +275,7 @@ impl ClusterSupervisor {
     }
 
     async fn systemd_available(&self) -> bool {
-        Command::new("systemctl")
-            .arg("--version")
-            .output()
+        systemctl_output(&["--version"], SYSTEMCTL_PROBE_TIMEOUT)
             .await
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -295,7 +293,7 @@ impl ClusterSupervisor {
     }
 
     async fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
-        let out = Command::new("systemctl").args(args).output().await?;
+        let out = systemctl_output(args, SYSTEMCTL_CONTROL_TIMEOUT).await?;
         if !out.status.success() {
             anyhow::bail!(
                 "systemctl {:?} failed: {}",
@@ -307,52 +305,83 @@ impl ClusterSupervisor {
     }
 
     /// `systemctl <verb> <unit>` and compare the trimmed stdout to `expect`
-    /// (e.g. is-active -> "active", is-enabled -> "enabled").
-    async fn unit_status_is(&self, verb: &[&str], expect: &str) -> bool {
+    /// (e.g. is-active -> "active", is-enabled -> "enabled"). `None` when the probe timed out:
+    /// that says nothing about the unit.
+    async fn unit_status(&self, verb: &[&str], expect: &str) -> Option<bool> {
         let unit = self.unit_file_name();
         let mut args: Vec<&str> = verb.to_vec();
         args.push(&unit);
-        Command::new("systemctl")
-            .args(&args)
-            .output()
-            .await
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == expect)
-            .unwrap_or(false)
+        status_verdict(
+            systemctl_output(&args, SYSTEMCTL_PROBE_TIMEOUT).await,
+            expect,
+        )
     }
 
-    /// systemd active-state of the unit ("active"/"inactive"/"failed"/"activating"/"unknown").
-    async fn component_state(&self) -> String {
+    /// [`Self::unit_status`] where a timeout is an error, so a caller that would act on "no" skips.
+    async fn unit_status_known(&self, verb: &[&str], expect: &str) -> anyhow::Result<bool> {
         let unit = self.unit_file_name();
-        Command::new("systemctl")
-            .args(["show", &unit, "-p", "ActiveState", "--value"])
-            .output()
+        self.unit_status(verb, expect)
             .await
+            .with_context(|| format!("timed out probing {unit}"))
+    }
+
+    /// [`Self::unit_status`] where a timeout reads as "no", for reporting that is not a safety check.
+    async fn unit_status_is(&self, verb: &[&str], expect: &str) -> bool {
+        self.unit_status(verb, expect).await.unwrap_or(false)
+    }
+
+    /// systemd active-state of the unit ("active"/"inactive"/"failed"/"activating"/"unknown");
+    /// `None` when the probe timed out.
+    async fn component_state_probe(&self) -> Option<String> {
+        let unit = self.unit_file_name();
+        let out = systemctl_output(
+            &["show", &unit, "-p", "ActiveState", "--value"],
+            SYSTEMCTL_PROBE_TIMEOUT,
+        )
+        .await;
+        if timed_out(&out) {
+            return None;
+        }
+        let state = out
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_string())
+            .filter(|s| !s.is_empty());
+        Some(state.unwrap_or_else(|| "unknown".to_string()))
     }
 
-    /// systemd `NRestarts` for the unit (cumulative auto-restarts); 0 when unknown/unavailable.
-    async fn unit_restart_count(&self) -> u64 {
+    async fn component_state(&self) -> String {
+        let probed = self.component_state_probe().await;
+        probed.unwrap_or_else(|| "unknown".to_string())
+    }
+
+    /// systemd `NRestarts` for the unit (cumulative auto-restarts); 0 when unknown/unavailable,
+    /// `None` when the probe timed out.
+    async fn unit_restart_count(&self) -> Option<u64> {
         let unit = self.unit_file_name();
-        Command::new("systemctl")
-            .args(["show", &unit, "-p", "NRestarts", "--value"])
-            .output()
-            .await
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .unwrap_or(0)
+        let out = systemctl_output(
+            &["show", &unit, "-p", "NRestarts", "--value"],
+            SYSTEMCTL_PROBE_TIMEOUT,
+        )
+        .await;
+        if timed_out(&out) {
+            return None;
+        }
+        Some(
+            out.ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                .unwrap_or(0),
+        )
     }
 
     /// Who wrote the unit systemd actually loaded. Reads `FragmentPath` rather than `unit_path`
     /// so a same-named unit installed elsewhere is judged by its own file.
     async fn unit_owner(&self) -> UnitOwner {
         let unit = self.unit_file_name();
-        let out = match Command::new("systemctl")
-            .args(["show", &unit, "-p", "FragmentPath", "--value"])
-            .output()
-            .await
+        let out = match systemctl_output(
+            &["show", &unit, "-p", "FragmentPath", "--value"],
+            SYSTEMCTL_PROBE_TIMEOUT,
+        )
+        .await
         {
             Ok(out) => out,
             Err(e) => return probe_failure_owner(Some(&e), systemd_is_booted()),
@@ -407,7 +436,7 @@ impl ClusterSupervisor {
     /// an absent unit is fine, but that also hides a real failure (no privilege, a stuck stop).
     async fn disable_and_confirm(&self) -> anyhow::Result<()> {
         self.disable_unit().await;
-        if self.unit_status_is(&["is-active"], "active").await {
+        if self.unit_status(&["is-active"], "active").await != Some(false) {
             return Err(StillActive(self.unit_file_name()).into());
         }
         Ok(())
@@ -1210,6 +1239,53 @@ async fn within<T>(
         .map_err(|_| anyhow::anyhow!("timed out after {}s trying to {what}", limit.as_secs()))?
 }
 
+/// Bound on one read-only `systemctl` probe, which runs under the fence in the heal tick.
+const SYSTEMCTL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on a `systemctl` that changes a unit; a stop's `disable --now` waits for the unit to end.
+const SYSTEMCTL_CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Bound on a whole heal tick, which holds the fence throughout.
+const HEAL_STEP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Runs `systemctl` for at most `limit` and kills it on timeout, which fails with `TimedOut`.
+async fn systemctl_output(args: &[&str], limit: Duration) -> std::io::Result<std::process::Output> {
+    let run = Command::new("systemctl")
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(limit, run)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+fn timed_out<T>(result: &std::io::Result<T>) -> bool {
+    result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// Whether the probe's stdout is `expect`; `None` for a timeout, any other failure reads as "no".
+fn status_verdict(out: std::io::Result<std::process::Output>, expect: &str) -> Option<bool> {
+    if timed_out(&out) {
+        return None;
+    }
+    Some(
+        out.map(|o| String::from_utf8_lossy(&o.stdout).trim() == expect)
+            .unwrap_or(false),
+    )
+}
+
+/// A spurd unit whose enabled or active state could not be probed is of unknown owner, which
+/// reads as an undetermined presence, never as no unit.
+fn owner_after_probes(owner: UnitOwner, enabled: Option<bool>, state: Option<&str>) -> UnitOwner {
+    if enabled.is_none() || state.is_none() {
+        return UnitOwner::Unknown;
+    }
+    owner
+}
+
 /// Upper bound on one `kubectl get nodes`. The request timeout inside it is shorter so kubectl
 /// reports its own failure first, and both stay under the controller's wait for this call.
 const LIST_NODES_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1635,13 +1711,16 @@ impl K0sAgent {
         for role in [ClusterRole::Controller, ClusterRole::Worker] {
             let probe = self.probe_supervisor(role);
             let owner = probe.unit_owner().await;
-            let (enabled, state) = if owner == UnitOwner::Spurd {
+            let (owner, enabled, state) = if owner == UnitOwner::Spurd {
+                let enabled = probe.unit_status(&["is-enabled"], "enabled").await;
+                let state = probe.component_state_probe().await;
                 (
-                    probe.unit_status_is(&["is-enabled"], "enabled").await,
-                    probe.component_state().await,
+                    owner_after_probes(owner, enabled, state.as_deref()),
+                    enabled.unwrap_or(false),
+                    state.unwrap_or_else(|| "unknown".to_string()),
                 )
             } else {
-                (false, "inactive".to_string())
+                (owner, false, "inactive".to_string())
             };
             units.push(UnitObservation {
                 role,
@@ -1954,7 +2033,7 @@ impl K0sAgent {
         let state = sup.component_state().await;
         self.status.set_unit_active(state == "active");
         self.status
-            .set_restart_count(sup.unit_restart_count().await);
+            .set_restart_count(sup.unit_restart_count().await.unwrap_or(0));
         // Record the install→active span only when an install actually happened and the unit came
         // up, so a later start failure never emits a spurious sample.
         if let Some(began) = install_began.filter(|_| state == "active") {
@@ -2320,7 +2399,8 @@ impl K0sAgent {
             match probe.unit_owner().await {
                 UnitOwner::Spurd | UnitOwner::Unknown => ours.push(probe),
                 UnitOwner::Foreign => {
-                    foreign_running |= probe.unit_status_is(&["is-active"], "active").await;
+                    foreign_running |=
+                        probe.unit_status(&["is-active"], "active").await != Some(false);
                 }
                 UnitOwner::Absent | UnitOwner::NoSystemd => {}
             }
@@ -2679,20 +2759,45 @@ impl K0sAgent {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
-            // The fence keeps a tick from re-enabling a unit a stop for its job just fenced; it
-            // never covers a download or `k0s reset`.
-            let _fence = self.fence.lock().await;
-            self.adopt_untracked_job_unit(None, || self.find_running_unit())
+            let finished = self
+                .heal_under_fence(HEAL_STEP_TIMEOUT, || self.heal_once())
                 .await;
-            if let Some(sup) = self.healable().await {
-                if let Err(e) = sup.reconcile_once().await {
-                    warn!(error = %e, "k0s component reconcile failed");
-                }
-                self.status
-                    .set_unit_active(sup.unit_status_is(&["is-active"], "active").await);
-                self.status
-                    .set_restart_count(sup.unit_restart_count().await);
+            if !finished {
+                warn!("k0s heal tick gave up: systemd did not answer in time");
             }
+        }
+    }
+
+    /// Runs `heal` holding the fence for at most `limit`; the fence is free again when it returns
+    /// `false`, so a stalled systemd cannot keep a stop from recording its fence. The fence keeps a
+    /// tick from re-enabling a unit a stop for its job just fenced; it never covers a download or
+    /// `k0s reset`.
+    async fn heal_under_fence<F, Fut>(&self, limit: Duration, heal: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let held = async {
+            let _fence = self.fence.lock().await;
+            heal().await;
+        };
+        tokio::time::timeout(limit, held).await.is_ok()
+    }
+
+    async fn heal_once(&self) {
+        self.adopt_untracked_job_unit(None, || self.find_running_unit())
+            .await;
+        let Some(sup) = self.healable().await else {
+            return;
+        };
+        if let Err(e) = sup.reconcile_once().await {
+            warn!(error = %e, "k0s component reconcile failed");
+        }
+        if let Some(active) = sup.unit_status(&["is-active"], "active").await {
+            self.status.set_unit_active(active);
+        }
+        if let Some(restarts) = sup.unit_restart_count().await {
+            self.status.set_restart_count(restarts);
         }
     }
 }
@@ -5212,5 +5317,91 @@ mod tests {
         );
         assert!(agent.fence.try_lock().is_ok(), "the fence is free again");
         assert!(agent.active.lock().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_heal_tick_releases_the_fence_and_a_stop_proceeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+
+        let finished = agent
+            .heal_under_fence(HEAL_STEP_TIMEOUT, std::future::pending::<()>)
+            .await;
+        assert!(!finished, "the tick gave up");
+        assert!(agent.fence.try_lock().is_ok(), "the fence is free again");
+
+        agent
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::None },
+                || async {
+                    agent.active.lock().await.take();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_that_finishes_reports_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        assert!(agent.heal_under_fence(HEAL_STEP_TIMEOUT, || async {}).await);
+        assert!(agent.fence.try_lock().is_ok());
+    }
+
+    fn probe_output(stdout: &str) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_probe_timeout_is_undetermined_not_a_negative_answer() {
+        let timeout: std::io::Result<std::process::Output> =
+            Err(std::io::ErrorKind::TimedOut.into());
+        assert_eq!(status_verdict(timeout, "active"), None);
+        assert_eq!(
+            status_verdict(probe_output("inactive\n"), "active"),
+            Some(false)
+        );
+        assert_eq!(
+            status_verdict(probe_output("active\n"), "active"),
+            Some(true)
+        );
+        let missing: std::io::Result<std::process::Output> =
+            Err(std::io::ErrorKind::NotFound.into());
+        assert_eq!(status_verdict(missing, "active"), Some(false));
+    }
+
+    #[test]
+    fn a_unit_whose_probe_timed_out_is_never_read_as_no_unit() {
+        let owner = owner_after_probes(UnitOwner::Spurd, None, Some("active"));
+        assert_eq!(
+            unit_presence(owner, false, "active"),
+            UnitPresence::Undetermined
+        );
+        let owner = owner_after_probes(UnitOwner::Spurd, Some(false), None);
+        assert_eq!(
+            unit_presence(owner, false, "unknown"),
+            UnitPresence::Undetermined
+        );
+        assert_eq!(
+            owner_after_probes(UnitOwner::Spurd, Some(true), Some("active")),
+            UnitOwner::Spurd
+        );
+        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            probe_failure_owner(Some(&timed_out), true),
+            UnitOwner::Unknown
+        );
     }
 }

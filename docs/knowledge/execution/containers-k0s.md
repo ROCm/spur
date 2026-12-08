@@ -362,7 +362,13 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   under the fence, and a start refused there because its job was stopped removes the token,
   config and CDI spec it wrote (only paths this start wrote).
 - The heal tick (`supervise`) takes the fence and skips a recorded job that is in the stopped
-  list; with no recorded job it heals as before.
+  list; with no recorded job it heals as before. The whole tick is bounded by
+  `HEAL_STEP_TIMEOUT` (`heal_under_fence`), and every `systemctl` runs through `systemctl_output`
+  (probes `SYSTEMCTL_PROBE_TIMEOUT`, unit-changing calls `SYSTEMCTL_CONTROL_TIMEOUT`, child killed
+  on timeout), so a stalled systemd costs a tick, not the fence. A timed-out probe is `None`
+  (`unit_status`), never "no": reconcile skips, `disable_and_confirm` reports `StillActive`, and an
+  owned unit whose probe timed out is `UnitOwner::Unknown` (`UnitPresence::Undetermined`). Keep any
+  new subprocess under the fence on `systemctl_output` or an equivalent bound.
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
   or stop for a non-zero job fail with an error naming the file (no repair, no
   `FailedPrecondition`). A zero-id start, like a kubeconfig or join-token request
