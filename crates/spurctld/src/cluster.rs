@@ -25675,7 +25675,7 @@ state = "UP"
             nodes: &[],
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
@@ -25717,7 +25717,7 @@ state = "UP"
             nodes: &[],
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
@@ -26857,7 +26857,7 @@ state = "UP"
             nodes: &[],
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
@@ -26892,7 +26892,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -26913,7 +26913,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -26946,7 +26946,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -26970,7 +26970,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let mut excl_spec = basic_spec("excl");
@@ -27080,7 +27080,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27114,7 +27114,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27153,7 +27153,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27196,7 +27196,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27251,7 +27251,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27306,7 +27306,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27341,7 +27341,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27373,7 +27373,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27413,7 +27413,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
@@ -27596,7 +27596,7 @@ state = "UP"
             nodes: &[],
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let snapshot = cm.get_job(job_id).unwrap();
@@ -30226,7 +30226,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             fabric: None,
             busy_until: &busy_until,
             preemption_handoffs: &handoffs,
@@ -33912,7 +33912,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         use spur_sched::traits::Scheduler as _;
@@ -34682,7 +34682,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         use spur_sched::traits::Scheduler as _;
@@ -34765,7 +34765,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         use spur_sched::traits::Scheduler as _;
@@ -37428,7 +37428,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let snap = cm.get_job(job).unwrap();
