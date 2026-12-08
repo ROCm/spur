@@ -27405,7 +27405,7 @@ state = "UP"
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         cm.update_pending_reasons(&[&snapshot], &state);
