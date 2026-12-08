@@ -9,6 +9,7 @@ See docs/developer/building.rst for full environment variable reference.
 
 import logging
 import os
+import warnings
 from pathlib import Path
 
 import pytest
@@ -352,7 +353,11 @@ def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
     c.provision()
     # Every test submits as root with ``sudo -u root``, whatever user spurd runs as.
     c.root_agent_preflight()
-    _reset_k0s_all_nodes(c)
+    try:
+        _reset_k0s_all_nodes(c, strict=True)
+    except Exception:
+        c.teardown()
+        raise
     cluster = {
         "enabled": True,
         "cni": "kuberouter",
@@ -389,7 +394,7 @@ def _finish_k8s_job_cluster(c):
     except Exception:
         logger.warning("cluster job teardown did not converge; forcing a k0s reset", exc_info=True)
     c.teardown()
-    _reset_k0s_all_nodes(c)
+    _reset_k0s_all_nodes(c, strict=True)
 
 
 @pytest.fixture
@@ -747,39 +752,98 @@ def raw_wg_mesh(ssh_nodes, remote_bin_dir):
     c.teardown()
 
 
-def _reset_k0s_all_nodes(c):
-    """Forcibly reset k0s on every node, independent of the controller.
+# Where spurd keeps a cluster job's per-node state outside its own state dir: the slice units
+# (``spurk8s_<job>.slice``, with a ``.reset-owed`` marker beside each) and the kubeconfig directory.
+_JOB_SLICE_GLOB = "/run/systemd/system/spurk8s_*"
+_JOB_SLICE_CGROUP_GLOB = "/sys/fs/cgroup/spurk8s_*.slice"
+_JOB_RUN_DIR = "/run/spur/k8s"
 
-    `spur k8s down --reset` only flags phase=Down; the controller's reconcile
-    loop stops the k0s components *asynchronously*. Because the fixture kills
-    spurctld/spurd right after (c.teardown()), that async reset is cut off — so
-    without this, k0s services and the etcd datadir survive and the NEXT wg_k0s
-    test inherits dirty state (membership won't shrink, the API server refuses
-    connections). Reset each node directly so every test starts from a clean slate.
+
+def _job_slice_leftovers(node) -> list[str]:
+    """Slice units, reset-owed markers and slice cgroups of cluster jobs on *node*; empty on a
+    tree that has none."""
+    out = node.exec_allow_fail(f"ls -d {_JOB_SLICE_GLOB} {_JOB_SLICE_CGROUP_GLOB} 2>/dev/null")
+    return [path for path in out.split() if "spurk8s_" in path]
+
+
+def _holds_k0s_state(node) -> bool:
+    """Whether *node* has k0s data or a k0s unit, so that a reset has something to do."""
+    if node.exec_allow_fail("test -e /var/lib/k0s && echo yes || echo no").strip() == "yes":
+        return True
+    loaded = node.exec_allow_fail(
+        "for u in k0scontroller k0sworker; do systemctl show $u -p LoadState --value 2>/dev/null; done"
+    )
+    return "loaded" in loaded.split()
+
+
+def _spurd_unit_files(node) -> list[str]:
+    """The k0s unit files spurd wrote on *node*. Spurd removes them itself at teardown, so a
+    killed agent leaves them behind."""
+    out = node.exec_allow_fail(
+        "for u in k0scontroller k0sworker; do "
+        'f=$(systemctl show $u -p FragmentPath --value 2>/dev/null); '
+        'if [ -n "$f" ] && grep -q "(managed by spurd)" "$f" 2>/dev/null; then echo "$f"; fi; done'
+    )
+    return out.split()
+
+
+def _reset_k0s_node(sudo: str, node) -> str | None:
+    """Reset k0s on one node and clear what cluster jobs left beside it. Returns why it could not,
+    leaving the node's data untouched: removing /var/lib/k0s under a failed reset can strand
+    kubelet mounts that only a manual umount clears."""
+    unit_files = _spurd_unit_files(node)
+    node.exec_allow_fail(f"{sudo}systemctl stop k0scontroller k0sworker 2>/dev/null || true")
+    slices = _job_slice_leftovers(node)
+    if slices:
+        node.exec_allow_fail(f"{sudo}systemctl stop 'spurk8s_*.slice' 2>/dev/null || true")
+
+    if _holds_k0s_state(node):
+        # `sudo` can drop /usr/local/bin from PATH, so the binary is resolved before it.
+        k0s = '"$(command -v k0s || echo /usr/local/bin/k0s)"'
+        node.exec_allow_fail(f"{sudo}{k0s} stop 2>/dev/null || true")
+        code, out = node.exec_with_exit(f"{sudo}{k0s} reset 2>&1")
+        if code != 0:
+            return f"k0s reset exited {code}: {out.strip()[-400:]}"
+        node.exec_allow_fail(f"{sudo}rm -rf /var/lib/k0s 2>/dev/null || true")
+        if node.exec_allow_fail("test -e /var/lib/k0s && echo DIRTY || echo CLEAN").strip() != "CLEAN":
+            return "k0s reset left /var/lib/k0s behind"
+
+    node.exec_allow_fail(f"{sudo}rm -rf /etc/k0s /run/k0s {_JOB_RUN_DIR} 2>/dev/null || true")
+    if unit_files:
+        node.exec_allow_fail(f"{sudo}rm -f {' '.join(unit_files)} 2>/dev/null || true")
+        node.exec_allow_fail(f"{sudo}systemctl daemon-reload 2>/dev/null || true")
+    if slices:
+        node.exec_allow_fail(f"{sudo}sh -c 'rm -rf {_JOB_SLICE_GLOB}' 2>/dev/null || true")
+        node.exec_allow_fail(f"{sudo}systemctl daemon-reload 2>/dev/null || true")
+        node.exec_allow_fail(f"{sudo}sh -c 'rmdir {_JOB_SLICE_CGROUP_GLOB} 2>/dev/null; true'")
+        left = _job_slice_leftovers(node)
+        if left:
+            return f"cluster job slices remain: {left}"
+    return None
+
+
+def _reset_k0s_all_nodes(c, *, strict: bool = False):
+    """Reset k0s on every node, independent of the controller, so every test starts clean.
+
+    `spur k8s down --reset` only flags phase=Down and the controller stops k0s asynchronously, so
+    killing the daemons right after cuts it off and the next test inherits k0s units and etcd data.
+    A node whose reset failed keeps its data and is reported: with *strict* as an error after every
+    node was tried, otherwise as a warning.
     """
     sudo = c._sudo_prefix()
+    failures = {}
     for node in c.nodes:
-        node.exec_allow_fail(
-            f"{sudo}systemctl stop k0scontroller k0sworker 2>/dev/null || true"
-        )
-        node.exec_allow_fail(f"{sudo}k0s stop 2>/dev/null || true")
-        node.exec_allow_fail(f"{sudo}k0s reset 2>/dev/null || true")
-        node.exec_allow_fail(
-            f"{sudo}rm -rf /etc/k0s /var/lib/k0s /run/k0s 2>/dev/null || true"
-        )
-        # Best-effort steps above (|| true) can't wedge teardown — but a reset
-        # that silently failed would resurface as a baffling failure in the NEXT
-        # test that inherits the leftover k0s state. Verify the datadir is gone
-        # and warn (naming the node) if not, so blame lands on the offender.
-        leftover = node.exec_allow_fail(
-            "test -e /var/lib/k0s && echo DIRTY || echo CLEAN"
-        )
-        if "DIRTY" in leftover:
-            logger.warning(
-                "k0s reset left /var/lib/k0s behind on %s — the next wg_k0s test "
-                "may inherit dirty state (stale etcd membership / API refusals)",
-                node.host,
-            )
+        reason = _reset_k0s_node(sudo, node)
+        if reason:
+            failures[node.host] = reason
+    if not failures:
+        return
+    detail = "; ".join(f"{host}: {reason}" for host, reason in failures.items())
+    message = f"k0s was not reset, so the next test may inherit its state ({detail})"
+    if strict:
+        raise RuntimeError(message)
+    logger.error(message)
+    warnings.warn(message, RuntimeWarning, stacklevel=2)
 
 
 def _deploy_wg_k0s(ssh_nodes, remote_bin_dir, *, control_plane_index: int = 0):
