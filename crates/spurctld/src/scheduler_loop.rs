@@ -12988,7 +12988,7 @@ pub(crate) mod tests {
                     nodes: &nodes,
                     partitions: &partitions,
                     reservations: &reservations,
-                    topology: None,
+                    topologies: &spur_core::topology::TopologySet::default(),
                     fabric: None,
                     busy_until: &busy_until,
                     preemption_handoffs: &HashMap::new(),
