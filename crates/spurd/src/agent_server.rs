@@ -27771,6 +27771,7 @@ mod tests {
                     signal: Some(0),
                     job_pid: 0,
                     cgroup_path: String::new(),
+                    start_acknowledged: true,
                 };
                 let reply = serde_json::to_string(&state).expect("encode state");
                 let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
@@ -32498,6 +32499,7 @@ mod tests {
                             signal: None,
                             job_pid,
                             cgroup_path: String::new(),
+                            start_acknowledged: true,
                         })
                         .expect("encode state");
                         writer
