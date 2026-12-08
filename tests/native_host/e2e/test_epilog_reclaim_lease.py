@@ -35,6 +35,7 @@ CLEANUP_PINNED_SECS = 40
 CLEANUP_TIMEOUT_SECS = 90
 # Unique sleep duration so the cleanup pkill matches only this suite's processes.
 PINNER_MARKER = 161803
+PINNERS = 4
 
 SLOW_EPILOG = """\
 #!/bin/bash
@@ -244,10 +245,13 @@ class TestCleanupHoldsTheNode:
         script = cluster.write_file(
             "pinned-cleanup.sh",
             "#!/bin/bash\n"
+            # Exit on the stop's SIGTERM so cleanup starts at once rather than
+            # after the kill wait, which the pinners would spend filling the cgroup.
+            "trap 'exit 0' TERM\n"
             "while IFS= read -r line; do\n"
             f'  case "$line" in 0::*) echo "${{line#0::}}" > {cg_file} ;; esac\n'
             "done < /proc/self/cgroup\n"
-            "sleep 600\n",
+            "sleep 600 &\nwait\n",
         )
         job_id = parse_job_id(cluster.sbatch(["-J", "pinned-cleanup", "-w", name, script]))
         assert job_id is not None
@@ -263,7 +267,12 @@ class TestCleanupHoldsTheNode:
             PINNER.format(procs=f"/sys/fs/cgroup{cgroup}/cgroup.procs", stop=stop),
         )
         try:
-            node.exec(f"{sudo}setsid nohup python3 {pinner} > /dev/null 2>&1 &")
+            # Several pinners: one alone can be between processes at the instant a
+            # reap attempt looks, which empties the cgroup for good.
+            node.exec(
+                f"for i in $(seq 1 {PINNERS}); do "
+                f"{sudo}setsid nohup python3 {pinner} > /dev/null 2>&1 & done"
+            )
             cluster.scancel(job_id)
             time.sleep(CLEANUP_PINNED_SECS)
             assert node.exec_allow_fail("pgrep -x spurstepd || true").strip(), (

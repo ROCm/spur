@@ -322,13 +322,9 @@ pub(crate) fn reap_once(path: &Path) -> io::Result<bool> {
     reap_tree(path)
 }
 
-fn reap_tree(path: &Path) -> io::Result<bool> {
-    match fs::remove_dir(path) {
-        Ok(()) => return Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(_) => {}
-    }
-    kill_tree(path)?;
+/// Whether the cgroup, or anything under it, still holds a process. Unreadable
+/// or malformed events are an error so callers choose which way to fail.
+fn cgroup_populated(path: &Path) -> io::Result<bool> {
     let events = fs::read_to_string(path.join("cgroup.events"))?;
     let populated = events.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
@@ -337,14 +333,54 @@ fn reap_tree(path: &Path) -> io::Result<bool> {
             .flatten()
     });
     match populated {
-        Some("1") => return Ok(false),
-        Some("0") => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing cgroup population",
-            ))
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing cgroup population",
+        )),
+    }
+}
+
+/// The other step leaves of `own_leaf`'s job that still hold processes. A leaf
+/// whose population cannot be read counts as gone, so a damaged sibling never
+/// holds a stop open past its bound.
+pub(crate) fn populated_sibling_steps(own_leaf: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some(job_node) = own_leaf.parent() else {
+        return Ok(Vec::new());
+    };
+    let entries = match fs::read_dir(job_node) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut populated = Vec::new();
+    for entry in entries {
+        // One bad entry says nothing about the others, so it is skipped alone.
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let is_step = entry.file_name().to_string_lossy().starts_with("step_");
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_step || path == own_leaf || !is_dir {
+            continue;
         }
+        if cgroup_populated(&path).unwrap_or(false) {
+            populated.push(path);
+        }
+    }
+    populated.sort();
+    Ok(populated)
+}
+
+fn reap_tree(path: &Path) -> io::Result<bool> {
+    match fs::remove_dir(path) {
+        Ok(()) => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(_) => {}
+    }
+    kill_tree(path)?;
+    if cgroup_populated(path)? {
+        return Ok(false);
     }
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -476,6 +512,81 @@ mod tests {
         assert_eq!(restarted.records().unwrap()[0].deadline_unix_ms, 0);
         assert!(!restarted.track(&record).unwrap());
         assert!(restarted.quarantine_acknowledged(&record).unwrap());
+    }
+
+    fn job_with_leaves(root: &Path, leaves: &[(&str, &str)]) -> PathBuf {
+        let job = root.join("job_7_0");
+        for (name, events) in leaves {
+            let leaf = job.join(name);
+            fs::create_dir_all(&leaf).unwrap();
+            fs::write(leaf.join("cgroup.events"), events).unwrap();
+        }
+        job
+    }
+
+    #[test]
+    fn populated_siblings_lists_only_other_populated_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job_with_leaves(
+            dir.path(),
+            &[
+                ("step_batch", "populated 1\nfrozen 0\n"),
+                ("step_0", "populated 1\nfrozen 0\n"),
+                ("step_1", "populated 0\nfrozen 0\n"),
+            ],
+        );
+        assert_eq!(
+            populated_sibling_steps(&job.join("step_batch")).unwrap(),
+            vec![job.join("step_0")]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_sibling_counts_as_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job_with_leaves(
+            dir.path(),
+            &[("step_batch", "populated 1\n"), ("step_0", "populated 1\n")],
+        );
+        fs::remove_file(job.join("step_0").join("cgroup.events")).unwrap();
+        assert!(populated_sibling_steps(&job.join("step_batch"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_bad_entry_beside_a_populated_sibling_does_not_hide_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job_with_leaves(
+            dir.path(),
+            &[
+                ("step_batch", "populated 1\n"),
+                ("step_0", "populated 1\n"),
+                ("step_1", "populated 1\n"),
+                ("step_2", "garbage\n"),
+            ],
+        );
+        fs::remove_file(job.join("step_1").join("cgroup.events")).unwrap();
+        fs::write(job.join("step_file"), "").unwrap();
+        assert_eq!(
+            populated_sibling_steps(&job.join("step_batch")).unwrap(),
+            vec![job.join("step_0")]
+        );
+    }
+
+    #[test]
+    fn a_job_without_other_leaves_has_no_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job_with_leaves(dir.path(), &[("step_batch", "populated 1\n")]);
+        fs::write(job.join("cgroup.events"), "populated 1\n").unwrap();
+        assert!(populated_sibling_steps(&job.join("step_batch"))
+            .unwrap()
+            .is_empty());
+        assert!(
+            populated_sibling_steps(&dir.path().join("job_9_0").join("step_batch"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

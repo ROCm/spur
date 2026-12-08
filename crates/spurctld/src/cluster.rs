@@ -111,7 +111,7 @@ pub(crate) fn warn_if_complete_wait_too_short(config: &spur_core::config::SlurmC
             timeout_kill_wait_secs = config.scheduler.effective_timeout_kill_wait_secs(),
             cgroup_cleanup_timeout_secs = config.cgroup.cleanup_timeout_secs,
             epilog_timeout_secs = config.hooks.epilog_timeout_secs,
-            "scheduler.complete_wait_secs should exceed complete_wait_floor_secs (the larger kill wait plus cgroup.cleanup_timeout_secs plus hooks.epilog_timeout_secs and its kill sequence), or a job still being killed, cleaned up, or in its epilog is force-finished and its unreported nodes are drained"
+            "scheduler.complete_wait_secs should exceed complete_wait_floor_secs (the larger kill wait plus the sibling margin plus cgroup.cleanup_timeout_secs plus hooks.epilog_timeout_secs and its kill sequence), or a job still being killed, cleaned up, or in its epilog is force-finished and its unreported nodes are drained"
         );
     }
 }
@@ -7700,6 +7700,7 @@ impl ClusterManager {
             }
         }
         new_config.auth.check_private_data()?;
+        new_config.check_topology()?;
         if let Some(warning) = new_config.auth.private_data_warning() {
             warn!("{warning}");
         }
@@ -15910,6 +15911,41 @@ state = "UP"
             .validate_step_bindings(&job, &job.allocated_nodes)
             .unwrap_err();
         assert!(error.to_string().contains("block file"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_rejects_a_cyclic_switch_hierarchy_and_keeps_the_old_one() {
+        let dir = TempDir::new().unwrap();
+        let conf = r#"cluster_name = "test"
+[topology]
+plugin = "tree"
+[[topology.switches]]
+name = "leaf0"
+nodes = "n[0-1]"
+[[topology.switches]]
+name = "a"
+switches = "leaf0"
+"#;
+        let (cm, conf_path) = test_cluster_with_conf_file(&dir, conf).await;
+        let cyclic = format!("{conf}[[topology.switches]]\nname = \"b\"\nswitches = \"a\"\n")
+            .replace(r#"switches = "leaf0""#, r#"switches = "leaf0,b""#);
+        std::fs::write(&conf_path, cyclic).unwrap();
+
+        let err = cm.reconfigure().unwrap_err().to_string();
+        assert!(
+            err.contains("switch hierarchy has a cycle: a -> b -> a"),
+            "{err}"
+        );
+        let names: Vec<_> = cm
+            .config()
+            .topology
+            .as_ref()
+            .unwrap()
+            .switches
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(names, ["leaf0", "a"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -43515,8 +43551,8 @@ state = "UP"
         let cap = super::recovery_hold_cap(timeout, &config);
 
         assert_eq!(cap, std::time::Duration::from_secs(budget));
-        // 221 s kill wait, cleanup, and epilog, plus a 30 s heartbeat.
-        assert_eq!(cap, std::time::Duration::from_secs(251));
+        // 226 s kill wait, sibling margin, cleanup, and epilog, plus a 30 s heartbeat.
+        assert_eq!(cap, std::time::Duration::from_secs(256));
     }
 
     #[test]

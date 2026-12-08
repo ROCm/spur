@@ -25,7 +25,7 @@ pub struct Switch {
     pub children: Vec<String>,
     /// Parent switch name (None for root switches).
     pub parent: Option<String>,
-    /// Depth from root (root = 0, leaf = max depth).
+    /// Shortest distance from a root (root = 0).
     pub depth: u32,
 }
 
@@ -172,7 +172,12 @@ impl TopologyTree {
         let mut queue: std::collections::VecDeque<(String, u32)> =
             roots.into_iter().map(|name| (name, 0)).collect();
 
+        // A cyclic hierarchy reachable from a root would otherwise loop forever.
+        let mut placed = BTreeSet::new();
         while let Some((name, depth)) = queue.pop_front() {
+            if !placed.insert(name.clone()) {
+                continue;
+            }
             let children = if let Some(sw) = switches.get_mut(&name) {
                 sw.depth = depth;
                 sw.children.clone()
@@ -260,17 +265,22 @@ impl TopologyTree {
     /// Get the ancestor chain of a switch: [(hops_from_switch, ancestor_name), ...]
     fn ancestors(&self, switch_name: &str) -> Vec<(u32, String)> {
         let mut result = vec![(0, switch_name.to_string())];
-        let mut current = switch_name.to_string();
+        let mut seen = BTreeSet::from([switch_name]);
+        let mut current = switch_name;
         let mut hops = 1;
 
-        while let Some(sw) = self.switches.get(&current) {
-            if let Some(ref parent) = sw.parent {
-                result.push((hops, parent.clone()));
-                current = parent.clone();
-                hops += 1;
-            } else {
+        // Stop at a repeated switch: a parent cycle has no root to reach.
+        while let Some(parent) = self
+            .switches
+            .get(current)
+            .and_then(|sw| sw.parent.as_deref())
+        {
+            if !seen.insert(parent) {
                 break;
             }
+            result.push((hops, parent.to_string()));
+            current = parent;
+            hops += 1;
         }
 
         result
@@ -394,6 +404,34 @@ pub struct TopologyConfig {
 }
 
 impl TopologyConfig {
+    /// Reject a switch hierarchy with a cycle; it has no root, so no distance
+    /// or locality is defined for it. Multiple parents and unknown children
+    /// stay allowed.
+    pub fn check_switch_hierarchy(&self) -> Result<(), crate::config::ConfigError> {
+        let children: HashMap<&str, Vec<&str>> = self
+            .switches
+            .iter()
+            .map(|sw| {
+                let listed = sw
+                    .switches
+                    .as_deref()
+                    .map(|list| list.split(',').map(str::trim).collect())
+                    .unwrap_or_default();
+                (sw.name.as_str(), listed)
+            })
+            .collect();
+        let mut done = BTreeSet::new();
+        for sw in &self.switches {
+            if let Some(cycle) = find_cycle(&sw.name, &children, &mut done) {
+                return Err(crate::config::ConfigError::InvalidValue {
+                    field: "topology.switches".into(),
+                    value: format!("switch hierarchy has a cycle: {}", cycle.join(" -> ")),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn build(
         &self,
         nodes: &[crate::node::Node],
@@ -468,6 +506,43 @@ impl ExternalFabricConfig {
             .transpose()?;
         Ok(())
     }
+}
+
+/// Depth-first search from `start`; returns the first cycle found as a path that
+/// starts and ends at the same switch. Iterative so a deep chain cannot
+/// overflow the stack of the thread running reconfigure.
+fn find_cycle<'a>(
+    start: &'a str,
+    children: &HashMap<&'a str, Vec<&'a str>>,
+    done: &mut BTreeSet<&'a str>,
+) -> Option<Vec<&'a str>> {
+    if done.contains(start) {
+        return None;
+    }
+    // Each frame is a switch on the current path and its next child to visit.
+    let mut path: Vec<(&str, usize)> = vec![(start, 0)];
+    let mut on_path = BTreeSet::from([start]);
+    while let Some((name, index)) = path.last_mut() {
+        let name = *name;
+        let Some(&child) = children.get(name).and_then(|listed| listed.get(*index)) else {
+            path.pop();
+            on_path.remove(name);
+            done.insert(name);
+            continue;
+        };
+        *index += 1;
+        if on_path.contains(child) {
+            let from = path.iter().position(|&(on, _)| on == child).unwrap_or(0);
+            let mut cycle: Vec<&str> = path[from..].iter().map(|&(on, _)| on).collect();
+            cycle.push(child);
+            return Some(cycle);
+        }
+        if children.contains_key(child) && !done.contains(child) {
+            path.push((child, 0));
+            on_path.insert(child);
+        }
+    }
+    None
 }
 
 fn default_topo_plugin() -> String {
@@ -840,6 +915,158 @@ mod discovery_tests {
         assert_eq!(
             tree.select_local_nodes(&["n0", "u0", "u1"], 2),
             ["n0", "u0"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod cycle_tests {
+    use super::*;
+
+    fn switch(name: &str, nodes: Option<&str>, switches: Option<&str>) -> SwitchConfig {
+        SwitchConfig {
+            name: name.into(),
+            nodes: nodes.map(Into::into),
+            switches: switches.map(Into::into),
+        }
+    }
+
+    fn leaves() -> Vec<SwitchConfig> {
+        vec![
+            switch("leaf0", Some("node[1-2]"), None),
+            switch("leaf1", Some("node[3-4]"), None),
+        ]
+    }
+
+    fn two_switch_cycle() -> Vec<SwitchConfig> {
+        let mut config = leaves();
+        config.push(switch("a", None, Some("leaf0,b")));
+        config.push(switch("b", None, Some("leaf1,a")));
+        config
+    }
+
+    fn self_listed_switch() -> Vec<SwitchConfig> {
+        let mut config = leaves();
+        config.push(switch("s", None, Some("leaf0,leaf1,s")));
+        config
+    }
+
+    fn assert_selects_three_distinct(tree: &TopologyTree) {
+        let candidates = ["node1", "node2", "node3", "node4"];
+        let selected = tree.select_local_nodes(&candidates, 3);
+        let distinct: BTreeSet<_> = selected.iter().collect();
+        assert_eq!(selected.len(), 3);
+        assert_eq!(distinct.len(), 3);
+        assert!(selected.iter().all(|node| candidates.contains(node)));
+    }
+
+    #[test]
+    fn select_local_nodes_terminates_on_a_switch_cycle() {
+        assert_selects_three_distinct(&TopologyTree::from_switches(&two_switch_cycle()));
+    }
+
+    #[test]
+    fn select_local_nodes_terminates_on_a_self_listed_switch() {
+        assert_selects_three_distinct(&TopologyTree::from_switches(&self_listed_switch()));
+    }
+
+    fn tree_config(switches: Vec<SwitchConfig>) -> TopologyConfig {
+        TopologyConfig {
+            plugin: "tree".into(),
+            switches,
+            ..Default::default()
+        }
+    }
+
+    fn cycle_error(path: &str) -> crate::config::ConfigError {
+        crate::config::ConfigError::InvalidValue {
+            field: "topology.switches".into(),
+            value: format!("switch hierarchy has a cycle: {path}"),
+        }
+    }
+
+    fn rejection(config: TopologyConfig) -> String {
+        config
+            .check_switch_hierarchy()
+            .expect_err("cycle must be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn cyclic_switch_hierarchy_is_rejected() {
+        assert_eq!(
+            rejection(tree_config(two_switch_cycle())),
+            cycle_error("a -> b -> a").to_string()
+        );
+    }
+
+    #[test]
+    fn self_listed_switch_is_rejected() {
+        assert_eq!(
+            rejection(tree_config(self_listed_switch())),
+            cycle_error("s -> s").to_string()
+        );
+    }
+
+    #[test]
+    fn deep_switch_chain_is_checked_without_exhausting_the_stack() {
+        let depth = 20_000;
+        let mut switches: Vec<_> = (0..depth)
+            .map(|i| {
+                let child = format!("s{}", i + 1);
+                switch(&format!("s{i}"), None, Some(&child))
+            })
+            .collect();
+        switches.push(switch(&format!("s{depth}"), Some("node1"), None));
+        assert!(tree_config(switches).check_switch_hierarchy().is_ok());
+    }
+
+    #[test]
+    fn cycle_reached_through_a_root_reports_only_the_cycle() {
+        let mut config = two_switch_cycle();
+        config.insert(0, switch("x", None, Some("a")));
+        assert_eq!(
+            rejection(tree_config(config)),
+            cycle_error("a -> b -> a").to_string()
+        );
+    }
+
+    #[test]
+    fn acyclic_hierarchies_are_accepted() {
+        let mut multi_parent = vec![
+            switch("s0", Some("node[1-2]"), None),
+            switch("s1", Some("node[3-4]"), None),
+        ];
+        multi_parent.push(switch("s4", None, Some("s0,s1")));
+        multi_parent.push(switch("s5", None, Some("s0,s1")));
+        let mut unknown_child = leaves();
+        unknown_child.push(switch("top", None, Some("leaf0,leaf1,missing")));
+        let mut fabric = leaves();
+        fabric.push(switch("fabric", None, Some("leaf0,leaf1")));
+        for switches in [fabric, multi_parent, unknown_child, Vec::new()] {
+            let names: Vec<_> = switches.iter().map(|s| s.name.clone()).collect();
+            assert!(
+                tree_config(switches).check_switch_hierarchy().is_ok(),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_switches_terminates_when_a_root_reaches_a_cycle() {
+        let mut config = two_switch_cycle();
+        config.push(switch("r", None, Some("a")));
+        let tree = TopologyTree::from_switches(&config);
+        let depth = |name: &str| tree.switches[name].depth;
+        assert_eq!(
+            [
+                depth("r"),
+                depth("a"),
+                depth("leaf0"),
+                depth("b"),
+                depth("leaf1")
+            ],
+            [0, 1, 2, 2, 3]
         );
     }
 }

@@ -45,6 +45,30 @@ Shared types for every other crate. General WAL schema rules are in root
 - `CoreLayout::fingerprint()` is a wire value the agent compares against its held layout, so its encoding must stay stable across builds. `0` means "no layout held" and must never be produced by a layout.
 - `restart_only_node_changes()` makes live `reconfigure` reject `[[nodes]]` changes that alter a layout (spec cores, `restricted_cores_per_gpu`): applied live, leader and followers would differ until each recomputed, so isolation could change on failover. Such changes need a full controller restart.
 
+## Task wrappers (`task_launch.rs`)
+
+- A step's task is a generated bash wrapper when it has several ranks on a node, labelled
+  output, or PMIx (`build_multi_task_wrapper`, `build_multi_task_pmix_wrapper`,
+  `build_single_task_wrapper`). The supervisor signals only the wrapper (routing in
+  `crates/spurd/AGENTS.md`), so the wrapper forwards TERM, INT, HUP, QUIT, USR1 and USR2 to
+  every rank itself.
+- Forwarding: received signals go into a log and each rank keeps a cursor into it, so a rank
+  gets each receipt once, including a rank started after it. The signal path forks nothing: a
+  job at its process limit must still be able to signal. A pass skips a rank that is no
+  longer a child of the wrapper (read from `/proc`) and counts it as fully signalled; bash
+  reaps at any moment, so this narrows the recycled-pid window without closing it, and
+  without a usable `/proc` every recorded rank is signalled. A signal arriving as a rank
+  starts can end that rank or be lost. A rank program without an INT or QUIT handler ends on
+  the forwarded signal; a rank that is a shell script waiting on a foreground command is
+  not ended by either while that command runs.
+- Each label filter is `sed -u`, so labelled lines reach the output as they are produced and
+  survive a SIGKILL of the step.
+- The wrapper waits for every rank, drains the label filters, and exits with the highest
+  rank status (`128+N` for a rank killed by signal N).
+- An unlabelled single rank and the `mpirun` driver `exec` their program, unless the wrapper
+  is PID 1 of its namespace (`exec_or_forward`): an exec'd PID 1 drops unhandled signals, so
+  the wrapper stays and forwards. A plain single-task step with no label or MPI has no wrapper.
+
 ## Config
 
 - `preempt_victim_order` is reloaded live by `scontrol reconfigure`, including when cleared. Ranking semantics: [victim selection](../../docs/knowledge/scheduler/scheduling.md#victim-selection).
