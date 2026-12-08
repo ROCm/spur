@@ -97,7 +97,9 @@ persisted inventory and the gRPC API.
 Older agents and saved inventories omit it. New agents send typed
 ``DeviceTopology`` and ``FabricObservation`` messages through registration;
 node/resource responses preserve them. Unknown wire status values map to
-``unknown``. Existing allocated device identities remain accounted for during
+``unknown``. ``FabricDeviceKey.gres_name`` names a block member's device kind;
+it is empty for GPUs, the only kind that takes part in fabric membership, so
+older clients read the same keys as before. Existing allocated device identities remain accounted for during
 inventory changes, while missing devices' old fabric observations become
 unavailable. When ``block_file`` is configured, a full discovery dropout also
 marks retained declaration-only GPUs unavailable. GPUs with neither a fabric

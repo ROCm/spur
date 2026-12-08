@@ -125,8 +125,30 @@ pub struct FabricView {
     pub notices: Vec<BlockFileNotice>,
 }
 
+/// Whether a device can be a member of a fabric block. GPUs only: UALink is an
+/// accelerator fabric, and Slurm-style topology is node-level, so adding a kind
+/// here is a deliberate behavior change for every membership path at once.
+pub fn takes_part(device: &crate::device::Device) -> bool {
+    device.is_gpu()
+}
+
+pub fn fabric_devices(
+    resources: &crate::resource::ResourceSet,
+) -> impl Iterator<Item = &crate::device::Device> {
+    resources.devices.iter().filter(|device| takes_part(device))
+}
+
+pub fn fabric_devices_mut(
+    resources: &mut crate::resource::ResourceSet,
+) -> impl Iterator<Item = &mut crate::device::Device> {
+    resources
+        .devices
+        .iter_mut()
+        .filter(|device| takes_part(device))
+}
+
 pub fn has_native_fabric(resources: &crate::resource::ResourceSet) -> bool {
-    resources.gpus().any(|gpu| {
+    fabric_devices(resources).any(|gpu| {
         gpu.topology
             .as_ref()
             .and_then(|t| t.fabric.as_ref())
@@ -173,7 +195,7 @@ impl FabricView {
         let mut unresolved = Vec::new();
         let mut device_counts = BTreeMap::new();
         for node in nodes {
-            for gpu in node.total_resources.gpus() {
+            for gpu in fabric_devices(&node.total_resources) {
                 let device = FabricDeviceKey::new(&node.name, gpu);
                 *device_counts.entry(device.clone()).or_insert(0usize) += 1;
                 let observation = gpu.topology.as_ref().and_then(|t| t.fabric.as_ref());
@@ -950,6 +972,64 @@ mod tests {
         };
         let view = FabricView::try_from(wire).unwrap();
         assert_eq!(view.unresolved[0].device, FabricDeviceKey::gpu("n1", 42));
+    }
+
+    fn nic(stable_id: u64) -> Device {
+        Device::new("nic", "pollara400", stable_id, 0)
+    }
+
+    #[test]
+    fn only_participating_kinds_take_part_in_fabric() {
+        let mut resources = nodes()[0].total_resources.clone();
+        resources.devices.push(nic(42));
+        let ids: Vec<_> = fabric_devices(&resources)
+            .map(|d| (d.gres_name.as_str(), d.stable_id))
+            .collect();
+        assert_eq!(ids, [("gpu", 42)]);
+        for device in fabric_devices_mut(&mut resources) {
+            device.topology = None;
+        }
+        assert!(resources.devices.iter().all(|d| d.topology.is_none()));
+        assert!(resources.devices[1].gres_name == "nic");
+    }
+
+    #[test]
+    fn non_participating_devices_are_ignored() {
+        let expected = view(&nodes());
+        let mut nodes = nodes();
+        nodes[0].total_resources.devices.push(nic(42));
+        let mut unobserved = Device::gpu(43, "test", 1);
+        unobserved.topology = None;
+        nodes[1].total_resources.devices.push(unobserved);
+        let with_nic = view(&nodes);
+        assert_eq!(with_nic.blocks, expected.blocks);
+        assert_eq!(
+            with_nic.unresolved,
+            [UnresolvedFabricDevice {
+                device: FabricDeviceKey::gpu("n2", 43),
+                issue: "missing_observation".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn nic_fabric_marker_is_not_native_fabric() {
+        let mut resources = ResourceSet::default();
+        let mut marked = nic(42);
+        marked.topology = Some(DeviceTopology {
+            fabric: Some(FabricObservation::unavailable(
+                "cdi",
+                "topology",
+                spur_devices::topology::ObservationIssueKind::Malformed,
+            )),
+            ..Default::default()
+        });
+        resources.devices.push(marked);
+        assert!(!has_native_fabric(&resources));
+        resources
+            .devices
+            .push(nodes()[0].total_resources.devices[0].clone());
+        assert!(has_native_fabric(&resources));
     }
 
     #[test]
