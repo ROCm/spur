@@ -227,8 +227,8 @@ directory instead of an error.
    - more than 64 mounts in one request;
    - an empty entry inside a list, such as ``a,,b`` or a trailing comma;
    - a path containing a comma, which is now split into two mounts;
-   - any of these on a job without a container image, whose mounts used to be
-     ignored.
+   - any of these on a job without a container image, whose mounts a native
+     node used to ignore.
 
    The SpurJob ``volumes`` field is checked the same way, so a volume with one
    of these forms now fails the whole SpurJob at submit.
