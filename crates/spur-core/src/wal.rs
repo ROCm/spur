@@ -553,6 +553,20 @@ pub enum WalOperation {
         run_attempt: u32,
         at: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// Opt a k0s-enrolled node in or out of GPU-level sharing with Kubernetes.
+    NodeGpuSharingSet {
+        name: String,
+        enabled: bool,
+    },
+    /// Replace a placed job's slice on one node with the devices its agent bound instead,
+    /// re-charging the node. Applied only at `run_attempt` while the job holds a placement
+    /// and no other job holds an added device.
+    JobAllocSubstitute {
+        job_id: JobId,
+        run_attempt: u32,
+        node: String,
+        alloc: ResourceAllocations,
+    },
 }
 
 impl WalOperation {
@@ -759,7 +773,9 @@ impl WalOperation {
             | Self::NodeK0sClear { .. }
             | Self::NodeK0sSetError { .. }
             | Self::K0sMemberNodesAdd { .. }
-            | Self::K0sMemberNodesRemove { .. } => None,
+            | Self::K0sMemberNodesRemove { .. }
+            | Self::NodeGpuSharingSet { .. }
+            | Self::JobAllocSubstitute { .. } => None,
         }
     }
 
@@ -811,7 +827,9 @@ impl WalOperation {
             | Self::NodeK0sClear { .. }
             | Self::NodeK0sSetError { .. }
             | Self::K0sMemberNodesAdd { .. }
-            | Self::K0sMemberNodesRemove { .. } => return,
+            | Self::K0sMemberNodesRemove { .. }
+            | Self::NodeGpuSharingSet { .. }
+            | Self::JobAllocSubstitute { .. } => return,
         };
         slot.get_or_insert(now);
     }
@@ -1740,6 +1758,20 @@ mod deregistration_wal_tests {
             WalOperation::NodeK0sSetError { name, error } => {
                 assert_eq!(name, "gpu-node-1");
                 assert_eq!(error.as_deref(), Some("not active after 10m"));
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        let op = WalOperation::NodeGpuSharingSet {
+            name: "gpu-node-1".into(),
+            enabled: true,
+        };
+        let back: WalOperation =
+            serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+        match back {
+            WalOperation::NodeGpuSharingSet { name, enabled } => {
+                assert_eq!(name, "gpu-node-1");
+                assert!(enabled);
             }
             _ => panic!("wrong variant"),
         }

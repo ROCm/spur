@@ -139,6 +139,8 @@ pub struct NodeReporter {
     /// Wakes `heartbeat_loop` early, so blocked reserved CPUs under a changed
     /// layout reach the controller at once rather than up to a period late.
     heartbeat_now: tokio::sync::Notify,
+    /// GPU sharing with Kubernetes; wired once on a node with `[cluster].enabled`.
+    gpu_sharing: std::sync::OnceLock<Arc<crate::gpu_sharing::GpuSharing>>,
 }
 
 impl NodeReporter {
@@ -190,6 +192,7 @@ impl NodeReporter {
             agent_instance: uuid::Uuid::new_v4().simple().to_string(),
             deleted_logged: std::sync::atomic::AtomicBool::new(false),
             heartbeat_now: tokio::sync::Notify::new(),
+            gpu_sharing: std::sync::OnceLock::new(),
         }
     }
 
@@ -537,6 +540,15 @@ impl NodeReporter {
         let _ = self.k0s_status.set(status);
     }
 
+    /// Wire GPU sharing so heartbeats carry holds and deliver the controller's flag.
+    pub fn set_gpu_sharing(&self, sharing: Arc<crate::gpu_sharing::GpuSharing>) {
+        let _ = self.gpu_sharing.set(sharing);
+    }
+
+    pub fn gpu_sharing(&self) -> Option<&Arc<crate::gpu_sharing::GpuSharing>> {
+        self.gpu_sharing.get()
+    }
+
     /// This node's current WireGuard mesh public key (empty if the interface has no key / no mesh).
     /// Read live from the interface so a key that appears or changes after startup is picked up.
     fn wg_pubkey(&self) -> String {
@@ -699,12 +711,38 @@ impl NodeReporter {
         .context("runtime recovery report failed")
     }
 
+    /// Kubeconfig for GPU sharing on a k0s worker, minted by a control-plane
+    /// node through the controller.
+    pub async fn gpu_sharing_kubeconfig(&self) -> anyhow::Result<String> {
+        let req = spur_proto::proto::GetGpuSharingKubeconfigRequest {
+            hostname: self.hostname.clone(),
+            node_token: read_recover(&self.node_token).clone(),
+        };
+        let response = self
+            .with_controller(move |mut client| async move {
+                client.get_gpu_sharing_kubeconfig(req).await
+            })
+            .await
+            .context("GPU sharing kubeconfig request failed")?;
+        Ok(response.kubeconfig)
+    }
+
+    /// Whether this node reports GPUs to the controller.
+    pub fn has_gpus(&self) -> bool {
+        self.snapshot_resources().total_gpus() > 0
+    }
+
     /// Periodic heartbeat loop.
     pub async fn heartbeat_loop(self: Arc<Self>) {
         let mut interval = heartbeat_interval();
 
         loop {
-            next_heartbeat(&mut interval, &self.heartbeat_now).await;
+            next_heartbeat(
+                &mut interval,
+                &self.heartbeat_now,
+                self.gpu_sharing.get().map(|g| g.changed()),
+            )
+            .await;
 
             let reporter = Arc::clone(&self);
             let applied = tokio::task::spawn_blocking(move || {
@@ -751,6 +789,9 @@ impl NodeReporter {
         }
         match result {
             Ok(resp) => {
+                if let Some(sharing) = self.gpu_sharing.get() {
+                    sharing.set_desired(resp.gpu_sharing);
+                }
                 debug!(load, free_mem, "heartbeat sent");
                 // Redelivers a changed spec policy, or records this process's
                 // instance, without a restart.
@@ -789,8 +830,14 @@ impl NodeReporter {
         self.free_memory_mb.store(free_mem, Ordering::Relaxed);
         let held = self.held_jobs().await;
         let running_jobs_incomplete = held.is_none();
-        let running_jobs = build_running_jobs(held.unwrap_or_default(), &self.held_job_gpu_ids());
+        let job_gpus = self.held_job_gpu_ids();
+        let gpu_holds = self
+            .gpu_sharing
+            .get()
+            .and_then(|g| g.heartbeat_report(&self.snapshot_resources(), &job_gpus));
+        let running_jobs = build_running_jobs(held.unwrap_or_default(), &job_gpus);
         spur_proto::proto::HeartbeatRequest {
+            gpu_holds,
             hostname: self.hostname.clone(),
             cpu_load: load,
             free_memory_mb: free_mem,
@@ -856,12 +903,25 @@ fn heartbeat_interval() -> tokio::time::Interval {
     ))
 }
 
-/// Wait for the period, or for an early wake-up, after which the period
-/// restarts from the heartbeat it sends.
-async fn next_heartbeat(interval: &mut tokio::time::Interval, wake: &tokio::sync::Notify) {
+/// Wait for the period, or for an early wake-up or a GPU hold change, after
+/// which the period restarts from the heartbeat it sends.
+async fn next_heartbeat(
+    interval: &mut tokio::time::Interval,
+    wake: &tokio::sync::Notify,
+    hold_change: Option<&tokio::sync::Notify>,
+) {
+    let early = async {
+        match hold_change {
+            Some(change) => tokio::select! {
+                () = wake.notified() => {}
+                () = change.notified() => {}
+            },
+            None => wake.notified().await,
+        }
+    };
     tokio::select! {
         _ = interval.tick() => {}
-        () = wake.notified() => {
+        () = early => {
             interval.reset_immediately();
             interval.tick().await;
         }
@@ -2858,7 +2918,7 @@ mod tests {
             None,
             crate::spec::Delivery::Launch
         ));
-        next_heartbeat(&mut interval, &reporter.heartbeat_now).await;
+        next_heartbeat(&mut interval, &reporter.heartbeat_now, None).await;
         assert_eq!(start.elapsed(), Duration::ZERO, "sent at once");
 
         assert!(!reporter.adopt_core_layout(
@@ -2866,7 +2926,7 @@ mod tests {
             None,
             crate::spec::Delivery::Launch
         ));
-        next_heartbeat(&mut interval, &reporter.heartbeat_now).await;
+        next_heartbeat(&mut interval, &reporter.heartbeat_now, None).await;
         assert_eq!(
             start.elapsed(),
             Duration::from_secs(spur_core::config::HEARTBEAT_INTERVAL_SECS),
@@ -2951,6 +3011,26 @@ mod tests {
         };
         assert_eq!(path(sid(0x11, 1)), vec!["/dev/dri/renderD201".to_string()]);
         assert_eq!(path(sid(0x12, 0)), vec!["/dev/dri/renderD130".to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_change_triggers_an_extra_heartbeat_at_once() {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        interval.tick().await;
+        let change = tokio::sync::Notify::new();
+        let start = tokio::time::Instant::now();
+
+        let wake = tokio::sync::Notify::new();
+
+        change.notify_one();
+        next_heartbeat(&mut interval, &wake, Some(&change)).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+
+        next_heartbeat(&mut interval, &wake, Some(&change)).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(30));
+
+        next_heartbeat(&mut interval, &wake, None).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(60));
     }
 
     #[test]

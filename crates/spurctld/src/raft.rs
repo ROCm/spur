@@ -162,6 +162,10 @@ pub struct ClientResponse {
     /// Why a `ReservationCreate` was refused, e.g. its partition no longer exists.
     #[serde(default)]
     pub reservation_rejected: Option<String>,
+    /// False when a `JobAllocSubstitute` found the run stale, unplaced on that node, or an
+    /// added device held by another job, and left the allocation unchanged.
+    #[serde(default)]
+    pub alloc_substitute_applied: bool,
 }
 
 /// Trait for applying committed Raft entries to the cluster state.

@@ -1655,7 +1655,8 @@ updates need ``JobId=`` and accept ``Priority=``, ``TimeLimit=``, ``Partition=``
 ``ExcludedNodes=``). A job's owner can shorten its ``TimeLimit=``, but only an
 operator or administrator can lengthen it. Under the default ``permissive`` auth
 mode, a request with no credential is trusted and can lengthen it. Node updates need
-``NodeName=`` and accept ``State=`` and ``Reason=``.
+``NodeName=`` and accept ``State=``, ``Reason=`` and
+``GpuSharing=yes|no`` (see :doc:`/deployment/gpu-sharing`).
 
 ``ExcNodeList=`` takes a hostlist expression and replaces the job's excluded
 nodes, the list ``sbatch -x`` sets; an empty or blank value clears it, and an
