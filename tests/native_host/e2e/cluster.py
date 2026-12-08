@@ -44,6 +44,12 @@ HA_HEALTH_TICK_SECS = 60
 # session means it leaked from spurd.
 DAEMON_ENV_CANARY = "spurd-private-do-not-leak"
 
+# A cluster job's k0s runs as one of these spurd-written systemd units.
+K0S_UNITS = ("k0scontroller", "k0sworker")
+# Where spurd installs a cluster job's kubeconfig: <dir>/<job id>/kubeconfig.
+K8S_JOB_RUN_DIR = "/run/spur/k8s"
+K0S_DATA_DIR = "/var/lib/k0s"
+
 # Extracts just the numeric host port for 5432/tcp. inspect returns structured
 # data, so this sidesteps parsing the multi-line, IPv4/IPv6-variant `docker port`
 # output. Dual-stack publishes both families on the same port, so index 0 suffices.
@@ -813,6 +819,8 @@ class SpurCluster:
         self._pg_container = f"spur-e2e-pg-{os.getpid()}-{time.time_ns()}"
         self._pg_port: int | None = None
         self.cli_env: dict[str, str] = {}
+        # Cluster jobs (sbatch --k8s) a test submitted, so its fixture can end them.
+        self.k8s_job_ids: list[int] = []
         # Whether this cluster ever launched a controller / agents. Teardown only drains jobs and
         # cleans job cgroups and spool dirs for a cluster that did.
         self._controller_started = False
@@ -1114,19 +1122,25 @@ class SpurCluster:
         controller_addr: str | None = None,
         run_as: str | None = None,
         extra_env: dict[str, str] | None = None,
+        close_stdin: bool = False,
     ) -> str:
         """Build the remote command line for a CLI invocation. With *run_as*
         set, wrap it in ``sudo -u <user> env ...`` so the controller derives the
-        invoking account from that user."""
+        invoking account from that user. With *close_stdin* the CLI's own stdin
+        is ``/dev/null``: under sudo the redirect is inside ``sh -c``, so a
+        password line piped to ``sudo -S`` can never reach the CLI."""
         parts = self._cli_env_assignments(controller_addr)
         for key, value in (extra_env or {}).items():
             parts.append(f"{key}={shlex.quote(str(value))}")
         parts.append(shlex.quote(f"{self.bin_dir}/{args[0]}"))
         parts.extend(shlex.quote(a) for a in args[1:])
         cmd = " ".join(parts)
-        if run_as is not None:
-            cmd = f"{self._sudo_prefix()}-u {shlex.quote(run_as)} env {cmd}"
-        return cmd
+        if run_as is None:
+            return f"{cmd} </dev/null" if close_stdin else cmd
+        if close_stdin:
+            inner = shlex.quote(f"exec env {cmd} </dev/null")
+            return f"{self._sudo_prefix()}-u {shlex.quote(run_as)} sh -c {inner}"
+        return f"{self._sudo_prefix()}-u {shlex.quote(run_as)} env {cmd}"
 
     def cli(self, args: list[str], controller_addr: str | None = None) -> str:
         """Run a spur CLI command on the controller node.
@@ -1463,6 +1477,190 @@ class SpurCluster:
         if active_controllers is not None:
             requirement += f" with active controllers {active_controllers}"
         raise TimeoutError(f"k0s did not reach {requirement} within {timeout}s:\n{last}")
+
+    # --- Kubernetes cluster jobs (sbatch --k8s) ---
+    # Fixtures run with auth disabled and submit as root: a cluster job's owner gets root on its nodes,
+    # so a verified owner is required, and the harness has no identity provider.
+
+    def cli_as_user_with_exit(
+        self, run_as: str | None, args: list[str], *, close_stdin: bool = False,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[int, str]:
+        """Like :meth:`cli_as_user`, but returns ``(exit_code, stdout+stderr)``.
+
+        *close_stdin* gives the command an empty stdin, so ``sbatch`` with no script cannot read a
+        sudo password line as the job script."""
+        cmd = self._cli_command(args, run_as=run_as, extra_env=extra_env, close_stdin=close_stdin)
+        return self.nodes[0].exec_with_exit(cmd)
+
+    def k8s_job_output_path(self, name: str) -> str:
+        return f"{self.remote_dir}/{name}.out"
+
+    def k8s_job_submit(
+        self, name: str, *, nodes: int = 1, nodelist: list[str] | None = None,
+        control_plane: int | None = None, minutes: int = 20, script: str | None = None,
+        extra: tuple[str, ...] = (), run_as: str = "root",
+    ) -> int:
+        """Submit ``sbatch --k8s --k8s-name <name> --exclusive`` and return the job id.
+
+        With no *script* the job only holds the cluster up. The submission must succeed; use
+        :meth:`cli_as_user_with_exit` to test a refusal."""
+        # Both streams go to the job's own file: a root job's default stderr file in the
+        # shared home (spur-<jobid>.out) would block a later test's job with the same id.
+        output = self.k8s_job_output_path(name)
+        args = ["sbatch", "--k8s", "--k8s-name", name, "-J", name, "-N", str(nodes),
+                "--exclusive", "-t", str(minutes), "-o", output, "-e", output]
+        if nodelist:
+            args += ["-w", ",".join(nodelist)]
+        if control_plane is not None:
+            args += ["--k8s-control-plane", str(control_plane)]
+        args += list(extra)
+        if script:
+            args.append(script)
+        code, out = self.cli_as_user_with_exit(run_as, args, close_stdin=True)
+        job_id = parse_job_id(out) if code == 0 else None
+        assert job_id is not None, f"sbatch --k8s {name} was refused (exit {code}):\n{out}"
+        self.k8s_job_ids.append(job_id)
+        return job_id
+
+    def k8s_job_cancel(self, job_id: int | str) -> str:
+        # Without verified identities only the owner (root) may cancel a cluster job.
+        return self.cli_as_user("root", ["scancel", str(job_id)])
+
+    def k8s_job_show(self, job_id: int | str) -> dict[str, str]:
+        """The fields of ``scontrol show job`` a cluster job test reads; a missing one is ``""``.
+        ``raw`` is the whole output, for assertion messages."""
+        out = self.scontrol("show", "job", str(job_id))
+        fields = {"raw": out}
+        for key in ("JobState", "K8sCluster", "K8sDistro", "K8sPhase", "K8sControlPlane",
+                    "K8sApi", "NodeList", "StartTime", "EndTime"):
+            match = re.search(rf"\b{key}=(\S+)", out)
+            fields[key] = match.group(1) if match else ""
+        # The reason is free text, so it is read up to the next field.
+        match = re.search(r"\bReason=(.*?)\s+Dependency=", out)
+        fields["Reason"] = match.group(1).strip() if match else ""
+        return fields
+
+    def wait_k8s_job_phase(self, job_id: int | str, phase: str, timeout: int = 600) -> dict[str, str]:
+        """Wait for ``K8sPhase=<phase>`` on the job and return its fields. ``ready`` only
+        means the k0s units are active; the job's script is what waits for nodes Ready."""
+        try:
+            return wait_until(
+                lambda: (f := self.k8s_job_show(job_id))["K8sPhase"] == phase and f,
+                timeout_s=timeout, interval_s=2,
+                desc=f"job {job_id} K8sPhase={phase}", tolerate=(Exception,),
+            )
+        except TimeoutError as error:
+            raise TimeoutError(f"{error}\n{self.debug_job(int(job_id))}") from error
+
+    def wait_k8s_job_output(self, job_id: int, name: str, marker: str, timeout: int = 600) -> str:
+        """Wait for *marker* in the job's output, or for the job to end. Returns the output;
+        the caller asserts on it, so a job that failed shows its reason instead of a timeout."""
+        path = self.k8s_job_output_path(name)
+
+        def settled() -> bool:
+            if marker in self.read_output_on_any_node(path):
+                return True
+            return job_state(self.squeue_all(), job_id) in _TERMINAL_STATE_CODES
+
+        wait_until(settled, timeout_s=timeout, interval_s=3,
+                   desc=f"{marker!r} in the output of job {job_id}", tolerate=(Exception,))
+        return self.read_output_on_any_node(path)
+
+    def k8s_node_leftovers(self, node_index: int, job_id: int | str | None = None) -> list[str]:
+        """What a finished cluster job left of k0s on a node (empty when clean). ``/etc/k0s`` is not
+        checked: a reset leaves its config files behind."""
+        paths = [K0S_DATA_DIR]
+        if job_id is not None:
+            paths.append(f"{K8S_JOB_RUN_DIR}/{job_id}")
+        script = "\n".join(
+            [f'for u in {" ".join(K0S_UNITS)}; do',
+             '  echo "state $u $(systemctl is-active $u 2>/dev/null)"',
+             '  f=$(systemctl show $u -p FragmentPath --value 2>/dev/null)',
+             '  if [ -n "$f" ] && grep -q "managed by spurd" "$f" 2>/dev/null; then echo "unitfile $f"; fi',
+             'done',
+             f'for d in {" ".join(paths)}; do',
+             '  if [ -e "$d" ]; then echo "exists $d"; fi',
+             'done'])
+        found = []
+        for line in self.nodes[node_index].exec_allow_fail(script).splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == "state":
+                if parts[2] not in ("inactive", "failed", "unknown"):
+                    found.append(f"unit {parts[1]} is {parts[2]}")
+            elif len(parts) == 2 and parts[0] in ("unitfile", "exists"):
+                found.append(f"{parts[0]} {parts[1]}")
+        return found
+
+    def wait_k8s_node_clean(self, node_index: int, job_id: int | str | None = None,
+                            timeout: int = 240) -> None:
+        """Wait until :meth:`k8s_node_leftovers` finds nothing; a failure lists what is left."""
+        try:
+            wait_until(lambda: not self.k8s_node_leftovers(node_index, job_id),
+                       timeout_s=timeout, interval_s=3,
+                       desc=f"k0s gone from {self.node_names[node_index]}", tolerate=(Exception,))
+        except TimeoutError as error:
+            left = self.k8s_node_leftovers(node_index, job_id)
+            raise TimeoutError(f"{error}; still there: {left}") from error
+
+    def k8s_job_slices(self, node_index: int, job_id: int | str = "*") -> list[str]:
+        """The slice unit files and cgroups of cluster jobs (``spurk8s_<id>.slice``) on a node,
+        for one job or, by default, any job. Empty when there is none."""
+        name = f"spurk8s_{job_id}.slice"
+        out = self.nodes[node_index].exec_allow_fail(
+            f"ls -d /run/systemd/system/{name} /sys/fs/cgroup/{name} 2>/dev/null"
+        )
+        return out.split()
+
+    def k0s_reset_by_hand(self, node_index: int) -> tuple[int, str]:
+        """What an administrator runs on a node whose k0s the controller never confirmed stopped:
+        stop the units, then ``k0s reset`` by its full path. Returns ``(exit code, output)``."""
+        sudo = self._sudo_prefix()
+        node = self.nodes[node_index]
+        node.exec_allow_fail(f"{sudo}systemctl stop k0scontroller k0sworker 2>&1")
+        k0s = '"$(command -v k0s || echo /usr/local/bin/k0s)"'
+        return node.exec_with_exit(f"{sudo}{k0s} reset 2>&1")
+
+    def k0s_unit_pid(self, node_index: int, unit: str = "k0scontroller") -> str:
+        """Main PID of a k0s unit; ``0`` when it is not running. Equal PIDs before and after
+        an event mean the same process survived it."""
+        return self.nodes[node_index].exec_allow_fail(
+            f"systemctl show {unit} -p MainPID --value 2>/dev/null"
+        ).strip()
+
+    def wait_node_schedulable(self, node_name: str, timeout: int = 240) -> None:
+        """Prove a node takes work again by running an ordinary job pinned to it. ``sinfo``
+        shows a node idle while k0s is still being torn down, so it is not evidence."""
+        out = self.sbatch(["-N", "1", "-w", node_name, "-t", "2", "--wrap", "true"])
+        job_id = parse_job_id(out)
+        assert job_id is not None, f"probe job on {node_name} was not accepted: {out}"
+        state = wait_job(self, job_id, timeout=timeout)
+        assert state == "CD", (
+            f"an ordinary job pinned to {node_name} should complete once its cluster is gone, "
+            f"got {state}:\n{self.debug_job(job_id)}"
+        )
+
+    def k8s_job_kubeconfig_to_file(
+        self, ref: str, path: str, *, run_as: str = "root", node_index: int = 0,
+    ) -> tuple[int, int, str]:
+        """``spur k8s kubeconfig <ref>`` as *run_as*, written to *path* on a node (mode 0600).
+        Returns ``(exit code, bytes written, stderr)``; the credential is never returned."""
+        cmd = self._cli_command(["spur", "k8s", "kubeconfig", ref], run_as=run_as)
+        code, out = self.nodes[node_index].exec_with_exit(
+            f"(umask 077; {cmd} > '{path}' 2> '{path}.err'); rc=$?; "
+            f"echo size=$(wc -c < '{path}'); cat '{path}.err'; rm -f '{path}.err'; exit $rc"
+        )
+        size_line, _, err = out.partition("\n")
+        size = int(size_line[len("size="):]) if size_line.startswith("size=") else 0
+        return code, size, err
+
+    def k8s_job_kubectl(self, kubeconfig_path: str, args: str, node_index: int = 0) -> tuple[int, str]:
+        """``k0s kubectl`` against a fetched kubeconfig, run on a node as the ssh user."""
+        k0s = "$(command -v k0s || echo /usr/local/bin/k0s)"
+        return self.nodes[node_index].exec_with_exit(
+            f"{k0s} kubectl --kubeconfig '{kubeconfig_path}' {args} 2>&1 </dev/null",
+            timeout=60,
+        )
 
     def etcd_member_count(self) -> int:
         """Ground-truth etcd quorum size via `k0s etcd member-list`. Runs on a control-plane node

@@ -9,6 +9,7 @@ See docs/developer/building.rst for full environment variable reference.
 
 import logging
 import os
+import warnings
 from pathlib import Path
 
 import pytest
@@ -359,6 +360,224 @@ def k8s_calico_direct_cluster(ssh_nodes, remote_bin_dir):
     _reset_k0s_all_nodes(c)
 
 
+# Kubernetes cluster jobs (`sbatch --k8s`). A cluster job needs a verified owner, so these run with
+# auth disabled (any owner) and submit as root. The long default leaves room for a node downloading k0s.
+K8S_JOB_PROVISIONING_SECS = 300
+K8S_JOB_SHORT_PROVISIONING_SECS = 60
+# A release that does not exist: spurd's install fails at the checksum manifest, before any download.
+NO_SUCH_K0S_VERSION = "v0.0.0+k0s.0"
+
+
+def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
+                           provisioning_secs: int, unreachable_k0s: bool = False,
+                           admin_kubeconfig: bool = True, auth_mode: str = "disabled",
+                           accounting: bool = False, native_auth: bool = False,
+                           config_overrides: dict | None = None):
+    c = SpurCluster(ssh_nodes, make_remote_dir(), remote_bin_dir)
+    if accounting:
+        _enable_accounting_or_skip(c, ssh_nodes, remote_bin_dir)
+    c.provision()
+    # Every test submits as root with ``sudo -u root``, whatever user spurd runs as.
+    c.root_agent_preflight()
+    try:
+        _reset_k0s_all_nodes(c, strict=True)
+    except Exception:
+        c.teardown()
+        raise
+    cluster = {
+        "enabled": True,
+        "cni": "kuberouter",
+        "k8s_provisioning_timeout_secs": provisioning_secs,
+    }
+    if admin_kubeconfig:
+        cluster["allow_admin_kubeconfig"] = True
+    if unreachable_k0s:
+        # No binary at this path and no such release to install: k0s cannot start on any node.
+        cluster["k0s_binary"] = f"{c.remote_dir}/no-such-k0s"
+        cluster["k0s_version"] = NO_SUCH_K0S_VERSION
+    # A cluster job needs a verified owner and the default harness has no identity provider, so it
+    # runs with auth disabled; the refusal test uses permissive mode to observe the no-identity refusal.
+    auth = {"allow_root_jobs": True, "mode": auth_mode}
+    if native_auth:
+        # Callers are verified by the kernel's view of them; UID 0 is the Administrator.
+        auth.update({"plugin": "spur", "allow_uid_zero_administrator": True})
+    overrides = deep_merge({"cluster": cluster, "auth": auth}, config_overrides or {})
+    try:
+        if native_auth:
+            _enable_native_auth(c)
+        c.start(config_overrides=overrides, agent_as_root=agent_as_root)
+    except Exception:
+        c.teardown()
+        raise
+    return c
+
+
+def _enable_accounting_or_skip(c, ssh_nodes, remote_bin_dir):
+    """Opt *c* in to accounting, skipping with the reason when Docker or the binaries are absent."""
+    try:
+        ensure_bins(ssh_nodes[:1], _get_binaries_dir(), remote_bin_dir, with_accounting=True)
+    except FileNotFoundError as e:
+        pytest.skip(f"accounting binaries unavailable: {e}")
+    try:
+        c.enable_accounting()
+    except RuntimeError as e:
+        pytest.skip(str(e))
+
+
+def _enable_native_auth(c):
+    """Point the CLI and daemons of a provisioned, unstarted cluster at ``spurauthd`` and the
+    native keys, as ``test_native_plugin.py`` does."""
+    paths = c.install_native_jwks()
+    sock = f"{c.remote_dir}/auth.sock"
+    c.cli_env = {
+        "SPUR_AUTH_PLUGIN": "spur",
+        "SPUR_AUTH_SOCKET": sock,
+        "SPUR_CLUSTER_NAME": "e2e-test",
+    }
+    c.daemon_env = {
+        "SPUR_AUTH_JWKS": paths["auth"],
+        "SPUR_CRED_VERIFICATION_JWKS": paths["cred-verification"],
+        "SPUR_CONTROLLER_VERIFICATION_JWKS": paths["controller-verification"],
+        "SPUR_AUTH_SOCKET": sock,
+        "SPUR_CLUSTER_NAME": "e2e-test",
+    }
+    c.controller_env = {
+        "SPUR_CRED_SIGNING_JWKS": paths["cred-signing"],
+        "SPUR_CONTROLLER_SIGNING_JWKS": paths["controller-signing"],
+        "SPUR_NODE_SIGNING_JWKS": paths["node-signing"],
+    }
+    c.start_native_mint(paths["auth"], sock)
+
+
+def _finish_k8s_job_cluster(c):
+    """End every cluster job and the admin cluster while the controller still runs. A forced reset
+    after the daemons stop is the backstop, so a failed test cannot leave k0s on a shared node."""
+    try:
+        for job_id in c.k8s_job_ids:
+            c.k8s_job_cancel(job_id)
+        c.k8s_down(reset=True)
+        c.wait_k8s_phase("down", timeout=180)
+        for index in range(len(c.nodes)):
+            c.wait_k8s_node_clean(index, timeout=240)
+    except Exception:
+        logger.warning("cluster job teardown did not converge; forcing a k0s reset", exc_info=True)
+    c.teardown()
+    _reset_k0s_all_nodes(c, strict=True)
+
+
+@pytest.fixture
+def k8s_job_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs enabled, spurd as root. Single-node cluster jobs need 1 node, multi-node
+    ones need more (the tests call ``require_nodes``). Skips without sudo."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_PROVISIONING_SECS)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_cluster_permissive(ssh_nodes, remote_bin_dir):
+    """Like ``k8s_job_cluster`` but with the default permissive auth mode, so a cluster-job submit
+    with no verified identity is refused. For the no-identity refusal test only."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS,
+                               auth_mode="permissive")
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture(params=["root-spurd", "user-spurd"])
+def k8s_job_cluster_by_agent(request, ssh_nodes, remote_bin_dir):
+    """Like ``k8s_job_cluster``, run once with spurd as root and once as the ssh user. For
+    scenarios whose outcome does not depend on the agent, such as a refused submit."""
+    as_root = request.param == "root-spurd"
+    c = _start_k8s_job_cluster(
+        ssh_nodes, remote_bin_dir, agent_as_root=as_root,
+        provisioning_secs=K8S_JOB_PROVISIONING_SECS if as_root else K8S_JOB_SHORT_PROVISIONING_SECS)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_user_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs enabled, spurd as the (non-root) ssh user. Such an agent does not advertise
+    cluster job support, so a cluster job stays pending."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=False,
+                               provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_unstartable_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs enabled, spurd as root, but k0s cannot be found or installed on any node,
+    and a short provisioning timeout. Only this cluster's config changes; nothing on a node."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_SHORT_PROVISIONING_SECS,
+                               unreachable_k0s=True)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_upgrade_cluster(ssh_nodes, remote_bin_dir):
+    """For the upgrade test: skips unless ``SPUR_TEST_BASELINE_BINARIES_DIR`` is set. The config
+    leaves out ``allow_admin_kubeconfig``, which a previous release may not know."""
+    if not os.environ.get("SPUR_TEST_BASELINE_BINARIES_DIR", "").strip():
+        pytest.skip(
+            "off by default: CI does not provide baseline binaries; set "
+            "SPUR_TEST_BASELINE_BINARIES_DIR to a prior release's binaries to run the upgrade test"
+        )
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_PROVISIONING_SECS, admin_kubeconfig=False)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_auth_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs under verified identities: native plugin, ``mode = "required"``, accounting
+    for the Operator role, UID 0 as Administrator. Skips without Docker (Postgres on node 0)."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_PROVISIONING_SECS, auth_mode="required",
+                               native_auth=True, accounting=True, admin_kubeconfig=False)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+# Spurd heartbeats every 30 s, so a timeout at or below that makes a live node look dead.
+K8S_JOB_HEARTBEAT_TIMEOUT_SECS = 60
+K8S_JOB_HEALTH_TICK_SECS = 30
+
+
+@pytest.fixture
+def k8s_job_node_loss_cluster(ssh_nodes, remote_bin_dir):
+    """``k8s_job_cluster`` with a heartbeat timeout short enough to detect a dead agent in minutes."""
+    c = _start_k8s_job_cluster(
+        ssh_nodes, remote_bin_dir, agent_as_root=True, provisioning_secs=K8S_JOB_PROVISIONING_SECS,
+        config_overrides={"controller": {"heartbeat_timeout_secs": K8S_JOB_HEARTBEAT_TIMEOUT_SECS,
+                                         "health_tick_secs": K8S_JOB_HEALTH_TICK_SECS}})
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_preempt_cluster(request, ssh_nodes, remote_bin_dir):
+    """``k8s_job_cluster`` with QOS-priority preemption in the partition mode of ``request.param``
+    (``cancel``, ``requeue`` or ``suspend``). Eligibility comes from QOS, so it needs accounting
+    and skips without Docker."""
+    partition = {
+        "name": "default", "state": "UP", "default": True, "nodes": "ALL",
+        "max_time": "24:00:00", "default_time": "10:00", "preempt_mode": request.param,
+    }
+    c = _start_k8s_job_cluster(
+        ssh_nodes, remote_bin_dir, agent_as_root=True, provisioning_secs=K8S_JOB_PROVISIONING_SECS,
+        accounting=True,
+        config_overrides={"partitions": [partition], "scheduler": {"preempt_type": "qos_priority"}})
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
 @pytest.fixture
 def ha_cluster(ssh_nodes, remote_bin_dir):
     """3-controller Raft HA cluster: spurctld on every node (real election,
@@ -647,39 +866,98 @@ def raw_wg_mesh(ssh_nodes, remote_bin_dir):
     c.teardown()
 
 
-def _reset_k0s_all_nodes(c):
-    """Forcibly reset k0s on every node, independent of the controller.
+# Where spurd keeps a cluster job's per-node state outside its own state dir: the slice units
+# (``spurk8s_<job>.slice``, with a ``.reset-owed`` marker beside each) and the kubeconfig directory.
+_JOB_SLICE_GLOB = "/run/systemd/system/spurk8s_*"
+_JOB_SLICE_CGROUP_GLOB = "/sys/fs/cgroup/spurk8s_*.slice"
+_JOB_RUN_DIR = "/run/spur/k8s"
 
-    `spur k8s down --reset` only flags phase=Down; the controller's reconcile
-    loop stops the k0s components *asynchronously*. Because the fixture kills
-    spurctld/spurd right after (c.teardown()), that async reset is cut off — so
-    without this, k0s services and the etcd datadir survive and the NEXT wg_k0s
-    test inherits dirty state (membership won't shrink, the API server refuses
-    connections). Reset each node directly so every test starts from a clean slate.
+
+def _job_slice_leftovers(node) -> list[str]:
+    """Slice units, reset-owed markers and slice cgroups of cluster jobs on *node*; empty on a
+    tree that has none."""
+    out = node.exec_allow_fail(f"ls -d {_JOB_SLICE_GLOB} {_JOB_SLICE_CGROUP_GLOB} 2>/dev/null")
+    return [path for path in out.split() if "spurk8s_" in path]
+
+
+def _holds_k0s_state(node) -> bool:
+    """Whether *node* has k0s data or a k0s unit, so that a reset has something to do."""
+    if node.exec_allow_fail("test -e /var/lib/k0s && echo yes || echo no").strip() == "yes":
+        return True
+    loaded = node.exec_allow_fail(
+        "for u in k0scontroller k0sworker; do systemctl show $u -p LoadState --value 2>/dev/null; done"
+    )
+    return "loaded" in loaded.split()
+
+
+def _spurd_unit_files(node) -> list[str]:
+    """The k0s unit files spurd wrote on *node*. Spurd removes them itself at teardown, so a
+    killed agent leaves them behind."""
+    out = node.exec_allow_fail(
+        "for u in k0scontroller k0sworker; do "
+        'f=$(systemctl show $u -p FragmentPath --value 2>/dev/null); '
+        'if [ -n "$f" ] && grep -q "(managed by spurd)" "$f" 2>/dev/null; then echo "$f"; fi; done'
+    )
+    return out.split()
+
+
+def _reset_k0s_node(sudo: str, node) -> str | None:
+    """Reset k0s on one node and clear what cluster jobs left beside it. Returns why it could not,
+    leaving the node's data untouched: removing /var/lib/k0s under a failed reset can strand
+    kubelet mounts that only a manual umount clears."""
+    unit_files = _spurd_unit_files(node)
+    node.exec_allow_fail(f"{sudo}systemctl stop k0scontroller k0sworker 2>/dev/null || true")
+    slices = _job_slice_leftovers(node)
+    if slices:
+        node.exec_allow_fail(f"{sudo}systemctl stop 'spurk8s_*.slice' 2>/dev/null || true")
+
+    if _holds_k0s_state(node):
+        # `sudo` can drop /usr/local/bin from PATH, so the binary is resolved before it.
+        k0s = '"$(command -v k0s || echo /usr/local/bin/k0s)"'
+        node.exec_allow_fail(f"{sudo}{k0s} stop 2>/dev/null || true")
+        code, out = node.exec_with_exit(f"{sudo}{k0s} reset 2>&1")
+        if code != 0:
+            return f"k0s reset exited {code}: {out.strip()[-400:]}"
+        node.exec_allow_fail(f"{sudo}rm -rf /var/lib/k0s 2>/dev/null || true")
+        if node.exec_allow_fail("test -e /var/lib/k0s && echo DIRTY || echo CLEAN").strip() != "CLEAN":
+            return "k0s reset left /var/lib/k0s behind"
+
+    node.exec_allow_fail(f"{sudo}rm -rf /etc/k0s /run/k0s {_JOB_RUN_DIR} 2>/dev/null || true")
+    if unit_files:
+        node.exec_allow_fail(f"{sudo}rm -f {' '.join(unit_files)} 2>/dev/null || true")
+        node.exec_allow_fail(f"{sudo}systemctl daemon-reload 2>/dev/null || true")
+    if slices:
+        node.exec_allow_fail(f"{sudo}sh -c 'rm -rf {_JOB_SLICE_GLOB}' 2>/dev/null || true")
+        node.exec_allow_fail(f"{sudo}systemctl daemon-reload 2>/dev/null || true")
+        node.exec_allow_fail(f"{sudo}sh -c 'rmdir {_JOB_SLICE_CGROUP_GLOB} 2>/dev/null; true'")
+        left = _job_slice_leftovers(node)
+        if left:
+            return f"cluster job slices remain: {left}"
+    return None
+
+
+def _reset_k0s_all_nodes(c, *, strict: bool = False):
+    """Reset k0s on every node, independent of the controller, so every test starts clean.
+
+    `spur k8s down --reset` only flags phase=Down and the controller stops k0s asynchronously, so
+    killing the daemons right after cuts it off and the next test inherits k0s units and etcd data.
+    A node whose reset failed keeps its data and is reported: with *strict* as an error after every
+    node was tried, otherwise as a warning.
     """
     sudo = c._sudo_prefix()
+    failures = {}
     for node in c.nodes:
-        node.exec_allow_fail(
-            f"{sudo}systemctl stop k0scontroller k0sworker 2>/dev/null || true"
-        )
-        node.exec_allow_fail(f"{sudo}k0s stop 2>/dev/null || true")
-        node.exec_allow_fail(f"{sudo}k0s reset 2>/dev/null || true")
-        node.exec_allow_fail(
-            f"{sudo}rm -rf /etc/k0s /var/lib/k0s /run/k0s 2>/dev/null || true"
-        )
-        # Best-effort steps above (|| true) can't wedge teardown — but a reset
-        # that silently failed would resurface as a baffling failure in the NEXT
-        # test that inherits the leftover k0s state. Verify the datadir is gone
-        # and warn (naming the node) if not, so blame lands on the offender.
-        leftover = node.exec_allow_fail(
-            "test -e /var/lib/k0s && echo DIRTY || echo CLEAN"
-        )
-        if "DIRTY" in leftover:
-            logger.warning(
-                "k0s reset left /var/lib/k0s behind on %s — the next wg_k0s test "
-                "may inherit dirty state (stale etcd membership / API refusals)",
-                node.host,
-            )
+        reason = _reset_k0s_node(sudo, node)
+        if reason:
+            failures[node.host] = reason
+    if not failures:
+        return
+    detail = "; ".join(f"{host}: {reason}" for host, reason in failures.items())
+    message = f"k0s was not reset, so the next test may inherit its state ({detail})"
+    if strict:
+        raise RuntimeError(message)
+    logger.error(message)
+    warnings.warn(message, RuntimeWarning, stacklevel=2)
 
 
 def _deploy_wg_k0s(ssh_nodes, remote_bin_dir, *, control_plane_index: int = 0):

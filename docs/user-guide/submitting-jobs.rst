@@ -367,6 +367,10 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      - Block until the job terminates; exit code reflects the job outcome.
        Works with ``--parsable`` (ID printed at submission, then blocks).
        Also accepted as an ``#SBATCH --wait`` directive in scripts.
+   * - ``--k8s[=k0s]``, ``--k8s-name``, ``--k8s-control-plane``
+     -
+     - Run the job as a Kubernetes cluster on its nodes. Needs ``--exclusive``
+       and a name. See :doc:`kubernetes-clusters`.
 
 .. _submit-topology:
 
@@ -693,4 +697,5 @@ See Also
 - :doc:`monitoring-jobs`
 - :doc:`interactive`
 - :doc:`running-containers`
+- :doc:`kubernetes-clusters`
 - :doc:`/admin-guide/accounting`

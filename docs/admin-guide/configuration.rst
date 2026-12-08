@@ -405,7 +405,8 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - Where a batch script runs when its job does not say: ``"auto"`` (on the
        first allocated node when the script itself calls ``srun``, ``mpirun``, or
        ``mpiexec``, otherwise on every node), ``"batch-host"`` (on the first
-       allocated node only, as in Slurm), or ``"all-nodes"``. Users override it
+       allocated node only, as in Slurm), or ``"all-nodes"``. For a Kubernetes
+       cluster job ``"auto"`` means ``"batch-host"``. Users override it
        per job with ``sbatch --script-placement`` or ``SBATCH_SCRIPT_PLACEMENT``.
        Applied when a job is dispatched, so a reconfigure reaches every job that
        has not started yet. Batch jobs never run on Kubernetes operator nodes.
@@ -3556,7 +3557,8 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - Enable the Spur-managed k0s cluster. Requires restarting the controller
        **and** every agent. A controller started with it off refuses
        ``spur k8s up`` and ``add-nodes``, and ``down`` while any node holds a
-       k0s role.
+       k0s role. It also gates clusters run as jobs (``sbatch --k8s``); see
+       :ref:`k8s-job-admin`.
    * - ``distro``
      - string
      - ``"k0s"``
@@ -3601,6 +3603,10 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - ``600``
      - Restart
      - How long a node may stay in provisioning before it is marked Degraded.
+       For a cluster job, also how long the job waits for every node to join
+       before it ends ``FAILED``. Capped at ``21480`` (6 hours minus the agent
+       start-gate slack); a larger value is clamped, with a warning at startup,
+       so the controller timeout always fires before the agent gives up.
    * - ``k8s_drift_correction``
      - bool
      - ``true``
@@ -3620,8 +3626,9 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - bool
      - ``false``
      - Live
-     - Allow the controller to hand out a cluster-admin kubeconfig. Reloadable,
-       so it can be turned off without a restart.
+     - Allow the controller to hand out a cluster-admin kubeconfig. Without
+       verified identities it also lets the owner of a cluster job fetch that
+       job's kubeconfig. Reloadable, so it can be turned off without a restart.
    * - ``k0s_version``
      - string
      - pinned
@@ -3645,7 +3652,8 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - On-node directory for local-path PVs. Must be absolute and free of quotes,
        backslashes, whitespace, and control characters.
 
-See :doc:`/deployment/managed-kubernetes` for provisioning a Spur-owned cluster.
+See :doc:`/deployment/managed-kubernetes` for provisioning a Spur-owned cluster
+and for running a cluster as a job.
 
 ``[federation]``, ``[topology]``, ``[burst_buffer]``
 ----------------------------------------------------

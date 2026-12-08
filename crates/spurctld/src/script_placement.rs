@@ -36,10 +36,7 @@ pub fn resolve_run_placement(
     if nodes.iter().any(Node::is_kubernetes) {
         return Err(PlacementRefusal::Hold(BATCH_SCRIPT_K8S_UNSUPPORTED.into()));
     }
-    let resolved = spec
-        .script_placement
-        .unwrap_or(cluster_default)
-        .resolve(script);
+    let resolved = requested_placement(spec, cluster_default).resolve(script);
     let outdated: Vec<&str> = nodes
         .iter()
         .filter(|node| node.reads_placement_off_script())
@@ -54,6 +51,18 @@ pub fn resolve_run_placement(
         )));
     }
     Ok(resolved)
+}
+
+/// A cluster job's script drives one cluster, so it runs once, on the first (control-plane) node,
+/// unless the user or the configured default says otherwise.
+fn requested_placement(spec: &JobSpec, cluster_default: ScriptPlacement) -> ScriptPlacement {
+    match spec.script_placement {
+        Some(requested) => requested,
+        None if spec.k8s.is_some() && cluster_default == ScriptPlacement::Auto => {
+            ScriptPlacement::BatchHost
+        }
+        None => cluster_default,
+    }
 }
 
 /// Reject at submit a batch job whose `--nodelist` leaves too few native nodes: an
@@ -151,6 +160,67 @@ mod tests {
         assert_eq!(
             resolve_run_placement(&runner, &nodes, ScriptPlacement::Auto),
             Ok(ResolvedPlacement::BatchHost)
+        );
+    }
+
+    fn cluster_job(script: &str, requested: Option<ScriptPlacement>) -> JobSpec {
+        JobSpec {
+            k8s: Some(spur_core::k8s_job::K8sJobSpec {
+                name: "k".into(),
+                distro: Default::default(),
+                control_plane: 1,
+                submit_grant_unverifiable: false,
+            }),
+            ..spec(script, requested)
+        }
+    }
+
+    #[test]
+    fn a_cluster_jobs_auto_placement_is_the_batch_host() {
+        let nodes = [current("n1"), current("n2")];
+        let plain = cluster_job("kubectl get nodes\n", None);
+
+        assert_eq!(
+            resolve_run_placement(&plain, &nodes, ScriptPlacement::Auto),
+            Ok(ResolvedPlacement::BatchHost)
+        );
+        assert_eq!(
+            resolve_run_placement(&plain, &nodes, ScriptPlacement::AllNodes),
+            Ok(ResolvedPlacement::AllNodes),
+            "a configured default other than auto is honoured"
+        );
+    }
+
+    #[test]
+    fn a_cluster_job_keeps_an_explicit_all_nodes_placement() {
+        let nodes = [current("n1"), current("n2")];
+        let spec = cluster_job("kubectl get nodes\n", Some(ScriptPlacement::AllNodes));
+
+        assert_eq!(
+            resolve_run_placement(&spec, &nodes, ScriptPlacement::Auto),
+            Ok(ResolvedPlacement::AllNodes)
+        );
+    }
+
+    #[test]
+    fn a_cluster_job_on_an_older_agent_backs_off_like_any_batch_host_job() {
+        let old = node("n2", NodeSource::NativeHost, &[]);
+        let nodes = [current("n1"), old];
+        let plain = cluster_job("kubectl get nodes\n", None);
+
+        assert!(matches!(
+            resolve_run_placement(&plain, &nodes, ScriptPlacement::Auto),
+            Err(PlacementRefusal::Backoff(_))
+        ));
+    }
+
+    #[test]
+    fn an_ordinary_jobs_auto_placement_is_unchanged() {
+        let nodes = [current("n1"), current("n2")];
+
+        assert_eq!(
+            resolve_run_placement(&spec("./train\n", None), &nodes, ScriptPlacement::Auto),
+            Ok(ResolvedPlacement::AllNodes)
         );
     }
 

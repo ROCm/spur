@@ -324,6 +324,10 @@ Examples:
    salloc -N1 --gres=gpu:2 -t 2:00:00
    spur alloc --partition gpu --exclusive
 
+``salloc`` also accepts ``--k8s``, ``--k8s-name``, and ``--k8s-control-plane``
+to hold a Kubernetes cluster on the allocation. Such an allocation does not
+set ``KUBECONFIG``; see :doc:`kubernetes-clusters`.
+
 .. _salloc-interactive-step:
 
 Shell on the Allocated Node

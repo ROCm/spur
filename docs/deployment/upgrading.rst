@@ -57,6 +57,16 @@ list is stored.
 it. Users who have no ``qos=`` of their own stop inheriting the account's list
 and may again use any QOS. Lists set directly on users are unaffected.
 
+Kubernetes cluster jobs
+-----------------------
+
+A cluster job (``sbatch --k8s``) writes log entries that an older controller
+cannot read. Upgrade every controller before the first cluster job is
+submitted. A controller that is not upgraded stops applying the log when it
+reaches one of these entries and does not recover until it is upgraded. Every
+node of a cluster job must also run a ``spurd`` that supports cluster jobs; see
+:doc:`managed-kubernetes`.
+
 Account default QOS compatibility
 ---------------------------------
 

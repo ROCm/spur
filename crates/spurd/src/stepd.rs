@@ -104,6 +104,9 @@ pub struct StepdLaunchSpec {
     pub cred_digest: String,
     #[serde(default)]
     pub pty_step_id: Option<spur_core::step::StepId>,
+    /// Absent in a spec an older agent wrote; 0 means `START_GATE_TIMEOUT`.
+    #[serde(default)]
+    pub start_gate_timeout_secs: u32,
 }
 
 /// Everything the supervisor needs to host its own PMIx server. The agent builds
@@ -324,6 +327,7 @@ impl TryFrom<&crate::executor::JobLaunchConfig> for StepdLaunchSpec {
             cred_kid: String::new(),
             cred_digest: String::new(),
             pty_step_id: None,
+            start_gate_timeout_secs: 0,
         })
     }
 }
@@ -628,6 +632,10 @@ pub enum StepdResponse {
         /// a supervisor from before this field existed.
         #[serde(default)]
         cgroup_path: String,
+        /// Set once the supervisor has acknowledged a `Start`. Absent from a
+        /// supervisor started by an older spurd, which reads as not yet started.
+        #[serde(default)]
+        start_acknowledged: bool,
     },
     Acknowledged,
     Rejected {
@@ -671,6 +679,9 @@ pub struct StepdSnapshot {
     pub job_pid: i32,
     /// Empty when the launch degraded to no isolation.
     pub cgroup_path: String,
+    /// An allocation-only supervisor has no gate and reports a zero pid whether or not it was
+    /// ever started; this is what tells a repeated `Start` from the first.
+    pub start_acknowledged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -813,9 +824,23 @@ where
 pub const AGENT_NOTIFY_SOCKET_NAME: &str = "agent.sock";
 const STEPD_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const CONTROL_REQUEST_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-/// Bounds the pre-launch wait so an agent that dies mid-launch cannot strand
-/// the supervisor holding the job's resources.
+/// Default bound on the pre-launch wait, so an agent that dies mid-launch cannot strand the
+/// supervisor holding the job's resources; a launch may override it per job.
 const START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Ceiling on a controller-requested gate hold, so a bad value cannot strand a supervisor and the
+/// job's resources indefinitely. Shared with `spurctld`'s config validation, which keeps the
+/// controller's provisioning timeout plus slack below it.
+const MAX_START_GATE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(spur_core::config::MAX_START_GATE_TIMEOUT_SECS);
+
+/// How long a supervisor holds a job at its start gate: the requested seconds capped at
+/// `MAX_START_GATE_TIMEOUT`, or `START_GATE_TIMEOUT` when none was requested.
+fn start_gate_timeout(requested_secs: u32) -> std::time::Duration {
+    match requested_secs {
+        0 => START_GATE_TIMEOUT,
+        secs => std::time::Duration::from_secs(u64::from(secs)).min(MAX_START_GATE_TIMEOUT),
+    }
+}
 /// Once a connection decides the gate, how long to keep accepting siblings
 /// before finalizing — so a Start and Shutdown dispatched near-simultaneously
 /// both get seen instead of losing on pure delivery order.
@@ -911,6 +936,7 @@ impl Stepd {
                 signal: None,
                 job_pid,
                 cgroup_path: String::new(),
+                start_acknowledged: false,
             })),
             stop: std::sync::OnceLock::new(),
             launch_gate: Mutex::new(()),
@@ -1171,6 +1197,31 @@ impl Stepd {
 }
 
 impl StepdSnapshot {
+    /// What a supervisor reports while it still holds its workload at the launch gate.
+    fn at_gate(descriptor: &StepdDescriptor) -> Self {
+        Self {
+            job_id: descriptor.job_id,
+            run_attempt: descriptor.run_attempt,
+            step_id: descriptor.step_id,
+            active: true,
+            exit_code: None,
+            signal: None,
+            job_pid: 0,
+            cgroup_path: String::new(),
+            start_acknowledged: false,
+        }
+    }
+
+    /// Whether the supervisor has not yet been released: a released workload has a pid and an
+    /// allocation-only one has acknowledged a `Start`. The gate answers with [`Self::at_gate`].
+    pub fn awaiting_release(&self) -> bool {
+        self.active
+            && self.job_pid == 0
+            && self.exit_code.is_none()
+            && self.signal.is_none()
+            && !self.start_acknowledged
+    }
+
     pub fn response(&self) -> StepdResponse {
         StepdResponse::State {
             job_id: self.job_id,
@@ -1181,6 +1232,7 @@ impl StepdSnapshot {
             signal: self.signal,
             job_pid: self.job_pid,
             cgroup_path: String::new(),
+            start_acknowledged: self.start_acknowledged,
         }
     }
 }
@@ -1636,6 +1688,7 @@ pub async fn query_state(
             signal,
             job_pid,
             cgroup_path,
+            start_acknowledged,
         } if job_id == descriptor.job_id
             && run_attempt == descriptor.run_attempt
             && step_id == descriptor.step_id =>
@@ -1649,6 +1702,7 @@ pub async fn query_state(
                 signal,
                 job_pid,
                 cgroup_path,
+                start_acknowledged,
             })
         }
         _ => Err(io::Error::new(
@@ -2063,7 +2117,10 @@ pub async fn serve_control(stream: UnixStream, session: &Stepd) -> io::Result<()
             }
             // The job is already running by the time control is served, so a
             // repeat Start (a retrying agent) is a no-op rather than an error.
-            StepdRequest::Start => StepdResponse::Acknowledged,
+            StepdRequest::Start => {
+                session.snapshot.lock().await.start_acknowledged = true;
+                StepdResponse::Acknowledged
+            }
             StepdRequest::Shutdown { kill_wait_secs } => {
                 let kill_wait = kill_wait_secs.map(std::time::Duration::from_secs);
                 session.begin_teardown(kill_wait).await;
@@ -2091,7 +2148,8 @@ pub async fn serve_control(stream: UnixStream, session: &Stepd) -> io::Result<()
 }
 
 /// How the pre-launch gate ended: released to run, or cancelled before
-/// running — the only way out besides the 120s `START_GATE_TIMEOUT`.
+/// running — the only way out besides the start-gate timeout (`START_GATE_TIMEOUT` unless the
+/// launch overrides it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateOutcome {
     Released,
@@ -2254,16 +2312,7 @@ async fn serve_until_start(
             }
             // The agent probes readiness with QueryState before releasing the
             // job, so refusing it here would deadlock the launch.
-            (StepdRequest::QueryState, _) => StepdResponse::State {
-                job_id: descriptor.job_id,
-                run_attempt: descriptor.run_attempt,
-                step_id: descriptor.step_id,
-                active: true,
-                exit_code: None,
-                signal: None,
-                job_pid: 0,
-                cgroup_path: String::new(),
-            },
+            (StepdRequest::QueryState, _) => StepdSnapshot::at_gate(descriptor).response(),
             _ => StepdResponse::Rejected {
                 message: "job has not been started yet".into(),
             },
@@ -2841,12 +2890,15 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
     // an srun on the script's first line cannot outrun the job's start. Only the
     // launch path releases the gate; an allocation has no workload to hold.
     if !launch_spec.allocation_only {
-        let gate = tokio::time::timeout(START_GATE_TIMEOUT, await_start(&listener, &descriptor))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for spurd to start the job"))
-            .and_then(|result| result.map_err(anyhow::Error::from));
+        let gate = tokio::time::timeout(
+            start_gate_timeout(launch_spec.start_gate_timeout_secs),
+            await_start(&listener, &descriptor),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for spurd to start the job"))
+        .and_then(|result| result.map_err(anyhow::Error::from));
         // A cancel arriving before Start (a Shutdown) decides the gate directly,
-        // instead of sitting out the full START_GATE_TIMEOUT.
+        // instead of sitting out the full gate timeout.
         let error = match gate {
             Ok(GateOutcome::Released) => None,
             Ok(GateOutcome::Cancelled) => Some(anyhow::anyhow!("cancelled before start")),
@@ -5205,7 +5257,36 @@ mod tests {
             cred_kid: String::new(),
             cred_digest: String::new(),
             pty_step_id: None,
+            start_gate_timeout_secs: 0,
         }
+    }
+
+    #[test]
+    fn start_gate_timeout_defaults_and_caps() {
+        use std::time::Duration;
+        assert_eq!(start_gate_timeout(0), START_GATE_TIMEOUT);
+        assert_eq!(start_gate_timeout(0), Duration::from_secs(120));
+        assert_eq!(start_gate_timeout(900), Duration::from_secs(900));
+        assert_eq!(start_gate_timeout(6 * 3600), MAX_START_GATE_TIMEOUT);
+        assert_eq!(start_gate_timeout(6 * 3600 + 1), MAX_START_GATE_TIMEOUT);
+        assert_eq!(start_gate_timeout(u32::MAX), MAX_START_GATE_TIMEOUT);
+        assert_eq!(MAX_START_GATE_TIMEOUT, Duration::from_secs(6 * 3600));
+    }
+
+    #[test]
+    fn a_launch_spec_without_a_gate_timeout_means_the_default() {
+        let mut spec = serde_json::to_value(launch_spec()).expect("serialize");
+        let field = spec
+            .as_object_mut()
+            .expect("an object")
+            .remove("start_gate_timeout_secs");
+        assert!(field.is_some(), "the field is part of the spec");
+        let older: StepdLaunchSpec = serde_json::from_value(spec).expect("older spec");
+        assert_eq!(older.start_gate_timeout_secs, 0);
+        assert_eq!(
+            start_gate_timeout(older.start_gate_timeout_secs),
+            START_GATE_TIMEOUT
+        );
     }
 
     #[test]

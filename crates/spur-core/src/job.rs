@@ -920,6 +920,12 @@ impl Default for JobSpec {
 }
 
 impl JobSpec {
+    /// Whether a started job may be put back to pending under the same id. A Kubernetes cluster job
+    /// may not: its agents refuse to restart a cluster for a stopped id.
+    pub fn may_run_again_after_start(&self) -> bool {
+        self.k8s.is_none()
+    }
+
     /// A batch submission (sbatch, FFI, REST). srun and salloc synthesize a
     /// script too, so its presence alone does not make one.
     pub fn is_batch(&self) -> bool {
@@ -1376,6 +1382,12 @@ impl Job {
     pub fn state_reason(&self) -> String {
         if let Some(ref desc) = self.pending_reason_desc {
             return desc.clone();
+        }
+        // A cluster job the controller failed has no pending reason; the detail is its verdict.
+        if self.state == JobState::Failed && self.spec.k8s.is_some() {
+            if let Some(ref detail) = self.launch_failure_detail {
+                return detail.clone();
+            }
         }
         if self.pending_reason == PendingReason::JobLaunchFailure {
             if let Some(ref detail) = self.launch_failure_detail {
@@ -2101,12 +2113,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_job_without_a_cluster_request_may_run_again_after_start() {
+        assert!(JobSpec::default().may_run_again_after_start());
+        let cluster = JobSpec {
+            k8s: Some(crate::k8s_job::K8sJobSpec {
+                name: "dev".into(),
+                distro: crate::k8s_job::K8sDistro::K0s,
+                control_plane: 1,
+                submit_grant_unverifiable: false,
+            }),
+            ..Default::default()
+        };
+        assert!(!cluster.may_run_again_after_start());
+    }
+
+    #[test]
     fn job_spec_k8s_round_trips_json() {
         let spec = JobSpec {
             k8s: Some(crate::k8s_job::K8sJobSpec {
                 name: "dev".into(),
                 distro: crate::k8s_job::K8sDistro::K0s,
                 control_plane: 3,
+                submit_grant_unverifiable: false,
             }),
             ..JobSpec::default()
         };
@@ -3887,6 +3915,22 @@ mod tests {
         );
         assert_eq!(
             job.state_reason_display(),
+            "JobLaunchFailure (PMIx prepare failed: n1: connect failed)"
+        );
+    }
+
+    #[test]
+    fn a_failed_ordinary_job_does_not_show_the_launch_failure_detail_as_its_reason() {
+        let mut job = make_job();
+        assert!(job.spec.k8s.is_none());
+        job.launch_failure_detail = Some("PMIx prepare failed: n1: connect failed".into());
+        job.state = JobState::Failed;
+        assert_eq!(job.state_reason(), job.pending_reason.display());
+
+        job.set_pending_reason(PendingReason::JobLaunchFailure);
+        job.launch_failure_detail = Some("PMIx prepare failed: n1: connect failed".into());
+        assert_eq!(
+            job.state_reason(),
             "JobLaunchFailure (PMIx prepare failed: n1: connect failed)"
         );
     }

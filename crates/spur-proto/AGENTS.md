@@ -16,6 +16,23 @@ them with explicit `cargo:rerun-if-changed`.
 - `JobSpec.k8s` (`K8sClusterSpec`), `JobInfo.k8s` (`K8sClusterInfo`) and `GetJobsRequest.k8s_only` carry the
   Kubernetes-cluster job request. An empty `distro` means `k0s` and `control_plane` 0 means 1; `spurctld`'s
   `proto_to_job_spec` applies both and rejects other distros.
+- `cluster_job_id` on `StartClusterComponentRequest`/`StopClusterComponentRequest` is 0 for the
+  legacy cluster (`spur k8s up`). `InstallK8sKubeconfig` and `LaunchJobRequest.start_gate_timeout_secs`
+  (0 = agent default) belong to agents advertising `CAP_K8S_JOB_CLUSTER`; an older agent ignores
+  the fields, so a controller must check the capability before relying on them.
+- `ClusterKubeconfigRequest` and `ClusterStatusRequest` address a job's cluster by `job_id` or `cluster_name`
+  (`job_id` wins); both unset is the legacy cluster. `JobInfo.k8s` phase, nodes and endpoint are filled by
+  `spurctld` from the replicated record, empty while the cluster has none.
+- An agent advertising `CAP_K8S_JOB_CLUSTER` also serves `ListK8sNodes` (on a control-plane
+  node); an agent without it answers `Unimplemented`, which a controller must treat as "no node
+  Ready". `GetClusterComponentStatusResponse.kubernetes_node_name` is the name the node's kubelet
+  registers under; empty from an older agent, and the controller then falls back to the Spur name.
+- `GetClusterComponentStatusResponse.cluster_job_id` is the job the agent's component belongs to (0 =
+  none); `GetKubeconfigRequest.cluster_job_id` and `CreateK0sJoinTokenRequest.cluster_job_id` name the job
+  the caller expects (0 = no check). An agent that predates them reports 0 and ignores them, but it does not
+  advertise `CAP_K8S_JOB_CLUSTER`, so no cluster job is started on it.
+- A cluster-job refusal (stopped job, another job's component) is `FailedPrecondition`, which
+  `controller_rpc_retryable()` must keep non-retryable.
 
 ## Capability negotiation
 

@@ -2884,8 +2884,22 @@ fn format_job_detail(job: &spur_proto::proto::JobInfo) -> String {
     if let Some(line) = preemption_line(job) {
         let _ = writeln!(out, "{line}");
     }
+    if let Some(info) = &job.k8s {
+        let _ = writeln!(out, "{}", k8s_cluster_line(info));
+    }
     let _ = writeln!(out);
     out
+}
+
+fn k8s_cluster_line(info: &spur_proto::proto::K8sClusterInfo) -> String {
+    format!(
+        "   K8sCluster={} K8sDistro={} K8sPhase={} K8sControlPlane={} K8sApi={}",
+        info.name,
+        info.distro,
+        or_null(&info.phase),
+        or_null(&info.control_plane_nodes.join(",")),
+        or_null(&info.api_endpoint),
+    )
 }
 
 /// Shown for a preempted job, and for one still inside its preemption grace,
@@ -5509,6 +5523,52 @@ mod tests {
         assert!(cleared.set_max_tres_per_node);
         assert!(cleared.max_tres_per_node.is_empty());
         assert_eq!(cleared.max_cpus_per_node, Some(0));
+    }
+
+    #[test]
+    fn scontrol_show_job_prints_the_cluster() {
+        use spur_proto::proto::{JobInfo, K8sClusterInfo};
+        let ready = JobInfo {
+            k8s: Some(K8sClusterInfo {
+                name: "train".into(),
+                distro: "k0s".into(),
+                phase: "ready".into(),
+                control_plane_nodes: vec!["n1".into(), "n2".into(), "n3".into()],
+                api_endpoint: "https://10.0.0.1:6443".into(),
+            }),
+            ..Default::default()
+        };
+        let out = format_job_detail(&ready);
+        assert!(
+            out.ends_with(
+                "   K8sCluster=train K8sDistro=k0s K8sPhase=ready \
+                 K8sControlPlane=n1,n2,n3 K8sApi=https://10.0.0.1:6443\n\n"
+            ),
+            "{out}"
+        );
+
+        let no_record = JobInfo {
+            k8s: Some(K8sClusterInfo {
+                name: "train".into(),
+                distro: "k0s".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            format_job_detail(&no_record).ends_with(
+                "   K8sCluster=train K8sDistro=k0s K8sPhase=(null) \
+                 K8sControlPlane=(null) K8sApi=(null)\n\n"
+            ),
+            "{}",
+            format_job_detail(&no_record)
+        );
+    }
+
+    #[test]
+    fn scontrol_show_job_without_a_cluster_is_unchanged() {
+        let out = format_job_detail(&spur_proto::proto::JobInfo::default());
+        assert!(!out.contains("K8s"), "{out}");
     }
 
     #[tokio::test]

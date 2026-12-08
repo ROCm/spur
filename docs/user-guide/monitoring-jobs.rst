@@ -972,6 +972,13 @@ to tell whether a job has ended. The same job object also reports
 ``cpus_per_gpu`` and ``memory_per_gpu``, both ``null`` when the job did not
 request them.
 
+Kubernetes cluster jobs
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For a job run with ``--k8s``, ``scontrol show job`` adds a line with
+``K8sCluster``, ``K8sDistro``, ``K8sPhase``, ``K8sControlPlane``, and
+``K8sApi``. See :doc:`kubernetes-clusters`.
+
 .. _preemption-grace-user:
 
 How a job learns it is being preempted

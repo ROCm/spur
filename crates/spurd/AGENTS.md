@@ -196,6 +196,31 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   supervisor. It is in-memory and per process; once a supervisor exists its stepd descriptor
   records the share, so running steps survive an agent restart with limits intact.
 
+## Cluster job state (`cluster.rs`)
+
+- Which job a k0s component belongs to, and the jobs stopped on this node, live in
+  `ClusterJobStore` under the supervisor state directory. `AgentService::with_runtime_state_dir`
+  points the `K0sAgent` at it. Fence and sidecar rules:
+  `docs/knowledge/execution/containers-k0s.md`.
+- Only a root agent advertises `CAP_K8S_JOB_CLUSTER` (`advertises_k8s_job_cluster` in `reporter.rs`):
+  k0s needs root, so a non-root node gets the same controller back-off as an agent that predates it.
+
 ## Testing
 
+- Cluster job tests drive `stop_job_with`, `commit_start`, `run_detached` and
+  `adopt_untracked_job_unit` with closures and a temp state dir and kubeconfig root, and build the
+  agent with `with_host_double`. The double makes `start` and `stop` fail at `host_guard`, answers
+  the live-unit probe, and makes `observe_units` (so `find_running_unit`) and `status` report no
+  unit (`host_probes_blocked`). Without it they reach systemctl, including a zero-id stop with
+  nothing running. The `k0s` binary calls (token, kubeconfig, drain, delete) are not covered.
+- `list_k8s_nodes_with` and `status_with` take the unit lookup as a closure (and the kubectl run
+  for the first); list and status skip adoption while the fence is held, so a test of that holds
+  `K0sAgent.fence`.
+- Tests point the k0s data directory at a temp dir (`with_k0s_data_dir`); `K0S_DATA_DIR` is
+  never read in a test.
+- A test that can reach `release_stepd_tracking` places the socket at
+  `<tmp>/runtime/<session>/runtime.sock` (the state directory is derived from it), sets the
+  descriptor's `cgroup_path` under `<tmp>`, calls `with_runtime_state_dir`, and keeps a numbered
+  step of the job tracked: with the job's last session gone it reaps the job's cgroup under the
+  real cgroup root, which no descriptor field redirects.
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.

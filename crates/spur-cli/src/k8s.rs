@@ -3,6 +3,8 @@
 
 //! `spur k8s` subcommands: drive the SPUR-managed k0s cluster.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -14,7 +16,12 @@ use spur_proto::proto::{
 
 /// Manage the SPUR-provisioned k0s cluster.
 #[derive(Parser, Debug)]
-#[command(name = "k8s", about = "Manage the SPUR-provisioned k0s cluster")]
+#[command(
+    name = "k8s",
+    about = "Manage the SPUR-provisioned k0s cluster",
+    after_help = "A cluster can also run as a job: sbatch --k8s --k8s-name NAME --exclusive ...\n\
+                  Fetch its kubeconfig with `spur k8s kubeconfig NAME`."
+)]
 pub struct K8sArgs {
     /// Controller address
     #[arg(
@@ -87,11 +94,24 @@ pub enum K8sCommand {
         #[arg(long)]
         reset: bool,
     },
-    /// Show cluster phase + per-node component status.
-    Status,
+    /// Show cluster phase + per-node component status. With a job id or cluster name, show that
+    /// cluster job's instead.
+    Status {
+        /// A cluster job's id (digits) or cluster name; omit for the `spur k8s up` cluster.
+        #[arg(value_name = "JOB_OR_NAME", value_parser = parse_target)]
+        target: Option<ClusterTarget>,
+    },
     /// Print a kubeconfig to stdout. Default: your own scope. `--admin`: cluster-admin (admins only).
-    /// `--user X`: another user's scope (admins only).
+    /// `--user X`: another user's scope (admins only). With a job id or cluster name, print that
+    /// cluster job's kubeconfig instead.
     Kubeconfig {
+        /// A cluster job's id (digits) or cluster name; omit for the `spur k8s up` cluster.
+        #[arg(
+            value_name = "JOB_OR_NAME",
+            conflicts_with_all = ["user", "admin"],
+            value_parser = parse_target
+        )]
+        target: Option<ClusterTarget>,
         /// Mint a scoped kubeconfig for this SPUR user; targeting anyone but yourself needs admin.
         #[arg(long)]
         user: Option<String>,
@@ -152,8 +172,12 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             force,
         } => cmd_remove_nodes(&controller, nodes, drain_timeout, force).await,
         K8sCommand::Down { reset } => cmd_down(&controller, reset).await,
-        K8sCommand::Status => cmd_status(&controller).await,
-        K8sCommand::Kubeconfig { user, admin } => cmd_kubeconfig(&controller, user, admin).await,
+        K8sCommand::Status { target } => cmd_status(&controller, target.as_ref()).await,
+        K8sCommand::Kubeconfig {
+            target,
+            user,
+            admin,
+        } => cmd_kubeconfig(&controller, target.as_ref(), user, admin).await,
         K8sCommand::InstallK0s {
             version,
             path,
@@ -318,12 +342,103 @@ async fn cmd_down(controller: &str, reset: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_status(controller: &str) -> Result<()> {
+/// A job id (digits, at least 1) or a cluster name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClusterTarget {
+    Job(u32),
+    Name(String),
+}
+
+impl ClusterTarget {
+    fn ids(target: Option<&ClusterTarget>) -> (u32, String) {
+        match target {
+            None => (0, String::new()),
+            Some(ClusterTarget::Job(id)) => (*id, String::new()),
+            Some(ClusterTarget::Name(name)) => (0, name.clone()),
+        }
+    }
+}
+
+/// A client backstop for a controller that never answers; the controller already bounds the whole
+/// fetch from the control-plane agent (`KUBECONFIG_FETCH_TIMEOUT`), so this is longer than that.
+const JOB_KUBECONFIG_TIMEOUT: Duration = Duration::from_secs(60);
+/// A status read should be quick; this only guards against a controller that never answers.
+const JOB_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn addresses_a_job(job_id: u32, cluster_name: &str) -> bool {
+    job_id != 0 || !cluster_name.is_empty()
+}
+
+/// Bounds a request that names a job's cluster; the `spur k8s up` path keeps its unbounded call.
+async fn bounded<T>(
+    addressed: bool,
+    limit: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Result<T> {
+    if !addressed {
+        return Ok(fut.await?);
+    }
+    let answer = tokio::time::timeout(limit, fut).await.map_err(|_| {
+        anyhow::anyhow!(
+            "{what}: timed out after {}s waiting for the controller",
+            limit.as_secs()
+        )
+    })?;
+    Ok(answer?)
+}
+
+/// A job id is at least 1: 0 means "unset" on the wire and would silently select the legacy cluster.
+fn parse_target(value: &str) -> Result<ClusterTarget, String> {
+    if value.is_empty() {
+        return Err("a job id or cluster name must not be empty".into());
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(ClusterTarget::Name(value.to_string()));
+    }
+    match value.parse::<u32>() {
+        Ok(0) => Err("job ids start at 1; 0 is not a job id".into()),
+        Ok(id) => Ok(ClusterTarget::Job(id)),
+        Err(_) => Err(format!("job id {value} is out of range")),
+    }
+}
+
+fn status_request(target: Option<&ClusterTarget>) -> ClusterStatusRequest {
+    let (job_id, cluster_name) = ClusterTarget::ids(target);
+    ClusterStatusRequest {
+        job_id,
+        cluster_name,
+    }
+}
+
+fn kubeconfig_request(
+    target: Option<&ClusterTarget>,
+    user: Option<String>,
+    admin: bool,
+) -> ClusterKubeconfigRequest {
+    let (job_id, cluster_name) = ClusterTarget::ids(target);
+    ClusterKubeconfigRequest {
+        user: user.unwrap_or_default(),
+        caller: effective_user(),
+        admin,
+        job_id,
+        cluster_name,
+    }
+}
+
+async fn cmd_status(controller: &str, target: Option<&ClusterTarget>) -> Result<()> {
+    let request = status_request(target);
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
-    let resp = client
-        .cluster_status(ClusterStatusRequest {})
-        .await?
-        .into_inner();
+    let addressed = addresses_a_job(request.job_id, &request.cluster_name);
+    crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
+    let resp = bounded(
+        addressed,
+        JOB_STATUS_TIMEOUT,
+        "spur k8s status",
+        client.cluster_status(request),
+    )
+    .await?
+    .into_inner();
     println!("phase: {}", resp.phase);
     if !resp.control_plane_nodes.is_empty() {
         println!("control-plane: {}", resp.control_plane_nodes.join(", "));
@@ -352,16 +467,24 @@ async fn cmd_status(controller: &str) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_kubeconfig(controller: &str, user: Option<String>, admin: bool) -> Result<()> {
+async fn cmd_kubeconfig(
+    controller: &str,
+    target: Option<&ClusterTarget>,
+    user: Option<String>,
+    admin: bool,
+) -> Result<()> {
+    let request = kubeconfig_request(target, user, admin);
     let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
-    let resp = client
-        .cluster_kubeconfig(ClusterKubeconfigRequest {
-            user: user.unwrap_or_default(),
-            caller: effective_user(),
-            admin,
-        })
-        .await?
-        .into_inner();
+    let addressed = addresses_a_job(request.job_id, &request.cluster_name);
+    crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
+    let resp = bounded(
+        addressed,
+        JOB_KUBECONFIG_TIMEOUT,
+        "spur k8s kubeconfig",
+        client.cluster_kubeconfig(request),
+    )
+    .await?
+    .into_inner();
     // stdout = data (the YAML), so it can be redirected to a kubeconfig file.
     print!("{}", resp.kubeconfig);
     Ok(())
@@ -370,6 +493,87 @@ async fn cmd_kubeconfig(controller: &str, user: Option<String>, admin: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
+
+    fn argv(addr: std::net::SocketAddr, rest: &[&str]) -> Vec<String> {
+        ["k8s", "--controller"]
+            .into_iter()
+            .map(String::from)
+            .chain([format!("http://{addr}")])
+            .chain(rest.iter().map(|s| s.to_string()))
+            .collect()
+    }
+
+    const NO_SUPPORT: &str = "does not support Kubernetes cluster jobs yet";
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_kubeconfig_for_a_job_needs_the_controller_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        for target in ["7", "dev"] {
+            let err = main_with_args(argv(addr, &["kubeconfig", target]))
+                .await
+                .expect_err("an old controller would answer for the wrong cluster");
+            assert!(err.to_string().contains(NO_SUPPORT), "{err}");
+        }
+        assert!(capture.cluster_kubeconfig_requests().is_empty());
+
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]);
+        main_with_args(argv(addr, &["kubeconfig", "7"]))
+            .await
+            .expect("a controller with the capability is asked");
+        assert_eq!(
+            capture.cluster_kubeconfig_requests(),
+            vec![(7, String::new())]
+        );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_kubeconfig_without_a_target_does_not_check_the_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_error(tonic::Code::Unavailable);
+        main_with_args(argv(addr, &["kubeconfig"]))
+            .await
+            .expect("the legacy request never pings");
+        assert_eq!(
+            capture.cluster_kubeconfig_requests(),
+            vec![(0, String::new())]
+        );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_status_for_a_job_needs_the_controller_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_capabilities(vec![]);
+        let err = main_with_args(argv(addr, &["status", "dev"]))
+            .await
+            .expect_err("an old controller would answer for the wrong cluster");
+        assert!(err.to_string().contains(NO_SUPPORT), "{err}");
+        assert!(capture.cluster_status_requests().is_empty());
+
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_K8S_JOB_CLUSTER.to_string()]);
+        main_with_args(argv(addr, &["status", "dev"]))
+            .await
+            .expect("a controller with the capability is asked");
+        assert_eq!(
+            capture.cluster_status_requests(),
+            vec![(0, "dev".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn k8s_status_without_a_target_does_not_check_the_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        capture.set_ping_error(tonic::Code::Unavailable);
+        main_with_args(argv(addr, &["status"]))
+            .await
+            .expect("the legacy request never pings");
+        assert_eq!(capture.cluster_status_requests(), vec![(0, String::new())]);
+    }
 
     #[test]
     fn parses_up_with_control_plane() {
@@ -476,7 +680,7 @@ mod tests {
         let args = K8sArgs::try_parse_from(["k8s", "down", "--reset"]).unwrap();
         assert!(matches!(args.command, K8sCommand::Down { reset: true }));
         let args = K8sArgs::try_parse_from(["k8s", "status"]).unwrap();
-        assert!(matches!(args.command, K8sCommand::Status));
+        assert!(matches!(args.command, K8sCommand::Status { target: None }));
     }
 
     #[test]
@@ -530,7 +734,7 @@ mod tests {
     fn kubeconfig_bare_is_self_scoped() {
         let args = K8sArgs::try_parse_from(["k8s", "kubeconfig"]).unwrap();
         match args.command {
-            K8sCommand::Kubeconfig { user, admin } => {
+            K8sCommand::Kubeconfig { user, admin, .. } => {
                 assert_eq!(user, None);
                 assert!(!admin);
             }
@@ -556,6 +760,180 @@ mod tests {
             clap::error::ErrorKind::ArgumentConflict,
             "--admin and --user must be mutually exclusive"
         );
+    }
+
+    fn parse_kubeconfig(args: &[&str]) -> Result<ClusterKubeconfigRequest> {
+        let mut argv = vec!["k8s", "kubeconfig"];
+        argv.extend_from_slice(args);
+        match K8sArgs::try_parse_from(argv)?.command {
+            K8sCommand::Kubeconfig {
+                target,
+                user,
+                admin,
+            } => Ok(kubeconfig_request(target.as_ref(), user, admin)),
+            _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn k8s_kubeconfig_accepts_job_id_or_name() {
+        let by_id = parse_kubeconfig(&["42"]).unwrap();
+        assert_eq!((by_id.job_id, by_id.cluster_name.as_str()), (42, ""));
+        let by_name = parse_kubeconfig(&["train"]).unwrap();
+        assert_eq!(
+            (by_name.job_id, by_name.cluster_name.as_str()),
+            (0, "train")
+        );
+        let neither = parse_kubeconfig(&[]).unwrap();
+        assert_eq!((neither.job_id, neither.cluster_name.as_str()), (0, ""));
+        let name_with_digits = parse_kubeconfig(&["4x4"]).unwrap();
+        assert_eq!(name_with_digits.cluster_name, "4x4");
+        assert!(parse_kubeconfig(&["99999999999"]).is_err());
+    }
+
+    #[test]
+    fn k8s_kubeconfig_rejects_a_scoped_request_for_a_job_cluster() {
+        for flags in [&["train", "--admin"][..], &["train", "--user", "bob"][..]] {
+            let err = parse_kubeconfig(flags).unwrap_err();
+            let clap_err = err.downcast::<clap::Error>().expect("a usage error");
+            assert_eq!(clap_err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn k8s_status_accepts_job_id_or_name() {
+        let status = |args: &[&str]| {
+            let mut argv = vec!["k8s", "status"];
+            argv.extend_from_slice(args);
+            match K8sArgs::try_parse_from(argv).unwrap().command {
+                K8sCommand::Status { target } => status_request(target.as_ref()),
+                _ => panic!("wrong command"),
+            }
+        };
+        let by_id = status(&["7"]);
+        assert_eq!((by_id.job_id, by_id.cluster_name.as_str()), (7, ""));
+        let by_name = status(&["train"]);
+        assert_eq!(
+            (by_name.job_id, by_name.cluster_name.as_str()),
+            (0, "train")
+        );
+        assert_eq!(status(&[]), ClusterStatusRequest::default());
+    }
+
+    #[test]
+    fn a_job_id_of_zero_is_a_usage_error() {
+        for sub in ["kubeconfig", "status"] {
+            for zero in ["0", "000"] {
+                let err = K8sArgs::try_parse_from(["k8s", sub, zero]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+                assert!(err.to_string().contains("job ids start at 1"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_addressed_call_that_never_answers_times_out() {
+        let never = std::future::pending::<Result<(), tonic::Status>>();
+        let err = bounded(true, JOB_STATUS_TIMEOUT, "spur k8s status", never)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out after 30s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_call_is_not_bounded_and_errors_pass_through() {
+        let answer = bounded(false, Duration::ZERO, "spur k8s status", async {
+            tokio::task::yield_now().await;
+            Ok::<_, tonic::Status>(7)
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, 7);
+        let status = tonic::Status::not_found("no such cluster");
+        let err = bounded(true, JOB_STATUS_TIMEOUT, "x", async {
+            Err::<(), _>(status)
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no such cluster"), "{err}");
+    }
+
+    #[test]
+    fn only_a_request_naming_a_cluster_is_addressed() {
+        let addressed = |target| {
+            let r = status_request(target);
+            addresses_a_job(r.job_id, &r.cluster_name)
+        };
+        assert!(!addressed(None));
+        assert!(addressed(Some(&ClusterTarget::Job(7))));
+        assert!(addressed(Some(&ClusterTarget::Name("train".into()))));
+    }
+
+    #[test]
+    fn existing_k8s_subcommands_unchanged() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["k8s"];
+            argv.extend_from_slice(args);
+            K8sArgs::try_parse_from(argv).unwrap().command
+        };
+        assert!(matches!(
+            parse(&["up", "--replicas", "3", "--nodes", "n[1-3]"]),
+            K8sCommand::Up {
+                replicas: Some(3),
+                nodes: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["down", "--reset"]),
+            K8sCommand::Down { reset: true }
+        ));
+        assert!(matches!(
+            parse(&["status"]),
+            K8sCommand::Status { target: None }
+        ));
+        assert!(matches!(
+            parse(&["add-nodes", "--nodes", "n4"]),
+            K8sCommand::AddNodes { .. }
+        ));
+        assert!(matches!(
+            parse(&["remove-nodes", "--nodes", "n4", "--force"]),
+            K8sCommand::RemoveNodes { force: true, .. }
+        ));
+        let built = |args: &[&str]| match parse(args) {
+            K8sCommand::Kubeconfig {
+                target,
+                user,
+                admin,
+            } => kubeconfig_request(target.as_ref(), user, admin),
+            _ => panic!("wrong command"),
+        };
+        assert_eq!(
+            built(&["kubeconfig", "--user", "bob"]),
+            ClusterKubeconfigRequest {
+                user: "bob".into(),
+                caller: effective_user(),
+                admin: false,
+                job_id: 0,
+                cluster_name: String::new(),
+            }
+        );
+        assert_eq!(
+            built(&["kubeconfig", "--admin"]),
+            ClusterKubeconfigRequest {
+                caller: effective_user(),
+                admin: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            built(&["kubeconfig"]),
+            ClusterKubeconfigRequest {
+                caller: effective_user(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(status_request(None), ClusterStatusRequest::default());
     }
 
     #[tokio::test]
