@@ -112,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     config.auth.check_private_data()?;
+    config.check_topology()?;
     cluster::warn_if_complete_wait_too_short(&config);
 
     // Fail fast on a broken submit hook (missing, non-executable, or a Lua that

@@ -7459,6 +7459,7 @@ impl ClusterManager {
             }
         }
         new_config.auth.check_private_data()?;
+        new_config.check_topology()?;
         if let Some(warning) = new_config.auth.private_data_warning() {
             warn!("{warning}");
         }
@@ -15474,6 +15475,41 @@ state = "UP"
             .validate_step_bindings(&job, &job.allocated_nodes)
             .unwrap_err();
         assert!(error.to_string().contains("block file"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_rejects_a_cyclic_switch_hierarchy_and_keeps_the_old_one() {
+        let dir = TempDir::new().unwrap();
+        let conf = r#"cluster_name = "test"
+[topology]
+plugin = "tree"
+[[topology.switches]]
+name = "leaf0"
+nodes = "n[0-1]"
+[[topology.switches]]
+name = "a"
+switches = "leaf0"
+"#;
+        let (cm, conf_path) = test_cluster_with_conf_file(&dir, conf).await;
+        let cyclic = format!("{conf}[[topology.switches]]\nname = \"b\"\nswitches = \"a\"\n")
+            .replace(r#"switches = "leaf0""#, r#"switches = "leaf0,b""#);
+        std::fs::write(&conf_path, cyclic).unwrap();
+
+        let err = cm.reconfigure().unwrap_err().to_string();
+        assert!(
+            err.contains("switch hierarchy has a cycle: a -> b -> a"),
+            "{err}"
+        );
+        let names: Vec<_> = cm
+            .config()
+            .topology
+            .as_ref()
+            .unwrap()
+            .switches
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(names, ["leaf0", "a"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
