@@ -7879,6 +7879,19 @@ impl ClusterManager {
         Ok(())
     }
 
+    /// Index of the last committed Raft entry, so a test can tell whether a call proposed a write.
+    #[cfg(test)]
+    pub(crate) fn committed_log_index(&self) -> u64 {
+        let raft = self.raft.read().clone().expect("raft must be set");
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                raft.with_raft_state(|s| s.committed.map_or(0, |l| l.index))
+                    .await
+                    .expect("raft core is running")
+            })
+        })
+    }
+
     fn wait_for_node_inventory_writes(&self) -> anyhow::Result<()> {
         let raft = self
             .raft
