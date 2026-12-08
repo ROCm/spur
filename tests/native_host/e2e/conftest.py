@@ -348,8 +348,12 @@ NO_SUCH_K0S_VERSION = "v0.0.0+k0s.0"
 
 def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
                            provisioning_secs: int, unreachable_k0s: bool = False,
-                           admin_kubeconfig: bool = True, auth_mode: str = "disabled"):
+                           admin_kubeconfig: bool = True, auth_mode: str = "disabled",
+                           accounting: bool = False, native_auth: bool = False,
+                           config_overrides: dict | None = None):
     c = SpurCluster(ssh_nodes, make_remote_dir(), remote_bin_dir)
+    if accounting:
+        _enable_accounting_or_skip(c, ssh_nodes, remote_bin_dir)
     c.provision()
     # Every test submits as root with ``sudo -u root``, whatever user spurd runs as.
     c.root_agent_preflight()
@@ -369,16 +373,58 @@ def _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, *, agent_as_root: bool,
         # No binary at this path and no such release to install: k0s cannot start on any node.
         cluster["k0s_binary"] = f"{c.remote_dir}/no-such-k0s"
         cluster["k0s_version"] = NO_SUCH_K0S_VERSION
-    # A cluster job needs a verified owner and the harness has no identity provider, so it runs with
-    # auth disabled; the refusal test uses permissive mode to observe the no-identity refusal.
+    # A cluster job needs a verified owner and the default harness has no identity provider, so it
+    # runs with auth disabled; the refusal test uses permissive mode to observe the no-identity refusal.
     auth = {"allow_root_jobs": True, "mode": auth_mode}
+    if native_auth:
+        # Callers are verified by the kernel's view of them; UID 0 is the Administrator.
+        auth.update({"plugin": "spur", "allow_uid_zero_administrator": True})
+    overrides = deep_merge({"cluster": cluster, "auth": auth}, config_overrides or {})
     try:
-        c.start(config_overrides={"cluster": cluster, "auth": auth},
-                agent_as_root=agent_as_root)
+        if native_auth:
+            _enable_native_auth(c)
+        c.start(config_overrides=overrides, agent_as_root=agent_as_root)
     except Exception:
         c.teardown()
         raise
     return c
+
+
+def _enable_accounting_or_skip(c, ssh_nodes, remote_bin_dir):
+    """Opt *c* in to accounting, skipping with the reason when Docker or the binaries are absent."""
+    try:
+        ensure_bins(ssh_nodes[:1], _get_binaries_dir(), remote_bin_dir, with_accounting=True)
+    except FileNotFoundError as e:
+        pytest.skip(f"accounting binaries unavailable: {e}")
+    try:
+        c.enable_accounting()
+    except RuntimeError as e:
+        pytest.skip(str(e))
+
+
+def _enable_native_auth(c):
+    """Point the CLI and daemons of a provisioned, unstarted cluster at ``spurauthd`` and the
+    native keys, as ``test_native_plugin.py`` does."""
+    paths = c.install_native_jwks()
+    sock = f"{c.remote_dir}/auth.sock"
+    c.cli_env = {
+        "SPUR_AUTH_PLUGIN": "spur",
+        "SPUR_AUTH_SOCKET": sock,
+        "SPUR_CLUSTER_NAME": "e2e-test",
+    }
+    c.daemon_env = {
+        "SPUR_AUTH_JWKS": paths["auth"],
+        "SPUR_CRED_VERIFICATION_JWKS": paths["cred-verification"],
+        "SPUR_CONTROLLER_VERIFICATION_JWKS": paths["controller-verification"],
+        "SPUR_AUTH_SOCKET": sock,
+        "SPUR_CLUSTER_NAME": "e2e-test",
+    }
+    c.controller_env = {
+        "SPUR_CRED_SIGNING_JWKS": paths["cred-signing"],
+        "SPUR_CONTROLLER_SIGNING_JWKS": paths["controller-signing"],
+        "SPUR_NODE_SIGNING_JWKS": paths["node-signing"],
+    }
+    c.start_native_mint(paths["auth"], sock)
 
 
 def _finish_k8s_job_cluster(c):
@@ -462,6 +508,50 @@ def k8s_job_upgrade_cluster(ssh_nodes, remote_bin_dir):
         )
     c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
                                provisioning_secs=K8S_JOB_PROVISIONING_SECS, admin_kubeconfig=False)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_auth_cluster(ssh_nodes, remote_bin_dir):
+    """Cluster jobs under verified identities: native plugin, ``mode = "required"``, accounting
+    for the Operator role, UID 0 as Administrator. Skips without Docker (Postgres on node 0)."""
+    c = _start_k8s_job_cluster(ssh_nodes, remote_bin_dir, agent_as_root=True,
+                               provisioning_secs=K8S_JOB_PROVISIONING_SECS, auth_mode="required",
+                               native_auth=True, accounting=True, admin_kubeconfig=False)
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+# Spurd heartbeats every 30 s, so a timeout at or below that makes a live node look dead.
+K8S_JOB_HEARTBEAT_TIMEOUT_SECS = 60
+K8S_JOB_HEALTH_TICK_SECS = 30
+
+
+@pytest.fixture
+def k8s_job_node_loss_cluster(ssh_nodes, remote_bin_dir):
+    """``k8s_job_cluster`` with a heartbeat timeout short enough to detect a dead agent in minutes."""
+    c = _start_k8s_job_cluster(
+        ssh_nodes, remote_bin_dir, agent_as_root=True, provisioning_secs=K8S_JOB_PROVISIONING_SECS,
+        config_overrides={"controller": {"heartbeat_timeout_secs": K8S_JOB_HEARTBEAT_TIMEOUT_SECS,
+                                         "health_tick_secs": K8S_JOB_HEALTH_TICK_SECS}})
+    yield c
+    _finish_k8s_job_cluster(c)
+
+
+@pytest.fixture
+def k8s_job_preempt_cluster(request, ssh_nodes, remote_bin_dir):
+    """``k8s_job_cluster`` with QOS-priority preemption in the partition mode of ``request.param``
+    (``cancel``, ``requeue`` or ``suspend``). Eligibility comes from QOS, so it needs accounting
+    and skips without Docker."""
+    partition = {
+        "name": "default", "state": "UP", "default": True, "nodes": "ALL",
+        "max_time": "24:00:00", "default_time": "10:00", "preempt_mode": request.param,
+    }
+    c = _start_k8s_job_cluster(
+        ssh_nodes, remote_bin_dir, agent_as_root=True, provisioning_secs=K8S_JOB_PROVISIONING_SECS,
+        accounting=True,
+        config_overrides={"partitions": [partition], "scheduler": {"preempt_type": "qos_priority"}})
     yield c
     _finish_k8s_job_cluster(c)
 
