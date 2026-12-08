@@ -11,7 +11,7 @@ use spur_core::partition_limits::MemoryAdjustment;
 use spur_core::reservation::Reservation;
 use spur_core::resource::ResourceAllocations;
 use spur_core::script_placement::ScriptPlacement;
-use spur_core::topology::TopologyTree;
+use spur_core::topology::{TopologySet, TopologyTree};
 
 use crate::partition_cap::PartitionNodeUsage;
 
@@ -35,8 +35,9 @@ pub struct ClusterState<'a> {
     pub nodes: &'a [Node],
     pub partitions: &'a [Partition],
     pub reservations: &'a [Reservation],
-    /// Fabric topology (switch hierarchy). None if topology is not configured.
-    pub topology: Option<&'a TopologyTree>,
+    /// Named topologies, as in Slurm's topology.yaml; placement reads node
+    /// locality through [`ClusterState::locality_for`].
+    pub topologies: &'a TopologySet,
     pub fabric: Option<&'a FabricSchedulingContext>,
     /// Node name -> real time its last currently-running job is expected to
     /// end. Absent entries fall back to a conservative placeholder.
@@ -50,7 +51,12 @@ pub struct ClusterState<'a> {
     pub script_placement_default: ScriptPlacement,
 }
 
-impl ClusterState<'_> {
+impl<'a> ClusterState<'a> {
+    /// Node locality of the topology placement uses in `partition`; returns `None` when that topology is flat.
+    pub fn locality_for(&self, partition: Option<&str>) -> Option<&'a TopologyTree> {
+        self.topologies.for_partition(partition).topology.locality()
+    }
+
     /// Whether `job` may use `node`; reservation rules already shaped who owns its handoff.
     pub fn handoff_allows(&self, job: &Job, node: &str) -> bool {
         self.preemption_handoffs
@@ -137,5 +143,62 @@ pub struct FabricSchedulingContext {
 impl FabricSchedulingContext {
     pub fn requires_binding(&self, job: &Job) -> bool {
         spur_core::constraints::requires_gpu_properties(&job.spec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spur_core::topology::{
+        SwitchConfig, Topology, TopologySet, TopologyTree, DEFAULT_TOPOLOGY,
+    };
+
+    use super::*;
+
+    fn with_state(topologies: &TopologySet, check: impl FnOnce(&ClusterState<'_>)) {
+        let busy_until = HashMap::new();
+        let handoffs = HashMap::new();
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &[],
+            partitions: &[],
+            reservations: &[],
+            topologies,
+            fabric: None,
+            busy_until: &busy_until,
+            preemption_handoffs: &handoffs,
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        check(&state)
+    }
+
+    #[test]
+    fn flat_default_gives_no_locality() {
+        with_state(&TopologySet::default(), |state| {
+            assert!(state.locality_for(None).is_none());
+            assert!(state.locality_for(Some("gpu")).is_none());
+        });
+    }
+
+    #[test]
+    fn default_tree_gives_locality_for_every_partition() {
+        let tree = TopologyTree::from_switches(&[SwitchConfig {
+            name: "leaf".into(),
+            nodes: Some("n[0-1]".into()),
+            switches: None,
+        }]);
+        let topologies = TopologySet::single(DEFAULT_TOPOLOGY, Topology::Tree(tree.clone()));
+        with_state(&topologies, |state| {
+            for partition in [Some("a"), None] {
+                assert_eq!(
+                    state
+                        .locality_for(partition)
+                        .expect("tree locality")
+                        .node_switch,
+                    tree.node_switch,
+                    "{partition:?}"
+                );
+            }
+        });
     }
 }

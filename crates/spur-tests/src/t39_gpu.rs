@@ -208,7 +208,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
@@ -279,7 +279,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
@@ -347,7 +347,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
