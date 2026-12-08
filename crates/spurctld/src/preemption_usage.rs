@@ -668,6 +668,7 @@ impl ClusterManager {
             WalOperation::JobStateChange { job_id, .. }
             | WalOperation::JobStart { job_id, .. }
             | WalOperation::JobComplete { job_id, .. }
+            | WalOperation::JobFailIfRunning { job_id, .. }
             | WalOperation::JobNodeComplete { job_id, .. }
             | WalOperation::JobCopyExited { job_id, .. }
             | WalOperation::JobStepComplete { job_id, .. }
