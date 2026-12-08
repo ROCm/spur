@@ -526,6 +526,26 @@ CDI spec spurd writes on join). Request them in a pod spec:
            limits:
              amd.com/gpu: 1
 
+Cluster jobs
+------------
+
+A job can also request a Kubernetes cluster of its own (``JobSpec.k8s`` in the
+gRPC and REST submit API). The job's owner becomes root on its nodes, so the
+controller restricts who may submit one:
+
+- Only a **verified** Operator or Administrator may submit a cluster job, and only
+  as themselves. Without a verified identity the submitting user name is
+  client-asserted, so the request is refused. This requires ``[auth] mode =
+  "required"``; it is also accepted when ``mode = "disabled"``, which turns
+  authentication off entirely.
+- The job must be ``--exclusive``, cannot be requeued, and cannot be an array, a
+  heterogeneous job, or a container job.
+- The job needs at least one task per node. A request such as ``-N3 -n1`` is
+  refused rather than shrunk to one node.
+- The cluster name must be a DNS label and unique among jobs that have not ended.
+  A duplicate is refused with the gRPC code ``AlreadyExists`` and the message
+  names the job holding the name.
+
 Command reference
 -----------------
 

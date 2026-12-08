@@ -395,6 +395,22 @@ message JobSpec {
   // Where the batch script runs: "auto", "batch-host", or "all-nodes".
   // Empty leaves it to the cluster's [controller] script_placement.
   string script_placement = 90;
+  // Set when the job is a Kubernetes cluster rather than a batch script.
+  K8sClusterSpec k8s = 91;
+}
+
+message K8sClusterSpec {
+  string name = 1;
+  string distro = 2;         // "k0s"; empty means "k0s"
+  uint32 control_plane = 3;  // 1, 3 or 5; 0 means 1
+}
+
+message K8sClusterInfo {
+  string name = 1;
+  string distro = 2;
+  string phase = 3;
+  repeated string control_plane_nodes = 4;
+  string api_endpoint = 5;
 }
 
 message JobInfo {
@@ -544,6 +560,8 @@ message JobInfo {
   // and as resolved for the current run ("" until the run starts).
   string script_placement = 97;
   string resolved_script_placement = 98;
+  // Set when the job is a Kubernetes cluster.
+  K8sClusterInfo k8s = 99;
 }
 
 // Slurm's Sockets/CoresPerSocket/ThreadsPerCore, from the agent's CPU topology
@@ -899,6 +917,8 @@ message GetJobsRequest {
   string qos = 8;
   // Filter: only jobs in one of these reservations (comma-separated).
   string reservation = 9;
+  // Filter: only jobs that request a Kubernetes cluster.
+  bool k8s_only = 10;
 }
 
 message GetJobsResponse {
