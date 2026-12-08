@@ -27,8 +27,103 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
-- Jobs run as process-group leaders; signals go to the whole group (`killpg`), not just the
-  tracked PID.
+- Signal routing. The tracked process is sometimes a *launcher*, not the workload:
+  `unshare` (rootful batch script, standalone `srun`), `nsenter` (a step joining its
+  job), or a container's waiting parent (any agent); `TrackedProcess::of_launch`
+  derives it from the launch config. A launcher dies on a signal it has no handler
+  for and the supervisor would report the step finished while the workload runs, so
+  `executor::deliver_signal` / `RunningJob::signal_workload` never signal the group
+  of a launcher-tracked step.
+  - Every signal except KILL/STOP/CONT (`task_target::routes_to_task`) goes to the
+    step's task alone: the tracked process, or the launcher's single child
+    (`workload_target` / `resolve_launcher_child`, run by `Stepd::resolve_into` and held as
+    `TaskTarget`: a pidfd, or a
+    start-time-checked `kill` where pidfds are unavailable). The task is the user's
+    program or a generated wrapper that forwards to its ranks
+    (`crates/spur-core/AGENTS.md`, Task wrappers). A task not found within
+    `TASK_RESOLVE_BUDGET` (2 s from the supervisor's launch) sends the signal down
+    the whole-workload path and is looked for again by the next one; a task whose process
+    is already reaped makes it a no-op.
+  - `Stepd::signal` (`StepdRequest::SignalAllocation`) on a lifetime owner
+    (`owns_job_lifetime`: the batch and extern steps) takes the whole-workload path whatever
+    the signal: on a root agent the batch script is PID 1 and drops a TERM it does not
+    trap, but its children still get a whole-workload one (a task-only TERM reaches nothing).
+    Task-only delivery applies to numbered steps for every routed signal, and to the batch
+    step's stop SIGTERM (`begin_teardown`).
+    Senders of `SignalAllocation` today: the SIGKILL timers (`sigkill_stepd_after`), the
+    agent's `CancelJob` with a signal above 0 (`send_explicit_signal`; spurctld sends only
+    SIGKILL this way), suspend/resume (STOP/CONT), `SignalJob` (`deliver_signal`; spurctld
+    sends `SignalTarget::Steps`, the preemption warning, which skips the batch supervisor,
+    and no spurctld code sends `Full`), and a numbered step's cancel
+    (`signal_step_through_supervisor`). `scancel -s` is not one: `spurctld`'s `cancel_job`
+    cancels gracefully whatever the signal (`send_cancel_to_nodes(..., 0)`).
+  - KILL/STOP/CONT, the fallback path, and callers without a supervisor (the agent's
+    direct fallbacks, test-only legacy launch, which pass no task) reach the cgroup's
+    members per pid minus the launcher. Without a cgroup: a launcher's descendants
+    (children of every thread) plus its process group if it leads one (a container's
+    waiting parent does not); a workload-tracked step gets the negative PID
+    (`kill_signal`).
+  - Per signal, the launcher itself (`TrackedProcess::spares_launcher`): SIGKILL
+    reaches it first, so it cannot relay the workload's death as its own exit;
+    SIGCONT reaches it after the workload, because an `nsenter` that mirrored its
+    child's stop stays stopped until continued; SIGSTOP skips it (`nsenter` mirrors
+    the stop, and a second one can leave it stopped for good) except while nothing is
+    behind it yet; every other signal skips it.
+  - SIGSTOP on the launcher tree runs `stop_to_fixpoint`: a per-pid stop only queues
+    and a process inside `fork()` publishes its child after any scan, so it waits
+    (`STOP_SETTLE_BUDGET`, 1 s, then warns) until everything stopped is in `T`/`t`,
+    a zombie or gone, rescanning until nothing new turns up. The cgroup path delivers
+    per pid without this wait.
+  - PID 1: on a rootful node the batch shell is PID 1 of its namespace and reacts only
+    to a signal it traps. The first process of a freshly created container (a job's, or
+    an `srun` step's `StepContainerPlan::Fresh`; any agent) is PID 1 too: the command,
+    or the generated wrapper of a multi-task, labelled or `--mpi` step, which forwards
+    to its ranks. An unhandled SIGTERM leaves a command running until the SIGKILL
+    (signal 9, not 15). A plain single-task step (no label, no `--mpi`) is not
+    wrapped, so on a rootful node outside the job's namespace its program is PID 1
+    likewise.
+  - A step joins its job's container (`StepContainerPlan::JoinParent`) wherever the
+    job runs a process in it (`JobEntry::is_enterable`): every node of a batch job
+    with an image, since each runs the script (`all-nodes`) or the `allocation_holder`
+    script (`batch_companion_hold_script`, `batch-host`) there; a step naming another
+    image is refused. It enters through `nsenter` and is not PID 1. The namespace
+    belongs to the job's first process there, so those steps end when it exits: on a
+    `batch-host` job's other nodes the holder exits on its first TERM, whatever the
+    kill wait. A step gets `Fresh` only where the job has no container process:
+    `AllocationOnly` nodes of a standalone `srun` or `salloc`, or a job without an image.
+- The agent signals processes itself in two places and applies the same rule
+  there. `CancelStep`, and the replay of a cancel that arrived while the step
+  was launching, run as one detached task (`run_step_cancel`), so the
+  controller dropping the RPC cancels none of it. The step's own process gets a
+  SIGKILL after `STEP_CANCEL_ESCALATION` (`MIN_KILL_WAIT`, 5 s) whatever its
+  supervisor does: the command of a freshly created container is PID 1 and
+  ignores unhandled signals, and a step cancel keeps the allocation, so nothing
+  else reclaims it.
+  The signal itself goes through the supervisor (`SignalAllocation`), which is
+  also asked for a delayed SIGKILL, and directly with `signal_step_tree` and the
+  `TrackedProcess` recorded on the `ActiveStep` (a supervised step's tracked pid
+  is the supervisor's workload pid, so it can be a launcher) if the supervisor
+  is unreachable, has not answered within `StepCancelTimings::supervisor_wait`
+  (shorter than the escalation, so the step still gets its SIGTERM before the
+  SIGKILL), or the step has none. Every direct signal first re-checks, under the
+  `active_steps` lock, that the step still has the same epoch, pid and process
+  start time (`StepTarget::is_current`): the entry outlives its process, so a
+  pid the kernel has reused must not be hit. For a supervised step the start
+  time is the one the supervisor published for the workload it forked; for a
+  step spurd launches as its own child, spurd reads it from `/proc` itself
+  (`record_step_pid`). A step without one has no direct signal and no direct
+  SIGKILL.
+  Unsupervised jobs (test-only legacy launch) use `RunningJob::signal_workload`
+  with `TrackedJob::tracked_process`, which reads `has_pid_namespace`.
+- `StepdRequest::Shutdown { kill_wait_secs }` carries the agent's kill wait (`graceful_cancel`
+  sends it, other senders omit it; optional on the wire, an older supervisor ignores it). Before
+  Start it cancels; after Start it triggers `begin_teardown`, which sends SIGTERM to the step's
+  task, falling back to the whole workload only while the task is not found. A lifetime owner
+  holds for sibling steps before cleanup, and the agent's settle rule is
+  `StepdStore::is_tearing_down` (`hold_for_siblings`;
+  `docs/knowledge/execution/job-execution.md`, "Completion and teardown"). A step with no
+  cgroup SIGKILLs its workload's leftover process group members at teardown, each through its
+  pin and never by group number (same page).
 - `AllocationOnly` (a companion node's slice with no user code) must NOT be PID-namespaced:
   as PID 1 its unhandled signals are dropped by the kernel.
 - `heartbeat_loop` is spawned before stepd completion replay so a slow replay never looks like

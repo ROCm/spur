@@ -698,8 +698,8 @@ Pending cleanup is recorded on disk and retried after an agent or supervisor
 restart. The original deadline is preserved during recovery; the agent's
 force-reclaim timer does not prove that the workload has exited. The controller
 also drains unreported nodes before force-finishing a job at
-``complete_wait_secs``, so keep that above the larger kill wait plus
-``cleanup_timeout_secs``. The controller's warning for this uses its own
+``complete_wait_secs``, so keep that above the floor described under
+``complete_wait_secs`` in :doc:`/admin-guide/configuration`. The controller's warning for this uses its own
 ``[cgroup] cleanup_timeout_secs``, so set it there to the largest value any
 node uses.
 The node remains drained for administrator investigation and explicit resume;

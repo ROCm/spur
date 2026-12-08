@@ -3483,6 +3483,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "jsonwebtoken",
+ "libc",
  "nix",
  "rand 0.10.4",
  "regex",
