@@ -349,8 +349,11 @@ async fn job_cluster_down_is_not_reverted_through_the_loop_functions() {
     );
     set_job_cluster(&cm, &job_cluster(1, K0sPhase::Down, &["a1"], &["a1"]));
 
+    let before = cm.committed_log_index();
+
     maybe_mark_ready(&cm, ClusterKey::Job(1), &HashSet::from(["a1".to_string()]));
 
+    assert_eq!(cm.committed_log_index(), before, "no write may be proposed");
     assert_eq!(cm.k8s_job_cluster(1).unwrap().state.phase, K0sPhase::Down);
 }
 
@@ -992,6 +995,7 @@ async fn job_cluster_down_is_not_degraded_through_the_loop_functions() {
     );
     set_job_cluster(&cm, &job_cluster(1, K0sPhase::Down, &["a1"], &["a1"]));
     let mut tokens = HashMap::new();
+    let before = cm.committed_log_index();
 
     degrade_stuck_cluster(
         &cm,
@@ -1002,6 +1006,7 @@ async fn job_cluster_down_is_not_degraded_through_the_loop_functions() {
     )
     .await;
 
+    assert_eq!(cm.committed_log_index(), before, "no write may be proposed");
     assert_eq!(cm.k8s_job_cluster(1).unwrap().state.phase, K0sPhase::Down);
     assert!(!may_write_phase(ClusterKey::Job(1), K0sPhase::Down));
     assert!(may_write_phase(ClusterKey::Legacy, K0sPhase::Down));
