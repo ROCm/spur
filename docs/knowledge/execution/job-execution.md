@@ -90,6 +90,11 @@ Every production launch runs under `spurstepd`. The agent writes the
   `RLIMIT_MEMLOCK` while still root, runs `container_init()`, and reports `OK`
   or `E:<msg>` over a sync pipe before exec. Namespace and mount details are in
   `containers-k0s.md`.
+- The pid a launch tracks is sometimes a launcher, not the workload: `unshare`
+  for a namespaced job, the waiting parent for a container, `nsenter` for a step
+  joining its job. Which processes a signal reaches is in `crates/spurd/AGENTS.md`
+  (Signal routing); the wrapper a multi-rank step runs as its task is in
+  `crates/spur-core/AGENTS.md` (Task wrappers).
 - The job script and namespace wrapper are written under node-local
   `/var/spool/spur/`, not the user's `work_dir`, because root writes to an NFS
   root_squash mount fail.
@@ -139,13 +144,49 @@ The supervisor's teardown order after the workload exits:
    `OOM_SIGNAL_FLAG` on the reported signal.
 2. Append `ExitObserved` to `obligations.jsonl` before any cleanup, so a crash
    in teardown or the epilog cannot erase the exit status.
-3. Run `TaskEpilog` as the job user inside the still-live step cgroup.
-4. Stop the PMIx server, reap the cgroup, and remove the container rootfs.
+3. A job-lifetime owner (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress holds here
+   (`hold_for_siblings`) until no other step of the job attempt runs on the node, so each
+   keeps its own kill wait. A numbered step, or an owner whose workload ended on its own,
+   never holds.
+   - It grants a `TeardownPhase::Cleanup` lease first, keeps serving control, and answers
+     `QueryState` as after any exit. Nothing job-level runs and the agent is not notified
+     until the hold ends. The agent does not settle a live supervisor with no epilog outcome
+     (`StepdStore::is_tearing_down`), exit recorded or not; `owners_last` only orders
+     `Shutdown`s (numbered steps first, owners last). An owner holds only once it has received
+     `Shutdown`, so if a step's end makes the batch script exit before the agent reaches the owner,
+     the owner skips `hold_for_siblings` and tears down at once, and a sibling step still
+     reacting to SIGTERM loses the rest of its kill wait.
+   - The bound runs from the first `Shutdown`: its `kill_wait_secs` +
+     `SIBLING_KILL_MARGIN_SECS` (5 s, `spur_core::config`), else `cleanup_timeout_secs`. On
+     expiry it logs the leaves and tears down over them.
+   - Siblings are the populated `step_*` leaves of the job cgroup other than its own
+     (`cgroup_cleanup::populated_sibling_steps`), or, with no job cgroup on the node, live
+     sessions of the attempt with no recorded exit (`StepdStore::running_sibling_sessions`).
+   - A node's worst case from SIGTERM to its report is `kill_wait +
+     SIBLING_KILL_MARGIN_SECS + cleanup_timeout_secs + epilog ceiling`
+     (`SlurmConfig::complete_wait_floor_secs`, which `scheduler.complete_wait_secs` should
+     exceed). With an unknown kill wait the hold runs up to `cleanup_timeout_secs` from the stop
+     and the cleanup gets what the hold left of that timeout, at least `MIN_REAP_BUDGET_SECS`
+     (5 s, capped at `cleanup_timeout_secs`; `Stepd::reap_budget_secs`), so the worst case is
+     `cleanup_timeout_secs + MIN_REAP_BUDGET_SECS + epilog ceiling` from the stop.
+4. Run `TaskEpilog` as the job user inside the still-live step cgroup.
+5. Stop the PMIx server. A step with no cgroup SIGKILLs what its workload left in its own
+   process group (`Stepd::kill_leftovers`; the members are pinned while the exited leader is still a
+   zombie: `Stepd::reap_if_exited`, the only reap of the tracked process, peeks with
+   `waitid(WNOWAIT)` and captures before it reaps, and a running leader is never reaped).
+   `Leftovers::kill` signals each member only through its own pin, never by group number, and
+   pins members forked since the capture (up to `KILL_PASSES` enumerations) only while a
+   previously pinned member is still alive and still in the group. Processes that left the
+   group, ones forked into it after every pinned member had ended, and ones forked after the
+   last enumeration, stay. A SIGKILL through `Stepd::signal` on a step with no
+   cgroup also calls `kill_leftovers`, since delivery finds no pid once the leader is
+   reaped. A step with a cgroup reaps it instead. A step with a container rootfs then
+   removes it.
    The lifetime-owning step also removes the job spool; a step's spool
    outlives it so the agent can still read its output.
-5. For the step owning the job's lifetime only: node epilog (`[hooks] epilog`,
+6. For the step owning the job's lifetime only: node epilog (`[hooks] epilog`,
    root) and SPANK `TaskExit`/`JobEpilog`. Then append `EpilogCompleted`.
-6. Push `StepdCompleted` to `spurd` on `<state_dir>/runtime/agent.sock`. On
+7. Push `StepdCompleted` to `spurd` on `<state_dir>/runtime/agent.sock`. On
    `Acknowledged`, append `CompletionAcknowledged`.
 
 On `StepdCompleted`, `spurd` checks the session capability, reports to the
