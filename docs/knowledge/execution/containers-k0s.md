@@ -475,7 +475,10 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   behind. The unit lives under `/run/systemd/system`, so a reboot leaves nothing.
 - The start order is: slice unit written, `daemon-reload`, slice started, `+hugetlb` written
   into the cgroup root's and the slice's `cgroup.subtree_control`, then the k0s unit
-  (`with_slice`); an unchanged slice unit is not rewritten or reloaded on a retry. systemd never
+  (`with_slice`); an unchanged slice unit is not rewritten on a retry, and is reloaded only while
+  the slice is not active (`SliceHost::create`): a file with the right text proves nothing about
+  what systemd loaded, since a reload cut short by the heal bound, or a reboot that left a file-less
+  default unit, would start the slice with no limits. systemd never
   enables `hugetlb` for a slice and the kubelet refuses a cgroup root without it.
 - The job's k0s unit carries `ConditionPathExists=` on the slice file: that file is under `/run`
   and gone after a reboot, and without the condition systemd would start the enabled unit in an
@@ -504,8 +507,11 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   start writes the file, reloads, starts the slice and re-applies `+hugetlb` before the unit starts.
   The heal tick does the same for a confined unit that is not running (`restore_slice`), which also
   restores a slice stopped out of band with its file intact. `restore_slice` rebuilds the budget
-  from the job's launch record (`slice_budget`) instead of reading it back from the unit; the two
-  agree only because a run's allocation never changes. A confined unit that is not running
+  from the job's launch record (`slice_budget`) instead of reading it back from the unit, and
+  re-reads the host facts and `[cgroup]` too, so a restored slice can differ from the
+  `--system-reserved` frozen in the unit, but only while the unit is down. The heal tick is
+  skipped when the unit probe times out (`heal_after_probe`), since the reconcile re-probes and
+  could start the unit without its slice restored. A confined unit that is not running
   after its start fails the start with a reason (`not_running_reason`), since `systemctl start` of
   a condition-skipped unit succeeds. A unit of a recorded job with no `Slice=` was started before
   slices existed; it is adopted as it is, logged once, and runs without limits.

@@ -1775,8 +1775,14 @@ impl SliceHost {
             .with_context(|| format!("create {}", self.unit_dir.display()))?;
         let path = self.unit_path(job);
         let text = render_slice(job, budget);
-        if tokio::fs::read_to_string(&path).await.ok().as_deref() != Some(text.as_str()) {
+        let changed = tokio::fs::read_to_string(&path).await.ok().as_deref() != Some(text.as_str());
+        if changed {
             write_file_atomic(&path, &text).await?;
+        }
+        // A file with the right text proves nothing about what systemd loaded: a write whose
+        // reload was cut short, or a boot that left a file-less default unit, would start the
+        // slice with no limits. Only a slice that is running has loaded its file.
+        if changed || !self.slice_active(&name).await {
             if let Err(e) = self.systemctl(&["daemon-reload"]).await {
                 let _ = tokio::fs::remove_file(&path).await;
                 return Err(e);
@@ -1784,6 +1790,12 @@ impl SliceHost {
         }
         self.systemctl(&["start", &name]).await?;
         self.enable_hugetlb(&name).await
+    }
+
+    async fn slice_active(&self, name: &str) -> bool {
+        self.systemctl(&["is-active", "--quiet", name])
+            .await
+            .is_ok()
     }
 
     /// systemd never enables `hugetlb` for a slice, and the kubelet refuses a cgroup root
@@ -2688,17 +2700,12 @@ impl K0sAgent {
         else {
             return;
         };
+        // Bounded by the heal tick (`HEAL_STEP_TIMEOUT`), the only caller.
         let restore = async {
             let (budget, _) = self.slice_budget(job).await?;
             self.slice_host.create(job, &budget).await
         };
-        if let Err(e) = within(
-            UNIT_START_TIMEOUT,
-            "restore the cluster job's slice",
-            restore,
-        )
-        .await
-        {
+        if let Err(e) = restore.await {
             warn!(job, error = %e, "could not restore the cluster job's slice");
         }
     }
@@ -3804,6 +3811,18 @@ impl K0sAgent {
         }
     }
 
+    /// The reconcile re-probes and may start the unit, so a tick that cannot tell whether the
+    /// unit is down must not run it: the unit could start in a slice stopped out of band, which
+    /// systemd restarts without `+hugetlb`. Returns whether the tick ran.
+    async fn heal_after_probe(&self, sup: &ClusterSupervisor, unit_active: Option<bool>) -> bool {
+        let Some(unit_active) = unit_active else {
+            warn!("skipping the heal tick: the unit's state could not be read");
+            return false;
+        };
+        self.heal_tick(sup, unit_active).await;
+        true
+    }
+
     async fn reconcile_unit(&self, sup: &ClusterSupervisor) -> anyhow::Result<bool> {
         #[cfg(test)]
         if let Some(start) = &self.unit_start {
@@ -3844,12 +3863,10 @@ impl K0sAgent {
         let Some(sup) = self.healable().await else {
             return;
         };
-        // An undetermined probe reads as running: only a unit known to be down gets its slice back.
-        let unit_active = sup
-            .unit_status(&["is-active"], "active")
-            .await
-            .unwrap_or(true);
-        self.heal_tick(&sup, unit_active).await;
+        let probe = sup.unit_status(&["is-active"], "active").await;
+        if !self.heal_after_probe(&sup, probe).await {
+            return;
+        }
         if let Some(active) = sup.unit_status(&["is-active"], "active").await {
             self.status.set_unit_active(active);
         }
@@ -3958,6 +3975,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
         .render_unit();
         let (unit_section, _) = unit.split_once("[Service]").unwrap();
@@ -4012,7 +4030,7 @@ mod tests {
     }
 
     /// A running `spur k8s up` unit carries exactly this text; any difference makes the next
-    /// reconcile rewrite it and a restart follow.
+    /// reconcile rewrite it and reload systemd.
     #[test]
     fn the_legacy_unit_text_is_unchanged() {
         let sup = ClusterSupervisor::new(ClusterConfig {
@@ -4029,13 +4047,13 @@ mod tests {
             ConditionFileIsExecutable=/usr/local/bin/k0s\n\
             After=network-online.target\n\
             Wants=network-online.target\n\
+            StartLimitIntervalSec=300\n\
+            StartLimitBurst=5\n\
             \n\
             [Service]\n\
             ExecStart=/usr/local/bin/k0s worker --config=/etc/k0s/k0s.yaml --token-file=/etc/k0s/token --kubelet-extra-args=--node-ip=10.44.0.2\n\
             Restart=always\n\
             RestartSec=10\n\
-            StartLimitIntervalSec=300\n\
-            StartLimitBurst=5\n\
             Delegate=yes\n\
             KillMode=process\n\
             LimitCORE=infinity\n\
@@ -6471,6 +6489,9 @@ mod tests {
             cgroup_root: dir.join("cgroup"),
             systemctl: Arc::new(move |args| {
                 let call = args.join(" ");
+                if args.first().is_some_and(|verb| verb == "is-active") {
+                    return Box::pin(async { Ok(()) });
+                }
                 record(&log, &call);
                 Box::pin(async move {
                     if fail_stop && call.starts_with("stop ") {
@@ -6766,14 +6787,14 @@ mod tests {
              ConditionPathExists=/run/systemd/system/spurk8s_7.slice\n\
              After=network-online.target\n\
              Wants=network-online.target\n\
+             StartLimitIntervalSec=300\n\
+             StartLimitBurst=5\n\
              \n\
              [Service]\n\
              Slice=spurk8s_7.slice\n\
              ExecStart=/usr/local/bin/k0s worker --token-file=/etc/k0s/token --kubelet-extra-args=\"--node-ip=10.44.0.2 --cgroup-root=/spurk8s_7.slice --runtime-cgroups= --kubelet-cgroups= --system-reserved=cpu=2,memory=5767168Ki\"\n\
              Restart=always\n\
              RestartSec=10\n\
-             StartLimitIntervalSec=300\n\
-             StartLimitBurst=5\n\
              Delegate=yes\n\
              KillMode=process\n\
              LimitCORE=infinity\n\
@@ -7078,6 +7099,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_heal_tick_whose_unit_probe_timed_out_does_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+
+        assert!(!agent.heal_after_probe(&sup, None).await);
+
+        assert!(logged(&log).is_empty(), "{:?}", logged(&log));
+        assert!(agent.heal_after_probe(&sup, Some(true)).await);
+        assert_eq!(logged(&log), ["k0s start, hugetlb false"]);
+    }
+
+    #[tokio::test]
+    async fn a_slice_file_that_systemd_may_not_have_loaded_is_reloaded_before_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        make_cgroup_dirs(dir.path(), 7);
+        let budget = ClusterBudget {
+            cpus: Some("0,1".into()),
+            cpu_count: Some(2),
+            memory_max_bytes: 3 * TEST_GIB,
+        };
+        std::fs::create_dir_all(dir.path().join("units")).unwrap();
+        std::fs::write(slice_file(dir.path(), 7), render_slice(7, &budget)).unwrap();
+
+        let calls = log.clone();
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = active.clone();
+        let mut host = agent.slice_host.clone();
+        host.systemctl = Arc::new(move |args| {
+            let up = probe.load(std::sync::atomic::Ordering::SeqCst);
+            if args.first().is_some_and(|verb| verb == "is-active") {
+                return Box::pin(async move {
+                    anyhow::ensure!(up, "inactive");
+                    Ok(())
+                });
+            }
+            record(&calls, &args.join(" "));
+            Box::pin(async { Ok(()) })
+        });
+
+        host.create(7, &budget).await.unwrap();
+        assert_eq!(logged(&log), ["daemon-reload", "start spurk8s_7.slice"]);
+
+        active.store(true, std::sync::atomic::Ordering::SeqCst);
+        host.create(7, &budget).await.unwrap();
+        assert_eq!(
+            logged(&log)[2..],
+            ["start spurk8s_7.slice"],
+            "a running slice has loaded its file"
+        );
+    }
+
+    #[tokio::test]
     async fn a_heal_tick_on_a_healthy_job_cluster_runs_no_reload_and_no_slice_start() {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
@@ -7272,8 +7351,6 @@ mod tests {
         };
         let tail = "Restart=always\n\
             RestartSec=10\n\
-            StartLimitIntervalSec=300\n\
-            StartLimitBurst=5\n\
             Delegate=yes\n\
             KillMode=process\n\
             LimitCORE=infinity\n\
@@ -7291,6 +7368,8 @@ mod tests {
                  ConditionFileIsExecutable=/usr/local/bin/k0s\n\
                  After=network-online.target\n\
                  Wants=network-online.target\n\
+                 StartLimitIntervalSec=300\n\
+                 StartLimitBurst=5\n\
                  \n\
                  [Service]\n"
             )

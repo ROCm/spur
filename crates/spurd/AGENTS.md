@@ -107,8 +107,9 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   `ClusterJobStore` under the supervisor state directory. `AgentService::with_runtime_state_dir`
   points the `K0sAgent` at it. Fence and sidecar rules:
   `docs/knowledge/execution/containers-k0s.md`.
-- A job cluster's k0s unit runs in a slice; the legacy cluster's unit text must stay byte for
-  byte. The slice's numbers come from the launch record, never the job cgroup (it does not exist
+- A job cluster's k0s unit runs in a slice. The legacy cluster's unit text gets nothing from the
+  slice work (`the_legacy_unit_text_is_unchanged` pins it); a change to `render_unit` rewrites
+  every running legacy unit. The slice's numbers come from the launch record, never the job cgroup (it does not exist
   yet). A cluster's memory is always bounded and capped at the node's usable memory, whatever
   `[cgroup]` says for ordinary jobs. Details: `docs/knowledge/execution/containers-k0s.md`.
 - Only a root agent advertises `CAP_K8S_JOB_CLUSTER` (`advertises_k8s_job_cluster` in `reporter.rs`):
