@@ -1084,6 +1084,24 @@ class SpurCluster:
             left = self.k8s_node_leftovers(node_index, job_id)
             raise TimeoutError(f"{error}; still there: {left}") from error
 
+    def k8s_job_slices(self, node_index: int, job_id: int | str = "*") -> list[str]:
+        """The slice unit files and cgroups of cluster jobs (``spurk8s_<id>.slice``) on a node,
+        for one job or, by default, any job. Empty when there is none."""
+        name = f"spurk8s_{job_id}.slice"
+        out = self.nodes[node_index].exec_allow_fail(
+            f"ls -d /run/systemd/system/{name} /sys/fs/cgroup/{name} 2>/dev/null"
+        )
+        return out.split()
+
+    def k0s_reset_by_hand(self, node_index: int) -> tuple[int, str]:
+        """What an administrator runs on a node whose k0s the controller never confirmed stopped:
+        stop the units, then ``k0s reset`` by its full path. Returns ``(exit code, output)``."""
+        sudo = self._sudo_prefix()
+        node = self.nodes[node_index]
+        node.exec_allow_fail(f"{sudo}systemctl stop k0scontroller k0sworker 2>&1")
+        k0s = '"$(command -v k0s || echo /usr/local/bin/k0s)"'
+        return node.exec_with_exit(f"{sudo}{k0s} reset 2>&1")
+
     def k0s_unit_pid(self, node_index: int, unit: str = "k0scontroller") -> str:
         """Main PID of a k0s unit; ``0`` when it is not running. Equal PIDs before and after
         an event mean the same process survived it."""

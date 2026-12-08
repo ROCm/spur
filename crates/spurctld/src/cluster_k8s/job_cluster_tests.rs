@@ -1312,6 +1312,52 @@ mod job_end {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_committed_before_the_failure_entry_keeps_its_outcome() {
+        let (_dir, cm, id) = provisioned_job_cluster().await;
+
+        cm.cancel_job_as_system(id).unwrap();
+        let before = cm.get_job(id).unwrap();
+        assert_ne!(before.state, JobState::Running);
+
+        let applied = cm
+            .propose_cluster_job_failure(id, "provisioning timed out".into())
+            .unwrap();
+        assert!(!applied, "the proposer is told the failure did not apply");
+        let after = cm.get_job(id).unwrap();
+        assert_eq!(after.state, before.state);
+        assert_ne!(after.state, JobState::Failed);
+        assert_eq!(after.launch_failure_detail, None);
+        assert_eq!(after.state_reason(), before.state_reason());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failure_entry_on_a_running_job_records_the_reason_and_applies() {
+        let (_dir, cm, id) = provisioned_job_cluster().await;
+
+        assert!(cm
+            .propose_cluster_job_failure(id, "provisioning timed out".into())
+            .unwrap());
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(job.state_reason(), "provisioning timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_complete_logged_before_the_failure_entry_existed_still_applies() {
+        let (_dir, cm, id) = provisioned_job_cluster().await;
+        let old = format!(
+            r#"{{"JobComplete":{{"job_id":{id},"exit_code":-1,"state":"FAILED","controller_initiated":true}}}}"#
+        );
+        let op: WalOperation = serde_json::from_str(&old).unwrap();
+
+        let response = cm.apply_operation(&op);
+        assert_eq!(response.jobs_finalized.len(), 1);
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(job.launch_failure_detail, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nodes_stay_reserved_until_roles_cleared() {
         let (_dir, cm, id) = provisioned_job_cluster().await;
         let key = ClusterKey::Job(id);

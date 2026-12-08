@@ -11194,7 +11194,9 @@ impl SlurmAgent for AgentService {
             }
             Err(e)
                 if e.downcast_ref::<crate::cluster::UnitStateUndetermined>()
-                    .is_some() =>
+                    .is_some()
+                    || e.downcast_ref::<crate::cluster::TeardownInProgress>()
+                        .is_some() =>
             {
                 Err(Status::unavailable(e.to_string()))
             }

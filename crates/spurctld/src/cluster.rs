@@ -4484,8 +4484,22 @@ impl ClusterManager {
         if !running {
             return Ok(false);
         }
-        self.set_job_launch_failure_detail(job_id, detail)?;
-        self.fail_job_by_controller(job_id)?;
+        self.propose_cluster_job_failure(job_id, detail)
+    }
+
+    /// The reason and the `Failed` transition are one entry that applies only if the job is still
+    /// `Running`, so a cancel or time limit committed first keeps its own outcome. `false` when it
+    /// did not apply.
+    pub(crate) fn propose_cluster_job_failure(
+        &self,
+        job_id: JobId,
+        detail: String,
+    ) -> anyhow::Result<bool> {
+        let resp = self.propose(WalOperation::job_fail_if_running(job_id, detail))?;
+        if resp.jobs_finalized.is_empty() {
+            return Ok(false);
+        }
+        self.run_all_finalized_side_effects(&resp);
         info!(job_id, "cluster job failed by the controller");
         Ok(true)
     }
@@ -9911,7 +9925,39 @@ impl ClusterManager {
 
     /// Apply a WalOperation to in-memory state.
     /// Called by Raft's `apply_to_state_machine` on commit.
+    /// The controller's `Failed` end of a run, taken only while the job is still `Running`. Applies
+    /// are serialized, so the check and the completion see one state.
+    fn apply_fail_if_running(
+        &self,
+        job_id: JobId,
+        detail: &str,
+        at: Option<DateTime<Utc>>,
+    ) -> ClientResponse {
+        let running = self
+            .jobs
+            .read()
+            .get(&job_id)
+            .is_some_and(|j| j.state == JobState::Running);
+        if !running {
+            return ClientResponse::default();
+        }
+        let mut complete = WalOperation::job_failed_by_controller(job_id);
+        if let WalOperation::JobComplete { at: stamp, .. } = &mut complete {
+            *stamp = at;
+        }
+        let response = self.apply_job_operation(&complete);
+        if !response.jobs_finalized.is_empty() {
+            if let Some(job) = self.jobs.write().get_mut(&job_id) {
+                job.launch_failure_detail = Some(detail.to_string());
+            }
+        }
+        response
+    }
+
     fn apply_job_operation(&self, op: &WalOperation) -> ClientResponse {
+        if let WalOperation::JobFailIfRunning { job_id, detail, at } = op {
+            return self.apply_fail_if_running(*job_id, detail, *at);
+        }
         let mut response = ClientResponse::default();
         let mut jobs = self.jobs.write();
         let mut nodes = self.nodes.write();
@@ -11539,6 +11585,8 @@ impl ClusterManager {
                     self.k8s_job_clusters.write().remove(job_id);
                 }
             }
+            // Applied by `apply_fail_if_running` before the locks are taken.
+            WalOperation::JobFailIfRunning { .. } => {}
             WalOperation::NodeK0sSetError { name, error } => {
                 if let Some(node) = nodes.get_mut(name) {
                     node.k0s_last_error = error.clone();

@@ -248,8 +248,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
     line of the last list error, which `LiveOps` also logs once per change of `list_error_key` (code and first line, leading timestamp
     dropped) and forgets once the cluster no longer awaits its join. The release is re-sent after
     a failover or a partly failed attempt; the agent makes that harmless (agent side below).
-  - Failing a job commits the reason first (`ClusterManager::fail_cluster_job`), then cancels the
-    held launch on the agents, so an agent's report cannot end the job without the reason.
+  - Failing a job (`ClusterManager::fail_cluster_job`) proposes one `JobFailIfRunning` entry. It
+    applies, with the reason, only if the job is still `Running` at apply time, so a cancel or
+    time limit committed first keeps its own outcome; the proposer reads "not applied" from an
+    empty `jobs_finalized` and leaves the launch alone. Only after an applied failure are the held
+    launches cancelled on the agents, so an agent's report cannot end the job without the reason.
+    An older controller cannot decode the variant and stalls (the raft.md rule on new behavior).
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
     (`next_job_cluster`).
   - Both `SPUR_K8S_API` and the kubeconfig `server:` use `node_api_host`.
@@ -318,6 +322,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the unit, or has started it and the stop that follows stops it. Keep any new
   start step that runs after `admit_start` out of the fence, and keep the fence
   out of the download and `k0s reset`.
+- One teardown runs per node. `stop_for_job` runs `stop_job_with` as its own task
+  (`stop_detached`), which holds `K0sAgent.teardown` across the unit stop, `k0s reset` (bounded by
+  `K0S_RESET_TIMEOUT`), cleanup and the owner release. A caller that goes away (a dropped RPC, a
+  controller failover) does not cancel it or free the lock; the guard is released only when the
+  task ends, however it ends. A stop records its job under the fence first, then waits for the
+  lock and reads the owner only after it, so a second stop for the same job never runs a second
+  reset and never reports success before the first finished. A job start (`admit_start`,
+  `commit_start`) and a legacy start's admission (`refuse_legacy_start_over_job`) while it is held
+  fail with the retryable `TeardownInProgress` (`StartOutcome::TeardownRunning`, `Unavailable`),
+  and `commit_start` removes the files its start wrote. A legacy start past admission
+  (`commit_start(0)`) takes neither lock.
 - A job cluster's start runs detached from `admit_start` on (`run_detached`): the controller's
   connection going away must not cut it between the unit start and recording the tracked
   component. At most one detached start is in flight: a repeated start for the same job waits on
@@ -351,7 +366,14 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   under the fence, and a start refused there because its job was stopped removes the token,
   config and CDI spec it wrote (only paths this start wrote).
 - The heal tick (`supervise`) takes the fence and skips a recorded job that is in the stopped
-  list; with no recorded job it heals as before.
+  list; with no recorded job it heals as before. Once it holds the fence the tick is bounded by
+  `HEAL_STEP_TIMEOUT` (`heal_under_fence`), and every `systemctl` runs through `systemctl_output`
+  (probes `SYSTEMCTL_PROBE_TIMEOUT`, unit-changing calls `SYSTEMCTL_CONTROL_TIMEOUT`, child killed
+  on timeout), so a stalled systemd costs a tick, not the fence. A timed-out probe is `None`
+  (`unit_status`), never "no": reconcile skips, a timed-out `disable --now` or any `is-active` other than `inactive`/`failed`
+  (`unit_is_stopped`, so `deactivating` too) reports `StillActive`, and an
+  owned unit whose probe timed out is `UnitOwner::Unknown` (`UnitPresence::Undetermined`). Keep any
+  new subprocess under the fence on `systemctl_output` or an equivalent bound.
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
   or stop for a non-zero job fail with an error naming the file (no repair, no
   `FailedPrecondition`). A zero-id start, like a kubeconfig or join-token request

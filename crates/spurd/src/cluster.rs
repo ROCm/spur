@@ -257,7 +257,7 @@ impl ClusterSupervisor {
         }
 
         // 2. Ensure enabled (survives reboot).
-        if !self.unit_status_is(&["is-enabled"], "enabled").await {
+        if !self.unit_status_known(&["is-enabled"], "enabled").await? {
             info!(unit = %self.unit_file_name(), "enabling unit");
             self.systemctl(&["enable", &self.unit_file_name()]).await?;
             changed = true;
@@ -265,7 +265,7 @@ impl ClusterSupervisor {
 
         // 3. Ensure active. systemd `Restart=always` handles process crashes; this catches a unit
         //    that was stopped/disabled out-of-band (which Restart= does not cover).
-        if !self.unit_status_is(&["is-active"], "active").await {
+        if !self.unit_status_known(&["is-active"], "active").await? {
             info!(unit = %self.unit_file_name(), "unit not active; starting");
             self.systemctl(&["start", &self.unit_file_name()]).await?;
             changed = true;
@@ -275,9 +275,7 @@ impl ClusterSupervisor {
     }
 
     async fn systemd_available(&self) -> bool {
-        Command::new("systemctl")
-            .arg("--version")
-            .output()
+        systemctl_output(&["--version"], SYSTEMCTL_PROBE_TIMEOUT)
             .await
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -295,7 +293,7 @@ impl ClusterSupervisor {
     }
 
     async fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
-        let out = Command::new("systemctl").args(args).output().await?;
+        let out = systemctl_output(args, SYSTEMCTL_CONTROL_TIMEOUT).await?;
         if !out.status.success() {
             anyhow::bail!(
                 "systemctl {:?} failed: {}",
@@ -307,52 +305,83 @@ impl ClusterSupervisor {
     }
 
     /// `systemctl <verb> <unit>` and compare the trimmed stdout to `expect`
-    /// (e.g. is-active -> "active", is-enabled -> "enabled").
-    async fn unit_status_is(&self, verb: &[&str], expect: &str) -> bool {
+    /// (e.g. is-active -> "active", is-enabled -> "enabled"). `None` when the probe timed out:
+    /// that says nothing about the unit.
+    async fn unit_status(&self, verb: &[&str], expect: &str) -> Option<bool> {
         let unit = self.unit_file_name();
         let mut args: Vec<&str> = verb.to_vec();
         args.push(&unit);
-        Command::new("systemctl")
-            .args(&args)
-            .output()
-            .await
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == expect)
-            .unwrap_or(false)
+        status_verdict(
+            systemctl_output(&args, SYSTEMCTL_PROBE_TIMEOUT).await,
+            expect,
+        )
     }
 
-    /// systemd active-state of the unit ("active"/"inactive"/"failed"/"activating"/"unknown").
-    async fn component_state(&self) -> String {
+    /// [`Self::unit_status`] where a timeout is an error, so a caller that would act on "no" skips.
+    async fn unit_status_known(&self, verb: &[&str], expect: &str) -> anyhow::Result<bool> {
         let unit = self.unit_file_name();
-        Command::new("systemctl")
-            .args(["show", &unit, "-p", "ActiveState", "--value"])
-            .output()
+        self.unit_status(verb, expect)
             .await
+            .with_context(|| format!("timed out probing {unit}"))
+    }
+
+    /// [`Self::unit_status`] where a timeout reads as "no", for reporting that is not a safety check.
+    async fn unit_status_is(&self, verb: &[&str], expect: &str) -> bool {
+        self.unit_status(verb, expect).await.unwrap_or(false)
+    }
+
+    /// systemd active-state of the unit ("active"/"inactive"/"failed"/"activating"/"unknown");
+    /// `None` when the probe timed out.
+    async fn component_state_probe(&self) -> Option<String> {
+        let unit = self.unit_file_name();
+        let out = systemctl_output(
+            &["show", &unit, "-p", "ActiveState", "--value"],
+            SYSTEMCTL_PROBE_TIMEOUT,
+        )
+        .await;
+        if timed_out(&out) {
+            return None;
+        }
+        let state = out
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_string())
+            .filter(|s| !s.is_empty());
+        Some(state.unwrap_or_else(|| "unknown".to_string()))
     }
 
-    /// systemd `NRestarts` for the unit (cumulative auto-restarts); 0 when unknown/unavailable.
-    async fn unit_restart_count(&self) -> u64 {
+    async fn component_state(&self) -> String {
+        let probed = self.component_state_probe().await;
+        probed.unwrap_or_else(|| "unknown".to_string())
+    }
+
+    /// systemd `NRestarts` for the unit (cumulative auto-restarts); 0 when unknown/unavailable,
+    /// `None` when the probe timed out.
+    async fn unit_restart_count(&self) -> Option<u64> {
         let unit = self.unit_file_name();
-        Command::new("systemctl")
-            .args(["show", &unit, "-p", "NRestarts", "--value"])
-            .output()
-            .await
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .unwrap_or(0)
+        let out = systemctl_output(
+            &["show", &unit, "-p", "NRestarts", "--value"],
+            SYSTEMCTL_PROBE_TIMEOUT,
+        )
+        .await;
+        if timed_out(&out) {
+            return None;
+        }
+        Some(
+            out.ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                .unwrap_or(0),
+        )
     }
 
     /// Who wrote the unit systemd actually loaded. Reads `FragmentPath` rather than `unit_path`
     /// so a same-named unit installed elsewhere is judged by its own file.
     async fn unit_owner(&self) -> UnitOwner {
         let unit = self.unit_file_name();
-        let out = match Command::new("systemctl")
-            .args(["show", &unit, "-p", "FragmentPath", "--value"])
-            .output()
-            .await
+        let out = match systemctl_output(
+            &["show", &unit, "-p", "FragmentPath", "--value"],
+            SYSTEMCTL_PROBE_TIMEOUT,
+        )
+        .await
         {
             Ok(out) => out,
             Err(e) => return probe_failure_owner(Some(&e), systemd_is_booted()),
@@ -406,11 +435,18 @@ impl ClusterSupervisor {
     /// `disable_unit`, then check the unit really stopped. The disable error is ignored because
     /// an absent unit is fine, but that also hides a real failure (no privilege, a stuck stop).
     async fn disable_and_confirm(&self) -> anyhow::Result<()> {
-        self.disable_unit().await;
-        if self.unit_status_is(&["is-active"], "active").await {
+        self.disable_unit().await?;
+        if !self.unit_is_stopped().await {
             return Err(StillActive(self.unit_file_name()).into());
         }
         Ok(())
+    }
+
+    /// Whether systemd reports the unit `inactive` or `failed`; a timeout, `deactivating` or any
+    /// other state is not stopped.
+    async fn unit_is_stopped(&self) -> bool {
+        let unit = self.unit_file_name();
+        stopped_verdict(systemctl_output(&["is-active", &unit], SYSTEMCTL_PROBE_TIMEOUT).await)
     }
 
     /// Purges even when `k0s reset` fails: a surviving token, minted against the torn-down CA,
@@ -422,10 +458,11 @@ impl ClusterSupervisor {
     }
 
     /// `systemctl disable --now <unit>` — stop + remove the enable symlink. Idempotent (ignores an
-    /// absent unit).
-    async fn disable_unit(&self) {
+    /// absent unit); a timeout is not, since the unit may still be stopping.
+    async fn disable_unit(&self) -> anyhow::Result<()> {
         let unit = self.unit_file_name();
-        let _ = self.systemctl(&["disable", "--now", &unit]).await;
+        let result = self.systemctl(&["disable", "--now", &unit]).await;
+        disable_outcome(result, &unit)
     }
 
     /// Delete the spurd-owned unit file + join token and reload systemd, so nothing (Restart=always,
@@ -443,11 +480,16 @@ impl ClusterSupervisor {
     /// `k0s reset` (destructive host-wide cleanup). Returns an error if the reset fails so the
     /// caller can report a partial teardown instead of a false success.
     async fn k0s_reset(&self) -> anyhow::Result<()> {
-        let out = Command::new(&self.cfg.k0s_binary)
-            .arg("reset")
-            .output()
-            .await
-            .context("failed to run `k0s reset`")?;
+        let out = tokio::time::timeout(
+            K0S_RESET_TIMEOUT,
+            Command::new(&self.cfg.k0s_binary)
+                .arg("reset")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .context("`k0s reset` timed out")?
+        .context("failed to run `k0s reset`")?;
         if !out.status.success() {
             anyhow::bail!(
                 "`k0s reset` failed ({}): {}",
@@ -877,6 +919,19 @@ impl std::fmt::Display for UnitStateUndetermined {
 
 impl std::error::Error for UnitStateUndetermined {}
 
+/// A stop is still tearing this node's component down, so a start would race its reset.
+/// Retryable, unlike a `JobRefused`.
+#[derive(Debug)]
+pub struct TeardownInProgress;
+
+impl std::fmt::Display for TeardownInProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a teardown is still running on this node; retry")
+    }
+}
+
+impl std::error::Error for TeardownInProgress {}
+
 /// One k0s unit as the host reports it.
 struct UnitObservation {
     role: ClusterRole,
@@ -1197,6 +1252,80 @@ async fn within<T>(
         .map_err(|_| anyhow::anyhow!("timed out after {}s trying to {what}", limit.as_secs()))?
 }
 
+/// Bound on one read-only `systemctl` probe, which runs under the fence in the heal tick.
+const SYSTEMCTL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on a `systemctl` that changes a unit; a stop's `disable --now` waits for the unit to end.
+const SYSTEMCTL_CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Bound on `k0s reset`, which a stop runs holding the teardown lock.
+const K0S_RESET_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Bound on a whole heal tick, which holds the fence throughout.
+const HEAL_STEP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Runs `systemctl` for at most `limit` and kills it on timeout, which fails with `TimedOut`.
+async fn systemctl_output(args: &[&str], limit: Duration) -> std::io::Result<std::process::Output> {
+    let run = Command::new("systemctl")
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(limit, run)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+fn timed_out<T>(result: &std::io::Result<T>) -> bool {
+    result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+/// Whether the probe's stdout is `expect`; `None` for a timeout, any other failure reads as "no".
+fn status_verdict(out: std::io::Result<std::process::Output>, expect: &str) -> Option<bool> {
+    if timed_out(&out) {
+        return None;
+    }
+    Some(
+        out.map(|o| String::from_utf8_lossy(&o.stdout).trim() == expect)
+            .unwrap_or(false),
+    )
+}
+
+/// `is-active` printed `inactive` or `failed`. A spawn failure other than a timeout means no
+/// `systemctl`, hence no unit to be running.
+fn stopped_verdict(out: std::io::Result<std::process::Output>) -> bool {
+    match out {
+        Ok(o) => matches!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            "inactive" | "failed"
+        ),
+        Err(e) => e.kind() != std::io::ErrorKind::TimedOut,
+    }
+}
+
+/// A failed `disable --now` is ignored (the unit may be absent) unless it timed out.
+fn disable_outcome(result: anyhow::Result<()>, unit: &str) -> anyhow::Result<()> {
+    let timed_out = result.as_ref().err().is_some_and(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    });
+    if timed_out {
+        return Err(StillActive(unit.to_string()).into());
+    }
+    Ok(())
+}
+
+/// A spurd unit whose enabled or active state could not be probed is of unknown owner, which
+/// reads as an undetermined presence, never as no unit.
+fn owner_after_probes(owner: UnitOwner, enabled: Option<bool>, state: Option<&str>) -> UnitOwner {
+    if enabled.is_none() || state.is_none() {
+        return UnitOwner::Unknown;
+    }
+    owner
+}
+
 /// Upper bound on one `kubectl get nodes`. The request timeout inside it is shorter so kubectl
 /// reports its own failure first, and both stay under the controller's wait for this call.
 const LIST_NODES_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1343,6 +1472,9 @@ pub struct K0sAgent {
     /// Held across a stop's fence write and a start's final check plus unit start, so the two
     /// cannot interleave. Never held across a download or `k0s reset`.
     fence: Mutex<()>,
+    /// Held for the whole of a stop's host effects (unit stop, reset, cleanup, release), so two
+    /// stops never overlap and a start is refused meanwhile. Released on drop, never by a timeout.
+    teardown: Mutex<()>,
     /// The one job cluster start in flight on this agent.
     start_slot: std::sync::Mutex<Option<InFlightStart>>,
     /// Test double: `Some(presence)` answers the live-unit probe; `host_guard` makes `start` and `stop`
@@ -1368,6 +1500,7 @@ enum StartOutcome {
     Started(String),
     Refused(String),
     Undetermined,
+    TeardownRunning,
     Failed(String),
 }
 
@@ -1383,6 +1516,9 @@ impl StartOutcome {
         if err.downcast_ref::<UnitStateUndetermined>().is_some() {
             return Self::Undetermined;
         }
+        if err.downcast_ref::<TeardownInProgress>().is_some() {
+            return Self::TeardownRunning;
+        }
         Self::Failed(format!("{err:#}"))
     }
 
@@ -1391,6 +1527,7 @@ impl StartOutcome {
             Self::Started(state) => Ok(state),
             Self::Refused(message) => Err(JobRefused(message).into()),
             Self::Undetermined => Err(UnitStateUndetermined.into()),
+            Self::TeardownRunning => Err(TeardownInProgress.into()),
             Self::Failed(message) => Err(anyhow::anyhow!(message)),
         }
     }
@@ -1455,6 +1592,7 @@ impl K0sAgent {
             kubeconfig_root: PathBuf::from(spur_core::k8s_job::K8S_JOB_RUN_DIR),
             k0s_data_dir: PathBuf::from(spur_core::k0s::K0S_DATA_DIR),
             fence: Mutex::new(()),
+            teardown: Mutex::new(()),
             start_slot: std::sync::Mutex::new(None),
             #[cfg(test)]
             host_double: None,
@@ -1618,13 +1756,16 @@ impl K0sAgent {
         for role in [ClusterRole::Controller, ClusterRole::Worker] {
             let probe = self.probe_supervisor(role);
             let owner = probe.unit_owner().await;
-            let (enabled, state) = if owner == UnitOwner::Spurd {
+            let (owner, enabled, state) = if owner == UnitOwner::Spurd {
+                let enabled = probe.unit_status(&["is-enabled"], "enabled").await;
+                let state = probe.component_state_probe().await;
                 (
-                    probe.unit_status_is(&["is-enabled"], "enabled").await,
-                    probe.component_state().await,
+                    owner_after_probes(owner, enabled, state.as_deref()),
+                    enabled.unwrap_or(false),
+                    state.unwrap_or_else(|| "unknown".to_string()),
                 )
             } else {
-                (false, "inactive".to_string())
+                (owner, false, "inactive".to_string())
             };
             units.push(UnitObservation {
                 role,
@@ -1763,6 +1904,7 @@ impl K0sAgent {
     /// let a legacy start stamp over a cluster job's k0s.
     async fn refuse_legacy_start_over_job(&self) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
+        self.refuse_during_teardown()?;
         match self.jobs().owner() {
             Ok(Some(job)) => Err(owned_by_other_refusal(job).into()),
             Ok(None) => Ok(()),
@@ -1936,7 +2078,7 @@ impl K0sAgent {
         let state = sup.component_state().await;
         self.status.set_unit_active(state == "active");
         self.status
-            .set_restart_count(sup.unit_restart_count().await);
+            .set_restart_count(sup.unit_restart_count().await.unwrap_or(0));
         // Record the install→active span only when an install actually happened and the unit came
         // up, so a later start failure never emits a spurious sample.
         if let Some(began) = install_began.filter(|_| state == "active") {
@@ -1952,6 +2094,7 @@ impl K0sAgent {
     /// belongs to someone else, otherwise record the job before anything is downloaded or started.
     async fn admit_start(&self, job: u32) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
+        self.refuse_during_teardown()?;
         let jobs = self.jobs();
         let stopped = jobs
             .is_stopped(job)
@@ -1969,6 +2112,13 @@ impl K0sAgent {
             self.refuse_leftover_cluster_data().await?;
         }
         jobs.set_owner(job).context("record the cluster job")
+    }
+
+    fn refuse_during_teardown(&self) -> anyhow::Result<()> {
+        match self.teardown.try_lock() {
+            Ok(_) => Ok(()),
+            Err(_) => Err(TeardownInProgress.into()),
+        }
     }
 
     /// No record means no cluster of this agent's is on the node, so data under the k0s data
@@ -2018,6 +2168,10 @@ impl K0sAgent {
             // before it writes anything (`admit_start`).
             discard_files(written).await;
             return Err(stopped_refusal(job).into());
+        }
+        if let Err(refusal) = self.refuse_during_teardown() {
+            discard_files(written).await;
+            return Err(refusal);
         }
         let recorded = jobs.owner().context("read the cluster job record")?;
         let presence = self.component_presence(recorded).await;
@@ -2150,14 +2304,37 @@ impl K0sAgent {
         Ok(())
     }
 
-    pub async fn stop_for_job(&self, reset: bool, job: u32) -> anyhow::Result<()> {
-        self.stop_job_with(
+    pub async fn stop_for_job(self: &Arc<Self>, reset: bool, job: u32) -> anyhow::Result<()> {
+        let (presence, stopper) = (Arc::clone(self), Arc::clone(self));
+        self.stop_detached(
             job,
             reset,
-            || self.live_unit_presence(),
-            || self.stop(reset),
+            move || async move { presence.live_unit_presence().await },
+            move || async move { stopper.stop(reset).await },
         )
         .await
+    }
+
+    /// Runs `stop_job_with` as its own task, so a caller that goes away (a dropped RPC) cannot cut
+    /// it between the unit stop and the owner release, or free the teardown lock under a running
+    /// `k0s reset`. The caller waits for the outcome.
+    async fn stop_detached<P, PFut, F, Fut>(
+        self: &Arc<Self>,
+        job: u32,
+        reset: bool,
+        unit_present: P,
+        stop: F,
+    ) -> anyhow::Result<()>
+    where
+        P: FnOnce() -> PFut + Send + 'static,
+        PFut: std::future::Future<Output = UnitPresence> + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let agent = Arc::clone(self);
+        tokio::spawn(async move { agent.stop_job_with(job, reset, unit_present, stop).await })
+            .await
+            .context("the cluster stop task ended unexpectedly")?
     }
 
     /// A zero-id stop on a node with a recorded job is that job's stop: fencing it first lets an
@@ -2178,8 +2355,7 @@ impl K0sAgent {
         }
     }
 
-    /// Releases `job` only if it still owns the node: a job admitted after the stop began is
-    /// not the one the stop fenced.
+    /// Releases `job` only if it still owns the node.
     async fn release_fenced(&self, job: u32) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
         match self.jobs().owner() {
@@ -2190,6 +2366,13 @@ impl K0sAgent {
                 Ok(())
             }
         }
+    }
+
+    async fn record_stopped_under_fence(&self, job: u32) -> anyhow::Result<()> {
+        let _fence = self.fence.lock().await;
+        self.jobs()
+            .record_stopped(job)
+            .context("record the stopped job")
     }
 
     /// A stop for a cluster job records it as stopped first, so a start still on its way cannot revive
@@ -2208,6 +2391,8 @@ impl K0sAgent {
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
         if job == 0 {
+            self.fence_recorded_job().await?;
+            let _teardown = self.teardown.lock().await;
             let fenced = self.fence_recorded_job().await?;
             stop().await?;
             return match fenced {
@@ -2215,11 +2400,13 @@ impl K0sAgent {
                 None => Ok(()),
             };
         }
+        self.record_stopped_under_fence(job).await?;
+        // Taken after the record so a stop queued behind a wedged teardown still fences its job;
+        // the state below is read only once the earlier teardown has finished.
+        let _teardown = self.teardown.lock().await;
         let (recorded, tracked) = {
             let _fence = self.fence.lock().await;
-            let jobs = self.jobs();
-            jobs.record_stopped(job).context("record the stopped job")?;
-            let recorded = jobs.owner().context("read the cluster job record")?;
+            let recorded = self.jobs().owner().context("read the cluster job record")?;
             (recorded, self.active.lock().await.is_some())
         };
         let presence = match recorded {
@@ -2282,7 +2469,7 @@ impl K0sAgent {
             match probe.unit_owner().await {
                 UnitOwner::Spurd | UnitOwner::Unknown => ours.push(probe),
                 UnitOwner::Foreign => {
-                    foreign_running |= probe.unit_status_is(&["is-active"], "active").await;
+                    foreign_running |= !probe.unit_is_stopped().await;
                 }
                 UnitOwner::Absent | UnitOwner::NoSystemd => {}
             }
@@ -2641,20 +2828,40 @@ impl K0sAgent {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
-            // The fence keeps a tick from re-enabling a unit a stop for its job just fenced; it
-            // never covers a download or `k0s reset`.
-            let _fence = self.fence.lock().await;
-            self.adopt_untracked_job_unit(None, || self.find_running_unit())
+            let finished = self
+                .heal_under_fence(HEAL_STEP_TIMEOUT, || self.heal_once())
                 .await;
-            if let Some(sup) = self.healable().await {
-                if let Err(e) = sup.reconcile_once().await {
-                    warn!(error = %e, "k0s component reconcile failed");
-                }
-                self.status
-                    .set_unit_active(sup.unit_status_is(&["is-active"], "active").await);
-                self.status
-                    .set_restart_count(sup.unit_restart_count().await);
+            if !finished {
+                warn!("k0s heal tick gave up: it did not finish within its bound");
             }
+        }
+    }
+
+    /// Runs `heal` for at most `limit` once it holds the fence, then frees it; `false` when it
+    /// timed out. A stalled systemd so costs a tick, never a stop's fence write.
+    async fn heal_under_fence<F, Fut>(&self, limit: Duration, heal: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _fence = self.fence.lock().await;
+        tokio::time::timeout(limit, heal()).await.is_ok()
+    }
+
+    async fn heal_once(&self) {
+        self.adopt_untracked_job_unit(None, || self.find_running_unit())
+            .await;
+        let Some(sup) = self.healable().await else {
+            return;
+        };
+        if let Err(e) = sup.reconcile_once().await {
+            warn!(error = %e, "k0s component reconcile failed");
+        }
+        if let Some(active) = sup.unit_status(&["is-active"], "active").await {
+            self.status.set_unit_active(active);
+        }
+        if let Some(restarts) = sup.unit_restart_count().await {
+            self.status.set_restart_count(restarts);
         }
     }
 }
@@ -4106,51 +4313,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_zero_id_stop_does_not_release_a_job_admitted_after_it_began() {
+    async fn a_zero_id_stop_keeps_a_job_start_out_until_it_ends() {
         let dir = tempfile::TempDir::new().unwrap();
-        let (uid, gid) = own_ids();
         let agent = job_agent(dir.path());
 
-        // The zero-id stop fences nothing (no owner yet); job 7 is admitted and brought up while
-        // its `stop()` is still running, then the stop reaches its release step.
         agent
             .stop_job_with(
                 0,
                 false,
                 || async { UnitPresence::None },
                 || async {
-                    agent.admit_start(7).await.unwrap();
-                    agent
-                        .commit_start(7, &[], || async { Ok(()) })
-                        .await
-                        .unwrap();
-                    agent.install_kubeconfig(7, uid, gid, "kc").await.unwrap();
+                    let err = agent.admit_start(7).await.unwrap_err();
+                    assert!(
+                        err.downcast_ref::<TeardownInProgress>().is_some(),
+                        "{err:#}"
+                    );
                     Ok(())
                 },
             )
             .await
             .unwrap();
-        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
-        assert!(dir.path().join("run/k8s/7/kubeconfig").exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
         assert!(!agent.jobs().is_stopped(7).unwrap());
-    }
-
-    #[test]
-    fn a_host_not_booted_with_systemd_has_no_live_component() {
-        // `systemctl` exists but exits non-zero every time (a container without systemd).
-        assert_eq!(probe_failure_owner(None, false), UnitOwner::NoSystemd);
-        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            probe_failure_owner(Some(&denied), false),
-            UnitOwner::NoSystemd
-        );
-        assert!(!unit_is_live(UnitOwner::NoSystemd, true, "active"));
-        assert_eq!(probe_failure_owner(None, true), UnitOwner::Unknown);
-
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(!systemd_runtime_dir_exists(&dir.path().join("system")));
-        std::fs::create_dir(dir.path().join("system")).unwrap();
-        assert!(systemd_runtime_dir_exists(&dir.path().join("system")));
+        agent.admit_start(7).await.unwrap();
     }
 
     #[tokio::test]
@@ -4603,6 +4788,133 @@ mod tests {
             .unwrap();
         assert!(reset_again.load(Ordering::SeqCst), "the reset ran again");
         assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    /// Runs `first` as a stop whose host step parks until released, polls `second` once so it
+    /// reaches its wait on the teardown, then releases `first`. Returns both outcomes.
+    async fn overlapped<A, B>(
+        first: A,
+        second: B,
+        parked: Arc<tokio::sync::Notify>,
+    ) -> (A::Output, B::Output)
+    where
+        A: std::future::Future,
+        B: std::future::Future,
+    {
+        let release = parked;
+        let second_run = async {
+            tokio::pin!(second);
+            tokio::select! {
+                biased;
+                _ = &mut second => panic!("the second stop finished while the first still ran"),
+                _ = std::future::ready(()) => {}
+            }
+            release.notify_one();
+            second.await
+        };
+        tokio::join!(first, second_run)
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_stops_for_one_job_run_one_reset_and_agree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+        let resets = AtomicU64::new(0);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first = agent.stop_job_with(
+            7,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+                release.notified().await;
+                agent.active.lock().await.take();
+                Ok(())
+            },
+        );
+        let second = agent.stop_job_with(
+            7,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let (a, b) = overlapped(first, second, release.clone()).await;
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(resets.load(Ordering::SeqCst), 1, "exactly one reset ran");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_while_a_teardown_runs_and_admitted_after() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stop = agent.stop_job_with(
+            0,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                release.notified().await;
+                Ok(())
+            },
+        );
+        let start = async {
+            let err = agent.admit_start(9).await.unwrap_err();
+            assert!(
+                err.downcast_ref::<TeardownInProgress>().is_some(),
+                "{err:#}"
+            );
+            let err = agent
+                .commit_start(9, &[], || async { Ok(()) })
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<TeardownInProgress>().is_some(),
+                "{err:#}"
+            );
+            release.notify_one();
+        };
+        let (stopped, ()) = tokio::join!(stop, start);
+        stopped.unwrap();
+        agent.admit_start(9).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_for_a_stale_job_during_a_teardown_keeps_the_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+        let stale_ran = AtomicBool::new(false);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first = agent.stop_job_with(
+            7,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                release.notified().await;
+                anyhow::bail!("k0s reset failed")
+            },
+        );
+        let stale = agent.stop_job_with(
+            3,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                stale_ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let (a, b) = overlapped(first, stale, release.clone()).await;
+        assert!(a.is_err());
+        assert!(was_refused(&b.unwrap_err()));
+        assert!(!stale_ran.load(Ordering::SeqCst));
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
     }
 
     #[tokio::test]
@@ -5069,5 +5381,267 @@ mod tests {
         );
         assert!(agent.fence.try_lock().is_ok(), "the fence is free again");
         assert!(agent.active.lock().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_heal_tick_releases_the_fence_and_a_stop_proceeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+
+        let finished = agent
+            .heal_under_fence(HEAL_STEP_TIMEOUT, std::future::pending::<()>)
+            .await;
+        assert!(!finished, "the tick gave up");
+        assert!(agent.fence.try_lock().is_ok(), "the fence is free again");
+
+        agent
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::None },
+                || async {
+                    agent.active.lock().await.take();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_that_finishes_reports_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        assert!(agent.heal_under_fence(HEAL_STEP_TIMEOUT, || async {}).await);
+        assert!(agent.fence.try_lock().is_ok());
+    }
+
+    fn probe_output(stdout: &str) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_probe_timeout_is_undetermined_not_a_negative_answer() {
+        let timeout: std::io::Result<std::process::Output> =
+            Err(std::io::ErrorKind::TimedOut.into());
+        assert_eq!(status_verdict(timeout, "active"), None);
+        assert_eq!(
+            status_verdict(probe_output("inactive\n"), "active"),
+            Some(false)
+        );
+        assert_eq!(
+            status_verdict(probe_output("active\n"), "active"),
+            Some(true)
+        );
+        let missing: std::io::Result<std::process::Output> =
+            Err(std::io::ErrorKind::NotFound.into());
+        assert_eq!(status_verdict(missing, "active"), Some(false));
+    }
+
+    #[test]
+    fn a_unit_whose_probe_timed_out_is_never_read_as_no_unit() {
+        let owner = owner_after_probes(UnitOwner::Spurd, None, Some("active"));
+        assert_eq!(
+            unit_presence(owner, false, "active"),
+            UnitPresence::Undetermined
+        );
+        let owner = owner_after_probes(UnitOwner::Spurd, Some(false), None);
+        assert_eq!(
+            unit_presence(owner, false, "unknown"),
+            UnitPresence::Undetermined
+        );
+        assert_eq!(
+            owner_after_probes(UnitOwner::Spurd, Some(true), Some("active")),
+            UnitOwner::Spurd
+        );
+        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            probe_failure_owner(Some(&timed_out), true),
+            UnitOwner::Unknown
+        );
+    }
+
+    #[test]
+    fn a_host_not_booted_with_systemd_has_no_live_component() {
+        // `systemctl` exists but exits non-zero every time (a container without systemd).
+        assert_eq!(probe_failure_owner(None, false), UnitOwner::NoSystemd);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            probe_failure_owner(Some(&denied), false),
+            UnitOwner::NoSystemd
+        );
+        assert!(!unit_is_live(UnitOwner::NoSystemd, true, "active"));
+        assert_eq!(probe_failure_owner(None, true), UnitOwner::Unknown);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(!systemd_runtime_dir_exists(&dir.path().join("system")));
+        std::fs::create_dir(dir.path().join("system")).unwrap();
+        assert!(systemd_runtime_dir_exists(&dir.path().join("system")));
+    }
+
+    #[test]
+    fn only_inactive_or_failed_counts_as_stopped() {
+        for state in ["inactive\n", "failed\n"] {
+            assert!(stopped_verdict(probe_output(state)), "{state}");
+        }
+        for state in [
+            "active\n",
+            "activating\n",
+            "deactivating\n",
+            "reloading\n",
+            "\n",
+        ] {
+            assert!(!stopped_verdict(probe_output(state)), "{state}");
+        }
+        let timeout: std::io::Result<std::process::Output> =
+            Err(std::io::ErrorKind::TimedOut.into());
+        assert!(!stopped_verdict(timeout));
+        let missing: std::io::Result<std::process::Output> =
+            Err(std::io::ErrorKind::NotFound.into());
+        assert!(
+            stopped_verdict(missing),
+            "no systemctl means no unit running"
+        );
+    }
+
+    #[test]
+    fn a_disable_that_timed_out_is_a_unit_left_running() {
+        let timeout = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        let err = disable_outcome(Err(timeout), "k0scontroller.service").unwrap_err();
+        assert!(unit_left_running(&err));
+        assert!(disable_outcome(Err(anyhow::anyhow!("unit not found")), "u").is_ok());
+        assert!(disable_outcome(Ok(()), "u").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stop_dropped_mid_teardown_still_finishes_and_keeps_the_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = Arc::new(job_agent(dir.path()));
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+        let resets = Arc::new(AtomicU64::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+
+        let rpc = {
+            let (agent, resets, release) = (agent.clone(), resets.clone(), release.clone());
+            let held = agent.clone();
+            tokio::spawn(async move {
+                agent
+                    .stop_detached(
+                        7,
+                        true,
+                        || async { UnitPresence::None },
+                        move || async move {
+                            resets.fetch_add(1, Ordering::SeqCst);
+                            let _ = entered_tx.send(());
+                            release.notified().await;
+                            held.active.lock().await.take();
+                            Ok(())
+                        },
+                    )
+                    .await
+            })
+        };
+        entered_rx.await.unwrap();
+        rpc.abort();
+        let _ = rpc.await;
+
+        assert!(agent.teardown.try_lock().is_err(), "the teardown goes on");
+        let err = agent.admit_start(9).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<TeardownInProgress>().is_some(),
+            "{err:#}"
+        );
+
+        let again = {
+            let resets = resets.clone();
+            agent.stop_detached(
+                7,
+                true,
+                || async { UnitPresence::None },
+                move || async move {
+                    resets.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+        };
+        tokio::pin!(again);
+        for _ in 0..16 {
+            tokio::select! {
+                biased;
+                _ = &mut again => panic!("a stop reported before the running teardown ended"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+
+        release.notify_one();
+        again.await.unwrap();
+        assert_eq!(resets.load(Ordering::SeqCst), 1, "one reset ran");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        agent.admit_start(9).await.unwrap();
+    }
+
+    #[test]
+    fn a_teardown_refusal_reaches_the_start_caller_as_itself() {
+        let outcome = StartOutcome::from_result(Err(TeardownInProgress.into()));
+        let err = outcome.into_result().unwrap_err();
+        assert!(
+            err.downcast_ref::<TeardownInProgress>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_detached_start_refused_for_a_teardown_is_retryable_and_leaves_no_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = Arc::new(job_agent(dir.path()));
+        let token = dir.path().join("token");
+        std::fs::write(&token, "join-token").unwrap();
+        agent.admit_start(7).await.unwrap();
+        let teardown = agent.teardown.lock().await;
+
+        let written = [token.clone()];
+        let err = agent
+            .run_detached(7, move |agent| async move {
+                agent
+                    .commit_start(7, &written, || async { Ok(String::new()) })
+                    .await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<TeardownInProgress>().is_some(),
+            "{err:#}"
+        );
+        assert!(!token.exists(), "a refused start removes what it wrote");
+        drop(teardown);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_jobs_start_during_a_teardown_removes_what_it_wrote() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        let token = dir.path().join("token");
+        std::fs::write(&token, "join-token").unwrap();
+        agent.admit_start(7).await.unwrap();
+        agent.jobs().record_stopped(7).unwrap();
+        let _teardown = agent.teardown.lock().await;
+
+        let err = agent
+            .commit_start(7, std::slice::from_ref(&token), || async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(was_refused(&err), "{err:#}");
+        assert!(!token.exists());
     }
 }
