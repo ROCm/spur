@@ -2673,6 +2673,14 @@ impl SlurmConfig {
         self.scheduler.complete_wait_secs <= self.complete_wait_floor_secs()
     }
 
+    /// Controller-only topology checks. Not part of `validate()`: agents load
+    /// the same `spur.conf` and never use the switch hierarchy.
+    pub fn check_topology(&self) -> Result<(), ConfigError> {
+        self.topology
+            .as_ref()
+            .map_or(Ok(()), |topology| topology.check_switch_hierarchy())
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if let Some(external) = self
             .topology
@@ -3549,6 +3557,31 @@ pub fn format_time_seconds(total_seconds: Option<i64>) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn cyclic_switch_hierarchy_loads_but_fails_the_controller_check() {
+        let config = SlurmConfig::load_from_str(
+            r#"
+cluster_name = "test"
+[topology]
+plugin = "tree"
+[[topology.switches]]
+name = "leaf0"
+nodes = "node[1-2]"
+[[topology.switches]]
+name = "a"
+switches = "leaf0,b"
+[[topology.switches]]
+name = "b"
+switches = "a"
+"#,
+        )
+        .expect("agents share spur.conf and never use the hierarchy");
+        assert_eq!(
+            config.check_topology().unwrap_err().to_string(),
+            "invalid value for topology.switches: switch hierarchy has a cycle: a -> b -> a"
+        );
+    }
 
     #[test]
     fn node_inventory_is_opt_in_and_expands_hostlists() {

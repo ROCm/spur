@@ -3662,7 +3662,10 @@ See :doc:`/deployment/managed-kubernetes` for provisioning a Spur-owned cluster.
    switch hierarchy, ``"block"`` for flat groups, or ``"none"`` to disable.
    In tree mode, each ``[[topology.switches]]`` entry has ``name`` (string),
    ``nodes`` (hostlist pattern for a leaf switch), and ``switches`` (comma-separated
-   child switch names for an aggregation switch). Automatic native discovery or
+   child switch names for an aggregation switch). A switch can have several
+   parents, but the hierarchy cannot contain a cycle, including a switch that
+   lists itself: ``spurctld`` refuses to start with one, and ``reconfigure``
+   rejects it and keeps the running configuration. Automatic native discovery or
    the optional block file supplies whole-node leaves in block mode, and in tree
    mode when no explicit switches are configured. Membership is refreshed each
    scheduling cycle. In block mode without a membership source, ``block_size``
