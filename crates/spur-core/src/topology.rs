@@ -640,10 +640,7 @@ mod discovery_tests {
                     members: nodes
                         .into_iter()
                         .map(|node| FabricMember {
-                            device: FabricDeviceKey {
-                                node: node.into(),
-                                stable_id: 42,
-                            },
+                            device: FabricDeviceKey::gpu(node, 42),
                             endpoint: node.into(),
                             inventory_generation: 1,
                         })
@@ -698,10 +695,7 @@ mod discovery_tests {
         assert_eq!(tree.node_switch.len(), 3);
 
         view.unresolved.push(UnresolvedFabricDevice {
-            device: FabricDeviceKey {
-                node: "n2".into(),
-                stable_id: 43,
-            },
+            device: FabricDeviceKey::gpu("n2", 43),
             issue: "missing_observation".into(),
         });
         view.blocks[1].issues.push("stale_node".into());
@@ -737,10 +731,7 @@ mod discovery_tests {
         let mut view = view();
         view.blocks.clear();
         view.unresolved.push(UnresolvedFabricDevice {
-            device: FabricDeviceKey {
-                node: "n0".into(),
-                stable_id: 42,
-            },
+            device: FabricDeviceKey::gpu("n0", 42),
             issue: "missing_domain".into(),
         });
         let nodes = [crate::node::Node::new("n0".into(), Default::default())];
@@ -763,10 +754,7 @@ mod discovery_tests {
         let mut view = view();
         view.blocks.clear();
         view.unresolved.push(UnresolvedFabricDevice {
-            device: FabricDeviceKey {
-                node: "n0".into(),
-                stable_id: 42,
-            },
+            device: FabricDeviceKey::gpu("n0", 42),
             issue: "missing_domain".into(),
         });
         assert!(config.build(&nodes, &view).unwrap().node_switch.is_empty());

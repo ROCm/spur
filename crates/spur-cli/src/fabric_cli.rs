@@ -238,9 +238,14 @@ fn format_view(view: &FabricView) -> String {
             }
         );
         for member in &block.members {
+            let gres = if member.device.is_gpu() {
+                String::new()
+            } else {
+                format!(" Gres={}", member.device.gres_name)
+            };
             let _ = writeln!(
                 out,
-                "   Node={} StableId={} Endpoint={} InventoryGeneration={}",
+                "   Node={}{gres} StableId={} Endpoint={} InventoryGeneration={}",
                 member.device.node,
                 member.device.stable_id,
                 member.endpoint,
@@ -253,7 +258,11 @@ fn format_view(view: &FabricView) -> String {
         unresolved
             .entry((&item.device.node, &item.issue))
             .or_default()
-            .push(item.device.stable_id.to_string());
+            .push(if item.device.is_gpu() {
+                item.device.stable_id.to_string()
+            } else {
+                format!("{}:{}", item.device.gres_name, item.device.stable_id)
+            });
     }
     for ((node, issue), ids) in unresolved {
         let _ = writeln!(
@@ -357,10 +366,7 @@ mod tests {
                     fabric_domain: "7".into(),
                 },
                 members: vec![FabricMember {
-                    device: FabricDeviceKey {
-                        node: "n1".into(),
-                        stable_id: 42,
-                    },
+                    device: FabricDeviceKey::gpu("n1", 42),
                     endpoint: "1".into(),
                     inventory_generation: 3,
                 }],
@@ -386,20 +392,14 @@ mod tests {
         view.blocks.pop();
         view.unresolved
             .push(spur_core::fabric::UnresolvedFabricDevice {
-                device: FabricDeviceKey {
-                    node: "n1".into(),
-                    stable_id: 43,
-                },
+                device: FabricDeviceKey::gpu("n1", 43),
                 issue: "missing".into(),
             });
         assert!(export_blocks(&view).is_err());
         assert!(export_json(&view).is_err());
         view.unresolved = [1, 2]
             .map(|stable_id| spur_core::fabric::UnresolvedFabricDevice {
-                device: FabricDeviceKey {
-                    node: "plain".into(),
-                    stable_id,
-                },
+                device: FabricDeviceKey::gpu("plain", stable_id),
                 issue: "missing_observation".into(),
             })
             .into();
@@ -407,6 +407,55 @@ mod tests {
         assert!(export_json(&view).unwrap().contains("\"n1\""));
         assert!(format_view(&view)
             .contains("UnresolvedNode=plain Issue=missing_observation StableIds=[1,2]"));
+    }
+
+    #[test]
+    fn non_gpu_devices_name_their_gres() {
+        let nic = FabricDeviceKey {
+            node: "n1".into(),
+            gres_name: "nic".into(),
+            stable_id: 42,
+        };
+        let view = FabricView {
+            notices: Vec::new(),
+            namespace: "test".into(),
+            unresolved: vec![
+                spur_core::fabric::UnresolvedFabricDevice {
+                    device: FabricDeviceKey::gpu("n1", 42),
+                    issue: "missing_observation".into(),
+                },
+                spur_core::fabric::UnresolvedFabricDevice {
+                    device: nic.clone(),
+                    issue: "missing_observation".into(),
+                },
+            ],
+            blocks: vec![FabricBlock {
+                file_revision: None,
+                key: FabricBlockKey {
+                    namespace: "test".into(),
+                    physical_domain: "rack-a".into(),
+                    fabric_domain: "7".into(),
+                },
+                members: vec![FabricMember {
+                    device: nic,
+                    endpoint: "1".into(),
+                    inventory_generation: 3,
+                }],
+                active_endpoints: vec!["1".into()],
+                physical_capacity: Some(8),
+                fabric_capacity: Some(1),
+                issues: Vec::new(),
+            }],
+        };
+        let output = format_view(&view);
+        assert!(
+            output.contains("Node=n1 Gres=nic StableId=42 Endpoint=1 InventoryGeneration=3"),
+            "{output}"
+        );
+        assert!(
+            output.contains("UnresolvedNode=n1 Issue=missing_observation StableIds=[42,nic:42]"),
+            "{output}"
+        );
     }
 
     #[tokio::test]

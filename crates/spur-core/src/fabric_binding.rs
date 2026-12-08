@@ -40,7 +40,9 @@ impl FabricBinding {
         let members: Vec<_> = block
             .members
             .iter()
-            .filter(|m| m.device.node == node && ids.contains(&m.device.stable_id))
+            .filter(|m| {
+                m.device.node == node && m.device.is_gpu() && ids.contains(&m.device.stable_id)
+            })
             .cloned()
             .collect();
         if members.len() != ids.len() {
@@ -175,6 +177,9 @@ impl FabricBinding {
             if member.device.node != node || member.inventory_generation != allocation.generation {
                 return Err("fabric binding has a different node or inventory generation".into());
             }
+            if !member.device.is_gpu() {
+                return Err("fabric binding member is not a GPU".into());
+            }
             let mut matches = inventory
                 .gpus()
                 .filter(|g| g.stable_id == member.device.stable_id);
@@ -236,10 +241,7 @@ pub fn to_proto(binding: &FabricBinding) -> spur_proto::proto::FabricBinding {
             .members
             .iter()
             .map(|member| proto::FabricMember {
-                device: Some(proto::FabricDeviceKey {
-                    node: member.device.node.clone(),
-                    stable_id: member.device.stable_id,
-                }),
+                device: Some(member.device.to_proto()),
                 endpoint: member.endpoint.clone(),
                 inventory_generation: member.inventory_generation,
             })
@@ -267,10 +269,7 @@ pub fn from_proto(binding: spur_proto::proto::FabricBinding) -> FabricBinding {
             .map(|member| {
                 let device = member.device.unwrap_or_default();
                 FabricMember {
-                    device: FabricDeviceKey {
-                        node: device.node,
-                        stable_id: device.stable_id,
-                    },
+                    device: FabricDeviceKey::from_proto(device),
                     endpoint: member.endpoint,
                     inventory_generation: member.inventory_generation,
                 }
@@ -328,10 +327,7 @@ mod tests {
                 fabric_domain: "7".into(),
             },
             members: vec![FabricMember {
-                device: FabricDeviceKey {
-                    node: "n1".into(),
-                    stable_id: 42,
-                },
+                device: FabricDeviceKey::gpu("n1", 42),
                 endpoint: "1".into(),
                 inventory_generation: 7,
             }],
@@ -426,6 +422,57 @@ mod tests {
             .unwrap();
 
         assert!(allocation.fabric_binding.is_none());
+    }
+
+    #[test]
+    fn frozen_binding_members_round_trip_unchanged() {
+        let members =
+            r#"[{"device":{"node":"n1","stable_id":42},"endpoint":"1","inventory_generation":7}]"#;
+        let binding: FabricBinding = serde_json::from_str(&format!(
+            r#"{{"version":1,"node":"n1","inventory_generation":7,"key":{{"namespace":"test","physical_domain":"rack-a","fabric_domain":"7"}},"active_endpoints":["1"],"members":{members}}}"#
+        ))
+        .unwrap();
+        assert!(binding.members[0].device.is_gpu());
+        assert_eq!(serde_json::to_string(&binding.members).unwrap(), members);
+        let wire = to_proto(&binding);
+        assert_eq!(wire.members[0].device.as_ref().unwrap().gres_name, "");
+        assert_eq!(from_proto(wire), binding);
+    }
+
+    #[test]
+    fn validation_rejects_a_non_gpu_member() {
+        let (mut binding, inventory, allocation) = fixture();
+        binding.members[0].device.gres_name = "nic".into();
+        assert!(binding
+            .validate("test", "n1", &inventory, &allocation)
+            .is_err());
+    }
+
+    #[test]
+    fn non_gpu_member_with_a_gpu_id_is_not_bound() {
+        let (binding, _, allocation) = fixture();
+        let block = FabricBlock {
+            file_revision: None,
+            key: binding.key.clone(),
+            members: vec![
+                FabricMember {
+                    device: FabricDeviceKey {
+                        node: "n1".into(),
+                        gres_name: "nic".into(),
+                        stable_id: 42,
+                    },
+                    endpoint: "2".into(),
+                    inventory_generation: 7,
+                },
+                binding.members[0].clone(),
+            ],
+            active_endpoints: vec!["1".into(), "2".into()],
+            physical_capacity: Some(8),
+            fabric_capacity: Some(2),
+            issues: vec![],
+        };
+        let bound = FabricBinding::for_allocation(&block, "n1", &allocation).unwrap();
+        assert_eq!(bound.members, binding.members);
     }
 
     #[test]

@@ -22811,10 +22811,7 @@ mod tests {
                 fabric_domain: "7".into(),
             },
             members: vec![FabricMember {
-                device: FabricDeviceKey {
-                    node: "test-node".into(),
-                    stable_id: 42,
-                },
+                device: FabricDeviceKey::gpu("test-node", 42),
                 endpoint: "1".into(),
                 inventory_generation: 7,
             }],

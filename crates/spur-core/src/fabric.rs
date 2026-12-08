@@ -18,10 +18,68 @@ pub struct FabricBlockKey {
     pub fabric_domain: String,
 }
 
+/// `gres_name` is omitted when it is `gpu`, so GPU keys keep the exact bytes
+/// older controllers wrote to the Raft log, manifests, and the wire.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FabricDeviceKey {
     pub node: String,
+    #[serde(default = "gpu_gres", skip_serializing_if = "is_gpu_gres")]
+    pub gres_name: String,
     pub stable_id: u64,
+}
+
+impl FabricDeviceKey {
+    pub fn new(node: impl Into<String>, device: &crate::device::Device) -> Self {
+        Self {
+            node: node.into(),
+            gres_name: device.gres_name.clone(),
+            stable_id: device.stable_id,
+        }
+    }
+
+    pub fn gpu(node: impl Into<String>, stable_id: u64) -> Self {
+        Self {
+            node: node.into(),
+            gres_name: gpu_gres(),
+            stable_id,
+        }
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        is_gpu_gres(&self.gres_name)
+    }
+
+    pub(crate) fn to_proto(&self) -> spur_proto::proto::FabricDeviceKey {
+        spur_proto::proto::FabricDeviceKey {
+            node: self.node.clone(),
+            stable_id: self.stable_id,
+            gres_name: if self.is_gpu() {
+                String::new()
+            } else {
+                self.gres_name.clone()
+            },
+        }
+    }
+
+    pub(crate) fn from_proto(key: spur_proto::proto::FabricDeviceKey) -> Self {
+        Self {
+            node: key.node,
+            gres_name: if key.gres_name.is_empty() {
+                gpu_gres()
+            } else {
+                key.gres_name
+            },
+            stable_id: key.stable_id,
+        }
+    }
+}
+
+fn gpu_gres() -> String {
+    crate::device::GPU_GRES.to_string()
+}
+
+fn is_gpu_gres(gres_name: &str) -> bool {
+    gres_name == crate::device::GPU_GRES
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +145,7 @@ fn endpoint_set(values: &[String]) -> BTreeSet<&str> {
 
 struct Report<'a> {
     node: &'a Node,
-    stable_id: u64,
+    device: FabricDeviceKey,
     pci_bdf: Option<&'a str>,
     observation: &'a FabricObservation,
 }
@@ -116,12 +174,8 @@ impl FabricView {
         let mut device_counts = BTreeMap::new();
         for node in nodes {
             for gpu in node.total_resources.gpus() {
-                *device_counts
-                    .entry(FabricDeviceKey {
-                        node: node.name.clone(),
-                        stable_id: gpu.stable_id,
-                    })
-                    .or_insert(0usize) += 1;
+                let device = FabricDeviceKey::new(&node.name, gpu);
+                *device_counts.entry(device.clone()).or_insert(0usize) += 1;
                 let observation = gpu.topology.as_ref().and_then(|t| t.fabric.as_ref());
                 let domains = observation.and_then(|o| {
                     Some((
@@ -131,10 +185,7 @@ impl FabricView {
                 });
                 let (Some(observation), Some((physical, fabric))) = (observation, domains) else {
                     unresolved.push(UnresolvedFabricDevice {
-                        device: FabricDeviceKey {
-                            node: node.name.clone(),
-                            stable_id: gpu.stable_id,
-                        },
+                        device,
                         issue: match observation.map(|o| o.status) {
                             None => "missing_observation",
                             Some(ObservationStatus::Unavailable) => "unavailable_observation",
@@ -151,7 +202,7 @@ impl FabricView {
                 };
                 reports.entry(key).or_default().push(Report {
                     node,
-                    stable_id: gpu.stable_id,
+                    device,
                     pci_bdf: gpu.topology.as_ref().and_then(|t| t.pci_bdf.as_deref()),
                     observation,
                 });
@@ -233,11 +284,8 @@ fn assemble_block(
     for report in reports {
         let node = report.node;
         let observation = report.observation;
-        let device = FabricDeviceKey {
-            node: node.name.clone(),
-            stable_id: report.stable_id,
-        };
-        if !identities.insert(device.clone()) || report.stable_id == 0 {
+        let device = report.device.clone();
+        if !identities.insert(device.clone()) || device.stable_id == 0 {
             issues.insert("invalid_device_identity");
         }
         if node.total_resources.generation == 0 {
@@ -457,10 +505,7 @@ impl FabricManifest {
 impl From<&FabricView> for spur_proto::proto::GetFabricTopologyResponse {
     fn from(view: &FabricView) -> Self {
         use spur_proto::proto;
-        let device = |key: &FabricDeviceKey| proto::FabricDeviceKey {
-            node: key.node.clone(),
-            stable_id: key.stable_id,
-        };
+        let device = FabricDeviceKey::to_proto;
         Self {
             notices: view
                 .notices
@@ -516,10 +561,7 @@ impl TryFrom<spur_proto::proto::GetFabricTopologyResponse> for FabricView {
         let device =
             |key: Option<spur_proto::proto::FabricDeviceKey>| -> Result<FabricDeviceKey, String> {
                 let key = key.ok_or("missing fabric device identity")?;
-                Ok(FabricDeviceKey {
-                    node: key.node,
-                    stable_id: key.stable_id,
-                })
+                Ok(FabricDeviceKey::from_proto(key))
             };
         let blocks = view
             .blocks
@@ -828,5 +870,96 @@ mod tests {
         let mut invalid = manifest;
         invalid.blocks[0].devices[0].node = "invented".into();
         assert!(invalid.resolve(&view).is_err());
+    }
+
+    fn nic_key(node: &str, stable_id: u64) -> FabricDeviceKey {
+        FabricDeviceKey {
+            node: node.into(),
+            gres_name: "nic".into(),
+            stable_id,
+        }
+    }
+
+    #[test]
+    fn gpu_key_json_is_unchanged() {
+        let encoded = serde_json::to_string(&FabricDeviceKey::gpu("n1", 42)).unwrap();
+        assert_eq!(encoded, r#"{"node":"n1","stable_id":42}"#);
+        let decoded: FabricDeviceKey =
+            serde_json::from_str(r#"{"node":"n1","stable_id":42}"#).unwrap();
+        assert_eq!(decoded.gres_name, "gpu");
+        assert!(decoded.is_gpu());
+    }
+
+    #[test]
+    fn non_gpu_key_round_trips() {
+        let key = nic_key("n1", 42);
+        let encoded = serde_json::to_string(&key).unwrap();
+        assert_eq!(encoded, r#"{"node":"n1","gres_name":"nic","stable_id":42}"#);
+        assert_eq!(
+            serde_json::from_str::<FabricDeviceKey>(&encoded).unwrap(),
+            key
+        );
+        assert!(!key.is_gpu());
+    }
+
+    #[test]
+    fn same_id_different_kind_are_distinct() {
+        let keys = BTreeSet::from([FabricDeviceKey::gpu("n1", 42), nic_key("n1", 42)]);
+        assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn key_from_device_carries_its_gres_name() {
+        let nic = Device::new("nic", "pollara400", 42, 0);
+        assert_eq!(FabricDeviceKey::new("n1", &nic), nic_key("n1", 42));
+        let gpu = Device::gpu(42, "mi300x", 0);
+        assert_eq!(
+            FabricDeviceKey::new("n1", &gpu),
+            FabricDeviceKey::gpu("n1", 42)
+        );
+    }
+
+    #[test]
+    fn gpu_key_leaves_the_wire_gres_name_empty() {
+        let mut view = view(&nodes());
+        view.unresolved.push(UnresolvedFabricDevice {
+            device: nic_key("n1", 43),
+            issue: "missing_observation".into(),
+        });
+        let wire: spur_proto::proto::GetFabricTopologyResponse = (&view).into();
+        let member = wire.blocks[0].members[0].device.as_ref().unwrap();
+        assert_eq!(member.gres_name, "");
+        let unresolved = wire.unresolved[0].device.as_ref().unwrap();
+        assert_eq!(unresolved.gres_name, "nic");
+        assert_eq!(FabricView::try_from(wire).unwrap(), view);
+    }
+
+    #[test]
+    fn empty_wire_gres_reads_as_gpu() {
+        let wire = spur_proto::proto::GetFabricTopologyResponse {
+            namespace: "test".into(),
+            unresolved: vec![spur_proto::proto::UnresolvedFabricDevice {
+                device: Some(spur_proto::proto::FabricDeviceKey {
+                    node: "n1".into(),
+                    stable_id: 42,
+                    ..Default::default()
+                }),
+                issue: "missing_observation".into(),
+            }],
+            ..Default::default()
+        };
+        let view = FabricView::try_from(wire).unwrap();
+        assert_eq!(view.unresolved[0].device, FabricDeviceKey::gpu("n1", 42));
+    }
+
+    #[test]
+    fn gpu_manifest_has_no_gres_name() {
+        let manifest = FabricManifest::from_view(&view(&nodes()));
+        let encoded = serde_json::to_string(&manifest).unwrap();
+        assert!(!encoded.contains("gres_name"), "{encoded}");
+        assert!(
+            encoded.contains(r#"{"node":"n1","stable_id":42}"#),
+            "{encoded}"
+        );
     }
 }

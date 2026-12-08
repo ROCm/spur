@@ -253,10 +253,7 @@ impl DefinedBlock {
             nodes.get(name.as_str()).is_some_and(|node| {
                 node.total_resources.gpus().next().is_some()
                     && node.total_resources.gpus().all(|gpu| {
-                        let device = FabricDeviceKey {
-                            node: name.clone(),
-                            stable_id: gpu.stable_id,
-                        };
+                        let device = FabricDeviceKey::new(name.clone(), gpu);
                         let Some(block) = native.get(&device) else {
                             return false;
                         };
@@ -315,10 +312,7 @@ impl DefinedBlock {
                 issues.insert(format!("node_has_no_gpus:{name}"));
             }
             for gpu in node.total_resources.gpus() {
-                let device = FabricDeviceKey {
-                    node: node.name.clone(),
-                    stable_id: gpu.stable_id,
-                };
+                let device = FabricDeviceKey::new(&node.name, gpu);
                 if gpu.stable_id == 0 || !ids.insert(device.clone()) {
                     issues.insert("invalid_device_identity".into());
                 }
