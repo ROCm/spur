@@ -651,6 +651,8 @@ example after the controller state was rebuilt) refuses every cluster job and
 legacy ``spur k8s up`` start, because no stop for that job arrives. Clear the
 node's cluster data as the refusal message says, then restart ``spurd``: at
 startup, with no k0s unit and an empty ``/var/lib/k0s``, it drops the record.
+While a reset is still owed the record is kept; see the
+:ref:`reset debt <k8s-job-reset-owed>` below.
 
 .. _managed-kubernetes-resource-limits:
 
@@ -661,7 +663,8 @@ On every node of a job, ``spurd`` runs the whole cluster (k0s, the kubelet,
 containerd and every pod) inside a systemd slice named
 ``spurk8s_<job id>.slice``, limited to the job's allocation on that node:
 
-- ``AllowedCPUs=`` is the CPUs the job was allocated there.
+- ``AllowedCPUs=`` is the CPUs the job was allocated there. With ``[cgroup]
+  enabled = false`` no CPU set is written and the slice is not limited in CPUs.
 - ``MemoryMax=`` is the job's memory limit there, and it is always set. A
   cluster job is limited in memory even when ``[cgroup] constrain_ram_space``
   is ``false``, and the limit is never above the memory the node can give jobs:
@@ -702,11 +705,17 @@ The controller refuses a cluster job at submit when its ``--mem`` request gives
 a node a limit that is not above the same minimum (1792 MiB for a one-node
 cluster, 768 MiB where a worker runs), using its own ``[cgroup]`` settings to
 turn the request into a limit. Jobs without ``--mem``, or with ``--mem-per-cpu``
-or ``--mem-per-gpu``, are admitted and checked by the agent at start.
+or ``--mem-per-gpu``, are admitted and checked by the agent at start. A node
+that only runs the control plane (in a cluster of more than one node) has no
+minimum, so a small ``--mem`` can leave too little for the control plane, and
+the job then fails at the provisioning timeout. Request at least 2 GiB per
+node.
 
 A cluster started before an upgrade to the version with these limits has no
 slice and is not limited. It stays that way until its job ends; cancel the job
 and submit it again to get the limits.
+
+.. _k8s-job-reset-owed:
 
 The slice unit file is ``/run/systemd/system/spurk8s_<job id>.slice``. It is
 removed at teardown after ``k0s reset``. Teardown kills any process still in the

@@ -247,6 +247,10 @@ named ``spurk8s_<job id>.slice``.
   and more than 768 MiB on a worker. The message names the minimum. A request
   made with ``--mem-per-cpu`` or ``--mem-per-gpu``, or no request, is not
   checked at submit; a node whose allocation is too small then fails at start.
+  A node that only runs the control plane (in a cluster of more than one node)
+  has no minimum, so a small ``--mem`` can leave too little for the control
+  plane, and the job then fails at the provisioning timeout. Request at least
+  2 GiB per node.
 - **Kubernetes sees the allocation.** ``kubectl describe node`` shows the
   allocation as the node's ``Allocatable``, so the scheduler places pods within
   it. ``Capacity`` still shows the whole machine. On each node part of the
