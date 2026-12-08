@@ -546,6 +546,27 @@ controller restricts who may submit one:
   A duplicate is refused with the gRPC code ``AlreadyExists`` and the message
   names the job holding the name.
 
+Releasing a stuck cluster-job node
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a cluster job ends, the controller stops k0s on each of its nodes and frees
+a node only after its agent confirms the stop. A node whose agent has died keeps
+its Kubernetes role, stays out of scheduling, and its reason appears in
+``spur k8s status``; the controller logs a warning and retries every tick.
+
+If the agent will not come back, an Administrator can release the node:
+
+.. code-block:: bash
+
+   spur node remove --force <node>
+
+Without ``--force`` the removal is refused while a job cluster holds the node.
+With it, the node is removed from Spur, any jobs on it are evicted, and the
+job's cluster record is dropped once no node holds it. Spur never confirmed the
+stop, so k0s may still be running on the host. Run ``k0s reset`` on it before it
+rejoins, or it will register as schedulable while still running Kubernetes.
+``spur k8s down`` manages the legacy cluster only and does not reach it.
+
 Command reference
 -----------------
 

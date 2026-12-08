@@ -29,6 +29,7 @@ use spur_core::job::{
     effective_gpus, effective_memory_mb, Job, JobId, JobSpec, JobState, NodeCompleteError,
     PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
 };
+use spur_core::k0s::{K0sClusterState, K8sJobCluster};
 use spur_core::node::{Node, NodeEvent, NodeSource, NodeState};
 use spur_core::partition::{requested_partition_names, Partition, PreemptMode};
 use spur_core::partition_limits::{
@@ -726,6 +727,9 @@ pub struct ClusterManager {
     tokens: RwLock<HashMap<String, spur_core::admission::AdmissionToken>>,
     /// Native k0s cluster state (phase, control-plane node, join-token metadata).
     k0s: RwLock<spur_core::k0s::K0sClusterState>,
+    /// Kubernetes clusters that belong to cluster jobs, keyed by job id. Written only by
+    /// `apply_operation`.
+    k8s_job_clusters: RwLock<BTreeMap<JobId, K8sJobCluster>>,
     /// Long-lived k0s lifecycle/node metric accumulator exported at `/metrics/k8s`.
     k8s_metrics: Arc<spur_metrics::K8sMetrics>,
     /// Per-role node counts for `/metrics/k8s`, avoiding a full node scan every scrape.
@@ -1323,6 +1327,7 @@ impl ClusterManager {
             burst_buffer_total_gb: RwLock::new(burst_buffer_total_gb),
             tokens: RwLock::new(HashMap::new()),
             k0s: RwLock::new(spur_core::k0s::K0sClusterState::default()),
+            k8s_job_clusters: RwLock::new(BTreeMap::new()),
             k8s_metrics: Arc::new(spur_metrics::K8sMetrics::new()),
             k0s_role_counts: K0sRoleCounts::default(),
             k0s_phase_accounting: parking_lot::Mutex::new(()),
@@ -5784,6 +5789,7 @@ impl ClusterManager {
         role: spur_core::k0s::K0sRole,
         mesh_ip: &str,
         pod_cidr: &str,
+        cluster_job: Option<JobId>,
     ) -> anyhow::Result<()> {
         {
             let nodes = self.nodes.read();
@@ -5796,6 +5802,7 @@ impl ClusterManager {
             role,
             mesh_ip: mesh_ip.to_string(),
             pod_cidr: pod_cidr.to_string(),
+            cluster_job,
         })?;
         info!(node = %name, ?role, "node k0s role assigned");
         Ok(())
@@ -5919,6 +5926,69 @@ impl ClusterManager {
     /// snapshot of the current cluster-wide k0s state.
     pub fn k0s_state(&self) -> spur_core::k0s::K0sClusterState {
         self.k0s.read().clone()
+    }
+
+    pub fn k8s_job_cluster(&self, job_id: JobId) -> Option<K8sJobCluster> {
+        self.k8s_job_clusters.read().get(&job_id).cloned()
+    }
+
+    /// Every job cluster, ascending job id.
+    pub fn k8s_job_clusters(&self) -> Vec<K8sJobCluster> {
+        self.k8s_job_clusters.read().values().cloned().collect()
+    }
+
+    pub fn set_k8s_job_cluster(&self, cluster: &K8sJobCluster) -> anyhow::Result<()> {
+        self.propose(WalOperation::K8sJobClusterSet {
+            job_id: cluster.job_id,
+            name: cluster.name.clone(),
+            phase: cluster.state.phase,
+            control_plane_nodes: cluster.state.control_plane_nodes.clone(),
+            member_nodes: cluster.state.member_nodes.clone(),
+            reset_requested: cluster.state.reset_requested,
+        })?;
+        Ok(())
+    }
+
+    pub fn remove_k8s_job_cluster(&self, job_id: JobId) -> anyhow::Result<()> {
+        self.propose(WalOperation::K8sJobClusterRemove { job_id })?;
+        Ok(())
+    }
+
+    /// The persisted state of one cluster, or `None` if no such cluster exists.
+    pub fn k8s_cluster_state(
+        &self,
+        key: crate::cluster_k8s::ClusterKey,
+    ) -> Option<spur_core::k0s::K0sClusterState> {
+        match key {
+            crate::cluster_k8s::ClusterKey::Legacy => Some(self.k0s_state()),
+            crate::cluster_k8s::ClusterKey::Job(job_id) => {
+                self.k8s_job_cluster(job_id).map(|c| c.state)
+            }
+        }
+    }
+
+    /// One view per k0s cluster this controller manages: the legacy cluster, then each job
+    /// cluster by ascending job id.
+    pub fn k8s_cluster_views(&self) -> Vec<crate::cluster_k8s::ClusterView> {
+        use crate::cluster_k8s::{ClusterKey, ClusterView};
+        let legacy = ClusterView {
+            key: ClusterKey::Legacy,
+            state: self.k0s_state(),
+        };
+        let jobs = self.k8s_job_clusters().into_iter().map(|c| ClusterView {
+            key: ClusterKey::Job(c.job_id),
+            state: c.state,
+        });
+        std::iter::once(legacy).chain(jobs).collect()
+    }
+
+    /// Nodes whose k0s role belongs to this cluster.
+    pub fn k8s_cluster_nodes(&self, key: crate::cluster_k8s::ClusterKey) -> Vec<Node> {
+        let owner = key.owner_job();
+        self.get_nodes()
+            .into_iter()
+            .filter(|n| n.k0s_role.is_some() && n.k0s_cluster_job == owner)
+            .collect()
     }
 
     /// The long-lived k0s lifecycle/node metric accumulator.
@@ -6277,6 +6347,26 @@ impl ClusterManager {
         let Some(node) = self.get_node(name) else {
             anyhow::bail!("node '{}' not found", name);
         };
+        // The systemd-owned k0s outlives the node record, so deleting it leaves k0s running on a
+        // node that re-registers as schedulable. Only an explicit admin force overrides, for a
+        // node whose agent is gone and can never confirm its stop.
+        let held_by_job = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some());
+        if let Some(job_id) = held_by_job {
+            if !force {
+                anyhow::bail!(
+                    "node '{}' belongs to the Kubernetes cluster of job {}; it is released once the \
+                     cluster's k0s stop is confirmed on it, or pass --force if its agent is gone",
+                    name,
+                    job_id
+                );
+            }
+            warn!(
+                node = %name,
+                job_id,
+                "force-removing a node whose k0s stop was never confirmed; k0s may still run on it, \
+                 run `k0s reset` on the host before it rejoins"
+            );
+        }
         if !force && self.node_has_running_jobs(name) {
             anyhow::bail!(
                 "node '{}' has running jobs; use --force to evict them",
@@ -6295,7 +6385,24 @@ impl ClusterManager {
         self.k8s_metrics
             .remove_node(&self.config().cluster_name, name);
         self.run_all_finalized_side_effects(&resp);
+        if let Some(job_id) = held_by_job {
+            self.remove_job_cluster_if_drained(job_id);
+        }
         Ok(resp.jobs_finalized)
+    }
+
+    /// Drop a `Down` job cluster's record once no node holds it. The apply keeps the record while
+    /// any node still does, so this is safe to call early.
+    fn remove_job_cluster_if_drained(&self, job_id: JobId) {
+        let down = self
+            .k8s_job_cluster(job_id)
+            .is_some_and(|c| c.state.phase == spur_core::k0s::K0sPhase::Down);
+        if !down {
+            return;
+        }
+        if let Err(e) = self.remove_k8s_job_cluster(job_id) {
+            warn!(job_id, error = %e, "failed to remove the job cluster after a forced node removal");
+        }
     }
 
     /// Reserve the next user step id for `job_id`. Reserving and proposing are
@@ -7640,6 +7747,19 @@ impl ClusterManager {
 
         info!("reconfigure: applied spur.conf on the leader (followers converge on restart; see docs/admin-guide/configuration.rst, \"Applying configuration changes\", for per-field reload scope)");
         Ok(())
+    }
+
+    /// Index of the last committed Raft entry, so a test can tell whether a call proposed a write.
+    #[cfg(test)]
+    pub(crate) fn committed_log_index(&self) -> u64 {
+        let raft = self.raft.read().clone().expect("raft must be set");
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                raft.with_raft_state(|s| s.committed.map_or(0, |l| l.index))
+                    .await
+                    .expect("raft core is running")
+            })
+        })
     }
 
     fn wait_for_node_inventory_writes(&self) -> anyhow::Result<()> {
@@ -11243,9 +11363,19 @@ impl ClusterManager {
                 role,
                 mesh_ip,
                 pod_cidr,
+                cluster_job,
             } => {
-                // Reuses the `nodes` write guard from the top of this fn.
-                if let Some(node) = nodes.get_mut(name) {
+                // Reuses the `nodes` write guard from the top of this fn. A stale assign for a
+                // job cluster that is gone or `Down` would role a node nothing will ever tear down.
+                let owner_live = cluster_job.is_none_or(|id| {
+                    self.k8s_job_clusters
+                        .read()
+                        .get(&id)
+                        .is_some_and(|c| c.state.phase != spur_core::k0s::K0sPhase::Down)
+                });
+                if !owner_live {
+                    warn!(node = %name, job = ?cluster_job, "dropping k0s role assign for a job cluster that is missing or down");
+                } else if let Some(node) = nodes.get_mut(name) {
                     if node.k0s_role != Some(*role) {
                         if let Some(old) = node.k0s_role {
                             self.k0s_role_counts.dec(old);
@@ -11255,6 +11385,7 @@ impl ClusterManager {
                     node.k0s_role = Some(*role);
                     node.k0s_mesh_ip = Some(mesh_ip.clone());
                     node.k0s_pod_cidr = Some(pod_cidr.clone());
+                    node.k0s_cluster_job = *cluster_job;
                 }
             }
             WalOperation::NodeK0sClear { name } => {
@@ -11264,7 +11395,38 @@ impl ClusterManager {
                     }
                     node.k0s_mesh_ip = None;
                     node.k0s_pod_cidr = None;
+                    node.k0s_cluster_job = None;
                     node.k0s_last_error = None;
+                }
+            }
+            WalOperation::K8sJobClusterSet {
+                job_id,
+                name,
+                phase,
+                control_plane_nodes,
+                member_nodes,
+                reset_requested,
+            } => {
+                let cluster = K8sJobCluster {
+                    job_id: *job_id,
+                    name: name.clone(),
+                    state: K0sClusterState {
+                        phase: *phase,
+                        control_plane_node: None,
+                        control_plane_nodes: control_plane_nodes.clone(),
+                        member_nodes: member_nodes.clone(),
+                        reset_requested: *reset_requested,
+                    },
+                };
+                let mut clusters = self.k8s_job_clusters.write();
+                if let Some(next) = next_job_cluster(clusters.get(job_id), cluster) {
+                    clusters.insert(*job_id, next);
+                }
+            }
+            WalOperation::K8sJobClusterRemove { job_id } => {
+                // A node that still holds the id would be left running k0s that no record tears down.
+                if !nodes.values().any(|n| n.k0s_cluster_job == Some(*job_id)) {
+                    self.k8s_job_clusters.write().remove(job_id);
                 }
             }
             WalOperation::NodeK0sSetError { name, error } => {
@@ -11448,6 +11610,13 @@ fn inventory_removals(
                 "node '{name}' belongs to reservation '{reservation}'; remove that reference first"
             );
         }
+        if let Some(job_id) = node.k0s_cluster_job.filter(|_| node.k0s_role.is_some()) {
+            anyhow::bail!(
+                "node '{name}' belongs to the Kubernetes cluster of job {job_id}; it is released \
+                 once the cluster's k0s stop is confirmed on it, or force-remove it with \
+                 `spur node remove --force` if its agent is gone"
+            );
+        }
         let k0s_up = k0s.phase != spur_core::k0s::K0sPhase::Down;
         if node.k0s_role.is_some() || (k0s_up && k0s.is_member(name)) {
             use spur_core::k0s::K0sRole;
@@ -11548,6 +11717,10 @@ struct ClusterSnapshot {
     /// restored (see restore_from_snapshot).
     #[serde(default)]
     k0s: spur_core::k0s::K0sClusterState,
+    /// Kubernetes clusters of cluster jobs, ascending job id. Absent in snapshots from before
+    /// they existed.
+    #[serde(default)]
+    k8s_job_clusters: Vec<K8sJobCluster>,
     /// Job-id high-water mark. Eviction removes the high-id tail, so restoring
     /// from survivors alone would reissue used ids; restore takes max(rebuilt, this).
     #[serde(default)]
@@ -11722,6 +11895,7 @@ impl StateMachineApply for ClusterManager {
             tokens: self.tokens.read().values().cloned().collect(),
             burst_buffer_total_gb: *self.burst_buffer_total_gb.read(),
             k0s: self.k0s.read().clone(),
+            k8s_job_clusters: self.k8s_job_clusters(),
             next_job_id: self.next_job_id.load(Ordering::Relaxed),
             next_step_id,
         };
@@ -11823,6 +11997,11 @@ impl StateMachineApply for ClusterManager {
         // k0s phase + join-token metadata are runtime-authoritative allocated state
         // (NOT config-derived like license_pool/burst_buffer) — restore them.
         *self.k0s.write() = snap.k0s;
+        *self.k8s_job_clusters.write() = snap
+            .k8s_job_clusters
+            .into_iter()
+            .map(|c| (c.job_id, c))
+            .collect();
 
         // Must stay inside the `jobs` write guard: a reader seeing the cleared
         // map with this watermark would treat every live job as reclaimable.
@@ -13663,6 +13842,27 @@ fn extract_license_requirements(spec: &JobSpec) -> HashMap<String, u64> {
         }
     }
     licenses
+}
+
+/// What a `K8sJobClusterSet` leaves in the table. `Down` is final and keeps its lists, only gaining
+/// a requested reset; only a `Provisioning` set creates a record. `None` leaves the table as is.
+fn next_job_cluster(
+    existing: Option<&K8sJobCluster>,
+    incoming: K8sJobCluster,
+) -> Option<K8sJobCluster> {
+    use spur_core::k0s::K0sPhase;
+    match existing {
+        Some(current) if current.state.phase == K0sPhase::Down => {
+            if incoming.state.phase != K0sPhase::Down {
+                return None;
+            }
+            let mut kept = current.clone();
+            kept.state.reset_requested |= incoming.state.reset_requested;
+            Some(kept)
+        }
+        Some(_) => Some(incoming),
+        None => (incoming.state.phase == K0sPhase::Provisioning).then_some(incoming),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -37220,7 +37420,7 @@ state = "UP"
         let cm = test_cluster(&dir).await;
 
         register_node(&cm, "n1", 4, 8000);
-        cm.assign_node_k0s("n1", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24")
+        cm.assign_node_k0s("n1", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24", None)
             .unwrap();
         cm.set_k0s_phase(
             K0sPhase::Ready,
@@ -37258,7 +37458,7 @@ state = "UP"
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 4, 8000);
 
-        cm.assign_node_k0s("n1", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24")
+        cm.assign_node_k0s("n1", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24", None)
             .unwrap();
         wait_for("role assigned", || {
             cm.get_node("n1").is_some_and(|n| n.is_k0s_reserved())
@@ -37295,6 +37495,368 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_cluster_views_without_job_clusters_is_the_legacy_cluster() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.set_k0s_phase(
+            K0sPhase::Provisioning,
+            Some("n1".to_string()),
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        wait_for("provisioning", || {
+            cm.k0s_state().phase == K0sPhase::Provisioning
+        });
+
+        let views = cm.k8s_cluster_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].key, ClusterKey::Legacy);
+        assert_eq!(views[0].state.phase, K0sPhase::Provisioning);
+        assert_eq!(views[0].state.control_plane_node.as_deref(), Some("n1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_cluster_nodes_of_legacy_is_every_node_with_an_unowned_role() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sRole;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "cp", 4, 8000);
+        register_node(&cm, "worker", 4, 8000);
+        register_node(&cm, "plain", 4, 8000);
+        cm.assign_node_k0s("cp", K0sRole::Controller, "10.44.0.1", "10.42.1.0/24", None)
+            .unwrap();
+        cm.assign_node_k0s("worker", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24", None)
+            .unwrap();
+        wait_for("roles assigned", || {
+            cm.get_node("cp").is_some_and(|n| n.k0s_role.is_some())
+                && cm.get_node("worker").is_some_and(|n| n.k0s_role.is_some())
+        });
+
+        let mut names: Vec<String> = cm
+            .k8s_cluster_nodes(ClusterKey::Legacy)
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["cp", "worker"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_cluster_nodes_of_a_job_with_no_nodes_is_empty() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sRole;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker", 4, 8000);
+        cm.assign_node_k0s("worker", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24", None)
+            .unwrap();
+        wait_for("role assigned", || {
+            cm.get_node("worker").is_some_and(|n| n.k0s_role.is_some())
+        });
+
+        assert!(cm.k8s_cluster_nodes(ClusterKey::Job(7)).is_empty());
+    }
+
+    /// A record is created as Provisioning, then moved to the phase the test wants.
+    fn create_job_cluster(cm: &ClusterManager, record: &K8sJobCluster) {
+        let mut created = record.clone();
+        created.state.phase = spur_core::k0s::K0sPhase::Provisioning;
+        cm.set_k8s_job_cluster(&created).unwrap();
+        cm.set_k8s_job_cluster(record).unwrap();
+    }
+
+    fn job_cluster(job_id: JobId, name: &str, phase: spur_core::k0s::K0sPhase) -> K8sJobCluster {
+        K8sJobCluster {
+            job_id,
+            name: name.to_string(),
+            state: spur_core::k0s::K0sClusterState {
+                phase,
+                control_plane_node: None,
+                control_plane_nodes: vec!["cp".to_string()],
+                member_nodes: vec!["cp".to_string(), "w1".to_string()],
+                reset_requested: false,
+            },
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k0s_ops_without_a_cluster_job_field_apply() {
+        // Serialised from the operations' shape before `cluster_job` existed. Never regenerate.
+        const OLD_ASSIGN: &str = r#"{"NodeK0sAssign":{"name":"n1","role":"controller","mesh_ip":"10.44.0.1","pod_cidr":"10.244.1.0/24"}}"#;
+        const OLD_PHASE: &str = r#"{"K0sSetPhase":{"phase":"provisioning","control_plane_node":"n1","control_plane_nodes":["n1"],"member_nodes":["n1","n2"],"reset_requested":false}}"#;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_node(&cm, "n2", 4, 8000);
+
+        for old in [OLD_ASSIGN, OLD_PHASE] {
+            let op: WalOperation = serde_json::from_str(old).unwrap();
+            cm.apply_operation(&op);
+        }
+
+        let n1 = cm.get_node("n1").unwrap();
+        assert_eq!(n1.k0s_role, Some(spur_core::k0s::K0sRole::Controller));
+        assert_eq!(n1.k0s_mesh_ip.as_deref(), Some("10.44.0.1"));
+        assert_eq!(n1.k0s_cluster_job, None);
+        let state = cm.k0s_state();
+        assert_eq!(state.phase, spur_core::k0s::K0sPhase::Provisioning);
+        assert_eq!(state.member_nodes, vec!["n1", "n2"]);
+        assert!(cm.k8s_job_clusters().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_job_cluster_set_then_remove_is_idempotent() {
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let cluster = job_cluster(7, "train", K0sPhase::Provisioning);
+
+        cm.set_k8s_job_cluster(&cluster).unwrap();
+        wait_for("set applied", || cm.k8s_job_cluster(7).is_some());
+        assert_eq!(cm.k8s_job_cluster(7), Some(cluster.clone()));
+        cm.set_k8s_job_cluster(&cluster).unwrap();
+        cm.remove_k8s_job_cluster(8).unwrap();
+        assert_eq!(cm.k8s_job_cluster(7), Some(cluster));
+        let ready = job_cluster(7, "train", K0sPhase::Ready);
+        cm.set_k8s_job_cluster(&ready).unwrap();
+        wait_for("second set applied", || {
+            cm.k8s_job_cluster(7).is_some_and(|c| c == ready)
+        });
+        assert_eq!(cm.k8s_job_clusters(), vec![ready]);
+        assert_eq!(cm.k0s_state().phase, K0sPhase::Down);
+
+        cm.remove_k8s_job_cluster(7).unwrap();
+        wait_for("removed", || cm.k8s_job_cluster(7).is_none());
+        cm.remove_k8s_job_cluster(7).unwrap();
+        assert!(cm.k8s_job_clusters().is_empty());
+    }
+
+    fn assign_op(node: &str, job: Option<JobId>) -> WalOperation {
+        WalOperation::NodeK0sAssign {
+            name: node.to_string(),
+            role: spur_core::k0s::K0sRole::Worker,
+            mesh_ip: "10.44.0.2".to_string(),
+            pod_cidr: "10.42.2.0/24".to_string(),
+            cluster_job: job,
+        }
+    }
+
+    fn set_op(record: &K8sJobCluster) -> WalOperation {
+        WalOperation::K8sJobClusterSet {
+            job_id: record.job_id,
+            name: record.name.clone(),
+            phase: record.state.phase,
+            control_plane_nodes: record.state.control_plane_nodes.clone(),
+            member_nodes: record.state.member_nodes.clone(),
+            reset_requested: record.state.reset_requested,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn role_assign_for_a_missing_or_down_job_cluster_is_dropped() {
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "w1", 4, 8000);
+
+        cm.apply_operation(&assign_op("w1", Some(7)));
+        assert_eq!(cm.get_node("w1").unwrap().k0s_role, None, "no record");
+
+        cm.apply_operation(&set_op(&job_cluster(7, "train", K0sPhase::Provisioning)));
+        cm.apply_operation(&set_op(&job_cluster(7, "train", K0sPhase::Down)));
+        cm.apply_operation(&assign_op("w1", Some(7)));
+        assert_eq!(cm.get_node("w1").unwrap().k0s_role, None, "Down record");
+
+        cm.apply_operation(&assign_op("w1", None));
+        assert!(cm.get_node("w1").unwrap().k0s_role.is_some(), "legacy");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_cluster_record_is_kept_while_a_node_holds_it() {
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "w1", 4, 8000);
+        cm.apply_operation(&set_op(&job_cluster(7, "train", K0sPhase::Provisioning)));
+        cm.apply_operation(&assign_op("w1", Some(7)));
+
+        cm.apply_operation(&WalOperation::K8sJobClusterRemove { job_id: 7 });
+        assert!(cm.k8s_job_cluster(7).is_some());
+
+        cm.apply_operation(&WalOperation::NodeK0sClear {
+            name: "w1".to_string(),
+        });
+        cm.apply_operation(&WalOperation::K8sJobClusterRemove { job_id: 7 });
+        assert!(cm.k8s_job_cluster(7).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn down_job_cluster_keeps_its_lists_and_a_requested_reset() {
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let created = job_cluster(7, "train", K0sPhase::Provisioning);
+        let mut down = job_cluster(7, "train", K0sPhase::Down);
+        down.state.reset_requested = true;
+        cm.apply_operation(&set_op(&created));
+        cm.apply_operation(&set_op(&down));
+
+        let mut later = down.clone();
+        later.state.reset_requested = false;
+        later.state.member_nodes = vec!["other".to_string()];
+        later.state.control_plane_nodes = vec!["other".to_string()];
+        cm.apply_operation(&set_op(&later));
+
+        assert_eq!(cm.k8s_job_cluster(7), Some(down));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_without_job_clusters_restores_empty() {
+        use spur_core::k0s::K0sPhase;
+        // Serialised from a snapshot written before job clusters existed. Never regenerate.
+        const OLD_SNAPSHOT: &str = r#"{"jobs":[],"nodes":[{"name":"n1","hostname":"n1","state":"IDLE","state_reason":null,"reason_uid":null,"reason_time":null,"admin_locked":false,"partitions":["default"],"source":{"type":"NativeHost"},"total_resources":{"cpus":4,"memory_mb":8000,"devices":[],"gpus":[],"generic":{},"generation":0,"fabric_binding_version":0,"block_file_revision":null},"detected_resources":{"cpus":4,"memory_mb":8000,"devices":[],"gpus":[],"generic":{},"generation":0,"fabric_binding_version":0,"block_file_revision":null},"alloc_resources":{"cpus":0,"memory_mb":0,"devices":{},"generation":0,"fabric_binding":null,"gpu_binding":null},"features":[],"labels":{},"arch":"","os":"","cpu_load":0,"free_memory_mb":0,"boot_time":null,"last_busy":null,"agent_start_time":"2026-12-07T20:12:54.106719187Z","last_heartbeat":"2026-12-07T20:12:54.106618580Z","address":"127.0.0.1","port":6818,"wg_pubkey":null,"version":null,"weight":1,"switch_name":null,"k0s_role":null,"k0s_mesh_ip":null,"k0s_pod_cidr":null,"k0s_last_error":null,"reserved_picks":[],"capabilities":[],"agent_instance":null}],"reservations":[],"steps":[],"license_pool":{},"k0s":{"phase":"down","control_plane_node":null,"control_plane_nodes":[],"member_nodes":[],"reset_requested":false}}"#;
+        let old_release = OLD_SNAPSHOT.as_bytes();
+
+        let dir2 = TempDir::new().unwrap();
+        let cm2 = test_cluster(&dir2).await;
+        create_job_cluster(&cm2, &job_cluster(3, "stale", K0sPhase::Ready));
+        wait_for("stale record applied", || cm2.k8s_job_cluster(3).is_some());
+        cm2.restore_from_snapshot(old_release).unwrap();
+
+        assert!(cm2.k8s_job_clusters().is_empty());
+        assert!(cm2.get_node("n1").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_job_clusters_survive_snapshot() {
+        use spur_core::k0s::{K0sPhase, K0sRole};
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "cp", 4, 8000);
+        let cluster = job_cluster(7, "train", K0sPhase::Ready);
+        create_job_cluster(&cm, &cluster);
+        wait_for("record applied", || cm.k8s_job_cluster(7).is_some());
+        cm.apply_operation(&WalOperation::NodeK0sAssign {
+            name: "cp".to_string(),
+            role: K0sRole::Controller,
+            mesh_ip: "10.44.0.1".to_string(),
+            pod_cidr: "10.42.1.0/24".to_string(),
+            cluster_job: Some(7),
+        });
+        create_job_cluster(&cm, &job_cluster(2, "earlier", K0sPhase::Down));
+        wait_for("job clusters applied", || cm.k8s_job_clusters().len() == 2);
+
+        let data = cm.snapshot_state().unwrap();
+        let dir2 = TempDir::new().unwrap();
+        let cm2 = test_cluster(&dir2).await;
+        cm2.restore_from_snapshot(&data).unwrap();
+
+        let ids: Vec<JobId> = cm2.k8s_job_clusters().iter().map(|c| c.job_id).collect();
+        assert_eq!(ids, vec![2, 7]);
+        assert_eq!(cm2.k8s_job_cluster(7), Some(cluster));
+        assert_eq!(cm2.get_node("cp").unwrap().k0s_cluster_job, Some(7));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn node_assigned_to_job_cluster_is_not_a_legacy_member() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sRole;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "legacy", 4, 8000);
+        register_node(&cm, "jobnode", 4, 8000);
+        cm.assign_node_k0s("legacy", K0sRole::Worker, "10.44.0.1", "10.42.1.0/24", None)
+            .unwrap();
+        create_job_cluster(
+            &cm,
+            &job_cluster(7, "train", spur_core::k0s::K0sPhase::Ready),
+        );
+        wait_for("record applied", || cm.k8s_job_cluster(7).is_some());
+        cm.apply_operation(&WalOperation::NodeK0sAssign {
+            name: "jobnode".to_string(),
+            role: K0sRole::Worker,
+            mesh_ip: "10.44.0.2".to_string(),
+            pod_cidr: "10.42.2.0/24".to_string(),
+            cluster_job: Some(7),
+        });
+        wait_for("legacy assigned", || {
+            cm.get_node("legacy").is_some_and(|n| n.k0s_role.is_some())
+        });
+
+        let names = |key| -> Vec<String> {
+            cm.k8s_cluster_nodes(key)
+                .into_iter()
+                .map(|n| n.name)
+                .collect()
+        };
+        assert_eq!(names(ClusterKey::Legacy), vec!["legacy"]);
+        assert_eq!(names(ClusterKey::Job(7)), vec!["jobnode"]);
+        assert!(names(ClusterKey::Job(8)).is_empty());
+        assert!(cm.get_node("jobnode").unwrap().is_k0s_reserved());
+
+        cm.clear_node_k0s("jobnode").unwrap();
+        wait_for("cleared", || {
+            cm.get_node("jobnode").is_some_and(|n| n.k0s_role.is_none())
+        });
+        let cleared = cm.get_node("jobnode").unwrap();
+        assert_eq!(cleared.k0s_cluster_job, None);
+        assert!(names(ClusterKey::Job(7)).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn k8s_cluster_views_lists_legacy_then_job_clusters_by_id() {
+        use crate::cluster_k8s::ClusterKey;
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        create_job_cluster(&cm, &job_cluster(9, "nine", K0sPhase::Ready));
+        create_job_cluster(&cm, &job_cluster(4, "four", K0sPhase::Provisioning));
+        wait_for("both applied", || cm.k8s_job_clusters().len() == 2);
+
+        let views = cm.k8s_cluster_views();
+        let keys: Vec<ClusterKey> = views.iter().map(|v| v.key).collect();
+        assert_eq!(
+            keys,
+            vec![ClusterKey::Legacy, ClusterKey::Job(4), ClusterKey::Job(9)]
+        );
+        assert_eq!(views[0].state, cm.k0s_state());
+        assert_eq!(views[1].state.phase, K0sPhase::Provisioning);
+        assert_eq!(views[2].state.phase, K0sPhase::Ready);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_bootstrap_fallback_skips_a_job_cluster_controller() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "a-legacy", 4, 8000);
+        register_node(&cm, "z-job", 4, 8000);
+        cm.apply_operation(&WalOperation::NodeK0sAssign {
+            name: "z-job".to_string(),
+            role: spur_core::k0s::K0sRole::Controller,
+            mesh_ip: "10.44.0.9".to_string(),
+            pod_cidr: "10.42.9.0/24".to_string(),
+            cluster_job: Some(7),
+        });
+        assert_eq!(cm.k0s_state().control_plane_node, None);
+
+        crate::cluster_k8s::provision_assignments(&cm, &k0s_test_net(), &cm.k8s_cluster_views()[0])
+            .unwrap();
+        wait_for("bootstrap recorded", || {
+            cm.k0s_state().control_plane_node.is_some()
+        });
+
+        assert_eq!(
+            cm.k0s_state().control_plane_node.as_deref(),
+            Some("a-legacy")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provision_reassigns_a_readded_node() {
         // The Ready-phase self-heal: a spurd restart deregisters on SIGTERM (the node is REMOVED),
         // then re-registers as a fresh node with no k0s role. Re-running provisioning (which the
@@ -37318,7 +37880,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("both assigned", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -37340,7 +37902,7 @@ state = "UP"
         });
 
         // The Ready-phase reconcile re-runs provisioning and heals the un-roled node.
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("node-b re-assigned", || {
             cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
         });
@@ -37406,8 +37968,12 @@ state = "UP"
         // Adversarial: CP set is the middle three, bootstrap 006 (whose real addr is .2, not .1).
         record_cp_set(&cm, "n006", &["n006", "n007", "n008"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("all assigned", || {
             reals
                 .iter()
@@ -37443,8 +38009,12 @@ state = "UP"
         }
         record_cp_set(&cm, "n005", &["n005", "n006", "n007"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("all assigned", || {
             reals
                 .iter()
@@ -37473,8 +38043,12 @@ state = "UP"
         register_meshed_node(&cm, "n006", "10.44.0.3"); // in-mesh -> adopted
         record_cp_set(&cm, "n005", &["n005"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("both assigned", || {
             cm.get_node("n005").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("n006").and_then(|n| n.k0s_role).is_some()
@@ -37505,8 +38079,12 @@ state = "UP"
         register_meshed_node(&cm, "n007", "10.44.0.9"); // healthy bystander
         record_cp_set(&cm, "n005", &["n005"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
 
         // The healthy node adopts its real address and provisions despite the conflicting pair.
         wait_for("healthy bystander provisions", || {
@@ -37543,15 +38121,23 @@ state = "UP"
         let cm = test_cluster(&dir).await;
         register_meshed_node(&cm, "n005", "10.44.0.7");
         record_cp_set(&cm, "n005", &["n005"]);
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("incumbent assigned", || {
             cm.get_node("n005").and_then(|n| n.k0s_role).is_some()
         });
 
         register_meshed_node(&cm, "n006", "10.44.0.7"); // collides with the incumbent's owned address
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
 
         // Incumbent untouched; newcomer refused and told who owns the address.
         assert_eq!(
@@ -37578,8 +38164,12 @@ state = "UP"
         register_node(&cm, "node-b", 4, 8000);
         record_cp_set(&cm, "node-a", &["node-a"]);
 
-        crate::cluster_k8s::provision_assignments(&cm, &provision_net_calico(), &cm.k0s_state())
-            .unwrap();
+        crate::cluster_k8s::provision_assignments(
+            &cm,
+            &provision_net_calico(),
+            &cm.k8s_cluster_views()[0],
+        )
+        .unwrap();
         wait_for("assigned", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -37628,7 +38218,14 @@ state = "UP"
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
         let mut tokens = crate::cluster_k8s::StartTracker::default();
-        crate::cluster_k8s::reconcile_phase(&cm, &net, &cm.k0s_state(), &mut tokens, false).await;
+        crate::cluster_k8s::reconcile_phase(
+            &cm,
+            &net,
+            &cm.k8s_cluster_views()[0],
+            &mut tokens,
+            false,
+        )
+        .await;
 
         wait_for("un-roled node assigned by a Ready-phase tick", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
@@ -37671,7 +38268,14 @@ state = "UP"
 
         let net = k0s_test_net();
         let mut tokens = crate::cluster_k8s::StartTracker::default();
-        crate::cluster_k8s::reconcile_phase(&cm, &net, &cm.k0s_state(), &mut tokens, true).await;
+        crate::cluster_k8s::reconcile_phase(
+            &cm,
+            &net,
+            &cm.k8s_cluster_views()[0],
+            &mut tokens,
+            true,
+        )
+        .await;
 
         wait_for("degraded", || cm.k0s_state().phase == K0sPhase::Degraded);
         let node = cm.get_node("node-a").unwrap();
@@ -37701,7 +38305,14 @@ state = "UP"
 
         let net = k0s_test_net();
         let mut tokens = crate::cluster_k8s::StartTracker::default();
-        crate::cluster_k8s::reconcile_phase(&cm, &net, &cm.k0s_state(), &mut tokens, false).await;
+        crate::cluster_k8s::reconcile_phase(
+            &cm,
+            &net,
+            &cm.k8s_cluster_views()[0],
+            &mut tokens,
+            false,
+        )
+        .await;
 
         assert_eq!(cm.k0s_state().phase, K0sPhase::Provisioning);
         assert!(cm.get_node("node-a").unwrap().k0s_last_error.is_none());
@@ -37743,7 +38354,12 @@ state = "UP"
         let mut ready = StartTracker::default();
         ready.join_tokens.insert("node-a".into(), "tok".into());
         ready.push_outcome("node-a", StartOutcome::Failed("boom".into()));
-        ready.absorb_outcomes(&cm, K0sPhase::Ready, now);
+        ready.absorb_outcomes(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            K0sPhase::Ready,
+            now,
+        );
         wait_for("failure recorded", || {
             reason("node-a").as_deref() == Some("start failed: boom")
         });
@@ -37753,7 +38369,12 @@ state = "UP"
         let mut provisioning = StartTracker::default();
         provisioning.push_outcome("node-b", StartOutcome::TimedOut);
         provisioning.push_outcome("node-a", StartOutcome::Started);
-        provisioning.absorb_outcomes(&cm, K0sPhase::Provisioning, now);
+        provisioning.absorb_outcomes(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            K0sPhase::Provisioning,
+            now,
+        );
         wait_for("timeout recorded", || {
             reason("node-b").as_deref() == Some("start timed out")
         });
@@ -37796,7 +38417,12 @@ state = "UP"
         );
         assert!(starts.is_in_flight("node-a"));
         wait_for("start reported back", || starts.has_outcome());
-        starts.absorb_outcomes(&cm, K0sPhase::Ready, std::time::Instant::now());
+        starts.absorb_outcomes(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            K0sPhase::Ready,
+            std::time::Instant::now(),
+        );
         assert!(!starts.is_in_flight("node-a"));
         assert!(starts.has_backoff("node-a"));
         wait_for("reason recorded", || {
@@ -37847,12 +38473,27 @@ state = "UP"
         wait_for("registered", || cm.get_node("node-a").is_some());
         let reason = |cm: &ClusterManager| cm.get_node("node-a").and_then(|n| n.k0s_last_error);
 
-        assert!(set_reason_if_changed(&cm, "node-a", "start failed: boom"));
+        assert!(set_reason_if_changed(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            "node-a",
+            "start failed: boom"
+        ));
         wait_for("reason recorded", || {
             reason(&cm).as_deref() == Some("start failed: boom")
         });
-        assert!(!set_reason_if_changed(&cm, "node-a", "start failed: boom"));
-        assert!(set_reason_if_changed(&cm, "node-a", "start timed out"));
+        assert!(!set_reason_if_changed(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            "node-a",
+            "start failed: boom"
+        ));
+        assert!(set_reason_if_changed(
+            &cm,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            "node-a",
+            "start timed out"
+        ));
         wait_for("reason replaced", || {
             reason(&cm).as_deref() == Some("start timed out")
         });
@@ -37885,7 +38526,19 @@ state = "UP"
             phase: K0sPhase::Down,
             ..Default::default()
         };
-        assert!(!crate::cluster_k8s::reconcile_phase(&cm, &net, &down, &mut tokens, false).await);
+        assert!(
+            !crate::cluster_k8s::reconcile_phase(
+                &cm,
+                &net,
+                &crate::cluster_k8s::ClusterView {
+                    key: crate::cluster_k8s::ClusterKey::Legacy,
+                    state: down,
+                },
+                &mut tokens,
+                false,
+            )
+            .await
+        );
         assert!(
             tokens.join_tokens.is_empty(),
             "Down reconcile must clear cached join tokens so a rebuild mints fresh ones"
@@ -37896,7 +38549,17 @@ state = "UP"
             ..Default::default()
         };
         assert!(
-            !crate::cluster_k8s::reconcile_phase(&cm, &net, &degraded, &mut tokens, false).await
+            !crate::cluster_k8s::reconcile_phase(
+                &cm,
+                &net,
+                &crate::cluster_k8s::ClusterView {
+                    key: crate::cluster_k8s::ClusterKey::Legacy,
+                    state: degraded,
+                },
+                &mut tokens,
+                false,
+            )
+            .await
         );
     }
 
@@ -37907,7 +38570,7 @@ state = "UP"
         let cm = test_cluster(&dir).await;
         register_node(&cm, "node-a", 4, 8000);
         wait_for("registered", || cm.get_node("node-a").is_some());
-        cm.assign_node_k0s("node-a", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24")
+        cm.assign_node_k0s("node-a", K0sRole::Worker, "10.44.0.2", "10.42.2.0/24", None)
             .unwrap();
         // Feed node metrics as a heartbeat would.
         cm.k8s_metrics().set_node_up("test", "node-a", true);
@@ -37940,9 +38603,15 @@ state = "UP"
         };
         assert_eq!(counts(&cm).0, 0, "no roles assigned yet");
 
-        cm.assign_node_k0s("node-a", K0sRole::Controller, "10.44.0.2", "10.42.2.0/24")
-            .unwrap();
-        cm.assign_node_k0s("node-b", K0sRole::Worker, "10.44.0.3", "10.42.3.0/24")
+        cm.assign_node_k0s(
+            "node-a",
+            K0sRole::Controller,
+            "10.44.0.2",
+            "10.42.2.0/24",
+            None,
+        )
+        .unwrap();
+        cm.assign_node_k0s("node-b", K0sRole::Worker, "10.44.0.3", "10.42.3.0/24", None)
             .unwrap();
         let (total, by_role) = counts(&cm);
         assert_eq!(total, 2);
@@ -37950,8 +38619,14 @@ state = "UP"
         assert_eq!(by_role[1], (K0sRole::Worker, 1));
 
         // Re-assigning the same role to the same node must not double-count.
-        cm.assign_node_k0s("node-a", K0sRole::Controller, "10.44.0.2", "10.42.2.0/24")
-            .unwrap();
+        cm.assign_node_k0s(
+            "node-a",
+            K0sRole::Controller,
+            "10.44.0.2",
+            "10.42.2.0/24",
+            None,
+        )
+        .unwrap();
         assert_eq!(
             counts(&cm).0,
             2,
@@ -38056,7 +38731,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("both nodes assigned k0s roles", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -38110,7 +38785,7 @@ state = "UP"
             control_plane_node: Some("node-a".into()),
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("scoped nodes assigned", || {
             cm.get_node("node-a").and_then(|n| n.k0s_role).is_some()
                 && cm.get_node("node-b").and_then(|n| n.k0s_role).is_some()
@@ -38254,7 +38929,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("all four assigned", || {
             ["cp-a", "cp-b", "cp-c", "w-d"]
                 .iter()
@@ -38321,7 +38996,7 @@ state = "UP"
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
         };
-        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k0s_state()).unwrap();
+        crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("all assigned", || {
             ["cp-a", "cp-b", "cp-c"]
                 .iter()
@@ -38621,8 +39296,14 @@ state = "UP"
         let cm = test_cluster(&src).await;
         register_node(&cm, "node-a", 4, 8000);
         wait_for("registered", || cm.get_node("node-a").is_some());
-        cm.assign_node_k0s("node-a", K0sRole::Controller, "10.44.0.2", "10.42.2.0/24")
-            .unwrap();
+        cm.assign_node_k0s(
+            "node-a",
+            K0sRole::Controller,
+            "10.44.0.2",
+            "10.42.2.0/24",
+            None,
+        )
+        .unwrap();
         let data = cm.snapshot_state().unwrap();
 
         let dst = TempDir::new().unwrap();
@@ -46603,6 +47284,7 @@ state = "UP"
             tokens: Vec::new(),
             burst_buffer_total_gb: 0,
             k0s: spur_core::k0s::K0sClusterState::default(),
+            k8s_job_clusters: Vec::new(),
             next_job_id: 0,
             next_step_id: HashMap::new(),
         };

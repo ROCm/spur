@@ -50,6 +50,22 @@ enum ForwardAuth<'a> {
     Preserve,
 }
 
+/// Refuse to put a node of a job's Kubernetes cluster into the legacy cluster, where the legacy
+/// reconcile would assign it a role and a later removal would reset the job's k0s.
+fn refuse_job_cluster_nodes(
+    cluster: &crate::cluster::ClusterManager,
+    nodes: &[String],
+) -> Result<(), Status> {
+    for node in nodes {
+        if let Some(job_id) = crate::cluster_k8s::job_cluster_holding(cluster, node) {
+            return Err(Status::failed_precondition(format!(
+                "node {node} belongs to the Kubernetes cluster of job {job_id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Pick the forwarding auth mode. Split out so the anonymous-vs-identity choice
 /// is unit-testable without the process-wide signing key.
 fn forward_auth_decision(
@@ -4970,7 +4986,9 @@ impl SlurmController for ControllerService {
         self.require_k0s_reconcile("k0s cluster up")?;
         let state = self.cluster.k0s_state();
         let nodes = self.cluster.get_nodes();
-        let assigned = nodes.iter().any(|n| n.k0s_role.is_some());
+        let assigned = nodes
+            .iter()
+            .any(|n| n.k0s_role.is_some() && n.k0s_cluster_job.is_none());
 
         // Teardown clears the recorded scope/CP but roles drain on later reconcile ticks; block a
         // re-up in that window so it can't reuse the emptied scope and silently enroll every node.
@@ -4996,8 +5014,15 @@ impl SlurmController for ControllerService {
             )
             .map_err(Status::invalid_argument)?
         };
+        refuse_job_cluster_nodes(&self.cluster, &member_nodes)?;
         let candidates: Vec<String> = if member_nodes.is_empty() {
-            nodes.iter().map(|n| n.name.clone()).collect()
+            nodes
+                .iter()
+                .filter(|n| {
+                    crate::cluster_k8s::job_cluster_holding(&self.cluster, &n.name).is_none()
+                })
+                .map(|n| n.name.clone())
+                .collect()
         } else {
             member_nodes.clone()
         };
@@ -5014,6 +5039,13 @@ impl SlurmController for ControllerService {
             .control_plane_node
             .clone()
             .or_else(|| state.control_plane_node.clone());
+        let requested_cp: Vec<String> = req
+            .control_plane_nodes
+            .iter()
+            .chain(&req.control_plane_node)
+            .cloned()
+            .collect();
+        refuse_job_cluster_nodes(&self.cluster, &requested_cp)?;
         // A bare re-up of an assigned cluster targets the recorded set, so it stays idempotent
         // regardless of the config default; an explicit list/replica count is resolved and enforced.
         let cp_set = if assigned && !explicit_override {
@@ -5027,6 +5059,7 @@ impl SlurmController for ControllerService {
             )
             .map_err(Status::invalid_argument)?
         };
+        refuse_job_cluster_nodes(&self.cluster, &cp_set)?;
 
         // A control-plane change after roles are assigned would leave an inconsistent topology
         // (provisioning skips assigned nodes); require `spur k8s down --reset` to re-elect.
@@ -5054,7 +5087,10 @@ impl SlurmController for ControllerService {
             return Ok(Response::new(ClusterUpResponse {
                 accepted: true,
                 message: "k0s cluster already up with this control plane and scope".to_string(),
-                nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+                nodes: crate::cluster_k8s::node_statuses(
+                    &self.cluster,
+                    crate::cluster_k8s::ClusterKey::Legacy,
+                ),
             }));
         }
 
@@ -5071,7 +5107,10 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterUpResponse {
             accepted: true,
             message: "k0s cluster provisioning requested".to_string(),
-            nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+            nodes: crate::cluster_k8s::node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            ),
         }))
     }
 
@@ -5140,6 +5179,7 @@ impl SlurmController for ControllerService {
                 "no nodes selected; pass --nodes, --partition, or --selector",
             ));
         }
+        refuse_job_cluster_nodes(&self.cluster, &requested)?;
         // Adding a control-plane node would change the etcd quorum topology — out of scope here.
         let controller_set = state.controllers();
         let controllers: std::collections::HashSet<&String> = controller_set.iter().collect();
@@ -5158,7 +5198,10 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterAddNodesResponse {
             accepted: true,
             message: format!("added {} node(s) to the cluster", requested.len()),
-            nodes: crate::cluster_k8s::node_statuses(&self.cluster),
+            nodes: crate::cluster_k8s::node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            ),
         }))
     }
 
@@ -5208,6 +5251,7 @@ impl SlurmController for ControllerService {
         if requested.is_empty() {
             return Err(Status::invalid_argument("no nodes selected; pass --nodes"));
         }
+        refuse_job_cluster_nodes(&self.cluster, &requested)?;
         // Guard against emptying the member set: an empty member_nodes means "whole inventory", so
         // removing every member would flip the scope and re-enroll the very nodes just removed.
         // Checked before the per-node loop so it fires ahead of the control-plane reject.
@@ -5268,7 +5312,15 @@ impl SlurmController for ControllerService {
                 failures.push(format!("{n}: could not update membership: {e}"));
                 continue;
             }
-            match crate::cluster_k8s::remove_worker(&self.cluster, n, timeout, force).await {
+            match crate::cluster_k8s::remove_worker(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+                n,
+                timeout,
+                force,
+            )
+            .await
+            {
                 Ok(()) => removed.push(n.clone()),
                 Err(e) => {
                     // Removal failed — put it back in scope so the reconcile loop keeps managing it
@@ -5294,7 +5346,11 @@ impl SlurmController for ControllerService {
         Ok(Response::new(ClusterRemoveNodesResponse {
             accepted: failures.is_empty(),
             message,
-            nodes: crate::cluster_k8s::live_node_statuses(&self.cluster).await,
+            nodes: crate::cluster_k8s::live_node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await,
         }))
     }
 
@@ -5315,7 +5371,7 @@ impl SlurmController for ControllerService {
             .cluster
             .get_nodes()
             .iter()
-            .any(|n| n.k0s_role.is_some());
+            .any(|n| n.k0s_role.is_some() && n.k0s_cluster_job.is_none());
         if role_held {
             self.require_k0s_reconcile("k0s cluster down")?;
         }
@@ -5348,7 +5404,11 @@ impl SlurmController for ControllerService {
             control_plane_node: state.control_plane_node.unwrap_or_default(),
             control_plane_nodes,
             member_nodes: state.member_nodes,
-            nodes: crate::cluster_k8s::live_node_statuses(&self.cluster).await,
+            nodes: crate::cluster_k8s::live_node_statuses(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await,
         }))
     }
 
@@ -5397,7 +5457,12 @@ impl SlurmController for ControllerService {
                 ));
             }
             // Cluster-admin kubeconfig (`k0s kubeconfig admin` on the control-plane agent).
-            return match crate::cluster_k8s::fetch_admin_kubeconfig(&self.cluster).await {
+            return match crate::cluster_k8s::fetch_admin_kubeconfig(
+                &self.cluster,
+                crate::cluster_k8s::ClusterKey::Legacy,
+            )
+            .await
+            {
                 Ok(kubeconfig) => Ok(Response::new(ClusterKubeconfigResponse { kubeconfig })),
                 Err(e) => Err(Status::unavailable(format!(
                     "could not fetch admin kubeconfig from the control-plane agent: {e}"
@@ -5427,8 +5492,14 @@ impl SlurmController for ControllerService {
         // Scoped kubeconfig: resolve the target's account -> its namespace + per-user ServiceAccount,
         // then have the control-plane agent mint a bound token there.
         let (namespace, sa) = resolve_user_namespace_sa(self.cluster.association_cache(), &target)?;
-        match crate::cluster_k8s::fetch_user_kubeconfig(&self.cluster, &target, &namespace, &sa)
-            .await
+        match crate::cluster_k8s::fetch_user_kubeconfig(
+            &self.cluster,
+            crate::cluster_k8s::ClusterKey::Legacy,
+            &target,
+            &namespace,
+            &sa,
+        )
+        .await
         {
             Ok(kubeconfig) => Ok(Response::new(ClusterKubeconfigResponse { kubeconfig })),
             Err(e) => Err(Status::unavailable(format!(
@@ -17245,6 +17316,7 @@ mod tests {
                     K0sRole::Controller,
                     &format!("10.44.0.{}", i + 1),
                     "10.42.0.0/24",
+                    None,
                 )
                 .unwrap();
         }
@@ -17774,6 +17846,7 @@ mod tests {
                 spur_core::k0s::K0sRole::Single,
                 "10.44.0.1",
                 "10.42.0.0/24",
+                None,
             )
             .unwrap();
         let err = svc
@@ -17787,6 +17860,210 @@ mod tests {
         assert_eq!(
             svc.cluster.k0s_state().phase,
             spur_core::k0s::K0sPhase::Ready
+        );
+    }
+
+    async fn assign_job_cluster_node(svc: &ControllerService, name: &str) {
+        if svc.cluster.k8s_job_cluster(7).is_none() {
+            list_in_job_cluster(svc, name).await;
+        }
+        <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
+            &svc.cluster,
+            &spur_core::wal::WalOperation::NodeK0sAssign {
+                name: name.to_string(),
+                role: spur_core::k0s::K0sRole::Controller,
+                mesh_ip: "10.44.0.9".to_string(),
+                pod_cidr: "10.42.9.0/24".to_string(),
+                cluster_job: Some(7),
+            },
+        );
+        assert!(svc.cluster.get_node(name).unwrap().k0s_role.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_ignores_job_cluster_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+
+        let resp = svc
+            .cluster_up(Request::new(ClusterUpRequest {
+                caller: "root".into(),
+                nodes: "node-a".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("a job cluster's role is not a legacy teardown in progress")
+            .into_inner();
+        assert!(resp.accepted);
+        assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
+    }
+
+    async fn list_in_job_cluster(svc: &ControllerService, node: &str) {
+        <crate::cluster::ClusterManager as crate::raft::StateMachineApply>::apply_operation(
+            &svc.cluster,
+            &spur_core::wal::WalOperation::K8sJobClusterSet {
+                job_id: 7,
+                name: "job-7".to_string(),
+                phase: spur_core::k0s::K0sPhase::Provisioning,
+                control_plane_nodes: vec![node.to_string()],
+                member_nodes: vec![node.to_string()],
+                reset_requested: false,
+            },
+        );
+        assert!(svc.cluster.k8s_job_cluster(7).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_refuses_a_job_cluster_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        register_plain_node(&svc, "listed-node", 6820).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+        list_in_job_cluster(&svc, "listed-node").await;
+
+        for node in ["job-node", "listed-node"] {
+            let err = svc
+                .cluster_up(Request::new(ClusterUpRequest {
+                    caller: "root".into(),
+                    nodes: format!("node-a,{node}"),
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a job cluster's node cannot join the legacy cluster");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains(node), "{}", err.message());
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert!(svc.cluster.k0s_state().member_nodes.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn whole_inventory_cluster_up_never_picks_a_job_node_as_control_plane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "a-job-node", 6819).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        list_in_job_cluster(&svc, "a-job-node").await;
+
+        svc.cluster_up(Request::new(ClusterUpRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("a bare up proceeds on the nodes no job holds");
+
+        assert_eq!(svc.cluster.k0s_state().controllers(), vec!["node-a"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_up_refuses_a_job_node_named_as_control_plane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        list_in_job_cluster(&svc, "job-node").await;
+
+        let by_list = ClusterUpRequest {
+            caller: "root".into(),
+            control_plane_nodes: vec!["job-node".into()],
+            ..Default::default()
+        };
+        let by_pin = ClusterUpRequest {
+            caller: "root".into(),
+            control_plane_node: Some("job-node".into()),
+            ..Default::default()
+        };
+        for req in [by_list, by_pin] {
+            let err = svc
+                .cluster_up(Request::new(req))
+                .await
+                .expect_err("a job node cannot be a legacy control plane");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert!(svc.cluster.k0s_state().controllers().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_remove_nodes_refuses_a_node_a_job_lists_but_has_not_roled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        scoped_assigned_cluster(&svc).await;
+        list_in_job_cluster(&svc, "node-b").await;
+
+        let err = svc
+            .cluster_remove_nodes(Request::new(ClusterRemoveNodesRequest {
+                nodes: "node-b".into(),
+                caller: "root".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a job-listed node must not be drained and reset as a legacy member");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("job 7"), "{}", err.message());
+        assert!(svc.cluster.k0s_state().is_member("node-b"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_add_nodes_refuses_a_job_cluster_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = k0s_test_service(&dir).await;
+        scoped_assigned_cluster(&svc).await;
+        register_plain_node(&svc, "job-node", 6830).await;
+        register_plain_node(&svc, "listed-node", 6831).await;
+        assign_job_cluster_node(&svc, "job-node").await;
+        list_in_job_cluster(&svc, "listed-node").await;
+
+        for node in ["job-node", "listed-node"] {
+            let err = svc
+                .cluster_add_nodes(Request::new(ClusterAddNodesRequest {
+                    caller: "root".into(),
+                    nodes: node.into(),
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a job cluster's node cannot join the legacy cluster");
+            assert_eq!(err.code(), Code::FailedPrecondition);
+            assert!(err.message().contains(node), "{}", err.message());
+            assert!(err.message().contains("job 7"), "{}", err.message());
+        }
+        assert_eq!(
+            svc.cluster.k0s_state().member_nodes,
+            vec!["node-a", "node-b"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cluster_down_ignores_job_cluster_nodes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        register_plain_node(&svc, "node-a", 6818).await;
+        register_plain_node(&svc, "job-node", 6819).await;
+        svc.cluster
+            .set_k0s_phase(
+                spur_core::k0s::K0sPhase::Provisioning,
+                Some("node-a".into()),
+                vec!["node-a".into()],
+                vec!["node-a".into()],
+                false,
+            )
+            .unwrap();
+        assign_job_cluster_node(&svc, "job-node").await;
+
+        svc.cluster_down(Request::new(ClusterDownRequest {
+            caller: "root".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("no legacy node holds a role, so recording Down is the whole teardown");
+        assert_eq!(
+            svc.cluster.k0s_state().phase,
+            spur_core::k0s::K0sPhase::Down
         );
     }
 
@@ -17951,6 +18228,7 @@ mod tests {
                 spur_core::k0s::K0sRole::Single,
                 "10.44.0.1",
                 "10.42.0.0/24",
+                None,
             )
             .unwrap();
     }

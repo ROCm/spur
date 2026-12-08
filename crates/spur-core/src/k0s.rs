@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::job::JobId;
+
 /// k0s release SPUR installs/runs by default — pinned to a known-good version and bumped with each
 /// spur release. Override per node via `[cluster] k0s_version` (accepts a tag or "latest").
 pub const K0S_PINNED_VERSION: &str = "v1.36.2+k0s.0";
@@ -371,7 +373,7 @@ pub enum K0sPhase {
 }
 
 /// Cluster-wide k0s state held in the replicated raft state machine.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct K0sClusterState {
     #[serde(default)]
     pub phase: K0sPhase,
@@ -410,4 +412,12 @@ impl K0sClusterState {
     pub fn is_member(&self, name: &str) -> bool {
         self.member_nodes.is_empty() || self.member_nodes.iter().any(|n| n == name)
     }
+}
+
+/// The Kubernetes cluster that belongs to a cluster job, keyed by that job's id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct K8sJobCluster {
+    pub job_id: JobId,
+    pub name: String,
+    pub state: K0sClusterState,
 }
