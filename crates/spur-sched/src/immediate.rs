@@ -9,6 +9,7 @@ use spur_core::job::{Job, JobSpec};
 use spur_core::node::{Node, NodeSource};
 use spur_core::resource::{ResourceAllocations, ResourceSet};
 use spur_core::script_placement::ResolvedPlacement;
+use spur_core::topology::wants_locality;
 
 use crate::node_match::NodePlacement;
 
@@ -487,8 +488,8 @@ impl PlacementRequest {
             }
         }
         if let Some(topology) = state
-            .topology
-            .filter(|_| matches!(job.spec.topology.as_deref(), Some("tree" | "block")))
+            .locality_for(None)
+            .filter(|_| wants_locality(job.spec.topology.as_deref()))
         {
             for (name, switch) in &topology.switches {
                 budget.spend(64)?;
@@ -589,8 +590,8 @@ impl PlacementRequest {
             .checked_add(seed_work)?
             .checked_add(device_work)?
             .checked_add(
-                if state.topology.is_some()
-                    && matches!(job.spec.topology.as_deref(), Some("tree" | "block"))
+                if state.locality_for(None).is_some()
+                    && wants_locality(job.spec.topology.as_deref())
                 {
                     n.checked_mul(64 * 64)?
                 } else {

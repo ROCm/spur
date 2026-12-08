@@ -205,7 +205,7 @@ impl Snapshot {
             partition_node_usage: &self.usage,
             partitions: state.partitions,
             reservations: state.reservations,
-            topology: state.topology,
+            topologies: state.topologies,
             fabric: state.fabric,
             busy_until: state.busy_until,
             preemption_handoffs: state.preemption_handoffs,

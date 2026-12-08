@@ -1351,7 +1351,9 @@ Spur restricts a job to its allocated GPUs in two layers:
 - **Access.** With ``[cgroup] constrain_devices`` (on by default) the job's cgroup
   carries a default-deny BPF device filter, so opening the device node of a GPU the
   job was not allocated fails with ``EPERM`` in the kernel, whatever the
-  environment says.
+  environment says. On a node with AI NICs the same filter limits RDMA devices
+  to the job's own NICs (``constrain_rdma_devices``, see
+  :doc:`/admin-guide/ai-nics`).
 
 Behind the filter the GPU runtimes can open only the job's GPUs, and ROCr numbers
 them from ``0``. So in the batch job, its ``srun`` steps, its interactive sessions
