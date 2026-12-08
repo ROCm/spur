@@ -218,29 +218,32 @@ fn hip_relative_indices(visible: &str) -> String {
         .join(",")
 }
 
-/// Renumber GPU selectors to their position in `SPUR_JOB_GPUS`.
+/// Renumber GPU selectors to the index the runtimes give each GPU in a fence.
 ///
 /// For a launch fenced to its own GPUs by a device filter: the runtimes there can
-/// open no other GPU, so they enumerate its GPUs from 0 and a node-wide id would
-/// name a device they cannot see. `SPUR_JOB_GPUS` itself keeps the node's ids,
+/// open no other GPU, so they number its GPUs from 0 and a node-wide id would
+/// name a device they cannot see. `fenced_gpus` holds the launch's GPU ids in
+/// the order the runtimes number them, which for ROCr is the KFD topology order,
+/// not always the order of the ids. `SPUR_JOB_GPUS` itself keeps the node's ids,
 /// as Slurm's `SLURM_JOB_GPUS` does, so tools can still tell which GPUs these
-/// are; `SPUR_LOCAL_GPUS` carries the local numbering for the per-task split.
-/// An id outside `SPUR_JOB_GPUS` is left as is.
-pub fn localize_gpu_selectors(env: &mut HashMap<String, String>) {
-    let Some(ids) = env.get("SPUR_JOB_GPUS").cloned() else {
-        return;
-    };
-    let count = ids.split(',').filter(|id| !id.is_empty()).count();
-    if count > 0 {
-        let local: Vec<String> = (0..count).map(|i| i.to_string()).collect();
-        env.insert("SPUR_LOCAL_GPUS".into(), local.join(","));
-    }
-    let rank: HashMap<&str, String> = ids
-        .split(',')
-        .filter(|id| !id.is_empty())
+/// are; `SPUR_LOCAL_GPUS` holds the local index of each of them, in the same
+/// order, for the per-task split. An id outside the fence is left as is.
+pub fn localize_gpu_selectors(env: &mut HashMap<String, String>, fenced_gpus: &[u32]) {
+    let rank: HashMap<String, String> = fenced_gpus
+        .iter()
         .enumerate()
-        .map(|(i, id)| (id, i.to_string()))
+        .map(|(i, id)| (id.to_string(), i.to_string()))
         .collect();
+    let localize = |ids: &str| {
+        ids.split(',')
+            .map(|id| rank.get(id).map_or(id, String::as_str))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    if let Some(ids) = env.get("SPUR_JOB_GPUS").filter(|ids| !ids.is_empty()) {
+        let local = localize(ids);
+        env.insert("SPUR_LOCAL_GPUS".into(), local);
+    }
     for var in [
         "ROCR_VISIBLE_DEVICES",
         "CUDA_VISIBLE_DEVICES",
@@ -248,11 +251,7 @@ pub fn localize_gpu_selectors(env: &mut HashMap<String, String>) {
         "ZE_AFFINITY_MASK",
     ] {
         if let Some(value) = env.get_mut(var) {
-            *value = value
-                .split(',')
-                .map(|id| rank.get(id).map_or(id, String::as_str))
-                .collect::<Vec<_>>()
-                .join(",");
+            *value = localize(value);
         }
     }
 }
@@ -1361,7 +1360,7 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        localize_gpu_selectors(&mut env);
+        localize_gpu_selectors(&mut env, &[5, 2]);
         assert_eq!(env["SPUR_JOB_GPUS"], "5,2", "the node's ids stay visible");
         assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
         assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
@@ -1377,12 +1376,27 @@ mod tests {
         );
     }
 
+    /// ROCr numbers the GPUs it can open in KFD topology order, which on some
+    /// nodes puts GPU 2 before GPU 1.
+    #[test]
+    fn localize_gpu_selectors_follows_the_runtime_order_not_the_ids() {
+        let mut env: HashMap<String, String> =
+            [("SPUR_JOB_GPUS", "1,2"), ("ROCR_VISIBLE_DEVICES", "1,2")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        localize_gpu_selectors(&mut env, &[2, 1]);
+        assert_eq!(env["SPUR_JOB_GPUS"], "1,2");
+        assert_eq!(env["SPUR_LOCAL_GPUS"], "1,0");
+        assert_eq!(env["ROCR_VISIBLE_DEVICES"], "1,0");
+    }
+
     #[test]
     fn localize_gpu_selectors_keeps_deny_tokens_and_foreign_ids() {
         let mut env = HashMap::new();
         gpu_deny_visibility(&mut env);
         let denied = env.clone();
-        localize_gpu_selectors(&mut env);
+        localize_gpu_selectors(&mut env, &[]);
         assert_eq!(
             env, denied,
             "an empty grant leaves every deny token in place"
@@ -1393,7 +1407,7 @@ mod tests {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-        localize_gpu_selectors(&mut env);
+        localize_gpu_selectors(&mut env, &[3]);
         assert_eq!(
             env["ROCR_VISIBLE_DEVICES"], "7",
             "an id outside the grant is not invented"
@@ -1470,12 +1484,12 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    fn fenced_env(selectors: &[(&str, &str)]) -> HashMap<String, String> {
+    fn fenced_env(selectors: &[(&str, &str)], fenced_gpus: &[u32]) -> HashMap<String, String> {
         let mut env: HashMap<String, String> = selectors
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        localize_gpu_selectors(&mut env);
+        localize_gpu_selectors(&mut env, fenced_gpus);
         env
     }
 
@@ -1486,15 +1500,29 @@ mod tests {
     #[test]
     fn per_task_gpu_visibility_slices_a_fenced_steps_local_gpus() {
         // A step fenced to node GPUs 5 and 2: its runtimes see them as 0 and 1.
-        let env = fenced_env(&[("SPUR_JOB_GPUS", "5,2"), ("ROCR_VISIBLE_DEVICES", "5,2")]);
+        let env = fenced_env(
+            &[("SPUR_JOB_GPUS", "5,2"), ("ROCR_VISIBLE_DEVICES", "5,2")],
+            &[5, 2],
+        );
         assert_eq!(task_gpu_visibility(&as_pairs(&env), 0, 2), "0|0");
         assert_eq!(task_gpu_visibility(&as_pairs(&env), 1, 2), "1|1");
     }
 
     #[test]
+    fn per_task_gpu_visibility_gives_each_task_its_own_gpu_in_runtime_order() {
+        // GPU 2 comes first in the runtime's order, so it is local index 0.
+        let env = fenced_env(
+            &[("SPUR_JOB_GPUS", "1,2"), ("ROCR_VISIBLE_DEVICES", "1,2")],
+            &[2, 1],
+        );
+        assert_eq!(task_gpu_visibility(&as_pairs(&env), 0, 2), "1|1");
+        assert_eq!(task_gpu_visibility(&as_pairs(&env), 1, 2), "0|0");
+    }
+
+    #[test]
     fn per_task_gpu_visibility_slices_a_fence_without_selectors() {
         // `no_gpu_env` GRES (or Intel) sets no selector of Spur's own.
-        let env = fenced_env(&[("SPUR_JOB_GPUS", "5,2")]);
+        let env = fenced_env(&[("SPUR_JOB_GPUS", "5,2")], &[5, 2]);
         assert_eq!(task_gpu_visibility(&as_pairs(&env), 1, 2), "1|1");
     }
 

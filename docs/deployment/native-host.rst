@@ -1205,7 +1205,7 @@ Operational notes
   across all agents when not passing explicit values.
 - Multi-rank ``--mpi=pmix`` steps use the same per-rank fork + ``setup_fork``
   path as batch jobs. Spur CPU bind (``--cpu-bind``) and per-rank GPU
-  partitioning (of ``SPUR_LOCAL_GPUS`` in a step with GPUs of its own, else
+  partitioning (of ``SPUR_LOCAL_GPUS`` behind a device filter, else
   ``SPUR_JOB_GPUS``) apply through the fork wrapper.
 - Batch stdout (``spur-<jobid>.out``) is often written on an **allocated agent**,
   not the submission host, when those filesystems are not shared.
@@ -1328,16 +1328,21 @@ Each node that runs the script in a multi-node job receives:
      - ``128``
      - CPUs allocated on this node
 
+.. _gpu-isolation:
+
 GPU Isolation
 -------------
 
 Spur restricts a job to its allocated GPUs in two layers:
 
-- **Visibility.** The allocated device ordinals are exported into the standard GPU
-  runtime variables — ``ROCR_VISIBLE_DEVICES``, ``CUDA_VISIBLE_DEVICES``, and
-  ``GPU_DEVICE_ORDINAL``, plus ``HIP_VISIBLE_DEVICES`` counting from zero because
-  ROCr renumbers what it leaves visible. This layer is advisory: a job that
-  overwrites them sees
+- **Visibility.** The allocated GPUs are exported in ``SPUR_JOB_GPUS`` and in one
+  runtime variable: ``ROCR_VISIBLE_DEVICES`` for an AMD GPU (``CUDA_VISIBLE_DEVICES``
+  for NVIDIA, ``ZE_AFFINITY_MASK`` for Intel), or, for a GRES entry, the variables
+  that its env ``flags`` name. ``CUDA_VISIBLE_DEVICES`` and ``GPU_DEVICE_ORDINAL``
+  on an AMD GPU, and ``HIP_VISIBLE_DEVICES`` (counting from zero, because ROCr
+  renumbers what it leaves visible), come only from ``--gpu-bind`` and from the
+  per-task split of a launch with several tasks on the node. This layer is
+  advisory: a job that overwrites them sees
   every GPU on the node again. A root ``spurd`` additionally runs the batch payload
   in a mount namespace where ``/dev/dri`` is replaced by a tmpfs carrying only the
   job's own render nodes, so a job allocated no GPUs finds that directory empty.
@@ -1347,6 +1352,18 @@ Spur restricts a job to its allocated GPUs in two layers:
   carries a default-deny BPF device filter, so opening the device node of a GPU the
   job was not allocated fails with ``EPERM`` in the kernel, whatever the
   environment says.
+
+Behind the filter the GPU runtimes can open only the job's GPUs, and ROCr numbers
+them from ``0``. So in the batch job, its ``srun`` steps, its interactive sessions
+and its containers, ``spurd`` gives ``ROCR_VISIBLE_DEVICES``,
+``CUDA_VISIBLE_DEVICES``, ``GPU_DEVICE_ORDINAL`` and ``ZE_AFFINITY_MASK`` those
+local numbers, and sets ``SPUR_LOCAL_GPUS`` to the local number of each GPU in
+``SPUR_JOB_GPUS``, which keeps the node-wide ids. Slurm does the same when
+``task/cgroup`` has ``ConstrainDevices`` on. ROCr numbers the GPUs in the order of
+their KFD topology nodes, which is not always the order of the ids: a job on GPUs 1
+and 2 can get ``ROCR_VISIBLE_DEVICES=1,0``. A ``--gpu-bind=map_gpu`` id that is not
+one of the job's GPUs stays as given. A job without the filter keeps the node-wide
+ids.
 
 The filter is attached to the job's cgroup, so it covers every process the agent
 starts for the job: the batch payload, ``srun`` steps, ``spur exec``, and

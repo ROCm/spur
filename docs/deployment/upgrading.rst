@@ -705,6 +705,29 @@ root and not writable by group or others; ``spurd`` logs a warning at startup wh
 not. If ``spurctld`` runs as an unprivileged user on the same node and shares that
 directory, move its state out first; see :ref:`spool root ownership <spool-root-ownership>`.
 
+GPU numbers behind the device filter
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When ``[cgroup] constrain_devices`` fences a job with its device filter, which a
+root ``spurd`` does by default, the GPU runtimes in the job can open only its own
+GPUs and number them from zero. ``ROCR_VISIBLE_DEVICES``, ``CUDA_VISIBLE_DEVICES``,
+``GPU_DEVICE_ORDINAL`` and ``ZE_AFFINITY_MASK`` in the batch job, its ``srun``
+steps, its interactive sessions and its containers now hold these local numbers,
+and ``SPUR_LOCAL_GPUS`` holds the local number of each GPU in ``SPUR_JOB_GPUS``.
+Before, only a step with GPUs of its own got local numbers, so a job whose GPUs
+did not start at ordinal 0 saw only some of its GPUs, or none.
+
+The local numbers follow the order of the GPUs' KFD topology nodes, which is the
+order in which ROCr numbers them. This also changes a step with GPUs of its own,
+which was numbered in the order of ``SPUR_JOB_GPUS``. On a node where the two
+orders differ, a step on GPUs 1 and 2 now gets ``ROCR_VISIBLE_DEVICES=1,0``
+instead of ``0,1``, and each task runs on the GPU that ``SPUR_JOB_GPUS`` names for
+it.
+
+A script that reads these variables to learn which GPUs it holds should read
+``SPUR_JOB_GPUS``, which keeps the node-wide ordinals. A job without the filter,
+such as one under an unprivileged ``spurd``, keeps the node-wide ordinals.
+
 Reserved step IDs aligned to Slurm
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

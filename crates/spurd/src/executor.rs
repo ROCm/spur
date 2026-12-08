@@ -694,6 +694,27 @@ fn prolog_context(cfg: &JobLaunchConfig) -> spur_core::hooks::HookContext {
     }
 }
 
+/// Merge the host plan's env. Behind a device filter the GPU runtimes can open
+/// only the launch's own GPUs and number them from 0, so the selectors follow.
+/// A step with GPUs of its own runs under its own filter or not at all; any
+/// other launch, a container included, is fenced by its job's filter.
+/// Only the plan's values hold node-wide ids: an inherited selector is the
+/// user's, or the fenced batch job's and so already local.
+fn apply_host_device_env(
+    env: &mut HashMap<String, String>,
+    cfg: &JobLaunchConfig,
+    job_has_device_filter: bool,
+) {
+    let Some(plan) = &cfg.host_device_plan else {
+        return;
+    };
+    let mut plan_env = plan.env.clone();
+    if cfg.step_limits.gpus.is_some() || job_has_device_filter {
+        spur_core::task_launch::localize_gpu_selectors(&mut plan_env, &plan.gpu_ids);
+    }
+    env.extend(plan_env);
+}
+
 /// A typed step runs under its own CPUs, not the whole job's; untyped steps
 /// and the batch step keep the job's count.
 fn thread_count(cpus: u32, step_limits: &StepLimits) -> u32 {
@@ -833,11 +854,8 @@ async fn spawn_job_process(
     }
 
     // GPU isolation via registry-based device injection plan.
-    if let Some(ref plan) = cfg.host_device_plan {
-        for (key, value) in &plan.env {
-            env.insert(key.clone(), value.clone());
-        }
-    }
+    let job_cgroup = expected_cgroup_path(job_id, run_attempt);
+    apply_host_device_env(&mut env, cfg, device_cgroup::has_device_filter(&job_cgroup));
 
     // Environment-based CPU/thread limiting — works even without cgroups.
     // Well-behaved applications (OpenMP, MKL, PyTorch, etc.) read these.
@@ -5153,6 +5171,127 @@ mod tests {
             io_mode: LaunchIo::File,
             pmix_multi_task: false,
         }
+    }
+
+    fn gpu_env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// A launch whose plan holds `gpus`, in the order the runtimes number them.
+    fn gpu_plan_cfg(gpus: &[u32], plan_env: &[(&str, &str)]) -> JobLaunchConfig {
+        JobLaunchConfig {
+            host_device_plan: Some(spur_devices::inject::HostInjectionPlan {
+                env: gpu_env(plan_env),
+                gpu_ids: gpus.to_vec(),
+                ..Default::default()
+            }),
+            ..launch_cfg_for_paths(1, "n", "u", "node")
+        }
+    }
+
+    fn host_device_env(
+        cfg: &JobLaunchConfig,
+        job_has_device_filter: bool,
+    ) -> HashMap<String, String> {
+        let mut env = cfg.environment.clone();
+        apply_host_device_env(&mut env, cfg, job_has_device_filter);
+        env
+    }
+
+    /// The filter alone hides the other GPUs from ROCr, with or without the
+    /// /dev/dri tmpfs: a PMIx wrapper and a container get no tmpfs.
+    #[test]
+    fn a_job_behind_its_device_filter_numbers_its_gpus_from_zero() {
+        let batch = gpu_plan_cfg(
+            &[2, 3],
+            &[("SPUR_JOB_GPUS", "2,3"), ("ROCR_VISIBLE_DEVICES", "2,3")],
+        );
+        let pmix = JobLaunchConfig {
+            pmix_multi_task: true,
+            ..gpu_plan_cfg(
+                &[2, 3],
+                &[("SPUR_JOB_GPUS", "2,3"), ("ROCR_VISIBLE_DEVICES", "2,3")],
+            )
+        };
+        let container_config: crate::container::ContainerConfig = serde_json::from_value(
+            serde_json::json!({"image": "t.sqsh", "uid": 1000, "gid": 1000,
+                               "username": "u", "home_dir": "/home/u"}),
+        )
+        .unwrap();
+        let container = JobLaunchConfig {
+            container: Some(ContainerLaunchConfig {
+                config: container_config,
+                rootfs: PathBuf::from("/tmp/rootfs"),
+            }),
+            ..gpu_plan_cfg(
+                &[2, 3],
+                &[("SPUR_JOB_GPUS", "2,3"), ("ROCR_VISIBLE_DEVICES", "2,3")],
+            )
+        };
+        for cfg in [&batch, &pmix, &container] {
+            let env = host_device_env(cfg, true);
+            assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
+            assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
+            assert_eq!(env["SPUR_JOB_GPUS"], "2,3", "the node's ids stay visible");
+        }
+
+        let unfenced = host_device_env(&batch, false);
+        assert_eq!(unfenced["ROCR_VISIBLE_DEVICES"], "2,3");
+        assert!(!unfenced.contains_key("SPUR_LOCAL_GPUS"));
+    }
+
+    /// The agent hands a step's node-wide ids over as they are, so they are
+    /// renumbered here once: GPUs 1 and 3 must not come out as `0,0`.
+    #[test]
+    fn a_step_with_its_own_gpus_is_renumbered_once() {
+        let step = JobLaunchConfig {
+            step_id: 0,
+            step_limits: StepLimits {
+                gpus: Some(vec![1, 3]),
+                ..Default::default()
+            },
+            ..gpu_plan_cfg(
+                &[1, 3],
+                &[("SPUR_JOB_GPUS", "1,3"), ("ROCR_VISIBLE_DEVICES", "1,3")],
+            )
+        };
+        let env = host_device_env(&step, false);
+        assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
+        assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
+    }
+
+    /// With `no_gpu_env` the plan sets no selector, so a step inside a fenced
+    /// batch job keeps the batch job's selector, which is already local.
+    #[test]
+    fn an_inherited_selector_is_not_renumbered_again() {
+        let step = JobLaunchConfig {
+            step_id: 0,
+            step_limits: StepLimits {
+                gpus: Some(vec![1, 3]),
+                ..Default::default()
+            },
+            environment: gpu_env(&[("ROCR_VISIBLE_DEVICES", "0,1")]),
+            ..gpu_plan_cfg(&[1, 3], &[("SPUR_JOB_GPUS", "1,3")])
+        };
+        let env = host_device_env(&step, true);
+        assert_eq!(env["ROCR_VISIBLE_DEVICES"], "0,1");
+        assert_eq!(env["SPUR_LOCAL_GPUS"], "0,1");
+    }
+
+    /// ROCr numbers the GPUs in KFD topology order; on some nodes GPU 2 comes
+    /// before GPU 1, so a job on GPUs 1 and 2 sees GPU 1 as index 1.
+    #[test]
+    fn gpu_numbers_follow_the_plans_runtime_order() {
+        let cfg = gpu_plan_cfg(
+            &[2, 1],
+            &[("SPUR_JOB_GPUS", "1,2"), ("ROCR_VISIBLE_DEVICES", "1,2")],
+        );
+        let env = host_device_env(&cfg, true);
+        assert_eq!(env["ROCR_VISIBLE_DEVICES"], "1,0");
+        assert_eq!(env["SPUR_LOCAL_GPUS"], "1,0");
     }
 
     #[test]
