@@ -931,7 +931,7 @@ pub(crate) struct PassView {
     busy_until: HashMap<String, DateTime<Utc>>,
     partition_node_usage: PartitionNodeUsage,
     pub(crate) fabric: spur_sched::traits::FabricSchedulingContext,
-    topology: Option<spur_core::topology::TopologyTree>,
+    topologies: spur_core::topology::TopologySet,
     script_placement_default: spur_core::script_placement::ScriptPlacement,
 }
 
@@ -944,10 +944,11 @@ impl PassView {
         let reservations = cluster.get_reservations();
         let handoffs = cluster.preemption_handoffs(in_quota, &nodes, &reservations);
         let view = cluster.fabric_view(Utc::now());
-        let topology = config
+        let topologies = config
             .topology
             .as_ref()
-            .and_then(|config| config.build(&cluster.get_nodes(), &view));
+            .map(|config| config.build_set(&cluster.get_nodes(), &view))
+            .unwrap_or_default();
         Self {
             nodes,
             partitions: cluster.get_partitions(),
@@ -956,7 +957,7 @@ impl PassView {
             busy_until: running_jobs_busy_until(cluster),
             partition_node_usage: running_partition_usage(cluster),
             fabric: spur_sched::traits::FabricSchedulingContext { view },
-            topology,
+            topologies,
             script_placement_default: config.controller.script_placement,
         }
     }
@@ -967,7 +968,7 @@ impl PassView {
             nodes: &self.nodes,
             partitions: &self.partitions,
             reservations: &self.reservations,
-            topology: self.topology.as_ref(),
+            topologies: &self.topologies,
             busy_until: &self.busy_until,
             preemption_handoffs: &self.handoffs,
             partition_node_usage: &self.partition_node_usage,
@@ -1627,7 +1628,7 @@ pub(crate) async fn try_preempt_beside(
         nodes: cluster_nodes,
         partitions,
         reservations: &reservations,
-        topology: None,
+        topologies: &spur_core::topology::TopologySet::default(),
         fabric: None,
         busy_until: &HashMap::new(),
         preemption_handoffs: &handoffs,
@@ -1660,7 +1661,7 @@ pub(crate) async fn reclaim_for(
         nodes: &nodes,
         partitions: &partitions,
         reservations: &reservations,
-        topology: None,
+        topologies: &spur_core::topology::TopologySet::default(),
         fabric: None,
         busy_until: &HashMap::new(),
         preemption_handoffs: &HashMap::new(),
@@ -6786,7 +6787,7 @@ pub(crate) mod tests {
                 nodes: &nodes,
                 partitions: &[],
                 reservations: &[],
-                topology: None,
+                topologies: &spur_core::topology::TopologySet::default(),
                 busy_until: &HashMap::new(),
                 preemption_handoffs: handoffs,
                 partition_node_usage: &Default::default(),
@@ -6822,7 +6823,7 @@ pub(crate) mod tests {
                 nodes: &nodes,
                 partitions: &[],
                 reservations,
-                topology: None,
+                topologies: &spur_core::topology::TopologySet::default(),
                 busy_until: &HashMap::new(),
                 preemption_handoffs: &HashMap::new(),
                 partition_node_usage: &Default::default(),
@@ -12987,7 +12988,7 @@ pub(crate) mod tests {
                     nodes: &nodes,
                     partitions: &partitions,
                     reservations: &reservations,
-                    topology: None,
+                    topologies: &spur_core::topology::TopologySet::default(),
                     fabric: None,
                     busy_until: &busy_until,
                     preemption_handoffs: &HashMap::new(),
@@ -13327,7 +13328,7 @@ pub(crate) mod tests {
                     nodes: &nodes,
                     partitions: &partitions,
                     reservations: &reservations,
-                    topology: None,
+                    topologies: &spur_core::topology::TopologySet::default(),
                     fabric: None,
                     busy_until: &busy_until,
                     preemption_handoffs: &HashMap::new(),

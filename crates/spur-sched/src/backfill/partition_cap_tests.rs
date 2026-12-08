@@ -152,7 +152,7 @@ impl Fixture {
             nodes: &self.nodes,
             partitions: &self.partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             fabric: None,
             busy_until: &self.busy_until,
             preemption_handoffs: &Default::default(),
