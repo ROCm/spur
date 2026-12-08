@@ -142,7 +142,8 @@ def _probe(cluster, name: str, gres: str | None, with_step: bool = False) -> dic
 def _assert_holds(seen: dict, prefix: str, gpu: int, nic: int) -> None:
     gpu_path, _ = GPUS[gpu]
     nic_path, rdma, bdf = NICS[nic]
-    assert seen[f"{prefix}ROCR_VISIBLE_DEVICES"] == str(gpu), seen
+    # Behind its device filter a job sees only its own GPU, which ROCr numbers 0.
+    assert seen[f"{prefix}ROCR_VISIBLE_DEVICES"] == "0", seen
     assert seen[f"{prefix}SPUR_JOB_GPUS"] == str(gpu), seen
     assert seen[f"{prefix}SPUR_JOB_NICS"] == str(nic), seen
     assert seen[f"{prefix}NCCL_IB_HCA"] == f"={rdma}", seen
