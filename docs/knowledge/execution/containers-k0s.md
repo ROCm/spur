@@ -318,6 +318,13 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the unit, or has started it and the stop that follows stops it. Keep any new
   start step that runs after `admit_start` out of the fence, and keep the fence
   out of the download and `k0s reset`.
+- One teardown runs per node (`K0sAgent.teardown`, held by `stop_job_with` across the unit stop,
+  `k0s reset`, slice kill, cleanup and the owner release). A stop records its job under the fence
+  first, then waits for the lock (bounded by the caller's RPC deadline) and reads the owner only
+  after it, so a second stop for the same job, as after a controller failover, never runs a second
+  reset and never reports success before the first finished. A start (`admit_start`,
+  `commit_start`, the legacy start) while it is held fails retryably (`TeardownInProgress`,
+  `Unavailable`). The lock is released on drop, so a dead teardown task cannot block stops.
 - A job cluster's start runs detached from `admit_start` on (`run_detached`): the controller's
   connection going away must not cut it between the unit start and recording the tracked
   component. At most one detached start is in flight: a repeated start for the same job waits on

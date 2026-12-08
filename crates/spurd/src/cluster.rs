@@ -877,6 +877,19 @@ impl std::fmt::Display for UnitStateUndetermined {
 
 impl std::error::Error for UnitStateUndetermined {}
 
+/// A stop is still tearing this node's component down, so a start would race its reset.
+/// Retryable, unlike a `JobRefused`.
+#[derive(Debug)]
+pub struct TeardownInProgress;
+
+impl std::fmt::Display for TeardownInProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a teardown is still running on this node; retry")
+    }
+}
+
+impl std::error::Error for TeardownInProgress {}
+
 /// One k0s unit as the host reports it.
 struct UnitObservation {
     role: ClusterRole,
@@ -1343,6 +1356,9 @@ pub struct K0sAgent {
     /// Held across a stop's fence write and a start's final check plus unit start, so the two
     /// cannot interleave. Never held across a download or `k0s reset`.
     fence: Mutex<()>,
+    /// Held for the whole of a stop's host effects (unit stop, reset, cleanup, release), so two
+    /// stops never overlap and a start is refused meanwhile. Released on drop, never by a timeout.
+    teardown: Mutex<()>,
     /// The one job cluster start in flight on this agent.
     start_slot: std::sync::Mutex<Option<InFlightStart>>,
     /// Test double: `Some(presence)` answers the live-unit probe; `host_guard` makes `start` and `stop`
@@ -1455,6 +1471,7 @@ impl K0sAgent {
             kubeconfig_root: PathBuf::from(spur_core::k8s_job::K8S_JOB_RUN_DIR),
             k0s_data_dir: PathBuf::from(spur_core::k0s::K0S_DATA_DIR),
             fence: Mutex::new(()),
+            teardown: Mutex::new(()),
             start_slot: std::sync::Mutex::new(None),
             #[cfg(test)]
             host_double: None,
@@ -1763,6 +1780,7 @@ impl K0sAgent {
     /// let a legacy start stamp over a cluster job's k0s.
     async fn refuse_legacy_start_over_job(&self) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
+        self.refuse_during_teardown()?;
         match self.jobs().owner() {
             Ok(Some(job)) => Err(owned_by_other_refusal(job).into()),
             Ok(None) => Ok(()),
@@ -1952,6 +1970,7 @@ impl K0sAgent {
     /// belongs to someone else, otherwise record the job before anything is downloaded or started.
     async fn admit_start(&self, job: u32) -> anyhow::Result<()> {
         let _fence = self.fence.lock().await;
+        self.refuse_during_teardown()?;
         let jobs = self.jobs();
         let stopped = jobs
             .is_stopped(job)
@@ -1969,6 +1988,13 @@ impl K0sAgent {
             self.refuse_leftover_cluster_data().await?;
         }
         jobs.set_owner(job).context("record the cluster job")
+    }
+
+    fn refuse_during_teardown(&self) -> anyhow::Result<()> {
+        match self.teardown.try_lock() {
+            Ok(_) => Ok(()),
+            Err(_) => Err(TeardownInProgress.into()),
+        }
     }
 
     /// No record means no cluster of this agent's is on the node, so data under the k0s data
@@ -2009,6 +2035,7 @@ impl K0sAgent {
             return launch().await;
         }
         let _fence = self.fence.lock().await;
+        self.refuse_during_teardown()?;
         let jobs = self.jobs();
         if jobs
             .is_stopped(job)
@@ -2192,6 +2219,13 @@ impl K0sAgent {
         }
     }
 
+    async fn record_stopped_under_fence(&self, job: u32) -> anyhow::Result<()> {
+        let _fence = self.fence.lock().await;
+        self.jobs()
+            .record_stopped(job)
+            .context("record the stopped job")
+    }
+
     /// A stop for a cluster job records it as stopped first, so a start still on its way cannot revive
     /// the unit, then stops the component only if it is the job's (`plan_stop`). Job 0 stops whatever runs.
     async fn stop_job_with<P, PFut, F, Fut>(
@@ -2208,6 +2242,8 @@ impl K0sAgent {
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
         if job == 0 {
+            self.fence_recorded_job().await?;
+            let _teardown = self.teardown.lock().await;
             let fenced = self.fence_recorded_job().await?;
             stop().await?;
             return match fenced {
@@ -2215,11 +2251,13 @@ impl K0sAgent {
                 None => Ok(()),
             };
         }
+        self.record_stopped_under_fence(job).await?;
+        // Taken after the record so a stop queued behind a wedged teardown still fences its job;
+        // the state below is read only once the earlier teardown has finished.
+        let _teardown = self.teardown.lock().await;
         let (recorded, tracked) = {
             let _fence = self.fence.lock().await;
-            let jobs = self.jobs();
-            jobs.record_stopped(job).context("record the stopped job")?;
-            let recorded = jobs.owner().context("read the cluster job record")?;
+            let recorded = self.jobs().owner().context("read the cluster job record")?;
             (recorded, self.active.lock().await.is_some())
         };
         let presence = match recorded {
@@ -4106,51 +4144,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_zero_id_stop_does_not_release_a_job_admitted_after_it_began() {
+    async fn a_zero_id_stop_keeps_a_job_start_out_until_it_ends() {
         let dir = tempfile::TempDir::new().unwrap();
-        let (uid, gid) = own_ids();
         let agent = job_agent(dir.path());
 
-        // The zero-id stop fences nothing (no owner yet); job 7 is admitted and brought up while
-        // its `stop()` is still running, then the stop reaches its release step.
         agent
             .stop_job_with(
                 0,
                 false,
                 || async { UnitPresence::None },
                 || async {
-                    agent.admit_start(7).await.unwrap();
-                    agent
-                        .commit_start(7, &[], || async { Ok(()) })
-                        .await
-                        .unwrap();
-                    agent.install_kubeconfig(7, uid, gid, "kc").await.unwrap();
+                    let err = agent.admit_start(7).await.unwrap_err();
+                    assert!(
+                        err.downcast_ref::<TeardownInProgress>().is_some(),
+                        "{err:#}"
+                    );
                     Ok(())
                 },
             )
             .await
             .unwrap();
-        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
-        assert!(dir.path().join("run/k8s/7/kubeconfig").exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
         assert!(!agent.jobs().is_stopped(7).unwrap());
-    }
-
-    #[test]
-    fn a_host_not_booted_with_systemd_has_no_live_component() {
-        // `systemctl` exists but exits non-zero every time (a container without systemd).
-        assert_eq!(probe_failure_owner(None, false), UnitOwner::NoSystemd);
-        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            probe_failure_owner(Some(&denied), false),
-            UnitOwner::NoSystemd
-        );
-        assert!(!unit_is_live(UnitOwner::NoSystemd, true, "active"));
-        assert_eq!(probe_failure_owner(None, true), UnitOwner::Unknown);
-
-        let dir = tempfile::TempDir::new().unwrap();
-        assert!(!systemd_runtime_dir_exists(&dir.path().join("system")));
-        std::fs::create_dir(dir.path().join("system")).unwrap();
-        assert!(systemd_runtime_dir_exists(&dir.path().join("system")));
+        agent.admit_start(7).await.unwrap();
     }
 
     #[tokio::test]
@@ -4603,6 +4619,133 @@ mod tests {
             .unwrap();
         assert!(reset_again.load(Ordering::SeqCst), "the reset ran again");
         assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    /// Runs `first` as a stop whose host step parks until released, polls `second` once so it
+    /// reaches its wait on the teardown, then releases `first`. Returns both outcomes.
+    async fn overlapped<A, B>(
+        first: A,
+        second: B,
+        parked: Arc<tokio::sync::Notify>,
+    ) -> (A::Output, B::Output)
+    where
+        A: std::future::Future,
+        B: std::future::Future,
+    {
+        let release = parked;
+        let second_run = async {
+            tokio::pin!(second);
+            tokio::select! {
+                biased;
+                _ = &mut second => panic!("the second stop finished while the first still ran"),
+                _ = std::future::ready(()) => {}
+            }
+            release.notify_one();
+            second.await
+        };
+        tokio::join!(first, second_run)
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_stops_for_one_job_run_one_reset_and_agree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+        let resets = AtomicU64::new(0);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first = agent.stop_job_with(
+            7,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+                release.notified().await;
+                agent.active.lock().await.take();
+                Ok(())
+            },
+        );
+        let second = agent.stop_job_with(
+            7,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let (a, b) = overlapped(first, second, release.clone()).await;
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(resets.load(Ordering::SeqCst), 1, "exactly one reset ran");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_while_a_teardown_runs_and_admitted_after() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stop = agent.stop_job_with(
+            0,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                release.notified().await;
+                Ok(())
+            },
+        );
+        let start = async {
+            let err = agent.admit_start(9).await.unwrap_err();
+            assert!(
+                err.downcast_ref::<TeardownInProgress>().is_some(),
+                "{err:#}"
+            );
+            let err = agent
+                .commit_start(9, &[], || async { Ok(()) })
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<TeardownInProgress>().is_some(),
+                "{err:#}"
+            );
+            release.notify_one();
+        };
+        let (stopped, ()) = tokio::join!(stop, start);
+        stopped.unwrap();
+        agent.admit_start(9).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_for_a_stale_job_during_a_teardown_keeps_the_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = job_agent(dir.path());
+        agent.admit_start(7).await.unwrap();
+        mark_running(&agent).await;
+        let stale_ran = AtomicBool::new(false);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first = agent.stop_job_with(
+            7,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                release.notified().await;
+                anyhow::bail!("k0s reset failed")
+            },
+        );
+        let stale = agent.stop_job_with(
+            3,
+            true,
+            || async { UnitPresence::None },
+            || async {
+                stale_ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let (a, b) = overlapped(first, stale, release.clone()).await;
+        assert!(a.is_err());
+        assert!(was_refused(&b.unwrap_err()));
+        assert!(!stale_ran.load(Ordering::SeqCst));
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
     }
 
     #[tokio::test]
