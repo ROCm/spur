@@ -80,6 +80,8 @@ pub(crate) struct StepCapture {
     cancel_job_calls: Arc<AtomicU32>,
     /// `(job_id, cluster_name)` of every `ClusterStatus` the mock received.
     cluster_status_requests: Arc<Mutex<Vec<(u32, String)>>>,
+    /// `k8s_only` of every `GetJobs` the mock received.
+    get_jobs_k8s_only: Arc<Mutex<Vec<bool>>>,
     /// `(job_id, cluster_name)` of every `ClusterKubeconfig` the mock received.
     cluster_kubeconfig_requests: Arc<Mutex<Vec<(u32, String)>>>,
     /// `(job_id, exit_code, user)` for every `CompleteJob` the mock received.
@@ -365,6 +367,10 @@ impl StepCapture {
 
     pub(crate) fn cluster_status_requests(&self) -> Vec<(u32, String)> {
         self.cluster_status_requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn get_jobs_k8s_only(&self) -> Vec<bool> {
+        self.get_jobs_k8s_only.lock().unwrap().clone()
     }
 
     pub(crate) fn cluster_kubeconfig_requests(&self) -> Vec<(u32, String)> {
@@ -666,8 +672,13 @@ mock_controller_impl! {
 
         async fn get_jobs(
             &self,
-            _request: tonic::Request<proto::GetJobsRequest>,
+            request: tonic::Request<proto::GetJobsRequest>,
         ) -> Result<tonic::Response<proto::GetJobsResponse>, tonic::Status> {
+            self.capture
+                .get_jobs_k8s_only
+                .lock()
+                .unwrap()
+                .push(request.into_inner().k8s_only);
             Ok(tonic::Response::new(proto::GetJobsResponse::default()))
         }
 
