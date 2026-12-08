@@ -2674,10 +2674,12 @@ impl SlurmConfig {
     }
 
     /// Controller-only topology checks. Not part of `validate()`: agents load
-    /// the same `spur.conf` and never use the switch hierarchy.
+    /// the same `spur.conf` and never use the switch hierarchy. Only tree mode
+    /// reads `switches`, so a leftover list under another plugin stays harmless.
     pub fn check_topology(&self) -> Result<(), ConfigError> {
         self.topology
             .as_ref()
+            .filter(|topology| topology.plugin == "tree")
             .map_or(Ok(()), |topology| topology.check_switch_hierarchy())
     }
 
@@ -3581,6 +3583,27 @@ switches = "a"
             config.check_topology().unwrap_err().to_string(),
             "invalid value for topology.switches: switch hierarchy has a cycle: a -> b -> a"
         );
+    }
+
+    #[test]
+    fn unused_cyclic_switches_pass_the_controller_check() {
+        for plugin in ["none", "block"] {
+            let config = SlurmConfig::load_from_str(&format!(
+                r#"
+cluster_name = "test"
+[topology]
+plugin = "{plugin}"
+[[topology.switches]]
+name = "a"
+switches = "b"
+[[topology.switches]]
+name = "b"
+switches = "a"
+"#
+            ))
+            .unwrap();
+            assert!(config.check_topology().is_ok(), "{plugin}");
+        }
     }
 
     #[test]
