@@ -322,13 +322,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the unit, or has started it and the stop that follows stops it. Keep any new
   start step that runs after `admit_start` out of the fence, and keep the fence
   out of the download and `k0s reset`.
-- One teardown runs per node (`K0sAgent.teardown`, held by `stop_job_with` across the unit stop,
-  `k0s reset`, slice kill, cleanup and the owner release). A stop records its job under the fence
-  first, then waits for the lock (bounded by the caller's RPC deadline) and reads the owner only
-  after it, so a second stop for the same job, as after a controller failover, never runs a second
-  reset and never reports success before the first finished. A start (`admit_start`,
-  `commit_start`, the legacy start) while it is held fails retryably (`TeardownInProgress`,
-  `Unavailable`). The lock is released on drop, so a dead teardown task cannot block stops.
+- One teardown runs per node. `stop_for_job` runs `stop_job_with` as its own task
+  (`stop_detached`), which holds `K0sAgent.teardown` across the unit stop, `k0s reset` (bounded by
+  `K0S_RESET_TIMEOUT`), cleanup and the owner release. A caller that goes away (a dropped RPC, a
+  controller failover) does not cancel it or free the lock; the guard is released only when the
+  task ends, however it ends. A stop records its job under the fence first, then waits for the
+  lock and reads the owner only after it, so a second stop for the same job never runs a second
+  reset and never reports success before the first finished. A job start (`admit_start`,
+  `commit_start`) and a legacy start's admission (`refuse_legacy_start_over_job`) while it is held
+  fail with the retryable `TeardownInProgress` (`StartOutcome::TeardownRunning`, `Unavailable`),
+  and `commit_start` removes the files its start wrote. A legacy start past admission
+  (`commit_start(0)`) takes neither lock.
 - A job cluster's start runs detached from `admit_start` on (`run_detached`): the controller's
   connection going away must not cut it between the unit start and recording the tracked
   component. At most one detached start is in flight: a repeated start for the same job waits on
@@ -362,11 +366,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   under the fence, and a start refused there because its job was stopped removes the token,
   config and CDI spec it wrote (only paths this start wrote).
 - The heal tick (`supervise`) takes the fence and skips a recorded job that is in the stopped
-  list; with no recorded job it heals as before. The whole tick is bounded by
+  list; with no recorded job it heals as before. Once it holds the fence the tick is bounded by
   `HEAL_STEP_TIMEOUT` (`heal_under_fence`), and every `systemctl` runs through `systemctl_output`
   (probes `SYSTEMCTL_PROBE_TIMEOUT`, unit-changing calls `SYSTEMCTL_CONTROL_TIMEOUT`, child killed
   on timeout), so a stalled systemd costs a tick, not the fence. A timed-out probe is `None`
-  (`unit_status`), never "no": reconcile skips, `disable_and_confirm` reports `StillActive`, and an
+  (`unit_status`), never "no": reconcile skips, a timed-out `disable --now` or any `is-active` other than `inactive`/`failed`
+  (`unit_is_stopped`, so `deactivating` too) reports `StillActive`, and an
   owned unit whose probe timed out is `UnitOwner::Unknown` (`UnitPresence::Undetermined`). Keep any
   new subprocess under the fence on `systemctl_output` or an equivalent bound.
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
