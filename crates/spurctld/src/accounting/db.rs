@@ -174,6 +174,8 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS grp_tres TEXT;
 -- NULL means unset, so a user with no allow-list can inherit it. An explicit
 -- clear is also NULL: the account list is the fallback, not a second "off" state.
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS allowed_qos TEXT;
+-- NULL means the account sets no default.
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS default_qos TEXT;
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS preempt TEXT NOT NULL DEFAULT '';
 ALTER TABLE qos ALTER COLUMN preempt_mode SET DEFAULT '';
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS preempt_exempt_time INTEGER;
@@ -1709,6 +1711,7 @@ pub struct AccountUpdate<'a> {
     pub fairshare: Option<i32>,
     pub max_running_jobs: Option<Option<i32>>,
     pub grp_tres: Option<Option<&'a str>>,
+    pub default_qos: Option<Option<&'a str>>,
     pub allowed_qos: Option<Option<&'a str>>,
 }
 
@@ -1739,6 +1742,9 @@ pub async fn upsert_account<'a>(
     }
     if let Some(v) = u.grp_tres {
         updates.push(("grp_tres", SqlVal::NullText(v)));
+    }
+    if let Some(v) = u.default_qos {
+        updates.push(("default_qos", SqlVal::NullText(v)));
     }
     if let Some(v) = u.allowed_qos {
         updates.push(("allowed_qos", SqlVal::NullText(v)));
@@ -1804,8 +1810,12 @@ pub async fn list_coordinators(pool: &PgPool) -> anyhow::Result<Vec<(String, Str
 /// List all accounts.
 pub async fn list_accounts(pool: &PgPool) -> anyhow::Result<Vec<AccountRecord>> {
     let rows = sqlx::query(
-        "SELECT name, description, organization, parent_account, fairshare_weight, max_running_jobs, grp_tres, allowed_qos FROM accounts ORDER BY name"
-    ).fetch_all(pool).await?;
+        "SELECT name, description, organization, parent_account, fairshare_weight, \
+         max_running_jobs, grp_tres, default_qos, allowed_qos \
+         FROM accounts ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
 
     Ok(rows
         .iter()
@@ -1817,6 +1827,7 @@ pub async fn list_accounts(pool: &PgPool) -> anyhow::Result<Vec<AccountRecord>> 
             fairshare_weight: r.get("fairshare_weight"),
             max_running_jobs: r.get("max_running_jobs"),
             grp_tres: r.get("grp_tres"),
+            default_qos: r.get("default_qos"),
             allowed_qos: r.get("allowed_qos"),
         })
         .collect())
@@ -1832,6 +1843,8 @@ pub struct AccountRecord {
     pub max_running_jobs: Option<i32>,
     /// Account resource allocation as a TRES string; None = unlimited.
     pub grp_tres: Option<String>,
+    /// Account default QOS. None means unset.
+    pub default_qos: Option<String>,
     /// QOS allow-list for the account. None means unset.
     pub allowed_qos: Option<String>,
 }
@@ -2047,6 +2060,7 @@ pub async fn list_users_visible(
         SELECT DISTINCT ON (u.name, u.account)
             u.name, u.account, u.admin_level, u.default_account,
             a.default_qos,
+            acct.default_qos AS account_default_qos,
             COALESCE(a.allowed_qos, acct.allowed_qos) AS allowed_qos,
             a.max_running_jobs, a.max_submit_jobs, a.grp_submit_jobs,
             a.max_wall_min, a.max_tres_per_job, a.grp_tres,
@@ -2077,6 +2091,7 @@ pub async fn list_users_visible(
             admin_level: r.get("admin_level"),
             default_account: r.get("default_account"),
             default_qos: r.get("default_qos"),
+            account_default_qos: r.get("account_default_qos"),
             allowed_qos: r.get("allowed_qos"),
             max_running_jobs: r.get("max_running_jobs"),
             max_submit_jobs: r.get("max_submit_jobs"),
@@ -2090,13 +2105,15 @@ pub async fn list_users_visible(
         .collect())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct UserRecord {
     pub name: String,
     pub account: String,
     pub admin_level: String,
     pub default_account: Option<String>,
     pub default_qos: Option<String>,
+    /// The direct account's default; picks a QOS at submit, entitles nothing.
+    pub account_default_qos: Option<String>,
     /// Effective allow-list: the user's own list, or the direct account's when
     /// the user has none. Not the stored association cell, so writing it back
     /// would pin an inherited list as the user's own.
@@ -5608,6 +5625,81 @@ mod txn_tests {
 
         sqlx::query("DELETE FROM txn WHERE entity_name = $1")
             .bind(&entity)
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn account_round_trips_default_qos() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let pid = std::process::id();
+        let account = format!("spur_acctqos_{pid}");
+
+        sqlx::query("DELETE FROM accounts WHERE name = $1")
+            .bind(&account)
+            .execute(&pool)
+            .await?;
+
+        upsert_account(
+            &mut *pool.acquire().await?,
+            &account,
+            AccountUpdate {
+                description: Some("d"),
+                default_qos: Some(Some("highprio")),
+                allowed_qos: Some(Some("highprio,normal")),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let got = list_accounts(&pool)
+            .await?
+            .into_iter()
+            .find(|a| a.name == account)
+            .expect("account present");
+        assert_eq!(got.default_qos.as_deref(), Some("highprio"));
+        assert_eq!(got.allowed_qos.as_deref(), Some("highprio,normal"));
+
+        // Unrestated QOS fields must be preserved when other fields change.
+        upsert_account(
+            &mut *pool.acquire().await?,
+            &account,
+            AccountUpdate {
+                description: Some("updated"),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let got = list_accounts(&pool)
+            .await?
+            .into_iter()
+            .find(|a| a.name == account)
+            .expect("account present");
+        assert_eq!(got.default_qos.as_deref(), Some("highprio"));
+        assert_eq!(got.description, "updated");
+
+        // Explicitly clearing default_qos sets it to NULL.
+        upsert_account(
+            &mut *pool.acquire().await?,
+            &account,
+            AccountUpdate {
+                default_qos: Some(None),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let got = list_accounts(&pool)
+            .await?
+            .into_iter()
+            .find(|a| a.name == account)
+            .expect("account present");
+        assert_eq!(got.default_qos, None);
+        assert_eq!(got.allowed_qos.as_deref(), Some("highprio,normal"));
+
+        sqlx::query("DELETE FROM accounts WHERE name = $1")
+            .bind(&account)
             .execute(&pool)
             .await?;
         Ok(())

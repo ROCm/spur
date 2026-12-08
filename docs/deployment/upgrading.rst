@@ -57,6 +57,19 @@ list is stored.
 it. Users who have no ``qos=`` of their own stop inheriting the account's list
 and may again use any QOS. Lists set directly on users are unaffected.
 
+Account default QOS compatibility
+---------------------------------
+
+Account default QOS (``sacctmgr add/modify account ... defaultqos=``) adds a
+``default_qos`` column to the ``accounts`` table, created automatically at
+startup. Upgrade every controller before setting one. An older controller
+ignores the field: ``sacctmgr`` reports the account as added or modified, but no
+default is stored.
+
+**Rollback.** An older controller leaves the column in place but does not read
+it. Jobs without ``--qos`` whose user has no default of their own fall through
+to the cluster ``accounting.default_qos`` again.
+
 Single-Host: ``spur self-update``
 ---------------------------------
 
