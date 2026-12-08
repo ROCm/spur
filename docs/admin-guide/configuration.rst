@@ -3662,12 +3662,11 @@ See :doc:`/deployment/managed-kubernetes` for provisioning a Spur-owned cluster.
    switch hierarchy, ``"block"`` for flat groups, or ``"none"`` to disable.
    In tree mode, each ``[[topology.switches]]`` entry has ``name`` (string),
    ``nodes`` (hostlist pattern for a leaf switch), and ``switches`` (comma-separated
-   child switch names for an aggregation switch). A switch can have several
-   parents, but the hierarchy cannot contain a cycle, including a switch that
-   lists itself: ``spurctld`` refuses to start with one, and ``reconfigure``
-   rejects it and keeps the running configuration. Automatic native discovery or
-   the optional block file supplies whole-node leaves in block mode, and in tree
-   mode when no explicit switches are configured. Membership is refreshed each
+   child switch names for an aggregation switch). The hierarchy cannot contain a
+   cycle, including a switch that lists itself: ``spurctld`` refuses to start
+   with one, and ``reconfigure`` rejects it and keeps the running configuration.
+   Automatic native discovery or the optional block file supplies whole-node
+   leaves in block mode, and in tree mode when no explicit switches are configured. Membership is refreshed each
    scheduling cycle. In block mode without a membership source, ``block_size``
    (integer, default ``18``) sets the number of nodes per block. It is not used to
    infer vPods. ``[topology.external] block_file`` (absolute path, default unset)
@@ -3690,6 +3689,7 @@ The controller validates ``spur.conf`` on load and refuses to start on error:
 - ``cluster_name`` must be non-empty.
 - ``controller.max_batch_requeue`` must be ``>= 1``.
 - ``controller.max_stale_node_fraction`` must be greater than ``0`` and at most ``1``.
+- With ``[topology] plugin = "tree"``, ``[[topology.switches]]`` must not form a cycle.
 - When ``[cluster]`` is enabled:
 
   - ``distro`` must be ``"k0s"``.

@@ -519,27 +519,26 @@ fn find_cycle<'a>(
     if done.contains(start) {
         return None;
     }
-    let mut path = vec![start];
-    let mut next_child = vec![0usize];
+    // Each frame is a switch on the current path and its next child to visit.
+    let mut path: Vec<(&str, usize)> = vec![(start, 0)];
     let mut on_path = BTreeSet::from([start]);
-    while let (Some(&name), Some(index)) = (path.last(), next_child.last_mut()) {
+    while let Some((name, index)) = path.last_mut() {
+        let name = *name;
         let Some(&child) = children.get(name).and_then(|listed| listed.get(*index)) else {
             path.pop();
-            next_child.pop();
             on_path.remove(name);
             done.insert(name);
             continue;
         };
         *index += 1;
         if on_path.contains(child) {
-            let from = path.iter().position(|&on| on == child).unwrap_or(0);
-            let mut cycle = path[from..].to_vec();
+            let from = path.iter().position(|&(on, _)| on == child).unwrap_or(0);
+            let mut cycle: Vec<&str> = path[from..].iter().map(|&(on, _)| on).collect();
             cycle.push(child);
             return Some(cycle);
         }
         if children.contains_key(child) && !done.contains(child) {
-            path.push(child);
-            next_child.push(0);
+            path.push((child, 0));
             on_path.insert(child);
         }
     }
