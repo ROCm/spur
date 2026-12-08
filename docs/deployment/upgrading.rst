@@ -1461,8 +1461,10 @@ allocate, such as ``rdma_cm`` or another vendor's HCA, stay open.
 
 **Effect:** a job on such a node that uses those NICs without requesting them,
 for example MPI over verbs, now fails to open their ``/dev/infiniband/uverbsN``
-with ``EPERM``. Add ``--gres=nic:N`` to those jobs. To keep RDMA open to every job,
-as before:
+with ``EPERM``. Add a NIC request of the kind ``scontrol show node`` lists under
+``Gres``: ``--gres=nic:N`` for physical functions, ``--gres=vnic:N`` for virtual
+functions. A ``nic`` request never matches a node that has only virtual
+functions. To keep RDMA open to every job, as before:
 
 .. code-block:: toml
 
@@ -1475,7 +1477,8 @@ much slower. Check job logs on NIC nodes after the upgrade.
 
 Other nodes are not affected. Jobs already running when ``spurd`` is upgraded
 keep the access they started with, so until they end they can still reach
-NICs the scheduler now allocates to new jobs.
+NICs the scheduler now allocates to new jobs. Drain NIC nodes before upgrading
+``spurd``, or requeue those jobs, if a NIC must not be shared.
 
 Generic device inventory
 ~~~~~~~~~~~~~~~~~~~~~~~~
