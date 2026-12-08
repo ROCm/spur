@@ -250,6 +250,51 @@ class TestPartitionDelete:
         show_after = cluster.scontrol("show", "partition")
         assert name not in show_after
 
+    def test_a_pending_job_listing_two_partitions_blocks_deleting_either(self, cluster):
+        first = _unique("part-pd-a")
+        second = _unique("part-pd-b")
+        node = cluster.node_names[0]
+        for name in (first, second):
+            cluster.scontrol("create-partition", f"--name={name}", f"--nodes={node}")
+
+        script = cluster.write_file("part-pending.sh", "#!/bin/bash\nsleep 1\n")
+        sb = cluster.sbatch(["-N", "1", "-H", "-p", f"{first},{second}", "-t", "5", script])
+        job_id = parse_job_id(sb)
+        assert job_id is not None
+        wait_job_state(cluster, job_id, "PD", timeout=30)
+
+        try:
+            out = cluster.cli_allow_fail(["scontrol", "delete-partition", f"--name={second}"])
+            assert f"in use by job {job_id} (PENDING)" in out, out
+            assert second in cluster.scontrol("show", "partition")
+        finally:
+            cluster.scancel(str(job_id))
+            wait_job(cluster, job_id, timeout=60)
+
+        for name in (second, first):
+            out = cluster.scontrol("delete-partition", f"--name={name}")
+            assert "deleted" in out.lower(), out
+
+    def test_requeue_refuses_a_finished_job_whose_partition_was_deleted(self, cluster):
+        name = _unique("part-rq")
+        node = cluster.node_names[0]
+        cluster.scontrol("create-partition", f"--name={name}", f"--nodes={node}")
+
+        script = cluster.write_file("part-requeue.sh", "#!/bin/bash\nsleep 1\n")
+        sb = cluster.sbatch(["-N", "1", "-H", "-p", name, "-t", "5", script])
+        job_id = parse_job_id(sb)
+        assert job_id is not None
+        wait_job_state(cluster, job_id, "PD", timeout=30)
+        cluster.scancel(str(job_id))
+        wait_job(cluster, job_id, timeout=60)
+        out = cluster.scontrol("delete-partition", f"--name={name}")
+        assert "deleted" in out.lower(), out
+
+        out = cluster.cli_allow_fail(["scontrol", "requeue", str(job_id)])
+        assert f"requests partition '{name}', which no longer exists" in out, out
+        pending = cluster.squeue(["-t", "PD", "-h", "-o", "%i"]).split()
+        assert str(job_id) not in pending, "a refused requeue must leave the job finished"
+
     def test_delete_idle_partition_succeeds(self, cluster):
         name = _unique("part-idle")
         node = cluster.node_names[0]
@@ -1017,6 +1062,29 @@ class TestReconfigure:
             f"runtime-only partition '{name}' must be dropped by reconfigure "
             f"(not in spur.conf)"
         )
+
+    def test_reconfigure_keeps_a_dropped_partition_until_its_pending_job_ends(self, cluster):
+        name = _unique("reconf-pd")
+        node = cluster.node_names[0]
+        cluster.scontrol("create-partition", f"--name={name}", f"--nodes={node}")
+
+        script = cluster.write_file("reconf-pending.sh", "#!/bin/bash\nsleep 1\n")
+        sb = cluster.sbatch(["-N", "1", "-H", "-p", f"default,{name}", "-t", "5", script])
+        job_id = parse_job_id(sb)
+        assert job_id is not None
+        wait_job_state(cluster, job_id, "PD", timeout=30)
+
+        try:
+            cluster.scontrol("reconfigure")
+            assert name in cluster.scontrol("show", "partition"), (
+                f"reconfigure must keep '{name}' while pending job {job_id} lists it"
+            )
+        finally:
+            cluster.scancel(str(job_id))
+            wait_job(cluster, job_id, timeout=60)
+
+        cluster.scontrol("reconfigure")
+        assert name not in cluster.scontrol("show", "partition")
 
     def test_reconfigure_preserves_conf_partitions(self, cluster):
         """scontrol reconfigure must not remove partitions defined in spur.conf."""

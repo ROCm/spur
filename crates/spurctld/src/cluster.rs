@@ -657,6 +657,11 @@ pub struct ClusterManager {
     node_names_unsaved_warned: std::sync::atomic::AtomicBool,
     node_names_mismatch_warned: std::sync::atomic::AtomicBool,
     reconfigure_lock: parking_lot::Mutex<()>,
+    /// Leader-local: deleting a partition holds it exclusively, and anything that
+    /// points a job at a partition holds it shared, so neither lands between the
+    /// other's check and commit. Never take it under a jobs or partitions lock, and
+    /// never nest it. Taken only through `hold_partition_refs*`.
+    partition_refs: RwLock<()>,
     partitions: RwLock<Vec<Partition>>,
     /// Names of partitions that were runtime-deleted. Used to suppress config-file
     /// partitions with the same name from re-appearing on restart.
@@ -1271,6 +1276,7 @@ impl ClusterManager {
             node_names_unsaved_warned: std::sync::atomic::AtomicBool::new(false),
             node_names_mismatch_warned: std::sync::atomic::AtomicBool::new(false),
             reconfigure_lock: parking_lot::Mutex::new(()),
+            partition_refs: RwLock::new(()),
             partitions: RwLock::new(partitions),
             deleted_partition_names: RwLock::new(HashSet::new()),
             deleted_nodes: RwLock::new(HashMap::new()),
@@ -1701,6 +1707,12 @@ impl ClusterManager {
         };
         self.enforce_submit_limits(&spec, &partitions, incoming_tasks)?;
 
+        let _partitions_held = self.hold_partition_refs_shared();
+        if let Some(name) = missing_partition(spec.partition.as_deref(), &self.partitions.read()) {
+            return Err(SubmitError::invalid(format!(
+                "partition '{name}' not found"
+            )));
+        }
         let job_id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
         let specs =
             expand_job_specs(spec, job_id).map_err(|e| SubmitError::invalid(e.to_string()))?;
@@ -2470,7 +2482,8 @@ impl ClusterManager {
         hold: bool,
     ) -> anyhow::Result<(bool, Option<Job>)> {
         let user = actor.user.as_str();
-        let snapshot = {
+        let partitions_held = self.hold_partition_refs_shared();
+        let (snapshot, requested_partitions) = {
             let jobs = self.jobs.read();
             let job = jobs
                 .get(&job_id)
@@ -2491,8 +2504,16 @@ impl ClusterManager {
                 }
                 _ => {}
             }
-            matches!(job.state, JobState::Running | JobState::Suspended).then(|| job.clone())
+            (
+                matches!(job.state, JobState::Running | JobState::Suspended).then(|| job.clone()),
+                job.spec.partition.clone(),
+            )
         };
+        if let Some(name) =
+            missing_partition(requested_partitions.as_deref(), &self.partitions.read())
+        {
+            anyhow::bail!("job {job_id} requests partition '{name}', which no longer exists");
+        }
 
         // Defer a live, non-held requeue's eligibility so the scheduler can't
         // re-dispatch it into its own in-flight cancel (same guard as preemption
@@ -2527,6 +2548,7 @@ impl ClusterManager {
                 .into(),
                 Err(e) => e,
             })?;
+        drop(partitions_held);
         // Fires accounting-end + epilog for the finalized run (live path only;
         // an already-terminal job emits no finalized entry here).
         self.run_all_finalized_side_effects(&resp);
@@ -4074,6 +4096,10 @@ impl ClusterManager {
             time_limit: Some(chrono::Duration::seconds(check.timeout_secs.max(1) as i64)),
             ..Default::default()
         };
+        let _partitions_held = self.hold_partition_refs_shared();
+        if let Some(name) = missing_partition(spec.partition.as_deref(), &self.partitions.read()) {
+            anyhow::bail!("partition '{name}' not found");
+        }
         // Trusted internal submit: bypass the user-facing validation pipeline
         // (auth, account/QOS, submit limits) that does not apply to a system job.
         self.propose(WalOperation::JobSubmit {
@@ -5478,6 +5504,9 @@ impl ClusterManager {
         // would slip a job onto nodes or into an account the user is not entitled to
         // (the QOS arm above already re-validates for the same reason). Reject before
         // mutating so a failed edit leaves the job untouched.
+        let _partitions_held = partition
+            .is_some()
+            .then(|| self.hold_partition_refs_shared());
         {
             let partitions = self.partitions.read().clone();
             let config = self.config();
@@ -7278,28 +7307,24 @@ impl ClusterManager {
 
     /// Delete a partition by name (persisted via Raft).
     ///
-    /// Refuses if any running jobs are using the partition or any reservation is
-    /// bound to it.
+    /// Refuses if any unfinished job uses the partition (see [`Job::uses_partition`])
+    /// or any reservation is bound to it.
     pub fn delete_partition(&self, name: &str) -> Result<(), PartitionError> {
-        if !self.partitions.read().iter().any(|p| p.name == name) {
-            return Err(PartitionError::not_found(format!(
-                "partition '{}' not found",
-                name
-            )));
-        }
-        for job in self.jobs.read().values() {
-            if !matches!(
-                job.state,
-                JobState::Running | JobState::Completing | JobState::Suspended
-            ) {
-                continue;
-            }
-            if job.spec.partition.as_deref() == Some(name) {
-                return Err(PartitionError::invalid(format!(
-                    "partition '{}' in use by running job {}",
-                    name, job.job_id
+        let _no_new_refs = self.hold_partition_refs_exclusive();
+        let is_default = {
+            let partitions = self.partitions.read();
+            let Some(partition) = partitions.iter().find(|p| p.name == name) else {
+                return Err(PartitionError::not_found(format!(
+                    "partition '{}' not found",
+                    name
                 )));
-            }
+            };
+            partition.is_default
+        };
+        if let Some((job_id, state)) = self.partition_user(name) {
+            return Err(PartitionError::invalid(format!(
+                "partition '{name}' in use by job {job_id} ({state})"
+            )));
         }
         let bound = reservation_bound_to(&self.reservations.read(), name);
         if let Some(reservation) = bound {
@@ -7313,7 +7338,38 @@ impl ClusterManager {
         if let Some(reservation) = resp.partition_delete_blocked_by {
             return Err(partition_in_use_by_reservation(name, &reservation));
         }
+        if is_default {
+            warn!(
+                partition = name,
+                "deleted the default partition; jobs submitted without -p now go to the first partition"
+            );
+        }
         Ok(())
+    }
+
+    /// Waits in `block_in_place`: holders keep the guard across a Raft write, which
+    /// needs a free runtime worker to finish, so waiters must not occupy one.
+    fn hold_partition_refs_shared(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.partition_refs
+            .try_read()
+            .unwrap_or_else(|| tokio::task::block_in_place(|| self.partition_refs.read()))
+    }
+
+    /// See [`Self::hold_partition_refs_shared`].
+    fn hold_partition_refs_exclusive(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.partition_refs
+            .try_write()
+            .unwrap_or_else(|| tokio::task::block_in_place(|| self.partition_refs.write()))
+    }
+
+    /// The lowest-numbered job that deleting partition `name` would strand.
+    fn partition_user(&self, name: &str) -> Option<(JobId, JobState)> {
+        self.jobs
+            .read()
+            .values()
+            .filter(|job| job.uses_partition(name))
+            .map(|job| (job.job_id, job.state))
+            .min_by_key(|(job_id, _)| *job_id)
     }
 
     /// Leader-only: node_names and partitions replicate through Raft; other sections swap
@@ -7431,18 +7487,15 @@ impl ClusterManager {
 
         // Delete partitions absent from the new conf.
         for name in current_names.difference(&conf_names) {
-            // Skip if active jobs are running on the partition — callers should
-            // drain first, matching Slurm's behaviour.
-            let in_use = self.jobs.read().values().any(|j| {
-                matches!(
-                    j.state,
-                    JobState::Running | JobState::Completing | JobState::Suspended
-                ) && j.spec.partition.as_deref() == Some(name.as_str())
-            });
-            if in_use {
+            let _no_new_refs = self.hold_partition_refs_exclusive();
+            // Unlike Slurm, which kills running jobs and fails pending ones left with no
+            // valid partition, keep it and retry on the next reconfigure.
+            if let Some((job_id, state)) = self.partition_user(name) {
                 warn!(
                     partition = %name,
-                    "reconfigure: partition removed from conf but has active jobs; skipping deletion"
+                    job_id,
+                    state = %state,
+                    "reconfigure: partition removed from conf but an unfinished job uses it; skipping deletion"
                 );
                 continue;
             }
@@ -13986,6 +14039,11 @@ fn apply_reservation_partition(spec: &mut JobSpec, reservations: &[Reservation])
     {
         spec.partition = Some(partition);
     }
+}
+
+/// The first partition `spec` names that does not exist.
+fn missing_partition<'a>(spec: Option<&'a str>, partitions: &[Partition]) -> Option<&'a str> {
+    requested_partition_names(spec).find(|name| !partitions.iter().any(|p| p.name == *name))
 }
 
 fn partition_in_use_by_reservation(partition: &str, reservation: &str) -> PartitionError {
@@ -48296,6 +48354,183 @@ state = "UP"
             matches!(err, PartitionError::InvalidArgument(_)),
             "expected InvalidArgument for in-use partition, got {err:?}"
         );
+    }
+
+    fn create_open_partition(cm: &ClusterManager, name: &str) {
+        cm.create_partition(spur_core::partition::Partition {
+            name: name.into(),
+            nodes: "ALL".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        wait_for(&format!("{name} partition created"), || {
+            cm.get_partitions().iter().any(|p| p.name == name)
+        });
+    }
+
+    fn submit_held(cm: &ClusterManager, partition: &str) -> JobId {
+        let mut spec = basic_spec("held");
+        spec.partition = Some(partition.into());
+        spec.hold = true;
+        let job_id = submit_and_wait(cm, spec);
+        settle(cm, job_id, JobState::Pending);
+        job_id
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_partition_refuses_while_a_pending_job_lists_it_among_others() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        create_open_partition(&cm, "gpu");
+        create_open_partition(&cm, "cpu");
+        let first = submit_held(&cm, "gpu,cpu");
+        let second = submit_held(&cm, "cpu");
+
+        let err = cm.delete_partition("cpu").unwrap_err();
+        assert_eq!(
+            err,
+            PartitionError::invalid(format!("partition 'cpu' in use by job {first} (PENDING)"))
+        );
+
+        cm.cancel_job(first, "testuser").unwrap();
+        settle(&cm, first, JobState::Cancelled);
+        let err = cm.delete_partition("cpu").unwrap_err();
+        assert_eq!(
+            err,
+            PartitionError::invalid(format!("partition 'cpu' in use by job {second} (PENDING)"))
+        );
+
+        cm.cancel_job(second, "testuser").unwrap();
+        settle(&cm, second, JobState::Cancelled);
+        cm.delete_partition("cpu").unwrap();
+        assert!(!cm.get_partitions().iter().any(|p| p.name == "cpu"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_partition_refuses_while_a_running_job_lists_it_but_runs_elsewhere() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        create_open_partition(&cm, "gpu");
+        create_open_partition(&cm, "cpu");
+        let mut spec = basic_spec("multi");
+        spec.partition = Some("gpu,cpu".into());
+        let job_id = submit_and_wait(&cm, spec);
+        let alloc = scalar_alloc(1, 1000);
+        cm.start_job(
+            job_id,
+            vec!["n1".into()],
+            alloc.clone(),
+            per_node_for(&["n1"], alloc),
+        )
+        .unwrap();
+        settle(&cm, job_id, JobState::Running);
+
+        let err = cm.delete_partition("cpu").unwrap_err();
+        assert_eq!(
+            err,
+            PartitionError::invalid(format!("partition 'cpu' in use by job {job_id} (RUNNING)"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_keeps_a_dropped_partition_a_pending_job_lists_until_the_job_ends() {
+        let dir = TempDir::new().unwrap();
+        let (cm, conf_path) = test_cluster_with_conf_file(&dir, TWO_PARTITION_CONF).await;
+        register_node(&cm, "n1", 8, 16000);
+        let job_id = submit_held(&cm, "cpu,gpu");
+
+        std::fs::write(&conf_path, CPU_ONLY_CONF).unwrap();
+        cm.reconfigure().unwrap();
+        assert!(cm.get_partitions().iter().any(|p| p.name == "gpu"));
+
+        cm.cancel_job(job_id, "testuser").unwrap();
+        settle(&cm, job_id, JobState::Cancelled);
+        cm.reconfigure().unwrap();
+        assert!(!cm.get_partitions().iter().any(|p| p.name == "gpu"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requeue_refuses_a_finished_job_whose_partition_was_deleted() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        create_open_partition(&cm, "gpu");
+        let job_id = submit_held(&cm, "gpu");
+        cm.cancel_job(job_id, "testuser").unwrap();
+        settle(&cm, job_id, JobState::Cancelled);
+        cm.delete_partition("gpu").unwrap();
+
+        let err = cm
+            .requeue_job_by_user(job_id, "testuser", false, false)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("job {job_id} requests partition 'gpu', which no longer exists")
+        );
+        assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_partition_refuses_while_a_job_is_on_its_way_back_to_pending() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        create_open_partition(&cm, "gpu");
+        let job_id = submit_held(&cm, "gpu");
+        cm.jobs.write().get_mut(&job_id).unwrap().state = JobState::Requeued;
+
+        let err = cm.delete_partition("gpu").unwrap_err();
+        assert_eq!(
+            err,
+            PartitionError::invalid(format!("partition 'gpu' in use by job {job_id} (REQUEUED)"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_job_refuses_to_move_a_job_to_a_deleted_partition() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        create_open_partition(&cm, "gpu");
+        create_open_partition(&cm, "cpu");
+        let job_id = submit_held(&cm, "gpu");
+        cm.delete_partition("cpu").unwrap();
+
+        let err = cm
+            .update_job(
+                job_id,
+                None,
+                None,
+                Some("cpu".into()),
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "partition 'cpu' not found");
+        assert_eq!(
+            cm.get_job(job_id).unwrap().spec.partition.as_deref(),
+            Some("gpu")
+        );
+    }
+
+    #[test]
+    fn missing_partition_names_the_first_listed_name_that_does_not_exist() {
+        let partitions = vec![spur_core::partition::Partition {
+            name: "gpu".into(),
+            ..Default::default()
+        }];
+        assert_eq!(missing_partition(Some("gpu"), &partitions), None);
+        assert_eq!(missing_partition(None, &partitions), None);
+        assert_eq!(
+            missing_partition(Some(" gpu , cpu "), &partitions),
+            Some("cpu")
+        );
+        assert_eq!(missing_partition(Some("cpu,mem"), &partitions), Some("cpu"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

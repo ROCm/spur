@@ -1944,6 +1944,16 @@ impl Job {
         }
     }
 
+    /// Whether deleting partition `name` would strand this job. Every unfinished job
+    /// counts, including one running elsewhere: its partition list is never rewritten,
+    /// so a requeue would bring the deleted name back.
+    pub fn uses_partition(&self, name: &str) -> bool {
+        !self.state.is_terminal()
+            && (self.effective_partition.as_deref() == Some(name)
+                || crate::partition::requested_partition_names(self.spec.partition.as_deref())
+                    .any(|requested| requested == name))
+    }
+
     /// Set the scheduling reason, dropping any description the previous reason
     /// carried. Every write to `pending_reason` goes through here or
     /// [`Job::set_pending_reason_desc`]: a description left behind by an
@@ -4241,6 +4251,57 @@ mod tests {
         let value = serde_json::to_value(&job).expect("serialize job");
         let back: Job = serde_json::from_value(value).expect("deserialize job");
         assert_eq!(back.effective_partition.as_deref(), Some("cpu"));
+    }
+
+    fn job_in(partition: &str, state: JobState) -> Job {
+        let mut job = make_job();
+        job.spec.partition = Some(partition.into());
+        job.state = state;
+        job
+    }
+
+    #[test]
+    fn every_unfinished_state_uses_each_listed_partition() {
+        for state in [
+            JobState::Pending,
+            JobState::Running,
+            JobState::Completing,
+            JobState::Suspended,
+            JobState::Preempted,
+            JobState::Requeued,
+        ] {
+            let job = job_in(" gpu , cpu ", state);
+            assert!(job.uses_partition("gpu"), "{state:?}");
+            assert!(job.uses_partition("cpu"), "{state:?}");
+            assert!(!job.uses_partition("gpu,cpu"), "{state:?}");
+            assert!(!job.uses_partition("CPU"), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_finished_job_uses_no_partition() {
+        for state in [
+            JobState::Completed,
+            JobState::Failed,
+            JobState::Cancelled,
+            JobState::Timeout,
+            JobState::NodeFail,
+            JobState::Deadline,
+            JobState::OutOfMemory,
+        ] {
+            let mut job = job_in("cpu", state);
+            job.effective_partition = Some("cpu".into());
+            assert!(!job.uses_partition("cpu"), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_running_job_uses_the_partition_it_is_charged_to() {
+        let mut job = job_in("gpu", JobState::Running);
+        job.effective_partition = Some("debug".into());
+        assert!(job.uses_partition("debug"));
+        assert!(job.uses_partition("gpu"));
+        assert!(!job.uses_partition("cpu"));
     }
 
     #[test]
