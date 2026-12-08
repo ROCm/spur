@@ -100,7 +100,7 @@ pub(crate) fn warn_if_complete_wait_too_short(config: &spur_core::config::SlurmC
             timeout_kill_wait_secs = config.scheduler.effective_timeout_kill_wait_secs(),
             cgroup_cleanup_timeout_secs = config.cgroup.cleanup_timeout_secs,
             epilog_timeout_secs = config.hooks.epilog_timeout_secs,
-            "scheduler.complete_wait_secs should exceed complete_wait_floor_secs (the larger kill wait plus cgroup.cleanup_timeout_secs plus hooks.epilog_timeout_secs and its kill sequence), or a job still being killed, cleaned up, or in its epilog is force-finished and its unreported nodes are drained"
+            "scheduler.complete_wait_secs should exceed complete_wait_floor_secs (the larger kill wait plus the sibling margin plus cgroup.cleanup_timeout_secs plus hooks.epilog_timeout_secs and its kill sequence), or a job still being killed, cleaned up, or in its epilog is force-finished and its unreported nodes are drained"
         );
     }
 }
@@ -41991,8 +41991,8 @@ state = "UP"
         let cap = super::recovery_hold_cap(timeout, &config);
 
         assert_eq!(cap, std::time::Duration::from_secs(budget));
-        // 221 s kill wait, cleanup, and epilog, plus a 30 s heartbeat.
-        assert_eq!(cap, std::time::Duration::from_secs(251));
+        // 226 s kill wait, sibling margin, cleanup, and epilog, plus a 30 s heartbeat.
+        assert_eq!(cap, std::time::Duration::from_secs(256));
     }
 
     #[test]

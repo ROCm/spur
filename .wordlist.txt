@@ -323,10 +323,13 @@ setuid
 SHA
 shmem
 SIGCONT
+SIGHUP
 SIGINT
 SIGKILL
+SIGQUIT
 SIGSTOP
 SIGTERM
+SIGUSR
 sinfo
 Slurm
 slurmctld

@@ -302,6 +302,10 @@ pub fn default_epilog_timeout_secs() -> u32 {
     120
 }
 
+/// Seconds past the agent's kill wait that a job's lifetime-owning supervisor
+/// waits for the job's other steps to be killed before it tears the job down.
+pub const SIBLING_KILL_MARGIN_SECS: u32 = 5;
+
 /// Upper bound for `epilog_timeout_secs`. A node held for longer than a day
 /// for one job's epilog is a hang, not a slow epilog.
 pub const MAX_EPILOG_TIMEOUT_SECS: u32 = 86_400;
@@ -2654,14 +2658,16 @@ impl SlurmConfig {
     }
 
     /// Seconds a node can need after SIGTERM before it reports completion: the
-    /// longer kill wait, the cgroup cleanup, then the bounded node epilog.
-    /// `scheduler.complete_wait_secs` should exceed this.
+    /// longer kill wait, [`SIBLING_KILL_MARGIN_SECS`] (the job's owner waits that
+    /// much past the kill wait for its other steps), the cgroup cleanup, then
+    /// the bounded node epilog. `scheduler.complete_wait_secs` should exceed this.
     pub fn complete_wait_floor_secs(&self) -> u32 {
         // Counted even when cgroups are disabled or no epilog is set here:
         // nodes read their own config, so the controller's says nothing about theirs.
         let epilog_ceiling = crate::hooks::bounded_hook_ceiling(self.hooks.epilog_timeout());
         self.scheduler
             .longest_effective_kill_wait_secs()
+            .saturating_add(SIBLING_KILL_MARGIN_SECS)
             .saturating_add(self.cgroup.cleanup_timeout_secs)
             .saturating_add(u32::try_from(epilog_ceiling.as_secs()).unwrap_or(u32::MAX))
     }
@@ -5522,7 +5528,7 @@ inactive_limit_secs = 20
 
     #[test]
     fn complete_wait_too_short_flags_a_wait_not_above_kill_wait_plus_cleanup() {
-        let epilog = FIXTURE_EPILOG_SECS;
+        let epilog = FIXTURE_EPILOG_SECS + SIBLING_KILL_MARGIN_SECS;
         assert!(config_with_waits(30, 0, 0, 30 + epilog).complete_wait_too_short());
         assert!(!config_with_waits(30, 0, 0, 31 + epilog).complete_wait_too_short());
         assert!(config_with_waits(30, 0, 60, 90 + epilog).complete_wait_too_short());
@@ -5534,7 +5540,7 @@ inactive_limit_secs = 20
 
     #[test]
     fn complete_wait_too_short_uses_the_larger_kill_wait() {
-        let epilog = FIXTURE_EPILOG_SECS;
+        let epilog = FIXTURE_EPILOG_SECS + SIBLING_KILL_MARGIN_SECS;
         assert!(config_with_waits(5, 40, 0, 35 + epilog).complete_wait_too_short());
         assert!(!config_with_waits(5, 40, 0, 41 + epilog).complete_wait_too_short());
         assert!(config_with_waits(40, 5, 0, 35 + epilog).complete_wait_too_short());
@@ -5543,9 +5549,10 @@ inactive_limit_secs = 20
     #[test]
     fn complete_wait_too_short_counts_the_cgroup_cleanup_timeout() {
         // A kill wait of 270 alone fits under 300, but a SIGKILLed job with a
-        // 35 s teardown does not.
+        // 35 s teardown does not. The floor is 270 + 5 + cleanup + 12.
         assert!(config_with_waits(5, 270, 35, 300).complete_wait_too_short());
-        assert!(!config_with_waits(5, 270, 17, 300).complete_wait_too_short());
+        assert!(!config_with_waits(5, 270, 12, 300).complete_wait_too_short());
+        assert!(config_with_waits(5, 270, 13, 300).complete_wait_too_short());
         assert!(!config_with_waits(5, 270, 0, 300).complete_wait_too_short());
     }
 
@@ -5558,8 +5565,8 @@ inactive_limit_secs = 20
     #[test]
     fn the_default_complete_wait_covers_the_default_kill_cleanup_and_epilog() {
         let defaults = SlurmConfig::load_from_str("cluster_name = \"test\"\n").unwrap();
-        // 30 s timeout kill wait, 60 s cleanup, 120 s epilog plus its 11 s kill sequence.
-        assert_eq!(defaults.complete_wait_floor_secs(), 221);
+        // 30 s timeout kill wait, 5 s sibling margin, 60 s cleanup, 120 s epilog plus its 11 s kill sequence.
+        assert_eq!(defaults.complete_wait_floor_secs(), 226);
         assert_eq!(defaults.scheduler.complete_wait_secs, 300);
         assert!(!defaults.complete_wait_too_short());
     }
@@ -5569,7 +5576,7 @@ inactive_limit_secs = 20
         let toml = "cluster_name = \"test\"\n\
                     [hooks]\nepilog_timeout_secs = 250\n";
         let config = SlurmConfig::load_from_str(toml).unwrap();
-        assert_eq!(config.complete_wait_floor_secs(), 30 + 60 + 261);
+        assert_eq!(config.complete_wait_floor_secs(), 30 + 5 + 60 + 261);
         assert!(config.complete_wait_too_short());
     }
 
@@ -5580,7 +5587,7 @@ inactive_limit_secs = 20
                     [cgroup]\nenabled = false\ncleanup_timeout_secs = 60\n\
                     [hooks]\nepilog_timeout_secs = 1\n";
         let config = SlurmConfig::load_from_str(toml).unwrap();
-        assert_eq!(config.complete_wait_floor_secs(), 90 + FIXTURE_EPILOG_SECS);
+        assert_eq!(config.complete_wait_floor_secs(), 95 + FIXTURE_EPILOG_SECS);
         assert!(config.complete_wait_too_short());
     }
 

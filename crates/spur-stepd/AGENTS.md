@@ -27,10 +27,17 @@ recovery are described in `docs/knowledge/execution/job-execution.md`.
   first connect, and the handoff must still complete.
 - Allocation-only (`salloc`) steps have no child process; a requested teardown is itself the
   completion signal.
-- Signals target the cgroup (`cgroup.procs`) first to reach descendants outside the process
-  group, falling back to process-group kill when the cgroup reached nobody. SIGKILL also writes
-  `cgroup.kill` to catch anything the `cgroup.procs` snapshot raced past. `Shutdown` goes
-  through the same path via `begin_teardown`.
+- Every signal except KILL/STOP/CONT (`routes_to_task`) goes to the step's task alone
+  (`Stepd::resolve_into` over `task_target::workload_target` / `resolve_launcher_child`, cached once `Found`; a reaped task is a no-op, and a lifetime owner's explicit `signal` takes the whole-workload path); KILL/STOP/CONT, or a task
+  not found within `TASK_RESOLVE_BUDGET`, target the cgroup (`cgroup.procs`) first, falling back to
+  `RunningJob::signal_workload` when the cgroup reached nobody. SIGKILL also writes `cgroup.kill`.
+  `Shutdown { kill_wait_secs }` goes through `begin_teardown(kill_wait)` and the same routing. Both
+  paths use `executor::deliver_signal` (routing rules in `crates/spurd/AGENTS.md`);
+  the supervisor holds `Stepd::tracked` (`TrackedProcess::of_launch`) and `poll_completion` reports
+  the step finished only when the tracked process exits.
+- A job-lifetime owner (`STEP_BATCH`/`STEP_EXTERN`) whose stop is in progress holds for sibling
+  steps (`hold_for_siblings`) before its epilog and cgroup cleanup; see
+  `docs/knowledge/execution/job-execution.md`.
 
 ## Obligations and liveness
 
