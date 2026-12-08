@@ -106,11 +106,13 @@ impl Fixture {
     fn state(&self) -> ClusterState<'_> {
         static EMPTY: std::sync::LazyLock<HashMap<String, DateTime<Utc>>> =
             std::sync::LazyLock::new(HashMap::new);
+        static FLAT: std::sync::LazyLock<spur_core::topology::TopologySet> =
+            std::sync::LazyLock::new(Default::default);
         ClusterState {
             nodes: &self.nodes,
             partitions: &self.partitions,
             reservations: &self.reservations,
-            topology: None,
+            topologies: &FLAT,
             fabric: None,
             busy_until: &EMPTY,
             preemption_handoffs: &self.handoffs,
@@ -466,7 +468,10 @@ fn topology_victims_enable_normal_scheduler_placement() {
             2,
         );
         let state = ClusterState {
-            topology: Some(&topology),
+            topologies: &spur_core::topology::TopologySet::single(
+                spur_core::topology::DEFAULT_TOPOLOGY,
+                spur_core::topology::Topology::Block(topology),
+            ),
             ..f.state()
         };
         let mut incoming = request(1, 0);
@@ -1010,7 +1015,7 @@ fn victim_selection_profile() {
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             fabric: None,
             busy_until: &empty,
             preemption_handoffs: &HashMap::new(),
@@ -1584,7 +1589,10 @@ fn cyclic_topology_defers_before_locality_search() {
     let mut incoming = request(1, 0);
     incoming.spec.topology = Some("tree".into());
     let state = ClusterState {
-        topology: Some(&topology),
+        topologies: &spur_core::topology::TopologySet::single(
+            spur_core::topology::DEFAULT_TOPOLOGY,
+            spur_core::topology::Topology::Tree(topology),
+        ),
         ..f.state()
     };
     assert!(PlacementRequest::new(&incoming, &state, &mut SearchBudget::default()).is_none());
@@ -1609,7 +1617,10 @@ fn oversized_topology_parent_defers_before_ancestor_cloning() {
     let mut incoming = request(1, 0);
     incoming.spec.topology = Some("tree".into());
     let state = ClusterState {
-        topology: Some(&topology),
+        topologies: &spur_core::topology::TopologySet::single(
+            spur_core::topology::DEFAULT_TOPOLOGY,
+            spur_core::topology::Topology::Tree(topology),
+        ),
         ..f.state()
     };
     assert!(PlacementRequest::new(&incoming, &state, &mut SearchBudget::default()).is_none());
