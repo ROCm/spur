@@ -1,0 +1,271 @@
+// Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashSet;
+
+use super::TopologyTree;
+
+/// Name of the topology built from the legacy `[topology]` section, as Slurm
+/// names the topology it loads from `topology.conf`.
+pub const DEFAULT_TOPOLOGY: &str = "default";
+
+#[derive(Debug, Clone)]
+pub enum Topology {
+    Tree(TopologyTree),
+    Block(TopologyTree),
+    Flat,
+}
+
+impl Topology {
+    /// Switch or block membership used to keep a job's nodes close; flat has none.
+    pub fn locality(&self) -> Option<&TopologyTree> {
+        match self {
+            Self::Tree(tree) | Self::Block(tree) => Some(tree),
+            Self::Flat => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NamedTopology {
+    pub name: String,
+    pub cluster_default: bool,
+    pub topology: Topology,
+}
+
+/// Named topologies, shaped like Slurm's `topology.yaml`.
+///
+/// Never empty: without topology configuration it holds one flat `default`,
+/// as Slurm falls back to flat without a topology plugin. The first entry
+/// flagged `cluster_default` is the default (as in Slurm); with none flagged,
+/// the first entry is.
+#[derive(Debug, Clone)]
+pub struct TopologySet {
+    entries: Vec<NamedTopology>,
+    default: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TopologySetError {
+    #[error("no topologies defined")]
+    Empty,
+    #[error("duplicate topology name {0:?}")]
+    DuplicateName(String),
+}
+
+impl TopologySet {
+    pub fn new(entries: Vec<NamedTopology>) -> Result<Self, TopologySetError> {
+        if entries.is_empty() {
+            return Err(TopologySetError::Empty);
+        }
+        let mut names = HashSet::new();
+        if let Some(duplicate) = entries.iter().find(|e| !names.insert(e.name.as_str())) {
+            return Err(TopologySetError::DuplicateName(duplicate.name.clone()));
+        }
+        let default = entries.iter().position(|e| e.cluster_default).unwrap_or(0);
+        Ok(Self { entries, default })
+    }
+
+    pub fn single(name: &str, topology: Topology) -> Self {
+        Self {
+            entries: vec![NamedTopology {
+                name: name.into(),
+                cluster_default: true,
+                topology,
+            }],
+            default: 0,
+        }
+    }
+
+    pub fn flat() -> Self {
+        Self::single(DEFAULT_TOPOLOGY, Topology::Flat)
+    }
+
+    pub fn cluster_default(&self) -> &NamedTopology {
+        &self.entries[self.default]
+    }
+
+    /// The topology placement uses in `partition`; `None` is a placement not
+    /// scoped to one partition. Every partition resolves to the cluster default.
+    pub fn for_partition(&self, _partition: Option<&str>) -> &NamedTopology {
+        self.cluster_default()
+    }
+}
+
+impl Default for TopologySet {
+    fn default() -> Self {
+        Self::flat()
+    }
+}
+
+/// Whether a job's `--topology` request asks for node locality.
+pub fn wants_locality(request: Option<&str>) -> bool {
+    matches!(request, Some("tree" | "block"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fabric::FabricView;
+    use crate::node::Node;
+    use crate::topology::{SwitchConfig, TopologyConfig, TopologyTree};
+
+    fn tree() -> TopologyTree {
+        TopologyTree::from_switches(&[SwitchConfig {
+            name: "leaf".into(),
+            nodes: Some("n[0-1]".into()),
+            switches: None,
+        }])
+    }
+
+    fn named(name: &str, cluster_default: bool) -> NamedTopology {
+        NamedTopology {
+            name: name.into(),
+            cluster_default,
+            topology: Topology::Flat,
+        }
+    }
+
+    fn empty_view() -> FabricView {
+        FabricView {
+            notices: vec![],
+            namespace: "test".into(),
+            unresolved: vec![],
+            blocks: vec![],
+        }
+    }
+
+    fn config(plugin: &str) -> TopologyConfig {
+        TopologyConfig {
+            plugin: plugin.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn legacy_tree_config_becomes_one_default_tree() {
+        let config = TopologyConfig {
+            switches: vec![SwitchConfig {
+                name: "leaf".into(),
+                nodes: Some("n[0-1]".into()),
+                switches: None,
+            }],
+            ..config("tree")
+        };
+        let set = config.build_set(&[], &empty_view());
+        let default = set.cluster_default();
+        assert_eq!(default.name, DEFAULT_TOPOLOGY);
+        assert!(matches!(default.topology, Topology::Tree(_)));
+        assert_eq!(
+            default
+                .topology
+                .locality()
+                .expect("tree locality")
+                .node_switch["n0"],
+            "leaf"
+        );
+    }
+
+    #[test]
+    fn legacy_block_config_becomes_one_default_block() {
+        let config = TopologyConfig {
+            block_size: Some(2),
+            ..config("block")
+        };
+        let nodes: Vec<Node> = ["n0", "n1", "n2", "n3"]
+            .into_iter()
+            .map(|name| Node::new(name.into(), Default::default()))
+            .collect();
+        let set = config.build_set(&nodes, &empty_view());
+        let default = set.cluster_default();
+        assert_eq!(default.name, DEFAULT_TOPOLOGY);
+        assert!(matches!(default.topology, Topology::Block(_)));
+        assert_eq!(
+            default
+                .topology
+                .locality()
+                .expect("block locality")
+                .switches
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn legacy_tree_without_switches_keeps_an_empty_locality() {
+        let set = config("tree").build_set(&[], &empty_view());
+        let topology = &set.cluster_default().topology;
+        assert!(matches!(topology, Topology::Tree(_)));
+        assert!(topology
+            .locality()
+            .expect("tree locality")
+            .switches
+            .is_empty());
+    }
+
+    #[test]
+    fn unconfigured_topology_is_a_flat_default() {
+        let built: Vec<TopologySet> = ["none", "Tree", "fabric"]
+            .into_iter()
+            .map(|plugin| config(plugin).build_set(&[], &empty_view()))
+            .collect();
+        for set in built.iter().chain([&TopologySet::default()]) {
+            let default = set.cluster_default();
+            assert_eq!(default.name, DEFAULT_TOPOLOGY);
+            assert!(matches!(default.topology, Topology::Flat));
+            assert!(default.topology.locality().is_none());
+        }
+    }
+
+    #[test]
+    fn empty_set_is_rejected() {
+        assert_eq!(
+            TopologySet::new(vec![]).unwrap_err(),
+            TopologySetError::Empty
+        );
+    }
+
+    #[test]
+    fn duplicate_names_are_rejected() {
+        assert_eq!(
+            TopologySet::new(vec![named("a", false), named("a", false)]).unwrap_err(),
+            TopologySetError::DuplicateName("a".into())
+        );
+    }
+
+    #[test]
+    fn first_cluster_default_wins() {
+        let set = TopologySet::new(vec![named("a", false), named("b", true), named("c", true)])
+            .expect("valid set");
+        assert_eq!(set.cluster_default().name, "b");
+    }
+
+    #[test]
+    fn unflagged_set_defaults_to_first_entry() {
+        let set = TopologySet::new(vec![named("a", false), named("b", false)]).expect("valid set");
+        assert_eq!(set.cluster_default().name, "a");
+    }
+
+    #[test]
+    fn every_partition_gets_the_cluster_default() {
+        let set = TopologySet::new(vec![named("a", false), named("b", true)]).expect("valid set");
+        for partition in [Some("gpu"), Some("cpu"), None] {
+            assert_eq!(set.for_partition(partition).name, "b", "{partition:?}");
+        }
+    }
+
+    #[test]
+    fn flat_has_no_locality() {
+        assert!(Topology::Flat.locality().is_none());
+        assert!(Topology::Tree(tree()).locality().is_some());
+    }
+
+    #[test]
+    fn wants_locality_only_for_tree_and_block() {
+        assert!(wants_locality(Some("tree")));
+        assert!(wants_locality(Some("block")));
+        for request in [None, Some("none"), Some("TREE"), Some("flat")] {
+            assert!(!wants_locality(request), "{request:?}");
+        }
+    }
+}

@@ -4,7 +4,7 @@
 //! Topology-aware ordering of placement candidates.
 
 use chrono::{DateTime, Utc};
-use spur_core::topology::TopologyTree;
+use spur_core::topology::{wants_locality, TopologyTree};
 
 /// Move the topologically closest `needed_nodes` candidates to the front.
 ///
@@ -48,10 +48,6 @@ pub fn order_by_locality<'a, T>(
     }
     reordered.extend(candidates);
     reordered
-}
-
-fn wants_locality(request: Option<&str>) -> bool {
-    matches!(request, Some("tree" | "block"))
 }
 
 #[cfg(test)]
