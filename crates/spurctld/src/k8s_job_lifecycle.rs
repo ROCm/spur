@@ -581,10 +581,6 @@ async fn hand_over(
     record: &K8sJobCluster,
 ) -> anyhow::Result<HandOver> {
     ops.install_kubeconfig(job, record).await?;
-    // An interactive allocation has no held script to let go.
-    if job.srun_step_dispatch {
-        return Ok(HandOver::Released);
-    }
     let still_running = cluster
         .get_job(job.job_id)
         .is_some_and(|j| j.state == JobState::Running);
