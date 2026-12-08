@@ -34,6 +34,14 @@ This page covers the cross-crate contracts behind it.
   are one kind. GPU discovery (`discover_gpu_cdi`, `discovery/amd_gpu.rs`) is
   AMD-only: `is_amd_gpu_node` requires the AMD vendor id, `simd_count > 0`, and
   `cpu_cores_count == 0`, and nodes with `drm_render_minor == 0` are skipped.
+- AI NIC discovery (`discovery/amd_nic.rs`) reports Pollara functions as
+  `amd.com/nic` (physical functions) and `amd.com/vnic` (virtual functions)
+  beside the GPU spec, plus a `NicScan` of every function's outcome. A function
+  is claimed only if its `uverbs` node exists on the host, not just in sysfs.
+  `CdiCache::load` drops from that scan the gres names an on-disk spec supplies
+  (`on_disk_names()`) before handing it to the caller's `NicLog`, which logs
+  only changes. A kind whose every function was skipped has no spec, but its
+  outcomes still reach the log, so a node reporting no NICs says why.
 - A discovered GPU carries its `renderD*` node plus the `card*` node that
   `/sys/class/drm` links to it. With no such link it carries the render node
   alone: a guessed card index can name another GPU's card.
