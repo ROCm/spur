@@ -415,6 +415,23 @@ While ``ready``, a node that keeps failing, or whose unit systemd gave up on,
 is retried after one minute, doubling to ten; the wait is dropped once the node
 runs, or when it comes back from ``down``.
 
+systemd adds its own limit. It restarts a crashed k0s after 10 seconds, but
+after at most five start attempts within five minutes it marks the unit
+``failed``. The start requests from Spur count toward these five. systemd then
+refuses every start, also the starts from Spur, until five minutes have passed
+since the first of those attempts. A repaired k0s therefore stays down until
+the interval ends and the next start attempt runs.
+Recovery is automatic: spurd tries
+to start the unit every 30 seconds, and the controller retries as described
+above. If spurd restarted during the crash loop, only the controller retries.
+To start k0s at once after you repair the fault, clear the limit on that node:
+
+.. code-block:: bash
+
+   # k0scontroller.service on a controller or single node
+   sudo systemctl reset-failed k0sworker.service
+   sudo systemctl start k0sworker.service
+
 Tear down
 ~~~~~~~~~
 
