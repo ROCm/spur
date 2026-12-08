@@ -124,7 +124,7 @@ fn run_admitting(
         plugin: "block".into(),
         ..Default::default()
     }
-    .build(nodes, &context.view);
+    .build_set(nodes, &context.view);
     let busy: HashMap<_, _> = nodes
         .iter()
         .filter(|node| node.alloc_resources.has_devices())
@@ -135,7 +135,7 @@ fn run_admitting(
         nodes,
         partitions: &partitions,
         reservations: &[],
-        topology: topology.as_ref(),
+        topologies: &topology,
         fabric: enforce.then_some(&context),
         busy_until: &busy,
         partition_node_usage: &Default::default(),
@@ -741,7 +741,10 @@ fn explicit_requirements_bind_only_constrained_jobs_in_one_partition() {
         nodes: &nodes,
         partitions: &parts,
         reservations: &[],
-        topology: Some(&topology),
+        topologies: &spur_core::topology::TopologySet::single(
+            spur_core::topology::DEFAULT_TOPOLOGY,
+            spur_core::topology::Topology::Block(topology),
+        ),
         fabric: Some(&context),
         busy_until: &busy,
         partition_node_usage: &Default::default(),
@@ -850,7 +853,7 @@ fn property_run_in(
         nodes,
         partitions: &partitions,
         reservations: &[],
-        topology: None,
+        topologies: &spur_core::topology::TopologySet::default(),
         fabric: Some(&context),
         busy_until: &busy,
         partition_node_usage: &Default::default(),

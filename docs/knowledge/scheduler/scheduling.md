@@ -58,6 +58,10 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
 - Topology (`--topology=tree|block`) prefers locality only among nodes available by the earliest
   sufficient start: a later node never displaces a set that can start now. Immediate victim
   trials use the same rule. Additive nodelist pinning still applies after reordering.
+- `TopologySet` holds named topologies shaped like Slurm's `topology.yaml`. Legacy `[topology]`
+  maps to one topology named `default` (`DEFAULT_TOPOLOGY`); a `plugin` other than `tree` or
+  `block` (including unset) gives a flat `default`. Placement reads node locality through
+  `ClusterState::locality_for`, which returns the cluster default for every partition.
 - **Common-window convergence:** per-node earliest starts converge to their max, and the common
   start is revalidated against reservations on every node (shifting forward can enter a
   reservation window on an otherwise-clear node), iterating until stable or a 365-day horizon.

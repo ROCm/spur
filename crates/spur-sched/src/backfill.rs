@@ -841,7 +841,7 @@ impl BackfillScheduler {
                     nodes: &nodes,
                     partitions: cluster.partitions,
                     reservations: cluster.reservations,
-                    topology: cluster.topology,
+                    topologies: cluster.topologies,
                     fabric: None,
                     busy_until: cluster.busy_until,
                     preemption_handoffs: cluster.preemption_handoffs,
@@ -1829,7 +1829,7 @@ impl BackfillScheduler {
             node_starts,
             needed_nodes,
             job.spec.topology.as_deref(),
-            cluster.topology,
+            cluster.locality_for(scope.map(|s| s.partition.name.as_str())),
             |ni| cluster.nodes[*ni].name.as_str(),
         );
 
@@ -2176,7 +2176,7 @@ mod tests {
             nodes: &nodes,
             partitions: &[],
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             busy_until: &HashMap::new(),
             preemption_handoffs: &handoffs,
             partition_node_usage: &Default::default(),
@@ -2200,7 +2200,7 @@ mod tests {
             nodes: &nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             busy_until: &HashMap::new(),
             preemption_handoffs: &owned(&[("node001", 1)]),
             partition_node_usage: &Default::default(),
@@ -2226,12 +2226,14 @@ mod tests {
     ) -> ClusterState<'a> {
         static NO_USAGE: std::sync::LazyLock<crate::partition_cap::PartitionNodeUsage> =
             std::sync::LazyLock::new(Default::default);
+        static FLAT: std::sync::LazyLock<spur_core::topology::TopologySet> =
+            std::sync::LazyLock::new(Default::default);
         ClusterState {
             fabric: None,
             nodes,
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &FLAT,
             busy_until,
             preemption_handoffs: handoffs,
             partition_node_usage: &NO_USAGE,
@@ -2486,7 +2488,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2513,7 +2515,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2540,7 +2542,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2681,7 +2683,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2718,7 +2720,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2746,7 +2748,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2787,7 +2789,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2839,7 +2841,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2901,7 +2903,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -2947,7 +2949,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3008,7 +3010,7 @@ mod tests {
                         nodes: &nodes[..available],
                         partitions: &[],
                         reservations: &[],
-                        topology: None,
+                        topologies: &spur_core::topology::TopologySet::default(),
                         fabric: None,
                         busy_until: &HashMap::new(),
                         preemption_handoffs: &HashMap::new(),
@@ -3074,7 +3076,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3148,7 +3150,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3176,7 +3178,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3208,7 +3210,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3235,7 +3237,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3276,7 +3278,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3323,7 +3325,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3353,7 +3355,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3387,7 +3389,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3425,7 +3427,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3473,7 +3475,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3513,7 +3515,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3564,7 +3566,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3616,7 +3618,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3678,7 +3680,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[reservation],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3718,7 +3720,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3761,7 +3763,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3796,7 +3798,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3832,7 +3834,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3895,7 +3897,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3922,7 +3924,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3951,7 +3953,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -3984,7 +3986,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4016,7 +4018,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4062,7 +4064,10 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: Some(&topology),
+            topologies: &spur_core::topology::TopologySet::single(
+                spur_core::topology::DEFAULT_TOPOLOGY,
+                spur_core::topology::Topology::Tree(topology),
+            ),
             script_placement_default: Default::default(),
         };
 
@@ -4099,7 +4104,10 @@ mod tests {
                         nodes: &nodes,
                         partitions: &partitions,
                         reservations: &[],
-                        topology: Some(&topology),
+                        topologies: &spur_core::topology::TopologySet::single(
+                            spur_core::topology::DEFAULT_TOPOLOGY,
+                            spur_core::topology::Topology::Block(topology),
+                        ),
                         fabric: None,
                         busy_until: &busy_until,
                         preemption_handoffs: &HashMap::new(),
@@ -4161,7 +4169,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4188,7 +4196,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4220,7 +4228,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4255,7 +4263,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4290,7 +4298,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4332,7 +4340,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4359,7 +4367,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4386,7 +4394,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4423,7 +4431,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
@@ -4455,7 +4463,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
@@ -4478,7 +4486,7 @@ mod tests {
                 nodes,
                 partitions: &partitions,
                 reservations: &[],
-                topology: None,
+                topologies: &spur_core::topology::TopologySet::default(),
                 busy_until: &HashMap::new(),
                 preemption_handoffs: &HashMap::new(),
                 partition_node_usage: &Default::default(),
@@ -4608,7 +4616,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
@@ -4635,7 +4643,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4661,7 +4669,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4690,7 +4698,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4737,7 +4745,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4776,7 +4784,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4827,7 +4835,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4865,7 +4873,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -4970,7 +4978,7 @@ mod tests {
             nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             preemption_handoffs: &Default::default(),
             partition_node_usage: &Default::default(),
             script_placement_default: Default::default(),
@@ -5528,7 +5536,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
@@ -5557,7 +5565,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -5597,7 +5605,7 @@ mod tests {
                 nodes: &nodes,
                 partitions: &partitions,
                 reservations: &[],
-                topology: None,
+                topologies: &spur_core::topology::TopologySet::default(),
                 script_placement_default: Default::default(),
             };
 
@@ -5642,7 +5650,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
         let assignments = sched.schedule(&pending, &cluster);
@@ -5695,7 +5703,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -5734,7 +5742,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -5773,7 +5781,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &reservations,
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -5815,7 +5823,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[future_reservation],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -5859,7 +5867,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[future_reservation],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -5911,7 +5919,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[reservation],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -5972,7 +5980,7 @@ mod tests {
             nodes: &nodes,
             partitions: &partitions,
             reservations: &[reservation],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
 
@@ -6191,7 +6199,7 @@ mod tests {
             nodes,
             partitions,
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             busy_until: &busy_until,
             preemption_handoffs: &HashMap::new(),
             partition_node_usage: &Default::default(),
@@ -6271,7 +6279,7 @@ mod tests {
             nodes: std::slice::from_ref(&node),
             partitions: &[],
             reservations: &[],
-            topology: None,
+            topologies: &spur_core::topology::TopologySet::default(),
             busy_until: &HashMap::new(),
             preemption_handoffs: &HashMap::new(),
             partition_node_usage: &Default::default(),
