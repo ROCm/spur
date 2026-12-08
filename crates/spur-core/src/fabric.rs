@@ -981,7 +981,9 @@ mod tests {
     #[test]
     fn only_participating_kinds_take_part_in_fabric() {
         let mut resources = nodes()[0].total_resources.clone();
-        resources.devices.push(nic(42));
+        let mut nic = nic(42);
+        nic.topology = resources.devices[0].topology.clone();
+        resources.devices.push(nic);
         let ids: Vec<_> = fabric_devices(&resources)
             .map(|d| (d.gres_name.as_str(), d.stable_id))
             .collect();
@@ -989,8 +991,8 @@ mod tests {
         for device in fabric_devices_mut(&mut resources) {
             device.topology = None;
         }
-        assert!(resources.devices.iter().all(|d| d.topology.is_none()));
-        assert!(resources.devices[1].gres_name == "nic");
+        assert!(resources.devices[0].topology.is_none());
+        assert!(resources.devices[1].topology.is_some());
     }
 
     #[test]
