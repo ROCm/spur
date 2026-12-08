@@ -67,6 +67,19 @@ reaches one of these entries and does not recover until it is upgraded. Every
 node of a cluster job must also run a ``spurd`` that supports cluster jobs; see
 :doc:`managed-kubernetes`.
 
+Account default QOS compatibility
+---------------------------------
+
+Account default QOS (``sacctmgr add/modify account ... defaultqos=``) adds a
+``default_qos`` column to the ``accounts`` table, created automatically at
+startup. Upgrade every controller before setting one. An older controller
+ignores the field: ``sacctmgr`` reports the account as added or modified, but no
+default is stored.
+
+**Rollback.** An older controller leaves the column in place but does not read
+it. Jobs without ``--qos`` whose user has no default of their own fall through
+to the cluster ``accounting.default_qos`` again.
+
 Single-Host: ``spur self-update``
 ---------------------------------
 
