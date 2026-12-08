@@ -1699,6 +1699,7 @@ impl ClusterManager {
                 &spec,
                 self.live_k8s_cluster_job(&k8s.name),
                 self.cluster_loops_started,
+                &config.cgroup,
             )
             .map_err(submit_error_from_k8s_denial)?;
         }

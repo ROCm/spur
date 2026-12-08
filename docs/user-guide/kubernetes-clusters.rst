@@ -236,7 +236,17 @@ named ``spurk8s_<job id>.slice``.
 - **Memory.** The cluster may use at most your job's memory on that node. The
   limit is hard, and the cluster cannot use swap. A pod that allocates past it
   is killed for running out of memory, and the node and the rest of the cluster
-  keep running.
+  keep running. Memory is always limited for a cluster job, even where the
+  administrator has turned memory limits off for ordinary jobs
+  (``constrain_ram_space = false``). The limit is never more than the memory
+  the node can give jobs, even if the administrator allows jobs to exceed their
+  request (``allowed_ram_percent`` above 100).
+- **A request that is too small is refused.** If you ask for memory with
+  ``--mem``, the job is refused at submit when the limit it gives each node
+  cannot hold Kubernetes: more than 1792 MiB is needed on a one-node cluster
+  and more than 768 MiB on a worker. The message names the minimum. A request
+  made with ``--mem-per-cpu`` or ``--mem-per-gpu``, or no request, is not
+  checked at submit; a node whose allocation is too small then fails at start.
 - **Kubernetes sees the allocation.** ``kubectl describe node`` shows the
   allocation as the node's ``Allocatable``, so the scheduler places pods within
   it. ``Capacity`` still shows the whole machine. On each node part of the
@@ -246,7 +256,12 @@ named ``spurk8s_<job id>.slice``.
   outgrows what is left is evicted or killed.
 - **Your script is limited separately.** The job script runs in the job's own
   cgroup under the same numbers, so the script and the cluster do not share one
-  budget: each may reach the limit.
+  budget: each may reach the limit. Together they can use up to twice the job's
+  memory on a node. A single shared limit is planned.
+
+A cluster that was started before the Spur version that added these limits is
+not limited, and stays that way until its job ends. Cancel the job and submit
+it again to get the limits.
 
 Not limited: disk I/O, network bandwidth, and devices (an exclusive job holds
 every device of its nodes, so a pod can use any of them). The number of

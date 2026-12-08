@@ -109,7 +109,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   `docs/knowledge/execution/containers-k0s.md`.
 - A job cluster's k0s unit runs in a slice; the legacy cluster's unit text must stay byte for
   byte. The slice's numbers come from the launch record, never the job cgroup (it does not exist
-  yet). Details: `docs/knowledge/execution/containers-k0s.md`.
+  yet). A cluster's memory is always bounded and capped at the node's usable memory, whatever
+  `[cgroup]` says for ordinary jobs. Details: `docs/knowledge/execution/containers-k0s.md`.
 - Only a root agent advertises `CAP_K8S_JOB_CLUSTER` (`advertises_k8s_job_cluster` in `reporter.rs`):
   k0s needs root, so a non-root node gets the same controller back-off as an agent that predates it.
 

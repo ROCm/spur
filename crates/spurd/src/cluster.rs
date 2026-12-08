@@ -2668,6 +2668,7 @@ impl K0sAgent {
             &self.cgroup,
             &allocation,
             host.spur_root_cpus.as_deref(),
+            host.usable_memory_bytes(&allocation),
         );
         Ok((budget, host))
     }
@@ -6491,6 +6492,7 @@ mod tests {
         HostFacts {
             cpus: 4,
             mem_total_bytes: 8 * TEST_GIB,
+            spur_root_memory_max_bytes: None,
             spur_root_cpus: Some("0-3".to_string()),
         }
     }
@@ -6683,6 +6685,38 @@ mod tests {
                 "start spurk8s_7.slice",
                 "start spurk8s_7.slice"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cluster_never_gets_more_memory_than_the_node_can_give() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(
+            dir.path(),
+            &log,
+            Some(JobAllocation {
+                memory_mb: 6 * 1024,
+                ..recorded_job()
+            }),
+        );
+        agent.set_cgroup_config(spur_core::config::CgroupConfig {
+            allowed_ram_percent: 150,
+            constrain_ram_space: false,
+            ..Default::default()
+        });
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+
+        // 6 GiB at 150% is 9 GiB on an 8 GiB node.
+        let slice = render_slice(7, confined.new_slice.as_ref().unwrap());
+        assert!(
+            slice.contains(&format!("MemoryMax={}\n", 8 * TEST_GIB)),
+            "{slice}"
+        );
+        let kubelet = confined.confinement.unwrap().kubelet_args;
+        assert_eq!(
+            kubelet.last().map(String::as_str),
+            Some("--system-reserved=cpu=2,memory=524288Ki")
         );
     }
 

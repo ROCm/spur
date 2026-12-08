@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::CgroupConfig;
 use crate::job::JobId;
 
 const MAX_NAME_LEN: usize = 63;
@@ -14,6 +15,30 @@ const MAX_NAME_LEN: usize = 63;
 /// Where each cluster job's kubeconfig lives on the node hosting its cluster, one directory per
 /// job. `/run` so a credential never survives a reboot.
 pub const K8S_JOB_RUN_DIR: &str = "/run/spur/k8s";
+
+const MIB: u64 = 1024 * 1024;
+
+/// Memory of the slice that lives outside the pods' cgroup: k0s, the kubelet and containerd.
+/// Measured about 0.3 GiB on a worker. Holding it back keeps the pods' cap below the slice's
+/// limit, so eviction and the pods' own OOM kill act before the slice thrashes.
+pub const WORKER_OVERHEAD_RESERVE_BYTES: u64 = 512 * MIB;
+
+/// A single-node cluster also runs the whole control plane beside the pods (measured 0.7 to
+/// 1.5 GiB with pods running).
+pub const SINGLE_NODE_OVERHEAD_RESERVE_BYTES: u64 = 1536 * MIB;
+
+/// The pods need at least this much above the overhead reserve to be worth starting.
+pub const MIN_POD_HEADROOM_BYTES: u64 = 256 * MIB;
+
+/// A node's memory limit must exceed this to host a Kubernetes node and any pod.
+pub fn memory_floor_bytes(single_node: bool) -> u64 {
+    let overhead = if single_node {
+        SINGLE_NODE_OVERHEAD_RESERVE_BYTES
+    } else {
+        WORKER_OVERHEAD_RESERVE_BYTES
+    };
+    overhead + MIN_POD_HEADROOM_BYTES
+}
 
 pub fn kubeconfig_path(job_id: JobId) -> PathBuf {
     PathBuf::from(K8S_JOB_RUN_DIR)
@@ -65,6 +90,46 @@ impl K8sJobSpec {
             ));
         }
         Ok(())
+    }
+
+    /// Refuses a per-node memory request whose limit cannot hold a Kubernetes node. Only a request
+    /// of `--mem` per node is judged: the memory of `--mem-per-cpu` or `--mem-per-gpu` depends on
+    /// the cores or GPUs each node ends up with, so it is left to the agent's own check at start.
+    /// A cluster whose nodes are all control-plane nodes runs no kubelet and has no floor.
+    pub fn validate_memory(
+        &self,
+        num_nodes: u32,
+        memory_per_node_mb: Option<u64>,
+        cgroup: &CgroupConfig,
+    ) -> Result<(), String> {
+        let single_node = num_nodes <= 1;
+        let Some(memory_mb) =
+            memory_per_node_mb.filter(|_| single_node || self.control_plane < num_nodes)
+        else {
+            return Ok(());
+        };
+        let Some(limit) = cgroup
+            .for_cluster_job()
+            .limits_for(1, memory_mb, 0, &[])
+            .and_then(|limits| limits.memory_max_bytes)
+        else {
+            return Ok(());
+        };
+        let floor = memory_floor_bytes(single_node);
+        if limit > floor {
+            return Ok(());
+        }
+        let role = if single_node {
+            "a single-node Kubernetes cluster"
+        } else {
+            "a Kubernetes worker node"
+        };
+        Err(format!(
+            "--mem={memory_mb}M gives each node a memory limit of {} MiB, which is too small \
+             for {role}: it must be more than {} MiB; request more memory per node",
+            limit / MIB,
+            floor / MIB
+        ))
     }
 }
 
@@ -157,6 +222,68 @@ mod tests {
     #[test]
     fn validate_accepts_control_plane_equal_to_node_count() {
         assert_eq!(spec("dev", 3).validate(3), Ok(()));
+    }
+
+    #[test]
+    fn a_single_node_cluster_needs_more_than_its_floor() {
+        let cgroup = CgroupConfig::default();
+        let check = |mb| spec("dev", 1).validate_memory(1, Some(mb), &cgroup);
+        let err = check(1500).unwrap_err();
+        assert!(err.contains("1500M") && err.contains("1792 MiB"), "{err}");
+        assert!(check(1792).is_err(), "the floor itself is refused");
+        assert_eq!(check(1793), Ok(()));
+        assert_eq!(check(8192), Ok(()));
+    }
+
+    #[test]
+    fn a_worker_needs_more_than_its_floor() {
+        let cgroup = CgroupConfig::default();
+        let check = |mb| spec("dev", 1).validate_memory(3, Some(mb), &cgroup);
+        let err = check(700).unwrap_err();
+        assert!(err.contains("worker") && err.contains("768 MiB"), "{err}");
+        assert!(check(768).is_err());
+        assert_eq!(check(769), Ok(()));
+        assert_eq!(
+            check(1500),
+            Ok(()),
+            "enough for a worker, not for a single node"
+        );
+    }
+
+    #[test]
+    fn no_explicit_memory_or_no_kubelet_has_no_floor() {
+        let cgroup = CgroupConfig::default();
+        assert_eq!(spec("dev", 1).validate_memory(1, None, &cgroup), Ok(()));
+        assert_eq!(
+            spec("dev", 3).validate_memory(3, Some(100), &cgroup),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_floor_applies_to_the_limit_the_request_gives() {
+        let generous = CgroupConfig {
+            allowed_ram_percent: 150,
+            ..CgroupConfig::default()
+        };
+        assert_eq!(
+            spec("dev", 1).validate_memory(3, Some(600), &generous),
+            Ok(())
+        );
+        let strict = CgroupConfig {
+            allowed_ram_percent: 50,
+            ..CgroupConfig::default()
+        };
+        assert!(spec("dev", 1)
+            .validate_memory(3, Some(1200), &strict)
+            .is_err());
+        let unconstrained = CgroupConfig {
+            constrain_ram_space: false,
+            ..CgroupConfig::default()
+        };
+        assert!(spec("dev", 1)
+            .validate_memory(1, Some(1500), &unconstrained)
+            .is_err());
     }
 
     #[test]

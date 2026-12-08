@@ -443,6 +443,15 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   and `cgroup_limit_files` for the CPU list. Change one of them and the slice follows; do not copy
   their logic. Memory maps to `MemoryMax=` and cores to `AllowedCPUs=`; they already include spec
   cores, `reserved_memory_mb` and the `[[nodes]]` caps.
+  Memory is always bounded for a cluster job: `CgroupConfig::for_cluster_job` forces
+  `constrain_ram_space` (and `enabled`) on, whatever the site set for ordinary jobs, so a slice
+  always has a `MemoryMax=`. The slice sits outside the `/spur` cgroup tree, so no ancestor limit
+  covers it: `MemoryMax=` is `min(limit from limits_for, HostFacts::usable_memory_bytes)`, where
+  usable memory is the job's recorded `memory_ceiling_mb` when non-zero (the controller's
+  `total_resources.memory_mb` for the node, which is detected memory less `reserved_memory_mb`
+  and under the `[[nodes]]` cap), else the `spur/` root's `memory.max` when it holds a number, else
+  `MemTotal`, never above `MemTotal`. `--system-reserved` is computed from the same capped value.
+  This applies only to cluster jobs; the job's own script cgroup keeps the plain `limits_for`.
   Without pinned cores (`constrain_cores = false`) the CPU set is the `spur/` root's
   `cpuset.cpus.effective`. That root exists only once a job has passed its gate, so for the first
   cluster job after a boot the recorded ids are used unchecked, as `setup_cgroup` does when it
@@ -476,7 +485,11 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   control plane shares the slice) and `Allocatable` is that minus the 100Mi eviction margin. The
   pods' cap must sit below the slice's `MemoryMax`: otherwise the kubelet's eviction never fires and
   the kernel thrashes inside the slice before the pods' own OOM kill acts. An allocation not above
-  the overhead plus 256Mi is refused as a `JobRefused` (non-retryable). `--reserved-cpus` is
+  the overhead plus 256Mi is refused as a `JobRefused` (non-retryable). The overhead constants and
+  `memory_floor_bytes` live in `spur_core::k8s_job`, shared with submit: `K8sJobSpec::validate_memory`
+  (run from `k8s_submit_ruling`) refuses a `--mem` whose cluster limit is not above the floor, for
+  one node (single role) or when a worker exists; `--mem-per-cpu`/`--mem-per-gpu` and exclusive jobs
+  with no request are admitted at submit and left to the agent's check, which stays the backstop. `--reserved-cpus` is
   refused by the kubelet next to k0s's reserved-cgroup settings. A controller gets only `Slice=`.
 - Adoption reads `Slice=` and the quoted arguments back from the unit (`parse_unit`), so a
   re-render is identical. A start for a role already tracked, or whose spurd unit is running but

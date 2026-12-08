@@ -4,7 +4,7 @@
 //! Submit-time rules for Kubernetes cluster jobs (`JobSpec.k8s`).
 
 use spur_core::auth::Identity;
-use spur_core::config::AuthConfig;
+use spur_core::config::{AuthConfig, CgroupConfig};
 use spur_core::job::{JobId, JobSpec};
 use spur_core::node::{Node, CAP_K8S_JOB_CLUSTER};
 use spur_core::rbac::resolve_role;
@@ -53,10 +53,12 @@ impl K8sSubmitDenied {
 /// Structural rules. `Ok(())` when `spec.k8s` is `None`.
 /// `name_owner` is the id of a job that has not ended and already uses this cluster name, if any.
 /// `cluster_enabled` is whether this controller booted with the cluster loops running.
+/// `cgroup` is the site's limits config, which turns a memory request into the limit a node gets.
 pub fn k8s_submit_ruling(
     spec: &JobSpec,
     name_owner: Option<JobId>,
     cluster_enabled: bool,
+    cgroup: &CgroupConfig,
 ) -> Result<(), K8sSubmitDenied> {
     let Some(k8s) = spec.k8s.as_ref() else {
         return Ok(());
@@ -65,6 +67,8 @@ pub fn k8s_submit_ruling(
         return Err(K8sSubmitDenied::FeatureOff);
     }
     k8s.validate(spec.num_nodes)
+        .map_err(K8sSubmitDenied::Invalid)?;
+    k8s.validate_memory(spec.num_nodes, spec.memory_per_node_mb, cgroup)
         .map_err(K8sSubmitDenied::Invalid)?;
     if !spec.exclusive {
         return Err(K8sSubmitDenied::NotExclusive);
@@ -821,7 +825,10 @@ mod tests {
             array_spec: Some("1-3".into()),
             ..Default::default()
         };
-        assert_eq!(k8s_submit_ruling(&spec, Some(9), true), Ok(()));
+        assert_eq!(
+            k8s_submit_ruling(&spec, Some(9), true, &CgroupConfig::default()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -831,7 +838,7 @@ mod tests {
             ..cluster_spec()
         };
         assert!(matches!(
-            k8s_submit_ruling(&bad_name, None, true),
+            k8s_submit_ruling(&bad_name, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Invalid(_))
         ));
         let too_many_cp = JobSpec {
@@ -840,9 +847,34 @@ mod tests {
             ..cluster_spec()
         };
         assert!(matches!(
-            k8s_submit_ruling(&too_many_cp, None, true),
+            k8s_submit_ruling(&too_many_cp, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn ruling_refuses_a_memory_request_below_the_nodes_floor() {
+        let cgroup = CgroupConfig::default();
+        let single = JobSpec {
+            num_nodes: 1,
+            memory_per_node_mb: Some(1500),
+            ..cluster_spec()
+        };
+        let Err(K8sSubmitDenied::Invalid(msg)) = k8s_submit_ruling(&single, None, true, &cgroup)
+        else {
+            panic!("a request below the floor is refused");
+        };
+        assert!(msg.contains("1792 MiB"), "{msg}");
+        let roomy = JobSpec {
+            memory_per_node_mb: Some(4096),
+            ..single.clone()
+        };
+        assert_eq!(k8s_submit_ruling(&roomy, None, true, &cgroup), Ok(()));
+        let none = JobSpec {
+            memory_per_node_mb: None,
+            ..single
+        };
+        assert_eq!(k8s_submit_ruling(&none, None, true, &cgroup), Ok(()));
     }
 
     #[test]
@@ -852,7 +884,7 @@ mod tests {
             ..cluster_spec()
         };
         assert_eq!(
-            k8s_submit_ruling(&spec, None, true),
+            k8s_submit_ruling(&spec, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::NotExclusive)
         );
     }
@@ -864,7 +896,7 @@ mod tests {
             ..cluster_spec()
         };
         assert_eq!(
-            k8s_submit_ruling(&spec, None, true),
+            k8s_submit_ruling(&spec, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Requeue)
         );
     }
@@ -876,7 +908,7 @@ mod tests {
             ..cluster_spec()
         };
         assert_eq!(
-            k8s_submit_ruling(&spec, None, true),
+            k8s_submit_ruling(&spec, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Srun)
         );
         assert!(K8sSubmitDenied::Srun.message().contains("srun"));
@@ -897,15 +929,15 @@ mod tests {
             ..cluster_spec()
         };
         assert_eq!(
-            k8s_submit_ruling(&array, None, true),
+            k8s_submit_ruling(&array, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Unsupported("job arrays"))
         );
         assert_eq!(
-            k8s_submit_ruling(&het, None, true),
+            k8s_submit_ruling(&het, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Unsupported("heterogeneous jobs"))
         );
         assert_eq!(
-            k8s_submit_ruling(&container, None, true),
+            k8s_submit_ruling(&container, None, true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Unsupported("container images"))
         );
     }
@@ -913,7 +945,7 @@ mod tests {
     #[test]
     fn ruling_rejects_name_in_use() {
         assert_eq!(
-            k8s_submit_ruling(&cluster_spec(), Some(42), true),
+            k8s_submit_ruling(&cluster_spec(), Some(42), true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::NameInUse {
                 name: "dev".into(),
                 job: 42
@@ -930,7 +962,7 @@ mod tests {
             ..cluster_spec()
         };
         assert!(matches!(
-            k8s_submit_ruling(&spec, Some(1), true),
+            k8s_submit_ruling(&spec, Some(1), true, &CgroupConfig::default()),
             Err(K8sSubmitDenied::Invalid(_))
         ));
     }
@@ -938,15 +970,21 @@ mod tests {
     #[test]
     fn ruling_refuses_a_cluster_job_when_the_feature_is_off() {
         assert_eq!(
-            k8s_submit_ruling(&cluster_spec(), None, false),
+            k8s_submit_ruling(&cluster_spec(), None, false, &CgroupConfig::default()),
             Err(K8sSubmitDenied::FeatureOff)
         );
-        assert_eq!(k8s_submit_ruling(&JobSpec::default(), None, false), Ok(()));
+        assert_eq!(
+            k8s_submit_ruling(&JobSpec::default(), None, false, &CgroupConfig::default()),
+            Ok(())
+        );
     }
 
     #[test]
     fn ruling_accepts_valid_exclusive_cluster_job() {
-        assert_eq!(k8s_submit_ruling(&cluster_spec(), None, true), Ok(()));
+        assert_eq!(
+            k8s_submit_ruling(&cluster_spec(), None, true, &CgroupConfig::default()),
+            Ok(())
+        );
     }
 
     #[test]

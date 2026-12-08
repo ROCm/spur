@@ -2613,6 +2613,17 @@ impl CgroupConfig {
         (Some(memory_max), Some(soft), swap_max)
     }
 
+    /// The config a cluster job's limits are derived from: cgroups on and memory always bounded,
+    /// whatever the site chose for ordinary jobs, because nothing above the cluster's slice
+    /// bounds it.
+    pub fn for_cluster_job(&self) -> Self {
+        Self {
+            enabled: true,
+            constrain_ram_space: true,
+            ..self.clone()
+        }
+    }
+
     /// Limits for a job budgeted `cpus`/`memory_mb` on `cpu_ids`. `ceiling_mb` is
     /// the node's schedulable memory, applied only when `memory_mb` is 0 (no
     /// request of its own); 0 means no ceiling is known. `None` when disabled —

@@ -8,23 +8,14 @@
 
 use anyhow::Context;
 use spur_core::config::{CgroupConfig, CgroupLimits};
+use spur_core::k8s_job::{
+    memory_floor_bytes, SINGLE_NODE_OVERHEAD_RESERVE_BYTES, WORKER_OVERHEAD_RESERVE_BYTES,
+};
 
 use crate::cluster::{ClusterRole, SPURD_UNIT_MARKER};
 
 const SLICE_PREFIX: &str = "spurk8s_";
 const SLICE_SUFFIX: &str = ".slice";
-
-/// Memory of the slice that lives outside the pods' cgroup: k0s, the kubelet and containerd.
-/// Measured about 0.3 GiB on a worker. Holding it back keeps the pods' cap below the slice's
-/// limit, so eviction and the pods' own OOM kill act before the slice thrashes.
-pub const WORKER_OVERHEAD_RESERVE_BYTES: i128 = 512 * 1024 * 1024;
-
-/// A single-node cluster also runs the whole control plane beside the pods (measured 0.7 to
-/// 1.5 GiB with pods running).
-pub const SINGLE_NODE_OVERHEAD_RESERVE_BYTES: i128 = 1536 * 1024 * 1024;
-
-/// The pods need at least this much above the overhead reserve to be worth starting.
-const MIN_POD_HEADROOM_BYTES: i128 = 256 * 1024 * 1024;
 
 /// The allocation is too small to hold the overhead of a Kubernetes node and any pod.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,11 +38,11 @@ impl std::fmt::Display for AllocationTooSmall {
 impl std::error::Error for AllocationTooSmall {}
 
 fn overhead_reserve(role: ClusterRole) -> i128 {
-    if role == ClusterRole::Single {
+    i128::from(if role == ClusterRole::Single {
         SINGLE_NODE_OVERHEAD_RESERVE_BYTES
     } else {
         WORKER_OVERHEAD_RESERVE_BYTES
-    }
+    })
 }
 
 /// What the agent recorded for a job on this node when it launched it.
@@ -71,7 +62,8 @@ pub struct ClusterBudget {
     /// when no CPU bound is known, which leaves the slice unbounded in CPUs.
     pub cpus: Option<String>,
     pub cpu_count: Option<u32>,
-    pub memory_max_bytes: Option<u64>,
+    /// Always set: the job cgroup's limit, capped at what the node can give.
+    pub memory_max_bytes: u64,
 }
 
 /// What the host has, for sizing the kubelet's reservation and the CPU set.
@@ -79,6 +71,8 @@ pub struct ClusterBudget {
 pub struct HostFacts {
     pub cpus: u32,
     pub mem_total_bytes: u64,
+    /// `memory.max` of Spur's cgroup root; None when that cgroup does not exist or is unlimited.
+    pub spur_root_memory_max_bytes: Option<u64>,
     /// `cpuset.cpus.effective` of Spur's cgroup root; None when that cgroup does not exist.
     pub spur_root_cpus: Option<String>,
 }
@@ -86,19 +80,27 @@ pub struct HostFacts {
 impl ClusterBudget {
     /// The limits the job's cgroup gets for `job`, by the functions that configure it
     /// (`CgroupConfig::limits_for`, the root-cpuset trim, `cgroup_limit_files`), so the slice and
-    /// the cgroup cannot drift. A node with cgroups off still bounds the cluster's memory, but
-    /// has no CPU set to mirror.
+    /// the cgroup cannot drift. Memory is always bounded, whatever the site set for ordinary jobs,
+    /// and never above `usable_memory_bytes`: the slice sits outside Spur's cgroup tree, so no
+    /// ancestor limit covers it. A node with cgroups off has no CPU set to mirror.
     pub fn from_allocation(
         cgroup: &CgroupConfig,
         job: &JobAllocation,
         spur_root_cpus: Option<&str>,
+        usable_memory_bytes: u64,
     ) -> Self {
-        let mut enabled = cgroup.clone();
-        enabled.enabled = true;
-        let Some(limits) =
-            enabled.limits_for(job.cpus, job.memory_mb, job.memory_ceiling_mb, &job.cpu_ids)
-        else {
-            return Self::unbounded();
+        let limits = cgroup.for_cluster_job().limits_for(
+            job.cpus,
+            job.memory_mb,
+            job.memory_ceiling_mb,
+            &job.cpu_ids,
+        );
+        let Some(limits) = limits else {
+            return Self {
+                cpus: None,
+                cpu_count: None,
+                memory_max_bytes: usable_memory_bytes,
+            };
         };
         let cpus = cgroup
             .enabled
@@ -107,15 +109,9 @@ impl ClusterBudget {
         Self {
             cpu_count: cpus.as_ref().map(|(_, count)| *count),
             cpus: cpus.map(|(list, _)| list),
-            memory_max_bytes: limits.memory_max_bytes,
-        }
-    }
-
-    fn unbounded() -> Self {
-        Self {
-            cpus: None,
-            cpu_count: None,
-            memory_max_bytes: None,
+            memory_max_bytes: limits
+                .memory_max_bytes
+                .map_or(usable_memory_bytes, |max| max.min(usable_memory_bytes)),
         }
     }
 }
@@ -173,9 +169,7 @@ pub fn render_slice(job: u32, budget: &ClusterBudget) -> String {
     if let Some(cpus) = &budget.cpus {
         text.push_str(&format!("AllowedCPUs={cpus}\n"));
     }
-    if let Some(memory) = budget.memory_max_bytes {
-        text.push_str(&format!("MemoryMax={memory}\n"));
-    }
+    text.push_str(&format!("MemoryMax={}\n", budget.memory_max_bytes));
     // Kubernetes assumes no swap, and a pod that grows slowly past `MemoryMax` would swap instead
     // of being OOM-killed, leaving the node NotReady for minutes; so whatever the job allows.
     text.push_str("MemorySwapMax=0\n");
@@ -224,20 +218,18 @@ fn system_reserved(
         }
     }
     let host_mem = i128::from(host.mem_total_bytes);
-    let allocated = budget
-        .memory_max_bytes
-        .map_or(host_mem, |max| i128::from(max).min(host_mem));
+    let allocated = i128::from(budget.memory_max_bytes).min(host_mem);
     let overhead = overhead_reserve(role);
-    let minimum = overhead + MIN_POD_HEADROOM_BYTES;
+    let minimum = i128::from(memory_floor_bytes(role == ClusterRole::Single));
     if allocated <= minimum {
         return Err(AllocationTooSmall {
             allocated_bytes: u64::try_from(allocated).unwrap_or(0),
             minimum_bytes: u64::try_from(minimum).unwrap_or(u64::MAX),
         });
     }
-    let memory = host_mem - allocated + overhead;
+    let memory = u128::try_from(host_mem - allocated + overhead).unwrap_or(0);
     // Rounded up: the pods' cap must never exceed `allocated - overhead`.
-    reserved.push(format!("memory={}Ki", (memory + 1023) / 1024));
+    reserved.push(format!("memory={}Ki", memory.div_ceil(1024)));
     Ok(reserved)
 }
 
@@ -268,21 +260,38 @@ pub fn count_cpus(list: &str) -> anyhow::Result<u32> {
 }
 
 impl HostFacts {
+    /// What the node can give a cluster job: the job's recorded ceiling, which already excludes
+    /// the node's reserved memory; failing that the `spur/` root's `memory.max`, else `MemTotal`.
+    /// Never above `MemTotal`.
+    pub fn usable_memory_bytes(&self, job: &JobAllocation) -> u64 {
+        let usable = match job.memory_ceiling_mb {
+            0 => self
+                .spur_root_memory_max_bytes
+                .unwrap_or(self.mem_total_bytes),
+            mb => mb.saturating_mul(1024 * 1024),
+        };
+        usable.min(self.mem_total_bytes)
+    }
+
     /// The kubelet counts the host's online CPUs and `MemTotal`, whatever spurd's own affinity.
     #[cfg_attr(test, allow(dead_code))]
     pub fn read() -> anyhow::Result<Self> {
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
             .context("read the online CPU list")?;
         let meminfo = std::fs::read_to_string("/proc/meminfo").context("read /proc/meminfo")?;
-        let root = std::path::Path::new(crate::executor::CGROUP_ROOT).join("cpuset.cpus.effective");
-        let spur_root_cpus = std::fs::read_to_string(root)
+        let root = std::path::Path::new(crate::executor::CGROUP_ROOT);
+        let spur_root_cpus = std::fs::read_to_string(root.join("cpuset.cpus.effective"))
             .ok()
             .map(|list| list.trim().to_string())
             .filter(|list| !list.is_empty());
+        let spur_root_memory_max_bytes = std::fs::read_to_string(root.join("memory.max"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
         Ok(Self {
             cpus: count_cpus(&online)?,
             mem_total_bytes: parse_mem_total_bytes(&meminfo)
                 .context("MemTotal missing from /proc/meminfo")?,
+            spur_root_memory_max_bytes,
             spur_root_cpus,
         })
     }
@@ -292,7 +301,7 @@ impl HostFacts {
 mod tests {
     use super::*;
 
-    fn budget(cpus: Option<&str>, count: Option<u32>, mem: Option<u64>) -> ClusterBudget {
+    fn budget(cpus: Option<&str>, count: Option<u32>, mem: u64) -> ClusterBudget {
         ClusterBudget {
             cpus: cpus.map(String::from),
             cpu_count: count,
@@ -304,6 +313,7 @@ mod tests {
         HostFacts {
             cpus,
             mem_total_bytes: 8 * GIB,
+            spur_root_memory_max_bytes: None,
             spur_root_cpus: Some("0-3".to_string()),
         }
     }
@@ -334,28 +344,96 @@ mod tests {
             &CgroupConfig::default(),
             &job(&[0, 1], 3072, 0),
             Some("0-3"),
+            8 * GIB,
         );
         assert_eq!(
             b,
             ClusterBudget {
                 cpus: Some("0,1".into()),
                 cpu_count: Some(2),
-                memory_max_bytes: Some(3 * GIB),
+                memory_max_bytes: 3 * GIB,
             }
         );
     }
 
+    fn budget_for(
+        cgroup: &CgroupConfig,
+        allocation: &JobAllocation,
+        host: &HostFacts,
+    ) -> ClusterBudget {
+        ClusterBudget::from_allocation(
+            cgroup,
+            allocation,
+            host.spur_root_cpus.as_deref(),
+            host.usable_memory_bytes(allocation),
+        )
+    }
+
     #[test]
     fn a_job_with_no_memory_budget_gets_the_nodes_ceiling() {
-        let b = ClusterBudget::from_allocation(
+        let b = budget_for(
             &CgroupConfig::default(),
             &job(&[0, 1, 2, 3], 0, 7941),
-            Some("0-3"),
+            &host(4),
         );
-        assert_eq!(b.memory_max_bytes, Some(7941 * 1024 * 1024));
-        let unbounded =
-            ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[0], 0, 0), Some("0-3"));
-        assert_eq!(unbounded.memory_max_bytes, None);
+        assert_eq!(b.memory_max_bytes, 7941 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_job_with_no_memory_budget_and_no_ceiling_gets_the_hosts_memory() {
+        let mut facts = host(4);
+        let b = budget_for(&CgroupConfig::default(), &job(&[0], 0, 0), &facts);
+        assert_eq!(b.memory_max_bytes, 8 * GIB);
+        facts.spur_root_memory_max_bytes = Some(6 * GIB);
+        let b = budget_for(&CgroupConfig::default(), &job(&[0], 0, 0), &facts);
+        assert_eq!(
+            b.memory_max_bytes,
+            6 * GIB,
+            "the spur root's limit wins over MemTotal"
+        );
+    }
+
+    #[test]
+    fn the_ceiling_is_not_replaced_by_the_spur_roots_limit_and_never_exceeds_the_host() {
+        let mut facts = host(4);
+        facts.spur_root_memory_max_bytes = Some(6 * GIB);
+        assert_eq!(facts.usable_memory_bytes(&job(&[0], 0, 7168)), 7 * GIB);
+        assert_eq!(facts.usable_memory_bytes(&job(&[0], 0, 64 * 1024)), 8 * GIB);
+    }
+
+    #[test]
+    fn a_memory_limit_above_what_the_node_can_give_is_capped() {
+        let generous = CgroupConfig {
+            allowed_ram_percent: 150,
+            ..CgroupConfig::default()
+        };
+        // 6 GiB at 150% is 9 GiB on an 8 GiB node.
+        let b = budget_for(&generous, &job(&[0, 1], 6 * 1024, 0), &host(4));
+        assert_eq!(b.memory_max_bytes, 8 * GIB);
+        let within = budget_for(&generous, &job(&[0, 1], 2 * 1024, 0), &host(4));
+        assert_eq!(within.memory_max_bytes, 3 * GIB);
+        let by_ceiling = budget_for(&generous, &job(&[0, 1], 6 * 1024, 7168), &host(4));
+        assert_eq!(by_ceiling.memory_max_bytes, 7 * GIB);
+    }
+
+    #[test]
+    fn memory_is_bounded_whatever_the_site_set_for_ordinary_jobs() {
+        for (ram, swap) in [(false, false), (false, true), (true, false)] {
+            let cgroup = CgroupConfig {
+                constrain_ram_space: ram,
+                constrain_swap: swap,
+                ..CgroupConfig::default()
+            };
+            let b = budget_for(&cgroup, &job(&[0, 1], 3072, 0), &host(4));
+            assert_eq!(b.memory_max_bytes, 3 * GIB, "ram={ram} swap={swap}");
+            assert!(render_slice(7, &b).contains("MemoryMax=3221225472\n"));
+            let args = kubelet_extra_args(ClusterRole::Worker, 7, &b, &host(4)).unwrap();
+            assert_eq!(
+                args.last().map(String::as_str),
+                Some("--system-reserved=cpu=2,memory=5767168Ki"),
+                "ram={ram} swap={swap}"
+            );
+        }
     }
 
     #[test]
@@ -367,7 +445,8 @@ mod tests {
         };
         for cgroup in [CgroupConfig::default(), swappy] {
             for allocation in [job(&[0, 1], 3072, 0), job(&[0], 0, 0), job(&[0], 0, 7941)] {
-                let budget = ClusterBudget::from_allocation(&cgroup, &allocation, Some("0-3"));
+                let budget =
+                    ClusterBudget::from_allocation(&cgroup, &allocation, Some("0-3"), 8 * GIB);
                 let text = render_slice(7, &budget);
                 let swap: Vec<&str> = text
                     .lines()
@@ -384,6 +463,7 @@ mod tests {
             &CgroupConfig::default(),
             &job(&[0, 1, 9], 1024, 0),
             Some("0-3"),
+            8 * GIB,
         );
         assert_eq!(b.cpus.as_deref(), Some("0,1"));
         assert_eq!(b.cpu_count, Some(2));
@@ -391,6 +471,7 @@ mod tests {
             &CgroupConfig::default(),
             &job(&[9], 1024, 0),
             Some("0-3\n"),
+            8 * GIB,
         );
         assert_eq!(all_outside.cpus.as_deref(), Some("0-3"));
         assert_eq!(all_outside.cpu_count, Some(4));
@@ -402,22 +483,31 @@ mod tests {
             constrain_cores: false,
             ..CgroupConfig::default()
         };
-        let b = ClusterBudget::from_allocation(&cgroup, &job(&[0, 1], 1024, 0), Some("2-3"));
+        let b =
+            ClusterBudget::from_allocation(&cgroup, &job(&[0, 1], 1024, 0), Some("2-3"), 8 * GIB);
         assert_eq!(b.cpus.as_deref(), Some("2-3"));
         assert_eq!(b.cpu_count, Some(2));
-        let none = ClusterBudget::from_allocation(&cgroup, &job(&[], 1024, 0), None);
+        let none = ClusterBudget::from_allocation(&cgroup, &job(&[], 1024, 0), None, 8 * GIB);
         assert_eq!(none.cpus, None);
         assert_eq!(none.cpu_count, None);
-        assert_eq!(none.memory_max_bytes, Some(GIB));
+        assert_eq!(none.memory_max_bytes, GIB);
     }
 
     #[test]
     fn pinned_ids_are_used_when_the_spur_root_does_not_exist_yet() {
-        let b =
-            ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[4, 5], 1024, 0), None);
+        let b = ClusterBudget::from_allocation(
+            &CgroupConfig::default(),
+            &job(&[4, 5], 1024, 0),
+            None,
+            8 * GIB,
+        );
         assert_eq!(b.cpus.as_deref(), Some("4,5"));
-        let no_ids =
-            ClusterBudget::from_allocation(&CgroupConfig::default(), &job(&[], 1024, 0), None);
+        let no_ids = ClusterBudget::from_allocation(
+            &CgroupConfig::default(),
+            &job(&[], 1024, 0),
+            None,
+            8 * GIB,
+        );
         assert_eq!(no_ids.cpus, None);
     }
 
@@ -427,10 +517,11 @@ mod tests {
             enabled: false,
             ..CgroupConfig::default()
         };
-        let b = ClusterBudget::from_allocation(&cgroup, &job(&[0, 1], 3072, 0), Some("0-3"));
+        let b =
+            ClusterBudget::from_allocation(&cgroup, &job(&[0, 1], 3072, 0), Some("0-3"), 8 * GIB);
         assert_eq!(b.cpus, None);
         assert_eq!(b.cpu_count, None);
-        assert_eq!(b.memory_max_bytes, Some(3 * GIB));
+        assert_eq!(b.memory_max_bytes, 3 * GIB);
     }
 
     #[test]
@@ -446,7 +537,7 @@ mod tests {
 
     #[test]
     fn the_slice_text_mirrors_the_budget_and_never_sets_memory_high() {
-        let b = budget(Some("0-1"), Some(2), Some(3 * GIB));
+        let b = budget(Some("0-1"), Some(2), 3 * GIB);
         let text = render_slice(7, &b);
         assert_eq!(
             text,
@@ -460,8 +551,9 @@ mod tests {
              TasksMax=infinity\n"
         );
         assert!(!text.contains("MemoryHigh"));
-        let open = render_slice(7, &budget(None, None, None));
-        assert!(!open.contains("MemoryMax") && !open.contains("MemoryHigh"));
+        let open = render_slice(7, &budget(None, None, 8 * GIB));
+        assert!(open.contains(&format!("MemoryMax={}\n", 8 * GIB)));
+        assert!(!open.contains("MemoryHigh"));
         assert!(!open.contains("AllowedCPUs"));
     }
 
@@ -470,8 +562,12 @@ mod tests {
         // A 64-core job's `pids.max` is 16384 and a 1-core job's 1024; neither may reach the slice.
         for cores in [vec![0], (0..64).collect::<Vec<u32>>()] {
             let allocation = job(&cores, 3072, 0);
-            let budget =
-                ClusterBudget::from_allocation(&CgroupConfig::default(), &allocation, None);
+            let budget = ClusterBudget::from_allocation(
+                &CgroupConfig::default(),
+                &allocation,
+                None,
+                8 * GIB,
+            );
             let text = render_slice(7, &budget);
             let task_lines: Vec<&str> =
                 text.lines().filter(|l| l.starts_with("TasksMax")).collect();
@@ -484,7 +580,7 @@ mod tests {
         let args = kubelet_extra_args(
             ClusterRole::Worker,
             7,
-            &budget(Some("0-1"), Some(2), Some(3 * GIB)),
+            &budget(Some("0-1"), Some(2), 3 * GIB),
             &host(4),
         )
         .unwrap();
@@ -504,7 +600,7 @@ mod tests {
         let args = kubelet_extra_args(
             ClusterRole::Single,
             7,
-            &budget(Some("0-1"), Some(2), Some(3 * GIB)),
+            &budget(Some("0-1"), Some(2), 3 * GIB),
             &host(4),
         )
         .unwrap();
@@ -519,7 +615,7 @@ mod tests {
         let worker = kubelet_extra_args(
             ClusterRole::Worker,
             7,
-            &budget(Some("0-1"), Some(2), None),
+            &budget(Some("0-1"), Some(2), 8 * GIB),
             &host(2),
         )
         .unwrap();
@@ -530,7 +626,7 @@ mod tests {
         let single = kubelet_extra_args(
             ClusterRole::Single,
             7,
-            &budget(Some("0-1"), Some(2), None),
+            &budget(Some("0-1"), Some(2), 8 * GIB),
             &host(2),
         )
         .unwrap();
@@ -541,7 +637,7 @@ mod tests {
         let no_cpu_bound = kubelet_extra_args(
             ClusterRole::Worker,
             7,
-            &budget(None, None, Some(3 * GIB)),
+            &budget(None, None, 3 * GIB),
             &host(4),
         )
         .unwrap();
@@ -557,12 +653,13 @@ mod tests {
         let measured = HostFacts {
             cpus: 4,
             mem_total_bytes: 8131960 * 1024,
+            spur_root_memory_max_bytes: None,
             spur_root_cpus: None,
         };
         let args = kubelet_extra_args(
             ClusterRole::Worker,
             7,
-            &budget(None, None, Some(4096 * 1024 * 1024)),
+            &budget(None, None, 4096 * 1024 * 1024),
             &measured,
         )
         .unwrap();
@@ -581,7 +678,7 @@ mod tests {
         let args = kubelet_extra_args(
             ClusterRole::Worker,
             7,
-            &budget(None, None, Some(allocated)),
+            &budget(None, None, allocated),
             &host(4),
         )
         .unwrap();
@@ -592,7 +689,7 @@ mod tests {
             .and_then(|a| a.parse().ok())
             .unwrap();
         let cap = 8 * GIB - reserved_kib * 1024;
-        assert!(cap <= allocated - WORKER_OVERHEAD_RESERVE_BYTES as u64);
+        assert!(cap <= allocated - WORKER_OVERHEAD_RESERVE_BYTES);
     }
 
     #[test]
@@ -600,7 +697,7 @@ mod tests {
         let err = kubelet_extra_args(
             ClusterRole::Single,
             7,
-            &budget(None, None, Some(1792 * 1024 * 1024)),
+            &budget(None, None, 1792 * 1024 * 1024),
             &host(4),
         )
         .unwrap_err();
@@ -615,7 +712,7 @@ mod tests {
         let worker = kubelet_extra_args(
             ClusterRole::Worker,
             7,
-            &budget(None, None, Some(1792 * 1024 * 1024)),
+            &budget(None, None, 1792 * 1024 * 1024),
             &host(4),
         );
         assert!(worker.is_ok());
@@ -626,7 +723,7 @@ mod tests {
         assert!(kubelet_extra_args(
             ClusterRole::Controller,
             7,
-            &budget(Some("0"), Some(1), None),
+            &budget(Some("0"), Some(1), 8 * GIB),
             &host(4)
         )
         .unwrap()

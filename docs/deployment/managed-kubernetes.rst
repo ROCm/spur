@@ -635,6 +635,8 @@ legacy ``spur k8s up`` start, because no stop for that job arrives. Clear the
 node's cluster data as the refusal message says, then restart ``spurd``: at
 startup, with no k0s unit and an empty ``/var/lib/k0s``, it drops the record.
 
+.. _managed-kubernetes-resource-limits:
+
 Resource limits
 ~~~~~~~~~~~~~~~
 
@@ -643,8 +645,14 @@ containerd and every pod) inside a systemd slice named
 ``spurk8s_<job id>.slice``, limited to the job's allocation on that node:
 
 - ``AllowedCPUs=`` is the CPUs the job was allocated there.
-- ``MemoryMax=`` is the job's memory limit there. There is no soft limit
-  (``MemoryHigh=``) and no task limit.
+- ``MemoryMax=`` is the job's memory limit there, and it is always set. A
+  cluster job is limited in memory even when ``[cgroup] constrain_ram_space``
+  is ``false``, and the limit is never above the memory the node can give jobs:
+  the job's node memory ceiling, which already excludes ``reserved_memory_mb``,
+  else the ``memory.max`` of the ``spur`` cgroup when it is set, else the
+  machine's memory. This matters when ``allowed_ram_percent`` is above 100,
+  because the slice sits outside the ``spur`` cgroup and nothing above it
+  limits it. There is no soft limit (``MemoryHigh=``) and no task limit.
 - ``MemorySwapMax=0``: the cluster cannot use swap, so a pod that outgrows the
   limit is killed instead of slowing the node down.
 
@@ -669,7 +677,19 @@ is evicted or killed before the slice itself runs short. A job whose memory on a
 node is not larger than the held-back part plus 256 MiB is refused at start. A
 pod, privileged or not, cannot exceed the slice. Disk I/O, network and devices
 are not limited. The job script runs in the job's own cgroup, limited
-separately to the same numbers.
+separately to the same numbers, so the script and the cluster do not share one
+limit and together can use up to twice the job's memory on a node. A single
+shared limit is planned.
+
+The controller refuses a cluster job at submit when its ``--mem`` request gives
+a node a limit that is not above the same minimum (1792 MiB for a one-node
+cluster, 768 MiB where a worker runs), using its own ``[cgroup]`` settings to
+turn the request into a limit. Jobs without ``--mem``, or with ``--mem-per-cpu``
+or ``--mem-per-gpu``, are admitted and checked by the agent at start.
+
+A cluster started before an upgrade to the version with these limits has no
+slice and is not limited. It stays that way until its job ends; cancel the job
+and submit it again to get the limits.
 
 The slice unit file is ``/run/systemd/system/spurk8s_<job id>.slice``. It is
 removed at teardown after ``k0s reset``. Teardown kills any process still in the
