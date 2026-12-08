@@ -637,10 +637,13 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        retains its allocation and the controller retries. A node reports only
        after the job is killed, its cgroup cleanup finishes, and its node
        epilog ends, so this should exceed the larger kill wait
-       (``kill_wait_secs`` or ``timeout_kill_wait_secs``) plus
-       ``[cgroup] cleanup_timeout_secs`` plus ``[hooks] epilog_timeout_secs``
-       and its 11 second kill sequence; the controller logs a warning when it
-       does not. See :ref:`the epilog timeout <epilog-timeout>`.
+       (``kill_wait_secs`` or ``timeout_kill_wait_secs``) plus 5 seconds (the
+       time a job's supervisor waits for its other steps past the kill wait)
+       plus ``[cgroup] cleanup_timeout_secs`` plus ``[hooks] epilog_timeout_secs``
+       and its 11 second kill sequence. The default floor is
+       30 + 5 + 60 + 120 + 11 = 226. The check is advisory: the controller logs a
+       warning at startup and on reconfigure when the value does not exceed the
+       floor, and still starts. See :ref:`the epilog timeout <epilog-timeout>`.
    * - ``kill_wait_secs``
      - integer
      - ``5``
@@ -650,11 +653,9 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        preemption, idle-fill reclaim, reservation end, stopping the other nodes
        of a job whose batch script has exited, and other graceful stops.
        Ends early once the job's processes exit. Valid ``0``-``65533``; values
-       below 5 act as 5. ``complete_wait_secs`` should exceed the larger kill
-       wait (this or ``timeout_kill_wait_secs``) plus
-       ``[cgroup] cleanup_timeout_secs`` and the epilog bound, or a healthy
-       node still being killed, cleaned up, or in its epilog is drained when the
-       job is force-finished; the controller logs a warning when it does not.
+       below 5 act as 5. Keep ``complete_wait_secs`` above its floor, described
+       in that row, or a healthy node still being killed, cleaned up, or in its
+       epilog is drained when the job is force-finished.
        Known issue: a requeued job (requeue-mode preemption,
        ``scontrol requeue``) frees its nodes at once, while the old run is
        still in its kill wait, so another job can be dispatched onto them
@@ -663,8 +664,9 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        requeue-mode preemption. A requeued job itself is held out of the queue
        for the larger of ``2 x interval_secs + 3`` and ``kill_wait_secs``
        seconds (5 with the defaults); that term follows ``kill_wait_secs`` live.
-       Mirrors Slurm's ``KillWait`` for these stops, but does not yet reach
-       ``srun`` steps (:ref:`kill wait note <kill-wait-steps-caveat>`).
+       Mirrors Slurm's ``KillWait`` for these stops. A node keeps each
+       ``srun`` step's wait even when the job's own process exits first, with
+       the limits in the :ref:`kill wait note <kill-wait-steps-caveat>`.
        ``scontrol show config`` prints the value in effect, floor applied, as
        ``KillWait``.
    * - ``timeout_kill_wait_secs``
@@ -675,11 +677,10 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        (``inactive_limit_secs``), the stops that end ``TIMEOUT``. A
        time-limited batch job moves to COMPLETING straight away and spends this
        wait there before ending ``TIMEOUT``. Valid ``0``-``65533``; values below
-       5 act as 5. ``complete_wait_secs`` should exceed the larger kill wait
-       (this or ``kill_wait_secs``) plus ``[cgroup] cleanup_timeout_secs`` and
-       the epilog bound. In
+       5 act as 5. Keep ``complete_wait_secs`` above its floor, which uses the
+       larger of the two kill waits. In
        Slurm, ``KillWait`` also covers time limits; here that part is this
-       setting. Does not yet reach ``srun`` steps
+       setting. Steps keep their wait as described for ``kill_wait_secs``
        (:ref:`kill wait note <kill-wait-steps-caveat>`). ``scontrol show config``
        prints the value in effect, floor applied, as ``TimeoutKillWait``.
    * - ``max_user_priority``
@@ -704,8 +705,9 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - Reap an interactive allocation (``salloc``, or a standalone ``srun`` with
        or without ``--pty``) whose client has sent no keepalive for this many
        seconds, freeing the nodes. The reaper sends SIGTERM, then SIGKILLs after
-       up to ``timeout_kill_wait_secs``; the job ends ``TIMEOUT``, normally at
-       once (:ref:`kill wait note <kill-wait-steps-caveat>`). ``0`` disables reaping.
+       up to ``timeout_kill_wait_secs``; the job ends ``TIMEOUT`` once its
+       ``srun`` steps have exited (:ref:`kill wait note <kill-wait-steps-caveat>`).
+       ``0`` disables reaping.
        Mirrors Slurm's ``InactiveLimit``; the value in effect is shown by
        ``scontrol show config``. Must be at least twice the client keepalive
        interval (60 seconds); smaller non-zero values are rejected at startup so a
@@ -896,11 +898,10 @@ controller every 30 seconds for as long as the client is running. When the pings
 stop for ``inactive_limit_secs`` (default ``300``; ``0`` disables reaping), the
 allocation is reaped: SIGTERM, then SIGKILL after up to
 ``timeout_kill_wait_secs`` (default 30 seconds). An allocation's own process
-exits on SIGTERM and its work runs in ``srun`` steps, which the wait does not
-yet reach (:ref:`kill wait note <kill-wait-steps-caveat>`), so an allocation
-normally ends ``TIMEOUT`` within a moment of the SIGTERM, without spending the
-wait in ``COMPLETING`` (``CG``). The SIGTERM is final: a client that
-reconnects after it does not save the allocation, and the job ends ``TIMEOUT``
+exits on SIGTERM and its work runs in ``srun`` steps, which keep their wait
+(:ref:`kill wait note <kill-wait-steps-caveat>`), so an allocation with steps that
+do not stop on SIGTERM spends up to the wait in ``COMPLETING`` (``CG``). The
+SIGTERM is final: a client that reconnects after it does not save the allocation, and the job ends ``TIMEOUT``
 however its processes exit. With the defaults, an abandoned allocation is
 signalled 270 to 310 seconds after its client is lost (the last ping can be up
 to 30 seconds old).
@@ -2915,8 +2916,8 @@ statistics.
        continues after the deadline; it does not authorize resource reuse.
        Raise it on nodes where teardown is slow (large-memory jobs, GPU reset,
        network filesystem unmounts), but keep ``[scheduler] complete_wait_secs``
-       above the larger kill wait plus this value plus the epilog bound
-       (``[hooks] epilog_timeout_secs`` and 11 seconds) so the agent, not a
+       above the floor described for it in the ``[scheduler]`` table, which includes this
+       value, so the agent, not a
        force-finish, drains the node. The controller's warning checks its own
        ``[cgroup] cleanup_timeout_secs``, while each agent uses the value in its
        node's ``spur.conf`` (read at agent start, so ``scontrol reconfigure``
@@ -3407,9 +3408,8 @@ cancel, the node is drained with the second reason.
 
 .. note::
 
-   Keep ``[scheduler] complete_wait_secs`` above the larger kill wait plus
-   ``[cgroup] cleanup_timeout_secs`` plus ``epilog_timeout_secs`` plus 11
-   seconds. The defaults satisfy this: 30 + 60 + 120 + 11 = 221, under 300.
+   Keep ``[scheduler] complete_wait_secs`` above the floor described for it in
+   the ``[scheduler]`` table (the default floor is 226, under 300).
    Otherwise the controller force-finishes the job and drains the node before
    a slow but healthy epilog has finished. The controller's warning checks its
    own ``epilog_timeout_secs``, so set it to the largest any node uses.
@@ -3670,9 +3670,11 @@ and for running a cluster as a job.
    switch hierarchy, ``"block"`` for flat groups, or ``"none"`` to disable.
    In tree mode, each ``[[topology.switches]]`` entry has ``name`` (string),
    ``nodes`` (hostlist pattern for a leaf switch), and ``switches`` (comma-separated
-   child switch names for an aggregation switch). Automatic native discovery or
-   the optional block file supplies whole-node leaves in block mode, and in tree
-   mode when no explicit switches are configured. Membership is refreshed each
+   child switch names for an aggregation switch). The hierarchy cannot contain a
+   cycle, including a switch that lists itself: ``spurctld`` refuses to start
+   with one, and ``reconfigure`` rejects it and keeps the running configuration.
+   Automatic native discovery or the optional block file supplies whole-node
+   leaves in block mode, and in tree mode when no explicit switches are configured. Membership is refreshed each
    scheduling cycle. In block mode without a membership source, ``block_size``
    (integer, default ``18``) sets the number of nodes per block. It is not used to
    infer vPods. ``[topology.external] block_file`` (absolute path, default unset)
@@ -3695,6 +3697,7 @@ The controller validates ``spur.conf`` on load and refuses to start on error:
 - ``cluster_name`` must be non-empty.
 - ``controller.max_batch_requeue`` must be ``>= 1``.
 - ``controller.max_stale_node_fraction`` must be greater than ``0`` and at most ``1``.
+- With ``[topology] plugin = "tree"``, ``[[topology.switches]]`` must not form a cycle.
 - When ``[cluster]`` is enabled:
 
   - ``distro`` must be ``"k0s"``.
