@@ -854,6 +854,8 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
    While its victims run out their grace or drain, and for the post-release
    passes, the preemptor also keeps its share of its QOS and account
    ``grptres`` caps, so another job under the same cap can't take that room.
+   The claim ends if its node list, exclusions or partitions
+   rule out all of the nodes being freed or held for it.
 
    A handoff whose victims are still running out a grace, or draining after
    cancel preemption, survives a controller restart. Once a requeue takes effect, its
@@ -3587,7 +3589,9 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - Restart
      - How long a node may stay in provisioning before it is marked Degraded.
        For a cluster job, also how long the job waits for every node to join
-       before it ends ``FAILED``.
+       before it ends ``FAILED``. Capped at ``21480`` (6 hours minus the agent
+       start-gate slack); a larger value is clamped, with a warning at startup,
+       so the controller timeout always fires before the agent gives up.
    * - ``k8s_drift_correction``
      - bool
      - ``true``

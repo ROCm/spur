@@ -129,9 +129,10 @@ replicated; the provisioning clock is leader-local (see
 - Under mesh-native routing, a joining node's kubelet `--node-ip` is pinned to
   its mesh IP in the unit's `ExecStart`, so a native-routing CNI (Calico bird
   mode) peers over the mesh rather than the underlay.
-- On Down, cached join tokens are dropped, since they were minted against the
-  CA a rebuild regenerates. Nodes whose component still runs get
-  `StopClusterComponent` (with `k0s reset` when `reset_requested` is set).
+- On Down of the legacy cluster, cached join tokens are dropped, since they
+  were minted against the CA a rebuild regenerates. Nodes whose component
+  still runs get `StopClusterComponent` (with `k0s reset` when
+  `reset_requested` is set). A job cluster's Down is described below.
 - Worker removal drains, then stops and resets, then deletes the k8s Node
   object. Deleting the Node while the kubelet still runs lets it re-register.
 
@@ -164,17 +165,23 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   clear is retried, never a second stop (`StopTracker.confirmed`), so a failed
   clear cannot reset a node that may already be schedulable. A stop task
   started by a previous leader runs to its bound and its result is ignored;
-  the new leader re-sends.
+  the new leader re-sends. Losing leadership aborts every in-flight start
+  (`abort_all_starts`), since dropping an `AbortHandle` does not cancel its task.
+- **Only an admin force frees an unconfirmed node.** A node whose agent is gone
+  never confirms its stop, so it keeps the role and the record stays.
+  `remove_node` with `force` removes it anyway, warns, and drops the record
+  when it is `Down` and no node holds it; the operator must run
+  `k0s reset` on the host before it rejoins (`spur k8s down` is legacy-only).
 - **A `Down` job cluster is final and its starts are cancelled first.** The
-  `K8sJobClusterSet` apply (`next_job_cluster`) keeps `Down` against any other
-  set and creates a record only from `Provisioning`, and only for a job that
-  exists, is `Running` or `Suspended` and has a cluster request
+  `K8sJobClusterSet` apply (`next_job_cluster`) keeps `Down` and its lists
+  against any other set and creates a record only from `Provisioning`, and only
+  for a job that exists, is `Running` or `Suspended` and has a cluster request
   (`job_can_hold_cluster_record`). A `NodeK0sAssign` naming a job is ignored
   unless that job's record exists and is not `Down`, so a late assign cannot
-  reserve a node nothing reconciles. Both rules read replicated state only.
-  A record's name and node
-  lists never change after creation, its `reset_requested` never changes once
-  `Down`, and `script_released` never returns to false and never changes once
+  reserve a node nothing reconciles. `K8sJobClusterRemove` is a no-op while a
+  node holds the id. Both rules read replicated state only. A record's name and
+  node lists never change after creation, a `Down` record only OR-gains a reset
+  request, and `script_released` never returns to false and never changes once
   `Down`, so the loop's read-modify-write of the phase cannot undo them. A
   `Down` tick aborts in-flight starts, since one landing after the stop would
   leave k0s on a freed node, and does not remove the record that tick. The
@@ -185,9 +192,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   restart the state machine holds the last snapshot until the log tail applies, and a stale
   view would end a live job or recreate the record of one that ended. The lifecycle loop
   (`tick_when_caught_up`) ticks only when `RaftHandle::ensure_leader` succeeds, which waits for
-  the apply and is bounded. The reconcile loop asks the same once per tick, lazily, before the
-  first `ClusterKey::Job` view (`CatchUpGate`), and `view_for_turn` then re-reads the record. The
-  legacy cluster and the mesh push keep the plain `is_leader()` gate. A non-`Down` job cluster
+  the apply and is bounded. The reconcile loop asks the same once per tick, lazily, on the first
+  view of any cluster (`CatchUpGate`), legacy included, and `view_for_turn` then re-reads the
+  record. Only the mesh push keeps the plain `is_leader()` gate. A non-`Down` job cluster
   is skipped unless its job is `Running` or `Suspended` (`owner_job_is_alive`): between the job's
   end and the record going `Down` its nodes can already belong to another job.
 - **A job cluster counts a member's component only when its agent reports that job.** The agent's
@@ -206,18 +213,18 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
 - A job record persists no singular bootstrap: its `control_plane_nodes` (first
   entry is the bootstrap) is fixed when the record is created, a job record
   with none assigns nothing, and the loop writes only `Ready` or `Degraded`
-  to it. `connect_control_plane` dials only roled controllers of the job's own
-  cluster (`control_plane_candidates`); the legacy cluster dials its recorded
-  set.
+  to it. `connect_control_plane` dials only roled controllers of its own
+  cluster (`control_plane_candidates`), legacy included, so a legacy dial never
+  reaches a job's k0s.
 - **The legacy admin paths refuse a job cluster's node.** A node is listed by a
   job cluster when it is in its `member_nodes` or `control_plane_nodes`
   (`K8sJobCluster::lists`, shared by `job_cluster_holding` and
-  `job_listed_nodes`). `cluster_up` and `cluster_add_nodes` reject such a node
-  (or one whose `k0s_cluster_job` is set) named in the request's node scope;
-  `cluster_up` also rejects one named as a control plane and drops held nodes
-  from the control-plane candidates, so a bare up never elects one.
-  `remove_worker` checks ownership before it drains or stops anything, since a
-  stop with reset would wipe the job's k0s.
+  `job_member_nodes`). `cluster_up` and `cluster_add_nodes` reject such a node
+  (or one whose `k0s_cluster_job` is set) named in the request's node scope; a
+  whole-inventory `cluster_up` also rejects one named as a control plane and
+  drops held nodes from the control-plane candidates, so a bare up never elects
+  one. `cluster_remove_nodes` and `remove_worker` check ownership before they
+  drain or stop anything, since a stop with reset would wipe the job's k0s.
   `inventory_removals` names the holding job instead of pointing at `spur k8s`
   commands that do nothing for it.
 - **`k8s_job_lifecycle` ties a job cluster to its job, level-triggered.** `next_step` decides
@@ -241,8 +248,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
     line of the last list error, which `LiveOps` also logs once per change of `list_error_key` (code and first line, leading timestamp
     dropped) and forgets once the cluster no longer awaits its join. The release is re-sent after
     a failover or a partly failed attempt; the agent makes that harmless (agent side below).
-  - Failing a job commits the reason first (`ClusterManager::fail_cluster_job`), then cancels the
-    held launch on the agents, so an agent's report cannot end the job without the reason.
+  - Failing a job (`ClusterManager::fail_cluster_job`) proposes one `JobFailIfRunning` entry. It
+    applies, with the reason, only if the job is still `Running` at apply time, so a cancel or
+    time limit committed first keeps its own outcome; the proposer reads "not applied" from an
+    empty `jobs_finalized` and leaves the launch alone. Only after an applied failure are the held
+    launches cancelled on the agents, so an agent's report cannot end the job without the reason.
+    An older controller cannot decode the variant and stalls (the raft.md rule on new behavior).
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
     (`next_job_cluster`).
   - Both `SPUR_K8S_API` and the kubeconfig `server:` use `node_api_host`.
@@ -311,6 +322,19 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the unit, or has started it and the stop that follows stops it. Keep any new
   start step that runs after `admit_start` out of the fence unless it is bounded like the slice
   creation (inside `UNIT_START_TIMEOUT`), and keep the fence out of the download and `k0s reset`.
+- One teardown runs per node. `stop_for_job` runs `stop_job_with` as its own task
+  (`stop_detached`), which holds `K0sAgent.teardown` across the unit stop, `k0s reset` (bounded by
+  `K0S_RESET_TIMEOUT`), the slice's `cgroup.kill` and any second reset (`settle_job_slice`),
+  cleanup, the owner release and the slice's removal. A caller that goes away (a dropped RPC, a
+  controller failover) does not cancel it or free the lock; the guard is released only when the
+  task ends, however it ends. A stop records its job under the fence first, then waits for the
+  lock and reads the owner only after it, so a second stop for the same job never runs a second
+  reset and never reports success before the first finished. The startup reset of an ownerless
+  marker (`reset_ownerless_markers`) holds the same lock. A job start (`admit_start`,
+  `commit_start`) and a legacy start's admission (`refuse_legacy_start_over_job`) while it is held
+  fail with the retryable `TeardownInProgress` (`StartOutcome::TeardownRunning`, `Unavailable`),
+  and `commit_start` removes the files its start wrote. A legacy start past admission
+  (`commit_start(0)`) takes neither lock.
 - A job cluster's start runs detached from `admit_start` on (`run_detached`): the controller's
   connection going away must not cut it between the unit start and recording the tracked
   component. At most one detached start is in flight: a repeated start for the same job waits on
@@ -344,14 +368,25 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   under the fence, and a start refused there because its job was stopped removes the token,
   config and CDI spec it wrote (only paths this start wrote).
 - The heal tick (`supervise`) takes the fence and skips a recorded job that is in the stopped
-  list; with no recorded job it heals as before.
+  list; with no recorded job it heals as before. Once it holds the fence the tick is bounded by
+  `HEAL_STEP_TIMEOUT` (`heal_under_fence`), and every `systemctl` runs through `systemctl_output`
+  (probes `SYSTEMCTL_PROBE_TIMEOUT`, unit-changing calls `SYSTEMCTL_CONTROL_TIMEOUT`, child killed
+  on timeout), so a stalled systemd costs a tick, not the fence. A timed-out probe is `None`
+  (`unit_status`), never "no": reconcile skips, a timed-out `disable --now` or any `is-active` other than `inactive`/`failed`
+  (`unit_is_stopped`, so `deactivating` too) reports `StillActive`, and an
+  owned unit whose probe timed out is `UnitOwner::Unknown` (`UnitPresence::Undetermined`). Keep any
+  new subprocess under the fence on `systemctl_output` or an equivalent bound. The slice's
+  `systemctl` calls (`SliceHost`, `SLICE_SYSTEMCTL_TIMEOUT`) use it too, and the tick's
+  `restore_slice` runs inside `heal_once`, only for a unit whose probe answered "not active".
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
   or stop for a non-zero job fail with an error naming the file (no repair, no
-  `FailedPrecondition`); a zero-id stop ignores an unreadable owner file, but with a recorded
-  owner it fails before stopping when the stopped-job file is unreadable (it must fence that job
-  first), and a zero-id start ignores one too (with a warning), and is refused only by a readable record. The
-  kubeconfig root's existing directory and its parent must be owned by the agent's user and
-  not group- or world-writable.
+  `FailedPrecondition`). A zero-id start, like a kubeconfig or join-token request
+  (`require_cluster_job`), is refused when the owner file is unreadable, so a legacy start cannot
+  stamp over a cluster job whose record is damaged. Only the zero-id stop stays permissive and
+  ignores an unreadable owner file, since a stop must always be possible; with a recorded owner it
+  still fails before stopping when the stopped-job file is unreadable (it must fence that job
+  first). The kubeconfig root's existing directory and its parent must be owned by the agent's user
+  and not group- or world-writable.
 - A recorded job is stale at startup only when no live spurd unit exists (`adoption_plan`) and
   the k0s data directory is empty (`cluster_data_left`): a unit that is restarting, enabled but not
   started yet or unparseable keeps its record, and so does left data, which a reset may still owe. A zero-id stop drops
@@ -368,10 +403,11 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   timeout; the node then needs its cluster data removed. The refusal text names the agent's
   configured `k0s_binary`, since `k0s` may not be on root's `PATH`.
 - `GetClusterComponentStatus` reports the recorded job (`cluster_job_id`, 0 for none or an
-  unreadable record). `GetKubeconfig` and `CreateK0sJoinToken` with a non-zero `cluster_job_id`
-  are refused (`FailedPrecondition`) unless this node's component belongs to it
-  (`require_cluster_job`); 0 is not checked. A controller counts a member's component as a job
-  cluster's only when the reported id equals the job.
+  unreadable record). `GetKubeconfig` and `CreateK0sJoinToken` are refused (`FailedPrecondition`)
+  unless this node's component belongs to the requested `cluster_job_id` (`require_cluster_job`):
+  job 0 is the legacy cluster and matches only a node with no recorded job, so a legacy kubeconfig
+  or join-token request on a node a cluster job owns is refused. A controller counts a member's
+  component as a job cluster's only when the reported id equals the job.
 - `ListK8sNodes` runs `k0s kubectl get nodes -o json` (`LIST_NODES_TIMEOUT`, with a shorter
   `--request-timeout`, under the controller's `LIST_NODES_WAIT`; kubectl is killed on drop) and is refused (`FailedPrecondition`) unless
   this node's tracked component is a controller or single-node one that belongs to the requested
@@ -453,8 +489,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   after its start fails the start with a reason (`not_running_reason`), since `systemctl start` of
   a condition-skipped unit succeeds. A unit of a recorded job with no `Slice=` was started before
   slices existed; it is adopted as it is, logged once, and runs without limits.
-- A reset stop (`stop_for_job_with`) removes the slice of the job it tore down last: after
-  `k0s reset`, stop the slice, delete its unit file, `daemon-reload`. A zero-id stop of a recorded
+- A reset stop (`stop_job_with`, still holding the teardown lock) removes the slice of the job it
+  tore down (`tear_down_job`) last: after `k0s reset`, stop the slice, delete its unit file,
+  `daemon-reload`. A zero-id stop of a recorded
   job's cluster counts, as it already clears and fences that job. `KillMode=process` leaves shims
   and pods behind until the reset kills them, and the slice stop then removes their cgroups, so
   the order matters. The slice is stopped by name whether or not its file exists, since a slice
@@ -486,9 +523,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   exists (`refuse_while_reset_owed`); a marker is the starting job's own only when that job is the
   recorded owner, so with no owner every start is refused as retryable (`JobNotRecorded`). A
   marker whose job has no owner record and no k0s unit is reset once in the background at spurd
-  start; the decision and the `ownerless_reset` flag are taken under the fence, and
-  `refuse_while_reset_owed` and `commit_start` refuse while it is set, so a start cannot land
-  during the reset, which itself runs without the fence. A node whose start was never committed has no
+  start; it holds the teardown lock from its decision (taken under the fence) to its last host
+  effect, so a start during it fails with `TeardownInProgress` and no stop overlaps it; the reset
+  itself runs without the fence. A node whose start was never committed has no
   marker, so it is freed without a reset. The legacy cluster never has a marker.
 - `sweep_orphan_slices` runs at spurd start, after adoption: every `spurk8s_*.slice` of a job other
   than the recorded owner is emptied with the same kill, then stopped and its file removed, also

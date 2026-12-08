@@ -243,7 +243,11 @@ class TestNativeInjection:
             assert "PROBE_OK" in content
             rocr = set(parsed.get("ROCR_VISIBLE_DEVICES", "").split(",")) - {""}
             spur = set(parsed.get("SPUR_JOB_GPUS", "").split(",")) - {""}
-            assert rocr == spur, f"ROCR {rocr} != SPUR_JOB_GPUS {spur}\n{content}"
+            # A root spurd fences the job with its device filter, so ROCr
+            # numbers only the job's GPUs, from 0.
+            fenced = cluster.spurd_agent_user(0) == "root"
+            expected = {str(i) for i in range(len(spur))} if fenced else spur
+            assert rocr == expected, f"ROCR {rocr} vs SPUR_JOB_GPUS {spur}\n{content}"
 
         _, parsed, content = _submit_probe(
             cluster, probe, "gpu:1", job_name="native-smi"

@@ -261,11 +261,15 @@ types like any other step, but takes the first GPUs of the job whether other ste
 hold them or not, and never waits, as in Slurm.
 
 Inside a step with GPUs of its own, the GPU runtimes can open no other GPU, so
-they number the step's GPUs from ``0``. ``ROCR_VISIBLE_DEVICES``,
-``CUDA_VISIBLE_DEVICES`` and ``GPU_DEVICE_ORDINAL`` follow that numbering there.
-``SPUR_JOB_GPUS`` keeps the node's GPU ids, as Slurm's ``SLURM_JOB_GPUS`` does, so
-a script can still tell which physical GPUs the step holds; ``SPUR_LOCAL_GPUS``
-lists the same GPUs as the runtimes number them (``0,1,...``).
+they number the step's GPUs from ``0``. The same holds in every step of a job that
+its device filter fences (see :ref:`gpu-isolation`).
+``ROCR_VISIBLE_DEVICES``, ``CUDA_VISIBLE_DEVICES`` and ``GPU_DEVICE_ORDINAL``
+follow that numbering there. ``SPUR_JOB_GPUS`` keeps the node's GPU ids, as
+Slurm's ``SLURM_JOB_GPUS`` does, so a script can still tell which physical GPUs
+the step holds; ``SPUR_LOCAL_GPUS`` lists the same GPUs, in the same order, as the
+runtimes number them. ROCr numbers them in the order of their KFD topology nodes,
+which is not always the order of the ids: a step on GPUs 1 and 2 can get
+``SPUR_LOCAL_GPUS=1,0``.
 
 The node refuses a step whose share it cannot enforce rather than run it with the
 job's: ``spurd`` must run as root with ``[cgroup] enabled``, a memory cap also
@@ -525,7 +529,10 @@ the allocated device ordinals so GPU runtimes find the right devices:
    * - Variable
      - Meaning
    * - ``ROCR_VISIBLE_DEVICES``
-     - Allocated GPU ordinals.
+     - Allocated GPU ordinals. Where a device filter fences the job, as under a
+       root ``spurd``, ROCr can open only the job's GPUs and numbers them from
+       zero, so there this holds those local numbers instead (see
+       ``SPUR_LOCAL_GPUS``).
    * - ``CUDA_VISIBLE_DEVICES``
      - Allocated GPU ordinals.
    * - ``GPU_DEVICE_ORDINAL``

@@ -42,12 +42,14 @@ Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`.
   as the script.
 
 - `squeue` appends the cluster columns to its default and `--long` layouts only when a listed
-  job is a cluster job; explicit `-o`/`-O` and `--start` are never extended. The layout is
+  job is a cluster job and `-h` is not set (scripts parse the last field); explicit `-o`/`-O` and
+  `--start` are never extended. The layout is
   chosen after the fetch (`QueryPlan::fields_for`) from formats parsed before it, so format
   errors still surface before any network I/O. The cluster specs are non-letter chars (every
   letter is a Slurm specifier), so `-S` rejects them. `--k8s` calls
   `resource_opts::require_k8s_job_capability` before `get_jobs`: an old controller drops
-  `k8s_only` and would list every job. A plain `squeue` makes no extra RPC.
+  `k8s_only` and would list every job, so `prepare_jobs` also filters client-side. A plain
+  `squeue` makes no extra RPC.
 
 ## Environment variable precedence
 

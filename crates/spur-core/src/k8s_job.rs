@@ -26,12 +26,16 @@ pub fn kubeconfig_path(job_id: JobId) -> PathBuf {
 pub enum K8sDistro {
     #[default]
     K0s,
+    /// A distro this binary does not know, so replaying a newer log entry does not fail.
+    #[serde(other)]
+    Unknown,
 }
 
 impl K8sDistro {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::K0s => "k0s",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -42,9 +46,8 @@ pub struct K8sJobSpec {
     #[serde(default)]
     pub distro: K8sDistro,
     pub control_plane: u32,
-    /// Set only by the controller at submit, never from a client: the caller's authorization came
-    /// from their credential (an admin claim or a native uid-0 mint), which the controller cannot
-    /// re-read when the job starts.
+    /// Set only by the controller at submit, never from a client: the grant came from the caller's
+    /// credential, which the controller cannot re-read at start.
     #[serde(default)]
     pub submit_grant_unverifiable: bool,
 }
@@ -89,6 +92,13 @@ fn validate_cluster_name(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_distro_deserializes_instead_of_failing_replay() {
+        let spec: K8sJobSpec =
+            serde_json::from_str(r#"{"name":"dev","distro":"talos","control_plane":1}"#).unwrap();
+        assert_eq!(spec.distro, K8sDistro::Unknown);
+    }
 
     fn spec(name: &str, control_plane: u32) -> K8sJobSpec {
         K8sJobSpec {

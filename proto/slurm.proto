@@ -847,9 +847,8 @@ service SlurmAgent {
   // Delete a (drained, stopped) k8s Node object by name (shells `k0s kubectl delete node`).
   // Control-plane-only. Called after the component is stopped so the kubelet can't re-register.
   rpc DeleteK8sNode(DeleteK8sNodeRequest) returns (DeleteK8sNodeResponse);
-  // Controller-only: the cluster's registered Kubernetes nodes and whether each is Ready, read
-  // through `k0s kubectl` on a control-plane node. Refused unless this node runs a control-plane
-  // component of the cluster (`cluster_job_id`).
+  // Controller-only: the cluster's registered Kubernetes nodes and their Ready state, read via
+  // `k0s kubectl`. Refused unless this node runs a control-plane component of `cluster_job_id`.
   rpc ListK8sNodes(ListK8sNodesRequest) returns (ListK8sNodesResponse);
   rpc GetKubeconfig(GetKubeconfigRequest) returns (GetKubeconfigResponse);
 
@@ -1738,9 +1737,8 @@ message GetClusterComponentStatusResponse {
   // The running unit was written by spurd, not by `k0s install` or an operator. Agents that
   // predate this field always report false.
   bool spurd_owned = 4;
-  // The name this node's kubelet registers under in the cluster's API (the lowercased OS
-  // hostname), set whenever a k0s component runs here. Empty from agents that predate this
-  // field, and when the hostname cannot be read.
+  // The name this node's kubelet registers under (the lowercased OS hostname), set whenever a k0s
+  // component runs here. Empty from older agents or when the hostname cannot be read.
   string kubernetes_node_name = 5;
   // The cluster job this node's component belongs to; 0 when no job owns it (the `spur k8s up`
   // cluster, an operator's k0s, or an agent that predates this field).

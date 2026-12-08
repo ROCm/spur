@@ -312,10 +312,10 @@ enum BodySource {
     K8sWait,
 }
 
-/// A cluster job whose stdin carries nothing has no script to run, so it waits like one with
-/// no script at all.
+/// A cluster job whose stdin carries nothing (or only whitespace, as `echo |` sends) has no
+/// script to run, so it waits like one with no script at all.
 fn script_from_stdin(content: String, k8s: bool) -> String {
-    if content.is_empty() && k8s {
+    if content.trim().is_empty() && k8s {
         return crate::k8s_job_opts::WAIT_SCRIPT.to_string();
     }
     content
@@ -2780,6 +2780,19 @@ echo "hello world"
             "#!/bin/sh\nexec sleep infinity\n"
         );
         assert_eq!(script_from_stdin(String::new(), false), "");
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_k8s_with_whitespace_only_stdin_uses_wait_script() {
+        let _env = EnvGuard::new();
+        let argv = k8s_argv(&["--k8s", "--k8s-name", "dev"]);
+        let args = resolve_sbatch_args(&[], &argv)
+            .map_err(anyhow::Error::from)
+            .unwrap();
+        let spec = build_sbatch_job_spec_from(args, None, "sbatch", false, || Ok("\n".to_string()))
+            .unwrap();
+        assert_eq!(spec.script, crate::k8s_job_opts::WAIT_SCRIPT);
     }
 
     #[test]

@@ -810,8 +810,10 @@ const CONTROL_REQUEST_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// supervisor holding the job's resources; a launch may override it per job.
 const START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Ceiling on a controller-requested gate hold, so a bad value cannot strand a supervisor and the
-/// job's resources indefinitely.
-const MAX_START_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// job's resources indefinitely. Shared with `spurctld`'s config validation, which keeps the
+/// controller's provisioning timeout plus slack below it.
+const MAX_START_GATE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(spur_core::config::MAX_START_GATE_TIMEOUT_SECS);
 
 /// How long a supervisor holds a job at its start gate: the requested seconds capped at
 /// `MAX_START_GATE_TIMEOUT`, or `START_GATE_TIMEOUT` when none was requested.
@@ -1026,9 +1028,8 @@ impl StepdSnapshot {
         }
     }
 
-    /// Whether the supervisor has not yet been released: a released workload has a pid, a
-    /// finished one is no longer active, and an allocation-only one has acknowledged a `Start`.
-    /// The gate answers with [`Self::at_gate`].
+    /// Whether the supervisor has not yet been released: a released workload has a pid and an
+    /// allocation-only one has acknowledged a `Start`. The gate answers with [`Self::at_gate`].
     pub fn awaiting_release(&self) -> bool {
         self.active
             && self.job_pid == 0
@@ -5075,6 +5076,7 @@ mod tests {
             env: HashMap::from([("ROCR_VISIBLE_DEVICES".into(), "3,7".into())]),
             visible_devices: vec!["/dev/dri/renderD128".into()],
             device_paths: vec!["/dev/dri/renderD128".into()],
+            gpu_ids: vec![3, 7],
         });
         let restored: StepdLaunchSpec =
             serde_json::from_slice(&serde_json::to_vec(&spec).expect("encode launch spec"))
@@ -5087,6 +5089,10 @@ mod tests {
                 .as_ref()
                 .and_then(|plan| plan.env.get("ROCR_VISIBLE_DEVICES")),
             Some(&"3,7".to_string())
+        );
+        assert_eq!(
+            config.host_device_plan.map(|plan| plan.gpu_ids),
+            Some(vec![3, 7])
         );
     }
 

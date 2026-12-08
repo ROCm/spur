@@ -14,7 +14,8 @@ pub enum K8sSubmitDenied {
     FeatureOff,
     NotExclusive,
     Requeue,
-    NameInUse(JobId),
+    Srun,
+    NameInUse { name: String, job: JobId },
     Unsupported(&'static str),
     Invalid(String),
 }
@@ -34,8 +35,11 @@ impl K8sSubmitDenied {
             Self::Requeue => "a Kubernetes cluster job cannot be requeued: \
                  remove --requeue"
                 .into(),
-            Self::NameInUse(id) => format!(
-                "the cluster name is already used by job {id}, which has not ended: \
+            Self::Srun => "a Kubernetes cluster job cannot be run as an srun command; \
+                 submit it with sbatch or allocate it with salloc --k8s"
+                .into(),
+            Self::NameInUse { name, job } => format!(
+                "the cluster name {name:?} is already used by job {job}, which has not ended: \
                  choose another cluster name or wait for that job to end"
             ),
             Self::Unsupported(what) => {
@@ -77,24 +81,33 @@ pub fn k8s_submit_ruling(
     if spec.container_image.is_some() {
         return Err(K8sSubmitDenied::Unsupported("container images"));
     }
+    // An `srun`-dispatched job runs a command, not a held batch script the cluster hands over; the
+    // lifecycle's `still_running`/`cluster_usable` handover does not cover it. A `salloc --k8s`
+    // allocation is interactive without `srun_job`, so this does not block it.
+    if spec.srun_job {
+        return Err(K8sSubmitDenied::Srun);
+    }
     match name_owner {
-        Some(id) => Err(K8sSubmitDenied::NameInUse(id)),
+        Some(job) => Err(K8sSubmitDenied::NameInUse {
+            name: k8s.name.clone(),
+            job,
+        }),
         None => Ok(()),
     }
 }
 
-/// Who may own a cluster job: its owner gets root on the job's nodes, so only an
-/// Operator or Administrator may submit one, and only for themselves or another operator.
-/// Without a verified caller (no-auth mode) only root or an accounting operator may own one.
+/// Who may own a cluster job: its owner gets root on the job's nodes, so only a verified
+/// Operator or Administrator may submit one, and only as themselves. Without a verified
+/// caller the owner name is client-asserted, so that is accepted only when auth is disabled.
 pub fn k8s_submit_permitted(
     caller: Option<&str>,
     caller_operates: bool,
     owner: &str,
-    owner_operates: bool,
+    auth_disabled: bool,
 ) -> bool {
     match caller {
-        Some(caller) => caller_operates && (caller == owner || owner_operates),
-        None => owner == "root" || owner_operates,
+        Some(caller) => caller_operates && caller == owner,
+        None => auth_disabled,
     }
 }
 
@@ -191,8 +204,9 @@ pub fn read_owner_evidence(
 pub struct SubmitInputs<'a> {
     pub caller: Option<&'a Identity>,
     pub owner: &'a str,
-    /// Accounting says the owner is an Operator or Administrator.
-    pub owner_operates: bool,
+    /// Whether `[auth] mode = "disabled"`. With no verified caller, a cluster job is admitted
+    /// only then, since the owner name is otherwise client-asserted.
+    pub auth_disabled: bool,
     /// The caller's accounting level; `None` when unset or not loaded.
     pub accounting_level: Option<String>,
     pub accounting_readable: bool,
@@ -207,21 +221,20 @@ pub struct SubmitGrant {
     pub unverifiable: bool,
 }
 
-/// The submit verdict plus whether the grant is unverifiable. The flag needs positive evidence:
-/// the credential granted the caller and every source a start can read was read and says no.
-/// An unreadable source never sets it, since that would make a revocable grant permanent.
+/// The submit verdict plus whether the grant is unverifiable. The flag needs positive evidence; an
+/// unreadable source never sets it, since that would make a revocable grant permanent.
 pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGrant {
     let SubmitInputs {
         caller,
         owner,
-        owner_operates,
+        auth_disabled,
         accounting_level,
         accounting_readable,
         groups,
     } = inputs;
     let Some(caller) = caller else {
         return SubmitGrant {
-            permitted: k8s_submit_permitted(None, false, owner, owner_operates),
+            permitted: k8s_submit_permitted(None, false, owner, auth_disabled),
             unverifiable: false,
         };
     };
@@ -238,7 +251,7 @@ pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGr
         Some(&caller.user),
         role.operates_jobs(),
         owner,
-        owner_operates,
+        auth_disabled,
     );
     let credential_granted = caller.is_admin
         || (auth.allow_uid_zero_administrator && caller.uid == 0 && caller.trusted_unix);
@@ -247,21 +260,22 @@ pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGr
     let unverifiable = permitted
         && caller.user == owner
         && credential_granted
-        && k8s_start_grant(owner, evidence, false) == StartGrant::Refused;
+        && evaluate_grant(owner, evidence, auth_disabled, false) == StartGrant::Refused;
     SubmitGrant {
         permitted,
         unverifiable,
     }
 }
 
-/// The start-time decision: the check exists to catch a revoked owner, so a grant that came from
-/// the caller's credential (`submit_grant_unverifiable`) stands, and an unreadable source defers.
-pub fn k8s_start_grant(
+/// The owner-privilege re-check, run at start and at submit to decide whether the submit verdict can
+/// be re-read. It catches a revoked owner; an unreadable source defers rather than cancels.
+pub fn evaluate_grant(
     owner: &str,
     evidence: OwnerEvidence,
+    auth_disabled: bool,
     submit_grant_unverifiable: bool,
 ) -> StartGrant {
-    if submit_grant_unverifiable || owner == "root" || evidence.permits {
+    if auth_disabled || submit_grant_unverifiable || owner == "root" || evidence.permits {
         return StartGrant::Permitted;
     }
     if evidence.complete {
@@ -298,9 +312,15 @@ pub fn k8s_start_refusal(
     spec: &JobSpec,
     nodes: &[Node],
     evidence: OwnerEvidence,
+    auth_disabled: bool,
 ) -> Option<K8sStartRefusal> {
     let k8s = spec.k8s.as_ref()?;
-    match k8s_start_grant(&spec.user, evidence, k8s.submit_grant_unverifiable) {
+    match evaluate_grant(
+        &spec.user,
+        evidence,
+        auth_disabled,
+        k8s.submit_grant_unverifiable,
+    ) {
         StartGrant::Permitted => {}
         StartGrant::Refused => {
             return Some(K8sStartRefusal::OwnerNotPermitted(format!(
@@ -383,43 +403,61 @@ mod tests {
     }
 
     #[test]
-    fn k8s_start_grant_permits_a_granted_owner_and_root() {
+    fn evaluate_grant_permits_a_granted_owner_and_root() {
         assert_eq!(
-            k8s_start_grant("alice", FOUND, false),
+            evaluate_grant("alice", FOUND, false, false),
             StartGrant::Permitted
         );
         assert_eq!(
-            k8s_start_grant("root", DENIED, false),
+            evaluate_grant("root", DENIED, false, false),
             StartGrant::Permitted
         );
         assert_eq!(
-            k8s_start_grant("root", UNREAD, false),
+            evaluate_grant("root", UNREAD, false, false),
             StartGrant::Permitted
         );
     }
 
     #[test]
-    fn k8s_start_grant_refuses_only_when_every_source_was_read() {
-        assert_eq!(k8s_start_grant("alice", DENIED, false), StartGrant::Refused);
-        assert_eq!(k8s_start_grant("", DENIED, false), StartGrant::Refused);
+    fn evaluate_grant_refuses_only_when_every_source_was_read() {
+        assert_eq!(
+            evaluate_grant("alice", DENIED, false, false),
+            StartGrant::Refused
+        );
+        assert_eq!(
+            evaluate_grant("", DENIED, false, false),
+            StartGrant::Refused
+        );
     }
 
     #[test]
-    fn k8s_start_grant_defers_while_a_source_is_unreadable() {
+    fn evaluate_grant_defers_while_a_source_is_unreadable() {
         assert_eq!(
-            k8s_start_grant("alice", UNREAD, false),
+            evaluate_grant("alice", UNREAD, false, false),
             StartGrant::Undetermined
         );
     }
 
     #[test]
-    fn k8s_start_grant_unverifiable_grant_wins_over_a_negative_answer() {
+    fn evaluate_grant_unverifiable_grant_wins_over_a_negative_answer() {
         assert_eq!(
-            k8s_start_grant("alice", DENIED, true),
+            evaluate_grant("alice", DENIED, false, true),
             StartGrant::Permitted
         );
         assert_eq!(
-            k8s_start_grant("alice", UNREAD, true),
+            evaluate_grant("alice", UNREAD, false, true),
+            StartGrant::Permitted
+        );
+    }
+
+    #[test]
+    fn evaluate_grant_permits_any_owner_when_auth_is_disabled() {
+        assert_eq!(
+            evaluate_grant("alice", DENIED, true, false),
+            StartGrant::Permitted
+        );
+        assert_eq!(
+            evaluate_grant("alice", UNREAD, true, false),
             StartGrant::Permitted
         );
     }
@@ -443,7 +481,7 @@ mod tests {
         SubmitInputs {
             caller: Some(caller),
             owner: &caller.user,
-            owner_operates: level.is_some_and(|l| l == "Operator"),
+            auth_disabled: false,
             accounting_level: level.map(str::to_string),
             accounting_readable: readable,
             groups,
@@ -549,29 +587,107 @@ mod tests {
     }
 
     #[test]
-    fn submit_grant_without_a_caller_follows_the_owner_rule() {
+    fn submit_grant_without_a_caller_is_admitted_only_when_auth_is_disabled() {
         let auth = grant_auth();
-        let inputs = |owner: &'static str, owner_operates| SubmitInputs {
+        let inputs = |owner: &'static str, auth_disabled| SubmitInputs {
             caller: None,
             owner,
-            owner_operates,
+            auth_disabled,
             accounting_level: None,
             accounting_readable: true,
             groups: Ok(Vec::new()),
         };
-        assert!(k8s_submit_grant(&auth, inputs("root", false)).permitted);
+        assert!(k8s_submit_grant(&auth, inputs("root", true)).permitted);
         assert!(k8s_submit_grant(&auth, inputs("bob", true)).permitted);
+        assert!(!k8s_submit_grant(&auth, inputs("root", false)).permitted);
         assert!(!k8s_submit_grant(&auth, inputs("bob", false)).permitted);
     }
 
     #[test]
-    fn submit_grant_for_another_owner_is_not_flagged() {
+    fn submit_grant_for_another_owner_is_refused() {
         let auth = grant_auth();
         let carol = caller("carol", true);
         let mut inputs = submit_inputs(&carol, None, true, groups(&[]));
         inputs.owner = "olga";
-        inputs.owner_operates = true;
-        assert_eq!(k8s_submit_grant(&auth, inputs), GRANTED);
+        assert!(!k8s_submit_grant(&auth, inputs).permitted);
+    }
+
+    #[test]
+    fn submit_and_start_agree_for_the_same_evidence() {
+        let auth = grant_auth();
+
+        // A verified Operator: submit permits without flagging, and the start re-check reaches the
+        // same verdict over the same evidence.
+        let alice = caller("alice", false);
+        let grant = k8s_submit_grant(
+            &auth,
+            submit_inputs(&alice, Some("Operator"), true, groups(&[])),
+        );
+        assert_eq!(grant, GRANTED);
+        let op_evidence = owner_evidence(
+            &owner_spec("alice"),
+            &auth,
+            Some("Operator"),
+            true,
+            groups(&[]),
+        );
+        assert_eq!(
+            evaluate_grant("alice", op_evidence, false, grant.unverifiable),
+            StartGrant::Permitted
+        );
+
+        // A verified non-operator submitting as themselves: submit refuses, and the start agrees
+        // (nothing grants the owner).
+        let bob = caller("bob", false);
+        let refused = k8s_submit_grant(
+            &auth,
+            submit_inputs(&bob, Some("None"), true, groups(&["users"])),
+        );
+        assert!(!refused.permitted);
+        let bob_evidence = owner_evidence(
+            &owner_spec("bob"),
+            &auth,
+            Some("None"),
+            true,
+            groups(&["users"]),
+        );
+        assert_eq!(
+            evaluate_grant("bob", bob_evidence, false, refused.unverifiable),
+            StartGrant::Refused
+        );
+
+        // Unverified caller under permissive auth: submit refuses (owner name is client-asserted).
+        let unverified = k8s_submit_grant(
+            &auth,
+            SubmitInputs {
+                caller: None,
+                owner: "bob",
+                auth_disabled: false,
+                accounting_level: None,
+                accounting_readable: true,
+                groups: Ok(Vec::new()),
+            },
+        );
+        assert!(!unverified.permitted);
+
+        // Disabled auth: submit admits a non-root owner with no grant, and the start must not
+        // cancel it, because the start honours the same disabled mode.
+        let disabled = k8s_submit_grant(
+            &auth,
+            SubmitInputs {
+                caller: None,
+                owner: "bob",
+                auth_disabled: true,
+                accounting_level: None,
+                accounting_readable: true,
+                groups: Ok(Vec::new()),
+            },
+        );
+        assert!(disabled.permitted && !disabled.unverifiable);
+        assert_eq!(
+            evaluate_grant("bob", bob_evidence, true, disabled.unverifiable),
+            StartGrant::Permitted
+        );
     }
 
     #[test]
@@ -635,7 +751,7 @@ mod tests {
     fn start_refusal_ignores_ordinary_jobs() {
         let nodes = [node_with("n1", &[])];
         assert_eq!(
-            k8s_start_refusal(&owner_spec("alice"), &nodes, DENIED),
+            k8s_start_refusal(&owner_spec("alice"), &nodes, DENIED, false),
             None
         );
     }
@@ -652,7 +768,7 @@ mod tests {
             node_with("n3", &[]),
         ];
         let Some(K8sStartRefusal::AgentsUnsupported(detail)) =
-            k8s_start_refusal(&spec, &nodes, DENIED)
+            k8s_start_refusal(&spec, &nodes, DENIED, false)
         else {
             panic!("expected an agent refusal");
         };
@@ -665,7 +781,7 @@ mod tests {
             "the spurd on n2,n3 does not support Kubernetes cluster jobs: \
              it must be a version that supports them and run as root"
         );
-        assert_eq!(k8s_start_refusal(&spec, &nodes[..1], DENIED), None);
+        assert_eq!(k8s_start_refusal(&spec, &nodes[..1], DENIED, false), None);
     }
 
     #[test]
@@ -676,11 +792,11 @@ mod tests {
         };
         let nodes = [node_with("n1", &[])];
         assert!(matches!(
-            k8s_start_refusal(&spec, &nodes, DENIED),
+            k8s_start_refusal(&spec, &nodes, DENIED, false),
             Some(K8sStartRefusal::OwnerNotPermitted(_))
         ));
         assert!(matches!(
-            k8s_start_refusal(&spec, &nodes, UNREAD),
+            k8s_start_refusal(&spec, &nodes, UNREAD, false),
             Some(K8sStartRefusal::OwnerUndetermined(_))
         ));
     }
@@ -695,7 +811,7 @@ mod tests {
             k8s.submit_grant_unverifiable = true;
         }
         let nodes = [node_with("n1", &[CAP_K8S_JOB_CLUSTER])];
-        assert_eq!(k8s_start_refusal(&spec, &nodes, DENIED), None);
+        assert_eq!(k8s_start_refusal(&spec, &nodes, DENIED, false), None);
     }
 
     #[test]
@@ -754,6 +870,19 @@ mod tests {
     }
 
     #[test]
+    fn ruling_rejects_an_srun_job() {
+        let spec = JobSpec {
+            srun_job: true,
+            ..cluster_spec()
+        };
+        assert_eq!(
+            k8s_submit_ruling(&spec, None, true),
+            Err(K8sSubmitDenied::Srun)
+        );
+        assert!(K8sSubmitDenied::Srun.message().contains("srun"));
+    }
+
+    #[test]
     fn ruling_rejects_array_het_and_container() {
         let array = JobSpec {
             array_spec: Some("1-3".into()),
@@ -785,7 +914,10 @@ mod tests {
     fn ruling_rejects_name_in_use() {
         assert_eq!(
             k8s_submit_ruling(&cluster_spec(), Some(42), true),
-            Err(K8sSubmitDenied::NameInUse(42))
+            Err(K8sSubmitDenied::NameInUse {
+                name: "dev".into(),
+                job: 42
+            })
         );
     }
 
@@ -823,7 +955,13 @@ mod tests {
             (K8sSubmitDenied::FeatureOff, "[cluster] enabled = true"),
             (K8sSubmitDenied::NotExclusive, "--exclusive"),
             (K8sSubmitDenied::Requeue, "--requeue"),
-            (K8sSubmitDenied::NameInUse(77), "77"),
+            (
+                K8sSubmitDenied::NameInUse {
+                    name: "dev".into(),
+                    job: 77,
+                },
+                "77",
+            ),
             (K8sSubmitDenied::Unsupported("job arrays"), "job arrays"),
             (
                 K8sSubmitDenied::Invalid("cluster name \"x\" bad".into()),
@@ -834,9 +972,11 @@ mod tests {
             let message = denied.message();
             assert!(message.contains(needle), "{denied:?}: {message}");
         }
-        assert!(K8sSubmitDenied::NameInUse(77)
-            .message()
-            .contains("cluster name"));
+        let in_use = K8sSubmitDenied::NameInUse {
+            name: "dev".into(),
+            job: 77,
+        };
+        assert!(in_use.message().contains("\"dev\""));
     }
 
     #[test]
@@ -847,23 +987,18 @@ mod tests {
     #[test]
     fn denied_for_plain_caller() {
         assert!(!k8s_submit_permitted(Some("alice"), false, "alice", false));
-        assert!(!k8s_submit_permitted(Some("alice"), false, "alice", true));
     }
 
     #[test]
-    fn denied_for_operator_submitting_for_a_plain_owner() {
+    fn denied_for_operator_submitting_for_another_owner() {
         assert!(!k8s_submit_permitted(Some("ops"), true, "alice", false));
+        assert!(!k8s_submit_permitted(Some("ops"), true, "bob", false));
     }
 
     #[test]
-    fn permitted_for_operator_submitting_for_an_operator_owner() {
-        assert!(k8s_submit_permitted(Some("ops"), true, "bob", true));
-    }
-
-    #[test]
-    fn no_identity_permits_root_and_accounting_operators_only() {
-        assert!(k8s_submit_permitted(None, false, "root", false));
+    fn without_verified_identity_only_disabled_auth_permits() {
         assert!(k8s_submit_permitted(None, false, "bob", true));
+        assert!(!k8s_submit_permitted(None, false, "root", false));
         assert!(!k8s_submit_permitted(None, false, "bob", false));
     }
 }

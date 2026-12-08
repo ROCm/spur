@@ -163,21 +163,25 @@ Inspect the cluster
 ~~~~~~~~~~~~~~~~~~~
 
 ``squeue`` marks a cluster job by adding ``K8S_CLUSTER`` and ``K8S_PHASE``
-columns whenever the queue holds one. The nodes are in ``NODELIST``:
+columns whenever one of the listed jobs is a cluster job. The check runs after
+the filters and your read scope, so a queue that holds a cluster job you do not
+see does not change the columns. The nodes are in ``NODELIST``:
 
 .. code-block:: text
 
                 JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)     K8S_CLUSTER          K8S_PHASE
                    41       gpu  dev-job    alice  R       5:02      3 gpu[01-03]           dev                  ready
 
-For a cluster job the last column of a plain ``squeue`` line is the phase, so
-scripts should select columns with ``-o`` or ``-O``.
+Without ``-h``, the last column of a plain ``squeue`` line for a cluster job
+is the phase. ``squeue -h`` keeps the plain columns, and scripts should select
+columns with ``-o`` or ``-O``.
 
 ``squeue --k8s`` lists only cluster jobs and adds ``K8S_CONTROL_PLANE``. It
 combines with the other filters, such as ``--me``:
 
 .. code-block:: text
 
+   $ squeue --k8s --me
                 JOBID PARTITION     NAME     USER ST       TIME  NODES K8S_CLUSTER          K8S_PHASE    K8S_CONTROL_PLANE    NODELIST(REASON)
                    41       gpu  dev-job    alice  R       5:02      3 dev                  ready        gpu01                gpu[01-03]
 
@@ -348,8 +352,8 @@ Limitations
   count you need.
 - Nodes must be exclusive. A cluster cannot run on shared nodes.
 - k0s is the only distribution.
-- ``squeue --k8s`` lists the clusters. No command deletes a cluster other than
-  ``scancel``.
+- ``squeue --k8s`` lists the clusters, including pending cluster jobs that have
+  no cluster yet. No command deletes a cluster other than ``scancel``.
 - A node that still holds Kubernetes data from another cluster cannot start a
   cluster job, and the job fails at the provisioning timeout. An administrator
   must clear the node; see :ref:`k8s-job-admin`.

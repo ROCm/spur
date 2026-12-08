@@ -467,6 +467,13 @@ pub const SINFO_LIST_REASONS_FORMAT: &str = "%20E %9u %19H %N";
 /// sinfo `-R -l` / `--long --list-reasons` format string (matches Slurm).
 pub const SINFO_LIST_REASONS_LONG_FORMAT: &str = "%20E %12U %19H %6t %N";
 
+// Cluster columns use non-letter specs because every letter is a Slurm
+// specifier; `-O` names map to these, and the engine accepts them after `%`.
+pub const SPEC_K8S_CLUSTER: char = '@';
+pub const SPEC_K8S_PHASE: char = '^';
+pub const SPEC_K8S_CONTROL_PLANE: char = '&';
+pub const SPEC_K8S_API: char = '~';
+
 /// Header names for squeue format specifiers.
 pub fn squeue_header(spec: char) -> &'static str {
     match spec {
@@ -500,10 +507,10 @@ pub fn squeue_header(spec: char) -> &'static str {
         'A' => "ARRAY_JOB_ID",
         'Y' => "SCHEDNODES",
         'W' => "BORROWED",
-        '@' => "K8S_CLUSTER",
-        '^' => "K8S_PHASE",
-        '&' => "K8S_CONTROL_PLANE",
-        '~' => "K8S_API",
+        SPEC_K8S_CLUSTER => "K8S_CLUSTER",
+        SPEC_K8S_PHASE => "K8S_PHASE",
+        SPEC_K8S_CONTROL_PLANE => "K8S_CONTROL_PLANE",
+        SPEC_K8S_API => "K8S_API",
         _ => "?",
     }
 }

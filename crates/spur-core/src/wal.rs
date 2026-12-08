@@ -555,10 +555,10 @@ pub enum WalOperation {
         run_attempt: u32,
         at: Option<chrono::DateTime<chrono::Utc>>,
     },
-    /// Upsert the Kubernetes cluster that belongs to a cluster job. Only a `Provisioning` set
-    /// creates a record, and a record in `Down` accepts only another `Down` set; every other set
-    /// is dropped. The name and node lists never change after creation, `reset_requested` never
-    /// changes once `Down`, and `script_released` never goes back to `false`. Replay is idempotent.
+    /// Upsert a cluster job's Kubernetes cluster. Only a `Provisioning` set creates a record; a
+    /// `Down` record keeps its lists and takes only a `Down` set, which can add a reset request.
+    /// The name and node lists never change after creation, and `script_released` never goes back
+    /// to `false`. Replay is idempotent.
     K8sJobClusterSet {
         job_id: JobId,
         name: String,
@@ -572,9 +572,19 @@ pub enum WalOperation {
         #[serde(default)]
         script_released: bool,
     },
-    /// Drop a cluster job's Kubernetes cluster record; absent is not an error.
+    /// Drop a cluster job's Kubernetes cluster record. Absent, or still held by a node, is a no-op.
     K8sJobClusterRemove {
         job_id: JobId,
+    },
+    /// The controller ends a job it found `Running` as `Failed`, with `detail` as the reason.
+    /// Applies only if the job is still `Running` when the entry applies; otherwise it changes
+    /// nothing, so a cancel or time limit committed first keeps its own outcome. An older
+    /// controller cannot decode it and stops replicating instead of misapplying it.
+    JobFailIfRunning {
+        job_id: JobId,
+        detail: String,
+        #[serde(default)]
+        at: Option<chrono::DateTime<chrono::Utc>>,
     },
 }
 
@@ -603,6 +613,14 @@ impl WalOperation {
             cancel: None,
             controller_initiated: true,
             signal: None,
+            at: None,
+        }
+    }
+
+    pub fn job_fail_if_running(job_id: JobId, detail: String) -> Self {
+        Self::JobFailIfRunning {
+            job_id,
+            detail,
             at: None,
         }
     }
@@ -749,6 +767,7 @@ impl WalOperation {
             | Self::JobPreemptCancel { at, .. }
             | Self::JobUserRequeue { at, .. }
             | Self::JobEvict { at, .. }
+            | Self::JobFailIfRunning { at, .. }
             | Self::NodeStateChange { at, .. }
             | Self::NodeRemove { at, .. } => *at,
             Self::JobSuspend { at, .. }
@@ -803,6 +822,7 @@ impl WalOperation {
             | Self::JobPreemptCancel { at, .. }
             | Self::JobUserRequeue { at, .. }
             | Self::JobEvict { at, .. }
+            | Self::JobFailIfRunning { at, .. }
             | Self::NodeStateChange { at, .. }
             | Self::NodeRemove { at, .. } => at,
             // Exhaustive for the same reason as `occurred_at`: these carry no
@@ -2494,6 +2514,26 @@ mod suspend_wal_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_job_fail_if_running_has_a_frozen_wire_form() {
+        let frozen =
+            r#"{"JobFailIfRunning":{"job_id":5,"detail":"provisioning timed out","at":null}}"#;
+        let op: WalOperation = serde_json::from_str(frozen).unwrap();
+        assert!(matches!(
+            op,
+            WalOperation::JobFailIfRunning { job_id: 5, ref detail, at: None }
+                if detail == "provisioning timed out"
+        ));
+        assert_eq!(
+            serde_json::to_string(&WalOperation::job_fail_if_running(
+                5,
+                "provisioning timed out".into()
+            ))
+            .unwrap(),
+            frozen
+        );
     }
 
     #[test]
