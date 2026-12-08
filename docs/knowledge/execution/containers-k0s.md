@@ -149,6 +149,11 @@ replicated; the provisioning clock is leader-local (see
   `Delegate=yes` and `Restart=always`. A finite `StartLimitBurst` bounds a
   crash loop; the reconcile loop restarts the unit on its next tick, so the
   limit adds backoff without a permanent lockout.
+- `StartLimitIntervalSec` and `StartLimitBurst` go in `[Unit]`. In
+  `[Service]` systemd ignores the interval and keeps its 10 s default, which
+  `RestartSec` never reaches, so a crash loop never stops. Until the interval
+  ends, systemd also refuses the reconcile loop's `systemctl start`. The
+  operator view of this cooldown is in `docs/deployment/managed-kubernetes.rst`.
 - Controller and Single share `k0scontroller.service`; `--single=true` in
   `ExecStart` tells them apart.
 
