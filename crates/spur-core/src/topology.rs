@@ -404,6 +404,35 @@ pub struct TopologyConfig {
 }
 
 impl TopologyConfig {
+    /// Reject a switch hierarchy with a cycle; it has no root, so no distance
+    /// or locality is defined for it. Multiple parents and unknown children
+    /// stay allowed.
+    pub fn check_switch_hierarchy(&self) -> Result<(), crate::config::ConfigError> {
+        let children: HashMap<&str, Vec<&str>> = self
+            .switches
+            .iter()
+            .map(|sw| {
+                let listed = sw
+                    .switches
+                    .as_deref()
+                    .map(|list| list.split(',').map(str::trim).collect())
+                    .unwrap_or_default();
+                (sw.name.as_str(), listed)
+            })
+            .collect();
+        let mut done = BTreeSet::new();
+        for sw in &self.switches {
+            let mut stack = Vec::new();
+            if let Some(cycle) = find_cycle(&sw.name, &children, &mut stack, &mut done) {
+                return Err(crate::config::ConfigError::InvalidValue {
+                    field: "topology.switches".into(),
+                    value: format!("switch hierarchy has a cycle: {}", cycle.join(" -> ")),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn build(
         &self,
         nodes: &[crate::node::Node],
@@ -478,6 +507,35 @@ impl ExternalFabricConfig {
             .transpose()?;
         Ok(())
     }
+}
+
+/// Depth-first search from `name`; returns the first cycle found as a path that
+/// starts and ends at the same switch.
+fn find_cycle<'a>(
+    name: &'a str,
+    children: &HashMap<&'a str, Vec<&'a str>>,
+    stack: &mut Vec<&'a str>,
+    done: &mut BTreeSet<&'a str>,
+) -> Option<Vec<&'a str>> {
+    if done.contains(name) {
+        return None;
+    }
+    stack.push(name);
+    for &child in children.get(name).into_iter().flatten() {
+        if let Some(start) = stack.iter().position(|&on_stack| on_stack == child) {
+            let mut cycle = stack[start..].to_vec();
+            cycle.push(child);
+            return Some(cycle);
+        }
+        if children.contains_key(child) {
+            if let Some(cycle) = find_cycle(child, children, stack, done) {
+                return Some(cycle);
+            }
+        }
+    }
+    stack.pop();
+    done.insert(name);
+    None
 }
 
 fn default_topo_plugin() -> String {
@@ -903,6 +961,65 @@ mod cycle_tests {
     #[test]
     fn select_local_nodes_terminates_on_a_self_listed_switch() {
         assert_selects_three_distinct(&TopologyTree::from_switches(&self_listed_switch()));
+    }
+
+    fn tree_config(switches: Vec<SwitchConfig>) -> TopologyConfig {
+        TopologyConfig {
+            plugin: "tree".into(),
+            switches,
+            ..Default::default()
+        }
+    }
+
+    fn cycle_error(path: &str) -> crate::config::ConfigError {
+        crate::config::ConfigError::InvalidValue {
+            field: "topology.switches".into(),
+            value: format!("switch hierarchy has a cycle: {path}"),
+        }
+    }
+
+    fn rejection(config: TopologyConfig) -> String {
+        config
+            .check_switch_hierarchy()
+            .expect_err("cycle must be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn cyclic_switch_hierarchy_is_rejected() {
+        assert_eq!(
+            rejection(tree_config(two_switch_cycle())),
+            cycle_error("a -> b -> a").to_string()
+        );
+    }
+
+    #[test]
+    fn self_listed_switch_is_rejected() {
+        assert_eq!(
+            rejection(tree_config(self_listed_switch())),
+            cycle_error("s -> s").to_string()
+        );
+    }
+
+    #[test]
+    fn acyclic_hierarchies_are_accepted() {
+        let mut multi_parent = vec![
+            switch("s0", Some("node[1-2]"), None),
+            switch("s1", Some("node[3-4]"), None),
+        ];
+        multi_parent.push(switch("s4", None, Some("s0,s1")));
+        multi_parent.push(switch("s5", None, Some("s0,s1")));
+        let mut unknown_child = leaves();
+        unknown_child.push(switch("top", None, Some("leaf0,leaf1,missing")));
+        let mut fabric = leaves();
+        fabric.push(switch("fabric", None, Some("leaf0,leaf1")));
+        for switches in [fabric, multi_parent, unknown_child, Vec::new()] {
+            let names: Vec<_> = switches.iter().map(|s| s.name.clone()).collect();
+            assert!(
+                tree_config(switches).check_switch_hierarchy().is_ok(),
+                "{names:?}"
+            );
+        }
     }
 
     #[test]
