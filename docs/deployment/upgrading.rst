@@ -1265,13 +1265,11 @@ The ``grace_time`` column is added to the QOS table automatically with
 ``ADD COLUMN IF NOT EXISTS``, and a controller that predates this release
 ignores it.
 
-.. _launcher-signal-upgrade-notes:
-
 Signals reach a step's task, not every process (behavior change)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A signal other than SIGKILL, SIGSTOP and SIGCONT is now delivered
-only to a step's task processes, as Slurm's ``proctrack/cgroup`` does by default (``SignalChildrenProcesses=no``): each program ``srun`` launched, and the batch
+only to a step's task processes, as Slurm's ``proctrack/cgroup`` does when `SignalChildrenProcesses <https://slurm.schedmd.com/cgroup.conf.html>`_ in ``cgroup.conf`` is ``no`` (the default): each program ``srun`` launched, and the batch
 script for the batch step. Processes a task starts itself no longer receive it
 unless the task forwards it. SIGKILL, SIGSTOP and SIGCONT still reach every
 process of the step. The signal also no longer goes to the *namespace launcher*,

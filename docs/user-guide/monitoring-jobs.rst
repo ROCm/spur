@@ -1591,7 +1591,7 @@ Controlling Jobs
 Filter flags include ``--user``/``-u``, ``--partition``/``-p``, ``--state``/``-t``
 (only ``PD`` or ``R``), ``--name``/``-n``, ``--account``/``-A``,
 ``--reservation``/``-R`` (drain a reservation's jobs, mirroring ``squeue -R``), and
-``--signal``/``-s`` (``KILL``/9, ``TERM``/15, ``INT``/2, and others; the signal is accepted but not delivered, see :ref:`which processes a stop signals <stop-signal-scope>`). You must
+``--signal``/``-s`` (``KILL``/9, ``TERM``/15, ``INT``/2, and others; whatever signal is named, the job is cancelled with SIGTERM and then SIGKILL, and the named signal is not delivered, see :ref:`which processes a stop signals <stop-signal-scope>`). You must
 supply job IDs or at least one of ``--user``, ``--name``, ``--partition``,
 ``--account``, or ``--reservation``; ``--state`` alone only narrows a selection.
 Without ``--user``, a filter matches every user's jobs you can see, as in Slurm,
@@ -1629,7 +1629,8 @@ earlier releases gave it 2 seconds.
 preemption warning or deadline) sends its SIGTERM, and any other signal except
 SIGKILL, SIGSTOP and SIGCONT, only to a step's task processes: each program
 ``srun`` launched, and the batch script for the batch step. This matches what
-Slurm's ``proctrack/cgroup`` does by default (``SignalChildrenProcesses=no``),
+Slurm's ``proctrack/cgroup`` does when `SignalChildrenProcesses <https://slurm.schedmd.com/cgroup.conf.html>`_
+in ``cgroup.conf`` is ``no`` (the default),
 which delivers such signals only to the processes its step daemon started.
 Processes a task starts itself are not signalled. SIGKILL,
 SIGSTOP and SIGCONT still reach every process of the step.
