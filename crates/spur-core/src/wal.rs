@@ -119,6 +119,11 @@ pub enum WalOperation {
         /// Absent leaves the job's signal as it is, as older controllers do.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal: Option<i32>,
+        /// A controller verdict on a run it found Running: applies, and records this as the
+        /// failure reason, only if the job is still Running when the entry applies. Otherwise
+        /// (a cancel or time limit got there first) the entry changes nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_detail: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<chrono::DateTime<chrono::Utc>>,
     },
@@ -588,6 +593,7 @@ impl WalOperation {
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: None,
         }
     }
@@ -603,6 +609,23 @@ impl WalOperation {
             cancel: None,
             controller_initiated: true,
             signal: None,
+            failure_detail: None,
+            at: None,
+        }
+    }
+
+    /// `job_failed_by_controller` that holds only while the job is still Running, with `detail`
+    /// as the reason.
+    pub fn job_failed_by_controller_if_running(job_id: JobId, detail: String) -> Self {
+        Self::JobComplete {
+            job_id,
+            exit_code: -1,
+            state: JobState::Failed,
+            unreported_nodes: Vec::new(),
+            cancel: None,
+            controller_initiated: true,
+            signal: None,
+            failure_detail: Some(detail),
             at: None,
         }
     }
@@ -616,6 +639,7 @@ impl WalOperation {
             cancel: Some(cancel),
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: None,
         }
     }
@@ -1674,6 +1698,7 @@ mod tests {
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: None,
         };
         op.stamp_occurred_at(at);
@@ -2493,6 +2518,38 @@ mod suspend_wal_tests {
                 controller_initiated: false,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn a_job_complete_written_before_failure_detail_existed_replays_unconditionally() {
+        let old = r#"{"JobComplete":{"job_id":5,"exit_code":-1,"state":"FAILED","controller_initiated":true}}"#;
+        let op: WalOperation = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            op,
+            WalOperation::JobComplete {
+                job_id: 5,
+                failure_detail: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_conditional_controller_failure_has_a_frozen_wire_form() {
+        let frozen = r#"{"JobComplete":{"job_id":5,"exit_code":-1,"state":"FAILED","controller_initiated":true,"failure_detail":"provisioning timed out"}}"#;
+        let op: WalOperation = serde_json::from_str(frozen).unwrap();
+        assert_eq!(
+            serde_json::to_string(&WalOperation::job_failed_by_controller_if_running(
+                5,
+                "provisioning timed out".into()
+            ))
+            .unwrap(),
+            frozen
+        );
+        assert!(matches!(
+            op,
+            WalOperation::JobComplete { failure_detail: Some(ref d), .. } if d == "provisioning timed out"
         ));
     }
 

@@ -248,8 +248,12 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
     line of the last list error, which `LiveOps` also logs once per change of `list_error_key` (code and first line, leading timestamp
     dropped) and forgets once the cluster no longer awaits its join. The release is re-sent after
     a failover or a partly failed attempt; the agent makes that harmless (agent side below).
-  - Failing a job commits the reason first (`ClusterManager::fail_cluster_job`), then cancels the
-    held launch on the agents, so an agent's report cannot end the job without the reason.
+  - Failing a job (`ClusterManager::fail_cluster_job`) is one `JobComplete` entry carrying
+    `failure_detail`: it applies, with the reason, only if the job is still `Running` at apply
+    time, so a cancel or time limit committed first keeps its own outcome. The proposer reads
+    "not applied" from the empty `jobs_finalized` and leaves the launch alone; only after an applied
+    failure are the held launches cancelled on the agents, so an agent's report cannot end the job
+    without the reason.
   - A `K8sJobClusterSet` never moves a `Ready` or `Degraded` record back to `Provisioning`
     (`next_job_cluster`).
   - Both `SPUR_K8S_API` and the kubeconfig `server:` use `node_api_host`.

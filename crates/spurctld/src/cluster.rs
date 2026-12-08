@@ -3741,6 +3741,7 @@ impl ClusterManager {
             cancel: facts.cancel,
             controller_initiated: false,
             signal: facts.signal,
+            failure_detail: None,
             at: None,
         })?;
         self.run_all_finalized_side_effects(&resp);
@@ -4484,8 +4485,24 @@ impl ClusterManager {
         if !running {
             return Ok(false);
         }
-        self.set_job_launch_failure_detail(job_id, detail)?;
-        self.fail_job_by_controller(job_id)?;
+        self.propose_cluster_job_failure(job_id, detail)
+    }
+
+    /// The reason and the `Failed` transition are one entry that applies only if the job is still
+    /// `Running`, so a cancel or time limit committed first keeps its own outcome. `false` when it
+    /// did not apply.
+    pub(crate) fn propose_cluster_job_failure(
+        &self,
+        job_id: JobId,
+        detail: String,
+    ) -> anyhow::Result<bool> {
+        let resp = self.propose(WalOperation::job_failed_by_controller_if_running(
+            job_id, detail,
+        ))?;
+        if resp.jobs_finalized.is_empty() {
+            return Ok(false);
+        }
+        self.run_all_finalized_side_effects(&resp);
         info!(job_id, "cluster job failed by the controller");
         Ok(true)
     }
@@ -10590,6 +10607,7 @@ impl ClusterManager {
                 cancel,
                 controller_initiated,
                 signal,
+                failure_detail,
                 ..
             } => {
                 let freed_nodes;
@@ -10608,6 +10626,9 @@ impl ClusterManager {
                     if job.state.is_finalized()
                         && !(job.state == JobState::Preempted && *state == JobState::Cancelled)
                     {
+                        return ClientResponse::default();
+                    }
+                    if failure_detail.is_some() && job.state != JobState::Running {
                         return ClientResponse::default();
                     }
                     // A victim ending in its grace (an srun/PTY client reporting its
@@ -10671,6 +10692,9 @@ impl ClusterManager {
                         job.exit_code = Some(*exit_code);
                         if let Some(signal) = signal {
                             job.exit_signal = *signal;
+                        }
+                        if failure_detail.is_some() {
+                            job.launch_failure_detail = failure_detail.clone();
                         }
                         job.end_time = Some(timestamp);
                         // Derived from the replicated entry, so every replica reports
@@ -23958,6 +23982,7 @@ state = "UP"
             cancel: None,
             controller_initiated: true,
             signal: None,
+            failure_detail: None,
             at: None,
         });
 
@@ -23981,6 +24006,7 @@ state = "UP"
             cancel: None,
             controller_initiated: false,
             signal,
+            failure_detail: None,
             at: None,
         };
 
@@ -39832,6 +39858,7 @@ state = "UP"
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: None,
         });
         assert_eq!(cm.allocate_step_id(1), 0);
@@ -41527,6 +41554,7 @@ state = "UP"
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: None,
         });
 
@@ -41553,6 +41581,7 @@ state = "UP"
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: None,
         });
 
@@ -42017,6 +42046,7 @@ state = "UP"
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: None,
         });
         assert_eq!(cpus_in_use(&cm, "n1"), 0);
@@ -42156,6 +42186,7 @@ state = "UP"
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: Some(grace_exit_at() + chrono::Duration::seconds(300)),
         });
 
@@ -42294,6 +42325,7 @@ state = "UP"
             cancel: Some(CancelProvenance::system()),
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: Some(grace_exit_at()),
         });
 
@@ -42374,6 +42406,7 @@ state = "UP"
                 cancel: None,
                 controller_initiated: false,
                 signal: None,
+                failure_detail: None,
                 at: Some(grace_exit_at()),
             });
             cm.run_all_finalized_side_effects(&resp);
@@ -42503,6 +42536,7 @@ state = "UP"
             cancel: None,
             controller_initiated: false,
             signal: None,
+            failure_detail: None,
             at: Some(grace_exit_at() + chrono::Duration::seconds(300)),
         });
         cm.run_all_finalized_side_effects(&resp);

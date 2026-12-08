@@ -142,6 +142,7 @@ fn cancel(cm: &ClusterManager, origin: &str) {
         }),
         controller_initiated: false,
         signal: None,
+        failure_detail: None,
         at: None,
     });
 }
