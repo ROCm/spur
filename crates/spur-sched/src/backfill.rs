@@ -4110,7 +4110,9 @@ mod tests {
                         reservations: &[],
                         topologies: &spur_core::topology::TopologySet::single(
                             spur_core::topology::DEFAULT_TOPOLOGY,
-                            spur_core::topology::Topology::Block(topology),
+                            spur_core::topology::Topology::Block(
+                                spur_core::topology::BlockTopology::from_tree(topology),
+                            ),
                         ),
                         fabric: None,
                         busy_until: &busy_until,

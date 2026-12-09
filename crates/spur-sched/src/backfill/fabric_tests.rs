@@ -778,7 +778,9 @@ fn explicit_requirements_bind_only_constrained_jobs_in_one_partition() {
         reservations: &[],
         topologies: &spur_core::topology::TopologySet::single(
             spur_core::topology::DEFAULT_TOPOLOGY,
-            spur_core::topology::Topology::Block(topology),
+            spur_core::topology::Topology::Block(spur_core::topology::BlockTopology::from_tree(
+                topology,
+            )),
         ),
         fabric: Some(&context),
         busy_until: &busy,
