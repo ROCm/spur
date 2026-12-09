@@ -464,7 +464,9 @@ fn retained_sessions(root: &Path) -> io::Result<HashSet<u32>> {
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|id| *id > 0);
         let Some(id) = id else {
-            return Err(io::Error::other("unidentified retained runtime session"));
+            return Err(io::Error::other(format!(
+                "unidentified retained runtime session {name:?}"
+            )));
         };
         protected.insert(id);
     }
@@ -490,7 +492,7 @@ fn populated_jobs(root: &Path) -> io::Result<HashSet<u32>> {
     };
     for name in directory_names(&directory)? {
         let Some(name_str) = name.to_str() else {
-            return Err(io::Error::other("unidentified cgroup"));
+            return Err(io::Error::other(format!("unidentified cgroup {name:?}")));
         };
         let Some(rest) = name_str.strip_prefix("job_") else {
             continue;
@@ -896,6 +898,19 @@ struct MountTable {
     mounts: Vec<Mount>,
 }
 
+impl Mount {
+    fn parse(line: &str) -> Option<Self> {
+        let (left, _) = line.split_once(" - ")?;
+        let fields: Vec<_> = left.split(' ').collect();
+        Some(Self {
+            id: fields.first()?.parse().ok()?,
+            device: (*fields.get(2)?).to_owned(),
+            root: PathBuf::from(unescape_mount_path(fields.get(3)?)),
+            point: PathBuf::from(unescape_mount_path(fields.get(4)?)),
+        })
+    }
+}
+
 impl MountTable {
     fn read(path: &Path) -> io::Result<Self> {
         let info = match fs::read_to_string(path) {
@@ -905,19 +920,15 @@ impl MountTable {
             }
             Err(error) => return Err(error),
         };
+        // A skipped line could hide a bind of a candidate, so one bad line fails the read.
         let mounts = info
             .lines()
-            .filter_map(|line| {
-                let (left, _) = line.split_once(" - ")?;
-                let fields: Vec<_> = left.split(' ').collect();
-                Some(Mount {
-                    id: fields.first()?.parse().ok()?,
-                    device: (*fields.get(2)?).to_owned(),
-                    root: PathBuf::from(unescape_mount_path(fields.get(3)?)),
-                    point: PathBuf::from(unescape_mount_path(fields.get(4)?)),
+            .map(|line| {
+                Mount::parse(line).ok_or_else(|| {
+                    io::Error::other(format!("unparsable mountinfo line in {}", path.display()))
                 })
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
         Ok(Self { mounts })
     }
 
@@ -1051,6 +1062,7 @@ fn inspect_process(
             Err(error) => return Err(error),
         }
     }
+    // mmap-only holders are not scanned: unlinking a mapped file leaves the mapping intact.
     for fd in fs::read_dir(path.join("fd"))? {
         let fd = fd?;
         protect_holder(&fd.path(), candidates, holders, inventory)?;
@@ -1149,5 +1161,16 @@ mod tests {
         assert!(inventory.held.contains(&identity));
         let missing = directory.path().join("missing");
         protect_holder(&missing, &[], &holders, &mut inventory).unwrap();
+    }
+
+    #[test]
+    fn an_unparsable_mountinfo_line_fails_the_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mountinfo");
+        let good = "22 1 0:21 / /proc rw,nosuid - proc proc rw";
+        fs::write(&path, format!("{good}\n")).unwrap();
+        assert_eq!(MountTable::read(&path).unwrap().mounts.len(), 1);
+        fs::write(&path, format!("{good}\n36 35 98:0 /mnt1\n")).unwrap();
+        assert!(MountTable::read(&path).is_err());
     }
 }
