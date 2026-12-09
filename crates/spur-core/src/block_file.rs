@@ -10,8 +10,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::fabric::{
-    has_native_fabric, BlockFileNotice, FabricBlock, FabricBlockKey, FabricDeviceKey, FabricMember,
-    FabricView,
+    fabric_devices, has_native_fabric, BlockFileNotice, FabricBlock, FabricBlockKey,
+    FabricDeviceKey, FabricMember, FabricView,
 };
 use crate::node::Node;
 
@@ -251,12 +251,9 @@ impl DefinedBlock {
         let mut count = 0;
         let agrees = self.nodes.iter().all(|name| {
             nodes.get(name.as_str()).is_some_and(|node| {
-                node.total_resources.gpus().next().is_some()
-                    && node.total_resources.gpus().all(|gpu| {
-                        let device = FabricDeviceKey {
-                            node: name.clone(),
-                            stable_id: gpu.stable_id,
-                        };
+                fabric_devices(&node.total_resources).next().is_some()
+                    && fabric_devices(&node.total_resources).all(|gpu| {
+                        let device = FabricDeviceKey::new(name.clone(), gpu);
                         let Some(block) = native.get(&device) else {
                             return false;
                         };
@@ -311,14 +308,11 @@ impl DefinedBlock {
             if node.total_resources.generation == 0 {
                 issues.insert(format!("missing_inventory_generation:{name}"));
             }
-            if node.total_resources.gpus().next().is_none() {
+            if fabric_devices(&node.total_resources).next().is_none() {
                 issues.insert(format!("node_has_no_gpus:{name}"));
             }
-            for gpu in node.total_resources.gpus() {
-                let device = FabricDeviceKey {
-                    node: node.name.clone(),
-                    stable_id: gpu.stable_id,
-                };
+            for gpu in fabric_devices(&node.total_resources) {
+                let device = FabricDeviceKey::new(&node.name, gpu);
                 if gpu.stable_id == 0 || !ids.insert(device.clone()) {
                     issues.insert("invalid_device_identity".into());
                 }
@@ -463,6 +457,41 @@ mod tests {
         assert!(binding
             .validate("test", "n0", &changed, &allocation)
             .is_err());
+    }
+
+    #[test]
+    fn declared_blocks_ignore_non_gpu_devices() {
+        let file = BlockFile::parse("BlockName=a Nodes=n[0-1]").unwrap();
+        for native in [false, true] {
+            let (now, nodes) = fixture(&file, native);
+            let expected = file.view("test", &nodes, now, 90, true);
+            let mut with_nics = nodes.clone();
+            for node in &mut with_nics {
+                node.total_resources
+                    .devices
+                    .push(Device::new("nic", "pollara400", 42, 0));
+            }
+            assert_eq!(
+                file.view("test", &with_nics, now, 90, true),
+                expected,
+                "native={native}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_node_with_only_a_nic_has_no_gpus() {
+        let file = BlockFile::parse("BlockName=a Nodes=n[0-1]").unwrap();
+        let (now, mut nodes) = fixture(&file, false);
+        nodes[1].total_resources.devices = vec![Device::new("nic", "pollara400", 42, 0)];
+        let view = file.view("test", &nodes, now, 90, true);
+        assert!(
+            view.blocks[0]
+                .issues
+                .contains(&"node_has_no_gpus:n1".to_string()),
+            "{:?}",
+            view.blocks[0].issues
+        );
     }
 
     #[test]

@@ -357,10 +357,7 @@ mod tests {
                     fabric_domain: "7".into(),
                 },
                 members: vec![FabricMember {
-                    device: FabricDeviceKey {
-                        node: "n1".into(),
-                        stable_id: 42,
-                    },
+                    device: FabricDeviceKey::gpu("n1", 42),
                     endpoint: "1".into(),
                     inventory_generation: 3,
                 }],
@@ -386,20 +383,14 @@ mod tests {
         view.blocks.pop();
         view.unresolved
             .push(spur_core::fabric::UnresolvedFabricDevice {
-                device: FabricDeviceKey {
-                    node: "n1".into(),
-                    stable_id: 43,
-                },
+                device: FabricDeviceKey::gpu("n1", 43),
                 issue: "missing".into(),
             });
         assert!(export_blocks(&view).is_err());
         assert!(export_json(&view).is_err());
         view.unresolved = [1, 2]
             .map(|stable_id| spur_core::fabric::UnresolvedFabricDevice {
-                device: FabricDeviceKey {
-                    node: "plain".into(),
-                    stable_id,
-                },
+                device: FabricDeviceKey::gpu("plain", stable_id),
                 issue: "missing_observation".into(),
             })
             .into();

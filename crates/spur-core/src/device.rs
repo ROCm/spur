@@ -85,7 +85,7 @@ pub struct Device {
     pub affinity_cpus: Vec<u32>,
 }
 
-fn gpu_gres() -> String {
+pub(crate) fn gpu_gres() -> String {
     GPU_GRES.to_string()
 }
 

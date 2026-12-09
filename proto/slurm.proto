@@ -129,6 +129,9 @@ message FabricBlockKey {
 message FabricDeviceKey {
   string node = 1;
   uint64 stable_id = 2;
+  // Empty means "gpu": stable ids are unique only per gres name, and every
+  // member was a GPU before this field existed.
+  string gres_name = 3;
 }
 
 message FabricMember {
