@@ -72,6 +72,11 @@ with resource limits is not confined to its job's allocation, and stays that way
 until its job ends. Cancel the job and submit it again to get the limits; see
 :ref:`Resource limits <managed-kubernetes-resource-limits>`.
 
+A multi-node cluster job whose explicit ``--mem`` gives each node a limit of
+1280 MiB or less is now refused at submit, because a control-plane node needs
+more. Such a job that was already pending at the upgrade fails when it starts,
+with the minimum in its reason.
+
 Account default QOS compatibility
 ---------------------------------
 
