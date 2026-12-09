@@ -832,6 +832,10 @@ pub struct SchedulerConfig {
     /// when their partition sets none.
     #[serde(default)]
     pub def_cpu_per_gpu: Option<u32>,
+    /// Slurm `max_switch_wait`: the longest a `--switches` job may wait for its
+    /// switch count, and the wait of one that names no time.
+    #[serde(default = "default_max_switch_wait_secs")]
+    pub max_switch_wait_secs: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1005,6 +1009,10 @@ fn default_preempt_victim_order() -> Vec<crate::partition::VictimOrderKey> {
     crate::partition::DEFAULT_VICTIM_ORDER.to_vec()
 }
 
+fn default_max_switch_wait_secs() -> u32 {
+    300
+}
+
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
@@ -1030,6 +1038,7 @@ impl Default for SchedulerConfig {
             tres_billing_weights: String::new(),
             usage_reset_period: UsageResetPeriod::None,
             def_cpu_per_gpu: None,
+            max_switch_wait_secs: default_max_switch_wait_secs(),
         }
     }
 }

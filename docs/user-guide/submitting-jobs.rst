@@ -319,6 +319,13 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      - Prefer locality with ``block`` or ``tree``; ``none`` skips the hint.
        An explicit same-fabric constraint still applies. Has no effect on a
        job a partition's enforced tree holds (see :ref:`submit-topology`).
+   * - ``--switches``
+     -
+     - Most leaf switches for the allocation, and the longest to wait for
+       that (``count[@time]``). Applies in partitions with a tree topology
+       from the topology file. ``SBATCH_REQ_SWITCH`` and
+       ``SBATCH_WAIT4SWITCH`` (``SALLOC_*`` for ``salloc``, ``SLURM_*`` for
+       ``srun``) supply it from the environment.
    * - ``--hold``
      - ``-H``
      - Submit the job held; it will not start until released. Default off.
@@ -411,6 +418,7 @@ domain filters are also supported; OR combinations are not supported. The constr
 ``spur run``; steps inherit their allocation's binding.
 
 ``--topology none`` skips the hint without disabling an explicit constraint.
+
 Omitting ``-p`` uses the default partition and does not alter the constraint.
 A malformed GPU expression, such as an unknown field (``gpu.unknown=1``), an
 uppercase ``GPU.`` prefix on a comparison, or a property name without a
@@ -418,6 +426,25 @@ comparison (``gpu.vram``), is rejected at submit with
 ``unsupported GPU constraint``. A term such as ``gpu.fast``, which is not a
 property name and has no operator, remains an ordinary node feature. Partition names have no built-in topology meaning. See
 :doc:`/admin-guide/fabric-observation` for configuration and inspection.
+
+In a partition with a tree topology from the administrator's topology file,
+``--switches`` caps the number of leaf switches a multi-node job may span, as in
+Slurm. Under ``TopoOptional`` it is also what holds the job to the tree (see
+:doc:`/admin-guide/topology`):
+
+.. code-block:: bash
+
+   # Wait for 8 nodes on one leaf switch, then use any leaves under one switch.
+   sbatch -N 8 --switches=1@10:00 train.sh
+
+The wait is capped by the cluster's ``max_switch_wait_secs`` (300 seconds by
+default, which shortens the 10 minutes above to 5), and a request without a time
+waits that long. When the wait runs out the job may span leaves, but it still
+stays under one switch of the tree. While waiting, the job
+is pending with reason ``Resources`` and a description that names the switch
+count. ``scontrol show job`` prints ``Switches=count@time``, and ``squeue -O``
+accepts ``ReqSwitch`` and ``Wait4Switch``. The request cannot be changed after
+submission.
 
 .. _submit-export:
 
