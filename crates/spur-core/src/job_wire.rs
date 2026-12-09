@@ -136,6 +136,7 @@ impl JobSpec {
             segment_size: given(spec.segment_size),
             spread_segments: spec.spread_segments,
             consolidate_segments: spec.consolidate_segments,
+            exclusive_topo: spec.exclusive_topo,
             host_network: spec.host_network,
             privileged: spec.privileged,
             host_ipc: spec.host_ipc,
@@ -228,6 +229,7 @@ impl JobSpec {
             segment_size: self.segment_size.unwrap_or_default(),
             spread_segments: self.spread_segments,
             consolidate_segments: self.consolidate_segments,
+            exclusive_topo: self.exclusive_topo,
             host_network: self.host_network,
             privileged: self.privileged,
             host_ipc: self.host_ipc,
@@ -484,6 +486,7 @@ mod tests {
             segment_size: Some(4),
             spread_segments: true,
             consolidate_segments: true,
+            exclusive_topo: true,
             host_network: true,
             privileged: true,
             host_ipc: true,
@@ -637,6 +640,7 @@ mod tests {
             segment_size: 4,
             spread_segments: true,
             consolidate_segments: true,
+            exclusive_topo: true,
             host_network: true,
             privileged: true,
             host_ipc: true,
@@ -661,9 +665,10 @@ mod tests {
     #[test]
     fn each_flag_is_sent_and_read_as_itself() {
         type Flag = (fn(&mut JobSpec) -> &mut bool, fn(&proto::JobSpec) -> bool);
-        let flags: [Flag; 17] = [
+        let flags: [Flag; 18] = [
             (|spec| &mut spec.requeue, |wire| wire.requeue),
             (|spec| &mut spec.exclusive, |wire| wire.exclusive),
+            (|spec| &mut spec.exclusive_topo, |wire| wire.exclusive_topo),
             (|spec| &mut spec.hold, |wire| wire.hold),
             (|spec| &mut spec.interactive, |wire| wire.interactive),
             (|spec| &mut spec.srun_job, |wire| wire.srun_job),

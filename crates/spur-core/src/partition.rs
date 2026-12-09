@@ -81,6 +81,9 @@ pub struct Partition {
     /// Slurm `DefSegmentSize`: the segment size of a job that requests none.
     #[serde(default)]
     pub def_segment_size: Option<u32>,
+    /// Slurm `Exclusive=TOPO`: every job here holds its base blocks alone.
+    #[serde(default)]
+    pub exclusive_topo: bool,
 }
 
 impl Partition {
@@ -368,6 +371,7 @@ impl Default for Partition {
             def_cpu_per_gpu: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: false,
         }
     }
 }

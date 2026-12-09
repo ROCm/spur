@@ -121,6 +121,15 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   would let fit turn off as nodes free up and break the bisection. Trials pay 2 · (2 · needed +
   segments) more per node, for the probe and the fill, and blocks · (blocks + 1) per segment,
   times blocks when consolidated.
+- `--exclusive=topo` (`JobSpec::exclusive_topo`, also set at submit from a partition's
+  `exclusive_topo`, and implying `exclusive`) uses only fully free base blocks
+  (`BlockOptions::whole_blocks`, carried in the `EnforcedBlocks` shape; monotone in time, since a
+  fully free base block stays so as more nodes free up). `reserve_plan` reserves the
+  rest of its blocks for the pass via `exclusive_block_peers`; across passes `PassView` rebuilds the
+  same holds from running jobs into `TopologySet::exclusive_holds`, which seed both the backfill
+  timelines and immediate trials (a trial never frees a hold, even a victim's). Both read the same
+  `topology::enforced_blocks` predicate, so `TopoOptional` never relaxes them. A job that falls
+  through `could_use_a_block` gets no `EnforcedBlocks` shape, so only node exclusivity applies.
 - `--switches` (`JobSpec::switches`) caps the leaves until `switch_deadline`, the wait's end
   counted from `Job::switch_wait_since`. The wait is resolved against `max_switch_wait_secs` at
   submit, because the scheduler has no config. A switch request also opts a job into the tree under
