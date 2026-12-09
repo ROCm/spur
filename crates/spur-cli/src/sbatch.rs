@@ -185,6 +185,10 @@ pub struct SbatchArgs {
     #[arg(long, overrides_with = "topology")]
     pub topology: Option<String>,
 
+    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
+    #[arg(long, overrides_with = "switches")]
+    pub switches: Option<String>,
+
     /// Output file open mode: "truncate" (default) or "append"
     #[arg(long, overrides_with = "open_mode")]
     pub open_mode: Option<String>,
@@ -427,6 +431,12 @@ const MEM_ENV_CONFLICT: &str =
 /// Apply `SBATCH_*`/`SPUR_*` env-var defaults, after the directive merge, to any
 /// flag not set on the command line (see crate AGENTS.md for the output-twin exclusions).
 fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::error::Result<()> {
+    crate::switches::apply_env(
+        matches,
+        &mut args.switches,
+        &["SBATCH_REQ_SWITCH"],
+        &["SBATCH_WAIT4SWITCH"],
+    );
     apply_str(
         matches,
         "job_name",
@@ -654,6 +664,7 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(deadline, "deadline");
     fallback!(spread_job, "spread_job");
     fallback!(topology, "topology");
+    fallback!(switches, "switches");
     fallback!(open_mode, "open_mode");
     fallback!(mpi, "mpi");
     fallback!(script_placement, "script_placement");
@@ -1067,6 +1078,8 @@ fn build_sbatch_job_spec_from(
         .map(|d| d.split(',').map(String::from).collect())
         .unwrap_or_default();
 
+    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
+
     Ok(JobSpec {
         name,
         partition: args.partition.unwrap_or_default(),
@@ -1155,6 +1168,8 @@ fn build_sbatch_job_spec_from(
             }),
         spread_job: args.spread_job,
         topology: args.topology.clone().unwrap_or_default(),
+        req_switch,
+        wait4switch,
         host_network: false,
         privileged: false,
         host_ipc: false,
@@ -1446,6 +1461,31 @@ mod tests {
             Some("NONE")
         );
         assert!(!spec.environment.contains_key("SPUR_EXPORT_ENV"));
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn switches_come_from_the_cli_then_env_then_the_script() {
+        let env = EnvGuard::new();
+        let spec_for = |directives: &[&str], cli: &[&str]| {
+            let mut argv = vec!["sbatch"];
+            argv.extend_from_slice(cli);
+            argv.extend_from_slice(&["--wrap", "hostname"]);
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            let directives: Vec<String> = directives.iter().map(|d| d.to_string()).collect();
+            let args = resolve_sbatch_args(&directives, &argv).expect("args");
+            let spec = build_sbatch_job_spec(args, None, "sbatch").expect("spec");
+            (spec.req_switch, spec.wait4switch)
+        };
+        assert_eq!(spec_for(&[], &[]), (0, None));
+        assert_eq!(spec_for(&["--switches=2"], &[]), (2, None));
+        env.set("SBATCH_REQ_SWITCH", "3");
+        env.set("SBATCH_WAIT4SWITCH", "1:00");
+        assert_eq!(spec_for(&["--switches=2"], &[]), (3, Some(60)));
+        assert_eq!(spec_for(&[], &["--switches=1@2:00"]), (1, Some(120)));
+        let argv = ["sbatch", "--switches=0", "--wrap", "hostname"].map(String::from);
+        let args = resolve_sbatch_args(&[], &argv).expect("args");
+        assert!(build_sbatch_job_spec(args, None, "sbatch").is_err());
     }
 
     #[test]

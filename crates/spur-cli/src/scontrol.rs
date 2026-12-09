@@ -1852,6 +1852,7 @@ fn parse_update(params: &[String]) -> Result<UpdateTarget> {
             "account" => req.account = Some(value.into()),
             "comment" => req.comment = Some(value.into()),
             "qos" => req.qos = Some(value.into()),
+            "switches" => bail!("scontrol update: Switches= cannot be changed after submission"),
             "excnodelist" | "excludednodes" => req.exclude = Some(value.into()),
             "nodename" | "node" => node_name = Some(value.into()),
             "state" => node_state = Some(parse_node_state(value)?),
@@ -2823,6 +2824,14 @@ fn format_job_detail(job: &spur_proto::proto::JobInfo) -> String {
         or_null(&job.req_nodelist),
         or_null(&job.exc_nodelist),
     );
+    if job.req_switch > 0 {
+        let _ = writeln!(
+            out,
+            "   Switches={}@{}",
+            job.req_switch,
+            spur_core::config::format_time_seconds(Some(i64::from(job.wait4switch.unwrap_or(0))))
+        );
+    }
     let _ = write!(out, "   NodeList={}", or_null(&job.nodelist));
     if !job.sched_nodelist.is_empty() {
         let _ = write!(out, " SchedNodeList={}", job.sched_nodelist);
@@ -4097,6 +4106,25 @@ mod tests {
         assert_eq!(cleared.qos.as_deref(), Some(""));
         let untouched = partition_update_request(&p(&["PartitionName=gpu"])).unwrap();
         assert_eq!(untouched.qos, None);
+    }
+
+    #[test]
+    fn show_job_prints_switches_only_when_requested() {
+        let job = |req_switch, wait4switch| spur_proto::proto::JobInfo {
+            job_id: 1,
+            req_switch,
+            wait4switch,
+            ..Default::default()
+        };
+        let out = format_job_detail(&job(2, Some(300)));
+        assert!(out.contains("\n   Switches=2@00:05:00\n"), "{out}");
+        assert!(!format_job_detail(&job(0, None)).contains("Switches="));
+    }
+
+    #[test]
+    fn update_job_refuses_switches() {
+        let error = parse_update(&p(&["JobId=1", "Switches=1"])).unwrap_err();
+        assert!(error.to_string().contains("Switches="), "{error}");
     }
 
     #[test]

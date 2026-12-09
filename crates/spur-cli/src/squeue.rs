@@ -6,7 +6,8 @@ use clap::Parser;
 use spur_proto::proto::GetJobsRequest;
 
 use crate::format_engine::{
-    self, SPEC_K8S_API, SPEC_K8S_CLUSTER, SPEC_K8S_CONTROL_PLANE, SPEC_K8S_PHASE,
+    self, SPEC_K8S_API, SPEC_K8S_CLUSTER, SPEC_K8S_CONTROL_PLANE, SPEC_K8S_PHASE, SPEC_REQ_SWITCH,
+    SPEC_WAIT4SWITCH,
 };
 use crate::timefmt::format_timestamp;
 
@@ -353,6 +354,10 @@ fn resolve_job_field(job: &spur_proto::proto::JobInfo, spec: char) -> String {
             }
         }
         'k' => job.comment.clone(),
+        SPEC_REQ_SWITCH => job.req_switch.to_string(),
+        SPEC_WAIT4SWITCH => job
+            .wait4switch
+            .map_or_else(|| "N/A".into(), |secs| format_duration_hms(i64::from(secs))),
         // Parent array job id for array tasks; the job's own id otherwise
         // (array_job_id is 0 for non-array jobs).
         'A' => {
@@ -668,6 +673,7 @@ const SUPPORTED_O_FIELDS: &[&str] = &[
     "QOS",
     "Reason",
     "ReasonList",
+    "ReqSwitch",
     "Reservation",
     "SchedNodes",
     "StartTime",
@@ -678,6 +684,7 @@ const SUPPORTED_O_FIELDS: &[&str] = &[
     "TimeLimit",
     "TimeUsed",
     "UserName",
+    "Wait4Switch",
     "WorkDir",
 ];
 
@@ -709,6 +716,7 @@ fn squeue_field_spec(name: &str) -> Option<char> {
         "qos" => 'q',
         "reason" => 'r',
         "reasonlist" => 'R',
+        "reqswitch" => SPEC_REQ_SWITCH,
         "reservation" => 'v',
         "schednodes" => 'Y',
         "starttime" => 'S',
@@ -719,6 +727,7 @@ fn squeue_field_spec(name: &str) -> Option<char> {
         "timelimit" => 'l',
         "timeused" => 'M',
         "username" => 'u',
+        "wait4switch" => SPEC_WAIT4SWITCH,
         "workdir" => 'Z',
         _ => return None,
     };
@@ -732,6 +741,22 @@ mod tests {
     use spur_proto::proto::JobState as P;
 
     /// Fails the lookup so every plan built without `--me` proves it never asks.
+    #[test]
+    fn switch_fields_render_the_request() {
+        let job = spur_proto::proto::JobInfo {
+            req_switch: 2,
+            wait4switch: Some(300),
+            ..Default::default()
+        };
+        assert_eq!(resolve_job_field(&job, SPEC_REQ_SWITCH), "2");
+        assert_eq!(resolve_job_field(&job, SPEC_WAIT4SWITCH), "5:00");
+        let plain = spur_proto::proto::JobInfo::default();
+        assert_eq!(resolve_job_field(&plain, SPEC_REQ_SWITCH), "0");
+        assert_eq!(resolve_job_field(&plain, SPEC_WAIT4SWITCH), "N/A");
+        assert_eq!(squeue_field_spec("ReqSwitch"), Some(SPEC_REQ_SWITCH));
+        assert_eq!(squeue_field_spec("wait4switch"), Some(SPEC_WAIT4SWITCH));
+    }
+
     fn plan_from(argv: &[&str]) -> QueryPlan {
         let args = SqueueArgs::try_parse_from(argv).unwrap();
         plan_query(&args, || Err(anyhow::anyhow!("user lookup outside --me"))).unwrap()
