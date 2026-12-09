@@ -1615,6 +1615,17 @@ fn not_running_reason(
 
 type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
+/// Whether an ownerless marker's reset runs at startup or is retried from the heal tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerSweep {
+    AtStartup,
+    Retry,
+}
+
+fn ownerless_retry_due(tick: u64) -> bool {
+    tick.is_multiple_of(OWNERLESS_RETRY_EVERY_TICKS)
+}
+
 /// Answers "what was job N allocated on this node", or `None` when the agent has no record of it.
 pub type JobAllocationLookup = Arc<dyn Fn(u32) -> BoxFuture<Option<JobAllocation>> + Send + Sync>;
 
@@ -1624,8 +1635,15 @@ type UnitStartHook = Arc<dyn Fn(String) -> BoxFuture<anyhow::Result<String>> + S
 type Systemctl = Arc<dyn Fn(Vec<String>) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
 /// Names of the `spurk8s_*.slice` units systemd has loaded, active or not.
 type LoadedSlices = Arc<dyn Fn() -> BoxFuture<anyhow::Result<Vec<String>>> + Send + Sync>;
-/// Bound on the reset spurd runs at startup for a cluster job nobody will stop.
-const OWED_RESET_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bound on the reset spurd runs for a cluster job nobody will stop. It outlasts the reset's own
+/// bound by the `systemctl` calls around it (two disables, two purge reloads, one spare), so the
+/// reset is never cut partway by this one.
+const OWED_RESET_TIMEOUT: Duration =
+    Duration::from_secs(K0S_RESET_TIMEOUT.as_secs() + 5 * SYSTEMCTL_CONTROL_TIMEOUT.as_secs());
+
+/// A heal tick is 30 s; an ownerless marker is retried every this many ticks, so a reset that
+/// keeps failing is attempted every 5 minutes.
+const OWNERLESS_RETRY_EVERY_TICKS: u64 = 10;
 
 /// One wait between two looks at a slice's `cgroup.events`.
 type Pause = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
@@ -3142,6 +3160,20 @@ impl K0sAgent {
     /// A marker whose job has no owner record and no k0s unit is a reset nobody will ask for:
     /// the retried stop finds no job. Kill what is left, reset once, and only then forget it.
     pub async fn reset_ownerless_markers(&self) {
+        self.sweep_ownerless_markers(MarkerSweep::AtStartup).await;
+    }
+
+    /// The heal tick's retry of a reset that failed at startup or later: only while no job is
+    /// recorded, so a start in flight or a running cluster is never in its way. Skipped while a
+    /// teardown runs; the next period tries again.
+    async fn retry_ownerless_markers(&self) {
+        if self.teardown.try_lock().is_err() {
+            return;
+        }
+        self.sweep_ownerless_markers(MarkerSweep::Retry).await;
+    }
+
+    async fn sweep_ownerless_markers(&self, sweep: MarkerSweep) {
         if !self.enabled || self.slice_host.owed_jobs().await.is_empty() {
             return;
         }
@@ -3153,8 +3185,12 @@ impl K0sAgent {
     /// Runs as a teardown: it holds the teardown lock from the decision to the last host effect,
     /// so no stop overlaps it and a start is refused meanwhile. The decision is taken under the
     /// fence. A live unit (`presence`) is the only guard against resetting a running cluster.
-    async fn reset_ownerless_markers_with<F, Fut>(&self, presence: UnitPresence, reset: F)
-    where
+    async fn reset_ownerless_markers_with<F, Fut>(
+        &self,
+        sweep: MarkerSweep,
+        presence: UnitPresence,
+        reset: F,
+    ) where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
@@ -3168,6 +3204,9 @@ impl K0sAgent {
                     return;
                 }
             };
+            if sweep == MarkerSweep::Retry && recorded.is_some() {
+                return;
+            }
             let owed: Vec<u32> = self
                 .slice_host
                 .owed_jobs()
@@ -3835,13 +3874,20 @@ impl K0sAgent {
     /// `main()`; idle (no-op) until a `start` sets an active component.
     pub async fn supervise(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut ticks = 0u64;
         loop {
             interval.tick().await;
+            ticks += 1;
             let finished = self
                 .heal_under_fence(HEAL_STEP_TIMEOUT, || self.heal_once())
                 .await;
             if !finished {
                 warn!("k0s heal tick gave up: it did not finish within its bound");
+            }
+            // Its own task, outside the fence and the tick's bound: a reset runs for minutes.
+            if ownerless_retry_due(ticks) {
+                let agent = Arc::clone(&self);
+                tokio::spawn(async move { agent.retry_ownerless_markers().await });
             }
         }
     }
@@ -8080,7 +8126,7 @@ mod tests {
             |err: &anyhow::Error| err.downcast_ref::<TeardownInProgress>().is_some();
 
         agent
-            .reset_ownerless_markers_with(UnitPresence::None, || async {
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
                 let own = agent.admit_start(9).await.unwrap_err();
                 assert!(teardown_runs(&own), "{own:#}");
                 let committed = agent
@@ -8107,21 +8153,21 @@ mod tests {
         agent.slice_host.owe_reset(3).await.unwrap();
 
         agent
-            .reset_ownerless_markers_with(UnitPresence::None, || async {
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
                 anyhow::bail!("k0s reset failed")
             })
             .await;
         assert!(owed_marker(dir.path(), 3).exists(), "kept after a failure");
 
         agent
-            .reset_ownerless_markers_with(UnitPresence::Live, || async {
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::Live, || async {
                 panic!("a live k0s unit is never reset")
             })
             .await;
 
         let resets = std::sync::atomic::AtomicUsize::new(0);
         agent
-            .reset_ownerless_markers_with(UnitPresence::None, || async {
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
                 resets.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             })
@@ -8140,11 +8186,106 @@ mod tests {
         agent.slice_host.owe_reset(7).await.unwrap();
 
         agent
-            .reset_ownerless_markers_with(UnitPresence::None, || async {
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
                 panic!("the owner's stop runs this reset")
             })
             .await;
         assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_marker_left_by_a_failed_ownerless_reset_is_retried_without_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        leave_slice(dir.path(), 3);
+        agent.slice_host.owe_reset(3).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
+                anyhow::bail!("k0s reset failed")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists());
+        let refused = agent.admit_start(9).await.unwrap_err();
+        assert!(must_wait(&refused), "later starts wait: {refused:#}");
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                anyhow::bail!("k0s reset failed again")
+            })
+            .await;
+        assert!(
+            owed_marker(dir.path(), 3).exists(),
+            "kept after a failed retry"
+        );
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                Ok(())
+            })
+            .await;
+        assert!(!owed_marker(dir.path(), 3).exists());
+        agent.admit_start(9).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_start_during_a_retry_is_refused_like_one_during_the_startup_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.slice_host.owe_reset(3).await.unwrap();
+        let seen = AtomicBool::new(false);
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                let start = agent.admit_start(9).await.unwrap_err();
+                assert!(
+                    start.downcast_ref::<TeardownInProgress>().is_some(),
+                    "{start:#}"
+                );
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+
+        assert!(seen.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn no_retry_runs_while_a_recorded_owner_exists_or_a_unit_is_live() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(9).await.unwrap();
+        agent.slice_host.owe_reset(3).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                panic!("a recorded owner's node is not reset by a retry")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists());
+
+        let ownerless = restarted_agent(dir.path(), &log, true);
+        ownerless.release_job(9).unwrap();
+        ownerless
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::Live, || async {
+                panic!("a live k0s unit is never reset")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists());
+    }
+
+    #[test]
+    fn the_owed_reset_outlasts_the_reset_it_wraps() {
+        assert!(OWED_RESET_TIMEOUT > K0S_RESET_TIMEOUT + SYSTEMCTL_CONTROL_TIMEOUT);
+    }
+
+    #[test]
+    fn an_ownerless_retry_is_due_once_per_period_not_every_tick() {
+        let due: Vec<u64> = (1..=30).filter(|t| ownerless_retry_due(*t)).collect();
+        assert_eq!(due, [10, 20, 30]);
     }
 
     #[tokio::test]

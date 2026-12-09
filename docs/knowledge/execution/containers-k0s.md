@@ -548,7 +548,7 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   `SliceHost::owe_reset` writes `spurk8s_<job>.slice.reset-owed` beside the slice unit when the
   start is committed (`with_slice`, right after the slice is in place) and when startup or a
   later RPC adopts a running job unit; only `settle_job_slice` removes it, after a reset
-  succeeded, and `reset_ownerless_markers` at startup. The file is under `/run`, so a reboot,
+  succeeded, and `reset_ownerless_markers` (at startup, and retried from the heal loop). The file is under `/run`, so a reboot,
   which also clears those mounts and namespaces, clears it; persistent data is covered by the
   leftover-data rule.
 - A marker counts like leftover cluster data: `stop_job_with` runs the reset (again) for it, and
@@ -559,10 +559,15 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   while its marker exists, and `admit_start` and a legacy start refuse while another job's marker
   exists (`refuse_while_reset_owed`); a marker is the starting job's own only when that job is the
   recorded owner, so with no owner every start is refused as retryable (`JobNotRecorded`). A
-  marker whose job has no owner record and no k0s unit is reset once in the background at spurd
-  start; it holds the teardown lock from its decision (taken under the fence) to its last host
-  effect, so a start during it fails with `TeardownInProgress` and no stop overlaps it; the reset
-  itself runs without the fence. A node whose start was never committed has no
+  marker whose job has no owner record and no k0s unit is reset in the background at spurd start,
+  and again every `OWNERLESS_RETRY_EVERY_TICKS` heal ticks (`retry_ownerless_markers`, spawned from
+  `supervise` outside the tick's fence and `HEAL_STEP_TIMEOUT`, since a reset runs for minutes;
+  skipped while a teardown runs, and only while no job is recorded). It holds the teardown lock
+  from its decision (taken under the fence) to its last host effect, so a start during it fails
+  with `TeardownInProgress` and no stop overlaps it; the reset itself runs without the fence. Its
+  bound `OWED_RESET_TIMEOUT` is derived from `K0S_RESET_TIMEOUT` plus the `systemctl` calls around
+  the reset, so the reset is never cut by it; keep any bound that wraps a reset above
+  `K0S_RESET_TIMEOUT`. A node whose start was never committed has no
   marker, so it is freed without a reset. The legacy cluster never has a marker.
 - `sweep_orphan_slices` runs at spurd start, after adoption: every `spurk8s_*.slice` of a job other
   than the recorded owner is emptied with the same kill, then stopped and its file removed, also
