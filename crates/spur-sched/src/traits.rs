@@ -40,6 +40,25 @@ pub enum PartitionTopology<'a> {
     Unknown(&'a str),
 }
 
+/// The topology `partition` selects among `partitions`, looked up in
+/// `topologies`; `None`, or a partition that selects none, gets the cluster
+/// default.
+pub fn partition_topology<'a>(
+    topologies: &'a TopologySet,
+    partitions: &'a [Partition],
+    partition: Option<&str>,
+) -> PartitionTopology<'a> {
+    let selected = partition
+        .and_then(|name| partitions.iter().find(|p| p.name == name))
+        .and_then(|p| p.topology.as_deref());
+    match selected {
+        None => PartitionTopology::Known(topologies.cluster_default()),
+        Some(name) => topologies
+            .get(name)
+            .map_or(PartitionTopology::Unknown(name), PartitionTopology::Known),
+    }
+}
+
 /// Cluster state visible to the scheduler.
 pub struct ClusterState<'a> {
     pub nodes: &'a [Node],
@@ -65,16 +84,7 @@ impl<'a> ClusterState<'a> {
     /// The topology placement uses in `partition`. `None` is a placement not
     /// scoped to one partition and gets the cluster default.
     pub fn topology_for(&self, partition: Option<&str>) -> PartitionTopology<'a> {
-        let selected = partition
-            .and_then(|name| self.partitions.iter().find(|p| p.name == name))
-            .and_then(|p| p.topology.as_deref());
-        match selected {
-            None => PartitionTopology::Known(self.topologies.cluster_default()),
-            Some(name) => self
-                .topologies
-                .get(name)
-                .map_or(PartitionTopology::Unknown(name), PartitionTopology::Known),
-        }
+        partition_topology(self.topologies, self.partitions, partition)
     }
 
     /// Node locality of the topology placement uses in `partition`; `None`

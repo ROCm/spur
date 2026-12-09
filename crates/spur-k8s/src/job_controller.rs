@@ -1041,6 +1041,7 @@ fn core_job_spec_to_proto(spec: &spur_core::job::JobSpec) -> spur_proto::proto::
         segment_size: spec.segment_size.unwrap_or(0),
         spread_segments: spec.spread_segments,
         consolidate_segments: spec.consolidate_segments,
+        exclusive_topo: spec.exclusive_topo,
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,

@@ -192,6 +192,15 @@ ignored. Segments need a block topology; tree topologies ignore them. As in
 Slurm, a job with segments cannot also name only some of its nodes with an
 additive ``--nodelist``.
 
+``--exclusive=topo`` gives a job its base blocks alone, as in Slurm: the job
+only starts in base blocks no other job is using, and the rest of each base
+block it uses stays empty until it ends. It implies ``--exclusive``. A
+partition's ``exclusive_topo = true`` (``scontrol`` ``Exclusive=TOPO``, or the
+deprecated ``ExclusiveTopo=YES``) applies it to every job submitted there; the
+setting is resolved when the job is submitted. Only block topologies support
+it: a job asking for it in a partition without a block topology from the
+topology file is rejected.
+
 As in Slurm, a partition with a block topology only uses nodes listed in some
 block, for single-node jobs too. Nodes named with an additive ``--nodelist``
 must all fall in the chosen block, or the job cannot run.
