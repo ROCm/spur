@@ -56,7 +56,7 @@ fn update_limits(
 ) -> Result<(), PartitionError> {
     cm.update_partition(
         name, None, None, None, None, None, None, None, false, None, None, None, None, None, None,
-        None, None, None, None, limits, None, None,
+        None, None, None, None, limits, None, None, None,
     )
 }
 
@@ -822,6 +822,7 @@ fn limits_entry(state: Option<&str>, limits: PartitionLimitsUpdate) -> WalOperat
         qos: None,
         resource_limits: Some(limits),
         topology: None,
+        def_segment_size: None,
     }
 }
 

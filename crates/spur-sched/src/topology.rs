@@ -64,26 +64,19 @@ pub fn place_in_blocks<'a, T>(
     candidates: Vec<(T, DateTime<Utc>)>,
     needed_nodes: usize,
     blocks: &BlockTopology,
+    segments: Option<SegmentPlan>,
     required: impl Fn(&T) -> bool,
     name_of: impl Fn(&T) -> &'a str,
 ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
-    let search = BlockSearch::new(&candidates, needed_nodes, blocks, required, name_of)?;
-    let times = search.distinct_starts();
-    // Fit only improves as more nodes become free, so the first start a block
-    // can hold the job is found by bisection.
-    let first = times.partition_point(|&time| search.group_at(time).is_none());
-    let (group, available) = times
-        .get(first)
-        .and_then(|&time| search.group_at(time))
-        .ok_or(TopologyUnplaced)?;
-    let picked = search.levels.pick_in_group(
-        group,
-        &available,
-        &search.required_ids,
-        &search.bblock_of,
+    let search = BlockSearch::new(
+        &candidates,
         needed_nodes,
-    );
-    let picked: BTreeSet<usize> = picked.into_iter().collect();
+        blocks,
+        segments,
+        required,
+        name_of,
+    )?;
+    let picked: BTreeSet<usize> = search.first_placement().ok_or(TopologyUnplaced)?;
     let (mut first, mut rest): (Vec<_>, Vec<_>) = candidates
         .into_iter()
         .enumerate()
@@ -101,6 +94,9 @@ struct BlockSearch {
     required_ids: BTreeSet<usize>,
     required_ready: Option<DateTime<Utc>>,
     levels: BlockLevels,
+    /// The job's segments and the level each one is placed at, as a job of
+    /// the segment's size.
+    segments: Option<(SegmentPlan, BlockLevels)>,
     needed: usize,
     block_count: usize,
 }
@@ -110,6 +106,7 @@ impl BlockSearch {
         candidates: &[(T, DateTime<Utc>)],
         needed: usize,
         blocks: &BlockTopology,
+        segments: Option<SegmentPlan>,
         required: impl Fn(&T) -> bool,
         name_of: impl Fn(&T) -> &'a str,
     ) -> Result<Self, TopologyUnplaced> {
@@ -138,10 +135,18 @@ impl BlockSearch {
         if required_ids.iter().any(|&i| bblock_of[i].is_none()) || required_ids.len() > needed {
             return Err(TopologyUnplaced);
         }
+        let segments = segments.filter(|plan| plan.size > 0 && plan.size < needed);
+        if let Some(plan) = segments {
+            // Slurm does not support a partial node list beside segments.
+            if !needed.is_multiple_of(plan.size) || !required_ids.is_empty() {
+                return Err(TopologyUnplaced);
+            }
+        }
         let starts: Vec<DateTime<Utc>> = candidates.iter().map(|(_, start)| *start).collect();
         Ok(Self {
             required_ready: required_ids.iter().map(|&i| starts[i]).max(),
             levels: BlockLevels::new(blocks, needed),
+            segments: segments.map(|plan| (plan, BlockLevels::new(blocks, plan.size))),
             block_count: blocks.order.len(),
             bblock_of,
             starts,
@@ -164,9 +169,39 @@ impl BlockSearch {
         times
     }
 
-    /// The block that holds the job with the nodes free by `time`, and those
-    /// nodes per base block.
-    fn group_at(&self, time: DateTime<Utc>) -> Option<(usize, Vec<Vec<usize>>)> {
+    /// The nodes of the earliest start that holds the job.
+    fn first_placement(&self) -> Option<BTreeSet<usize>> {
+        let times = self.distinct_starts();
+        // Fit only improves as more nodes become free, so the first start a
+        // block can hold the job is found by bisection.
+        let first = times.partition_point(|&time| !self.fits_at(time));
+        let picked = self.placement_at(*times.get(first)?)?;
+        Some(picked.into_iter().collect())
+    }
+
+    fn fits_at(&self, time: DateTime<Utc>) -> bool {
+        match self.segments {
+            Some(_) => self.segments_at(time).is_some(),
+            None => self.group_at(time).is_some(),
+        }
+    }
+
+    fn placement_at(&self, time: DateTime<Utc>) -> Option<Vec<usize>> {
+        if self.segments.is_some() {
+            return self.segments_at(time);
+        }
+        let (group, available) = self.group_at(time)?;
+        Some(self.levels.pick_in_group(
+            group,
+            &available,
+            &self.required_ids,
+            &self.bblock_of,
+            self.needed,
+        ))
+    }
+
+    /// Nodes free by `time` per base block, `None` before every required node is.
+    fn available_at(&self, time: DateTime<Utc>) -> Option<Vec<Vec<usize>>> {
         if self.required_ready.is_some_and(|ready| ready > time) {
             return None;
         }
@@ -176,11 +211,114 @@ impl BlockSearch {
                 available[block].push(i);
             }
         }
+        Some(available)
+    }
+
+    /// The block that holds the job with the nodes free by `time`, and those
+    /// nodes per base block.
+    fn group_at(&self, time: DateTime<Utc>) -> Option<(usize, Vec<Vec<usize>>)> {
+        let available = self.available_at(time)?;
         let group =
             self.levels
                 .best_group(&available, &self.required_ids, &self.bblock_of, self.needed)?;
         Some((group, available))
     }
+
+    fn segments_at(&self, time: DateTime<Utc>) -> Option<Vec<usize>> {
+        let (plan, segment_levels) = self.segments.as_ref()?;
+        place_segments(
+            *plan,
+            &self.levels,
+            segment_levels,
+            self.available_at(time)?,
+            self.needed,
+        )
+    }
+}
+
+/// The segments a job is placed as in a block topology: its own `--segment`,
+/// else the partition's `DefSegmentSize`. `None` when no size applies or the
+/// size holds the whole job, which then places as one piece.
+pub fn segment_plan(
+    job: &spur_core::job::Job,
+    partition: Option<&spur_core::partition::Partition>,
+) -> Option<SegmentPlan> {
+    let size = job
+        .spec
+        .segment_size
+        .or_else(|| partition.and_then(|p| p.def_segment_size))
+        .filter(|&size| size > 0 && size < job.spec.num_nodes.max(1))?;
+    Some(SegmentPlan {
+        size: size as usize,
+        spread: job.spec.spread_segments,
+        consolidate: job.spec.consolidate_segments,
+    })
+}
+
+/// How a job splits into segments of a block topology (Slurm `--segment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentPlan {
+    pub size: usize,
+    /// Segments never share a base block (`--spread-segments`).
+    pub spread: bool,
+    /// Every segment inside one block that can hold the whole job
+    /// (`--consolidate-segments`).
+    pub consolidate: bool,
+}
+
+/// Place `needed / plan.size` segments, each like a job of `plan.size` nodes
+/// in its own block (`levels`, with its own limit on lower blocks), from the
+/// nodes `available` per base block.
+fn place_segments(
+    plan: SegmentPlan,
+    whole: &BlockLevels,
+    levels: &BlockLevels,
+    mut available: Vec<Vec<usize>>,
+    needed: usize,
+) -> Option<Vec<usize>> {
+    let none = BTreeSet::new();
+    let unblocked: Vec<Option<usize>> = Vec::new();
+    if plan.consolidate {
+        // Every block that holds the job is tried, not only the best fitting
+        // one, so fit never turns off as more nodes free up.
+        return whole
+            .fitting_groups(&available, &none, &unblocked, needed)
+            .into_iter()
+            .find_map(|group| {
+                let keep = group..(group + whole.group).min(available.len());
+                let inside = available
+                    .iter()
+                    .enumerate()
+                    .map(|(b, nodes)| {
+                        if keep.contains(&b) {
+                            nodes.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect();
+                let loose = SegmentPlan {
+                    consolidate: false,
+                    ..plan
+                };
+                place_segments(loose, whole, levels, inside, needed)
+            });
+    }
+    let mut picked = Vec::with_capacity(needed);
+    for _ in 0..needed / plan.size {
+        let group = levels.best_group(&available, &none, &unblocked, plan.size)?;
+        let segment = levels.pick_in_group(group, &available, &none, &unblocked, plan.size);
+        for nodes in &mut available {
+            let used = nodes.iter().any(|i| segment.contains(i));
+            if plan.spread && used {
+                nodes.clear();
+            } else {
+                nodes.retain(|i| !segment.contains(i));
+            }
+        }
+        picked.extend(segment);
+    }
+    Some(picked)
 }
 
 /// The block level a job of a given size uses, in base blocks per block.
@@ -270,25 +408,52 @@ impl BlockLevels {
         bblock_of: &[Option<usize>],
         needed: usize,
     ) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
-        for start in (0..available.len()).step_by(self.group) {
-            let range = start..(start + self.group).min(available.len());
-            if !required
-                .iter()
-                .all(|&i| bblock_of[i].is_some_and(|b| range.contains(&b)))
-            {
-                continue;
-            }
-            let forced: BTreeSet<usize> = required.iter().filter_map(|&i| bblock_of[i]).collect();
-            if self.fits_within_lower_limit(start, available, &forced, needed) != Some(true) {
-                continue;
-            }
-            let total: usize = available[range].iter().map(Vec::len).sum();
-            if total >= needed && best.is_none_or(|(held, _)| total < held) {
-                best = Some((total, start));
-            }
-        }
-        best.map(|(_, start)| start)
+        self.holding_groups(available, required, bblock_of, needed)
+            .min_by_key(|&(total, _)| total)
+            .map(|(_, start)| start)
+    }
+
+    /// Every block that can hold the job, best fitting first.
+    fn fitting_groups(
+        &self,
+        available: &[Vec<usize>],
+        required: &BTreeSet<usize>,
+        bblock_of: &[Option<usize>],
+        needed: usize,
+    ) -> Vec<usize> {
+        let mut groups: Vec<(usize, usize)> = self
+            .holding_groups(available, required, bblock_of, needed)
+            .collect();
+        groups.sort_by_key(|&(total, _)| total);
+        groups.into_iter().map(|(_, start)| start).collect()
+    }
+
+    /// Blocks that can hold the job, as (available nodes, first base block),
+    /// in block order.
+    fn holding_groups<'s>(
+        &'s self,
+        available: &'s [Vec<usize>],
+        required: &'s BTreeSet<usize>,
+        bblock_of: &'s [Option<usize>],
+        needed: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + 's {
+        let forced: BTreeSet<usize> = required.iter().filter_map(|&i| bblock_of[i]).collect();
+        (0..available.len())
+            .step_by(self.group)
+            .filter_map(move |start| {
+                let range = start..(start + self.group).min(available.len());
+                if !required
+                    .iter()
+                    .all(|&i| bblock_of[i].is_some_and(|b| range.contains(&b)))
+                {
+                    return None;
+                }
+                if self.fits_within_lower_limit(start, available, &forced, needed) != Some(true) {
+                    return None;
+                }
+                let total: usize = available[range].iter().map(Vec::len).sum();
+                (total >= needed).then_some((total, start))
+            })
     }
 
     fn pick_in_group(
@@ -1111,14 +1276,101 @@ mod tests {
             .iter()
             .map(|&(name, minutes)| (name, at(minutes)))
             .collect();
-        place_in_blocks(candidates, needed, blocks, |n| required.contains(n), |n| *n).map(
-            |placed| {
-                placed
-                    .into_iter()
-                    .map(|(name, start)| (name, (start - at(0)).num_minutes()))
-                    .collect()
-            },
+        place_in_blocks(
+            candidates,
+            needed,
+            blocks,
+            None,
+            |n| required.contains(n),
+            |n| *n,
         )
+        .map(|placed| {
+            placed
+                .into_iter()
+                .map(|(name, start)| (name, (start - at(0)).num_minutes()))
+                .collect()
+        })
+    }
+
+    fn segment_place(
+        busy: &[&str],
+        needed: usize,
+        sizes: &str,
+        plan: SegmentPlan,
+    ) -> Result<Vec<&'static str>, TopologyUnplaced> {
+        let candidates = free_except(busy)
+            .into_iter()
+            .map(|(name, minutes)| (name, at(minutes)))
+            .collect();
+        place_in_blocks(
+            candidates,
+            needed,
+            &four_blocks(sizes),
+            Some(plan),
+            |_| false,
+            |n| *n,
+        )
+        .map(|placed| {
+            let mut names: Vec<_> = placed.into_iter().map(|(name, _)| name).collect();
+            names.sort();
+            names
+        })
+    }
+
+    fn plan(size: usize, spread: bool, consolidate: bool) -> SegmentPlan {
+        SegmentPlan {
+            size,
+            spread,
+            consolidate,
+        }
+    }
+
+    fn blocks_used(names: &[&str]) -> BTreeSet<usize> {
+        names
+            .iter()
+            .map(|n| (n[1..].parse::<usize>().unwrap() - 1) / 4)
+            .collect()
+    }
+
+    #[test]
+    fn segments_each_fill_their_own_block() {
+        let placed = segment_place(&["n1"], 8, "4,8,16", plan(4, false, false)).unwrap();
+        assert_eq!(placed.len(), 8);
+        assert_eq!(blocks_used(&placed), BTreeSet::from([1, 2]), "{placed:?}");
+        assert_eq!(
+            segment_place(&[], 6, "4,8,16", plan(4, false, false)),
+            Err(TopologyUnplaced),
+            "6 nodes do not split into segments of 4"
+        );
+        let whole = segment_place(&[], 4, "4,8,16", plan(8, false, false)).unwrap();
+        assert_eq!(
+            blocks_used(&whole),
+            BTreeSet::from([0]),
+            "a segment as big as the job is ignored"
+        );
+    }
+
+    #[test]
+    fn spread_segments_never_share_a_base_block() {
+        let packed = segment_place(&[], 4, "4", plan(2, false, false)).unwrap();
+        assert_eq!(blocks_used(&packed).len(), 1);
+        let spread = segment_place(&[], 4, "4", plan(2, true, false)).unwrap();
+        assert_eq!(blocks_used(&spread).len(), 2, "{spread:?}");
+    }
+
+    #[test]
+    fn consolidated_segments_stay_in_one_block_that_holds_the_job() {
+        let loose = segment_place(&["n5"], 8, "4,8,16", plan(4, false, false)).unwrap();
+        assert_eq!(blocks_used(&loose), BTreeSet::from([0, 2]));
+        let together = segment_place(&["n5"], 8, "4,8,16", plan(4, false, true)).unwrap();
+        assert_eq!(blocks_used(&together), BTreeSet::from([2, 3]));
+    }
+
+    #[test]
+    fn consolidated_segments_try_each_block_that_holds_the_job() {
+        // b0+b1 fits the job best, but b1's two free nodes hold no segment of 3.
+        let placed = segment_place(&["n7", "n8", "n9"], 6, "4,8", plan(3, false, true)).unwrap();
+        assert_eq!(blocks_used(&placed), BTreeSet::from([2, 3]), "{placed:?}");
     }
 
     /// Reference for `place_in_blocks`: try every distinct start time in order.
@@ -1126,6 +1378,7 @@ mod tests {
         candidates: Vec<(T, DateTime<Utc>)>,
         needed_nodes: usize,
         blocks: &BlockTopology,
+        segments: Option<SegmentPlan>,
         required: impl Fn(&T) -> bool,
         name_of: impl Fn(&T) -> &'a str,
     ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
@@ -1155,6 +1408,12 @@ mod tests {
         {
             return Err(TopologyUnplaced);
         }
+        let segments = segments.filter(|plan| plan.size > 0 && plan.size < needed_nodes);
+        if segments
+            .is_some_and(|plan| !needed_nodes.is_multiple_of(plan.size) || !required_ids.is_empty())
+        {
+            return Err(TopologyUnplaced);
+        }
         let levels = BlockLevels::new(blocks, needed_nodes);
         let required_ready = required_ids.iter().map(|&i| candidates[i].1).max();
         let mut times: Vec<DateTime<Utc>> = bblock_of
@@ -1175,13 +1434,25 @@ mod tests {
                     available[block].push(i);
                 }
             }
-            let Some(group) =
-                levels.best_group(&available, &required_ids, &bblock_of, needed_nodes)
-            else {
-                continue;
+            let picked = match segments {
+                Some(plan) => {
+                    let segment_levels = BlockLevels::new(blocks, plan.size);
+                    let Some(picked) =
+                        place_segments(plan, &levels, &segment_levels, available, needed_nodes)
+                    else {
+                        continue;
+                    };
+                    picked
+                }
+                None => {
+                    let Some(group) =
+                        levels.best_group(&available, &required_ids, &bblock_of, needed_nodes)
+                    else {
+                        continue;
+                    };
+                    levels.pick_in_group(group, &available, &required_ids, &bblock_of, needed_nodes)
+                }
             };
-            let picked =
-                levels.pick_in_group(group, &available, &required_ids, &bblock_of, needed_nodes);
             let picked: BTreeSet<usize> = picked.into_iter().collect();
             let (mut first, mut rest): (Vec<_>, Vec<_>) = candidates
                 .into_iter()
@@ -1195,12 +1466,19 @@ mod tests {
     }
 
     /// Seeded block topologies: 5 base blocks of 3 nodes (`n0`-`n14`, the
-    /// last level partial) under varied `block_sizes`, and nodes with a few
-    /// distinct starts, some required.
+    /// last level partial) under varied `block_sizes`, and 6 of 4 nodes, each
+    /// with one node outside every block. Nodes have a few distinct starts,
+    /// some are required, and half the jobs are in segments.
     fn random_block_cases(
-        mut check: impl FnMut(&BlockTopology, &[(&str, DateTime<Utc>)], usize, &[&str]),
+        mut check: impl FnMut(
+            &BlockTopology,
+            &[(&str, DateTime<Utc>)],
+            usize,
+            &[&str],
+            Option<SegmentPlan>,
+        ),
     ) {
-        let names: Vec<String> = (0..16).map(|n| format!("n{n}")).collect();
+        let names: Vec<String> = (0..25).map(|n| format!("n{n}")).collect();
         let mut seed: u64 = 0xb10c;
         let mut next = |bound: usize| {
             seed = seed
@@ -1208,9 +1486,13 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) as usize % bound
         };
-        for sizes in ["3", "3,6", "3,12", "3,6,12"] {
-            let conf: String = (0..5)
-                .map(|b| format!("BlockName=b{b} Nodes=n[{}-{}]\n", b * 3, b * 3 + 2))
+        let shapes = [(5, 3, "3"), (5, 3, "3,6"), (5, 3, "3,12"), (5, 3, "3,6,12")];
+        for (count, size, sizes) in shapes.into_iter().chain([(6, 4, "4,8")]) {
+            let conf: String = (0..count)
+                .map(|b| {
+                    let first = b * size;
+                    format!("BlockName=b{b} Nodes=n[{first}-{}]\n", first + size - 1)
+                })
                 .chain(std::iter::once(format!("BlockSizes={sizes}\n")))
                 .collect();
             let file = spur_core::topology::TopologyFile::parse_conf(&conf).expect("valid blocks");
@@ -1219,9 +1501,9 @@ mod tests {
             else {
                 panic!("expected blocks");
             };
-            for _ in 0..400 {
+            for _ in 0..800 {
                 let mut candidates: Vec<(&str, DateTime<Utc>)> = Vec::new();
-                for name in &names {
+                for name in &names[..=count * size] {
                     if next(6) != 0 {
                         candidates.push((name.as_str(), at(next(5) as i64 * 10)));
                     }
@@ -1234,7 +1516,15 @@ mod tests {
                     }
                 }
                 let needed = 1 + next(12);
-                check(&blocks, &candidates, needed, &required);
+                let segments = (next(2) == 0).then(|| SegmentPlan {
+                    size: 1 + next(needed),
+                    spread: next(2) == 0,
+                    consolidate: next(2) == 0,
+                });
+                if segments.is_some() && next(2) == 0 {
+                    required.clear();
+                }
+                check(&blocks, &candidates, needed, &required, segments);
             }
         }
     }
@@ -1245,13 +1535,14 @@ mod tests {
 
     #[test]
     fn block_search_places_as_a_scan_of_every_start_would() {
-        random_block_cases(|blocks, candidates, needed, required| {
+        random_block_cases(|blocks, candidates, needed, required, segments| {
             let is_required = |name: &&str| required.contains(name);
             assert_eq!(
                 place_in_blocks(
                     candidates.to_vec(),
                     needed,
                     blocks,
+                    segments,
                     is_required,
                     name_of_str
                 ),
@@ -1259,10 +1550,11 @@ mod tests {
                     candidates.to_vec(),
                     needed,
                     blocks,
+                    segments,
                     is_required,
                     name_of_str
                 ),
-                "{candidates:?} needed {needed} required {required:?} sizes {:?}",
+                "{candidates:?} needed {needed} required {required:?} {segments:?} sizes {:?}",
                 blocks.block_sizes
             );
         });
@@ -1270,20 +1562,28 @@ mod tests {
 
     #[test]
     fn block_fit_never_turns_off_as_time_passes() {
-        random_block_cases(|blocks, candidates, needed, required| {
+        random_block_cases(|blocks, candidates, needed, required, segments| {
             let is_required = |name: &&str| required.contains(name);
-            let Ok(search) = BlockSearch::new(candidates, needed, blocks, is_required, name_of_str)
-            else {
+            let Ok(search) = BlockSearch::new(
+                candidates,
+                needed,
+                blocks,
+                segments,
+                is_required,
+                name_of_str,
+            ) else {
                 return;
             };
             let fits: Vec<bool> = search
                 .distinct_starts()
                 .into_iter()
-                .map(|time| search.group_at(time).is_some())
+                .map(|time| search.fits_at(time))
                 .collect();
             assert!(
                 fits.windows(2).all(|pair| pair[0] <= pair[1]),
-                "{fits:?} for {candidates:?} needed {needed} required {required:?}"
+                "{fits:?} for {candidates:?} needed {needed} required {required:?} {segments:?} \
+                 sizes {:?}",
+                blocks.block_sizes
             );
         });
     }
@@ -1394,7 +1694,7 @@ mod tests {
         fn name_of<'n>(name: &&'n str) -> &'n str {
             name
         }
-        let placed = place_in_blocks(candidates, 36, &blocks, |_| false, name_of).unwrap();
+        let placed = place_in_blocks(candidates, 36, &blocks, None, |_| false, name_of).unwrap();
         assert_eq!(placed.iter().map(|(_, start)| *start).max(), Some(at(60)));
         let racks: BTreeSet<&str> = placed.iter().map(|(name, _)| &name[..2]).collect();
         assert_eq!(racks.len(), 2, "{racks:?}");

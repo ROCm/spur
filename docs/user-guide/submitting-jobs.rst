@@ -328,6 +328,19 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
        and ``SPUR_WAIT4SWITCH`` (or ``SBATCH_WAIT4SWITCH``) supply the count
        and the wait from the environment; ``salloc`` reads ``SALLOC_*`` and
        ``srun`` reads ``SLURM_*`` instead of ``SBATCH_*``.
+   * - ``--segment``
+     -
+     - Nodes per segment of a block topology allocation; each segment lands in
+       its own block. ``0`` opts out of the partition default. Has no effect
+       for a job none of whose possible nodes is in a block.
+       ``SBATCH_SEGMENT_SIZE`` (``SALLOC_SEGMENT_SIZE``, ``SRUN_SEGMENT_SIZE``)
+       supplies it from the environment.
+   * - ``--spread-segments``
+     -
+     - Keep segments on separate base blocks.
+   * - ``--consolidate-segments``
+     -
+     - Keep every segment inside one block that holds the whole job.
    * - ``--hold``
      - ``-H``
      - Submit the job held; it will not start until released. Default off.

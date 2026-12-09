@@ -1858,6 +1858,9 @@ fn history_job_info(r: &db::JobRecord, show_actors: bool) -> JobInfo {
         resolved_script_placement: String::new(),
         req_switch: 0,
         wait4switch: None,
+        segment_size: 0,
+        spread_segments: false,
+        consolidate_segments: false,
         k8s: None,
     }
 }
