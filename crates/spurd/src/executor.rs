@@ -4833,8 +4833,8 @@ mod tests {
     }
 
     fn container_launch() -> ContainerLaunchConfig {
-        ContainerLaunchConfig {
-            config: ContainerConfig {
+        ContainerLaunchConfig::new(
+            ContainerConfig {
                 image: "docker://job-image".into(),
                 mounts: Vec::new(),
                 workdir: None,
@@ -4853,8 +4853,8 @@ mod tests {
                 device_plan: None,
                 withheld_socket: None,
             },
-            rootfs: PathBuf::from("/tmp/rootfs"),
-        }
+            PathBuf::from("/tmp/rootfs"),
+        )
     }
 
     #[test]
