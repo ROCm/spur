@@ -1033,10 +1033,13 @@ class TestClusterResourceLimits:
 
         c.k8s_job_cancel(job)
         assert wait_job(c, job, timeout=TEARDOWN_SECS) == "CA"
-        for index in indices:
-            c.wait_k8s_node_clean(index, job, timeout=TEARDOWN_SECS)
-            wait_until(lambda: not _container_residue(c, index, job), timeout_s=TEARDOWN_SECS,
-                       interval_s=3, tolerate=(Exception,),
-                       desc=f"no container, mount or slice of job {job} left on {c.node_names[index]}")
+        # The agent frees a node only once its slice is empty and `k0s reset` has succeeded, so a
+        # node that is schedulable again must already be clean: no polling for the residue.
         for node in nodes:
             c.wait_node_schedulable(node)
+        for index in indices:
+            residue = _container_residue(c, index, job)
+            assert not residue, (
+                f"{c.node_names[index]} was returned to scheduling with job {job} still on it: {residue}"
+            )
+            c.wait_k8s_node_clean(index, job, timeout=TEARDOWN_SECS)
