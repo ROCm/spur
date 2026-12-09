@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 #[cfg(test)]
 #[path = "cleanup_lifecycle_tests.rs"]
@@ -9151,9 +9151,10 @@ impl SlurmAgent for AgentService {
         info!(
             job_id = req.job_id,
             pid = entry.pid,
-            command = ?req.command,
             "exec into running job"
         );
+        // Arguments can carry credentials, so the command line stays out of the default log.
+        debug!(job_id = req.job_id, command = ?req.command, "exec command line");
 
         // Defense in depth: the uid here comes from the tracked job (validated at launch), not the
         // wire, so this is only reachable for a job that was already running when allow_root_jobs
@@ -10288,7 +10289,8 @@ impl SlurmAgent for AgentService {
         let memlock = self.limits.memlock;
 
         info!(
-            command = ?req.command,
+            job_id,
+            step_id,
             num_tasks,
             task_offset = req.task_offset,
             uid = req.uid,
@@ -10297,6 +10299,7 @@ impl SlurmAgent for AgentService {
             parent_namespaces = job_entry.has_namespaces(),
             "RunCommand: executing step"
         );
+        debug!(job_id, step_id, command = ?req.command, "RunCommand: step command line");
 
         // Redirect the step's stdout/stderr to per-step spool files so
         // stream_job_output can tail them live and output stays bounded on this
@@ -25018,6 +25021,64 @@ mod tests {
         type Writer = CapturingWriter;
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
+        }
+    }
+
+    async fn log_at(level: tracing::Level, run: impl std::future::Future<Output = ()>) -> String {
+        let log = CapturingWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(level)
+            .with_ansi(false)
+            .finish();
+        let _trace_guard = tracing::subscriber::set_default(subscriber);
+        run.await;
+        let captured = log.0.lock().unwrap().clone();
+        String::from_utf8_lossy(&captured).into_owned()
+    }
+
+    const SECRET_ARG: &str = "--token=s3cr3t-value";
+
+    #[tokio::test]
+    async fn a_step_command_line_is_logged_only_at_debug_level() {
+        for (level, logged) in [(tracing::Level::INFO, false), (tracing::Level::DEBUG, true)] {
+            let (svc, job_id) = run_command_test_setup().await;
+            let log = log_at(level, async {
+                let req = Request::new(RunCommandRequest {
+                    command: vec!["true".into(), SECRET_ARG.into()],
+                    job_id,
+                    ..Default::default()
+                });
+                let _ = svc.run_command(req).await;
+            })
+            .await;
+            assert!(log.contains("RunCommand: executing step"), "{log}");
+            assert_eq!(log.contains(SECRET_ARG), logged, "at {level}: {log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exec_command_line_is_logged_only_at_debug_level() {
+        for (level, logged) in [(tracing::Level::INFO, false), (tracing::Level::DEBUG, true)] {
+            let svc = AgentService::new(
+                test_reporter(),
+                HooksConfig::default(),
+                Arc::new(Mutex::new(DeviceRegistry::new())),
+                spur_core::config::MemlockLimit::Unlimited,
+            );
+            svc.insert_test_job(47, TrackedJob::dummy(std::process::id()))
+                .await;
+            let log = log_at(level, async {
+                let req = Request::new(ExecInJobRequest {
+                    job_id: 47,
+                    command: vec!["true".into(), SECRET_ARG.into()],
+                    user: "testuser".into(),
+                });
+                let _ = svc.exec_in_job(req).await;
+            })
+            .await;
+            assert!(log.contains("exec into running job"), "{log}");
+            assert_eq!(log.contains(SECRET_ARG), logged, "at {level}: {log}");
         }
     }
 

@@ -2212,7 +2212,9 @@ WireGuard mesh networking and the agent port.
      - Not implemented
      - ``"info"``
      - Intended log level. Use the ``--log-level`` flag or the ``RUST_LOG``
-       environment variable instead.
+       environment variable instead. ``spurd`` logs the command line of a job
+       step or an exec into a running job only at ``debug``, because arguments
+       can carry credentials.
    * - ``format``
      - string
      - Not implemented
