@@ -84,6 +84,27 @@ fn launch_backoff_secs(interval_secs: u32, cap: u64, requeue_count: u32) -> u64 
         .min(spur_core::config::MAX_LAUNCH_BACKOFF_SECS)
 }
 
+/// Check and parse `[topology] file`, so a bad file fails startup or
+/// reconfigure before it replaces a working topology.
+fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Result<()> {
+    let Some(topology) = config.topology.as_mut() else {
+        return Ok(());
+    };
+    topology.check_file_settings()?;
+    topology.load_file().map_err(anyhow::Error::msg)?;
+    if let Some(file) = &topology.loaded_file {
+        for warning in &file.warnings {
+            warn!("topology file: {warning}");
+        }
+        info!(
+            revision = %file.revision,
+            topologies = file.topologies.len(),
+            "loaded topology file"
+        );
+    }
+    Ok(())
+}
+
 /// A job that may not run again ends when preempted; a requeue would re-pend it. A cluster job is
 /// never suspended either: its cluster runs outside the job, so a suspend would stop nothing.
 fn preemption_mode_for(spec: &JobSpec, mode: PreemptMode) -> PreemptMode {
@@ -1318,6 +1339,7 @@ impl ClusterManager {
         if let Some(external) = config.topology.as_mut().and_then(|t| t.external.as_mut()) {
             external.load_block_file().map_err(anyhow::Error::msg)?;
         }
+        load_topology_file(&mut config)?;
         let startup_node_inventory = config.admission.node_inventory()?;
         let partitions = config.build_partitions();
         let config_seeded_partitions: HashSet<String> =
@@ -7681,6 +7703,7 @@ impl ClusterManager {
             anyhow::bail!("reconfigure requires a config file path, but none is configured");
         };
         let mut new_config = spur_core::config::SlurmConfig::load_from_file(path)?;
+        load_topology_file(&mut new_config)?;
         if let Some(external) = new_config
             .topology
             .as_mut()
@@ -15998,6 +16021,70 @@ switches = "leaf0"
             .map(|s| s.name.clone())
             .collect();
         assert_eq!(names, ["leaf0", "a"]);
+    }
+
+    fn default_topology_name(cm: &ClusterManager) -> String {
+        let config = cm.config();
+        let set = config
+            .topology
+            .as_ref()
+            .expect("topology section")
+            .build_set(&cm.get_nodes(), &cm.fabric_view(Utc::now()));
+        set.cluster_default().name.clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_swaps_a_valid_topology_file_and_keeps_the_last_good_one() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &topology_path,
+            "- topology: ib\n  tree:\n    switches:\n      - switch: leaf\n        nodes: n[0-1]\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"default\"\nnodes = \"ALL\"\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        assert_eq!(default_topology_name(&cm), "ib");
+
+        std::fs::write(&topology_path, "- topology: racks\n  flat: true\n").unwrap();
+        cm.reconfigure().unwrap();
+        assert_eq!(default_topology_name(&cm), "racks");
+
+        std::fs::write(&topology_path, "- topology: broken\n  ring: {}\n").unwrap();
+        let error = cm.reconfigure().unwrap_err();
+        assert!(error.to_string().contains("ring"), "{error}");
+        assert_eq!(default_topology_name(&cm), "racks");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topology_file_and_legacy_keys_cannot_be_combined() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.conf");
+        std::fs::write(&topology_path, "SwitchName=leaf Nodes=n0\n").unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"default\"\nnodes = \"ALL\"\n"
+        );
+        let (cm, conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        std::fs::write(
+            &conf_path,
+            conf.replace("[topology]\n", "[topology]\nplugin = \"tree\"\n"),
+        )
+        .unwrap();
+        let error = cm.reconfigure().unwrap_err();
+        assert!(error.to_string().contains("topology.file"), "{error}");
+        assert_eq!(default_topology_name(&cm), "default");
+        assert!(matches!(
+            cm.config()
+                .topology
+                .as_ref()
+                .and_then(|t| t.loaded_file.as_ref())
+                .map(|f| &f.topologies[0].topology),
+            Some(spur_core::topology::Topology::Tree(_))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

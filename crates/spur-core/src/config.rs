@@ -2715,10 +2715,14 @@ impl SlurmConfig {
     /// the same `spur.conf` and never use the switch hierarchy. Only tree mode
     /// reads `switches`, so a leftover list under another plugin stays harmless.
     pub fn check_topology(&self) -> Result<(), ConfigError> {
-        self.topology
-            .as_ref()
-            .filter(|topology| topology.plugin == "tree")
-            .map_or(Ok(()), |topology| topology.check_switch_hierarchy())
+        let Some(topology) = &self.topology else {
+            return Ok(());
+        };
+        topology.check_file_settings()?;
+        if topology.plugin == "tree" {
+            topology.check_switch_hierarchy()?;
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), ConfigError> {

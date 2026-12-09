@@ -20,6 +20,7 @@ subtrees:
           - entries:
               - file: admin-guide/configuration
               - file: admin-guide/rbac
+              - file: admin-guide/topology
               - file: admin-guide/fabric-observation
               - file: admin-guide/ai-nics
               - file: admin-guide/accounting

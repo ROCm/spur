@@ -73,6 +73,8 @@ Shared types for every other crate. General WAL schema rules are in root
 
 ## Config
 
+- `NamedTopology::enforced` is true only for topologies from `[topology] file` (`TopologyFile`). The legacy `[topology]` keys build an unenforced `default` whose locality stays a hint, so clusters that never set `file` keep their placement.
+
 - `preempt_victim_order` is reloaded live by `scontrol reconfigure`, including when cleared. Ranking semantics: [victim selection](../../docs/knowledge/scheduler/scheduling.md#victim-selection).
 - `AuthConfig::resolved_jwt_key()` is resolved once at controller startup and is not re-read by `reconfigure`.
 - `is_valid_cidr` / `cidrs_overlap` are IPv4-only because the k0s provisioning paths are all `Ipv4Addr`; an IPv6 CIDR would pass validation and fail at runtime.

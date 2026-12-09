@@ -239,6 +239,11 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             .topology
             .as_ref()
             .map(|config| config.plugin.as_str()),
+        topology_file = startup_config
+            .topology
+            .as_ref()
+            .and_then(|config| config.file.as_deref())
+            .map(|path| path.display().to_string()),
         "scheduler loop started (event-driven wake enabled)"
     );
     cluster.warn_partition_cap_overcommits();
