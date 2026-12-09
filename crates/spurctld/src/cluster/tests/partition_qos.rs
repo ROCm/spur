@@ -205,6 +205,7 @@ async fn the_job_qos_alone_would_have_let_the_third_job_run() {
         Some(None),
         None,
         None,
+        None,
     )
     .unwrap();
     run_on(&cm, gpu_job("alice", "acct-a", "qa"), "n1");
@@ -935,6 +936,7 @@ fn a_cleared_partition_qos_survives_the_log() {
             qos: qos.clone(),
             topology: None,
             def_segment_size: None,
+            exclusive_topo: Default::default(),
         };
         let json = serde_json::to_string(&op).unwrap();
         match serde_json::from_str(&json).unwrap() {

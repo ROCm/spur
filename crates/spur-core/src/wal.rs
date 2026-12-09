@@ -468,6 +468,8 @@ pub enum WalOperation {
             skip_serializing_if = "Option::is_none"
         )]
         def_segment_size: Option<Option<u32>>,
+        #[serde(default)]
+        exclusive_topo: Option<bool>,
     },
     PartitionDelete {
         name: String,
@@ -1992,6 +1994,7 @@ mod deregistration_wal_tests {
             qos: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: None,
         }
     }
 

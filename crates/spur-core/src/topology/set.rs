@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::TopologyTree;
 
@@ -154,6 +154,9 @@ pub struct TopologySet {
     /// Slurm `TopologyParam=TopoOptional`: only jobs that request a switch
     /// count are held to an enforced tree.
     topo_optional: bool,
+    /// Node -> until when a running `--exclusive=topo` job keeps it free of
+    /// other jobs because it shares that job's base block.
+    exclusive_holds: HashMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -178,6 +181,7 @@ impl TopologySet {
             entries,
             default,
             topo_optional: false,
+            exclusive_holds: HashMap::new(),
         })
     }
 
@@ -191,6 +195,7 @@ impl TopologySet {
             }],
             default: 0,
             topo_optional: false,
+            exclusive_holds: HashMap::new(),
         }
     }
 
@@ -209,6 +214,18 @@ impl TopologySet {
 
     pub fn topo_optional(&self) -> bool {
         self.topo_optional
+    }
+
+    pub fn with_exclusive_holds(
+        mut self,
+        holds: HashMap<String, chrono::DateTime<chrono::Utc>>,
+    ) -> Self {
+        self.exclusive_holds = holds;
+        self
+    }
+
+    pub fn exclusive_holds(&self) -> &HashMap<String, chrono::DateTime<chrono::Utc>> {
+        &self.exclusive_holds
     }
 
     pub fn get(&self, name: &str) -> Option<&NamedTopology> {
