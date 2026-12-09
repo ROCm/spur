@@ -400,6 +400,10 @@ message JobSpec {
   string script_placement = 90;
   // Set when the job is a Kubernetes cluster rather than a batch script.
   K8sClusterSpec k8s = 91;
+  // --switches=count[@time]: most leaf switches a tree placement may use (0 = no
+  // limit) and the seconds to wait for it (absent = the controller's max_switch_wait).
+  uint32 req_switch = 92;
+  optional uint32 wait4switch = 93;
 }
 
 message K8sClusterSpec {
@@ -565,6 +569,8 @@ message JobInfo {
   string resolved_script_placement = 98;
   // Set when the job is a Kubernetes cluster.
   K8sClusterInfo k8s = 99;
+  uint32 req_switch = 100;        // 0 = no switch limit
+  optional uint32 wait4switch = 101;  // seconds the job may wait for req_switch
 }
 
 // Slurm's Sockets/CoresPerSocket/ThreadsPerCore, from the agent's CPU topology

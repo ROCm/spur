@@ -1036,6 +1036,8 @@ fn core_job_spec_to_proto(spec: &spur_core::job::JobSpec) -> spur_proto::proto::
         }),
         spread_job: spec.spread_job,
         topology: spec.topology.clone().unwrap_or_default(),
+        req_switch: spec.switches.map_or(0, |switches| switches.count),
+        wait4switch: spec.switches.and_then(|switches| switches.max_wait_secs),
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,

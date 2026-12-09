@@ -1856,6 +1856,8 @@ fn history_job_info(r: &db::JobRecord, show_actors: bool) -> JobInfo {
         batch_host: String::new(),
         script_placement: String::new(),
         resolved_script_placement: String::new(),
+        req_switch: 0,
+        wait4switch: None,
         k8s: None,
     }
 }

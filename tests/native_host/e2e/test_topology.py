@@ -194,3 +194,24 @@ def test_tree_topology_is_enforced(unstarted_cluster):
     wait_job_state(c, wide, "R", timeout=60)
     assert len(_allocated(c, wide)) == 3
     _cancel(c, wide)
+
+
+def test_switches_waits_for_one_leaf_then_spans(unstarted_cluster):
+    """E4: --switches holds a job to one leaf until its wait runs out."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _tree_yaml(names, spine=True))
+    c.start({"topology": {"file": path}})
+
+    busy = [_submit(c, "-N", "1", "--exclusive", "-w", node) for node in (names[1], names[3])]
+    for job in busy:
+        wait_job_state(c, job, "R", timeout=60)
+
+    job = _submit(c, "-N", "2", "--switches=1@1")
+    wait_job_state(c, job, "PD", timeout=30)
+    show = c.scontrol("show", "job", str(job))
+    assert "Switches=1@00:01:00" in show, show
+    assert "leaf switch" in show, show
+    wait_job_state(c, job, "R", timeout=150)
+    assert _allocated(c, job) == {names[0], names[2]}
+    _cancel(c, job, *busy)

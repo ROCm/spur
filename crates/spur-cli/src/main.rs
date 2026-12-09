@@ -49,6 +49,7 @@ mod sshare;
 mod sstat;
 mod strigger;
 mod submitline;
+mod switches;
 mod timearg;
 mod timefmt;
 mod token;
