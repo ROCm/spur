@@ -404,6 +404,10 @@ message JobSpec {
   // limit) and the seconds to wait for it (absent = the controller's max_switch_wait).
   uint32 req_switch = 92;
   optional uint32 wait4switch = 93;
+  // --segment (0 = the partition default), --spread-segments, --consolidate-segments.
+  uint32 segment_size = 94;
+  bool spread_segments = 95;
+  bool consolidate_segments = 96;
 }
 
 message K8sClusterSpec {
@@ -571,6 +575,9 @@ message JobInfo {
   K8sClusterInfo k8s = 99;
   uint32 req_switch = 100;        // 0 = no switch limit
   optional uint32 wait4switch = 101;  // seconds the job may wait for req_switch
+  uint32 segment_size = 102;      // requested segment size; 0 = none
+  bool spread_segments = 103;
+  bool consolidate_segments = 104;
 }
 
 // Slurm's Sockets/CoresPerSocket/ThreadsPerCore, from the agent's CPU topology
@@ -689,6 +696,7 @@ message PartitionInfo {
   string qos = 53;
   optional uint32 def_cpu_per_gpu = 54;
   string topology = 55;  // named topology; empty = cluster default
+  optional uint32 def_segment_size = 56;  // DefSegmentSize; absent = unset
 }
 
 // ============================================================
@@ -2564,6 +2572,7 @@ message CreatePartitionRequest {
   string qos = 26;  // partition QOS; empty = none
   optional uint32 def_cpu_per_gpu = 27;  // absent or 0 = unset
   string topology = 28;  // named topology; empty = cluster default
+  optional uint32 def_segment_size = 29;  // absent or 0 = unset
 }
 
 message UpdatePartitionRequest {
@@ -2617,6 +2626,7 @@ message UpdatePartitionRequest {
   optional string qos = 36;  // partition QOS; absent = no change, empty = clear
   optional uint32 def_cpu_per_gpu = 37;  // absent = no change; 0 = clear
   optional string topology = 38;  // named topology; absent = no change, empty = cluster default
+  optional uint32 def_segment_size = 39;  // absent = no change; 0 = clear
 }
 
 message DeletePartitionRequest {

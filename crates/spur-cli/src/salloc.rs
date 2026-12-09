@@ -127,6 +127,18 @@ pub struct SallocArgs {
     #[arg(long)]
     pub switches: Option<String>,
 
+    /// Nodes per segment of a block topology allocation (0 = no segments)
+    #[arg(long)]
+    pub segment: Option<u32>,
+
+    /// Keep segments on separate base blocks
+    #[arg(long)]
+    pub spread_segments: bool,
+
+    /// Place every segment inside one block that holds the whole job
+    #[arg(long)]
+    pub consolidate_segments: bool,
+
     /// Start the shell as an interactive step on the first allocated node
     /// (overrides `[salloc] use_interactive_step`)
     #[arg(long, overrides_with = "no_interactive_step")]
@@ -454,6 +466,9 @@ fn build_salloc_job_spec(
     Ok(JobSpec {
         req_switch,
         wait4switch,
+        segment_size: args.segment.unwrap_or(0),
+        spread_segments: args.spread_segments,
+        consolidate_segments: args.consolidate_segments,
         name: args
             .job_name
             .clone()
@@ -537,6 +552,13 @@ fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::erro
         &["SALLOC_REQ_SWITCH"],
         &["SALLOC_WAIT4SWITCH"],
     );
+    crate::env_defaults::apply_parsed_opt(
+        matches,
+        "segment",
+        &["SALLOC_SEGMENT_SIZE"],
+        &mut args.segment,
+    )
+    .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
     apply_str(
         matches,
         "partition",

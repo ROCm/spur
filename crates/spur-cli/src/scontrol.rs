@@ -180,6 +180,9 @@ pub enum ScontrolCommand {
         /// Named topology from the topology file (default: the cluster default)
         #[arg(long, default_value = "")]
         topology: String,
+        /// Segment size for jobs that request none (Slurm DefSegmentSize)
+        #[arg(long)]
+        def_segment_size: Option<u32>,
     },
     /// Update a partition
     #[command(name = "update-partition")]
@@ -274,6 +277,9 @@ pub enum ScontrolCommand {
         /// Select a named topology; an empty value restores the cluster default
         #[arg(long)]
         topology: Option<String>,
+        /// Segment size for jobs that request none; 0 clears it
+        #[arg(long)]
+        def_segment_size: Option<u32>,
     },
     /// Delete a partition
     #[command(name = "delete-partition")]
@@ -471,6 +477,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             grace_time,
             qos,
             topology,
+            def_segment_size,
         } => {
             create_partition(
                 &args.controller,
@@ -494,6 +501,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
                 grace_time,
                 &qos,
                 &topology,
+                def_segment_size,
                 PartitionLimitArgs::default(),
             )
             .await
@@ -528,6 +536,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             clear_grace_time,
             qos,
             topology,
+            def_segment_size,
         } => {
             let selector_map = match selector {
                 Some(ref s) => parse_selector(s)?,
@@ -563,6 +572,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
                 clear_grace_time,
                 qos,
                 topology,
+                def_segment_size,
                 ..Default::default()
             };
             update_partition(&args.controller, req).await
@@ -1544,6 +1554,7 @@ struct PartitionCreateParams {
     grace_time: Option<u32>,
     qos: String,
     topology: String,
+    def_segment_size: Option<u32>,
     limits: PartitionLimitArgs,
 }
 
@@ -1575,6 +1586,7 @@ fn parse_partition_create_params(params: &[String]) -> Result<PartitionCreatePar
         grace_time: None,
         qos: String::new(),
         topology: String::new(),
+        def_segment_size: None,
         limits: PartitionLimitArgs::default(),
     };
 
@@ -1615,10 +1627,22 @@ fn parse_partition_create_params(params: &[String]) -> Result<PartitionCreatePar
                 }
                 "qos" => parsed.qos = value.into(),
                 "topology" => parsed.topology = value.into(),
+                "defsegmentsize" => {
+                    parsed.def_segment_size = Some(
+                        value
+                            .parse()
+                            .map_err(|_| invalid_value("DefSegmentSize", value))?,
+                    )
+                }
+                "jobdefaults" => {
+                    if let Some(size) = job_default_segment_size(value)? {
+                        parsed.def_segment_size = Some(size);
+                    }
+                }
                 // silently ignore Slurm-only keys that don't map to spur fields
                 "allocnodes" | "hidden" | "rootonly" | "reqresv" | "oversubscribe"
                 | "overtimelimit" | "disablerootjobs" | "exclusiveuser" | "lln"
-                | "maxcpuspersocket" | "jobdefaults" | "tres" => {}
+                | "maxcpuspersocket" | "tres" => {}
                 other => {
                     if !parsed.limits.parse_key(other, value)? {
                         eprintln!("scontrol create partition: unknown key '{}'", other)
@@ -1659,6 +1683,7 @@ async fn parse_and_create_partition(controller: &str, params: &[String]) -> Resu
         p.grace_time,
         &p.qos,
         &p.topology,
+        p.def_segment_size,
         p.limits,
     )
     .await?;
@@ -1852,7 +1877,9 @@ fn parse_update(params: &[String]) -> Result<UpdateTarget> {
             "account" => req.account = Some(value.into()),
             "comment" => req.comment = Some(value.into()),
             "qos" => req.qos = Some(value.into()),
-            "switches" => bail!("scontrol update: Switches= cannot be changed after submission"),
+            "switches" | "segmentsize" => {
+                bail!("scontrol update: {key}= cannot be changed after submission")
+            }
             "excnodelist" | "excludednodes" => req.exclude = Some(value.into()),
             "nodename" | "node" => node_name = Some(value.into()),
             "state" => node_state = Some(parse_node_state(value)?),
@@ -2009,6 +2036,7 @@ fn partition_update_request(
     let mut clear_grace_time = false;
     let mut qos: Option<String> = None;
     let mut topology: Option<String> = None;
+    let mut def_segment_size: Option<u32> = None;
     let mut limits = PartitionLimitArgs::default();
 
     for param in params {
@@ -2062,10 +2090,16 @@ fn partition_update_request(
             }
             "qos" => qos = Some(value.into()),
             "topology" => topology = Some(value.into()),
+            "defsegmentsize" => def_segment_size = Some(value.parse().map_err(|_| invalid())?),
+            "jobdefaults" => {
+                if let Some(size) = job_default_segment_size(value)? {
+                    def_segment_size = Some(size);
+                }
+            }
             // silently ignore Slurm-only keys
             "allocnodes" | "hidden" | "rootonly" | "reqresv" | "oversubscribe"
             | "overtimelimit" | "disablerootjobs" | "exclusiveuser" | "lln"
-            | "maxcpuspersocket" | "jobdefaults" | "tres" => {}
+            | "maxcpuspersocket" | "tres" => {}
             other => {
                 if !limits.parse_key(other, value)? {
                     bail!("scontrol update: update of this parameter is not supported: '{param}'")
@@ -2122,7 +2156,26 @@ fn partition_update_request(
         qos,
         def_cpu_per_gpu: limits.def_cpu_per_gpu,
         topology,
+        def_segment_size,
     })
+}
+
+/// `DefSegmentSize` from a Slurm `JobDefaults=key=value,...` list; other job
+/// defaults are not partition settings in Spur and stay ignored.
+fn job_default_segment_size(value: &str) -> Result<Option<u32>> {
+    let mut size = None;
+    for pair in value.split(',') {
+        if let Some((key, val)) = pair.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("DefSegmentSize") {
+                size = Some(
+                    val.trim()
+                        .parse()
+                        .map_err(|_| invalid_value("DefSegmentSize", val))?,
+                );
+            }
+        }
+    }
+    Ok(size)
 }
 
 /// `scontrol show partition` lines for resource caps and memory policy, in Slurm-style
@@ -2357,6 +2410,7 @@ async fn create_partition(
     grace_time: Option<u32>,
     qos: &str,
     topology: &str,
+    def_segment_size: Option<u32>,
     limits: PartitionLimitArgs,
 ) -> Result<()> {
     let channel = crate::authclient::connect(controller)
@@ -2394,6 +2448,7 @@ async fn create_partition(
             qos: qos.to_string(),
             def_cpu_per_gpu: limits.def_cpu_per_gpu.filter(|v| *v != 0),
             topology: topology.to_string(),
+            def_segment_size: def_segment_size.filter(|&size| size > 0),
         })
         .await
         .context("failed to create partition")?;
@@ -2649,6 +2704,9 @@ fn format_partition_detail(part: &spur_proto::proto::PartitionInfo) -> String {
     if !part.topology.is_empty() {
         let _ = writeln!(out, "   Topology={}", part.topology);
     }
+    if let Some(size) = part.def_segment_size {
+        let _ = writeln!(out, "   JobDefaults=DefSegmentSize={size}");
+    }
     let _ = writeln!(out, "   Nodes={}", part.nodes);
     let _ = writeln!(
         out,
@@ -2824,6 +2882,9 @@ fn format_job_detail(job: &spur_proto::proto::JobInfo) -> String {
         or_null(&job.req_nodelist),
         or_null(&job.exc_nodelist),
     );
+    if job.segment_size > 0 {
+        let _ = writeln!(out, "   SegmentSize={}", job.segment_size);
+    }
     if job.req_switch > 0 {
         let _ = writeln!(
             out,
@@ -4119,6 +4180,42 @@ mod tests {
         let out = format_job_detail(&job(2, Some(300)));
         assert!(out.contains("\n   Switches=2@00:05:00\n"), "{out}");
         assert!(!format_job_detail(&job(0, None)).contains("Switches="));
+    }
+
+    #[test]
+    fn partition_default_segment_size_parses_both_slurm_spellings() {
+        let created = parse_partition_create_params(&p(&[
+            "PartitionName=gpu",
+            "JobDefaults=DefCpuPerGPU=4,DefSegmentSize=8",
+        ]))
+        .unwrap();
+        assert_eq!(created.def_segment_size, Some(8));
+        let updated =
+            partition_update_request(&p(&["PartitionName=gpu", "DefSegmentSize=0"])).unwrap();
+        assert_eq!(updated.def_segment_size, Some(0));
+        let untouched = partition_update_request(&p(&["PartitionName=gpu"])).unwrap();
+        assert_eq!(untouched.def_segment_size, None);
+        assert!(partition_update_request(&p(&[
+            "PartitionName=gpu",
+            "JobDefaults=DefSegmentSize=x"
+        ]))
+        .is_err());
+        let shown = format_partition_detail(&spur_proto::proto::PartitionInfo {
+            name: "gpu".into(),
+            def_segment_size: Some(8),
+            ..Default::default()
+        });
+        assert!(
+            shown.contains("   JobDefaults=DefSegmentSize=8\n"),
+            "{shown}"
+        );
+        let job = format_job_detail(&spur_proto::proto::JobInfo {
+            job_id: 1,
+            segment_size: 4,
+            ..Default::default()
+        });
+        assert!(job.contains("   SegmentSize=4\n"), "{job}");
+        assert!(parse_update(&p(&["JobId=1", "SegmentSize=2"])).is_err());
     }
 
     #[test]

@@ -4114,6 +4114,7 @@ impl SlurmController for ControllerService {
             grace_time: req.grace_time,
             qos: Some(req.qos).filter(|q| !q.is_empty()),
             topology: Some(req.topology).filter(|t| !t.is_empty()),
+            def_segment_size: req.def_segment_size.filter(|&size| size > 0),
             ..Default::default()
         };
         limits.apply_to(&mut partition);
@@ -4236,6 +4237,8 @@ impl SlurmController for ControllerService {
                 limits,
                 req.qos.map(|q| Some(q).filter(|q| !q.is_empty())),
                 req.topology.map(|t| Some(t).filter(|t| !t.is_empty())),
+                req.def_segment_size
+                    .map(|size| Some(size).filter(|&s| s > 0)),
             )
             .map_err(partition_rpc_status)?;
 
@@ -6435,6 +6438,9 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
             count: spec.req_switch,
             max_wait_secs: spec.wait4switch,
         }),
+        segment_size: (spec.segment_size > 0).then_some(spec.segment_size),
+        spread_segments: spec.spread_segments,
+        consolidate_segments: spec.consolidate_segments,
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,
@@ -6766,6 +6772,9 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
             .spec
             .switches
             .and_then(|switches| switches.max_wait_secs),
+        segment_size: job.spec.segment_size.unwrap_or(0),
+        spread_segments: job.spec.spread_segments,
+        consolidate_segments: job.spec.consolidate_segments,
         // Filled by annotate_jobs_with_planned_reservations: the scheduler's
         // plan lives on the cluster, not the job record.
         planned_start_time: None,
@@ -7224,6 +7233,7 @@ fn partition_to_proto(part: &spur_core::partition::Partition) -> PartitionInfo {
         qos: part.qos.clone().unwrap_or_default(),
         def_cpu_per_gpu: part.def_cpu_per_gpu,
         topology: part.topology.clone().unwrap_or_default(),
+        def_segment_size: part.def_segment_size,
     }
 }
 
@@ -20344,6 +20354,35 @@ mod tests {
         assert_eq!(plain.switches, None);
         let info = job_to_proto(&spur_core::job::Job::new(1, plain));
         assert_eq!((info.req_switch, info.wait4switch), (0, None));
+    }
+
+    #[test]
+    fn segment_requests_and_defaults_cross_the_wire() {
+        let spec = proto_to_job_spec(JobSpec {
+            name: "j".into(),
+            segment_size: 4,
+            spread_segments: true,
+            consolidate_segments: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(spec.segment_size, Some(4));
+        assert!(spec.spread_segments && spec.consolidate_segments);
+        let info = job_to_proto(&spur_core::job::Job::new(1, spec));
+        assert_eq!(info.segment_size, 4);
+        assert!(info.spread_segments && info.consolidate_segments);
+        let unset = proto_to_job_spec(JobSpec {
+            name: "j".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(unset.segment_size, None);
+        let part = spur_core::partition::Partition {
+            name: "gpu".into(),
+            def_segment_size: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(partition_to_proto(&part).def_segment_size, Some(8));
     }
 
     #[test]
