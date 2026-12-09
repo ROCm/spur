@@ -86,6 +86,22 @@ restarts. If every NIC disappears (for example ``ionic_rdma`` is unloaded), the
 node reports no NICs and jobs that request them pend; a count-only ``nic``
 entry in ``spur.conf`` does not take over. Restarting ``spurd`` re-evaluates.
 
+How NICs are chosen
+-------------------
+
+When a job gets GPUs and NICs on the same node, each GPU in turn takes the
+free NIC closest to it: one on the same PCIe root (host bridge), else one on
+the same NUMA node, else the next free NIC. A request for more NICs than GPUs
+keeps going round the GPUs. ``--gres=gpu:2,vnic:2`` on a node with one NIC
+card per PCIe root therefore gets a virtual function on each GPU's card, so
+GPUDirect RDMA traffic stays off the CPU interconnect.
+
+This is a preference, not a requirement: a job never waits for a closer NIC,
+and the GPUs it gets do not depend on which NICs are free. A job that takes the
+whole node, or asks for NICs without GPUs, gets NICs as before. Pairing by PCIe
+root needs the ``PCIRoot=`` that ``scontrol show node`` reports; without it
+NICs are paired by NUMA node only.
+
 Job environment
 ---------------
 

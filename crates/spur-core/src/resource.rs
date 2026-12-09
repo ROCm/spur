@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 pub use spur_devices::topology::DeviceTopology;
+use spur_devices::DeviceClass;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::device::{Device, LegacyGpu, GPU_GRES};
@@ -676,6 +677,44 @@ impl ResourceSet {
             .collect()
     }
 
+    /// `pick_devices`, but pick `first_slot + i` goes to `gpus[(first_slot + i) % len]`
+    /// and takes the free device nearest it: same PCIe root, then same NUMA node,
+    /// then inventory order. It only reorders, so it fits exactly when `pick_devices` does.
+    pub fn pick_devices_near(
+        &self,
+        allocated: &ResourceAllocations,
+        gres_name: &str,
+        device_type: Option<&str>,
+        count: u32,
+        gpus: &[u64],
+        first_slot: usize,
+    ) -> Vec<AllocatedDevice> {
+        let near: Vec<&Device> = gpus
+            .iter()
+            .filter_map(|id| self.gpus().find(|gpu| gpu.stable_id == *id))
+            .collect();
+        if near.is_empty() {
+            return self.pick_devices(allocated, gres_name, device_type, count);
+        }
+        let free_ids: HashSet<u64> = self
+            .available_device_ids(allocated, gres_name, device_type)
+            .into_iter()
+            .collect();
+        let mut free: Vec<&Device> = self
+            .devices_of(gres_name)
+            .filter(|d| free_ids.contains(&d.stable_id))
+            .collect();
+        let mut picked = Vec::with_capacity(count as usize);
+        for slot in first_slot..first_slot + count as usize {
+            let gpu = near[slot % near.len()];
+            let Some(best) = (0..free.len()).min_by_key(|&i| distance(gpu, free[i])) else {
+                break;
+            };
+            picked.push(AllocatedDevice::injectable(free.remove(best).stable_id));
+        }
+        picked
+    }
+
     /// Count GPUs by type.
     pub fn gpu_counts(&self) -> HashMap<String, u32> {
         let mut counts = HashMap::new();
@@ -687,6 +726,20 @@ impl ResourceSet {
 
     pub fn total_gpus(&self) -> u32 {
         self.gpus().count() as u32
+    }
+}
+
+/// 0 shares a PCIe root with `gpu`, 1 a NUMA node, 2 neither. Unknown never matches.
+fn distance(gpu: &Device, device: &Device) -> u8 {
+    fn same<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+        a.is_some() && a == b
+    }
+    if same(gpu.pci_root(), device.pci_root()) {
+        0
+    } else if same(gpu.numa(), device.numa()) {
+        1
+    } else {
+        2
     }
 }
 
@@ -773,12 +826,21 @@ pub fn build_node_allocation(
         if inventory.allocates_by_id(&key.gres_name) {
             let mut effective_alloc = current_alloc.clone();
             effective_alloc.add(&alloc);
-            let picked = inventory.pick_devices(
-                &effective_alloc,
-                &key.gres_name,
-                key.device_type.as_deref(),
-                count,
-            );
+            let device_type = key.device_type.as_deref();
+            // `devices_typed_first` sorts `gpu` before `nic`/`vnic`, so the GPU picks
+            // they pair with are already in `alloc`.
+            let picked = if DeviceClass::of(&key.gres_name) == DeviceClass::Nic {
+                inventory.pick_devices_near(
+                    &effective_alloc,
+                    &key.gres_name,
+                    device_type,
+                    count,
+                    &alloc.device_ids(GPU_GRES),
+                    alloc.device_ids(&key.gres_name).len(),
+                )
+            } else {
+                inventory.pick_devices(&effective_alloc, &key.gres_name, device_type, count)
+            };
             alloc
                 .devices
                 .entry(key.gres_name.clone())
@@ -2109,5 +2171,165 @@ mod convergence_fields_tests {
             0,
             "an older layout is all general"
         );
+    }
+}
+
+#[cfg(test)]
+mod nic_pairing_tests {
+    use super::*;
+
+    const GPU: [u64; 4] = [0x1000, 0x1001, 0x1002, 0x1003];
+    const NIC: [u64; 4] = [0x2000, 0x2001, 0x2002, 0x2003];
+    const ROOT: [&str; 4] = ["pci0000:00", "pci0000:20", "pci0000:40", "pci0000:60"];
+
+    fn placed(gres: &str, stable_id: u64, index: u32, root: Option<&str>, numa: u32) -> Device {
+        Device {
+            numa_node: Some(numa),
+            topology: Some(DeviceTopology {
+                pci_root: root.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Device::new(gres, "pollara400", stable_id, index)
+        }
+    }
+
+    /// GPU i and NIC i share root ROOT[i]; 0-1 are on NUMA 0, 2-3 on NUMA 1.
+    /// NICs are listed out of root order, so lowest-free and nearest differ.
+    fn paired_node() -> ResourceSet {
+        let gpu = |i: usize| Device {
+            device_type: "mi355x".into(),
+            ..placed(GPU_GRES, GPU[i], i as u32, Some(ROOT[i]), i as u32 / 2)
+        };
+        let nic = |i: usize, index| placed("nic", NIC[i], index, Some(ROOT[i]), i as u32 / 2);
+        ResourceSet {
+            cpus: 16,
+            memory_mb: 1024,
+            devices: vec![
+                gpu(0),
+                gpu(1),
+                gpu(2),
+                gpu(3),
+                nic(1, 0),
+                nic(3, 1),
+                nic(0, 2),
+                nic(2, 3),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn holding(held: &[(&str, &[u64])]) -> ResourceAllocations {
+        let mut alloc = ResourceAllocations::default();
+        for (gres, ids) in held {
+            alloc.devices.insert(
+                gres.to_string(),
+                ids.iter()
+                    .copied()
+                    .map(AllocatedDevice::injectable)
+                    .collect(),
+            );
+        }
+        alloc
+    }
+
+    fn request(gpus: u32, nic_gres: &str, nics: u32) -> ResourceRequest {
+        let mut request = ResourceRequest::with_scalar(1, 0);
+        request.add_devices(GPU_GRES, None, gpus);
+        request.add_devices(nic_gres, None, nics);
+        request
+    }
+
+    #[test]
+    fn nics_follow_the_gpus_pcie_root() {
+        let held = holding(&[("gpu", &[GPU[2], GPU[3]])]);
+        let alloc = build_node_allocation(&paired_node(), &held, &request(2, "nic", 2));
+        assert_eq!(alloc.device_ids("gpu"), vec![GPU[0], GPU[1]]);
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[0], NIC[1]]);
+    }
+
+    #[test]
+    fn vnics_spread_one_per_gpu_root() {
+        let vf = |id, index, root| placed("vnic", id, index, Some(root), 0);
+        let node = ResourceSet {
+            cpus: 16,
+            memory_mb: 1024,
+            devices: vec![
+                placed(GPU_GRES, GPU[0], 0, Some(ROOT[0]), 0),
+                placed(GPU_GRES, GPU[1], 1, Some(ROOT[1]), 0),
+                vf(0x3000, 0, ROOT[0]),
+                vf(0x3001, 1, ROOT[0]),
+                vf(0x3100, 2, ROOT[1]),
+                vf(0x3101, 3, ROOT[1]),
+            ],
+            ..Default::default()
+        };
+        let alloc = build_node_allocation(&node, &holding(&[]), &request(2, "vnic", 2));
+        assert_eq!(alloc.device_ids("vnic"), vec![0x3000, 0x3100]);
+    }
+
+    #[test]
+    fn a_taken_same_root_nic_falls_back_to_the_same_numa_node() {
+        let held = holding(&[("gpu", &[GPU[0], GPU[1], GPU[3]]), ("nic", &[NIC[2]])]);
+        let alloc = build_node_allocation(&paired_node(), &held, &request(1, "nic", 1));
+        assert_eq!(alloc.device_ids("gpu"), vec![GPU[2]]);
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[3]]);
+    }
+
+    #[test]
+    fn numa_pairs_nics_reported_without_topology() {
+        let mut node = paired_node();
+        for device in &mut node.devices {
+            if device.is_gpu() {
+                let numa = device.numa_node.take();
+                device.topology = Some(DeviceTopology {
+                    numa_node: numa,
+                    ..Default::default()
+                });
+            } else {
+                device.topology = None;
+            }
+        }
+        let held = holding(&[("gpu", &[GPU[0], GPU[1], GPU[3]])]);
+        let alloc = build_node_allocation(&node, &held, &request(1, "nic", 1));
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[3]]);
+    }
+
+    #[test]
+    fn without_gpus_nics_keep_inventory_order() {
+        let mut nics_only = ResourceRequest::with_scalar(1, 0);
+        nics_only.add_devices("nic", None, 2);
+        let alloc = build_node_allocation(&paired_node(), &holding(&[]), &nics_only);
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[1], NIC[3]]);
+    }
+
+    #[test]
+    fn without_topology_nics_keep_inventory_order() {
+        let mut node = paired_node();
+        for device in &mut node.devices {
+            device.topology = None;
+            device.numa_node = None;
+        }
+        let held = holding(&[("gpu", &[GPU[2], GPU[3]])]);
+        let alloc = build_node_allocation(&node, &held, &request(2, "nic", 2));
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[1], NIC[3]]);
+    }
+
+    #[test]
+    fn more_nics_than_gpus_cycle_over_the_gpus() {
+        let held = holding(&[("gpu", &[GPU[1], GPU[2], GPU[3]])]);
+        let alloc = build_node_allocation(&paired_node(), &held, &request(1, "nic", 3));
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[0], NIC[1], NIC[3]]);
+    }
+
+    #[test]
+    fn typed_and_untyped_nic_keys_share_one_round_robin() {
+        let held = holding(&[("gpu", &[GPU[1], GPU[2]])]);
+        let mut req = ResourceRequest::with_scalar(1, 0);
+        req.add_devices(GPU_GRES, None, 2);
+        req.add_devices("nic", Some("pollara400"), 1);
+        req.add_devices("nic", None, 1);
+        let alloc = build_node_allocation(&paired_node(), &held, &req);
+        assert_eq!(alloc.device_ids("gpu"), vec![GPU[0], GPU[3]]);
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[0], NIC[3]]);
     }
 }
