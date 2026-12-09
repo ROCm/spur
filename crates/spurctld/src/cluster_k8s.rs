@@ -3008,11 +3008,35 @@ const START_TIMEOUT: Duration =
 const START_BACKOFF_FIRST: Duration = Duration::from_secs(60);
 const START_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
+/// Starts the node's recorded error when its agent refused the allocation as too small for the
+/// node's role.
+pub(crate) const ALLOCATION_REFUSED_PREFIX: &str = "allocation too small: ";
+
 #[derive(Debug)]
 pub(crate) enum StartOutcome {
     Started,
     Failed(String),
+    /// The agent refused because the job's allocation on the node cannot hold its role. Nothing
+    /// a retry changes: the node's recorded error carries `ALLOCATION_REFUSED_PREFIX`, which the
+    /// job lifecycle fails the job on while its script is still held.
+    AllocationTooSmall(String),
     TimedOut,
+}
+
+/// Why a start RPC did not answer `started`.
+#[derive(Debug)]
+pub(crate) struct StartError {
+    detail: String,
+    allocation_too_small: bool,
+}
+
+impl From<String> for StartError {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            allocation_too_small: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3088,6 +3112,9 @@ impl StartTracker {
             let reason = match outcome {
                 StartOutcome::Started => continue,
                 StartOutcome::Failed(detail) => format!("start failed: {detail}"),
+                StartOutcome::AllocationTooSmall(detail) => {
+                    format!("{ALLOCATION_REFUSED_PREFIX}{detail}")
+                }
                 StartOutcome::TimedOut => "start timed out".to_string(),
             };
             self.record_failure(cluster, key, &node, &reason, phase, now);
@@ -3219,6 +3246,9 @@ impl StartTracker {
             self.in_flight.remove(&node.name);
             self.handles.remove(&node.name);
         }
+        if phase == K0sPhase::Provisioning && refused_for_allocation(node) {
+            return false;
+        }
         if phase != K0sPhase::Ready {
             return true;
         }
@@ -3234,6 +3264,14 @@ impl StartTracker {
         }
         now >= backoff.until
     }
+}
+
+/// A provisioning node whose agent refused its allocation is not started again: the job fails on
+/// the lifecycle's next tick, and the refusal would only repeat.
+fn refused_for_allocation(node: &spur_core::node::Node) -> bool {
+    node.k0s_last_error
+        .as_deref()
+        .is_some_and(|error| error.starts_with(ALLOCATION_REFUSED_PREFIX))
 }
 
 /// Writes only on a change, so a node that keeps failing the same way costs one Raft write
@@ -3254,11 +3292,12 @@ pub(crate) fn set_reason_if_changed(
 
 /// `None` is a start that did not answer within `START_TIMEOUT`.
 fn start_outcome(
-    reply: Option<Result<spur_proto::proto::StartClusterComponentResponse, String>>,
+    reply: Option<Result<spur_proto::proto::StartClusterComponentResponse, StartError>>,
 ) -> StartOutcome {
     match reply {
         None => StartOutcome::TimedOut,
-        Some(Err(detail)) => StartOutcome::Failed(detail),
+        Some(Err(e)) if e.allocation_too_small => StartOutcome::AllocationTooSmall(e.detail),
+        Some(Err(e)) => StartOutcome::Failed(e.detail),
         Some(Ok(r)) if r.started => StartOutcome::Started,
         Some(Ok(r)) => StartOutcome::Failed(r.message),
     }
@@ -3282,11 +3321,18 @@ pub(crate) fn spawn_start_component(
         let fut = async {
             let mut client = crate::agent_client::connect(endpoint)
                 .await
-                .map_err(|e| format!("connect to agent failed: {e}"))?;
+                .map_err(|e| StartError::from(format!("connect to agent failed: {e}")))?;
             client
                 .start_cluster_component(request)
                 .await
-                .map_err(|e| format!("start_cluster_component failed: {}", e.message()))
+                .map_err(|e| StartError {
+                    allocation_too_small: spur_proto::is_allocation_too_small(&e),
+                    detail: if spur_proto::is_allocation_too_small(&e) {
+                        e.message().to_string()
+                    } else {
+                        format!("start_cluster_component failed: {}", e.message())
+                    },
+                })
         };
         let outcome = start_outcome(
             tokio::time::timeout(START_TIMEOUT, fut)
@@ -5085,8 +5131,16 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(start_outcome(None), StartOutcome::TimedOut));
+        let refused = StartError {
+            detail: "too small".into(),
+            allocation_too_small: true,
+        };
         assert!(matches!(
-            start_outcome(Some(Err("connect failed".into()))),
+            start_outcome(Some(Err(refused))),
+            StartOutcome::AllocationTooSmall(d) if d == "too small"
+        ));
+        assert!(matches!(
+            start_outcome(Some(Err("connect failed".to_string().into()))),
             StartOutcome::Failed(d) if d == "connect failed"
         ));
         assert!(matches!(

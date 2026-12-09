@@ -639,11 +639,115 @@ succeeds. ``scontrol delete node`` is refused for the node in the meantime.
 Bring the agent back; the controller then retries the stop. The k0s
 configuration files under ``/etc/k0s`` stay on the node.
 
+If the reset keeps failing with ``directory not empty`` under ``/run/k0s``,
+mounts of the old cluster are still in place while its data directory is
+already gone. On that node, as root, run ``umount`` on everything mounted under
+``/run/k0s`` and ``/var/lib/k0s``; the next retry then succeeds and the node
+returns. ``spur k8s status <job id>`` shows the reset error while the job is
+known, and the ``spurd`` log shows it afterwards.
+
 A node that kept the record of a job the controller no longer knows (for
 example after the controller state was rebuilt) refuses every cluster job and
 legacy ``spur k8s up`` start, because no stop for that job arrives. Clear the
 node's cluster data as the refusal message says, then restart ``spurd``: at
 startup, with no k0s unit and an empty ``/var/lib/k0s``, it drops the record.
+While a reset is still owed the record is kept; see the
+:ref:`reset debt <k8s-job-reset-owed>` below.
+
+.. _managed-kubernetes-resource-limits:
+
+Resource limits
+~~~~~~~~~~~~~~~
+
+On every node of a job, ``spurd`` runs the whole cluster (k0s, the kubelet,
+containerd and every pod) inside a systemd slice named
+``spurk8s_<job id>.slice``, limited to the job's allocation on that node:
+
+- ``AllowedCPUs=`` is the CPUs the job was allocated there. With ``[cgroup]
+  enabled = false`` no CPU set is written and the slice is not limited in CPUs.
+- ``MemoryMax=`` is the job's memory limit there, and it is always set. A
+  cluster job is limited in memory even when ``[cgroup] constrain_ram_space``
+  is ``false``, and the limit is never above the memory the node can give jobs:
+  the job's node memory ceiling, which already excludes ``reserved_memory_mb``,
+  else the ``memory.max`` of the ``spur`` cgroup when it is set, else the
+  machine's memory. This matters when ``allowed_ram_percent`` is above 100,
+  because the slice sits outside the ``spur`` cgroup and nothing above it
+  limits it. There is no soft limit (``MemoryHigh=``) and no task limit.
+- ``MemorySwapMax=0``: the cluster cannot use swap, so a pod that outgrows the
+  limit is killed instead of slowing the node down.
+
+For an exclusive job the numbers are every CPU not set aside for node services
+and the node's schedulable memory, so the ``[[nodes]]`` settings that carve out
+a node (``core_spec_count``, ``cpu_spec_list``, ``reserved_memory_mb``,
+``cpus`` and ``memory_mb``) are already in them; see
+:doc:`/admin-guide/configuration`. The partition's per-node caps
+(``max_tres_per_node``, ``max_mem_per_node``) decide whether an exclusive job
+may run on a node; they do not shrink it, so the cluster gets the whole
+allocation. See :doc:`/admin-guide/partition-resource-limits`.
+
+The kubelet is told to build its pods under the slice and to reserve the rest
+of the machine, so Kubernetes reports the allocation, less a memory margin, as
+the node's ``Allocatable`` while ``Capacity`` stays the machine's. On each node
+part of the allocation's memory is held back for Kubernetes itself (k0s, the
+kubelet and containerd): 512 MiB on a worker, 1536 MiB on a one-node cluster,
+which also runs the control plane. ``Allocatable`` is lower than the allocation
+by that much plus the usual 100 MiB eviction margin. The pods' own memory limit
+is the allocation minus the held-back part, so a pod that outgrows what is left
+is evicted or killed before the slice itself runs short. A job whose memory on a
+node is not larger than the held-back part plus 256 MiB is refused at start. A
+pod, privileged or not, cannot exceed the slice. Disk I/O, network and devices
+are not limited. The job script runs in the job's own cgroup, limited
+separately to the same numbers, so the script and the cluster do not share one
+limit and together can use up to twice the job's memory on a node. A single
+shared limit is planned.
+
+The controller refuses a cluster job at submit when its ``--mem`` request gives
+a node a limit that is not above the minimum: 1792 MiB for a one-node cluster,
+and 1280 MiB for a cluster of more than one node, where every job has a
+control-plane node (1024 MiB held back for etcd and the API server, plus the
+same 256 MiB margin). A worker alone needs more than 768 MiB, which the agent
+checks at start; at submit the stricter control-plane minimum applies. The
+controller uses its own ``[cgroup]`` settings to turn the request into a limit.
+Jobs without ``--mem``, or with ``--mem-per-cpu`` or ``--mem-per-gpu``, are
+admitted and checked by the agent at start, which applies the minimum of the
+node's own role, control-plane-only nodes included. A node whose allocation is
+too small refuses to start, and the controller then fails the job at once with
+the agent's reason (the node and the minimum), while its script is still held,
+instead of retrying until the provisioning timeout; a controller or agent from before this change retries
+until the timeout. Other start failures are still retried.
+
+A cluster started before an upgrade to the version with these limits has no
+slice and is not limited. It stays that way until its job ends; cancel the job
+and submit it again to get the limits.
+
+.. _k8s-job-reset-owed:
+
+The slice unit file is ``/run/systemd/system/spurk8s_<job id>.slice``. It is
+removed at teardown after ``k0s reset``. Teardown kills any process still in the
+slice and returns the node only once the slice is empty. A node that started a
+job's cluster owes a reset until one has succeeded, so if the reset fails the
+agent kills whatever is left in the job's slice and resets again, and the node
+returns only after a reset has succeeded. The debt is the file
+``/run/systemd/system/spurk8s_<job id>.slice.reset-owed``; no new cluster starts
+on the node while it exists. If the k0s binary is gone, run ``k0s reset`` by hand
+and remove that file; the same applies when the reset keeps failing. ``spurd``
+retries a debt that no job record names at each start and then every five
+minutes while no cluster job is recorded on the node, and a start is refused
+(and retried by the controller) until it has succeeded. After removing the
+file by hand, restart ``spurd`` if the node still reports that it belongs to a
+cluster job. Killing the slice's processes needs Linux 5.14 or later.
+``spurd`` removes the slices of
+jobs that no longer exist when it starts. The job's k0s unit refuses to start
+when that file is gone, which is what happens after a reboot, so a node never
+runs a cluster without its limits; the next start of the job writes the slice
+again.
+
+The limit keeps a cluster within its allocation. It is not a security boundary
+against the cluster's owner, who has root on the job's nodes. Clusters from
+``spur k8s up`` are not confined.
+
+If a start is refused because the agent has no record of the job yet, nothing
+needs doing: the controller retries it by itself.
 
 Releasing a stuck cluster-job node
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

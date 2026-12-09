@@ -68,6 +68,10 @@ them with explicit `cargo:rerun-if-changed`.
   `REFUSAL_RESERVED_CPUS_HELD`; test it with `is_reserved_cpus_held_refusal()`.
 - It is a trailer, not a `LaunchFailureKind` variant, so an older controller
   keeps its plain `ResourceExhausted` path (node cooldown).
+- A cluster-job start refused because the allocation cannot hold the role is a `FailedPrecondition`
+  marked `REFUSAL_ALLOCATION_TOO_SMALL` (`allocation_too_small`, `is_allocation_too_small`); the
+  controller records it on the node and the job lifecycle fails a job whose script is still held on
+  it. Without the marker the start is retried like any failure.
 
 ## Build quirks
 

@@ -325,15 +325,17 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   stop's record write, share `K0sAgent.fence`. A late start (slow download, a
   previous leader's request) therefore either sees the record and never starts
   the unit, or has started it and the stop that follows stops it. Keep any new
-  start step that runs after `admit_start` out of the fence, and keep the fence
-  out of the download and `k0s reset`.
+  start step that runs after `admit_start` out of the fence unless it is bounded like the slice
+  creation (inside `UNIT_START_TIMEOUT`), and keep the fence out of the download and `k0s reset`.
 - One teardown runs per node. `stop_for_job` runs `stop_job_with` as its own task
   (`stop_detached`), which holds `K0sAgent.teardown` across the unit stop, `k0s reset` (bounded by
-  `K0S_RESET_TIMEOUT`), cleanup and the owner release. A caller that goes away (a dropped RPC, a
+  `K0S_RESET_TIMEOUT`), the slice's `cgroup.kill` and any second reset (`settle_job_slice`),
+  cleanup, the owner release and the slice's removal. A caller that goes away (a dropped RPC, a
   controller failover) does not cancel it or free the lock; the guard is released only when the
   task ends, however it ends. A stop records its job under the fence first, then waits for the
   lock and reads the owner only after it, so a second stop for the same job never runs a second
-  reset and never reports success before the first finished. A job start (`admit_start`,
+  reset and never reports success before the first finished. The startup reset of an ownerless
+  marker (`reset_ownerless_markers`) holds the same lock. A job start (`admit_start`,
   `commit_start`) and a legacy start's admission (`refuse_legacy_start_over_job`) while it is held
   fail with the retryable `TeardownInProgress` (`StartOutcome::TeardownRunning`, `Unavailable`),
   and `commit_start` removes the files its start wrote. A legacy start past admission
@@ -378,7 +380,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   (`unit_status`), never "no": reconcile skips, a timed-out `disable --now` or any `is-active` other than `inactive`/`failed`
   (`unit_is_stopped`, so `deactivating` too) reports `StillActive`, and an
   owned unit whose probe timed out is `UnitOwner::Unknown` (`UnitPresence::Undetermined`). Keep any
-  new subprocess under the fence on `systemctl_output` or an equivalent bound.
+  new subprocess under the fence on `systemctl_output` or an equivalent bound. The slice's
+  `systemctl` calls (`SliceHost`, `SLICE_SYSTEMCTL_TIMEOUT`) use it too, and the tick's
+  `restore_slice` runs inside `heal_once`, only for a unit whose probe answered "not active".
 - The stopped-job and owner files fail closed: an unparseable or non-UTF-8 file makes a start
   or stop for a non-zero job fail with an error naming the file (no repair, no
   `FailedPrecondition`). A zero-id start, like a kubeconfig or join-token request
@@ -426,14 +430,172 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   symlinked targets, and is refused unless the recorded job matches. The
   kubeconfig is an admin credential: never log it or put it in an error.
 
+### Cluster job slice (`cluster_budget.rs`)
+
+- A job cluster's k0s runs in `spurk8s_<job>.slice`, limited to what the job's own cgroup will
+  allow on that node. The legacy cluster (job id 0) has no slice, no extra kubelet arguments and the
+  same unit text as before; `the_legacy_unit_text_is_unchanged` pins it, and any change to
+  `render_unit` for it makes the next reconcile rewrite and restart every running legacy cluster.
+- The job's cgroup directory does not exist when k0s starts: the supervisor creates it only after
+  the start gate opens, and a cluster job's script is held at that gate until the cluster is up. So
+  the numbers are not read from it. `ClusterBudget::from_allocation` derives them from what the
+  agent recorded at `LaunchJob` (`job_allocation_record`: the newest attempt's job-owning stepd
+  descriptor `resources`, which is what the supervisor builds the cgroup from and so what a restart
+  also sees; a numbered step's descriptor never counts. Without a supervisor, the tracked job's CPU
+  count, memory budget and `memory_ceiling_mb` with its cores from the allocation ledger), by the
+  functions that configure the job cgroup:
+  `CgroupConfig::limits_for` for memory, `permitted_cores` for the `spur/` root trim
+  and `cgroup_limit_files` for the CPU list. Change one of them and the slice follows; do not copy
+  their logic. Memory maps to `MemoryMax=` and cores to `AllowedCPUs=`; they already include spec
+  cores, `reserved_memory_mb` and the `[[nodes]]` caps.
+  Memory is always bounded for a cluster job: `CgroupConfig::for_cluster_job` forces
+  `constrain_ram_space` (and `enabled`) on, whatever the site set for ordinary jobs, so a slice
+  always has a `MemoryMax=`. The slice sits outside the `/spur` cgroup tree, so no ancestor limit
+  covers it: `MemoryMax=` is `min(limit from limits_for, HostFacts::usable_memory_bytes)`, where
+  usable memory is the job's recorded `memory_ceiling_mb` when non-zero (the controller's
+  `total_resources.memory_mb` for the node, which is detected memory less `reserved_memory_mb`
+  and under the `[[nodes]]` cap), else the `spur/` root's `memory.max` when it holds a number, else
+  `MemTotal`, never above `MemTotal`. `--system-reserved` is computed from the same capped value.
+  This applies only to cluster jobs; the job's own script cgroup keeps the plain `limits_for`.
+  Without pinned cores (`constrain_cores = false`) the CPU set is the `spur/` root's
+  `cpuset.cpus.effective`. That root exists only once a job has passed its gate, so for the first
+  cluster job after a boot the recorded ids are used unchecked, as `setup_cgroup` does when it
+  cannot read the root; with no ids either, or with cgroups disabled, there is no `AllowedCPUs=`
+  but the memory bound stays. The slice always has `MemorySwapMax=0`, whatever swap the job
+  is allowed: Kubernetes assumes no swap, and a pod that grows slowly past `MemoryMax` then swaps
+  instead of being OOM-killed and leaves the node NotReady for minutes. It deliberately has
+  `TasksMax=infinity`, not the job's `pids.max`: a Kubernetes node (kubelet, containerd, a shim and
+  threads per pod) needs far more tasks than a small job's limit, and k0s's own unit is
+  `TasksMax=infinity` too. The slice never sets `MemoryHigh`: throttling below the hard limit
+  starved the control plane for minutes without an OOM kill.
+- `K0sAgent` gets the record through a `JobAllocationLookup`. A start for a job this agent has no
+  record of fails with `JobNotRecorded` (`Unavailable`) and is retried by the controller; it is
+  never started unconfined. The check runs before any download or write.
+- The slice name has no dash: a dash is hierarchy in systemd and leaves implicit parent slices
+  behind. The unit lives under `/run/systemd/system`, so a reboot leaves nothing.
+- The start order is: slice unit written, `daemon-reload`, slice started, `+hugetlb` written
+  into the cgroup root's and the slice's `cgroup.subtree_control`, then the k0s unit
+  (`with_slice`); an unchanged slice unit is not rewritten on a retry, and is reloaded only while
+  the slice is not active (`SliceHost::create`): a file with the right text proves nothing about
+  what systemd loaded, since a reload cut short by the heal bound, or a reboot that left a file-less
+  default unit, would start the slice with no limits. systemd never
+  enables `hugetlb` for a slice and the kubelet refuses a cgroup root without it.
+- The job's k0s unit carries `ConditionPathExists=` on the slice file: that file is under `/run`
+  and gone after a reboot, and without the condition systemd would start the enabled unit in an
+  implicit slice with no limits.
+- For roles worker and single the unit gets `Slice=` and one quoted `--kubelet-extra-args`
+  (a repeated flag keeps only the last, so `--node-ip` joins it). `--cgroup-root` makes the
+  kubelet build `kubepods` under the slice. The empty `--runtime-cgroups` and `--kubelet-cgroups`
+  keep the kubelet in the unit; without them k0s moves it into the host's containerd cgroup.
+  `--system-reserved` memory is `MemTotal - allocation + overhead`, so the `kubepods` limit
+  (`Capacity - system-reserved`) is the allocation minus the overhead
+  (`WORKER_OVERHEAD_RESERVE_BYTES`, or `SINGLE_NODE_OVERHEAD_RESERVE_BYTES` for role single, whose
+  control plane shares the slice) and `Allocatable` is that minus the 100Mi eviction margin. The
+  pods' cap must sit below the slice's `MemoryMax`: otherwise the kubelet's eviction never fires and
+  the kernel thrashes inside the slice before the pods' own OOM kill acts. An allocation not above
+  the overhead plus 256Mi is refused (`AllocationRefused`, answered `FailedPrecondition` with the
+  `spur_proto::REFUSAL_ALLOCATION_TOO_SMALL` trailer; a refused start of another kind has none).
+  The controller records it on the node with `ALLOCATION_REFUSED_PREFIX` (`absorb_outcomes`) and
+  stops starting that node while provisioning (`refused_for_allocation`). The prefix is read back
+  from the replicated `Node.k0s_last_error`, so its text is part of the persisted format: every
+  controller must agree on it, and no other error writer may start with it. The job lifecycle then
+  fails the job (`allocation_refusal`, in `await_join`, so only while the script is still held),
+  through `end_job` like any other provisioning failure: the failure, then the held launch's
+  cancel. In `ready` the refusal is recorded and retried with the usual backoff and never fails a
+  running job. Every other failed start is retried until the provisioning timeout, and an older
+  controller or agent, with no trailer, does the same. The overhead constants,
+  `memory_floor_bytes` and `control_plane_memory_floor_bytes` live in `spur_core::k8s_job`, shared
+  with submit: a control-plane-only node (role controller, no kubelet, no `--system-reserved`) has
+  the floor `CONTROL_PLANE_OVERHEAD_RESERVE_BYTES` plus the same 256Mi margin, checked by the
+  agent (`check_floor`) like the others. `K8sJobSpec::validate_memory` (run from
+  `k8s_submit_ruling`) refuses a `--mem` whose cluster limit is not above the floor: the
+  single-node floor for one node, else the control-plane floor, the stricter of the two since every
+  multi-node job has a control-plane node. `--mem-per-cpu`/`--mem-per-gpu` and exclusive jobs
+  with no request are admitted at submit and left to the agent's check, which stays the backstop.
+  `--reserved-cpus` is refused by the kubelet next to k0s's reserved-cgroup settings. A controller
+  gets only `Slice=`.
+- The unit records the slice's limits in a `# spurd-slice-limits:` comment in `[Unit]`
+  (`render_limits_record`, `Confinement::limits`), because its kubelet arguments were sized for
+  them. Adoption reads it back with `Slice=` and the quoted arguments (`parse_unit`), so a
+  re-render is identical. A start for a role already tracked, or whose spurd unit is running but
+  not yet adopted, keeps that component's slice and arguments (`confinement_for`); so does a
+  stopped, untracked unit of the same job that carries its limits record
+  (`kept_from_stopped_unit`), so an upgraded agent does not size a cluster that was already
+  started afresh. A record at or below the worker floor is a damaged one and counts as none. A
+  job's budget is fixed, and if it changed, k0s is not restarted and the slice is not rewritten. If the tracked
+  unit's slice file is gone (a reboot, or removed by hand while the slice stays active), the next
+  start writes the file, reloads, starts the slice and re-applies `+hugetlb` before the unit starts.
+  The heal tick does the same for a confined unit that is not running (`restore_slice`), which also
+  restores a slice stopped out of band with its file intact. `restore_slice` and the next start
+  (`confinement_for`) write the recorded limits, not a recomputation, so the slice always matches
+  the `--system-reserved` frozen in the unit. A job unit written before the record has none: it
+  falls back to rebuilding the budget from the job's launch record and the current host facts
+  (`slice_budget`), logged once. The legacy unit text carries no record. The heal tick is
+  skipped when the unit probe times out (`heal_after_probe`), since the reconcile re-probes and
+  could start the unit without its slice restored. A confined unit that is not running
+  after its start fails the start with a reason (`not_running_reason`), since `systemctl start` of
+  a condition-skipped unit succeeds. A unit of a recorded job with no `Slice=` was started before
+  slices existed; it is adopted as it is, logged once, and runs without limits.
+- A reset stop (`stop_job_with`, still holding the teardown lock) removes the slice of the job it
+  tore down (`tear_down_job`) last: after `k0s reset`, stop the slice, delete its unit file,
+  `daemon-reload`. A zero-id stop of a recorded
+  job's cluster counts, as it already clears and fences that job. `KillMode=process` leaves shims
+  and pods behind until the reset kills them, and the slice stop then removes their cgroups, so
+  the order matters. The slice is stopped by name whether or not its file exists, since a slice
+  stays active when its file is removed under it. A failed reset keeps the slice and the owner for the retry. A
+  slice that will not stop is logged and its file kept, and the stop still succeeds, so the node
+  returns to the pool.
+- The slice's cgroup is the truth for "the cluster is gone from this node"
+  (`settle_job_slice`, also for a zero-id stop of a recorded job): `systemctl stop` of a slice
+  leaves processes in sub-cgroups of a `KillMode=process` unit running. After the reset step,
+  whatever it did, `SliceHost::empty` writes `1` to the job's `cgroup.kill` (path from the job id
+  alone; needs Linux 5.14) and waits, bounded, for `cgroup.events` `populated 0` (it covers the
+  subtree). A stop reports success and releases the owner only when the slice is empty or has no
+  cgroup; otherwise it fails and the next stop retries.
+- One rule: a node that started a job's k0s owes a reset until one has succeeded. Killing is not
+  a cleanup (mounts under `/run/k0s`, network namespaces and veths stay), and a failed reset can
+  leave an empty slice and no data, so only a succeeded `k0s reset` clears the debt.
+  `SliceHost::owe_reset` writes `spurk8s_<job>.slice.reset-owed` beside the slice unit when the
+  start is committed (`with_slice`, right after the slice is in place) and when startup or a
+  later RPC adopts a running job unit; only `settle_job_slice` removes it, after a reset
+  succeeded, and `reset_ownerless_markers` (at startup, and retried from the heal loop). The file is under `/run`, so a reboot,
+  which also clears those mounts and namespaces, clears it; persistent data is covered by the
+  leftover-data rule.
+- A marker counts like leftover cluster data: `stop_job_with` runs the reset (again) for it, and
+  the stop succeeds only when the slice is empty and, if a marker exists, a reset succeeded in
+  that stop. A slice that held processes gets one more reset after the kill. A stop without
+  reset keeps the owner while the marker exists (the controller sends one when a job cluster
+  degrades at provisioning; its teardown later resets). Startup adoption keeps the recorded owner
+  while its marker exists, and `admit_start` and a legacy start refuse while another job's marker
+  exists (`refuse_while_reset_owed`); a marker is the starting job's own only when that job is the
+  recorded owner, so with no owner every start is refused as retryable (`JobNotRecorded`). A
+  marker whose job has no owner record and no k0s unit is reset in the background at spurd start,
+  and again every `OWNERLESS_RETRY_EVERY_TICKS` heal ticks (`retry_ownerless_markers`, spawned from
+  `supervise` outside the tick's fence and `HEAL_STEP_TIMEOUT`, since a reset runs for minutes;
+  skipped while a teardown runs, and only while no job is recorded). It holds the teardown lock
+  from its decision (taken under the fence) to its last host effect, so a start during it fails
+  with `TeardownInProgress` and no stop overlaps it; the reset itself runs without the fence. Its
+  bound `OWED_RESET_TIMEOUT` is derived from `K0S_RESET_TIMEOUT` plus the `systemctl` calls around
+  the reset, so the reset is never cut by it; keep any bound that wraps a reset above
+  `K0S_RESET_TIMEOUT`. A node whose start was never committed has no
+  marker, so it is freed without a reset. The legacy cluster never has a marker.
+- `sweep_orphan_slices` runs at spurd start, after adoption: every `spurk8s_*.slice` of a job other
+  than the recorded owner is emptied with the same kill, then stopped and its file removed, also
+  while a k0s unit is present; it never deletes a marker. It considers the unit files and the slice units systemd has loaded,
+  so an active slice whose file is gone is found too. A slice that cannot be emptied is left for
+  the next sweep (each such slice delays startup by the 15 s wait). A slice named by the tracked
+  unit is never swept.
+- Never write devices here: the device allow-list is not part of the slice.
+
 ### Pitfalls
 
 - `SPURD_UNIT_MARKER` (`"(managed by spurd)"` in the unit `Description`) is
   the only way to tell a spurd unit from one written by `k0s install`, which
   uses the same unit names. Changing it disowns every existing unit: they are
   treated as foreign and never healed.
-- `parse_execstart` must round-trip `render_unit` byte for byte. Change both
-  together, or reconcile rewrites the unit every tick.
+- `parse_unit` (`parse_execstart` plus `Slice=`) must round-trip `render_unit` byte for byte,
+  including the quoted `--kubelet-extra-args`. Change both together, or reconcile rewrites the
+  unit every tick.
 - `k0s reset` wipes etcd, certificates and containerd state host-wide. It runs
   only after the unit is confirmed stopped. The unit file and join token are
   purged even if the reset fails, since a token minted against the torn-down

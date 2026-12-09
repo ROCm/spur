@@ -15,7 +15,7 @@ use spur_proto::proto::InstallK8sKubeconfigRequest;
 use tracing::{debug, error, info, warn};
 
 use crate::cluster::{ClusterManager, JobFilter};
-use crate::cluster_k8s::{ClusterKey, JoinReport};
+use crate::cluster_k8s::{ClusterKey, JoinReport, ALLOCATION_REFUSED_PREFIX};
 use crate::raft::RaftHandle;
 
 const LIFECYCLE_INTERVAL: Duration = Duration::from_secs(5);
@@ -476,13 +476,17 @@ async fn await_join(
         return;
     }
     let waited = waited_since_start(job, now);
-    let report = ops.joined(record).await;
     let start_errors: HashMap<String, String> = record
         .state
         .member_nodes
         .iter()
         .filter_map(|name| Some((name.clone(), cluster.get_node(name)?.k0s_last_error?)))
         .collect();
+    if let Some(reason) = allocation_refusal(&record.state.member_nodes, &start_errors) {
+        end_job(ops, job, reason).await;
+        return;
+    }
+    let report = ops.joined(record).await;
     match launch_gate(
         &record.state.member_nodes,
         &report.joined,
@@ -497,6 +501,24 @@ async fn await_join(
         }
         LaunchGate::Ready => release(cluster, ops, job, record, waited, timeout).await,
     }
+}
+
+/// Why the cluster cannot start, when a member's agent refused its allocation as too small. That
+/// refusal repeats on every start, so a job whose script is still held fails at once instead of
+/// waiting out the provisioning timeout.
+pub(crate) fn allocation_refusal(
+    members: &[String],
+    start_errors: &HashMap<String, String>,
+) -> Option<String> {
+    let detail = members.iter().find_map(|node| {
+        start_errors
+            .get(node)?
+            .lines()
+            .next()?
+            .trim()
+            .strip_prefix(ALLOCATION_REFUSED_PREFIX)
+    })?;
+    Some(format!("Kubernetes cluster cannot start: {detail}"))
 }
 
 /// The reason is committed before the agents are told, so a report of the cancelled launch cannot
@@ -958,6 +980,39 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{cluster_job_spec, running_cluster_job, start, FakeOps};
     use super::*;
+
+    #[test]
+    fn only_an_allocation_refusal_on_a_member_ends_the_job_early() {
+        let errors = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(n, e)| (n.to_string(), e.to_string()))
+                .collect()
+        };
+        let members = names(&["a", "b"]);
+        assert_eq!(
+            allocation_refusal(
+                &members,
+                &errors(&[(
+                    "b",
+                    "allocation too small: node b: 512 MiB is too small\nmore"
+                )])
+            ),
+            Some("Kubernetes cluster cannot start: node b: 512 MiB is too small".to_string())
+        );
+        assert_eq!(
+            allocation_refusal(&members, &errors(&[("a", "start failed: boom")])),
+            None
+        );
+        assert_eq!(
+            allocation_refusal(
+                &members,
+                &errors(&[("x", "allocation too small: node x: no")])
+            ),
+            None,
+            "only members count"
+        );
+    }
     use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
 
     fn cluster_spec(name: &str) -> JobSpec {
@@ -1548,6 +1603,66 @@ mod tests {
             cm.set_k8s_job_cluster(&record).unwrap();
             tick_now(&cm, &fake).await;
             assert!(fake.awaiting().is_empty(), "released");
+        }
+
+        const REFUSAL: &str = "allocation too small: node n2: the memory allocation of 512 MiB is too small for a Kubernetes worker node; it needs more than 768 MiB";
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_allocation_fails_the_job_and_cancels_its_held_launch() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            cm.set_node_k0s_error("n2", Some(REFUSAL.into())).unwrap();
+            wait_for("refusal recorded", || {
+                cm.get_node("n2")
+                    .is_some_and(|n| n.k0s_last_error.is_some())
+            });
+
+            tick_now(&cm, &fake).await;
+
+            assert_eq!(
+                fake.calls(),
+                [
+                    "fail: Kubernetes cluster cannot start: node n2: the memory allocation of 512 MiB is too small for a Kubernetes worker node; it needs more than 768 MiB".to_string(),
+                    "cancel".to_string(),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refusal_of_a_released_cluster_does_not_fail_the_job() {
+            let (_dir, cm, id) = three_node_job().await;
+            let fake = FakeOps::new(&["n1", "n2", "n3"]);
+            tick_now(&cm, &fake).await;
+            wait_for("record created", || cm.k8s_job_cluster(id).is_some());
+            let mut record = cm.k8s_job_cluster(id).unwrap();
+            record.script_released = true;
+            cm.set_k8s_job_cluster(&record).unwrap();
+            cm.set_node_k0s_error("n2", Some(REFUSAL.into())).unwrap();
+            wait_for("refusal recorded", || {
+                cm.get_node("n2")
+                    .is_some_and(|n| n.k0s_last_error.is_some())
+            });
+
+            tick_now(&cm, &fake).await;
+
+            assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn failing_an_already_failed_cluster_job_proposes_nothing() {
+            let (_dir, cm, id) = three_node_job().await;
+            assert!(cm.fail_cluster_job(id, "first".into()).unwrap());
+            wait_for("job failed", || {
+                cm.get_job(id)
+                    .is_some_and(|j| j.state == spur_core::job::JobState::Failed)
+            });
+            assert!(!cm.fail_cluster_job(id, "second".into()).unwrap());
+            assert_eq!(
+                cm.get_job(id).unwrap().launch_failure_detail.as_deref(),
+                Some("first")
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

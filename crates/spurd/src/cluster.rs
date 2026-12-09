@@ -31,6 +31,11 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::cluster_budget::{
+    kubelet_extra_args, parse_limits_record, render_limits_record, render_slice, slice_job,
+    slice_name, ClusterBudget, HostFacts, JobAllocation,
+};
+
 /// Which k0s role this node's spurd-owned unit runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClusterRole {
@@ -85,7 +90,7 @@ const DEFAULT_STATE_DIR: &str = "/var/spool/spur";
 
 /// Written into every unit spurd renders. `k0s install` uses the same unit names, so this is
 /// the only way to tell spurd's k0s from an operator's.
-const SPURD_UNIT_MARKER: &str = "(managed by spurd)";
+pub(crate) const SPURD_UNIT_MARKER: &str = "(managed by spurd)";
 
 /// Who wrote a k0s unit. `Unknown` is any failure to tell, which each caller resolves in its own
 /// safe direction.
@@ -150,6 +155,20 @@ pub struct ClusterConfig {
     pub join_token_file: Option<PathBuf>,
     /// Worker kubelet `--node-ip` (its mesh IP) for a native-routing CNI. None = k0s default.
     pub node_ip: Option<String>,
+    /// The slice a cluster job's unit runs in and the kubelet arguments that go with it. None for
+    /// the `spur k8s up` cluster and for a job cluster started before slices existed.
+    pub confinement: Option<Confinement>,
+}
+
+/// A job cluster's parent cgroup, as written into its unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confinement {
+    pub slice: String,
+    /// Kubelet arguments other than `--node-ip`; empty for a role without a kubelet.
+    pub kubelet_args: Vec<String>,
+    /// The slice's limits when the unit was written; None for a unit written before they were
+    /// recorded.
+    pub limits: Option<ClusterBudget>,
 }
 
 /// Owns and reconciles a single spurd-managed k0s systemd unit.
@@ -199,21 +218,42 @@ impl ClusterSupervisor {
         if let Some(tok) = &self.cfg.join_token_file {
             exec.push_str(&format!(" --token-file={}", tok.display()));
         }
-        if let Some(ip) = &self.cfg.node_ip {
-            // Pin kubelet's node IP to the mesh IP so a native-routing CNI peers over the mesh.
-            exec.push_str(&format!(" --kubelet-extra-args=--node-ip={ip}"));
-        }
+        exec.push_str(&self.kubelet_extra_args_flag());
+        let slice_line = self
+            .cfg
+            .confinement
+            .as_ref()
+            .map(|c| format!("Slice={}\n", c.slice))
+            .unwrap_or_default();
+        // The slice file lives under /run and is gone after a reboot; without it systemd would
+        // start the enabled unit in an implicit slice that has no limits.
+        let slice_condition = self
+            .cfg
+            .confinement
+            .as_ref()
+            .map(|c| format!("ConditionPathExists={SLICE_UNIT_DIR}/{}\n", c.slice))
+            .unwrap_or_default();
+        let limits_record = self
+            .cfg
+            .confinement
+            .as_ref()
+            .and_then(|c| c.limits.as_ref())
+            .map(render_limits_record)
+            .unwrap_or_default();
         format!(
             "[Unit]\n\
              Description=k0s {role} {SPURD_UNIT_MARKER}\n\
              Documentation=https://docs.k0sproject.io\n\
              ConditionFileIsExecutable={bin}\n\
+             {slice_condition}\
+             {limits_record}\
              After=network-online.target\n\
              Wants=network-online.target\n\
              StartLimitIntervalSec=300\n\
              StartLimitBurst=5\n\
              \n\
              [Service]\n\
+             {slice_line}\
              ExecStart={exec}\n\
              Restart=always\n\
              RestartSec=10\n\
@@ -230,6 +270,34 @@ impl ClusterSupervisor {
             bin = self.cfg.k0s_binary.display(),
             exec = exec,
         )
+    }
+
+    /// The one `--kubelet-extra-args` the kubelet reads (a repeated flag keeps only the last):
+    /// the mesh node IP first, then a confined cluster's arguments in quotes so systemd keeps
+    /// them as a single value.
+    fn kubelet_extra_args_flag(&self) -> String {
+        // Pin kubelet's node IP to the mesh IP so a native-routing CNI peers over the mesh.
+        let node_ip = self
+            .cfg
+            .node_ip
+            .as_ref()
+            .map(|ip| format!("--node-ip={ip}"));
+        let confined = self
+            .cfg
+            .confinement
+            .as_ref()
+            .map(|c| c.kubelet_args.as_slice())
+            .unwrap_or_default();
+        if confined.is_empty() {
+            return node_ip
+                .map(|arg| format!(" --kubelet-extra-args={arg}"))
+                .unwrap_or_default();
+        }
+        let words: Vec<String> = node_ip
+            .into_iter()
+            .chain(confined.iter().cloned())
+            .collect();
+        format!(" --kubelet-extra-args=\"{}\"", words.join(" "))
     }
 
     /// One reconcile pass. Returns `Ok(true)` if it changed anything (wrote/enabled/started).
@@ -413,11 +481,7 @@ impl ClusterSupervisor {
         let content = tokio::fs::read_to_string(&path)
             .await
             .with_context(|| format!("read unit file {}", path.display()))?;
-        let exec = content
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("ExecStart="))
-            .context("unit file has no ExecStart= line")?;
-        parse_execstart(exec)
+        parse_unit(&content)
     }
 
     /// Stop + disable the unit; optionally `k0s reset` and purge it. Idempotent. A unit still
@@ -502,15 +566,71 @@ impl ClusterSupervisor {
     }
 }
 
+/// Parse a spurd-rendered unit file: its `ExecStart` (see [`parse_execstart`]) and its `Slice=`.
+fn parse_unit(content: &str) -> anyhow::Result<ClusterConfig> {
+    let exec = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ExecStart="))
+        .context("unit file has no ExecStart= line")?;
+    let mut cfg = parse_execstart(exec)?;
+    let kubelet_args = cfg
+        .confinement
+        .take()
+        .map(|c| c.kubelet_args)
+        .unwrap_or_default();
+    cfg.confinement = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Slice="))
+        .map(|slice| Confinement {
+            slice: slice.to_string(),
+            kubelet_args,
+            limits: parse_limits_record(content),
+        });
+    Ok(cfg)
+}
+
+/// Split an `ExecStart` value into words the way systemd does: on whitespace outside double
+/// quotes, with the quotes themselves dropped.
+fn split_exec_words(exec: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    for c in exec.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
 /// Parse a spurd-rendered k0s `ExecStart` value — `<bin> (controller|worker) [--single=true]
-/// [--config=P] [--token-file=P]` — back into a [`ClusterConfig`]. Used to re-adopt a running unit
-/// after a spurd restart (the unit file is the authoritative record of what spurd started).
+/// [--config=P] [--token-file=P] [--kubelet-extra-args=...]` — back into a [`ClusterConfig`].
+/// Used to re-adopt a running unit after a spurd restart (the unit file is the authoritative
+/// record of what spurd started). Kubelet arguments other than `--node-ip` come back as a
+/// [`Confinement`] with an empty slice, which [`parse_unit`] fills from `Slice=`.
 fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
-    let mut parts = exec.split_whitespace();
+    let mut parts = split_exec_words(exec).into_iter();
     let bin = parts.next().context("empty ExecStart")?;
     let subcmd = parts.next().context("ExecStart missing k0s subcommand")?;
-    let rest: Vec<&str> = parts.collect();
-    let role = match subcmd {
+    let rest: Vec<String> = parts.collect();
+    let role = match subcmd.as_str() {
         "worker" => ClusterRole::Worker,
         "controller" if rest.iter().any(|a| a.starts_with("--single")) => ClusterRole::Single,
         "controller" => ClusterRole::Controller,
@@ -520,16 +640,30 @@ fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
         rest.iter()
             .find_map(|a| a.strip_prefix(name).map(PathBuf::from))
     };
-    let node_ip = rest.iter().find_map(|a| {
-        a.strip_prefix("--kubelet-extra-args=--node-ip=")
-            .map(String::from)
-    });
+    let kubelet_words: Vec<&str> = rest
+        .iter()
+        .find_map(|a| a.strip_prefix("--kubelet-extra-args="))
+        .map(|value| value.split_whitespace().collect())
+        .unwrap_or_default();
+    let node_ip = kubelet_words
+        .iter()
+        .find_map(|a| a.strip_prefix("--node-ip=").map(String::from));
+    let kubelet_args: Vec<String> = kubelet_words
+        .iter()
+        .filter(|a| !a.starts_with("--node-ip="))
+        .map(|a| a.to_string())
+        .collect();
     Ok(ClusterConfig {
         role,
         k0s_binary: PathBuf::from(bin),
         k0s_config: flag_value("--config="),
         join_token_file: flag_value("--token-file="),
         node_ip,
+        confinement: (!kubelet_args.is_empty()).then(|| Confinement {
+            slice: String::new(),
+            kubelet_args,
+            limits: None,
+        }),
     })
 }
 
@@ -657,6 +791,40 @@ impl std::fmt::Display for JobRefused {
 }
 
 impl std::error::Error for JobRefused {}
+
+/// A start refused because the job's memory on this node cannot hold the role's Kubernetes. The
+/// handler marks it so the controller fails the job at once: no retry can change it.
+#[derive(Debug)]
+pub struct AllocationRefused(String);
+
+impl std::fmt::Display for AllocationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AllocationRefused {}
+
+fn reset_pending() -> JobNotRecorded {
+    JobNotRecorded(format!(
+        "node {}: a reset of an earlier cluster is still running or owed on this node; retry",
+        kubernetes_node_name()
+    ))
+}
+
+/// A start that must wait: this agent has no record of the job on this node, the source of its
+/// limits, or a reset of an earlier cluster is still owed or running here. Retryable, never
+/// answered by starting the cluster unconfined.
+#[derive(Debug)]
+pub struct JobNotRecorded(String);
+
+impl std::fmt::Display for JobNotRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JobNotRecorded {}
 
 /// Which cluster job this node's component belongs to, and which jobs were stopped here. Kept in
 /// spurd's state directory, not the unit file, which `reconcile_once` rewrites from `render_unit`.
@@ -1447,6 +1615,404 @@ fn parse_k8s_nodes(output: &str) -> anyhow::Result<Vec<K8sNode>> {
         .collect())
 }
 
+/// Why a confined job unit that is not running after its start is a failed start, never a
+/// started one. `systemctl start` exits 0 for a unit systemd skips because `ConditionPathExists`
+/// finds no slice file, so the state is the only signal. `None` when the unit is up or the unit
+/// is not a job's.
+fn not_running_reason(
+    state: &str,
+    confinement: Option<&Confinement>,
+    slice_exists: bool,
+) -> Option<String> {
+    let confinement = confinement?;
+    if matches!(state, "active" | "activating" | "reloading") {
+        return None;
+    }
+    let cause = if slice_exists {
+        "see the unit's journal"
+    } else {
+        "its slice file is missing, so systemd skips it"
+    };
+    Some(format!(
+        "the k0s unit is {state} after its start ({}): {cause}",
+        confinement.slice
+    ))
+}
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// The limits a job unit recorded for `job`'s own slice.
+fn recorded_limits(confinement: Option<&Confinement>, job: u32) -> Option<ClusterBudget> {
+    confinement
+        .filter(|c| slice_job(&c.slice) == Some(job))
+        .and_then(|c| c.limits.clone())
+}
+
+/// A stopped unit is kept only when it is this job's own and carries its limits.
+fn kept_from_stopped_unit(
+    confinement: Option<Confinement>,
+    job: u32,
+) -> Option<Option<Confinement>> {
+    recorded_limits(confinement.as_ref(), job)?;
+    Some(confinement)
+}
+
+fn note_unrecorded_limits(job: u32) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!(
+            job,
+            "the cluster job's unit recorded no slice limits (written by an older spurd); \
+             recomputing them from the job's record"
+        );
+    }
+}
+
+/// Whether an ownerless marker's reset runs at startup or is retried from the heal tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerSweep {
+    AtStartup,
+    Retry,
+}
+
+fn ownerless_retry_due(tick: u64) -> bool {
+    tick.is_multiple_of(OWNERLESS_RETRY_EVERY_TICKS)
+}
+
+/// Answers "what was job N allocated on this node", or `None` when the agent has no record of it.
+pub type JobAllocationLookup = Arc<dyn Fn(u32) -> BoxFuture<Option<JobAllocation>> + Send + Sync>;
+
+#[cfg(test)]
+type UnitStartHook = Arc<dyn Fn(String) -> BoxFuture<anyhow::Result<String>> + Send + Sync>;
+
+type Systemctl = Arc<dyn Fn(Vec<String>) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
+/// Names of the `spurk8s_*.slice` units systemd has loaded, active or not.
+type LoadedSlices = Arc<dyn Fn() -> BoxFuture<anyhow::Result<Vec<String>>> + Send + Sync>;
+/// Bound on the reset spurd runs for a cluster job nobody will stop. It outlasts the reset's own
+/// bound by the `systemctl` calls around it (two disables, two purge reloads, one spare), so the
+/// reset is never cut partway by this one.
+const OWED_RESET_TIMEOUT: Duration =
+    Duration::from_secs(K0S_RESET_TIMEOUT.as_secs() + 5 * SYSTEMCTL_CONTROL_TIMEOUT.as_secs());
+
+/// A heal tick is 30 s; an ownerless marker is retried every this many ticks, so a reset that
+/// keeps failing is attempted every 5 minutes.
+const OWNERLESS_RETRY_EVERY_TICKS: u64 = 10;
+
+/// One wait between two looks at a slice's `cgroup.events`.
+type Pause = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
+/// Looks at a killed slice for 15 s: `cgroup.kill` is SIGKILL, so only processes stuck in the
+/// kernel outlast it.
+const SLICE_EMPTY_POLLS: u32 = 75;
+#[cfg_attr(test, allow(dead_code))]
+const SLICE_EMPTY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+type HostFactsSource = Arc<dyn Fn() -> anyhow::Result<HostFacts> + Send + Sync>;
+
+/// Bound on one `systemctl` call that creates or removes a job's slice.
+#[cfg_attr(test, allow(dead_code))]
+const SLICE_SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg_attr(test, allow(dead_code))]
+const SLICE_UNIT_DIR: &str = "/run/systemd/system";
+#[cfg_attr(test, allow(dead_code))]
+const CGROUP2_ROOT: &str = "/sys/fs/cgroup";
+
+/// The host effects of a job's slice: its unit file, systemd, and the cgroup files. Directories
+/// and the `systemctl` runner are fields so a test gives it temp directories and a recorder.
+#[derive(Clone)]
+struct SliceHost {
+    unit_dir: PathBuf,
+    cgroup_root: PathBuf,
+    systemctl: Systemctl,
+    loaded: LoadedSlices,
+    pause: Pause,
+}
+
+impl SliceHost {
+    #[cfg(not(test))]
+    fn production() -> Self {
+        Self {
+            unit_dir: PathBuf::from(SLICE_UNIT_DIR),
+            cgroup_root: PathBuf::from(CGROUP2_ROOT),
+            systemctl: Arc::new(|args| Box::pin(run_systemctl(args))),
+            loaded: Arc::new(|| Box::pin(list_loaded_slices())),
+            pause: Arc::new(|| Box::pin(tokio::time::sleep(SLICE_EMPTY_POLL_INTERVAL))),
+        }
+    }
+
+    /// A test agent that was not given a host must not reach the real one.
+    #[cfg(test)]
+    fn unreachable() -> Self {
+        Self {
+            unit_dir: PathBuf::from("/nonexistent/spur-test/units"),
+            cgroup_root: PathBuf::from("/nonexistent/spur-test/cgroup"),
+            systemctl: Arc::new(|_| {
+                Box::pin(async { anyhow::bail!("a test double is installed; no systemctl") })
+            }),
+            loaded: Arc::new(|| Box::pin(async { Ok(Vec::new()) })),
+            pause: Arc::new(|| Box::pin(async {})),
+        }
+    }
+
+    /// Kills every process in the job's slice and waits, bounded, until its subtree is empty.
+    /// Succeeds at once when the slice holds nothing or does not exist. The path comes from the
+    /// job id alone: `cgroup.kill` of that one directory is the only thing written.
+    async fn empty(&self, job: u32) -> anyhow::Result<()> {
+        if !self.populated(job).await? {
+            return Ok(());
+        }
+        let name = slice_name(job);
+        let kill = self.cgroup_root.join(&name).join("cgroup.kill");
+        for _ in 0..SLICE_EMPTY_POLLS {
+            match tokio::fs::write(&kill, "1").await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("kill {}", kill.display())),
+            }
+            (self.pause)().await;
+            if !self.populated(job).await? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the processes of {name} did not exit after being killed")
+    }
+
+    fn reset_owed_path(&self, job: u32) -> PathBuf {
+        self.unit_dir
+            .join(format!("{}.reset-owed", slice_name(job)))
+    }
+
+    /// Records that this node started the job's k0s and owes a reset until one succeeds. The file
+    /// sits beside the slice unit under `/run`, which a reboot clears together with the mounts
+    /// and network namespaces the reset would remove.
+    async fn owe_reset(&self, job: u32) -> anyhow::Result<()> {
+        let path = self.reset_owed_path(job);
+        tokio::fs::create_dir_all(&self.unit_dir)
+            .await
+            .with_context(|| format!("create {}", self.unit_dir.display()))?;
+        tokio::fs::write(&path, "")
+            .await
+            .with_context(|| format!("write {}", path.display()))
+    }
+
+    async fn reset_owed(&self, job: u32) -> bool {
+        tokio::fs::try_exists(self.reset_owed_path(job))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Jobs whose reset is owed on this node.
+    async fn owed_jobs(&self) -> Vec<u32> {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.unit_dir).await else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let owed = name
+                .to_string_lossy()
+                .strip_suffix(".reset-owed")
+                .and_then(slice_job);
+            jobs.extend(owed);
+        }
+        jobs
+    }
+
+    async fn clear_reset_owed(&self, job: u32) {
+        let _ = tokio::fs::remove_file(self.reset_owed_path(job)).await;
+    }
+
+    /// `cgroup.events` reports the whole subtree; a slice with no cgroup holds nothing.
+    async fn populated(&self, job: u32) -> anyhow::Result<bool> {
+        let events = self.cgroup_root.join(slice_name(job)).join("cgroup.events");
+        match tokio::fs::read_to_string(&events).await {
+            Ok(text) => Ok(text.lines().any(|line| line.trim() == "populated 1")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("read {}", events.display())),
+        }
+    }
+
+    fn unit_path(&self, job: u32) -> PathBuf {
+        self.unit_dir.join(slice_name(job))
+    }
+
+    async fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
+        (self.systemctl)(args.iter().map(|a| a.to_string()).collect()).await
+    }
+
+    /// Writes the slice unit and starts it, then lets the kubelet use it as its cgroup root.
+    async fn create(&self, job: u32, budget: &ClusterBudget) -> anyhow::Result<()> {
+        let name = slice_name(job);
+        tokio::fs::create_dir_all(&self.unit_dir)
+            .await
+            .with_context(|| format!("create {}", self.unit_dir.display()))?;
+        let path = self.unit_path(job);
+        let text = render_slice(job, budget);
+        let changed = tokio::fs::read_to_string(&path).await.ok().as_deref() != Some(text.as_str());
+        if changed {
+            write_file_atomic(&path, &text).await?;
+        }
+        // A file with the right text proves nothing about what systemd loaded: a write whose
+        // reload was cut short, or a boot that left a file-less default unit, would start the
+        // slice with no limits. Only a slice that is running has loaded its file.
+        if changed || !self.slice_active(&name).await {
+            if let Err(e) = self.systemctl(&["daemon-reload"]).await {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(e);
+            }
+        }
+        self.systemctl(&["start", &name]).await?;
+        self.enable_hugetlb(&name).await
+    }
+
+    async fn slice_active(&self, name: &str) -> bool {
+        self.systemctl(&["is-active", "--quiet", name])
+            .await
+            .is_ok()
+    }
+
+    /// systemd never enables `hugetlb` for a slice, and the kubelet refuses a cgroup root
+    /// without it; the root and the slice both need it.
+    async fn enable_hugetlb(&self, name: &str) -> anyhow::Result<()> {
+        for dir in [self.cgroup_root.clone(), self.cgroup_root.join(name)] {
+            let file = dir.join("cgroup.subtree_control");
+            tokio::fs::write(&file, "+hugetlb")
+                .await
+                .with_context(|| format!("enable hugetlb in {}", file.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Stops the slice, then removes its unit file. A slice that will not stop keeps its file
+    /// for the startup sweep; failing here would keep the node from returning to the pool.
+    async fn remove(&self, job: u32) {
+        let path = self.unit_path(job);
+        let name = slice_name(job);
+        // By name, file or not: a slice can stay active after its file is gone, and stopping a
+        // unit that is not loaded is success.
+        if let Err(e) = self.systemctl(&["stop", &name]).await {
+            warn!(slice = %name, error = %e, "could not stop the cluster job's slice; leaving it to the startup sweep");
+            return;
+        }
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                warn!(slice = %name, error = %e, "could not remove the cluster job's slice unit");
+                return;
+            }
+        }
+        if let Err(e) = self.systemctl(&["daemon-reload"]).await {
+            warn!(slice = %name, error = %e, "systemd did not reload after the slice was removed");
+        }
+    }
+
+    /// Jobs that have a slice unit file on this node.
+    fn slice_jobs(&self) -> std::io::Result<Vec<u32>> {
+        let entries = match std::fs::read_dir(&self.unit_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| slice_job(&entry.file_name().to_string_lossy()))
+            .collect())
+    }
+
+    /// Jobs whose slice has a file or is loaded in systemd: a slice outlives its file when
+    /// the file is removed under it. A file-less listing failure still sweeps the files.
+    async fn known_slice_jobs(&self) -> std::io::Result<Vec<u32>> {
+        let mut jobs = self.slice_jobs()?;
+        match (self.loaded)().await {
+            Ok(names) => jobs.extend(names.iter().filter_map(|name| slice_job(name))),
+            Err(e) => {
+                warn!(error = %e, "cannot list the loaded cluster slices; sweeping unit files only")
+            }
+        }
+        jobs.sort_unstable();
+        jobs.dedup();
+        Ok(jobs)
+    }
+}
+
+/// `systemctl stop` of a unit that is not loaded fails with this; the unit is then already gone.
+fn benign_stop_failure(args: &[String], stderr: &str) -> bool {
+    args.first().is_some_and(|verb| verb == "stop") && stderr.contains("not loaded")
+}
+
+/// The unit names in `systemctl list-units --plain --no-legend` output.
+fn parse_loaded_units(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(not(test))]
+async fn list_loaded_slices() -> anyhow::Result<Vec<String>> {
+    let args = [
+        "list-units",
+        "--all",
+        "--plain",
+        "--no-legend",
+        "--no-pager",
+        "spurk8s_*.slice",
+    ];
+    let out = systemctl_output(&args, SLICE_SYSTEMCTL_TIMEOUT)
+        .await
+        .context("list the cluster slices")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "systemctl list-units failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(parse_loaded_units(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(not(test))]
+async fn run_systemctl(args: Vec<String>) -> anyhow::Result<()> {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = systemctl_output(&argv, SLICE_SYSTEMCTL_TIMEOUT)
+        .await
+        .with_context(|| format!("run systemctl {args:?}"))?;
+    if !out.status.success() && !benign_stop_failure(&args, &String::from_utf8_lossy(&out.stderr)) {
+        anyhow::bail!(
+            "systemctl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Atomic write: temp file in the same dir, then rename.
+async fn write_file_atomic(path: &Path, content: &str) -> anyhow::Result<()> {
+    let mut tmp = OsString::from(path.as_os_str());
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    tokio::fs::write(&tmp, content)
+        .await
+        .with_context(|| format!("write {}", tmp.display()))?;
+    tokio::fs::rename(&tmp, path)
+        .await
+        .with_context(|| format!("install {}", path.display()))
+}
+
+/// How a start confines its component and the slice it must create first.
+#[derive(Debug, Default)]
+struct JobConfinement {
+    confinement: Option<Confinement>,
+    /// Set only when this start creates the slice.
+    new_slice: Option<ClusterBudget>,
+}
+
+fn default_host_facts() -> HostFactsSource {
+    #[cfg(test)]
+    return Arc::new(|| anyhow::bail!("a test double is installed; no host facts"));
+    #[cfg(not(test))]
+    Arc::new(HostFacts::read)
+}
+
 /// RPC-driven owner of this node's k0s component. The spurctld controller
 /// (`cluster_k8s`) drives it via the SlurmAgent Start/Stop/GetClusterComponentStatus RPCs. It
 /// holds the currently-desired `ClusterSupervisor` and heals its unit from a background loop.
@@ -1484,11 +2050,21 @@ pub struct K0sAgent {
     host_double: Option<UnitPresence>,
     #[cfg(test)]
     blocked_host_probes: AtomicU64,
+    /// Test double: takes over the unit start in `bring_up` with the rendered unit text, and lets
+    /// `start_admitted` past `host_guard` so a test can drive the real start path.
+    #[cfg(test)]
+    unit_start: Option<UnitStartHook>,
+    /// The agent's record of what a job was allocated here; the source of a cluster job's limits.
+    job_allocation: Option<JobAllocationLookup>,
+    /// The `[cgroup]` settings the job's own cgroup is configured from.
+    cgroup: spur_core::config::CgroupConfig,
+    slice_host: SliceHost,
+    host_facts: HostFactsSource,
 }
 
 /// What `adopt_running_unit` found on the host.
 enum AdoptOutcome {
-    Running(ClusterSupervisor),
+    Running(Box<ClusterSupervisor>),
     /// A spurd-owned unit exists but is not adopted (not active yet, restarting, unparseable), so
     /// its recorded job still applies.
     OwnedUnitPresent,
@@ -1500,7 +2076,9 @@ enum AdoptOutcome {
 enum StartOutcome {
     Started(String),
     Refused(String),
+    AllocationTooSmall(String),
     Undetermined,
+    JobNotRecorded(String),
     TeardownRunning,
     Failed(String),
 }
@@ -1514,8 +2092,14 @@ impl StartOutcome {
         if err.downcast_ref::<JobRefused>().is_some() {
             return Self::Refused(err.to_string());
         }
+        if err.downcast_ref::<AllocationRefused>().is_some() {
+            return Self::AllocationTooSmall(err.to_string());
+        }
         if err.downcast_ref::<UnitStateUndetermined>().is_some() {
             return Self::Undetermined;
+        }
+        if err.downcast_ref::<JobNotRecorded>().is_some() {
+            return Self::JobNotRecorded(err.to_string());
         }
         if err.downcast_ref::<TeardownInProgress>().is_some() {
             return Self::TeardownRunning;
@@ -1527,7 +2111,9 @@ impl StartOutcome {
         match self {
             Self::Started(state) => Ok(state),
             Self::Refused(message) => Err(JobRefused(message).into()),
+            Self::AllocationTooSmall(message) => Err(AllocationRefused(message).into()),
             Self::Undetermined => Err(UnitStateUndetermined.into()),
+            Self::JobNotRecorded(message) => Err(JobNotRecorded(message).into()),
             Self::TeardownRunning => Err(TeardownInProgress.into()),
             Self::Failed(message) => Err(anyhow::anyhow!(message)),
         }
@@ -1599,7 +2185,30 @@ impl K0sAgent {
             host_double: None,
             #[cfg(test)]
             blocked_host_probes: AtomicU64::new(0),
+            #[cfg(test)]
+            unit_start: None,
+            job_allocation: None,
+            cgroup: spur_core::config::CgroupConfig::default(),
+            #[cfg(not(test))]
+            slice_host: SliceHost::production(),
+            #[cfg(test)]
+            slice_host: SliceHost::unreachable(),
+            host_facts: default_host_facts(),
         }
+    }
+
+    /// The agent's own record of its jobs, which a cluster job's limits are derived from.
+    pub fn set_job_allocation_lookup(&mut self, lookup: JobAllocationLookup) {
+        self.job_allocation = Some(lookup);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_host_facts(&mut self, facts: HostFacts) {
+        self.host_facts = Arc::new(move || Ok(facts.clone()));
+    }
+
+    pub fn set_cgroup_config(&mut self, cgroup: spur_core::config::CgroupConfig) {
+        self.cgroup = cgroup;
     }
 
     /// Where the cluster job record lives: spurd's state directory.
@@ -1656,11 +2265,20 @@ impl K0sAgent {
         self
     }
 
+    /// Test builds only: lets `start` past `host_guard` under the host double; the unit start
+    /// itself is never reached by a test that uses this to hit a refusal.
+    #[cfg(test)]
+    pub(crate) fn allow_start_under_double(&mut self) {
+        self.unit_start = Some(Arc::new(|_| {
+            Box::pin(async { anyhow::bail!("the unit start must not be reached") })
+        }));
+    }
+
     /// Test builds only: with a host double installed, `start` and `stop` fail here before they
     /// reach systemd, `k0s` or `/etc`.
     fn host_guard(&self) -> anyhow::Result<()> {
         #[cfg(test)]
-        if self.host_double.is_some() {
+        if self.host_double.is_some() && self.unit_start.is_none() {
             anyhow::bail!("a test double is installed; refusing to reach the host");
         }
         Ok(())
@@ -1708,6 +2326,7 @@ impl K0sAgent {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
     }
 
@@ -1728,11 +2347,16 @@ impl K0sAgent {
                     role = sup.role().as_str(),
                     "adopted already-running k0s unit on startup"
                 );
-                *self.active.lock().await = Some(sup);
+                self.note_unconfined_job_cluster(&sup);
+                self.owe_reset_of_recorded_job().await;
+                *self.active.lock().await = Some(*sup);
             }
             AdoptOutcome::OwnedUnitPresent => {}
             AdoptOutcome::NoUnit => {
-                // Data left means a reset may still be owed; the job's retried stop releases it.
+                // Data left or an owed reset means the job's retried stop must still find its owner.
+                if self.recorded_job_owes_reset().await {
+                    return;
+                }
                 match self.cluster_data_left().await {
                     Ok(false) => {}
                     Ok(true) => return,
@@ -1745,6 +2369,34 @@ impl K0sAgent {
                     warn!(error = %e, "could not drop the stale cluster job record");
                 }
             }
+        }
+    }
+
+    async fn recorded_job_owes_reset(&self) -> bool {
+        match self.jobs().owner() {
+            Ok(Some(job)) if job != 0 => self.slice_host.reset_owed(job).await,
+            _ => false,
+        }
+    }
+
+    /// A running job unit started by a build that wrote no marker still owes its reset.
+    async fn owe_reset_of_recorded_job(&self) {
+        let Ok(Some(job)) = self.jobs().owner().map(|owner| owner.filter(|j| *j != 0)) else {
+            return;
+        };
+        if let Err(e) = self.slice_host.owe_reset(job).await {
+            warn!(job, error = %e, "could not record that the adopted cluster job's reset is owed");
+        }
+    }
+
+    /// A job's unit with no `Slice=` was started before slices existed. It is adopted as it
+    /// is, since restarting it would kill the running cluster; it stays outside any limit.
+    fn note_unconfined_job_cluster(&self, sup: &ClusterSupervisor) {
+        if sup.cfg.confinement.is_some() {
+            return;
+        }
+        if let Ok(Some(job)) = self.jobs().owner().map(|owner| owner.filter(|j| *j != 0)) {
+            warn!(job, "adopted a cluster job's k0s unit that has no slice; leaving it running without the job's limits");
         }
     }
 
@@ -1806,7 +2458,7 @@ impl K0sAgent {
             AdoptPlan::NoUnit => return AdoptOutcome::NoUnit,
         };
         match self.probe_supervisor(role).read_cfg_from_unit().await {
-            Ok(cfg) => AdoptOutcome::Running(ClusterSupervisor::new(cfg)),
+            Ok(cfg) => AdoptOutcome::Running(Box::new(ClusterSupervisor::new(cfg))),
             Err(e) => {
                 warn!(
                     unit = role.unit_name(),
@@ -1845,7 +2497,9 @@ impl K0sAgent {
                 role = sup.role().as_str(),
                 "adopted an untracked k0s unit of the recorded cluster job"
             );
-            *self.active.lock().await = Some(sup);
+            self.note_unconfined_job_cluster(&sup);
+            self.owe_reset_of_recorded_job().await;
+            *self.active.lock().await = Some(*sup);
         }
     }
 
@@ -1908,7 +2562,7 @@ impl K0sAgent {
         self.refuse_during_teardown()?;
         match self.jobs().owner() {
             Ok(Some(job)) => Err(owned_by_other_refusal(job).into()),
-            Ok(None) => Ok(()),
+            Ok(None) => self.refuse_while_reset_owed(None, None).await,
             Err(e) => Err(anyhow::Error::new(e)
                 .context("refusing a legacy start: this node's cluster job record is unreadable")),
         }
@@ -1974,6 +2628,9 @@ impl K0sAgent {
         cluster_job_id: u32,
     ) -> anyhow::Result<String> {
         self.host_guard()?;
+        // Before any download or write: a job whose cgroup is not here yet is retried, not run
+        // unconfined.
+        let confined = self.confinement_for(role, cluster_job_id).await?;
         // Make a fresh bare-metal node self-contained: install the pinned/configured k0s if the
         // binary is missing. No-op (no network) when it is already present. A failure here is fatal
         // to start — the systemd unit's ConditionFileIsExecutable would otherwise silently skip.
@@ -2024,6 +2681,7 @@ impl K0sAgent {
             k0s_config,
             join_token_file,
             node_ip,
+            confinement: confined.confinement,
         };
         // Worker/single nodes run pods, so write the GPU CDI spec before k0s starts (best-effort).
         if role != ClusterRole::Controller {
@@ -2036,9 +2694,175 @@ impl K0sAgent {
             if cluster_job_id == 0 {
                 return up.await;
             }
-            within(UNIT_START_TIMEOUT, "enable and start the k0s unit", up).await
+            let confined_up = self.with_slice(cluster_job_id, confined.new_slice.as_ref(), || up);
+            within(
+                UNIT_START_TIMEOUT,
+                "create the slice and start the k0s unit",
+                confined_up,
+            )
+            .await
         })
         .await
+    }
+
+    /// What a job's component runs in. A component this agent already tracks keeps the slice
+    /// (or none) it started with: its budget is fixed, and a changed one must not restart k0s.
+    /// Otherwise the limits are the job cgroup's, read now.
+    async fn confinement_for(&self, role: ClusterRole, job: u32) -> anyhow::Result<JobConfinement> {
+        if job == 0 {
+            return Ok(JobConfinement::default());
+        }
+        let tracked = {
+            let active = self.active.lock().await;
+            active
+                .as_ref()
+                .filter(|sup| sup.role() == role)
+                .map(|sup| sup.cfg.confinement.clone())
+        };
+        // Whatever is running keeps its slice and arguments while the slice file exists. Without
+        // the file systemd skips the unit on its next start, so that start creates a fresh slice
+        // (the file, a reload, the slice start, `+hugetlb`) first, even if the unit still runs.
+        let existing = match tracked {
+            Some(confinement) => Some(confinement),
+            None => tokio::time::timeout(UNIT_START_TIMEOUT, self.live_unit_confinement(role, job))
+                .await
+                .ok()
+                .flatten(),
+        };
+        if let Some(confinement) = existing {
+            if self.slice_file_present(confinement.as_ref()).await {
+                return Ok(JobConfinement {
+                    confinement,
+                    new_slice: None,
+                });
+            }
+            // The slice is rebuilt as the running unit started with it, not from today's facts.
+            if let Some(limits) = recorded_limits(confinement.as_ref(), job) {
+                return Ok(JobConfinement {
+                    confinement,
+                    new_slice: Some(limits),
+                });
+            }
+            note_unrecorded_limits(job);
+        }
+        let (budget, host) = self.slice_budget(job).await?;
+        let kubelet_args = kubelet_extra_args(role, job, &budget, &host)
+            .map_err(|e| AllocationRefused(format!("node {}: {e}", kubernetes_node_name())))?;
+        let confinement = Confinement {
+            slice: slice_name(job),
+            kubelet_args,
+            limits: Some(budget.clone()),
+        };
+        Ok(JobConfinement {
+            confinement: Some(confinement),
+            new_slice: Some(budget),
+        })
+    }
+
+    /// The slice's limits for `job`, from the agent's record of it.
+    async fn slice_budget(&self, job: u32) -> anyhow::Result<(ClusterBudget, HostFacts)> {
+        let allocation = self.recorded_allocation(job).await?;
+        let host = (self.host_facts)().context("read the host's CPU and memory")?;
+        let budget = ClusterBudget::from_allocation(
+            &self.cgroup,
+            &allocation,
+            host.spur_root_cpus.as_deref(),
+            host.usable_memory_bytes(&allocation),
+        );
+        Ok((budget, host))
+    }
+
+    /// A job unit that is not running may be down because its slice is: stopped out of band, or
+    /// its file lost with `/run` at a reboot. Bringing the slice back (file, reload, start,
+    /// `+hugetlb`) before the unit's next start keeps the unit from being skipped. A running
+    /// unit's slice is left alone. The limits are the ones the unit recorded, which its kubelet
+    /// arguments were sized for.
+    async fn restore_slice(&self, sup: &ClusterSupervisor, unit_active: bool) {
+        let Some(confinement) = sup.cfg.confinement.as_ref().filter(|_| !unit_active) else {
+            return;
+        };
+        let Some(job) = slice_job(&confinement.slice) else {
+            return;
+        };
+        // Bounded by the heal tick (`HEAL_STEP_TIMEOUT`), the only caller.
+        let restore = async {
+            let budget = match recorded_limits(Some(confinement), job) {
+                Some(budget) => budget,
+                None => {
+                    note_unrecorded_limits(job);
+                    self.slice_budget(job).await?.0
+                }
+            };
+            self.slice_host.create(job, &budget).await
+        };
+        if let Err(e) = restore.await {
+            warn!(job, error = %e, "could not restore the cluster job's slice");
+        }
+    }
+
+    /// A spurd unit of this role that is not tracked keeps what it started with: a running one (a
+    /// start that arrives before the heal tick adopted it), and a stopped one of this job that
+    /// recorded its limits, so a restart after a `spurd` upgrade does not size it afresh.
+    async fn live_unit_confinement(
+        &self,
+        role: ClusterRole,
+        job: u32,
+    ) -> Option<Option<Confinement>> {
+        if self.host_probes_blocked() {
+            return None;
+        }
+        let probe = self.probe_supervisor(role);
+        if probe.unit_owner().await != UnitOwner::Spurd {
+            return None;
+        }
+        let active = probe.component_state().await == "active";
+        let confinement = probe.read_cfg_from_unit().await.ok()?.confinement;
+        if active {
+            return Some(confinement);
+        }
+        kept_from_stopped_unit(confinement, job)
+    }
+
+    async fn slice_file_present(&self, confinement: Option<&Confinement>) -> bool {
+        let Some(confinement) = confinement else {
+            return true;
+        };
+        let file = self.slice_host.unit_dir.join(&confinement.slice);
+        tokio::fs::try_exists(file).await.unwrap_or(false)
+    }
+
+    async fn recorded_allocation(&self, job: u32) -> anyhow::Result<JobAllocation> {
+        let lookup = self.job_allocation.as_ref().ok_or_else(|| {
+            JobNotRecorded(format!(
+                "cluster job {job}: this agent does not track its jobs"
+            ))
+        })?;
+        match lookup(job).await {
+            Some(allocation) => Ok(allocation),
+            None => Err(JobNotRecorded(format!(
+                "cluster job {job}: the job has not been launched on this node yet"
+            ))
+            .into()),
+        }
+    }
+
+    /// Creates the job's slice, when this start owns one, and only then runs `up`: nothing of
+    /// the cluster may start outside its limits.
+    async fn with_slice<T, F, Fut>(
+        &self,
+        job: u32,
+        slice: Option<&ClusterBudget>,
+        up: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        if let Some(budget) = slice {
+            self.slice_host.create(job, budget).await?;
+        }
+        self.slice_host.owe_reset(job).await?;
+        up().await
     }
 
     /// Commit the start, then ship the storage addon and launch. Nothing goes under the k0s data dir
@@ -2069,14 +2893,34 @@ impl K0sAgent {
         .await
     }
 
+    /// Writes, enables and starts the unit; its systemd active state.
+    async fn start_unit(&self, sup: &ClusterSupervisor) -> anyhow::Result<String> {
+        #[cfg(test)]
+        if let Some(start) = &self.unit_start {
+            return start(sup.render_unit()).await;
+        }
+        sup.reconcile_once().await?;
+        Ok(sup.component_state().await)
+    }
+
     /// Reconcile the unit and publish it as the active component.
     async fn bring_up(
         &self,
         sup: ClusterSupervisor,
         install_began: Option<Instant>,
     ) -> anyhow::Result<String> {
-        sup.reconcile_once().await?;
-        let state = sup.component_state().await;
+        let state = self.start_unit(&sup).await?;
+        let slice_exists = self.slice_file_present(sup.cfg.confinement.as_ref()).await;
+        if let Some(reason) = not_running_reason(&state, sup.cfg.confinement.as_ref(), slice_exists)
+        {
+            warn!(%reason, "k0s unit did not start");
+            anyhow::bail!(reason);
+        }
+        #[cfg(test)]
+        if self.unit_start.is_some() {
+            *self.active.lock().await = Some(sup);
+            return Ok(state);
+        }
         self.status.set_unit_active(state == "active");
         self.status
             .set_restart_count(sup.unit_restart_count().await.unwrap_or(0));
@@ -2109,6 +2953,7 @@ impl K0sAgent {
         if let Some(refusal) = start_refusal(job, stopped, recorded, running) {
             return Err(refusal.into());
         }
+        self.refuse_while_reset_owed(Some(job), recorded).await?;
         if recorded.is_none() {
             self.refuse_leftover_cluster_data().await?;
         }
@@ -2120,6 +2965,33 @@ impl K0sAgent {
             Ok(_) => Ok(()),
             Err(_) => Err(TeardownInProgress.into()),
         }
+    }
+
+    /// A node that started a job's k0s owes a reset until one succeeds; a cluster started now
+    /// would sit on its mounts and network namespaces. A marker is the starting job's own only
+    /// when that job is the recorded owner; with no owner nothing may start, the marker's own
+    /// job included, until the reset has run. Caller holds the fence.
+    async fn refuse_while_reset_owed(
+        &self,
+        job: Option<u32>,
+        recorded: Option<u32>,
+    ) -> anyhow::Result<()> {
+        let own = job.filter(|job| Some(*job) == recorded);
+        let owed = self.slice_host.owed_jobs().await;
+        let Some(other) = owed.into_iter().find(|job| Some(*job) != own) else {
+            return Ok(());
+        };
+        if recorded.is_none() {
+            return Err(reset_pending().into());
+        }
+        Err(JobRefused(format!(
+            "node {node}: a reset is still owed for cluster job {other}; on this node, as root, \
+             run `{k0s} reset` and remove {marker} before starting a cluster",
+            node = kubernetes_node_name(),
+            k0s = self.k0s_binary.display(),
+            marker = self.slice_host.reset_owed_path(other).display()
+        ))
+        .into())
     }
 
     /// No record means no cluster of this agent's is on the node, so data under the k0s data
@@ -2311,9 +3183,142 @@ impl K0sAgent {
             job,
             reset,
             move || async move { presence.live_unit_presence().await },
-            move || async move { stopper.stop(reset).await },
+            move || {
+                let stopper = Arc::clone(&stopper);
+                async move { stopper.stop(reset).await }
+            },
         )
         .await
+    }
+
+    /// Startup sweep: every slice but the recorded job's belongs to no job on this node. Its
+    /// processes are killed first, so removing the slice leaves nothing running.
+    pub async fn sweep_orphan_slices(&self) {
+        if !self.enabled {
+            return;
+        }
+        let (recorded, slices) = match (
+            self.jobs().owner(),
+            self.slice_host.known_slice_jobs().await,
+        ) {
+            (Ok(recorded), Ok(slices)) => (recorded, slices),
+            (Err(e), _) => {
+                warn!(error = %e, "not sweeping cluster slices: the cluster job record is unreadable");
+                return;
+            }
+            (_, Err(e)) => {
+                warn!(error = %e, "not sweeping cluster slices: cannot list the slice units");
+                return;
+            }
+        };
+        let tracked = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|sup| sup.cfg.confinement.as_ref())
+            .and_then(|c| slice_job(&c.slice));
+        for job in slices
+            .into_iter()
+            .filter(|job| Some(*job) != recorded && Some(*job) != tracked)
+        {
+            info!(
+                job,
+                "removing the slice of a cluster job this node no longer runs"
+            );
+            if let Err(e) = self.slice_host.empty(job).await {
+                warn!(job, error = %e, "the orphan slice still holds processes; leaving it to the next sweep");
+                continue;
+            }
+            self.slice_host.remove(job).await;
+        }
+    }
+
+    /// A marker whose job has no owner record and no k0s unit is a reset nobody will ask for:
+    /// the retried stop finds no job. Kill what is left, reset once, and only then forget it.
+    pub async fn reset_ownerless_markers(&self) {
+        self.sweep_ownerless_markers(MarkerSweep::AtStartup).await;
+    }
+
+    /// The heal tick's retry of a reset that failed at startup or later: only while no job is
+    /// recorded, so a start in flight or a running cluster is never in its way. Skipped while a
+    /// teardown runs; the next period tries again.
+    async fn retry_ownerless_markers(&self) {
+        if self.teardown.try_lock().is_err() {
+            return;
+        }
+        self.sweep_ownerless_markers(MarkerSweep::Retry).await;
+    }
+
+    async fn sweep_ownerless_markers(&self, sweep: MarkerSweep) {
+        if !self.enabled || self.slice_host.owed_jobs().await.is_empty() {
+            return;
+        }
+        let presence = self.live_unit_presence().await;
+        self.reset_ownerless_markers_with(sweep, presence, || self.stop(true))
+            .await;
+    }
+
+    /// Runs as a teardown: it holds the teardown lock from the decision to the last host effect,
+    /// so no stop overlaps it and a start is refused meanwhile. The decision is taken under the
+    /// fence. A live unit (`presence`) is the only guard against resetting a running cluster.
+    async fn reset_ownerless_markers_with<F, Fut>(
+        &self,
+        sweep: MarkerSweep,
+        presence: UnitPresence,
+        reset: F,
+    ) where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let _teardown = self.teardown.lock().await;
+        let owed = {
+            let _fence = self.fence.lock().await;
+            let recorded = match self.jobs().owner() {
+                Ok(recorded) => recorded,
+                Err(e) => {
+                    warn!(error = %e, "not resetting an owed cluster job: the cluster job record is unreadable");
+                    return;
+                }
+            };
+            if sweep == MarkerSweep::Retry && recorded.is_some() {
+                return;
+            }
+            let owed: Vec<u32> = self
+                .slice_host
+                .owed_jobs()
+                .await
+                .into_iter()
+                .filter(|job| Some(*job) != recorded)
+                .collect();
+            if owed.is_empty() || presence != UnitPresence::None {
+                return;
+            }
+            owed
+        };
+        self.run_ownerless_reset(&owed, reset).await;
+    }
+
+    async fn run_ownerless_reset<F, Fut>(&self, owed: &[u32], reset: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        for job in owed {
+            if let Err(e) = self.slice_host.empty(*job).await {
+                warn!(job, error = %e, "the owed cluster job's slice still holds processes; keeping its reset owed");
+                return;
+            }
+        }
+        let result = within(OWED_RESET_TIMEOUT, "reset for an owed cluster job", reset()).await;
+        if let Err(e) = result {
+            warn!(error = %e, "the reset owed by an earlier cluster job failed; it stays owed");
+            return;
+        }
+        for job in owed {
+            self.slice_host.remove(*job).await;
+            self.slice_host.clear_reset_owed(*job).await;
+        }
     }
 
     /// Runs `stop_job_with` as its own task, so a caller that goes away (a dropped RPC) cannot cut
@@ -2329,7 +3334,7 @@ impl K0sAgent {
     where
         P: FnOnce() -> PFut + Send + 'static,
         PFut: std::future::Future<Output = UnitPresence> + Send + 'static,
-        F: FnOnce() -> Fut + Send + 'static,
+        F: FnMut() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let agent = Arc::clone(self);
@@ -2378,6 +3383,7 @@ impl K0sAgent {
 
     /// A stop for a cluster job records it as stopped first, so a start still on its way cannot revive
     /// the unit, then stops the component only if it is the job's (`plan_stop`). Job 0 stops whatever runs.
+    /// The teardown lock covers every host effect, the slice's kill and removal included.
     async fn stop_job_with<P, PFut, F, Fut>(
         &self,
         job: u32,
@@ -2388,23 +3394,66 @@ impl K0sAgent {
     where
         P: FnOnce() -> PFut,
         PFut: std::future::Future<Output = UnitPresence>,
-        F: FnOnce() -> Fut,
+        F: FnMut() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
         if job == 0 {
             self.fence_recorded_job().await?;
-            let _teardown = self.teardown.lock().await;
-            let fenced = self.fence_recorded_job().await?;
-            stop().await?;
-            return match fenced {
-                Some(job) => self.release_fenced(job).await,
-                None => Ok(()),
-            };
+        } else {
+            self.record_stopped_under_fence(job).await?;
         }
-        self.record_stopped_under_fence(job).await?;
         // Taken after the record so a stop queued behind a wedged teardown still fences its job;
         // the state below is read only once the earlier teardown has finished.
         let _teardown = self.teardown.lock().await;
+        let torn_down = self.tear_down_job(job, reset, unit_present, stop).await?;
+        // The slice outlives a failed reset (the retried stop removes it), and its own removal
+        // never fails the stop.
+        let Some(torn_down) = torn_down.filter(|_| reset) else {
+            return Ok(());
+        };
+        if job == 0 {
+            info!(
+                job = torn_down,
+                "a zero-id stop tore down a cluster job; removing its slice"
+            );
+        }
+        self.slice_host.remove(torn_down).await;
+        Ok(())
+    }
+
+    /// The job whose cluster this stop tore down: `job`, or for a zero-id stop the recorded job
+    /// it fenced. The job's record and kubeconfig go once nothing of it is left. Caller holds the
+    /// teardown lock.
+    async fn tear_down_job<P, PFut, F, Fut>(
+        &self,
+        job: u32,
+        reset: bool,
+        unit_present: P,
+        mut stop: F,
+    ) -> anyhow::Result<Option<u32>>
+    where
+        P: FnOnce() -> PFut,
+        PFut: std::future::Future<Output = UnitPresence>,
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        if job == 0 {
+            let fenced = self.fence_recorded_job().await?;
+            let stopped = stop().await;
+            match fenced.filter(|_| reset) {
+                Some(fenced) => {
+                    self.settle_job_slice(fenced, Some(stopped), &mut stop)
+                        .await?
+                }
+                None => stopped?,
+            }
+            if let Some(fenced) = fenced {
+                if reset || !self.slice_host.reset_owed(fenced).await {
+                    self.release_fenced(fenced).await?;
+                }
+            }
+            return Ok(fenced);
+        }
         let (recorded, tracked) = {
             let _fence = self.fence.lock().await;
             let recorded = self.jobs().owner().context("read the cluster job record")?;
@@ -2419,19 +3468,65 @@ impl K0sAgent {
             return Err(UnitStateUndetermined.into());
         }
         let present = presence != UnitPresence::None;
-        let rerun_reset =
-            reset && recorded == Some(job) && !present && self.cluster_data_left().await?;
-        match plan_stop(job, recorded, present, rerun_reset) {
+        let rerun_reset = reset
+            && recorded == Some(job)
+            && !present
+            && (self.cluster_data_left().await? || self.slice_host.reset_owed(job).await);
+        let stopped = match plan_stop(job, recorded, present, rerun_reset) {
             StopPlan::Refuse(refusal) => return Err(refusal.into()),
-            StopPlan::NothingToStop => {}
-            StopPlan::Stop => stop().await?,
+            StopPlan::NothingToStop => None,
+            StopPlan::Stop => Some(stop().await),
+        };
+        if reset {
+            self.settle_job_slice(job, stopped, &mut stop).await?;
+        } else if let Some(stopped) = stopped {
+            stopped?;
         }
+        let owed = !reset && self.slice_host.reset_owed(job).await;
         let _fence = self.fence.lock().await;
         let owner = self.jobs().owner().context("read the cluster job record")?;
-        if owner == Some(job) {
+        if owner == Some(job) && !owed {
             self.release_job(job)?;
         }
-        Ok(())
+        Ok(Some(job))
+    }
+
+    /// A node that started a job's k0s owes a reset until one succeeds (`SliceHost::owe_reset`),
+    /// so an owed reset runs like leftover data would: after the slice is emptied of what a
+    /// failed teardown left (`cgroup.kill`), the stop succeeds only when the slice is empty and
+    /// a reset has succeeded in it. `stopped` is None when no reset ran yet.
+    async fn settle_job_slice<F, Fut>(
+        &self,
+        job: u32,
+        stopped: Option<anyhow::Result<()>>,
+        stop: &mut F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        if let Some(Err(e)) = &stopped {
+            if unit_left_running(e) {
+                return stopped.unwrap_or(Ok(()));
+            }
+            warn!(job, error = %e, "the reset failed");
+        }
+        let owed = self.slice_host.reset_owed(job).await;
+        let was_populated = self.slice_host.populated(job).await?;
+        self.slice_host.empty(job).await?;
+        let reset = match stopped {
+            Some(result) if !was_populated => Some(result),
+            None if !owed && !was_populated => None,
+            _ => Some(stop().await),
+        };
+        match reset {
+            Some(Err(e)) => Err(e),
+            Some(Ok(())) => {
+                self.slice_host.clear_reset_owed(job).await;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// Stop + disable this node's component (optionally `k0s reset`). If there is no tracked
@@ -2823,17 +3918,53 @@ impl K0sAgent {
         heal_tick_runs(recorded, &stopped).then_some(sup)
     }
 
+    /// One heal pass over the active component: the job's slice first, so the unit start that
+    /// follows is not skipped for want of it, then the unit.
+    async fn heal_tick(&self, sup: &ClusterSupervisor, unit_active: bool) {
+        self.restore_slice(sup, unit_active).await;
+        if let Err(e) = self.reconcile_unit(sup).await {
+            warn!(error = %e, "k0s component reconcile failed");
+        }
+    }
+
+    /// The reconcile re-probes and may start the unit, so a tick that cannot tell whether the
+    /// unit is down must not run it: the unit could start in a slice stopped out of band, which
+    /// systemd restarts without `+hugetlb`. Returns whether the tick ran.
+    async fn heal_after_probe(&self, sup: &ClusterSupervisor, unit_active: Option<bool>) -> bool {
+        let Some(unit_active) = unit_active else {
+            warn!("skipping the heal tick: the unit's state could not be read");
+            return false;
+        };
+        self.heal_tick(sup, unit_active).await;
+        true
+    }
+
+    async fn reconcile_unit(&self, sup: &ClusterSupervisor) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        if let Some(start) = &self.unit_start {
+            return start(sup.render_unit()).await.map(|_| false);
+        }
+        sup.reconcile_once().await
+    }
+
     /// Background heal loop: keep the active component's unit reconciled. Spawned from spurd
     /// `main()`; idle (no-op) until a `start` sets an active component.
     pub async fn supervise(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut ticks = 0u64;
         loop {
             interval.tick().await;
+            ticks += 1;
             let finished = self
                 .heal_under_fence(HEAL_STEP_TIMEOUT, || self.heal_once())
                 .await;
             if !finished {
                 warn!("k0s heal tick gave up: it did not finish within its bound");
+            }
+            // Its own task, outside the fence and the tick's bound: a reset runs for minutes.
+            if ownerless_retry_due(ticks) {
+                let agent = Arc::clone(&self);
+                tokio::spawn(async move { agent.retry_ownerless_markers().await });
             }
         }
     }
@@ -2855,8 +3986,9 @@ impl K0sAgent {
         let Some(sup) = self.healable().await else {
             return;
         };
-        if let Err(e) = sup.reconcile_once().await {
-            warn!(error = %e, "k0s component reconcile failed");
+        let probe = sup.unit_status(&["is-active"], "active").await;
+        if !self.heal_after_probe(&sup, probe).await {
+            return;
         }
         if let Some(active) = sup.unit_status(&["is-active"], "active").await {
             self.status.set_unit_active(active);
@@ -2913,6 +4045,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: Some(token.clone()),
                 node_ip: None,
+                confinement: None,
             },
             unit_dir: unit_dir.clone(),
         };
@@ -2940,6 +4073,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         });
         let unit = sup.render_unit();
         assert!(unit.contains("ExecStart=/usr/local/bin/k0s controller --single=true"));
@@ -2964,6 +4098,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
         .render_unit();
         let (unit_section, _) = unit.split_once("[Service]").unwrap();
@@ -2988,6 +4123,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
         .render_unit();
         assert!(is_spurd_unit(&ours));
@@ -3006,6 +4142,7 @@ mod tests {
             k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
             join_token_file: Some(PathBuf::from("/etc/k0s/token")),
             node_ip: Some("10.44.0.2".to_string()),
+            confinement: None,
         });
         let unit = sup.render_unit();
         assert!(unit.contains("k0s worker"));
@@ -3013,6 +4150,55 @@ mod tests {
         assert!(unit.contains("--token-file=/etc/k0s/token"));
         assert!(unit.contains("--kubelet-extra-args=--node-ip=10.44.0.2"));
         assert_eq!(sup.unit_file_name(), "k0sworker.service");
+    }
+
+    /// A running `spur k8s up` unit carries exactly this text; any difference makes the next
+    /// reconcile rewrite it and reload systemd.
+    #[test]
+    fn the_legacy_unit_text_is_unchanged() {
+        let sup = ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Worker,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
+            join_token_file: Some(PathBuf::from("/etc/k0s/token")),
+            node_ip: Some("10.44.0.2".to_string()),
+            confinement: None,
+        });
+        let golden = "[Unit]\n\
+            Description=k0s k0sworker (managed by spurd)\n\
+            Documentation=https://docs.k0sproject.io\n\
+            ConditionFileIsExecutable=/usr/local/bin/k0s\n\
+            After=network-online.target\n\
+            Wants=network-online.target\n\
+            StartLimitIntervalSec=300\n\
+            StartLimitBurst=5\n\
+            \n\
+            [Service]\n\
+            ExecStart=/usr/local/bin/k0s worker --config=/etc/k0s/k0s.yaml --token-file=/etc/k0s/token --kubelet-extra-args=--node-ip=10.44.0.2\n\
+            Restart=always\n\
+            RestartSec=10\n\
+            Delegate=yes\n\
+            KillMode=process\n\
+            LimitCORE=infinity\n\
+            LimitNOFILE=999999\n\
+            TasksMax=infinity\n\
+            TimeoutStartSec=0\n\
+            \n\
+            [Install]\n\
+            WantedBy=multi-user.target\n";
+        assert_eq!(sup.render_unit(), golden);
+
+        let single = ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Single,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: None,
+            join_token_file: None,
+            node_ip: None,
+            confinement: None,
+        });
+        assert!(single
+            .render_unit()
+            .contains("\nExecStart=/usr/local/bin/k0s controller --single=true\nRestart=always\n"));
     }
 
     #[test]
@@ -3053,6 +4239,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: None,
                 node_ip: None,
+                confinement: None,
             },
             ClusterConfig {
                 role: ClusterRole::Worker,
@@ -3060,6 +4247,7 @@ mod tests {
                 k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
                 join_token_file: Some(PathBuf::from("/etc/k0s/token")),
                 node_ip: Some("10.44.0.2".to_string()),
+                confinement: None,
             },
         ] {
             let unit = ClusterSupervisor::new(cfg.clone()).render_unit();
@@ -3095,6 +4283,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         });
 
         // 1. Fresh apply: unit written, enabled, active.
@@ -3162,6 +4351,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: Some(token.clone()),
                 node_ip: None,
+                confinement: None,
             },
             unit_dir: unit_dir.clone(),
         };
@@ -3234,6 +4424,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
     }
 
@@ -3265,7 +4456,7 @@ mod tests {
         let restarted = job_agent(dir.path());
         assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
         restarted
-            .adopt(AdoptOutcome::Running(marker_supervisor()))
+            .adopt(AdoptOutcome::Running(Box::new(marker_supervisor())))
             .await;
         assert!(restarted.active.lock().await.is_some());
         assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
@@ -4480,6 +5671,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            confinement: None,
         })
     }
 
@@ -4631,7 +5823,7 @@ mod tests {
     }
 
     async fn live_unit() -> AdoptOutcome {
-        AdoptOutcome::Running(marker_with_role(ClusterRole::Single))
+        AdoptOutcome::Running(Box::new(marker_with_role(ClusterRole::Single)))
     }
 
     #[tokio::test]
@@ -4775,6 +5967,7 @@ mod tests {
         let agent = job_agent(dir.path());
         agent.admit_start(7).await.unwrap();
         mark_running(&agent).await;
+        leave_cluster_data(dir.path());
 
         let failed = agent
             .stop_job_with(
@@ -5401,6 +6594,2057 @@ mod tests {
         assert!(agent.active.lock().await.is_none());
     }
 
+    type SystemctlLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn logged(log: &SystemctlLog) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    fn record(log: &SystemctlLog, entry: &str) {
+        log.lock().unwrap().push(entry.to_string());
+    }
+
+    /// Records every systemctl call; `fail_stop` makes `stop <slice>` fail.
+    fn recording_host(dir: &Path, log: &SystemctlLog, fail_stop: bool) -> SliceHost {
+        let log = log.clone();
+        SliceHost {
+            unit_dir: dir.join("units"),
+            cgroup_root: dir.join("cgroup"),
+            systemctl: Arc::new(move |args| {
+                let call = args.join(" ");
+                if args.first().is_some_and(|verb| verb == "is-active") {
+                    return Box::pin(async { Ok(()) });
+                }
+                record(&log, &call);
+                Box::pin(async move {
+                    if fail_stop && call.starts_with("stop ") {
+                        anyhow::bail!("stop refused");
+                    }
+                    Ok(())
+                })
+            }),
+            loaded: Arc::new(|| Box::pin(async { Ok(Vec::new()) })),
+            pause: Arc::new(|| Box::pin(async {})),
+        }
+    }
+
+    /// Makes systemd report these slice units as loaded.
+    fn with_loaded(mut host: SliceHost, names: &[&str]) -> SliceHost {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        host.loaded = Arc::new(move || {
+            let names = names.clone();
+            Box::pin(async move { Ok(names) })
+        });
+        host
+    }
+
+    const TEST_GIB: u64 = 1024 * 1024 * 1024;
+
+    /// What the agent recorded for job 7: cores 0 and 1, 3 GiB.
+    fn recorded_job() -> JobAllocation {
+        JobAllocation {
+            cpus: 2,
+            memory_mb: 3072,
+            memory_ceiling_mb: 0,
+            cpu_ids: vec![0, 1],
+        }
+    }
+
+    fn test_host_facts() -> HostFacts {
+        HostFacts {
+            cpus: 4,
+            mem_total_bytes: 8 * TEST_GIB,
+            spur_root_memory_max_bytes: None,
+            spur_root_cpus: Some("0-3".to_string()),
+        }
+    }
+
+    /// An agent whose host effects land in `dir` and whose record of job 7 is `record`.
+    fn confined_agent(dir: &Path, log: &SystemctlLog, job: Option<JobAllocation>) -> K0sAgent {
+        let mut agent = job_agent(dir);
+        agent.slice_host = recording_host(dir, log, false);
+        agent.host_facts = Arc::new(|| Ok(test_host_facts()));
+        agent.set_job_allocation_lookup(Arc::new(move |id| {
+            let found = job.clone().filter(|_| id == 7);
+            Box::pin(async move { found })
+        }));
+        agent
+    }
+
+    fn make_cgroup_dirs(dir: &Path, job: u32) {
+        std::fs::create_dir_all(dir.join("cgroup").join(slice_name(job))).unwrap();
+    }
+
+    fn worker_config(confinement: Option<Confinement>) -> ClusterConfig {
+        ClusterConfig {
+            role: ClusterRole::Worker,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: None,
+            join_token_file: Some(PathBuf::from("/etc/k0s/token")),
+            node_ip: Some("10.44.0.2".to_string()),
+            confinement,
+        }
+    }
+
+    /// Makes `start` reach the real `start_admitted` path: an executable k0s binary so nothing is
+    /// downloaded, the k0s config directory in `dir`, and the unit start replaced by a recorder
+    /// that also captures the unit text it was given.
+    fn startable(agent: &mut K0sAgent, dir: &Path, log: &SystemctlLog) -> SystemctlLog {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = dir.join("k0s-bin");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        agent.k0s_binary = binary;
+        agent.config_dir = dir.join("etc-k0s");
+        agent.set_enabled(true);
+        let units = SystemctlLog::default();
+        let (log, captured) = (log.clone(), units.clone());
+        agent.unit_start = Some(Arc::new(move |unit| {
+            record(&log, "k0s start");
+            record(&captured, &unit);
+            Box::pin(async { Ok("active".to_string()) })
+        }));
+        units
+    }
+
+    #[tokio::test]
+    async fn a_job_start_creates_its_slice_before_k0s() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let units = startable(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let agent = Arc::new(agent);
+
+        let state = agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+
+        assert_eq!(state, "active");
+        assert_eq!(
+            logged(&log),
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+        let slice = std::fs::read_to_string(dir.path().join("units/spurk8s_7.slice")).unwrap();
+        assert!(slice.contains("AllowedCPUs=0,1\nMemoryMax=3221225472\n"));
+        let unit = logged(&units).remove(0);
+        assert!(unit.contains("Slice=spurk8s_7.slice\n"), "{unit}");
+        for control in ["cgroup", "cgroup/spurk8s_7.slice"] {
+            let file = dir.path().join(control).join("cgroup.subtree_control");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "+hugetlb");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_job_start_confines_the_kubelet_inside_the_slice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let units = startable(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let agent = Arc::new(agent);
+
+        let state = agent
+            .start(ClusterRole::Worker, Some("token".into()), None, None, 7)
+            .await
+            .unwrap();
+
+        assert_eq!(state, "active");
+        assert_eq!(
+            logged(&log),
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+        let unit = logged(&units).remove(0);
+        assert!(unit.contains("Slice=spurk8s_7.slice\n"), "{unit}");
+        assert!(unit.contains("--kubelet-extra-args"), "{unit}");
+        assert!(unit.contains("--cgroup-root"), "{unit}");
+    }
+
+    #[tokio::test]
+    async fn a_start_under_the_host_double_never_probes_a_live_unit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        agent.set_host_double(true);
+
+        assert!(agent
+            .live_unit_confinement(ClusterRole::Worker, 7)
+            .await
+            .is_none());
+        assert_eq!(agent.blocked_host_probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_start_with_no_record_of_the_job_is_refused_and_creates_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, None);
+        startable(&mut agent, dir.path(), &log);
+        let agent = Arc::new(agent);
+
+        let err = agent
+            .start(ClusterRole::Worker, Some("token".into()), None, None, 7)
+            .await
+            .unwrap_err();
+
+        assert!(err.downcast_ref::<JobNotRecorded>().is_some(), "{err:#}");
+        assert!(logged(&log).is_empty(), "no slice, no unit start");
+        assert!(!dir.path().join("units").exists());
+        assert!(!dir.path().join("etc-k0s").exists(), "nothing was written");
+        assert!(agent.active.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_no_job_table_refuses_a_job_start_too() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = job_agent(dir.path());
+        startable(&mut agent, dir.path(), &log);
+        let err = Arc::new(agent)
+            .start(ClusterRole::Worker, None, None, None, 7)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<JobNotRecorded>().is_some(), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_slice_that_fails_to_start_keeps_k0s_from_starting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        startable(&mut agent, dir.path(), &log);
+        // No slice cgroup directory exists, so enabling hugetlb in it fails.
+        let agent = Arc::new(agent);
+
+        let result = agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await;
+
+        assert!(result.is_err());
+        assert!(!logged(&log).contains(&"k0s start".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_failing_start_does_not_reload_systemd_when_the_slice_is_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        let slice = confined.new_slice.as_ref();
+
+        for _ in 0..2 {
+            let failed = agent.with_slice(7, slice, || async { Ok(()) }).await;
+            assert!(
+                failed.is_err(),
+                "hugetlb cannot be enabled without a cgroup"
+            );
+        }
+        assert_eq!(
+            logged(&log),
+            [
+                "daemon-reload",
+                "start spurk8s_7.slice",
+                "start spurk8s_7.slice"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cluster_never_gets_more_memory_than_the_node_can_give() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(
+            dir.path(),
+            &log,
+            Some(JobAllocation {
+                memory_mb: 6 * 1024,
+                ..recorded_job()
+            }),
+        );
+        agent.set_cgroup_config(spur_core::config::CgroupConfig {
+            allowed_ram_percent: 150,
+            constrain_ram_space: false,
+            ..Default::default()
+        });
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+
+        // 6 GiB at 150% is 9 GiB on an 8 GiB node.
+        let slice = render_slice(7, confined.new_slice.as_ref().unwrap());
+        assert!(
+            slice.contains(&format!("MemoryMax={}\n", 8 * TEST_GIB)),
+            "{slice}"
+        );
+        let kubelet = confined.confinement.unwrap().kubelet_args;
+        assert_eq!(
+            kubelet.last().map(String::as_str),
+            Some("--system-reserved=cpu=2,memory=524288Ki")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_slice_and_unit_carry_the_jobs_allocation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+
+        assert_eq!(
+            render_slice(7, confined.new_slice.as_ref().unwrap()),
+            "[Unit]\n\
+             Description=k0s cluster job 7 resource limits (managed by spurd)\n\
+             \n\
+             [Slice]\n\
+             AllowedCPUs=0,1\n\
+             MemoryMax=3221225472\n\
+             MemorySwapMax=0\n\
+             TasksMax=infinity\n"
+        );
+        let unit = ClusterSupervisor::new(worker_config(confined.confinement)).render_unit();
+        assert_eq!(
+            unit,
+            "[Unit]\n\
+             Description=k0s k0sworker (managed by spurd)\n\
+             Documentation=https://docs.k0sproject.io\n\
+             ConditionFileIsExecutable=/usr/local/bin/k0s\n\
+             ConditionPathExists=/run/systemd/system/spurk8s_7.slice\n\
+             # spurd-slice-limits: memory_max=3221225472 cpus=0,1\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\
+             StartLimitIntervalSec=300\n\
+             StartLimitBurst=5\n\
+             \n\
+             [Service]\n\
+             Slice=spurk8s_7.slice\n\
+             ExecStart=/usr/local/bin/k0s worker --token-file=/etc/k0s/token --kubelet-extra-args=\"--node-ip=10.44.0.2 --cgroup-root=/spurk8s_7.slice --runtime-cgroups= --kubelet-cgroups= --system-reserved=cpu=2,memory=5767168Ki\"\n\
+             Restart=always\n\
+             RestartSec=10\n\
+             Delegate=yes\n\
+             KillMode=process\n\
+             LimitCORE=infinity\n\
+             LimitNOFILE=999999\n\
+             TasksMax=infinity\n\
+             TimeoutStartSec=0\n\
+             \n\
+             [Install]\n\
+             WantedBy=multi-user.target\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_controller_unit_gets_a_slice_and_no_kubelet_arguments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let confined = agent
+            .confinement_for(ClusterRole::Controller, 7)
+            .await
+            .unwrap();
+        let unit = ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Controller,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: None,
+            join_token_file: None,
+            node_ip: None,
+            confinement: confined.confinement,
+        })
+        .render_unit();
+        assert!(unit.contains(
+            "[Service]\nSlice=spurk8s_7.slice\nExecStart=/usr/local/bin/k0s controller\nRestart=always\n"
+        ));
+        assert!(unit.contains(
+            "ConditionFileIsExecutable=/usr/local/bin/k0s\nConditionPathExists=/run/systemd/system/spurk8s_7.slice\n# spurd-slice-limits: memory_max=3221225472 cpus=0,1\nAfter="
+        ));
+    }
+
+    #[test]
+    fn execstart_with_quoted_kubelet_args_round_trips() {
+        let cfg = ClusterConfig {
+            role: ClusterRole::Single,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
+            join_token_file: None,
+            node_ip: Some("10.44.0.2".to_string()),
+            confinement: Some(Confinement {
+                slice: "spurk8s_7.slice".to_string(),
+                kubelet_args: vec![
+                    "--cgroup-root=/spurk8s_7.slice".to_string(),
+                    "--runtime-cgroups=".to_string(),
+                    "--kubelet-cgroups=".to_string(),
+                    "--system-reserved=cpu=2,memory=6815744Ki".to_string(),
+                ],
+                limits: Some(ClusterBudget {
+                    cpus: Some("0-1".to_string()),
+                    cpu_count: Some(2),
+                    memory_max_bytes: 3 * TEST_GIB,
+                }),
+            }),
+        };
+        let unit = ClusterSupervisor::new(cfg.clone()).render_unit();
+        let parsed = parse_unit(&unit).unwrap();
+        assert_eq!(parsed.role, ClusterRole::Single);
+        assert_eq!(parsed.k0s_config, cfg.k0s_config);
+        assert_eq!(parsed.node_ip, cfg.node_ip);
+        assert_eq!(parsed.confinement, cfg.confinement);
+        assert_eq!(ClusterSupervisor::new(parsed).render_unit(), unit);
+
+        let words = split_exec_words("/k0s worker --kubelet-extra-args=\"--a=1 --b= --c=2\" --x");
+        assert_eq!(
+            words,
+            [
+                "/k0s",
+                "worker",
+                "--kubelet-extra-args=--a=1 --b= --c=2",
+                "--x"
+            ]
+        );
+    }
+
+    /// A supervisor whose unit file is in `dir`, as an upgraded spurd finds one after a restart.
+    fn supervisor_with_unit_on_disk(
+        dir: &Path,
+        confinement: Option<Confinement>,
+    ) -> (ClusterSupervisor, String) {
+        let mut sup = ClusterSupervisor::new(worker_config(confinement));
+        sup.unit_dir = dir.join("etc-units");
+        std::fs::create_dir_all(&sup.unit_dir).unwrap();
+        let written = sup.render_unit();
+        std::fs::write(sup.unit_path(), &written).unwrap();
+        (sup, written)
+    }
+
+    async fn adopt_from_disk(from: &ClusterSupervisor) -> ClusterSupervisor {
+        let mut adopted = ClusterSupervisor::new(from.read_cfg_from_unit().await.unwrap());
+        adopted.unit_dir = from.unit_dir.clone();
+        adopted
+    }
+
+    #[tokio::test]
+    async fn a_running_job_cluster_is_adopted_without_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        let (started, written) = supervisor_with_unit_on_disk(dir.path(), confined.confinement);
+        leave_slice(dir.path(), 7);
+
+        let adopted = adopt_from_disk(&started).await;
+        assert_eq!(
+            adopted.render_unit(),
+            written,
+            "reconcile would rewrite the unit"
+        );
+
+        // The job's allocation changed while the cluster runs: the adopted component keeps its own.
+        *agent.active.lock().await = Some(adopted);
+        agent.set_job_allocation_lookup(Arc::new(|_| {
+            Box::pin(async {
+                Some(JobAllocation {
+                    cpus: 4,
+                    memory_mb: 6144,
+                    memory_ceiling_mb: 0,
+                    cpu_ids: vec![0, 1, 2, 3],
+                })
+            })
+        }));
+        let again = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        assert!(again.new_slice.is_none(), "no second slice, no restart");
+        assert_eq!(
+            again.confinement.unwrap().kubelet_args.last().unwrap(),
+            "--system-reserved=cpu=2,memory=5767168Ki"
+        );
+        assert!(logged(&log).is_empty());
+    }
+
+    #[test]
+    fn a_confined_unit_that_is_not_running_is_a_failed_start_with_a_reason() {
+        let confined = Confinement {
+            slice: "spurk8s_7.slice".to_string(),
+            kubelet_args: Vec::new(),
+            limits: None,
+        };
+        let missing = not_running_reason("inactive", Some(&confined), false).unwrap();
+        assert!(
+            missing.contains("spurk8s_7.slice") && missing.contains("missing"),
+            "{missing}"
+        );
+        let other = not_running_reason("failed", Some(&confined), true).unwrap();
+        assert!(
+            other.contains("failed") && !other.contains("missing"),
+            "{other}"
+        );
+        for up in ["active", "activating", "reloading"] {
+            assert_eq!(not_running_reason(up, Some(&confined), false), None);
+        }
+        assert_eq!(not_running_reason("inactive", None, false), None, "legacy");
+    }
+
+    #[test]
+    fn stopping_a_unit_that_is_not_loaded_is_success() {
+        let stop = ["stop".to_string(), "spurk8s_7.slice".to_string()];
+        assert!(benign_stop_failure(
+            &stop,
+            "Failed to stop spurk8s_7.slice: Unit spurk8s_7.slice not loaded."
+        ));
+        assert!(!benign_stop_failure(&stop, "Failed to stop: Access denied"));
+        let start = ["start".to_string(), "spurk8s_7.slice".to_string()];
+        assert!(!benign_stop_failure(
+            &start,
+            "Unit spurk8s_7.slice not loaded."
+        ));
+    }
+
+    #[test]
+    fn loaded_unit_names_are_the_first_column() {
+        let output = "spurk8s_3.slice loaded active active Kubernetes\n\
+                      spurk8s_7.slice loaded inactive dead k0s cluster job 7\n\n";
+        assert_eq!(
+            parse_loaded_units(output),
+            ["spurk8s_3.slice", "spurk8s_7.slice"]
+        );
+        assert!(parse_loaded_units("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_unit_ends_inactive_is_a_failure_not_a_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        startable(&mut agent, dir.path(), &log);
+        agent.unit_start = Some(Arc::new(|_| Box::pin(async { Ok("inactive".to_string()) })));
+        make_cgroup_dirs(dir.path(), 7);
+        let agent = Arc::new(agent);
+
+        let err = agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("inactive"), "{err:#}");
+        assert!(
+            agent.active.lock().await.is_none(),
+            "not tracked as started"
+        );
+    }
+
+    /// A tracked job unit with a slice already derived for it.
+    async fn tracked_job_unit(agent: &K0sAgent, role: ClusterRole) -> ClusterSupervisor {
+        let confined = agent.confinement_for(role, 7).await.unwrap();
+        let sup = ClusterSupervisor::new(worker_config(confined.confinement));
+        *agent.active.lock().await = Some(sup.clone());
+        sup
+    }
+
+    fn slice_text(agent: &K0sAgent) -> String {
+        std::fs::read_to_string(agent.slice_host.unit_dir.join("spurk8s_7.slice")).unwrap()
+    }
+
+    /// The agent's host and the job's record as they are after the job's unit started: a larger
+    /// node and a bigger allocation, which a recomputed slice would follow.
+    fn change_host_and_record(agent: &mut K0sAgent) {
+        agent.host_facts = Arc::new(|| {
+            Ok(HostFacts {
+                cpus: 8,
+                mem_total_bytes: 16 * TEST_GIB,
+                spur_root_memory_max_bytes: None,
+                spur_root_cpus: Some("0-7".to_string()),
+            })
+        });
+        agent.set_job_allocation_lookup(Arc::new(|_| {
+            Box::pin(async {
+                Some(JobAllocation {
+                    cpus: 4,
+                    memory_mb: 8192,
+                    memory_ceiling_mb: 0,
+                    cpu_ids: vec![0, 1, 2, 3],
+                })
+            })
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_restored_slice_has_the_limits_the_unit_started_with() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+        let original = render_slice(
+            7,
+            sup.cfg
+                .confinement
+                .as_ref()
+                .unwrap()
+                .limits
+                .as_ref()
+                .unwrap(),
+        );
+        assert!(original.contains("MemoryMax=3221225472\n"), "{original}");
+
+        change_host_and_record(&mut agent);
+        agent.restore_slice(&sup, false).await;
+
+        assert_eq!(slice_text(&agent), original);
+    }
+
+    #[tokio::test]
+    async fn a_unit_with_no_recorded_limits_restores_from_todays_facts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        make_cgroup_dirs(dir.path(), 7);
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        let mut confinement = confined.confinement.unwrap();
+        confinement.limits = None;
+        let sup = ClusterSupervisor::new(worker_config(Some(confinement)));
+
+        change_host_and_record(&mut agent);
+        agent.restore_slice(&sup, false).await;
+
+        assert!(slice_text(&agent).contains("MemoryMax=8589934592\n"));
+    }
+
+    #[tokio::test]
+    async fn a_running_unit_whose_slice_file_is_gone_gets_the_recorded_limits_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+        let before = sup.cfg.confinement.clone();
+
+        change_host_and_record(&mut agent);
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+
+        assert_eq!(confined.confinement, before, "arguments stay as started");
+        assert_eq!(
+            confined.new_slice,
+            before.and_then(|c| c.limits),
+            "the slice is rebuilt as recorded"
+        );
+    }
+
+    #[test]
+    fn a_stopped_unit_is_kept_only_for_its_own_job_and_with_its_record() {
+        let confinement = |slice: &str, limits: Option<ClusterBudget>| Confinement {
+            slice: slice.to_string(),
+            kubelet_args: vec!["--cgroup-root=/x".to_string()],
+            limits,
+        };
+        let limits = ClusterBudget {
+            cpus: None,
+            cpu_count: None,
+            memory_max_bytes: 3 * TEST_GIB,
+        };
+        let own = confinement("spurk8s_7.slice", Some(limits.clone()));
+        assert_eq!(
+            kept_from_stopped_unit(Some(own.clone()), 7),
+            Some(Some(own))
+        );
+        let other_job = confinement("spurk8s_5.slice", Some(limits));
+        assert_eq!(kept_from_stopped_unit(Some(other_job), 7), None);
+        let unrecorded = confinement("spurk8s_7.slice", None);
+        assert_eq!(kept_from_stopped_unit(Some(unrecorded), 7), None);
+        assert_eq!(kept_from_stopped_unit(None, 7), None);
+    }
+
+    #[tokio::test]
+    async fn a_unit_adopted_from_disk_keeps_its_recorded_limits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        let (sup, written) = supervisor_with_unit_on_disk(dir.path(), confined.confinement);
+
+        let adopted = adopt_from_disk(&sup).await;
+
+        assert_eq!(adopted.cfg.confinement, sup.cfg.confinement);
+        assert_eq!(adopted.render_unit(), written);
+        let legacy_style =
+            written.replace("# spurd-slice-limits: memory_max=3221225472 cpus=0,1\n", "");
+        assert_ne!(legacy_style, written);
+        assert_eq!(
+            parse_unit(&legacy_style)
+                .unwrap()
+                .confinement
+                .unwrap()
+                .limits,
+            None,
+            "a unit written before the record has none"
+        );
+    }
+
+    fn hugetlb_files(dir: &Path) -> [PathBuf; 2] {
+        [
+            dir.join("cgroup/cgroup.subtree_control"),
+            dir.join("cgroup/spurk8s_7.slice/cgroup.subtree_control"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_down_unit_gets_its_slice_back_before_it_is_started_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+
+        // The slice file is gone (a reboot) and nothing re-applied hugetlb.
+        agent.restore_slice(&sup, false).await;
+        assert_eq!(
+            logged(&log),
+            ["daemon-reload", "start spurk8s_7.slice"],
+            "file rewritten, reloaded, slice started"
+        );
+        for file in hugetlb_files(dir.path()) {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "+hugetlb");
+        }
+
+        // The slice was stopped out of band and its file is still there: started again with
+        // hugetlb, no reload.
+        for file in hugetlb_files(dir.path()) {
+            std::fs::remove_file(file).unwrap();
+        }
+        agent.restore_slice(&sup, false).await;
+        assert_eq!(
+            logged(&log)[2..],
+            ["start spurk8s_7.slice"],
+            "unchanged file, no reload"
+        );
+        for file in hugetlb_files(dir.path()) {
+            assert!(file.exists(), "hugetlb was applied again");
+        }
+
+        // A running unit's slice is left alone.
+        agent.restore_slice(&sup, true).await;
+        assert_eq!(logged(&log).len(), 3);
+    }
+
+    /// Records the state the host is in at each step of a heal tick: whether the slice file is on
+    /// disk at the reload, and whether hugetlb is on at the unit start.
+    fn observe_heal(agent: &mut K0sAgent, dir: &Path, log: &SystemctlLog) {
+        let (unit_dir, files) = (dir.join("units"), hugetlb_files(dir));
+        let calls = log.clone();
+        agent.slice_host.systemctl = Arc::new(move |args| {
+            let call = args.join(" ");
+            let note = if call == "daemon-reload" {
+                format!(
+                    "{call}, slice file {}",
+                    unit_dir.join("spurk8s_7.slice").exists()
+                )
+            } else {
+                call
+            };
+            record(&calls, &note);
+            Box::pin(async { Ok(()) })
+        });
+        let calls = log.clone();
+        agent.unit_start = Some(Arc::new(move |_| {
+            let on = files.iter().all(|f| f.exists());
+            record(&calls, &format!("k0s start, hugetlb {on}"));
+            Box::pin(async { Ok("active".to_string()) })
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_restores_the_slice_before_restarting_a_down_job_unit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+
+        agent.heal_tick(&sup, false).await;
+
+        assert_eq!(
+            logged(&log),
+            [
+                "daemon-reload, slice file true",
+                "start spurk8s_7.slice",
+                "k0s start, hugetlb true"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_whose_unit_probe_timed_out_does_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+
+        assert!(!agent.heal_after_probe(&sup, None).await);
+
+        assert!(logged(&log).is_empty(), "{:?}", logged(&log));
+        assert!(agent.heal_after_probe(&sup, Some(true)).await);
+        assert_eq!(logged(&log), ["k0s start, hugetlb false"]);
+    }
+
+    #[tokio::test]
+    async fn a_slice_file_that_systemd_may_not_have_loaded_is_reloaded_before_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        make_cgroup_dirs(dir.path(), 7);
+        let budget = ClusterBudget {
+            cpus: Some("0,1".into()),
+            cpu_count: Some(2),
+            memory_max_bytes: 3 * TEST_GIB,
+        };
+        std::fs::create_dir_all(dir.path().join("units")).unwrap();
+        std::fs::write(slice_file(dir.path(), 7), render_slice(7, &budget)).unwrap();
+
+        let calls = log.clone();
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = active.clone();
+        let mut host = agent.slice_host.clone();
+        host.systemctl = Arc::new(move |args| {
+            let up = probe.load(std::sync::atomic::Ordering::SeqCst);
+            if args.first().is_some_and(|verb| verb == "is-active") {
+                return Box::pin(async move {
+                    anyhow::ensure!(up, "inactive");
+                    Ok(())
+                });
+            }
+            record(&calls, &args.join(" "));
+            Box::pin(async { Ok(()) })
+        });
+
+        host.create(7, &budget).await.unwrap();
+        assert_eq!(logged(&log), ["daemon-reload", "start spurk8s_7.slice"]);
+
+        active.store(true, std::sync::atomic::Ordering::SeqCst);
+        host.create(7, &budget).await.unwrap();
+        assert_eq!(
+            logged(&log)[2..],
+            ["start spurk8s_7.slice"],
+            "a running slice has loaded its file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_on_a_healthy_job_cluster_runs_no_reload_and_no_slice_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+
+        agent.heal_tick(&sup, true).await;
+
+        assert_eq!(logged(&log), ["k0s start, hugetlb false"]);
+        assert!(!dir.path().join("units").exists(), "no slice file written");
+    }
+
+    #[tokio::test]
+    async fn a_heal_tick_never_touches_a_slice_for_the_legacy_cluster() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        observe_heal(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = ClusterSupervisor::new(worker_config(None));
+
+        agent.heal_tick(&sup, false).await;
+
+        assert_eq!(logged(&log), ["k0s start, hugetlb false"]);
+        assert!(!dir.path().join("units").exists(), "no slice file written");
+    }
+
+    #[tokio::test]
+    async fn teardown_stops_a_slice_whose_file_is_gone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        assert!(!slice_file(dir.path(), 7).exists());
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    record(&log, "k0s stop and reset");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logged(&log), ["k0s stop and reset", "stop spurk8s_7.slice"]);
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn startup_sweeps_an_active_slice_that_has_no_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, None);
+        agent.slice_host = with_loaded(
+            recording_host(dir.path(), &log, false),
+            &["spurk8s_3.slice", "spurk8s_7.slice", "other.slice"],
+        );
+        agent.set_enabled(true);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 9);
+
+        agent.sweep_orphan_slices().await;
+
+        let calls = logged(&log);
+        assert!(
+            calls.contains(&"stop spurk8s_3.slice".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"stop spurk8s_9.slice".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.contains(&"stop spurk8s_7.slice".to_string()),
+            "the recorded owner's slice stays: {calls:?}"
+        );
+        assert!(!slice_file(dir.path(), 9).exists());
+    }
+
+    #[tokio::test]
+    async fn a_tracked_unit_whose_slice_file_is_gone_is_started_with_a_fresh_slice_and_hugetlb() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        startable(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let agent = Arc::new(agent);
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+
+        // The unit file and the slice cgroup are still there, as after a reboot or a hand-removed
+        // file; only the slice unit file is gone, and hugetlb is no longer set.
+        std::fs::remove_file(dir.path().join("units/spurk8s_7.slice")).unwrap();
+        for file in hugetlb_files(dir.path()) {
+            std::fs::remove_file(file).unwrap();
+        }
+        let before = logged(&log).len();
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            logged(&log)[before..],
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+        assert!(dir.path().join("units/spurk8s_7.slice").exists());
+        for file in hugetlb_files(dir.path()) {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "+hugetlb");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tracked_unit_whose_slice_file_is_gone_is_started_with_a_fresh_slice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        startable(&mut agent, dir.path(), &log);
+        make_cgroup_dirs(dir.path(), 7);
+        let agent = Arc::new(agent);
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            logged(&log),
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+
+        // Tracked and the slice file still there: only the unit is started again.
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        assert_eq!(logged(&log)[3..], ["k0s start"]);
+
+        // The slice file is lost (a reboot): the next start writes it before the unit starts.
+        std::fs::remove_file(dir.path().join("units/spurk8s_7.slice")).unwrap();
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            logged(&log)[4..],
+            ["daemon-reload", "start spurk8s_7.slice", "k0s start"]
+        );
+        assert!(dir.path().join("units/spurk8s_7.slice").exists());
+    }
+
+    #[tokio::test]
+    async fn a_cluster_started_without_a_slice_is_left_running() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        agent.admit_start(7).await.unwrap();
+        let (old, written) = supervisor_with_unit_on_disk(dir.path(), None);
+        assert!(!written.contains("Slice="));
+
+        let adopted = adopt_from_disk(&old).await;
+        assert!(
+            adopted.cfg.confinement.is_none(),
+            "no Slice= line, no slice"
+        );
+        assert_eq!(adopted.render_unit(), written);
+
+        *agent.active.lock().await = Some(adopted);
+        let again = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        assert!(again.confinement.is_none() && again.new_slice.is_none());
+        assert!(logged(&log).is_empty());
+    }
+
+    #[test]
+    fn the_legacy_controller_and_single_unit_text_is_unchanged() {
+        let render = |role, config: Option<&str>| {
+            ClusterSupervisor::new(ClusterConfig {
+                role,
+                k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+                k0s_config: config.map(PathBuf::from),
+                join_token_file: None,
+                node_ip: None,
+                confinement: None,
+            })
+            .render_unit()
+        };
+        let tail = "Restart=always\n\
+            RestartSec=10\n\
+            Delegate=yes\n\
+            KillMode=process\n\
+            LimitCORE=infinity\n\
+            LimitNOFILE=999999\n\
+            TasksMax=infinity\n\
+            TimeoutStartSec=0\n\
+            \n\
+            [Install]\n\
+            WantedBy=multi-user.target\n";
+        let head = |name: &str| {
+            format!(
+                "[Unit]\n\
+                 Description=k0s {name} (managed by spurd)\n\
+                 Documentation=https://docs.k0sproject.io\n\
+                 ConditionFileIsExecutable=/usr/local/bin/k0s\n\
+                 After=network-online.target\n\
+                 Wants=network-online.target\n\
+                 StartLimitIntervalSec=300\n\
+                 StartLimitBurst=5\n\
+                 \n\
+                 [Service]\n"
+            )
+        };
+        assert_eq!(
+            render(ClusterRole::Single, None),
+            format!(
+                "{}ExecStart=/usr/local/bin/k0s controller --single=true\n{tail}",
+                head("k0scontroller")
+            )
+        );
+        assert_eq!(
+            render(ClusterRole::Controller, Some("/etc/k0s/k0s.yaml")),
+            format!(
+                "{}ExecStart=/usr/local/bin/k0s controller --config=/etc/k0s/k0s.yaml\n{tail}",
+                head("k0scontroller")
+            )
+        );
+    }
+
+    fn slice_file(dir: &Path, job: u32) -> PathBuf {
+        dir.join("units").join(slice_name(job))
+    }
+
+    fn leave_slice(dir: &Path, job: u32) {
+        std::fs::create_dir_all(dir.join("units")).unwrap();
+        std::fs::write(slice_file(dir, job), "[Slice]\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_stop_removes_its_slice_after_the_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    record(&log, "k0s stop and reset");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            logged(&log),
+            [
+                "k0s stop and reset",
+                "stop spurk8s_7.slice",
+                "daemon-reload"
+            ]
+        );
+        assert!(!slice_file(dir.path(), 7).exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reset_keeps_the_slice_for_the_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+        leave_cluster_data(dir.path());
+
+        let result = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { anyhow::bail!("k0s reset failed") },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(slice_file(dir.path(), 7).exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(logged(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_reset_leaves_the_slice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert!(slice_file(dir.path(), 7).exists());
+        assert!(logged(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_zero_id_stop_removes_the_slice_of_the_job_it_tore_down() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_job_with(
+                0,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    record(&log, "k0s stop and reset");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            logged(&log),
+            [
+                "k0s stop and reset",
+                "stop spurk8s_7.slice",
+                "daemon-reload"
+            ]
+        );
+        assert!(!slice_file(dir.path(), 7).exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_zero_id_stop_with_no_recorded_job_touches_no_slice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, None);
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_job_with(
+                0,
+                true,
+                || async { UnitPresence::None },
+                || async {
+                    record(&log, "k0s stop and reset");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logged(&log), ["k0s stop and reset"]);
+        assert!(slice_file(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_slice_stop_does_not_hold_the_node() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, None);
+        agent.slice_host = recording_host(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(logged(&log), ["stop spurk8s_7.slice"]);
+        assert!(slice_file(dir.path(), 7).exists(), "left to the sweep");
+        assert_eq!(
+            agent.cluster_job().await.unwrap(),
+            None,
+            "the node is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_removes_a_slice_with_no_owner_and_keeps_the_owners() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, None);
+        agent.set_enabled(true);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 3);
+        leave_slice(dir.path(), 7);
+        std::fs::write(dir.path().join("units/other.slice"), "[Slice]\n").unwrap();
+
+        agent.sweep_orphan_slices().await;
+
+        assert!(!slice_file(dir.path(), 3).exists());
+        assert!(
+            slice_file(dir.path(), 7).exists(),
+            "the recorded owner's slice stays"
+        );
+        assert!(dir.path().join("units/other.slice").exists());
+        assert_eq!(logged(&log), ["stop spurk8s_3.slice", "daemon-reload"]);
+    }
+
+    /// Gives `pause` the effect of the kernel on a killed slice: `cgroup.events` turns to
+    /// `populated 0` once `cgroup.kill` holds `1`. Without it the processes never leave.
+    fn with_kernel(mut host: SliceHost, kills: bool) -> SliceHost {
+        let root = host.cgroup_root.clone();
+        host.pause = Arc::new(move || {
+            if kills {
+                for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                    let dir = entry.path();
+                    let kill = std::fs::read_to_string(dir.join("cgroup.kill"));
+                    if kill.is_ok_and(|text| text == "1") {
+                        std::fs::write(dir.join("cgroup.events"), "populated 0\nfrozen 0\n")
+                            .unwrap();
+                    }
+                }
+            }
+            Box::pin(async {})
+        });
+        host
+    }
+
+    fn populate_slice(dir: &Path, job: u32) {
+        make_cgroup_dirs(dir, job);
+        std::fs::write(
+            dir.join("cgroup")
+                .join(slice_name(job))
+                .join("cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )
+        .unwrap();
+    }
+
+    fn kill_file(dir: &Path, job: u32) -> PathBuf {
+        dir.join("cgroup").join(slice_name(job)).join("cgroup.kill")
+    }
+
+    fn kernel_agent(dir: &Path, log: &SystemctlLog, kills: bool) -> K0sAgent {
+        let mut agent = confined_agent(dir, log, None);
+        agent.slice_host = with_kernel(recording_host(dir, log, false), kills);
+        agent
+    }
+
+    #[tokio::test]
+    async fn a_stop_does_not_release_a_node_whose_slice_still_holds_processes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, false);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+        populate_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
+            .await;
+
+        assert!(result.is_err(), "nothing to reset is not success by itself");
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(logged(&log).is_empty(), "the slice is not stopped");
+        assert!(slice_file(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_stop_kills_what_is_left_in_the_slice_after_a_failed_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+        populate_slice(dir.path(), 7);
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    match resets.fetch_add(1, Ordering::SeqCst) {
+                        0 => anyhow::bail!("k0s reset failed"),
+                        _ => Ok(()),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            std::fs::read_to_string(kill_file(dir.path(), 7)).unwrap(),
+            "1"
+        );
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert_eq!(logged(&log), ["stop spurk8s_7.slice", "daemon-reload"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reset_with_data_left_still_fails_after_the_slice_is_emptied() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        leave_cluster_data(dir.path());
+        populate_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { anyhow::bail!("k0s reset failed") },
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_stop_fails_and_keeps_the_owner_when_the_slice_cannot_be_emptied() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = kernel_agent(dir.path(), &log, false);
+        agent.admit_start(7).await.unwrap();
+        populate_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("spurk8s_7.slice"), "{message}");
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(logged(&log).is_empty());
+
+        agent.slice_host = with_kernel(recording_host(dir.path(), &log, false), true);
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_with_no_slice_cgroup_succeeds_as_before() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, false);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert_eq!(logged(&log), ["stop spurk8s_7.slice", "daemon-reload"]);
+    }
+
+    #[tokio::test]
+    async fn the_kill_path_comes_from_the_job_id_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        for job in [7, 70, 8] {
+            populate_slice(dir.path(), job);
+        }
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+        assert!(kill_file(dir.path(), 7).exists());
+        for other in [70, 8] {
+            assert!(!kill_file(dir.path(), other).exists(), "job {other}");
+        }
+        assert!(!dir.path().join("cgroup/cgroup.kill").exists());
+    }
+
+    #[tokio::test]
+    async fn startup_sweeps_every_slice_but_the_owners_and_kills_what_runs_in_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = kernel_agent(dir.path(), &log, true);
+        agent.set_enabled(true);
+        agent.admit_start(7).await.unwrap();
+        for job in [3, 7] {
+            leave_slice(dir.path(), job);
+            populate_slice(dir.path(), job);
+        }
+
+        agent.sweep_orphan_slices().await;
+
+        assert!(kill_file(dir.path(), 3).exists());
+        assert!(!kill_file(dir.path(), 7).exists());
+        assert!(!slice_file(dir.path(), 3).exists());
+        assert!(slice_file(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_an_orphan_slice_that_cannot_be_emptied() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = kernel_agent(dir.path(), &log, false);
+        agent.set_enabled(true);
+        leave_slice(dir.path(), 3);
+        populate_slice(dir.path(), 3);
+
+        agent.sweep_orphan_slices().await;
+
+        assert!(slice_file(dir.path(), 3).exists());
+        assert!(logged(&log).is_empty());
+    }
+
+    fn owed_marker(dir: &Path, job: u32) -> PathBuf {
+        dir.join("units")
+            .join(format!("{}.reset-owed", slice_name(job)))
+    }
+
+    #[tokio::test]
+    async fn a_kill_that_emptied_the_slice_is_followed_by_a_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        populate_slice(dir.path(), 7);
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    resets.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resets.load(Ordering::SeqCst), 2, "reset, kill, reset");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert!(!owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_slice_that_never_held_processes_costs_no_second_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        make_cgroup_dirs(dir.path(), 7);
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    resets.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+    }
+
+    /// A job-7 cluster started through the product's start path on a temp host: the slice, the
+    /// marker and the (recorded) unit start are real, k0s and systemd are doubles.
+    async fn started_agent(dir: &Path, log: &SystemctlLog, kills: bool) -> Arc<K0sAgent> {
+        let mut agent = confined_agent(dir, log, Some(recorded_job()));
+        agent.slice_host = with_kernel(recording_host(dir, log, false), kills);
+        startable(&mut agent, dir, log);
+        make_cgroup_dirs(dir, 7);
+        let agent = Arc::new(agent);
+        agent
+            .start(ClusterRole::Controller, None, None, None, 7)
+            .await
+            .unwrap();
+        // What a reset that failed late leaves: no cluster data, so only the marker remembers.
+        let _ = std::fs::remove_dir_all(dir.join("k0s-data"));
+        log.lock().unwrap().clear();
+        agent
+    }
+
+    /// The same node after a spurd restart: a new agent over the same directories.
+    fn restarted_agent(dir: &Path, log: &SystemctlLog, kills: bool) -> K0sAgent {
+        let mut agent = kernel_agent(dir, log, kills);
+        agent.set_enabled(true);
+        agent
+    }
+
+    #[tokio::test]
+    async fn a_committed_job_start_marks_the_node_as_owing_a_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let _agent = started_agent(dir.path(), &log, true).await;
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_was_never_committed_owes_no_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async {
+                    resets.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resets.load(Ordering::SeqCst), 0, "nothing was ever started");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert!(!owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_reset_with_an_empty_slice_is_retried_until_it_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = started_agent(dir.path(), &log, true).await;
+        let fail = || async { anyhow::bail!("k0s reset failed") };
+
+        for presence in [UnitPresence::Live, UnitPresence::None] {
+            let result = agent
+                .stop_job_with(7, true, || async move { presence }, fail)
+                .await;
+            assert!(result.is_err());
+            assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+            assert!(owed_marker(dir.path(), 7).exists());
+        }
+
+        agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+        assert!(!owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_kill_that_emptied_the_slice_is_followed_by_a_reset_that_must_succeed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = started_agent(dir.path(), &log, true).await;
+        populate_slice(dir.path(), 7);
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+
+        let result = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async {
+                    match resets.fetch_add(1, Ordering::SeqCst) {
+                        1 => anyhow::bail!("k0s reset failed"),
+                        _ => Ok(()),
+                    }
+                },
+            )
+            .await;
+
+        assert!(result.is_err(), "the reset after the kill failed");
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_owner_while_a_reset_is_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = started_agent(dir.path(), &log, true).await;
+        let failed = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { anyhow::bail!("k0s reset failed") },
+            )
+            .await;
+        assert!(failed.is_err());
+        drop(agent);
+
+        let restarted = restarted_agent(dir.path(), &log, true);
+        restarted.adopt(AdoptOutcome::NoUnit).await;
+        restarted.sweep_orphan_slices().await;
+        assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
+        assert!(owed_marker(dir.path(), 7).exists());
+
+        let reset_again = AtomicBool::new(false);
+        restarted
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::None },
+                || async {
+                    reset_again.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reset_again.load(Ordering::SeqCst), "the owed reset ran");
+        assert_eq!(restarted.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_allocation_too_small_for_its_role_is_refused_as_such() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let small = JobAllocation {
+            memory_mb: 1024,
+            ..recorded_job()
+        };
+        let agent = confined_agent(dir.path(), &log, Some(small));
+        let Err(err) = agent.confinement_for(ClusterRole::Controller, 7).await else {
+            panic!("1024 MiB cannot hold a control plane");
+        };
+        let refused = err.downcast_ref::<AllocationRefused>().expect("typed");
+        assert!(refused.to_string().contains("1280 MiB"), "{refused}");
+        assert!(
+            err.downcast_ref::<JobRefused>().is_none(),
+            "no other refusal is mistaken for it"
+        );
+        let outcome = StartOutcome::from_result(Err(err));
+        assert!(matches!(&outcome, StartOutcome::AllocationTooSmall(_)));
+        let back = outcome.into_result().unwrap_err();
+        assert!(back.downcast_ref::<AllocationRefused>().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_while_another_jobs_reset_is_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(9).await.unwrap();
+        agent.slice_host.owe_reset(7).await.unwrap();
+
+        let job = agent.admit_start(9).await.unwrap_err();
+        assert!(was_refused(&job), "{job:#}");
+        assert!(job.to_string().contains("job 7"), "{job:#}");
+        assert!(!job.to_string().contains("  "), "{job}");
+    }
+
+    fn must_wait(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<JobNotRecorded>().is_some()
+    }
+
+    #[tokio::test]
+    async fn a_start_of_the_marked_job_is_refused_when_no_owner_is_recorded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.slice_host.owe_reset(7).await.unwrap();
+
+        let own = agent.admit_start(7).await.unwrap_err();
+        assert!(must_wait(&own), "retryable: {own:#}");
+        let other = agent.admit_start(8).await.unwrap_err();
+        assert!(must_wait(&other), "{other:#}");
+        let legacy = agent.refuse_legacy_start_over_job().await.unwrap_err();
+        assert!(must_wait(&legacy), "{legacy:#}");
+        assert_eq!(agent.cluster_job().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_start_cannot_interleave_with_the_ownerless_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(9).await.unwrap();
+        agent.slice_host.owe_reset(3).await.unwrap();
+        let seen = AtomicBool::new(false);
+        let teardown_runs =
+            |err: &anyhow::Error| err.downcast_ref::<TeardownInProgress>().is_some();
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
+                let own = agent.admit_start(9).await.unwrap_err();
+                assert!(teardown_runs(&own), "{own:#}");
+                let committed = agent
+                    .commit_start(9, &[], || async { Ok(()) })
+                    .await
+                    .unwrap_err();
+                assert!(teardown_runs(&committed), "{committed:#}");
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+
+        assert!(seen.load(Ordering::SeqCst));
+        assert!(!owed_marker(dir.path(), 3).exists());
+        agent.admit_start(9).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ownerless_marker_is_reset_at_startup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        leave_slice(dir.path(), 3);
+        agent.slice_host.owe_reset(3).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
+                anyhow::bail!("k0s reset failed")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists(), "kept after a failure");
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::Live, || async {
+                panic!("a live k0s unit is never reset")
+            })
+            .await;
+
+        let resets = std::sync::atomic::AtomicUsize::new(0);
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
+                resets.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        assert!(!owed_marker(dir.path(), 3).exists());
+        assert!(!slice_file(dir.path(), 3).exists());
+    }
+
+    #[tokio::test]
+    async fn a_marker_of_the_recorded_owner_is_not_reset_at_startup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        agent.slice_host.owe_reset(7).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
+                panic!("the owner's stop runs this reset")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_marker_left_by_a_failed_ownerless_reset_is_retried_without_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        leave_slice(dir.path(), 3);
+        agent.slice_host.owe_reset(3).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::AtStartup, UnitPresence::None, || async {
+                anyhow::bail!("k0s reset failed")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists());
+        let refused = agent.admit_start(9).await.unwrap_err();
+        assert!(must_wait(&refused), "later starts wait: {refused:#}");
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                anyhow::bail!("k0s reset failed again")
+            })
+            .await;
+        assert!(
+            owed_marker(dir.path(), 3).exists(),
+            "kept after a failed retry"
+        );
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                Ok(())
+            })
+            .await;
+        assert!(!owed_marker(dir.path(), 3).exists());
+        agent.admit_start(9).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_start_during_a_retry_is_refused_like_one_during_the_startup_reset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.slice_host.owe_reset(3).await.unwrap();
+        let seen = AtomicBool::new(false);
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                let start = agent.admit_start(9).await.unwrap_err();
+                assert!(
+                    start.downcast_ref::<TeardownInProgress>().is_some(),
+                    "{start:#}"
+                );
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+
+        assert!(seen.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn no_retry_runs_while_a_recorded_owner_exists_or_a_unit_is_live() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(9).await.unwrap();
+        agent.slice_host.owe_reset(3).await.unwrap();
+
+        agent
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::None, || async {
+                panic!("a recorded owner's node is not reset by a retry")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists());
+
+        let ownerless = restarted_agent(dir.path(), &log, true);
+        ownerless.release_job(9).unwrap();
+        ownerless
+            .reset_ownerless_markers_with(MarkerSweep::Retry, UnitPresence::Live, || async {
+                panic!("a live k0s unit is never reset")
+            })
+            .await;
+        assert!(owed_marker(dir.path(), 3).exists());
+    }
+
+    #[test]
+    fn the_owed_reset_outlasts_the_reset_it_wraps() {
+        assert!(OWED_RESET_TIMEOUT > K0S_RESET_TIMEOUT + SYSTEMCTL_CONTROL_TIMEOUT);
+    }
+
+    #[test]
+    fn an_ownerless_retry_is_due_once_per_period_not_every_tick() {
+        let due: Vec<u64> = (1..=30).filter(|t| ownerless_retry_due(*t)).collect();
+        assert_eq!(due, [10, 20, 30]);
+    }
+
+    #[tokio::test]
+    async fn adopting_a_running_job_unit_marks_the_reset_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = restarted_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        assert!(!owed_marker(dir.path(), 7).exists());
+
+        agent
+            .adopt(AdoptOutcome::Running(Box::new(marker_supervisor())))
+            .await;
+
+        assert!(owed_marker(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_reset_keeps_the_owner_while_a_reset_is_owed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = started_agent(dir.path(), &log, true).await;
+
+        agent
+            .stop_job_with(
+                7,
+                false,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+
+        agent
+            .stop_job_with(
+                0,
+                false,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_zero_id_stop_does_not_release_a_recorded_job_whose_slice_still_holds_processes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, false);
+        agent.admit_start(7).await.unwrap();
+        leave_slice(dir.path(), 7);
+        populate_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_job_with(
+                0,
+                true,
+                || async { UnitPresence::Live },
+                || async { Ok(()) },
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+        assert!(logged(&log).is_empty());
+        assert!(slice_file(dir.path(), 7).exists());
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_is_still_running_is_not_killed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = kernel_agent(dir.path(), &log, true);
+        agent.admit_start(7).await.unwrap();
+        populate_slice(dir.path(), 7);
+
+        let result = agent
+            .stop_job_with(
+                7,
+                true,
+                || async { UnitPresence::Live },
+                || async { Err(StillActive("k0sworker.service".to_string()).into()) },
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert!(!kill_file(dir.path(), 7).exists());
+        assert_eq!(agent.cluster_job().await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn an_allocation_too_small_for_kubernetes_refuses_the_start_as_an_allocation_refusal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let tiny = JobAllocation {
+            cpus: 2,
+            memory_mb: 512,
+            memory_ceiling_mb: 0,
+            cpu_ids: vec![0, 1],
+        };
+        let agent = confined_agent(dir.path(), &log, Some(tiny));
+
+        let err = match agent.confinement_for(ClusterRole::Worker, 7).await {
+            Ok(_) => panic!("expected a refusal"),
+            Err(e) => e,
+        };
+
+        assert!(err.downcast_ref::<AllocationRefused>().is_some(), "{err:#}");
+        assert!(err.to_string().contains("512 MiB"), "{err:#}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stalled_heal_tick_releases_the_fence_and_a_stop_proceeds() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -5548,6 +8792,7 @@ mod tests {
         let resets = Arc::new(AtomicU64::new(0));
         let release = Arc::new(tokio::sync::Notify::new());
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
 
         let rpc = {
             let (agent, resets, release) = (agent.clone(), resets.clone(), release.clone());
@@ -5558,12 +8803,18 @@ mod tests {
                         7,
                         true,
                         || async { UnitPresence::None },
-                        move || async move {
-                            resets.fetch_add(1, Ordering::SeqCst);
-                            let _ = entered_tx.send(());
-                            release.notified().await;
-                            held.active.lock().await.take();
-                            Ok(())
+                        move || {
+                            let (resets, release) = (resets.clone(), release.clone());
+                            let (held, entered_tx) = (held.clone(), entered_tx.clone());
+                            async move {
+                                resets.fetch_add(1, Ordering::SeqCst);
+                                if let Some(entered) = entered_tx.lock().unwrap().take() {
+                                    let _ = entered.send(());
+                                }
+                                release.notified().await;
+                                held.active.lock().await.take();
+                                Ok(())
+                            }
                         },
                     )
                     .await
@@ -5586,9 +8837,12 @@ mod tests {
                 7,
                 true,
                 || async { UnitPresence::None },
-                move || async move {
-                    resets.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
+                move || {
+                    let resets = resets.clone();
+                    async move {
+                        resets.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
                 },
             )
         };

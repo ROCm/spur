@@ -817,6 +817,11 @@ async fn main() -> anyhow::Result<()> {
         reporter.set_k0s_status(k0s.node_state());
     }
     k0s.adopt_running_unit().await;
+    k0s.sweep_orphan_slices().await;
+    tokio::spawn({
+        let k0s = k0s.clone();
+        async move { k0s.reset_ownerless_markers().await }
+    });
     tokio::spawn(k0s.supervise());
 
     agent_service.start_monitor(args.controller.clone());

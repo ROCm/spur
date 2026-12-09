@@ -1699,6 +1699,7 @@ impl ClusterManager {
                 &spec,
                 self.live_k8s_cluster_job(&k8s.name),
                 self.cluster_loops_started,
+                &config.cgroup,
             )
             .map_err(submit_error_from_k8s_denial)?;
         }
@@ -39260,6 +39261,51 @@ state = "UP"
         });
         assert!(!provisioning.has_backoff("node-b"));
         assert_eq!(reason("node-a").as_deref(), Some("start failed: boom"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_allocation_is_recorded_on_the_node_and_never_fails_the_job_itself() {
+        use crate::cluster_k8s::{ClusterKey, StartOutcome, StartTracker};
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let now = std::time::Instant::now();
+        let reason = || cm.get_node("n1").and_then(|n| n.k0s_last_error);
+
+        let job = running_cluster_job(&cm, "refused-small");
+        let mut starts = StartTracker::default();
+        starts.push_outcome(
+            "n1",
+            StartOutcome::AllocationTooSmall("node n1: 512 MiB is too small".into()),
+        );
+        starts.absorb_outcomes(&cm, ClusterKey::Job(job), K0sPhase::Provisioning, now);
+        wait_for("refusal recorded", || {
+            reason().as_deref() == Some("allocation too small: node n1: 512 MiB is too small")
+        });
+        assert_eq!(cm.get_job(job).unwrap().state, JobState::Running);
+        let node = cm.get_node("n1").unwrap();
+        assert!(
+            !starts.may_start(&node, K0sPhase::Provisioning, now),
+            "a refused node is not started again while provisioning"
+        );
+
+        let mut ready = StartTracker::default();
+        ready.push_outcome(
+            "n1",
+            StartOutcome::AllocationTooSmall("node n1: 512 MiB is too small".into()),
+        );
+        ready.absorb_outcomes(&cm, ClusterKey::Job(job), K0sPhase::Ready, now);
+        assert!(ready.has_backoff("n1"), "retried with the usual backoff");
+        assert!(
+            ready.may_start(
+                &node,
+                K0sPhase::Ready,
+                now + std::time::Duration::from_secs(61)
+            ),
+            "in ready the start is sent again"
+        );
+        assert_eq!(cm.get_job(job).unwrap().state, JobState::Running);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

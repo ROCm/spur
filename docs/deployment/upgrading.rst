@@ -67,6 +67,18 @@ reaches one of these entries and does not recover until it is upgraded. Every
 node of a cluster job must also run a ``spurd`` that supports cluster jobs; see
 :doc:`managed-kubernetes`.
 
+A cluster that was already running when ``spurd`` was upgraded to the version
+with resource limits is not confined to its job's allocation, and stays that way
+until its job ends. Cancel the job and submit it again to get the limits; see
+:ref:`Resource limits <managed-kubernetes-resource-limits>`.
+
+A multi-node cluster job whose explicit ``--mem`` gives each node a limit of
+1280 MiB or less is now refused at submit, because a control-plane node needs
+more. Such a job that was already pending at the upgrade fails when it starts,
+with the minimum in its reason. A cluster that was already running with less
+keeps running, but if its control plane on a node is stopped when ``spurd`` is
+upgraded, that node refuses to start it again until the job ends.
+
 Account default QOS compatibility
 ---------------------------------
 
