@@ -190,8 +190,9 @@ checked the same way.
 
 During a rolling upgrade, a ``tmpfs:`` mount is only applied by a spurd that
 supports it. A job that asks for one is not started on a node that has not been
-upgraded. It goes back to pending with the reason ``JobLaunchFailure (a tmpfs
-container mount needs a newer spurd on <nodes>)`` and is retried. The scheduler
+upgraded. It goes back to pending with the reason
+``JobLaunchFailure (a tmpfs container mount needs a newer spurd on <nodes>)``
+and is retried. The scheduler
 does not prefer upgraded nodes, so it can pick the same nodes again, and after
 about ten refusals the job is held with the reason ``JobHoldMaxRequeue``. Once
 those nodes are upgraded, ``scontrol release <jobid>`` lets it run. An ``srun``
