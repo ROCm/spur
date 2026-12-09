@@ -2807,6 +2807,40 @@ impl SlurmController for ControllerService {
         ))
     }
 
+    async fn get_topologies(
+        &self,
+        request: Request<()>,
+    ) -> Result<Response<spur_proto::proto::GetTopologiesResponse>, Status> {
+        let forward = self.prepare_read(&request);
+        let meta = request.metadata().clone();
+        let path = rpc_path(&request);
+        let identity = Self::verified_identity(&request).cloned();
+        if let Some(resp) = self
+            .forward_read(meta, forward.then_some(()), identity, path)
+            .await
+        {
+            return Ok(resp);
+        }
+        let config = self.cluster.config();
+        let set = config
+            .topology
+            .as_ref()
+            .map(|topology| {
+                topology.build_set(
+                    &self.cluster.get_nodes(),
+                    &self.cluster.fabric_view(Utc::now()),
+                )
+            })
+            .unwrap_or_default();
+        let revision = config
+            .topology
+            .as_ref()
+            .and_then(|topology| topology.loaded_file.as_ref())
+            .map(|file| file.revision.clone())
+            .unwrap_or_default();
+        Ok(Response::new(topologies_to_proto(&set, revision)))
+    }
+
     async fn get_node(
         &self,
         request: Request<GetNodeRequest>,
@@ -7071,6 +7105,70 @@ fn node_to_proto(node: &spur_core::node::Node) -> NodeInfo {
     }
 }
 
+fn topologies_to_proto(
+    set: &spur_core::topology::TopologySet,
+    revision: String,
+) -> spur_proto::proto::GetTopologiesResponse {
+    use spur_core::topology::Topology;
+    use spur_proto::proto::{TopologyBlockInfo, TopologyInfo, TopologySwitchInfo};
+    let topologies = set
+        .iter()
+        .map(|named| {
+            let mut info = TopologyInfo {
+                name: named.name.clone(),
+                cluster_default: std::ptr::eq(named, set.cluster_default()),
+                enforced: named.enforced,
+                ..Default::default()
+            };
+            match &named.topology {
+                Topology::Tree(tree) => {
+                    info.kind = "tree".into();
+                    let levels = tree.slurm_levels();
+                    let mut switches: Vec<_> = tree.switches.values().collect();
+                    switches.sort_by(|a, b| {
+                        levels[&a.name]
+                            .cmp(&levels[&b.name])
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    info.switches = switches
+                        .into_iter()
+                        .map(|sw| TopologySwitchInfo {
+                            name: sw.name.clone(),
+                            level: levels[&sw.name],
+                            nodes: spur_core::hostlist::compress(&tree.nodes_under(&sw.name)),
+                            switches: spur_core::hostlist::compress(&sw.children),
+                        })
+                        .collect();
+                }
+                Topology::Block(block) => {
+                    info.kind = "block".into();
+                    info.blocks = block
+                        .order
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, name)| {
+                            let sw = block.tree.switches.get(name)?;
+                            let size = block.block_sizes.first().copied().unwrap_or(sw.nodes.len());
+                            Some(TopologyBlockInfo {
+                                name: name.clone(),
+                                index: index as u32,
+                                nodes: spur_core::hostlist::compress(&sw.nodes),
+                                size: size as u32,
+                            })
+                        })
+                        .collect();
+                }
+                Topology::Flat => info.kind = "flat".into(),
+            }
+            info
+        })
+        .collect();
+    spur_proto::proto::GetTopologiesResponse {
+        topologies,
+        revision,
+    }
+}
+
 fn partition_to_proto(part: &spur_core::partition::Partition) -> PartitionInfo {
     PartitionInfo {
         name: part.name.clone(),
@@ -10857,6 +10955,12 @@ mod tests {
             &self,
             _request: Request<()>,
         ) -> Result<Response<GetFabricTopologyResponse>, Status> {
+            Err(Status::unimplemented("not used in tests"))
+        }
+        async fn get_topologies(
+            &self,
+            _request: Request<()>,
+        ) -> Result<Response<spur_proto::proto::GetTopologiesResponse>, Status> {
             Err(Status::unimplemented("not used in tests"))
         }
         async fn validate_block_file(
@@ -20203,6 +20307,53 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(partition_to_proto(&part).def_cpu_per_gpu, Some(8));
+    }
+
+    #[test]
+    fn topologies_reach_the_wire_in_slurm_shape() {
+        let file = spur_core::topology::TopologyFile::parse_yaml(
+            "- topology: ib\n  tree:\n    switches:\n      - switch: spine\n        children: leaf[0-1]\n      - switch: leaf0\n        nodes: n[0-1]\n      - switch: leaf1\n        nodes: n[2-3]\n\
+             - topology: rack\n  cluster_default: true\n  block:\n    block_sizes: [2, 4]\n    blocks:\n      - block: b1\n        nodes: n[2-3]\n      - block: b0\n        nodes: n[0-1]\n\
+             - topology: none\n  flat: true\n",
+        )
+        .unwrap();
+        let set = spur_core::topology::TopologySet::new(file.topologies).unwrap();
+        let wire = topologies_to_proto(&set, "rev".into());
+        assert_eq!(wire.revision, "rev");
+        let ib = &wire.topologies[0];
+        assert_eq!(
+            (ib.kind.as_str(), ib.cluster_default, ib.enforced),
+            ("tree", false, true)
+        );
+        let switches: Vec<_> = ib
+            .switches
+            .iter()
+            .map(|sw| {
+                (
+                    sw.name.as_str(),
+                    sw.level,
+                    sw.nodes.as_str(),
+                    sw.switches.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            switches,
+            [
+                ("leaf0", 0, "n[0-1]", ""),
+                ("leaf1", 0, "n[2-3]", ""),
+                ("spine", 1, "n[0-3]", "leaf[0-1]"),
+            ]
+        );
+        let rack = &wire.topologies[1];
+        assert!(rack.cluster_default);
+        let blocks: Vec<_> = rack
+            .blocks
+            .iter()
+            .map(|b| (b.name.as_str(), b.index, b.nodes.as_str(), b.size))
+            .collect();
+        assert_eq!(blocks, [("b1", 0, "n[2-3]", 2), ("b0", 1, "n[0-1]", 2)]);
+        assert_eq!(wire.topologies[2].kind, "flat");
     }
 
     #[test]

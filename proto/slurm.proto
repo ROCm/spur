@@ -711,6 +711,8 @@ service SlurmController {
   // Node management
   rpc GetNodes(GetNodesRequest) returns (GetNodesResponse);
   rpc GetFabricTopology(google.protobuf.Empty) returns (GetFabricTopologyResponse);
+  // Named network topologies placement uses (`scontrol show topology`).
+  rpc GetTopologies(google.protobuf.Empty) returns (GetTopologiesResponse);
   rpc ValidateBlockFile(ValidateBlockFileRequest) returns (GetFabricTopologyResponse);
   rpc GetNode(GetNodeRequest) returns (NodeInfo);
   rpc UpdateNode(UpdateNodeRequest) returns (google.protobuf.Empty);
@@ -992,6 +994,34 @@ message RequeueJobRequest {
 message RequeueJobResponse {
   uint32 requeued = 1;         // Jobs/array tasks returned to the queue.
   repeated string skipped = 2; // "job N: reason" for tasks that could not be requeued (array fan-out).
+}
+
+message TopologySwitchInfo {
+  string name = 1;
+  uint32 level = 2;       // Slurm level: leaf switches are 0
+  string nodes = 3;       // hostlist of every node at or below this switch
+  string switches = 4;    // hostlist of child switches
+}
+
+message TopologyBlockInfo {
+  string name = 1;
+  uint32 index = 2;       // position in the topology file
+  string nodes = 3;       // hostlist
+  uint32 size = 4;        // planning base block size
+}
+
+message TopologyInfo {
+  string name = 1;
+  string kind = 2;        // "tree", "block" or "flat"
+  bool cluster_default = 3;
+  bool enforced = 4;      // false: a locality hint from the legacy [topology] keys
+  repeated TopologySwitchInfo switches = 5;
+  repeated TopologyBlockInfo blocks = 6;
+}
+
+message GetTopologiesResponse {
+  repeated TopologyInfo topologies = 1;
+  string revision = 2;    // topology file revision; empty without a file
 }
 
 message GetNodesRequest {
