@@ -13,7 +13,7 @@ mod slurm_file;
 pub use functions::{has_hostlist_functions, resolve_hostlist_functions, HostlistFunctionError};
 pub use set::{
     wants_locality, AggregatedBlock, BlockTopology, DiscoveredBlocks, NamedTopology, Topology,
-    TopologySet, TopologySetError, DEFAULT_TOPOLOGY,
+    TopologyAddr, TopologySet, TopologySetError, DEFAULT_TOPOLOGY,
 };
 pub use slurm_file::{TopologyFile, TopologyFileError, MAX_TOPOLOGY_FILE_BYTES};
 
