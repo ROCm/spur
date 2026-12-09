@@ -128,6 +128,35 @@ do not change it.
 file fails the reconfigure and the running topology stays in place. The
 controller logs the loaded revision and any warnings.
 
+Placement in a tree topology
+----------------------------
+
+A topology loaded from ``[topology] file`` is enforced the way Slurm's
+topology/tree plugin enforces it. A job that needs several nodes is placed
+under a single switch: the lowest switch that can hold it, choosing the one
+with the fewest eligible nodes when several fit, and preferring the switch
+whose nodes are free soonest so topology never delays a job that could start
+earlier elsewhere in the tree. Within that switch the job uses as few leaf
+switches as it can.
+
+A job never spans leaf switches that have no common parent. If no switch can
+hold it, the job waits for one to free up, with reason ``Resources`` and a
+description naming the topology. Single-node jobs and nodes outside the
+topology are unaffected; a multi-node job only uses nodes the topology lists.
+Nodes named with an additive ``--nodelist`` must all sit under the chosen
+switch. The job's ``--topology`` option has no effect in such a partition,
+since placement always follows the topology.
+
+``topology_param = ["TopoOptional"]`` in ``[topology]`` matches Slurm's
+``TopologyParam=TopoOptional``: jobs are held to the tree only when they
+request a switch count with ``--switches``; other jobs are placed without it.
+
+.. code-block:: toml
+
+   [topology]
+   file = "/etc/spur/topology.yaml"
+   topology_param = ["TopoOptional"]
+
 Inspecting topologies
 ---------------------
 
@@ -173,10 +202,10 @@ or at runtime:
    $ scontrol show partition gpu | grep Topology
       Topology=rack
 
-The partition's topology only affects jobs that ask for locality with
-``--topology tree`` or ``--topology block``; other jobs in the partition are
-placed as before. For those jobs, ``tree`` or ``block`` only turns locality on;
-the partition's topology decides the model.
+A topology from the file applies to every job in the partition, as described
+above. A partition can also name the legacy ``default`` topology, which only
+affects jobs that ask for locality with ``--topology tree`` or
+``--topology block``.
 
 A partition can only name a topology that the running configuration defines.
 ``scontrol create`` and ``scontrol update`` reject an unknown name, and
@@ -189,10 +218,10 @@ The partition's topology name is stored in the Raft log, but the topology file
 is not: like the rest of ``spur.conf``, ``reconfigure`` loads it only on the
 leader. A leader that does not define a partition's topology, such as a
 follower that took over without restarting since the file changed, does not
-place that partition's locality jobs with another topology. They wait, with a
-pending reason naming the partition and the topology, and the leader logs a
-warning; other jobs in the partition are placed as before. Deploy the same
-file to every controller and restart followers before relying on failover.
+place that partition's jobs with another topology. They wait, with a pending
+reason naming the partition and the topology, and the leader logs a warning.
+Deploy the same file to every controller and restart followers before relying
+on failover.
 
 Legacy topology configuration
 -----------------------------
@@ -201,3 +230,4 @@ Without ``[topology] file``, the ``plugin``, ``switches`` and ``block_size``
 keys described in :doc:`configuration` build a single topology named
 ``default``. Its locality is only a hint that jobs opt into with
 ``--topology tree|block``, exactly as before.
+Topologies from the legacy keys are never enforced.
