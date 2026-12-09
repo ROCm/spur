@@ -496,7 +496,9 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the overhead plus 256Mi is refused (`AllocationRefused`, answered `FailedPrecondition` with the
   `spur_proto::REFUSAL_ALLOCATION_TOO_SMALL` trailer; a refused start of another kind has none).
   The controller records it on the node with `ALLOCATION_REFUSED_PREFIX` (`absorb_outcomes`) and
-  stops starting that node while provisioning (`refused_for_allocation`); the job lifecycle then
+  stops starting that node while provisioning (`refused_for_allocation`). The prefix is read back
+  from the replicated `Node.k0s_last_error`, so its text is part of the persisted format: every
+  controller must agree on it, and no other error writer may start with it. The job lifecycle then
   fails the job (`allocation_refusal`, in `await_join`, so only while the script is still held),
   through `end_job` like any other provisioning failure: the failure, then the held launch's
   cancel. In `ready` the refusal is recorded and retried with the usual backoff and never fails a
