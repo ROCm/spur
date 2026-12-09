@@ -498,13 +498,19 @@ impl PlacementRequest {
         // Per candidate node: a locality hint compares ancestor chains once per
         // leaf (depth^2) and matches each needed node back to the candidates
         // (needed); an enforced tree repeats both under every switch above the
-        // node, which redundant uplinks can make more than depth.
+        // node, which redundant uplinks can make more than depth. Enforced
+        // blocks sort candidates by start twice and scan them once per needed
+        // node, on top of per-block bookkeeping charged once per trial.
+        let needed = (job.spec.num_nodes as usize).max(1);
+        let log = state.nodes.len().checked_add(1)?.ilog2() as usize + 1;
         let mut topology_work = 0usize;
+        let mut block_work = 0usize;
         for shape in state.placement_topologies(job) {
             use crate::traits::TopologyShape;
-            let (topology, enforced) = match shape {
-                TopologyShape::Enforced(tree) => (tree, true),
-                TopologyShape::Hint(tree) => (tree, false),
+            let (topology, blocks, enforced) = match shape {
+                TopologyShape::Enforced(tree) => (tree, None, true),
+                TopologyShape::EnforcedBlocks(blocks) => (&blocks.tree, Some(blocks), true),
+                TopologyShape::Hint(tree) => (tree, None, false),
                 TopologyShape::Unshaped => continue,
             };
             let mut depth = 0usize;
@@ -530,16 +536,21 @@ impl PlacementRequest {
                 }
                 depth = depth.max(chain);
             }
-            let chain_work = depth
-                .checked_mul(depth)?
-                .checked_add((job.spec.num_nodes as usize).max(1))?;
-            let per_node = if enforced {
+            let chain_work = depth.checked_mul(depth)?.checked_add(needed)?;
+            let per_node = if let Some(blocks) = blocks {
+                let count = blocks.order.len();
+                block_work = block_work.max(
+                    count
+                        .checked_mul(needed.checked_add(1)?)?
+                        .checked_add(count.checked_mul(count)?)?,
+                );
+                log.checked_mul(2)?.checked_add(needed)?.checked_add(2)?
+            } else if enforced {
                 let above = topology.switches_above().values().map(Vec::len).max();
                 let above = above.unwrap_or(1);
                 // A switch count sorts each switch's candidates by start to
                 // find its leaves, and compares two start orders per trial.
                 let leaf_search = if job.spec.switches.is_some() {
-                    let log = state.nodes.len().checked_add(1)?.ilog2() as usize + 1;
                     above.checked_add(2)?.checked_mul(log)?
                 } else {
                     0
@@ -629,6 +640,7 @@ impl PlacementRequest {
             .checked_add(seed_work)?
             .checked_add(device_work)?
             .checked_add(n.checked_mul(topology_work)?)?
+            .checked_add(block_work)?
             .checked_add(n.checked_mul(matching_work)?)?
             .checked_mul(partitions.max(1))?;
         Some(Self {

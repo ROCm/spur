@@ -11,7 +11,9 @@ use spur_core::partition_limits::MemoryAdjustment;
 use spur_core::reservation::Reservation;
 use spur_core::resource::ResourceAllocations;
 use spur_core::script_placement::ScriptPlacement;
-use spur_core::topology::{wants_locality, NamedTopology, TopologySet, TopologyTree};
+use spur_core::topology::{
+    wants_locality, BlockTopology, NamedTopology, TopologySet, TopologyTree,
+};
 
 use crate::partition_cap::PartitionNodeUsage;
 
@@ -45,6 +47,9 @@ pub enum PartitionTopology<'a> {
 pub enum TopologyShape<'a> {
     /// Placement must stay under one switch of this tree.
     Enforced(&'a TopologyTree),
+    /// Placement must stay inside one block (or aggregated level) of these
+    /// blocks, and never uses nodes outside every block.
+    EnforcedBlocks(&'a BlockTopology),
     /// Placement prefers nodes close together in this tree.
     Hint(&'a TopologyTree),
     /// Topology does not change where the job goes.
@@ -55,6 +60,7 @@ impl<'a> TopologyShape<'a> {
     pub fn tree(self) -> Option<&'a TopologyTree> {
         match self {
             Self::Enforced(tree) | Self::Hint(tree) => Some(tree),
+            Self::EnforcedBlocks(blocks) => Some(&blocks.tree),
             Self::Unshaped => None,
         }
     }
@@ -64,8 +70,11 @@ impl<'a> TopologyShape<'a> {
             (Self::Enforced(a), Self::Enforced(b)) | (Self::Hint(a), Self::Hint(b)) => {
                 std::ptr::eq(a, b)
             }
+            (Self::EnforcedBlocks(a), Self::EnforcedBlocks(b)) => std::ptr::eq(a, b),
             (Self::Unshaped, Self::Unshaped) => true,
-            (Self::Enforced(_) | Self::Hint(_) | Self::Unshaped, _) => false,
+            (Self::Enforced(_) | Self::EnforcedBlocks(_) | Self::Hint(_) | Self::Unshaped, _) => {
+                false
+            }
         }
     }
 }
@@ -125,6 +134,11 @@ impl<'a> ClusterState<'a> {
         let PartitionTopology::Known(named) = self.topology_for(partition) else {
             return None;
         };
+        // Nodes outside every block are unusable even for one node, as in
+        // Slurm; trees only constrain how several nodes combine.
+        if let Some(blocks) = crate::topology::enforced_blocks(named) {
+            return Some(TopologyShape::EnforcedBlocks(blocks));
+        }
         if job.spec.num_nodes <= 1 {
             return Some(TopologyShape::Unshaped);
         }
@@ -458,6 +472,51 @@ mod tests {
                 Some(TopologyShape::Enforced(_))
             ));
         });
+    }
+
+    #[test]
+    fn enforced_blocks_shape_single_node_jobs() {
+        let file = spur_core::topology::TopologyFile::parse_conf("BlockName=b0 Nodes=n[0-1]\n")
+            .expect("valid blocks");
+        let mut entries = file.topologies;
+        entries[0].cluster_default = false;
+        entries.push(spur_core::topology::NamedTopology {
+            name: "flat".into(),
+            cluster_default: true,
+            topology: Topology::Flat,
+            enforced: true,
+        });
+        let topologies = TopologySet::new(entries).expect("valid set");
+        let partitions = [
+            Partition {
+                name: "blocks".into(),
+                topology: Some(spur_core::topology::DEFAULT_TOPOLOGY.into()),
+                ..Default::default()
+            },
+            Partition {
+                name: "cpu".into(),
+                ..Default::default()
+            },
+        ];
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &[],
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        let single = Job::new(1, Default::default());
+        assert!(matches!(
+            state.topology_shape(&single, Some("blocks")),
+            Some(TopologyShape::EnforcedBlocks(_))
+        ));
+        let candidates: Vec<&Partition> = partitions.iter().collect();
+        assert!(state.topology_splits_partitions(&single, &candidates));
     }
 
     #[test]

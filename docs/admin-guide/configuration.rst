@@ -3718,9 +3718,9 @@ and for running a cluster as a job.
    ``file`` (absolute path, default unset) loads a Slurm ``topology.yaml`` or
    ``topology.conf`` with named topologies instead; it cannot be combined with
    ``plugin``, ``switches`` or ``block_size``, and agents never read it. Its
-   tree topologies are enforced. ``topology_param`` (list of strings, default
-   empty) accepts ``"TopoOptional"``, which enforces trees only for jobs that
-   request ``--switches``. See :doc:`topology`.
+   tree and block topologies are enforced. ``topology_param`` (list of strings,
+   default empty) accepts ``"TopoOptional"``, which enforces trees (not blocks)
+   only for jobs that request ``--switches``. See :doc:`topology`.
 
 ``[burst_buffer]``
    **Reload: Live.** Burst-buffer capacity. ``total_gb`` (integer, default ``0``)
