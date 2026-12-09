@@ -23,11 +23,16 @@ const MIB: u64 = 1024 * 1024;
 /// limit, so eviction and the pods' own OOM kill act before the slice thrashes.
 pub const WORKER_OVERHEAD_RESERVE_BYTES: u64 = 512 * MIB;
 
-/// A single-node cluster also runs the whole control plane beside the pods (measured 0.7 to
-/// 1.5 GiB with pods running).
-pub const SINGLE_NODE_OVERHEAD_RESERVE_BYTES: u64 = 1536 * MIB;
+/// What a control-plane node (etcd, the API server, the controllers) holds beside the kubelet's
+/// slice overhead: measured 0.7 GiB idle and up to 1.5 GiB with pods running on a single node.
+pub const CONTROL_PLANE_OVERHEAD_RESERVE_BYTES: u64 = 1024 * MIB;
 
-/// The pods need at least this much above the overhead reserve to be worth starting.
+/// A single-node cluster runs the whole control plane beside the pods.
+pub const SINGLE_NODE_OVERHEAD_RESERVE_BYTES: u64 =
+    WORKER_OVERHEAD_RESERVE_BYTES + CONTROL_PLANE_OVERHEAD_RESERVE_BYTES;
+
+/// The pods need at least this much above the overhead reserve to be worth starting; a
+/// control-plane-only node has no pods and keeps the same margin.
 pub const MIN_POD_HEADROOM_BYTES: u64 = 256 * MIB;
 
 /// A node's memory limit must exceed this to host a Kubernetes node and any pod.
@@ -38,6 +43,12 @@ pub fn memory_floor_bytes(single_node: bool) -> u64 {
         WORKER_OVERHEAD_RESERVE_BYTES
     };
     overhead + MIN_POD_HEADROOM_BYTES
+}
+
+/// A control-plane-only node's memory limit must exceed this to keep etcd and the API server
+/// from being OOM-killed.
+pub fn control_plane_memory_floor_bytes() -> u64 {
+    CONTROL_PLANE_OVERHEAD_RESERVE_BYTES + MIN_POD_HEADROOM_BYTES
 }
 
 pub fn kubeconfig_path(job_id: JobId) -> PathBuf {
@@ -95,17 +106,15 @@ impl K8sJobSpec {
     /// Refuses a per-node memory request whose limit cannot hold a Kubernetes node. Only a request
     /// of `--mem` per node is judged: the memory of `--mem-per-cpu` or `--mem-per-gpu` depends on
     /// the cores or GPUs each node ends up with, so it is left to the agent's own check at start.
-    /// A cluster whose nodes are all control-plane nodes runs no kubelet and has no floor.
+    /// Every multi-node job has a control-plane node, and the control-plane floor is the stricter
+    /// of the two, so it is the one that applies.
     pub fn validate_memory(
         &self,
         num_nodes: u32,
         memory_per_node_mb: Option<u64>,
         cgroup: &CgroupConfig,
     ) -> Result<(), String> {
-        let single_node = num_nodes <= 1;
-        let Some(memory_mb) =
-            memory_per_node_mb.filter(|_| single_node || self.control_plane < num_nodes)
-        else {
+        let Some(memory_mb) = memory_per_node_mb else {
             return Ok(());
         };
         let Some(limit) = cgroup
@@ -115,15 +124,17 @@ impl K8sJobSpec {
         else {
             return Ok(());
         };
-        let floor = memory_floor_bytes(single_node);
+        let (floor, role) = if num_nodes <= 1 {
+            (memory_floor_bytes(true), "a single-node Kubernetes cluster")
+        } else {
+            (
+                control_plane_memory_floor_bytes().max(memory_floor_bytes(false)),
+                "a Kubernetes control-plane node",
+            )
+        };
         if limit > floor {
             return Ok(());
         }
-        let role = if single_node {
-            "a single-node Kubernetes cluster"
-        } else {
-            "a Kubernetes worker node"
-        };
         Err(format!(
             "--mem={memory_mb}M gives each node a memory limit of {} MiB, which is too small \
              for {role}: it must be more than {} MiB; request more memory per node",
@@ -236,28 +247,37 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_needs_more_than_its_floor() {
+    fn a_multi_node_cluster_needs_more_than_the_control_plane_floor() {
         let cgroup = CgroupConfig::default();
-        let check = |mb| spec("dev", 1).validate_memory(3, Some(mb), &cgroup);
-        let err = check(700).unwrap_err();
-        assert!(err.contains("worker") && err.contains("768 MiB"), "{err}");
-        assert!(check(768).is_err());
-        assert_eq!(check(769), Ok(()));
+        for control_planes in [1, 3] {
+            let check = |mb| spec("dev", control_planes).validate_memory(3, Some(mb), &cgroup);
+            let err = check(1024).unwrap_err();
+            assert!(
+                err.contains("control-plane") && err.contains("1280 MiB"),
+                "{control_planes}: {err}"
+            );
+            assert!(check(1280).is_err(), "the floor itself is refused");
+            assert_eq!(check(1281), Ok(()), "{control_planes}");
+            assert_eq!(check(4096), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_floors_derive_from_the_overhead_constants() {
+        assert_eq!(memory_floor_bytes(false), 768 * MIB);
+        assert_eq!(memory_floor_bytes(true), 1792 * MIB);
+        assert_eq!(control_plane_memory_floor_bytes(), 1280 * MIB);
         assert_eq!(
-            check(1500),
-            Ok(()),
-            "enough for a worker, not for a single node"
+            SINGLE_NODE_OVERHEAD_RESERVE_BYTES,
+            WORKER_OVERHEAD_RESERVE_BYTES + CONTROL_PLANE_OVERHEAD_RESERVE_BYTES
         );
     }
 
     #[test]
-    fn no_explicit_memory_or_no_kubelet_has_no_floor() {
+    fn no_explicit_memory_has_no_floor() {
         let cgroup = CgroupConfig::default();
         assert_eq!(spec("dev", 1).validate_memory(1, None, &cgroup), Ok(()));
-        assert_eq!(
-            spec("dev", 3).validate_memory(3, Some(100), &cgroup),
-            Ok(())
-        );
+        assert_eq!(spec("dev", 3).validate_memory(3, None, &cgroup), Ok(()));
     }
 
     #[test]
@@ -266,16 +286,20 @@ mod tests {
             allowed_ram_percent: 150,
             ..CgroupConfig::default()
         };
+        // 1000M at 150% is 1500 MiB, above the control-plane floor.
         assert_eq!(
-            spec("dev", 1).validate_memory(3, Some(600), &generous),
+            spec("dev", 1).validate_memory(3, Some(1000), &generous),
             Ok(())
         );
+        assert!(spec("dev", 1)
+            .validate_memory(3, Some(800), &generous)
+            .is_err());
         let strict = CgroupConfig {
             allowed_ram_percent: 50,
             ..CgroupConfig::default()
         };
         assert!(spec("dev", 1)
-            .validate_memory(3, Some(1200), &strict)
+            .validate_memory(3, Some(2000), &strict)
             .is_err());
         let unconstrained = CgroupConfig {
             constrain_ram_space: false,

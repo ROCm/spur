@@ -9,7 +9,8 @@
 use anyhow::Context;
 use spur_core::config::{CgroupConfig, CgroupLimits};
 use spur_core::k8s_job::{
-    memory_floor_bytes, SINGLE_NODE_OVERHEAD_RESERVE_BYTES, WORKER_OVERHEAD_RESERVE_BYTES,
+    control_plane_memory_floor_bytes, memory_floor_bytes, SINGLE_NODE_OVERHEAD_RESERVE_BYTES,
+    WORKER_OVERHEAD_RESERVE_BYTES,
 };
 
 use crate::cluster::{ClusterRole, SPURD_UNIT_MARKER};
@@ -189,6 +190,7 @@ pub fn kubelet_extra_args(
     host: &HostFacts,
 ) -> Result<Vec<String>, AllocationTooSmall> {
     if role == ClusterRole::Controller {
+        check_floor(role, budget, host)?;
         return Ok(Vec::new());
     }
     let mut args = vec![
@@ -199,6 +201,31 @@ pub fn kubelet_extra_args(
     let reserved = system_reserved(role, budget, host)?;
     args.push(format!("--system-reserved={}", reserved.join(",")));
     Ok(args)
+}
+
+fn memory_floor(role: ClusterRole) -> u64 {
+    match role {
+        ClusterRole::Single => memory_floor_bytes(true),
+        ClusterRole::Worker => memory_floor_bytes(false),
+        ClusterRole::Controller => control_plane_memory_floor_bytes(),
+    }
+}
+
+/// The memory the node can give the slice, which must exceed the role's floor.
+fn check_floor(
+    role: ClusterRole,
+    budget: &ClusterBudget,
+    host: &HostFacts,
+) -> Result<i128, AllocationTooSmall> {
+    let allocated = i128::from(budget.memory_max_bytes).min(i128::from(host.mem_total_bytes));
+    let minimum = i128::from(memory_floor(role));
+    if allocated <= minimum {
+        return Err(AllocationTooSmall {
+            allocated_bytes: u64::try_from(allocated).unwrap_or(0),
+            minimum_bytes: u64::try_from(minimum).unwrap_or(u64::MAX),
+        });
+    }
+    Ok(allocated)
 }
 
 /// The kubelet sets the pods' cgroup limit to `capacity - system-reserved - kube-reserved` and
@@ -218,15 +245,8 @@ fn system_reserved(
         }
     }
     let host_mem = i128::from(host.mem_total_bytes);
-    let allocated = i128::from(budget.memory_max_bytes).min(host_mem);
+    let allocated = check_floor(role, budget, host)?;
     let overhead = overhead_reserve(role);
-    let minimum = i128::from(memory_floor_bytes(role == ClusterRole::Single));
-    if allocated <= minimum {
-        return Err(AllocationTooSmall {
-            allocated_bytes: u64::try_from(allocated).unwrap_or(0),
-            minimum_bytes: u64::try_from(minimum).unwrap_or(u64::MAX),
-        });
-    }
     let memory = u128::try_from(host_mem - allocated + overhead).unwrap_or(0);
     // Rounded up: the pods' cap must never exceed `allocated - overhead`.
     reserved.push(format!("memory={}Ki", memory.div_ceil(1024)));
@@ -716,6 +736,40 @@ mod tests {
             &host(4),
         );
         assert!(worker.is_ok());
+    }
+
+    #[test]
+    fn a_controller_below_the_control_plane_floor_is_refused() {
+        let at = |mib: u64| {
+            kubelet_extra_args(
+                ClusterRole::Controller,
+                7,
+                &budget(None, None, mib * 1024 * 1024),
+                &host(4),
+            )
+        };
+        let err = at(1024).unwrap_err();
+        assert_eq!(
+            err,
+            AllocationTooSmall {
+                allocated_bytes: 1024 * 1024 * 1024,
+                minimum_bytes: 1280 * 1024 * 1024,
+            }
+        );
+        assert!(err.to_string().contains("1280 MiB"), "{err}");
+        assert!(at(1280).is_err(), "the floor itself is refused");
+        assert!(at(1281).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_worker_and_a_single_node_keep_their_floors() {
+        let at = |role, mib: u64| {
+            kubelet_extra_args(role, 7, &budget(None, None, mib * 1024 * 1024), &host(4))
+        };
+        assert!(at(ClusterRole::Worker, 768).is_err());
+        assert!(at(ClusterRole::Worker, 769).is_ok());
+        assert!(at(ClusterRole::Single, 1792).is_err());
+        assert!(at(ClusterRole::Single, 1793).is_ok());
     }
 
     #[test]

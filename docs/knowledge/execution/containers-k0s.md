@@ -493,13 +493,24 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   control plane shares the slice) and `Allocatable` is that minus the 100Mi eviction margin. The
   pods' cap must sit below the slice's `MemoryMax`: otherwise the kubelet's eviction never fires and
   the kernel thrashes inside the slice before the pods' own OOM kill acts. An allocation not above
-  the overhead plus 256Mi is refused as a `JobRefused` (non-retryable). The overhead constants and
-  `memory_floor_bytes` live in `spur_core::k8s_job`, shared with submit: `K8sJobSpec::validate_memory`
-  (run from `k8s_submit_ruling`) refuses a `--mem` whose cluster limit is not above the floor, for
-  one node (single role) or when a worker exists; `--mem-per-cpu`/`--mem-per-gpu` and exclusive jobs
-  with no request are admitted at submit and left to the agent's check, which stays the backstop. `--reserved-cpus` is
-  refused by the kubelet next to k0s's reserved-cgroup settings. A controller gets only `Slice=`.
-- Adoption reads `Slice=` and the quoted arguments back from the unit (`parse_unit`), so a
+  the overhead plus 256Mi is refused (`AllocationRefused`, answered `FailedPrecondition` with the
+  `spur_proto::REFUSAL_ALLOCATION_TOO_SMALL` trailer; a refused start of another kind has none).
+  The controller fails the job at once on that trailer (`StartTracker::absorb_outcomes`, through
+  `propose_cluster_job_failure`); every other failed start is retried until the provisioning
+  timeout, and an older controller or agent, with no trailer, does the same. The overhead constants,
+  `memory_floor_bytes` and `control_plane_memory_floor_bytes` live in `spur_core::k8s_job`, shared
+  with submit: a control-plane-only node (role controller, no kubelet, no `--system-reserved`) has
+  the floor `CONTROL_PLANE_OVERHEAD_RESERVE_BYTES` plus the same 256Mi margin, checked by the
+  agent (`check_floor`) like the others. `K8sJobSpec::validate_memory` (run from
+  `k8s_submit_ruling`) refuses a `--mem` whose cluster limit is not above the floor: the
+  single-node floor for one node, else the control-plane floor, the stricter of the two since every
+  multi-node job has a control-plane node. `--mem-per-cpu`/`--mem-per-gpu` and exclusive jobs
+  with no request are admitted at submit and left to the agent's check, which stays the backstop.
+  `--reserved-cpus` is refused by the kubelet next to k0s's reserved-cgroup settings. A controller
+  gets only `Slice=`.
+- The unit records the slice's limits in a `# spurd-slice-limits:` comment in `[Unit]`
+  (`render_limits_record`, `Confinement::limits`), because its kubelet arguments were sized for
+  them. Adoption reads it back with `Slice=` and the quoted arguments (`parse_unit`), so a
   re-render is identical. A start for a role already tracked, or whose spurd unit is running but
   not yet adopted, keeps that component's slice and arguments (`confinement_for`): a job's budget
   is fixed, and if it changed, k0s is not restarted and the slice is not rewritten. If the tracked

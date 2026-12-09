@@ -702,14 +702,19 @@ limit and together can use up to twice the job's memory on a node. A single
 shared limit is planned.
 
 The controller refuses a cluster job at submit when its ``--mem`` request gives
-a node a limit that is not above the same minimum (1792 MiB for a one-node
-cluster, 768 MiB where a worker runs), using its own ``[cgroup]`` settings to
-turn the request into a limit. Jobs without ``--mem``, or with ``--mem-per-cpu``
-or ``--mem-per-gpu``, are admitted and checked by the agent at start. A node
-that only runs the control plane (in a cluster of more than one node) has no
-minimum, so a small ``--mem`` can leave too little for the control plane, and
-the job then fails at the provisioning timeout. Request at least 2 GiB per
-node.
+a node a limit that is not above the minimum: 1792 MiB for a one-node cluster,
+and 1280 MiB for a cluster of more than one node, where every job has a
+control-plane node (1024 MiB held back for etcd and the API server, plus the
+same 256 MiB margin). A worker alone needs more than 768 MiB, which the agent
+checks at start; at submit the stricter control-plane minimum applies. The
+controller uses its own ``[cgroup]`` settings to turn the request into a limit.
+Jobs without ``--mem``, or with ``--mem-per-cpu`` or ``--mem-per-gpu``, are
+admitted and checked by the agent at start, which applies the minimum of the
+node's own role, control-plane-only nodes included. A node whose allocation is
+too small refuses to start, and the controller then fails the job at once with
+the agent's reason (the node and the minimum) instead of retrying until the
+provisioning timeout; a controller or agent from before this change retries
+until the timeout. Other start failures are still retried.
 
 A cluster started before an upgrade to the version with these limits has no
 slice and is not limited. It stays that way until its job ends; cancel the job
