@@ -128,6 +128,35 @@ do not change it.
 file fails the reconfigure and the running topology stays in place. The
 controller logs the loaded revision and any warnings.
 
+Placement in a tree topology
+----------------------------
+
+A topology loaded from ``[topology] file`` is enforced the way Slurm's
+topology/tree plugin enforces it. A job that needs several nodes is placed
+under a single switch: the lowest switch that can hold it, choosing the one
+with the fewest eligible nodes when several fit, and preferring the switch
+whose nodes are free soonest so topology never delays a job that could start
+earlier elsewhere in the tree. Within that switch the job uses as few leaf
+switches as it can.
+
+A job never spans leaf switches that have no common parent. If no switch can
+hold it, the job waits for one to free up, with reason ``Resources`` and a
+description naming the topology. Single-node jobs and nodes outside the
+topology are unaffected; a multi-node job only uses nodes the topology lists.
+Nodes named with an additive ``--nodelist`` must all sit under the chosen
+switch. The job's ``--topology`` option has no effect in such a partition,
+since placement always follows the topology.
+
+``topology_param = ["TopoOptional"]`` in ``[topology]`` matches Slurm's
+``TopologyParam=TopoOptional``: jobs are held to the tree only when they
+request a switch count with ``--switches``; other jobs are placed without it.
+
+.. code-block:: toml
+
+   [topology]
+   file = "/etc/spur/topology.yaml"
+   topology_param = ["TopoOptional"]
+
 Inspecting topologies
 ---------------------
 
@@ -186,3 +215,4 @@ Without ``[topology] file``, the ``plugin``, ``switches`` and ``block_size``
 keys described in :doc:`configuration` build a single topology named
 ``default``. Its locality is only a hint that jobs opt into with
 ``--topology tree|block``, exactly as before.
+Topologies from the legacy keys are never enforced.

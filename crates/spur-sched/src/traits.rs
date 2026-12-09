@@ -57,9 +57,11 @@ impl<'a> ClusterState<'a> {
         self.topologies.for_partition(partition).topology.locality()
     }
 
-    /// Distinct node localities `job` may be placed under: one per candidate
-    /// partition, or the cluster default when no partition matches.
-    pub fn localities_for_job(&self, job: &Job) -> Vec<&'a TopologyTree> {
+    /// Distinct node localities placement of `job` consults: the topology of
+    /// each candidate partition (or the cluster default when none matches) that
+    /// is enforced or whose locality the job asks for.
+    pub fn placement_localities(&self, job: &Job) -> Vec<&'a TopologyTree> {
+        let wants = spur_core::topology::wants_locality(job.spec.topology.as_deref());
         let candidates = crate::partition_cap::candidate_partitions(job, self.partitions);
         let names: Vec<Option<&str>> = if candidates.is_empty() {
             vec![None]
@@ -68,7 +70,11 @@ impl<'a> ClusterState<'a> {
         };
         let mut localities: Vec<&'a TopologyTree> = Vec::new();
         for name in names {
-            if let Some(tree) = self.locality_for(name) {
+            let named = self.topologies.for_partition(name);
+            if !(wants || named.enforced) {
+                continue;
+            }
+            if let Some(tree) = named.topology.locality() {
                 if !localities.iter().any(|seen| std::ptr::eq(*seen, tree)) {
                     localities.push(tree);
                 }

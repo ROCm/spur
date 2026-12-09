@@ -75,6 +75,9 @@ pub struct TopologySet {
     default: usize,
     /// Partition name -> index of the topology it selects.
     by_partition: HashMap<String, usize>,
+    /// Slurm `TopologyParam=TopoOptional`: only jobs that request a switch
+    /// count are held to an enforced tree.
+    topo_optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -99,6 +102,7 @@ impl TopologySet {
             entries,
             default,
             by_partition: HashMap::new(),
+            topo_optional: false,
         })
     }
 
@@ -112,6 +116,7 @@ impl TopologySet {
             }],
             default: 0,
             by_partition: HashMap::new(),
+            topo_optional: false,
         }
     }
 
@@ -121,6 +126,15 @@ impl TopologySet {
 
     pub fn cluster_default(&self) -> &NamedTopology {
         &self.entries[self.default]
+    }
+
+    pub fn with_topo_optional(mut self, topo_optional: bool) -> Self {
+        self.topo_optional = topo_optional;
+        self
+    }
+
+    pub fn topo_optional(&self) -> bool {
+        self.topo_optional
     }
 
     pub fn get(&self, name: &str) -> Option<&NamedTopology> {
