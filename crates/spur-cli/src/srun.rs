@@ -150,6 +150,10 @@ pub struct SrunArgs {
     #[arg(long)]
     pub exclusive: bool,
 
+    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
+    #[arg(long)]
+    pub switches: Option<String>,
+
     /// MPI type (none, pmix). Inside an allocation, omit to inherit the job setting.
     #[arg(long)]
     pub mpi: Option<String>,
@@ -472,6 +476,12 @@ const MEM_ENV_CONFLICT: &str =
 /// allocation's output vars), a few read genuine `SRUN_*`, and each also
 /// accepts its `SPUR_*` native twin. CLI always overrides env.
 fn resolve_srun_env(matches: &ArgMatches, args: &mut SrunArgs) -> Result<()> {
+    crate::switches::apply_env(
+        matches,
+        &mut args.switches,
+        &["SPUR_REQ_SWITCH", "SLURM_REQ_SWITCH"],
+        &["SPUR_WAIT4SWITCH", "SLURM_WAIT4SWITCH"],
+    );
     apply_str(
         matches,
         "job_name",
@@ -844,7 +854,11 @@ fn build_srun_job_spec(
         (build_command_script(&args.command)?, Some(args))
     };
 
+    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
+
     Ok(JobSpec {
+        req_switch,
+        wait4switch,
         name: args
             .job_name
             .clone()
@@ -4200,6 +4214,28 @@ mod tests {
         let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
         resolve_srun_env(&matches, &mut args).expect("resolve failed");
         args
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn switches_take_each_field_from_the_command_line_then_env() {
+        let env = EnvGuard::new();
+        let switches = |cli: &[&str]| resolve_from(cli).switches;
+        env.set("SLURM_WAIT4SWITCH", "1:00");
+        assert_eq!(switches(&["srun", "true"]), None, "a wait needs a count");
+        assert_eq!(
+            switches(&["srun", "--switches=2", "true"]).as_deref(),
+            Some("2@1:00")
+        );
+        assert_eq!(
+            switches(&["srun", "--switches=2@5:00", "true"]).as_deref(),
+            Some("2@5:00")
+        );
+        env.set("SLURM_REQ_SWITCH", "3");
+        assert_eq!(switches(&["srun", "true"]).as_deref(), Some("3@1:00"));
+        env.set("SPUR_REQ_SWITCH", "4");
+        env.set("SPUR_WAIT4SWITCH", "2:00");
+        assert_eq!(switches(&["srun", "true"]).as_deref(), Some("4@2:00"));
     }
 
     #[test]

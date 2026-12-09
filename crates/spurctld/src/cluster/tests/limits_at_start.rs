@@ -828,3 +828,54 @@ async fn reclaim_frees_a_node_for_a_borrower_within_its_account_cap_after_this_p
     assert!(cm.nodes_on_dispatch_cooldown().contains("n2"));
     settle(&cm, run, JobState::Pending);
 }
+
+/// Leaves `{n1, n2}` and `{n3}` under a spine; only a topology file enforces one.
+fn two_leaf_tree(dir: &TempDir, config: &mut SlurmConfig) {
+    let tree = dir.path().join("topology.yaml");
+    std::fs::write(
+        &tree,
+        "- topology: ib\n  tree:\n    switches:\n      - switch: spine\n        children: leaf[0-1]\n      - switch: leaf0\n        nodes: n[1-2]\n      - switch: leaf1\n        nodes: n3\n",
+    )
+    .unwrap();
+    config.topology = Some(spur_core::topology::TopologyConfig {
+        file: Some(tree),
+        ..Default::default()
+    });
+}
+
+/// n1 and n3 are free now, so the job only waits to land on one leaf; it has no
+/// claim to the preemptable run on n2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voluntary_switch_wait_does_not_reclaim() {
+    let dir = TempDir::new().unwrap();
+    let mut config = test_config();
+    config.scheduler.idle_fill_enabled = true;
+    config.scheduler.idle_fill_exempt_secs = 0;
+    two_leaf_tree(&dir, &mut config);
+    let cm = test_cluster_with_config(&dir, config).await;
+    for n in ["n1", "n2", "n3"] {
+        register_node(&cm, n, 8, 128000);
+    }
+    cm.qos_cache().insert(Qos {
+        name: "burst".into(),
+        priority: 1,
+        idle_fill_preemptable: true,
+        ..Default::default()
+    });
+    let run = run_burst_job(&cm, "n2");
+    let mut spec = basic_spec("one-leaf");
+    spec.num_nodes = 2;
+    spec.num_tasks = 2;
+    spec.exclusive = true;
+    spec.switches = Some(spur_core::job::SwitchRequest {
+        count: 1,
+        max_wait_secs: Some(600),
+    });
+    submit_and_wait(&cm, spec);
+
+    let mut pass = one_pass(&cm);
+    assert!(pass.started().is_empty());
+    let decision = pass.after_placement(&cm).await;
+    assert!(matches!(decision, DispatchDecision::Dispatch { .. }));
+    assert_eq!(cm.get_job(run).unwrap().state, JobState::Running);
+}

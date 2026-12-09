@@ -269,9 +269,10 @@ Supported field names: ``Account``, ``ArrayJobID``, ``Command``, ``Comment``,
 ``EndTime``, ``GRES``, ``JobID``, ``K8sApi``, ``K8sCluster``,
 ``K8sControlPlane``, ``K8sPhase``, ``Name``, ``NodeList``, ``NumCPUs``,
 ``NumNodes``, ``Partition``, ``Priority``, ``PriorityLong``, ``QOS``,
-``Reason``, ``ReasonList``, ``Reservation``, ``SchedNodes``, ``StartTime``,
+``Reason``, ``ReasonList``, ``ReqSwitch``, ``Reservation``, ``SchedNodes``,
+``StartTime``,
 ``State``, ``StateCompact``, ``SubmitTime``, ``TimeLeft``, ``TimeLimit``,
-``TimeUsed``, ``UserName``, ``WorkDir``.
+``TimeUsed``, ``UserName``, ``Wait4Switch``, ``WorkDir``.
 
 Slurm exposes many more ``-O`` fields that Spur has no backing data for
 (``Licenses``, ``Dependency``, ``Nice``, ``Reboot``, most of the ``tres-*``

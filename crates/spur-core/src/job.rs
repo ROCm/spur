@@ -663,6 +663,58 @@ pub fn partition_tres_limit_desc(
     Some(desc)
 }
 
+/// Slurm `--switches=count[@time]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchRequest {
+    /// Most leaf switches the allocation may span.
+    pub count: u32,
+    /// Seconds to wait for such an allocation before taking any. Resolved
+    /// against `max_switch_wait_secs` at submit, so it is set on stored jobs.
+    #[serde(default)]
+    pub max_wait_secs: Option<u32>,
+}
+
+impl SwitchRequest {
+    /// Parse `count[@time]`, with `time` in any Slurm time format.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let (count, wait) = match value.split_once('@') {
+            Some((count, wait)) => (count, Some(wait)),
+            None => (value, None),
+        };
+        let count = count
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&count| count > 0)
+            .ok_or_else(|| format!("invalid switch count in '{value}'"))?;
+        let max_wait_secs = wait
+            .map(|wait| {
+                crate::config::parse_time_seconds(wait)
+                    .and_then(|secs| u32::try_from(secs).ok())
+                    .ok_or_else(|| format!("invalid switch wait time in '{value}'"))
+            })
+            .transpose()?;
+        Ok(Self {
+            count,
+            max_wait_secs,
+        })
+    }
+
+    /// Cap the wait at `max_secs`, Slurm's `max_switch_wait`; an unset wait
+    /// takes the cap.
+    pub fn capped(self, max_secs: u32) -> Self {
+        Self {
+            max_wait_secs: Some(self.max_wait_secs.map_or(max_secs, |w| w.min(max_secs))),
+            ..self
+        }
+    }
+
+    /// When a wait that began at `since` ends.
+    pub fn wait_ends(&self, since: DateTime<Utc>) -> DateTime<Utc> {
+        since + chrono::Duration::seconds(i64::from(self.max_wait_secs.unwrap_or(0)))
+    }
+}
+
 /// Job specification submitted by the user.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSpec {
@@ -792,6 +844,10 @@ pub struct JobSpec {
     /// Topology-aware scheduling: "tree" (minimize switch hops) or
     /// "block" (prefer one block). None = default (no topology preference).
     pub topology: Option<String>,
+    /// `--switches=count[@time]`: the most leaf switches an enforced tree
+    /// placement may use while the job waits for one.
+    #[serde(default)]
+    pub switches: Option<SwitchRequest>,
 
     // Kubernetes pod options
     /// Enable host networking for the pod (for RDMA/NCCL).
@@ -905,6 +961,7 @@ impl Default for JobSpec {
             deadline: None,
             spread_job: false,
             topology: None,
+            switches: None,
             host_network: false,
             privileged: false,
             host_ipc: false,
@@ -1301,6 +1358,10 @@ pub struct Job {
     /// replicating a per-cycle timestamp would be a Raft write storm.
     #[serde(skip)]
     pub last_sched_eval: Option<DateTime<Utc>>,
+    /// When this pending period's `--switches` wait began. In memory only,
+    /// like `last_sched_eval`; a leader that never stamped it restarts the wait.
+    #[serde(skip)]
+    pub switch_wait_since: Option<DateTime<Utc>>,
 }
 
 /// Why a job's client may not end its run.
@@ -1381,6 +1442,7 @@ impl Job {
             original_request: None,
             preferred_nodes: HashSet::new(),
             last_sched_eval: None,
+            switch_wait_since: None,
         }
     }
 
@@ -2154,6 +2216,44 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_requests_parse_cap_and_expire() {
+        assert_eq!(
+            SwitchRequest::parse("2@5:00"),
+            Ok(SwitchRequest {
+                count: 2,
+                max_wait_secs: Some(300),
+            })
+        );
+        let bare = SwitchRequest::parse("1").unwrap();
+        assert_eq!(bare.max_wait_secs, None);
+        for bad in ["0", "", "x@1", "1@later"] {
+            assert!(SwitchRequest::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(bare.capped(300).max_wait_secs, Some(300));
+        assert_eq!(
+            SwitchRequest::parse("1@1:00:00")
+                .unwrap()
+                .capped(300)
+                .max_wait_secs,
+            Some(300)
+        );
+        assert_eq!(
+            SwitchRequest::parse("1@60").unwrap().max_wait_secs,
+            Some(3600),
+            "a bare number is minutes, as in Slurm"
+        );
+        let since = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let waiting = SwitchRequest::parse("1@2").unwrap();
+        assert_eq!(
+            waiting.wait_ends(since),
+            since + chrono::Duration::seconds(120)
+        );
+        let spec: JobSpec =
+            serde_json::from_str(&serde_json::to_string(&JobSpec::default()).unwrap()).unwrap();
+        assert_eq!(spec.switches, None);
+    }
 
     #[test]
     fn job_spec_without_k8s_field_deserializes() {
