@@ -60,6 +60,7 @@ pub fn place_in_blocks<'a, T>(
     candidates: Vec<(T, DateTime<Utc>)>,
     needed_nodes: usize,
     blocks: &BlockTopology,
+    segments: Option<SegmentPlan>,
     required: impl Fn(&T) -> bool,
     name_of: impl Fn(&T) -> &'a str,
 ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
@@ -88,6 +89,13 @@ pub fn place_in_blocks<'a, T>(
     if required_ids.iter().any(|&i| bblock_of[i].is_none()) || required_ids.len() > needed_nodes {
         return Err(TopologyUnplaced);
     }
+    let segments = segments.filter(|plan| plan.size > 0 && plan.size < needed_nodes);
+    if let Some(plan) = segments {
+        // Slurm does not support a partial node list beside segments.
+        if !needed_nodes.is_multiple_of(plan.size) || !required_ids.is_empty() {
+            return Err(TopologyUnplaced);
+        }
+    }
     let levels = BlockLevels::new(&blocks.block_sizes, blocks.order.len(), needed_nodes);
     let required_ready = required_ids.iter().map(|&i| candidates[i].1).max();
     let mut times: Vec<DateTime<Utc>> = bblock_of
@@ -108,12 +116,20 @@ pub fn place_in_blocks<'a, T>(
                 available[block].push(i);
             }
         }
-        let Some(group) = levels.best_group(&available, &required_ids, &bblock_of, needed_nodes)
-        else {
-            continue;
+        let picked = match segments {
+            Some(plan) => match place_segments(plan, blocks, &levels, available, needed_nodes) {
+                Some(picked) => picked,
+                None => continue,
+            },
+            None => {
+                let Some(group) =
+                    levels.best_group(&available, &required_ids, &bblock_of, needed_nodes)
+                else {
+                    continue;
+                };
+                levels.pick_in_group(group, &available, &required_ids, &bblock_of, needed_nodes)
+            }
         };
-        let picked =
-            levels.pick_in_group(group, &available, &required_ids, &bblock_of, needed_nodes);
         let picked: BTreeSet<usize> = picked.into_iter().collect();
         let (mut first, mut rest): (Vec<_>, Vec<_>) = candidates
             .into_iter()
@@ -124,6 +140,55 @@ pub fn place_in_blocks<'a, T>(
         return Ok(first.into_iter().map(|(_, candidate)| candidate).collect());
     }
     Err(TopologyUnplaced)
+}
+
+/// How a job splits into segments of a block topology (Slurm `--segment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentPlan {
+    pub size: usize,
+    /// Segments never share a base block (`--spread-segments`).
+    pub spread: bool,
+    /// Every segment inside one block that can hold the whole job
+    /// (`--consolidate-segments`).
+    pub consolidate: bool,
+}
+
+/// Place `needed / plan.size` segments, each like a job of `plan.size` nodes
+/// in its own block, from the nodes `available` per base block.
+fn place_segments(
+    plan: SegmentPlan,
+    blocks: &BlockTopology,
+    whole: &BlockLevels,
+    mut available: Vec<Vec<usize>>,
+    needed: usize,
+) -> Option<Vec<usize>> {
+    let none = BTreeSet::new();
+    let unblocked: Vec<Option<usize>> = Vec::new();
+    if plan.consolidate {
+        let group = whole.best_group(&available, &none, &unblocked, needed)?;
+        let keep = group..(group + whole.group).min(available.len());
+        for (b, nodes) in available.iter_mut().enumerate() {
+            if !keep.contains(&b) {
+                nodes.clear();
+            }
+        }
+    }
+    let levels = BlockLevels::new(&blocks.block_sizes, blocks.order.len(), plan.size);
+    let mut picked = Vec::with_capacity(needed);
+    for _ in 0..needed / plan.size {
+        let group = levels.best_group(&available, &none, &unblocked, plan.size)?;
+        let segment = levels.pick_in_group(group, &available, &none, &unblocked, plan.size);
+        for nodes in &mut available {
+            let used = nodes.iter().any(|i| segment.contains(i));
+            if plan.spread && used {
+                nodes.clear();
+            } else {
+                nodes.retain(|i| !segment.contains(i));
+            }
+        }
+        picked.extend(segment);
+    }
+    Some(picked)
 }
 
 /// The block level a job of a given size uses, in base blocks per block.
@@ -827,14 +892,94 @@ mod tests {
             .iter()
             .map(|&(name, minutes)| (name, at(minutes)))
             .collect();
-        place_in_blocks(candidates, needed, blocks, |n| required.contains(n), |n| *n).map(
-            |placed| {
-                placed
-                    .into_iter()
-                    .map(|(name, start)| (name, (start - at(0)).num_minutes()))
-                    .collect()
-            },
+        place_in_blocks(
+            candidates,
+            needed,
+            blocks,
+            None,
+            |n| required.contains(n),
+            |n| *n,
         )
+        .map(|placed| {
+            placed
+                .into_iter()
+                .map(|(name, start)| (name, (start - at(0)).num_minutes()))
+                .collect()
+        })
+    }
+
+    fn segment_place(
+        busy: &[&str],
+        needed: usize,
+        sizes: &str,
+        plan: SegmentPlan,
+    ) -> Result<Vec<&'static str>, TopologyUnplaced> {
+        let candidates = free_except(busy)
+            .into_iter()
+            .map(|(name, minutes)| (name, at(minutes)))
+            .collect();
+        place_in_blocks(
+            candidates,
+            needed,
+            &four_blocks(sizes),
+            Some(plan),
+            |_| false,
+            |n| *n,
+        )
+        .map(|placed| {
+            let mut names: Vec<_> = placed.into_iter().map(|(name, _)| name).collect();
+            names.sort();
+            names
+        })
+    }
+
+    fn plan(size: usize, spread: bool, consolidate: bool) -> SegmentPlan {
+        SegmentPlan {
+            size,
+            spread,
+            consolidate,
+        }
+    }
+
+    fn blocks_used(names: &[&str]) -> BTreeSet<usize> {
+        names
+            .iter()
+            .map(|n| (n[1..].parse::<usize>().unwrap() - 1) / 4)
+            .collect()
+    }
+
+    #[test]
+    fn segments_each_fill_their_own_block() {
+        let placed = segment_place(&["n1"], 8, "4,8,16", plan(4, false, false)).unwrap();
+        assert_eq!(placed.len(), 8);
+        assert_eq!(blocks_used(&placed), BTreeSet::from([1, 2]), "{placed:?}");
+        assert_eq!(
+            segment_place(&[], 6, "4,8,16", plan(4, false, false)),
+            Err(TopologyUnplaced),
+            "6 nodes do not split into segments of 4"
+        );
+        let whole = segment_place(&[], 4, "4,8,16", plan(8, false, false)).unwrap();
+        assert_eq!(
+            blocks_used(&whole),
+            BTreeSet::from([0]),
+            "a segment as big as the job is ignored"
+        );
+    }
+
+    #[test]
+    fn spread_segments_never_share_a_base_block() {
+        let packed = segment_place(&[], 4, "4", plan(2, false, false)).unwrap();
+        assert_eq!(blocks_used(&packed).len(), 1);
+        let spread = segment_place(&[], 4, "4", plan(2, true, false)).unwrap();
+        assert_eq!(blocks_used(&spread).len(), 2, "{spread:?}");
+    }
+
+    #[test]
+    fn consolidated_segments_stay_in_one_block_that_holds_the_job() {
+        let loose = segment_place(&["n5"], 8, "4,8,16", plan(4, false, false)).unwrap();
+        assert_eq!(blocks_used(&loose), BTreeSet::from([0, 2]));
+        let together = segment_place(&["n5"], 8, "4,8,16", plan(4, false, true)).unwrap();
+        assert_eq!(blocks_used(&together), BTreeSet::from([2, 3]));
     }
 
     #[test]
