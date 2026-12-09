@@ -110,10 +110,11 @@ fn response_is_decode_failure(headers: &http::HeaderMap) -> bool {
     // Match only the diagnostic codec's request-decode failure: it carries this
     // marker and writes the codec log line this warning points at. A follower's
     // "decode forwarded response: …" (a response-decode error on the forwarding
-    // path) does not, so it must not trigger the warning.
+    // path) does not, so it must not trigger the warning. The header is
+    // percent-encoded on the wire, so the marker's spaces arrive as `%20`.
     let from_codec = headers
         .get("grpc-message")
-        .and_then(|v| v.to_str().ok())
+        .map(|v| percent_encoding::percent_decode(v.as_bytes()).decode_utf8_lossy())
         .is_some_and(|message| message.contains(spur_proto::codec::DECODE_FAILURE_MARKER));
     internal && from_codec
 }
@@ -169,15 +170,13 @@ mod tests {
 
     #[test]
     fn a_decode_failure_response_is_recognised() {
-        let mut decode_fault = http::HeaderMap::new();
-        decode_fault.insert("grpc-status", "13".parse().unwrap());
-        decode_fault.insert(
-            "grpc-message",
-            "SubmitJobRequest failed to decode (120 bytes): ...; candidate non-UTF-8 byte at offset 40"
-                .parse()
-                .unwrap(),
-        );
-        assert!(response_is_decode_failure(&decode_fault));
+        // Built the way tonic answers a request that fails to decode, so the
+        // message is percent-encoded exactly as it is on the wire.
+        let decode_fault = tonic::Status::internal(
+            "SubmitJobRequest failed to decode (120 bytes): ...; candidate non-UTF-8 byte at offset 40",
+        )
+        .into_http::<()>();
+        assert!(response_is_decode_failure(decode_fault.headers()));
 
         let mut ok = http::HeaderMap::new();
         ok.insert("grpc-status", "0".parse().unwrap());

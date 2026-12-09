@@ -3694,6 +3694,7 @@ dependencies = [
  "nix",
  "openraft",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "prost",
  "prost-types",
  "serde",
