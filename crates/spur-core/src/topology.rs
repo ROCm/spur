@@ -410,9 +410,49 @@ pub struct TopologyConfig {
     pub switches: Vec<SwitchConfig>,
     /// Block size (for block mode): how many nodes per block/rack.
     pub block_size: Option<usize>,
+    /// Slurm topology.yaml or topology.conf. Its topologies replace the
+    /// legacy `plugin`, `switches` and `block_size`, which must stay unset.
+    #[serde(default)]
+    pub file: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    pub loaded_file: Option<std::sync::Arc<TopologyFile>>,
 }
 
 impl TopologyConfig {
+    /// `file` replaces the legacy keys; setting both would leave it unclear
+    /// which topology placement follows.
+    pub fn check_file_settings(&self) -> Result<(), crate::config::ConfigError> {
+        let Some(path) = &self.file else {
+            return Ok(());
+        };
+        let invalid = |value: &str| {
+            Err(crate::config::ConfigError::InvalidValue {
+                field: "topology.file".into(),
+                value: value.into(),
+            })
+        };
+        if !path.is_absolute() {
+            return invalid("requires an absolute file path");
+        }
+        if self.plugin != "none" || !self.switches.is_empty() || self.block_size.is_some() {
+            return invalid(
+                "cannot be combined with topology.plugin, topology.switches or topology.block_size",
+            );
+        }
+        Ok(())
+    }
+
+    /// Parse `file`, if set. Controller only: agents never read the topology.
+    pub fn load_file(&mut self) -> Result<(), String> {
+        self.loaded_file = self
+            .file
+            .as_deref()
+            .map(|path| TopologyFile::read(path).map(std::sync::Arc::new))
+            .transpose()
+            .map_err(|e| format!("topology.file: {e}"))?;
+        Ok(())
+    }
+
     /// Reject a switch hierarchy with a cycle; it has no root, so no distance
     /// or locality is defined for it. Multiple parents and unknown children
     /// stay allowed.
@@ -478,13 +518,20 @@ impl TopologyConfig {
         ))
     }
 
-    /// The legacy section as one topology named `default`, or a flat default
-    /// when it configures no locality.
+    /// The topologies of the loaded `file`; otherwise the legacy section as
+    /// one topology named `default`, or a flat default when it configures no
+    /// locality.
     pub fn build_set(
         &self,
         nodes: &[crate::node::Node],
         view: &crate::fabric::FabricView,
     ) -> TopologySet {
+        if let Some(file) = &self.loaded_file {
+            match TopologySet::new(file.topologies.clone()) {
+                Ok(set) => return set,
+                Err(error) => tracing::error!(%error, "topology file cannot form a topology set"),
+            }
+        }
         let Some(tree) = self.build(nodes, view) else {
             return TopologySet::flat();
         };
@@ -565,6 +612,8 @@ impl Default for TopologyConfig {
             plugin: "none".into(),
             switches: Vec::new(),
             block_size: None,
+            file: None,
+            loaded_file: None,
         }
     }
 }
@@ -697,6 +746,90 @@ mod external_config_tests {
         let config: TopologyConfig =
             serde_json::from_str(r#"{"plugin":"none","switches":[],"block_size":null}"#).unwrap();
         assert!(config.external.is_none());
+        assert!(config.file.is_none());
+    }
+
+    fn file_config(path: &str) -> TopologyConfig {
+        TopologyConfig {
+            file: Some(path.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn file_replaces_legacy_keys_and_needs_an_absolute_path() {
+        assert!(file_config("/etc/spur/topology.yaml")
+            .check_file_settings()
+            .is_ok());
+        assert!(TopologyConfig::default().check_file_settings().is_ok());
+        let relative = file_config("topology.yaml").check_file_settings();
+        assert!(relative.unwrap_err().to_string().contains("absolute"));
+        for legacy in [
+            TopologyConfig {
+                plugin: "tree".into(),
+                ..file_config("/t.yaml")
+            },
+            TopologyConfig {
+                block_size: Some(4),
+                ..file_config("/t.yaml")
+            },
+            TopologyConfig {
+                switches: vec![SwitchConfig {
+                    name: "s".into(),
+                    nodes: Some("n0".into()),
+                    switches: None,
+                }],
+                ..file_config("/t.yaml")
+            },
+        ] {
+            let error = legacy.check_file_settings().unwrap_err().to_string();
+            assert!(error.contains("cannot be combined"), "{error}");
+        }
+    }
+
+    #[test]
+    fn loaded_file_drives_the_topology_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &path,
+            "- topology: a\n  flat: true\n- topology: b\n  cluster_default: true\n  block:\n    blocks:\n      - block: b1\n        nodes: n[0-1]\n",
+        )
+        .unwrap();
+        let mut config = file_config(path.to_str().unwrap());
+        config.load_file().unwrap();
+        let view = crate::fabric::FabricView {
+            notices: vec![],
+            namespace: "test".into(),
+            unresolved: vec![],
+            blocks: vec![],
+        };
+        let set = config.build_set(&[], &view);
+        let default = set.cluster_default();
+        assert_eq!(default.name, "b");
+        assert!(default.enforced);
+        assert!(matches!(default.topology, Topology::Block(_)));
+
+        std::fs::write(&path, "- topology: a\n  ring: {}\n").unwrap();
+        let error = config.load_file().unwrap_err();
+        assert!(error.starts_with("topology.file:"), "{error}");
+    }
+
+    #[test]
+    fn legacy_sections_build_unenforced_topologies() {
+        let view = crate::fabric::FabricView {
+            notices: vec![],
+            namespace: "test".into(),
+            unresolved: vec![],
+            blocks: vec![],
+        };
+        let set = TopologyConfig {
+            plugin: "block".into(),
+            block_size: Some(2),
+            ..Default::default()
+        }
+        .build_set(&[], &view);
+        assert!(!set.cluster_default().enforced);
     }
 }
 
