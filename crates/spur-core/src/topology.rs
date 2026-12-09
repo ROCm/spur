@@ -10,8 +10,8 @@ use crate::hostlist;
 mod set;
 mod slurm_file;
 pub use set::{
-    wants_locality, BlockTopology, NamedTopology, Topology, TopologySet, TopologySetError,
-    DEFAULT_TOPOLOGY,
+    wants_locality, BlockTopology, DiscoveredBlocks, NamedTopology, Topology, TopologySet,
+    TopologySetError, DEFAULT_TOPOLOGY,
 };
 pub use slurm_file::{TopologyFile, TopologyFileError, MAX_TOPOLOGY_FILE_BYTES};
 
@@ -601,7 +601,18 @@ impl TopologyConfig {
         view: &crate::fabric::FabricView,
     ) -> TopologySet {
         if let Some(file) = &self.loaded_file {
-            match TopologySet::new(file.topologies.clone()) {
+            let topologies = file
+                .topologies
+                .iter()
+                .map(|named| match &named.topology {
+                    Topology::Block(block) if block.discovered.is_some() => NamedTopology {
+                        topology: Topology::Block(block.with_fabric(view)),
+                        ..named.clone()
+                    },
+                    _ => named.clone(),
+                })
+                .collect();
+            match TopologySet::new(topologies) {
                 Ok(set) => return set.with_topo_optional(self.topo_optional()),
                 Err(error) => tracing::error!(%error, "topology file cannot form a topology set"),
             }
@@ -1066,6 +1077,57 @@ mod discovery_tests {
             .locality()
             .expect("configured block topology keeps a locality");
         assert!(locality.node_switch.is_empty());
+    }
+
+    fn discovered_config(block: &str) -> (tempfile::TempDir, TopologyConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &path,
+            format!("- topology: fabric\n  block:\n    source: discovered\n{block}"),
+        )
+        .unwrap();
+        let mut config = TopologyConfig {
+            file: Some(path),
+            ..Default::default()
+        };
+        config.load_file().unwrap();
+        (dir, config)
+    }
+
+    fn blocks_of(set: &TopologySet) -> &BlockTopology {
+        match &set.cluster_default().topology {
+            Topology::Block(block) => block,
+            other => panic!("expected a block topology, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discovered_block_entry_tracks_fabric_view() {
+        let (_dir, config) = discovered_config("");
+        let set = config.build_set(&[], &view());
+        assert!(set.cluster_default().enforced);
+        let blocks = blocks_of(&set);
+        assert_eq!(blocks.order.len(), 2);
+        assert_eq!(blocks.block_sizes, [2, 4]);
+        assert_eq!(blocks.tree.node_switch["n0"], blocks.tree.node_switch["n2"]);
+        assert_ne!(blocks.tree.node_switch["n0"], blocks.tree.node_switch["n1"]);
+
+        let mut empty = view();
+        empty.blocks.clear();
+        let set = config.build_set(&[], &empty);
+        assert!(blocks_of(&set).tree.switches.is_empty());
+        assert!(blocks_of(&set).order.is_empty());
+    }
+
+    #[test]
+    fn discovered_blocks_below_the_base_size_are_unused() {
+        let (_dir, config) = discovered_config("    block_sizes: [3]\n");
+        let set = config.build_set(&[], &view());
+        let blocks = blocks_of(&set);
+        assert_eq!(blocks.block_sizes, [3]);
+        assert!(blocks.order.is_empty());
+        assert!(blocks.tree.node_switch.is_empty());
     }
 
     #[test]

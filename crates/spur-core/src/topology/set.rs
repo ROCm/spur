@@ -37,6 +37,14 @@ pub struct BlockTopology {
     pub block_sizes: Vec<usize>,
     /// Base block names in declaration order; adjacent blocks aggregate.
     pub order: Vec<String>,
+    /// Set for a `source: discovered` entry, whose blocks are rebuilt from
+    /// the fabric view every pass. Holds its declared `block_sizes`.
+    pub discovered: Option<DiscoveredBlocks>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredBlocks {
+    pub block_sizes: Option<Vec<usize>>,
 }
 
 impl BlockTopology {
@@ -49,6 +57,52 @@ impl BlockTopology {
             tree,
             block_sizes: Vec::new(),
             order,
+            discovered: None,
+        }
+    }
+
+    /// A discovered entry before any fabric has been observed: no blocks.
+    pub fn discovered(block_sizes: Option<Vec<usize>>) -> Self {
+        Self {
+            tree: TopologyTree {
+                switches: HashMap::new(),
+                node_switch: HashMap::new(),
+            },
+            block_sizes: Vec::new(),
+            order: Vec::new(),
+            discovered: Some(DiscoveredBlocks { block_sizes }),
+        }
+    }
+
+    /// This entry with its blocks taken from `view`; declared entries are
+    /// returned unchanged. A block with fewer nodes than the base block size
+    /// is left out, so its nodes stay unused like nodes outside every block.
+    pub fn with_fabric(&self, view: &crate::fabric::FabricView) -> Self {
+        let Some(discovered) = &self.discovered else {
+            return self.clone();
+        };
+        let mut tree = TopologyTree::from_fabric(view);
+        let block_sizes = match &discovered.block_sizes {
+            Some(sizes) => {
+                let base = sizes.first().copied().unwrap_or(1);
+                tree.switches.retain(|_, sw| sw.nodes.len() >= base);
+                sizes.clone()
+            }
+            None => {
+                let smallest = tree.switches.values().map(|sw| sw.nodes.len()).min();
+                let total = tree.switches.values().map(|sw| sw.nodes.len()).sum();
+                super::slurm_file::default_block_sizes(smallest.unwrap_or(1), total)
+            }
+        };
+        let switches = &tree.switches;
+        tree.node_switch.retain(|_, sw| switches.contains_key(sw));
+        let mut order: Vec<String> = tree.switches.keys().cloned().collect();
+        order.sort();
+        Self {
+            tree,
+            block_sizes,
+            order,
+            discovered: Some(discovered.clone()),
         }
     }
 }

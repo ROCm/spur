@@ -4461,6 +4461,89 @@ mod tests {
         }
     }
 
+    #[test]
+    fn discovered_blocks_enforced() {
+        use spur_core::fabric::{
+            FabricBlock, FabricBlockKey, FabricDeviceKey, FabricMember, FabricView,
+        };
+        use spur_core::topology::{TopologyConfig, TopologyFile};
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let nodes = make_nodes(4);
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let file = TopologyFile::parse_yaml(
+            "- topology: fabric\n  block:\n    source: discovered\n    block_sizes: [2]\n",
+        )
+        .expect("valid discovered entry");
+        let config = TopologyConfig {
+            loaded_file: Some(std::sync::Arc::new(file)),
+            ..Default::default()
+        };
+        let view = FabricView {
+            notices: vec![],
+            namespace: "test".into(),
+            unresolved: vec![],
+            blocks: [("a", ["node001", "node003"]), ("b", ["node002", "node004"])]
+                .into_iter()
+                .map(|(domain, members)| FabricBlock {
+                    key: FabricBlockKey {
+                        namespace: "test".into(),
+                        physical_domain: domain.into(),
+                        fabric_domain: "1".into(),
+                    },
+                    members: members
+                        .into_iter()
+                        .map(|node| FabricMember {
+                            device: FabricDeviceKey::gpu(node, 0),
+                            endpoint: node.into(),
+                            inventory_generation: 1,
+                        })
+                        .collect(),
+                    active_endpoints: vec![],
+                    physical_capacity: None,
+                    fabric_capacity: None,
+                    issues: vec![],
+                    file_revision: None,
+                })
+                .collect(),
+        };
+        let busy_until = HashMap::new();
+        let place = |topologies: &spur_core::topology::TopologySet| {
+            let cluster = ClusterState {
+                nodes: &nodes,
+                partitions: &partitions,
+                reservations: &[],
+                topologies,
+                fabric: None,
+                busy_until: &busy_until,
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            let assignments = BackfillScheduler::new(1).schedule_jobs(
+                &[make_job(1, 2, 1)],
+                &cluster,
+                now,
+                true,
+                &mut AdmitAll,
+            );
+            assert_eq!(assignments.len(), 1);
+            let mut placed = assignments[0].nodes.clone();
+            placed.sort();
+            placed
+        };
+        assert_eq!(
+            place(&spur_core::topology::TopologySet::flat()),
+            ["node001", "node002"]
+        );
+        assert_eq!(
+            place(&config.build_set(&nodes, &view)),
+            ["node001", "node003"]
+        );
+    }
+
     fn two_block_cluster(nodes: &[Node]) -> spur_core::topology::TopologySet {
         let file = spur_core::topology::TopologyFile::parse_conf(
             "BlockName=b0 Nodes=node[001-002]\nBlockName=b1 Nodes=node[003-004]\nBlockSizes=2\n",

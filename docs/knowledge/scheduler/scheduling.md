@@ -75,6 +75,10 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   then fewest available nodes. Nodes outside every base block are never used.
   `SegmentPlan` (job `segment_size`, else the partition's `def_segment_size`) places each segment
   as its own block job; a partition with `def_segment_size` forces per-partition planning.
+- A `source: discovered` block entry parses to `BlockTopology::discovered` with no blocks;
+  `TopologyConfig::build_set` replaces it every pass with `BlockTopology::with_fabric`, which reads
+  `TopologyTree::from_fabric`. Anything that changes `from_fabric` membership (including widening
+  `fabric::takes_part`) changes which nodes enforced discovered blocks can use.
 - `--exclusive=topo` (`JobSpec::exclusive_topo`, also set at submit from a partition's
   `exclusive_topo`, and implying `exclusive`) uses only fully free base blocks
   (`BlockOptions::whole_blocks`). `reserve_plan` reserves the rest of its blocks for the pass via
