@@ -496,10 +496,12 @@ impl PlacementRequest {
                 }
             }
         }
-        if let Some(topology) = state
-            .locality_for(None)
-            .filter(|_| wants_locality(job.spec.topology.as_deref()))
-        {
+        let localities = if wants_locality(job.spec.topology.as_deref()) {
+            state.localities_for_job(job)
+        } else {
+            Vec::new()
+        };
+        for topology in &localities {
             for (name, switch) in &topology.switches {
                 budget.spend(64)?;
                 size.text(name)?;
@@ -598,15 +600,7 @@ impl PlacementRequest {
             .checked_add(partition_work)?
             .checked_add(seed_work)?
             .checked_add(device_work)?
-            .checked_add(
-                if state.locality_for(None).is_some()
-                    && wants_locality(job.spec.topology.as_deref())
-                {
-                    n.checked_mul(64 * 64)?
-                } else {
-                    0
-                },
-            )?
+            .checked_add(n.checked_mul(64 * 64)?.checked_mul(localities.len())?)?
             .checked_add(n.checked_mul(matching_work)?)?
             .checked_mul(partitions.max(1))?;
         Some(Self {

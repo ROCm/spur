@@ -128,6 +128,34 @@ do not change it.
 file fails the reconfigure and the running topology stays in place. The
 controller logs the loaded revision and any warnings.
 
+Selecting a topology per partition
+----------------------------------
+
+A partition uses the cluster default topology unless it names another, as
+Slurm's ``Topology=`` partition option does:
+
+.. code-block:: toml
+
+   [[partitions]]
+   name = "gpu"
+   nodes = "gpu[001-032]"
+   topology = "rack"
+
+or at runtime:
+
+.. code-block:: console
+
+   $ scontrol update PartitionName=gpu Topology=rack
+   $ scontrol update PartitionName=gpu Topology=     # back to the cluster default
+   $ scontrol show partition gpu | grep Topology
+      Topology=rack
+
+A partition can only name a topology that the running configuration defines.
+``scontrol create`` and ``scontrol update`` reject an unknown name, and
+``scontrol reconfigure`` is refused while a partition it keeps still names a
+topology the new file drops. A job submitted to several partitions is placed
+with the topology of whichever partition it runs in.
+
 Legacy topology configuration
 -----------------------------
 

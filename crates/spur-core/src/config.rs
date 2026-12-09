@@ -1362,9 +1362,21 @@ pub struct PartitionConfig {
     /// CPUs per GPU for GPU jobs that set neither `-c` nor `--cpus-per-gpu`.
     #[serde(default)]
     pub def_cpu_per_gpu: Option<u32>,
+    /// Named topology (Slurm `Topology=`); unset uses the cluster default.
+    #[serde(default)]
+    pub topology: Option<String>,
 }
 
 impl PartitionConfig {
+    /// The partition topology change a reconfigure applies, with the same
+    /// rules as [`PartitionConfig::qos_update`]: an absent key keeps the
+    /// runtime value and `topology = ""` clears it.
+    pub fn topology_update(&self) -> Option<Option<String>> {
+        self.topology
+            .as_ref()
+            .map(|t| Some(t.clone()).filter(|t| !t.is_empty()))
+    }
+
     /// The partition QOS change a reconfigure applies: an absent key keeps the
     /// runtime value, so a QOS set with `scontrol update` is not silently lifted,
     /// and `qos = ""` clears it.
@@ -2714,6 +2726,34 @@ impl SlurmConfig {
     /// Controller-only topology checks. Not part of `validate()`: agents load
     /// the same `spur.conf` and never use the switch hierarchy. Only tree mode
     /// reads `switches`, so a leftover list under another plugin stays harmless.
+    /// Names partitions may select: the loaded file's topologies, or the
+    /// single `default` the legacy section (or its absence) builds.
+    pub fn topology_names(&self) -> Vec<String> {
+        self.topology
+            .as_ref()
+            .and_then(|topology| topology.loaded_file.as_ref())
+            .map(|file| file.topologies.iter().map(|t| t.name.clone()).collect())
+            .unwrap_or_else(|| vec![crate::topology::DEFAULT_TOPOLOGY.to_string()])
+    }
+
+    /// Every partition's topology names one this configuration defines. Run
+    /// after the topology file is loaded.
+    pub fn check_partition_topologies(&self) -> Result<(), ConfigError> {
+        let names = self.topology_names();
+        for partition in &self.partitions {
+            let Some(Some(topology)) = partition.topology_update() else {
+                continue;
+            };
+            if !names.contains(&topology) {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("partitions.{}.topology", partition.name),
+                    value: format!("unknown topology {topology:?}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_topology(&self) -> Result<(), ConfigError> {
         let Some(topology) = &self.topology else {
             return Ok(());
@@ -3382,6 +3422,7 @@ impl SlurmConfig {
                 def_mem_per_cpu: pc.def_mem_per_cpu,
                 def_mem_per_gpu: pc.def_mem_per_gpu,
                 def_cpu_per_gpu: pc.def_cpu_per_gpu,
+                topology: pc.topology.clone().filter(|t| !t.is_empty()),
                 ..Default::default()
             })
             .collect()
@@ -3601,6 +3642,28 @@ pub fn format_time_seconds(total_seconds: Option<i64>) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn partition_topologies_must_name_a_defined_topology() {
+        let config = |topology: &str| {
+            SlurmConfig::load_from_str(&format!(
+                "cluster_name = \"t\"\n[[partitions]]\nname = \"gpu\"\nnodes = \"ALL\"\ntopology = \"{topology}\"\n"
+            ))
+            .unwrap()
+        };
+        assert!(config("default").check_partition_topologies().is_ok());
+        assert!(config("").check_partition_topologies().is_ok());
+        let error = config("ib")
+            .check_partition_topologies()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("partitions.gpu.topology"), "{error}");
+        assert_eq!(
+            config("ib").build_partitions()[0].topology.as_deref(),
+            Some("ib")
+        );
+        assert_eq!(config("").build_partitions()[0].topology, None);
+    }
 
     #[test]
     fn cyclic_switch_hierarchy_loads_but_fails_the_controller_check() {

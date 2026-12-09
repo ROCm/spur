@@ -59,6 +59,14 @@ def _cancel(cluster, *job_ids):
         cluster.cli(["scancel", *(str(job_id) for job_id in job_ids)])
 
 
+def _partition(cluster, name):
+    """The named partition's record; ``show partition NAME`` prints them all."""
+    show = cluster.scontrol("show", "partition", name)
+    records = re.split(r"\n(?=PartitionName=)", show)
+    return next(r for r in records if r.startswith(f"PartitionName={name}\n")
+                or r.startswith(f"PartitionName={name} "))
+
+
 def test_legacy_topology_keeps_hint_only_placement(unstarted_cluster):
     """E1: a legacy [topology] section still lets a job span leaves."""
     c = unstarted_cluster
@@ -96,3 +104,43 @@ def test_reconfigure_keeps_the_last_valid_topology_file(unstarted_cluster):
     _write_topology(c, _tree_yaml(names))
     code, out = c.cli_with_exit(["scontrol", "reconfigure"])
     assert code == 0, out
+
+
+def test_each_partition_uses_its_own_topology(unstarted_cluster):
+    """E3: a partition names its topology; another keeps the cluster default."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    # Leaves pair nodes 0+2 and 1+3, so locality differs from plain node order.
+    body = "\n".join([
+        "- topology: flat",
+        "  cluster_default: true",
+        "  flat: true",
+        "- topology: ib",
+        "  tree:",
+        "    switches:",
+        "      - switch: leaf-a",
+        f"        nodes: {names[0]},{names[2]}",
+        "      - switch: leaf-b",
+        f"        nodes: {names[1]},{names[3]}",
+    ]) + "\n"
+    path = _write_topology(c, body)
+    all_nodes = ",".join(names)
+    partition = {"state": "UP", "nodes": all_nodes, "max_time": "24:00:00",
+                 "default_time": "10:00"}
+    c.start({
+        "topology": {"file": path},
+        "partitions": [
+            {"name": "default", "default": True, **partition},
+            {"name": "ib", "topology": "ib", **partition},
+        ],
+    })
+    assert "Topology=ib" in _partition(c, "ib")
+    assert "Topology=" not in _partition(c, "default")
+
+    code, out = c.cli_with_exit(["scontrol", "update", "PartitionName=default", "Topology=nope"])
+    assert code != 0 and "unknown topology" in out, out
+
+    job = _submit(c, "-p", "ib", "-N", "2", "--topology=tree")
+    wait_job_state(c, job, "R", timeout=60)
+    assert _allocated(c, job) in ({names[0], names[2]}, {names[1], names[3]})
+    _cancel(c, job)

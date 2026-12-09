@@ -13,6 +13,16 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+Partition topologies
+--------------------
+
+``[[partitions]] topology`` and ``scontrol update PartitionName=... Topology=``
+store the selection with the partition in the Raft log. Upgrade every
+controller before using them: an older follower ignores the field, so if it
+becomes leader the partition falls back to the cluster default until the next
+``scontrol reconfigure`` on an upgraded leader reapplies the configured value.
+A runtime selection made with ``scontrol update`` has to be set again.
+
 Preemption accounting compatibility
 -----------------------------------
 

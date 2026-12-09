@@ -294,9 +294,7 @@ impl BackfillScheduler {
         let typed_gpu = job_typed_gpu(&job);
         let candidates = candidate_partitions(&job, cluster.partitions);
         let handoffs = HandoffGate::new(cluster.preemption_handoffs);
-        let per_partition = candidates
-            .iter()
-            .any(|p| is_capped(p) || p.has_memory_policy() || p.max_mem_per_node.is_some());
+        let per_partition = plans_per_partition(&candidates);
         let resolved = if per_partition {
             self.resolve_partition(
                 &job,
@@ -1326,10 +1324,7 @@ impl BackfillScheduler {
             let typed_gpu = job_typed_gpu(job);
             let candidates = candidate_partitions(job, cluster.partitions);
             let capped = candidates.iter().any(|p| is_capped(p));
-            let per_partition = capped
-                || candidates
-                    .iter()
-                    .any(|p| p.has_memory_policy() || p.max_mem_per_node.is_some());
+            let per_partition = plans_per_partition(&candidates);
             let resolved = if per_partition {
                 self.resolve_partition(
                     job,
@@ -1938,6 +1933,17 @@ fn stamp_allocation(node: &Node, alloc: &mut ResourceAllocations) {
     if let Some(layout) = node.core_layout.as_ref().filter(|l| l.pools().is_some()) {
         layout.stamp(alloc);
     }
+}
+
+/// Placement is planned per candidate partition when one caps or reshapes the
+/// request, or selects its own topology; otherwise one plan covers them all.
+fn plans_per_partition(candidates: &[&Partition]) -> bool {
+    candidates.iter().any(|p| {
+        is_capped(p)
+            || p.has_memory_policy()
+            || p.max_mem_per_node.is_some()
+            || p.topology.is_some()
+    })
 }
 
 fn in_partition(node: &Node, partition: &Partition) -> bool {
@@ -4078,6 +4084,78 @@ mod tests {
         let assignments = sched.schedule(&pending, &cluster);
         assert_eq!(assignments.len(), 1);
         assert!(assignments[0].nodes.contains(&"node001".to_string()));
+    }
+
+    #[test]
+    fn each_partition_places_with_its_own_topology() {
+        use spur_core::topology::{NamedTopology, Topology, TopologySet};
+        let mut nodes = make_nodes(4);
+        for node in &mut nodes {
+            node.partitions = vec!["ib".into(), "plain".into()];
+        }
+        let partitions = vec![
+            Partition {
+                name: "ib".into(),
+                topology: Some("fabric".into()),
+                ..Default::default()
+            },
+            Partition {
+                name: "plain".into(),
+                ..Default::default()
+            },
+        ];
+        let tree = TopologyTree::from_switches(&[
+            SwitchConfig {
+                name: "leaf-a".into(),
+                nodes: Some("node001,node003".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "leaf-b".into(),
+                nodes: Some("node002,node004".into()),
+                switches: None,
+            },
+        ]);
+        let mut topologies = TopologySet::new(vec![
+            NamedTopology {
+                name: "flat".into(),
+                cluster_default: true,
+                topology: Topology::Flat,
+                enforced: true,
+            },
+            NamedTopology {
+                name: "fabric".into(),
+                cluster_default: false,
+                topology: Topology::Tree(tree),
+                enforced: true,
+            },
+        ])
+        .expect("valid set");
+        assert!(topologies.assign_partitions([("ib", "fabric")]).is_empty());
+        let cluster = ClusterState {
+            fabric: None,
+            preemption_handoffs: &HashMap::new(),
+            busy_until: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            script_placement_default: Default::default(),
+        };
+        let placed = |partition: &str| {
+            let mut job = make_job(1, 2, 1);
+            job.spec.partition = Some(partition.into());
+            job.spec.topology = Some("tree".into());
+            let assignments = BackfillScheduler::new(1).schedule(&[job], &cluster);
+            assert_eq!(assignments.len(), 1, "{partition}");
+            let mut nodes = assignments[0].nodes.clone();
+            nodes.sort();
+            nodes
+        };
+        assert_eq!(placed("ib"), ["node001", "node003"]);
+        assert_eq!(placed("plain"), ["node001", "node002"]);
+        assert_eq!(cluster.localities_for_job(&make_job(1, 2, 1)).len(), 0);
     }
 
     #[test]

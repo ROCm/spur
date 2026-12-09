@@ -4079,6 +4079,7 @@ impl SlurmController for ControllerService {
             preempt_exempt_time: req.preempt_exempt_time,
             grace_time: req.grace_time,
             qos: Some(req.qos).filter(|q| !q.is_empty()),
+            topology: Some(req.topology).filter(|t| !t.is_empty()),
             ..Default::default()
         };
         limits.apply_to(&mut partition);
@@ -4200,6 +4201,7 @@ impl SlurmController for ControllerService {
                 grace_time,
                 limits,
                 req.qos.map(|q| Some(q).filter(|q| !q.is_empty())),
+                req.topology.map(|t| Some(t).filter(|t| !t.is_empty())),
             )
             .map_err(partition_rpc_status)?;
 
@@ -7114,6 +7116,7 @@ fn partition_to_proto(part: &spur_core::partition::Partition) -> PartitionInfo {
         def_mem_per_gpu: part.def_mem_per_gpu,
         qos: part.qos.clone().unwrap_or_default(),
         def_cpu_per_gpu: part.def_cpu_per_gpu,
+        topology: part.topology.clone().unwrap_or_default(),
     }
 }
 
@@ -20200,6 +20203,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(partition_to_proto(&part).def_cpu_per_gpu, Some(8));
+    }
+
+    #[test]
+    fn partition_topology_reaches_the_wire_and_empty_means_default() {
+        let part = |topology: Option<&str>| spur_core::partition::Partition {
+            name: "gpu".into(),
+            topology: topology.map(Into::into),
+            ..Default::default()
+        };
+        assert_eq!(partition_to_proto(&part(Some("ib"))).topology, "ib");
+        assert_eq!(partition_to_proto(&part(None)).topology, "");
     }
 
     #[test]

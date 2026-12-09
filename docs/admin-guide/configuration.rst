@@ -1756,6 +1756,15 @@ two minutes, and ``2-0:0:90`` is two days and two minutes.
        with ``scontrol update PartitionName=<name> QOS=<qos>``; ``QOS=`` clears it.
        ``scontrol reconfigure`` leaves a runtime QOS in place when this key is
        absent; ``qos = ""`` clears it.
+   * - ``topology``
+     - string or null
+     - ``null`` (cluster default)
+     - Named topology placement uses in this partition (Slurm ``Topology=``).
+       Must name a topology from ``[topology] file``, or ``default`` without
+       one. See :doc:`topology`. Set at runtime with ``scontrol update
+       PartitionName=<name> Topology=<name>``; ``Topology=`` restores the cluster
+       default. ``scontrol reconfigure`` leaves a runtime value in place when
+       this key is absent; ``topology = ""`` clears it.
    * - ``priority_tier``
      - integer
      - ``0``

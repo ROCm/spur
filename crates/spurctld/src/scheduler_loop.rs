@@ -961,14 +961,26 @@ impl PassView {
         let reservations = cluster.get_reservations();
         let handoffs = cluster.preemption_handoffs(in_quota, &nodes, &reservations);
         let view = cluster.fabric_view(Utc::now());
-        let topologies = config
+        let mut topologies = config
             .topology
             .as_ref()
             .map(|config| config.build_set(&cluster.get_nodes(), &view))
             .unwrap_or_default();
+        let partitions = cluster.get_partitions();
+        let unknown = topologies.assign_partitions(
+            partitions
+                .iter()
+                .filter_map(|p| Some((p.name.as_str(), p.topology.as_deref()?))),
+        );
+        if !unknown.is_empty() {
+            debug!(
+                ?unknown,
+                "partitions name undefined topologies; using the cluster default"
+            );
+        }
         Self {
             nodes,
-            partitions: cluster.get_partitions(),
+            partitions,
             reservations,
             handoffs,
             busy_until: running_jobs_busy_until(cluster),
@@ -8940,6 +8952,7 @@ pub(crate) mod tests {
                     def_mem_per_cpu: None,
                     def_mem_per_gpu: None,
                     def_cpu_per_gpu: None,
+                    topology: None,
                 }],
                 nodes: Vec::new(),
                 network: Default::default(),
@@ -11466,7 +11479,7 @@ pub(crate) mod tests {
             };
             cm.update_partition(
                 "p", None, None, None, None, None, None, None, false, None, None, None, None, None,
-                None, None, None, None, None, raise, None,
+                None, None, None, None, None, raise, None, None,
             )
             .unwrap();
             assert!(process_assignment(cm.clone(), planned, false).await);
