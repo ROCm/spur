@@ -32,8 +32,8 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::cluster_budget::{
-    kubelet_extra_args, render_slice, slice_job, slice_name, ClusterBudget, HostFacts,
-    JobAllocation,
+    kubelet_extra_args, parse_limits_record, render_limits_record, render_slice, slice_job,
+    slice_name, ClusterBudget, HostFacts, JobAllocation,
 };
 
 /// Which k0s role this node's spurd-owned unit runs.
@@ -166,6 +166,9 @@ pub struct Confinement {
     pub slice: String,
     /// Kubelet arguments other than `--node-ip`; empty for a role without a kubelet.
     pub kubelet_args: Vec<String>,
+    /// The slice's limits when the unit was written; None for a unit written before they were
+    /// recorded.
+    pub limits: Option<ClusterBudget>,
 }
 
 /// Owns and reconciles a single spurd-managed k0s systemd unit.
@@ -230,12 +233,20 @@ impl ClusterSupervisor {
             .as_ref()
             .map(|c| format!("ConditionPathExists={SLICE_UNIT_DIR}/{}\n", c.slice))
             .unwrap_or_default();
+        let limits_record = self
+            .cfg
+            .confinement
+            .as_ref()
+            .and_then(|c| c.limits.as_ref())
+            .map(render_limits_record)
+            .unwrap_or_default();
         format!(
             "[Unit]\n\
              Description=k0s {role} {SPURD_UNIT_MARKER}\n\
              Documentation=https://docs.k0sproject.io\n\
              ConditionFileIsExecutable={bin}\n\
              {slice_condition}\
+             {limits_record}\
              After=network-online.target\n\
              Wants=network-online.target\n\
              StartLimitIntervalSec=300\n\
@@ -573,6 +584,7 @@ fn parse_unit(content: &str) -> anyhow::Result<ClusterConfig> {
         .map(|slice| Confinement {
             slice: slice.to_string(),
             kubelet_args,
+            limits: parse_limits_record(content),
         });
     Ok(cfg)
 }
@@ -650,6 +662,7 @@ fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
         confinement: (!kubelet_args.is_empty()).then(|| Confinement {
             slice: String::new(),
             kubelet_args,
+            limits: None,
         }),
     })
 }
@@ -1615,6 +1628,24 @@ fn not_running_reason(
 
 type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
+/// The limits a job unit recorded for `job`'s own slice.
+fn recorded_limits(confinement: Option<&Confinement>, job: u32) -> Option<ClusterBudget> {
+    confinement
+        .filter(|c| slice_job(&c.slice) == Some(job))
+        .and_then(|c| c.limits.clone())
+}
+
+fn note_unrecorded_limits(job: u32) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!(
+            job,
+            "the cluster job's unit recorded no slice limits (written by an older spurd); \
+             recomputing them from the job's record"
+        );
+    }
+}
+
 /// Whether an ownerless marker's reset runs at startup or is retried from the heal tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarkerSweep {
@@ -2011,7 +2042,7 @@ pub struct K0sAgent {
 
 /// What `adopt_running_unit` found on the host.
 enum AdoptOutcome {
-    Running(ClusterSupervisor),
+    Running(Box<ClusterSupervisor>),
     /// A spurd-owned unit exists but is not adopted (not active yet, restarting, unparseable), so
     /// its recorded job still applies.
     OwnedUnitPresent,
@@ -2286,7 +2317,7 @@ impl K0sAgent {
                 );
                 self.note_unconfined_job_cluster(&sup);
                 self.owe_reset_of_recorded_job().await;
-                *self.active.lock().await = Some(sup);
+                *self.active.lock().await = Some(*sup);
             }
             AdoptOutcome::OwnedUnitPresent => {}
             AdoptOutcome::NoUnit => {
@@ -2395,7 +2426,7 @@ impl K0sAgent {
             AdoptPlan::NoUnit => return AdoptOutcome::NoUnit,
         };
         match self.probe_supervisor(role).read_cfg_from_unit().await {
-            Ok(cfg) => AdoptOutcome::Running(ClusterSupervisor::new(cfg)),
+            Ok(cfg) => AdoptOutcome::Running(Box::new(ClusterSupervisor::new(cfg))),
             Err(e) => {
                 warn!(
                     unit = role.unit_name(),
@@ -2436,7 +2467,7 @@ impl K0sAgent {
             );
             self.note_unconfined_job_cluster(&sup);
             self.owe_reset_of_recorded_job().await;
-            *self.active.lock().await = Some(sup);
+            *self.active.lock().await = Some(*sup);
         }
     }
 
@@ -2673,6 +2704,14 @@ impl K0sAgent {
                     new_slice: None,
                 });
             }
+            // The slice is rebuilt as the running unit started with it, not from today's facts.
+            if let Some(limits) = recorded_limits(confinement.as_ref(), job) {
+                return Ok(JobConfinement {
+                    confinement,
+                    new_slice: Some(limits),
+                });
+            }
+            note_unrecorded_limits(job);
         }
         let (budget, host) = self.slice_budget(job).await?;
         let kubelet_args = kubelet_extra_args(role, job, &budget, &host).map_err(|e| {
@@ -2684,6 +2723,7 @@ impl K0sAgent {
         let confinement = Confinement {
             slice: slice_name(job),
             kubelet_args,
+            limits: Some(budget.clone()),
         };
         Ok(JobConfinement {
             confinement: Some(confinement),
@@ -2707,20 +2747,24 @@ impl K0sAgent {
     /// A job unit that is not running may be down because its slice is: stopped out of band, or
     /// its file lost with `/run` at a reboot. Bringing the slice back (file, reload, start,
     /// `+hugetlb`) before the unit's next start keeps the unit from being skipped. A running
-    /// unit's slice is left alone.
+    /// unit's slice is left alone. The limits are the ones the unit recorded, which its kubelet
+    /// arguments were sized for.
     async fn restore_slice(&self, sup: &ClusterSupervisor, unit_active: bool) {
-        let Some(job) = sup
-            .cfg
-            .confinement
-            .as_ref()
-            .filter(|_| !unit_active)
-            .and_then(|c| slice_job(&c.slice))
-        else {
+        let Some(confinement) = sup.cfg.confinement.as_ref().filter(|_| !unit_active) else {
+            return;
+        };
+        let Some(job) = slice_job(&confinement.slice) else {
             return;
         };
         // Bounded by the heal tick (`HEAL_STEP_TIMEOUT`), the only caller.
         let restore = async {
-            let (budget, _) = self.slice_budget(job).await?;
+            let budget = match recorded_limits(Some(confinement), job) {
+                Some(budget) => budget,
+                None => {
+                    note_unrecorded_limits(job);
+                    self.slice_budget(job).await?.0
+                }
+            };
             self.slice_host.create(job, &budget).await
         };
         if let Err(e) = restore.await {
@@ -3178,7 +3222,7 @@ impl K0sAgent {
             return;
         }
         let presence = self.live_unit_presence().await;
-        self.reset_ownerless_markers_with(presence, || self.stop(true))
+        self.reset_ownerless_markers_with(sweep, presence, || self.stop(true))
             .await;
     }
 
@@ -4379,7 +4423,7 @@ mod tests {
         let restarted = job_agent(dir.path());
         assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
         restarted
-            .adopt(AdoptOutcome::Running(marker_supervisor()))
+            .adopt(AdoptOutcome::Running(Box::new(marker_supervisor())))
             .await;
         assert!(restarted.active.lock().await.is_some());
         assert_eq!(restarted.cluster_job().await.unwrap(), Some(7));
@@ -5746,7 +5790,7 @@ mod tests {
     }
 
     async fn live_unit() -> AdoptOutcome {
-        AdoptOutcome::Running(marker_with_role(ClusterRole::Single))
+        AdoptOutcome::Running(Box::new(marker_with_role(ClusterRole::Single)))
     }
 
     #[tokio::test]
@@ -6831,6 +6875,7 @@ mod tests {
              Documentation=https://docs.k0sproject.io\n\
              ConditionFileIsExecutable=/usr/local/bin/k0s\n\
              ConditionPathExists=/run/systemd/system/spurk8s_7.slice\n\
+             # spurd-slice-limits: memory_max=3221225472 cpus=0,1\n\
              After=network-online.target\n\
              Wants=network-online.target\n\
              StartLimitIntervalSec=300\n\
@@ -6875,7 +6920,7 @@ mod tests {
             "[Service]\nSlice=spurk8s_7.slice\nExecStart=/usr/local/bin/k0s controller\nRestart=always\n"
         ));
         assert!(unit.contains(
-            "ConditionFileIsExecutable=/usr/local/bin/k0s\nConditionPathExists=/run/systemd/system/spurk8s_7.slice\nAfter="
+            "ConditionFileIsExecutable=/usr/local/bin/k0s\nConditionPathExists=/run/systemd/system/spurk8s_7.slice\n# spurd-slice-limits: memory_max=3221225472 cpus=0,1\nAfter="
         ));
     }
 
@@ -6895,6 +6940,11 @@ mod tests {
                     "--kubelet-cgroups=".to_string(),
                     "--system-reserved=cpu=2,memory=6815744Ki".to_string(),
                 ],
+                limits: Some(ClusterBudget {
+                    cpus: Some("0-1".to_string()),
+                    cpu_count: Some(2),
+                    memory_max_bytes: 3 * TEST_GIB,
+                }),
             }),
         };
         let unit = ClusterSupervisor::new(cfg.clone()).render_unit();
@@ -6978,6 +7028,7 @@ mod tests {
         let confined = Confinement {
             slice: "spurk8s_7.slice".to_string(),
             kubelet_args: Vec::new(),
+            limits: None,
         };
         let missing = not_running_reason("inactive", Some(&confined), false).unwrap();
         assert!(
@@ -7049,6 +7100,120 @@ mod tests {
         let sup = ClusterSupervisor::new(worker_config(confined.confinement));
         *agent.active.lock().await = Some(sup.clone());
         sup
+    }
+
+    fn slice_text(agent: &K0sAgent) -> String {
+        std::fs::read_to_string(agent.slice_host.unit_dir.join("spurk8s_7.slice")).unwrap()
+    }
+
+    /// The agent's host and the job's record as they are after the job's unit started: a larger
+    /// node and a bigger allocation, which a recomputed slice would follow.
+    fn change_host_and_record(agent: &mut K0sAgent) {
+        agent.host_facts = Arc::new(|| {
+            Ok(HostFacts {
+                cpus: 8,
+                mem_total_bytes: 16 * TEST_GIB,
+                spur_root_memory_max_bytes: None,
+                spur_root_cpus: Some("0-7".to_string()),
+            })
+        });
+        agent.set_job_allocation_lookup(Arc::new(|_| {
+            Box::pin(async {
+                Some(JobAllocation {
+                    cpus: 4,
+                    memory_mb: 8192,
+                    memory_ceiling_mb: 0,
+                    cpu_ids: vec![0, 1, 2, 3],
+                })
+            })
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_restored_slice_has_the_limits_the_unit_started_with() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        make_cgroup_dirs(dir.path(), 7);
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+        let original = render_slice(
+            7,
+            sup.cfg
+                .confinement
+                .as_ref()
+                .unwrap()
+                .limits
+                .as_ref()
+                .unwrap(),
+        );
+        assert!(original.contains("MemoryMax=3221225472\n"), "{original}");
+
+        change_host_and_record(&mut agent);
+        agent.restore_slice(&sup, false).await;
+
+        assert_eq!(slice_text(&agent), original);
+    }
+
+    #[tokio::test]
+    async fn a_unit_with_no_recorded_limits_restores_from_todays_facts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        make_cgroup_dirs(dir.path(), 7);
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        let mut confinement = confined.confinement.unwrap();
+        confinement.limits = None;
+        let sup = ClusterSupervisor::new(worker_config(Some(confinement)));
+
+        change_host_and_record(&mut agent);
+        agent.restore_slice(&sup, false).await;
+
+        assert!(slice_text(&agent).contains("MemoryMax=8589934592\n"));
+    }
+
+    #[tokio::test]
+    async fn a_running_unit_whose_slice_file_is_gone_gets_the_recorded_limits_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let mut agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let sup = tracked_job_unit(&agent, ClusterRole::Worker).await;
+        let before = sup.cfg.confinement.clone();
+
+        change_host_and_record(&mut agent);
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+
+        assert_eq!(confined.confinement, before, "arguments stay as started");
+        assert_eq!(
+            confined.new_slice,
+            before.and_then(|c| c.limits),
+            "the slice is rebuilt as recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_unit_adopted_from_disk_keeps_its_recorded_limits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let agent = confined_agent(dir.path(), &log, Some(recorded_job()));
+        let confined = agent.confinement_for(ClusterRole::Worker, 7).await.unwrap();
+        let (sup, written) = supervisor_with_unit_on_disk(dir.path(), confined.confinement);
+
+        let adopted = adopt_from_disk(&sup).await;
+
+        assert_eq!(adopted.cfg.confinement, sup.cfg.confinement);
+        assert_eq!(adopted.render_unit(), written);
+        let legacy_style =
+            written.replace("# spurd-slice-limits: memory_max=3221225472 cpus=0,1\n", "");
+        assert_ne!(legacy_style, written);
+        assert_eq!(
+            parse_unit(&legacy_style)
+                .unwrap()
+                .confinement
+                .unwrap()
+                .limits,
+            None,
+            "a unit written before the record has none"
+        );
     }
 
     fn hugetlb_files(dir: &Path) -> [PathBuf; 2] {
@@ -8297,7 +8462,7 @@ mod tests {
         assert!(!owed_marker(dir.path(), 7).exists());
 
         agent
-            .adopt(AdoptOutcome::Running(marker_supervisor()))
+            .adopt(AdoptOutcome::Running(Box::new(marker_supervisor())))
             .await;
 
         assert!(owed_marker(dir.path(), 7).exists());
@@ -8379,7 +8544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_allocation_too_small_for_kubernetes_refuses_the_start_as_a_job_refusal() {
+    async fn an_allocation_too_small_for_kubernetes_refuses_the_start_as_an_allocation_refusal() {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
         let tiny = JobAllocation {

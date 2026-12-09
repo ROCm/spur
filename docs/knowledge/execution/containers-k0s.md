@@ -517,10 +517,11 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   unit's slice file is gone (a reboot, or removed by hand while the slice stays active), the next
   start writes the file, reloads, starts the slice and re-applies `+hugetlb` before the unit starts.
   The heal tick does the same for a confined unit that is not running (`restore_slice`), which also
-  restores a slice stopped out of band with its file intact. `restore_slice` rebuilds the budget
-  from the job's launch record (`slice_budget`) instead of reading it back from the unit, and
-  re-reads the host facts and `[cgroup]` too, so a restored slice can differ from the
-  `--system-reserved` frozen in the unit, but only while the unit is down. The heal tick is
+  restores a slice stopped out of band with its file intact. `restore_slice` and the next start
+  (`confinement_for`) write the recorded limits, not a recomputation, so the slice always matches
+  the `--system-reserved` frozen in the unit. A job unit written before the record has none: it
+  falls back to rebuilding the budget from the job's launch record and the current host facts
+  (`slice_budget`), logged once. The legacy unit text carries no record. The heal tick is
   skipped when the unit probe times out (`heal_after_probe`), since the reconcile re-probes and
   could start the unit without its slice restored. A confined unit that is not running
   after its start fails the start with a reason (`not_running_reason`), since `systemctl start` of

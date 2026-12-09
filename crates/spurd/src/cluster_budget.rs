@@ -144,6 +144,48 @@ fn allowed_cpus(limits: &CgroupLimits, spur_root_cpus: Option<&str>) -> Option<(
     Some((list, count))
 }
 
+const LIMITS_RECORD_PREFIX: &str = "# spurd-slice-limits:";
+
+/// The line a job unit carries so that the slice can be rebuilt from what the unit started with,
+/// whatever the host's facts and `[cgroup]` say by then. A comment: systemd ignores it, and it
+/// survives a reboot and a `spurd` restart with the unit.
+pub fn render_limits_record(budget: &ClusterBudget) -> String {
+    let mut line = format!(
+        "{LIMITS_RECORD_PREFIX} memory_max={}",
+        budget.memory_max_bytes
+    );
+    if let Some(cpus) = &budget.cpus {
+        line.push_str(&format!(" cpus={cpus}"));
+    }
+    line.push('\n');
+    line
+}
+
+/// The budget recorded in a unit's text; None when the unit has no record or it is unreadable.
+pub fn parse_limits_record(unit: &str) -> Option<ClusterBudget> {
+    let fields = unit
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(LIMITS_RECORD_PREFIX))?;
+    let mut memory_max_bytes = None;
+    let mut cpus = None;
+    for field in fields.split_whitespace() {
+        match field.split_once('=')? {
+            ("memory_max", value) => memory_max_bytes = value.parse().ok(),
+            ("cpus", value) => cpus = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    let cpu_count = match &cpus {
+        Some(list) => Some(count_cpus(list).ok()?),
+        None => None,
+    };
+    Some(ClusterBudget {
+        cpus,
+        cpu_count,
+        memory_max_bytes: memory_max_bytes?,
+    })
+}
+
 pub fn slice_name(job: u32) -> String {
     format!("{SLICE_PREFIX}{job}{SLICE_SUFFIX}")
 }
@@ -542,6 +584,38 @@ mod tests {
         assert_eq!(b.cpus, None);
         assert_eq!(b.cpu_count, None);
         assert_eq!(b.memory_max_bytes, 3 * GIB);
+    }
+
+    #[test]
+    fn the_limits_record_round_trips() {
+        for b in [
+            budget(Some("0-1,8"), Some(3), 3 * GIB),
+            budget(None, None, 8 * GIB),
+        ] {
+            let record = render_limits_record(&b);
+            assert!(
+                record.starts_with('#') && record.ends_with('\n'),
+                "{record}"
+            );
+            assert_eq!(parse_limits_record(&format!("[Unit]\n{record}")), Some(b));
+        }
+    }
+
+    #[test]
+    fn a_unit_without_a_readable_record_has_no_limits() {
+        assert_eq!(parse_limits_record("[Unit]\nDescription=x\n"), None);
+        assert_eq!(
+            parse_limits_record("# spurd-slice-limits: cpus=0-1\n"),
+            None
+        );
+        assert_eq!(
+            parse_limits_record("# spurd-slice-limits: memory_max=lots\n"),
+            None
+        );
+        assert_eq!(
+            parse_limits_record("# spurd-slice-limits: memory_max=1 cpus=a\n"),
+            None
+        );
     }
 
     #[test]
