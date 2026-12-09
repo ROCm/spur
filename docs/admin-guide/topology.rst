@@ -256,6 +256,31 @@ topology prints ``No topology information available``. Without a topology
 file the legacy configuration is shown as the topology ``default``. GPU fabric
 membership is shown by ``scontrol topology show`` (see :doc:`fabric-observation`).
 
+Hostlist functions
+------------------
+
+Where the controller reads a node list, Slurm's topology hostlist functions can
+stand in for node names, alone or mixed with ordinary hostlist entries:
+
+- ``block{b1}`` and ``switch{leaf0}`` name every node in that block, or below
+  that switch.
+- ``blockwith{gpu010}`` and ``switchwith{gpu010}`` name every node in the block
+  or leaf switch of that node.
+
+They resolve against the cluster default topology, the counterpart of the
+first topology Slurm uses, and, as in Slurm, ``block{}`` and ``switch{}`` both
+accept any unit name. They work in ``--nodelist`` and ``--exclude`` (at
+submission), ``scontrol update JobId=... ExcludeNodes=``, a partition's
+``nodes`` (in ``spur.conf``, and with ``scontrol create`` or ``scontrol update
+PartitionName=``), and ``sinfo -n`` / ``scontrol show node``.
+
+Functions resolve once, when the list is given: a job or partition keeps the
+node names they expanded to, and later topology changes do not move it. A
+partition in ``spur.conf`` resolves when the controller loads its
+configuration, before any fabric is observed, so it cannot name discovered
+blocks. An unknown unit or node, a flat default topology, or a unit with no
+nodes is an error. ``scontrol update NodeName=`` does not accept functions.
+
 Selecting a topology per partition
 ----------------------------------
 

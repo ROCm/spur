@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::hostlist;
 
+mod functions;
 mod set;
 mod slurm_file;
+pub use functions::{has_hostlist_functions, resolve_hostlist_functions, HostlistFunctionError};
 pub use set::{
     wants_locality, BlockTopology, DiscoveredBlocks, NamedTopology, Topology, TopologySet,
     TopologySetError, DEFAULT_TOPOLOGY,

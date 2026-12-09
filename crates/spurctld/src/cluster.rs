@@ -161,6 +161,7 @@ fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Re
         topology.load_file().map_err(anyhow::Error::msg)?;
     }
     config.check_partition_topologies()?;
+    resolve_partition_functions(config)?;
     if let Some(file) = config
         .topology
         .as_ref()
@@ -174,6 +175,36 @@ fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Re
             topologies = file.topologies.len(),
             "loaded topology file"
         );
+    }
+    Ok(())
+}
+
+/// Partition node lists resolve topology hostlist functions once, when
+/// loaded, as Slurm does for `Nodes=` in slurm.conf. Discovered blocks are not
+/// known yet at load time, so only declared units resolve here.
+fn resolve_partition_functions(config: &mut SlurmConfig) -> anyhow::Result<()> {
+    use spur_core::topology::{has_hostlist_functions, resolve_hostlist_functions};
+    if !config
+        .partitions
+        .iter()
+        .any(|p| has_hostlist_functions(&p.nodes))
+    {
+        return Ok(());
+    }
+    let view = spur_core::fabric::FabricView {
+        namespace: config.cluster_name.clone(),
+        blocks: Vec::new(),
+        unresolved: Vec::new(),
+        notices: Vec::new(),
+    };
+    let set = config
+        .topology
+        .as_ref()
+        .map(|topology| topology.build_set(&[], &view))
+        .unwrap_or_default();
+    for partition in &mut config.partitions {
+        partition.nodes = resolve_hostlist_functions(&partition.nodes, set.cluster_default())
+            .map_err(|e| anyhow::anyhow!("partition {}: {e}", partition.name))?;
     }
     Ok(())
 }
@@ -1753,6 +1784,14 @@ impl ClusterManager {
         apply_default_account(&mut spec, &self.association_cache);
         apply_reservation_partition(&mut spec, &self.reservations.read());
         apply_default_partition(&mut spec, &partitions);
+        for list in [&mut spec.nodelist, &mut spec.exclude]
+            .into_iter()
+            .flatten()
+        {
+            *list = self
+                .resolve_topology_functions(list)
+                .map_err(SubmitError::invalid)?;
+        }
 
         // EnforcePartLimits mirrors Slurm: only a wall-time the user actually
         // requested is subject to submit-time rejection, never one we auto-fill.
@@ -5431,6 +5470,22 @@ impl ClusterManager {
         self.nodes.read().values().cloned().collect()
     }
 
+    /// Resolve topology hostlist functions against the cluster default
+    /// topology, the counterpart of the first topology Slurm resolves them in.
+    pub(crate) fn resolve_topology_functions(&self, pattern: &str) -> Result<String, String> {
+        use spur_core::topology::{has_hostlist_functions, resolve_hostlist_functions};
+        if !has_hostlist_functions(pattern) {
+            return Ok(pattern.to_string());
+        }
+        let set = self
+            .config()
+            .topology
+            .as_ref()
+            .map(|topology| topology.build_set(&self.get_nodes(), &self.fabric_view(Utc::now())))
+            .unwrap_or_default();
+        resolve_hostlist_functions(pattern, set.cluster_default()).map_err(|e| e.to_string())
+    }
+
     pub fn fabric_view(&self, now: DateTime<Utc>) -> spur_core::fabric::FabricView {
         let config = self.config();
         let nodes = self.get_nodes();
@@ -5744,7 +5799,13 @@ impl ClusterManager {
         exclude: Option<String>,
         may_raise_time_limit: bool,
     ) -> anyhow::Result<()> {
-        let exclude = exclude.map(parse_exclude_update).transpose()?;
+        let exclude = exclude
+            .map(|value| {
+                self.resolve_topology_functions(&value)
+                    .map_err(JobUpdateRefusal::InvalidArgument)
+                    .and_then(parse_exclude_update)
+            })
+            .transpose()?;
         let (job_user, job_account, job_state, placed) = {
             let jobs = self.jobs.read();
             let job = jobs
@@ -7609,10 +7670,13 @@ impl ClusterManager {
         }
     }
 
-    pub fn create_partition(&self, partition: Partition) -> Result<(), PartitionError> {
+    pub fn create_partition(&self, mut partition: Partition) -> Result<(), PartitionError> {
         if partition.name.is_empty() {
             return Err(PartitionError::invalid("partition name must not be empty"));
         }
+        partition.nodes = self
+            .resolve_topology_functions(&partition.nodes)
+            .map_err(PartitionError::invalid)?;
         partition
             .validate_resource_limits()
             .map_err(PartitionError::invalid)?;
@@ -7677,6 +7741,10 @@ impl ClusterManager {
             )));
         }
         self.check_partition_topology(topology.as_ref().and_then(Option::as_deref))?;
+        let nodes = nodes
+            .map(|nodes| self.resolve_topology_functions(&nodes))
+            .transpose()
+            .map_err(PartitionError::invalid)?;
         limits.validate().map_err(PartitionError::invalid)?;
         let resource_limits = (limits != PartitionLimitsUpdate::default()).then_some(limits);
 
@@ -16426,6 +16494,51 @@ switches = "leaf0"
         plain.partition = Some("plain".into());
         let id = cm.submit_job(plain).unwrap().job_id;
         assert!(!cm.get_job(id).unwrap().spec.exclusive_topo);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topology_hostlist_functions_resolve_where_nodes_are_named() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.conf");
+        std::fs::write(
+            &topology_path,
+            "BlockName=b0 Nodes=n[1-2]\nBlockName=b1 Nodes=n[3-4]\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"all\"\nnodes = \"ALL\"\ndefault = true\n\
+             [[partitions]]\nname = \"rack1\"\nnodes = \"block{{b1}}\"\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        let nodes_of = |cm: &ClusterManager, name: &str| {
+            cm.get_partitions()
+                .into_iter()
+                .find(|p| p.name == name)
+                .map(|p| p.nodes)
+        };
+        assert_eq!(nodes_of(&cm, "rack1").as_deref(), Some("n[3-4]"));
+
+        let mut spec = basic_spec("functions");
+        spec.nodelist = Some("blockwith{n1}".into());
+        spec.exclude = Some("block{b1}".into());
+        let id = cm.submit_job(spec).unwrap().job_id;
+        let spec = cm.get_job(id).unwrap().spec;
+        assert_eq!(spec.nodelist.as_deref(), Some("n[1-2]"));
+        assert_eq!(spec.exclude.as_deref(), Some("n[3-4]"));
+
+        let mut unknown = basic_spec("unknown");
+        unknown.nodelist = Some("block{b9}".into());
+        let error = cm.submit_job(unknown).unwrap_err().to_string();
+        assert!(error.contains("no unit \"b9\""), "{error}");
+
+        cm.create_partition(Partition {
+            name: "rack0".into(),
+            nodes: "switchwith{n2}".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(nodes_of(&cm, "rack0").as_deref(), Some("n[1-2]"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

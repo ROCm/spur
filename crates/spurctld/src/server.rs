@@ -2733,7 +2733,11 @@ impl SlurmController for ControllerService {
 
         let nodes = self.cluster.get_nodes();
 
-        let nodelist = req.nodelist.trim();
+        let nodelist = self
+            .cluster
+            .resolve_topology_functions(req.nodelist.trim())
+            .map_err(Status::invalid_argument)?;
+        let nodelist = nodelist.as_str();
         let allowed_names: Option<HashSet<String>> = (!nodelist.is_empty()).then(|| {
             spur_sched::node_match::expand_hostlist_or_split(nodelist)
                 .into_iter()
