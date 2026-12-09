@@ -11,7 +11,7 @@ import re
 
 import pytest
 
-from cluster import parse_job_id, wait_job_state, wait_node_state
+from cluster import parse_job_id, wait_job_state, wait_node_state, wait_until
 
 
 def _require_four(cluster):
@@ -20,8 +20,8 @@ def _require_four(cluster):
     return cluster.node_names[:4]
 
 
-def _tree_yaml(names, spine=True):
-    leaf0, leaf1 = ",".join(names[:2]), ",".join(names[2:4])
+def _tree_yaml(names, spine=True, leaves=((0, 1), (2, 3))):
+    leaf0, leaf1 = (",".join(names[i] for i in leaf) for leaf in leaves)
     lines = [
         "- topology: ib",
         "  cluster_default: true",
@@ -196,3 +196,35 @@ def test_show_topology_prints_slurm_records(unstarted_cluster):
     assert code == 0, out
     assert all(field in out for field in ("Namespace=", "Blocks=", "UnresolvedGPUs=")), out
     assert "SwitchName=" not in out, out
+
+
+def test_tree_topology_is_enforced(unstarted_cluster):
+    """E2: jobs stay under one switch; leaves without a common parent never combine."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    # Leaves pair nodes 0+2 and 1+3, so plain node order would span them.
+    paired = ((0, 2), (1, 3))
+    path = _write_topology(c, _tree_yaml(names, spine=False, leaves=paired))
+    c.start({"topology": {"file": path}})
+
+    pair = _submit(c, "-N", "2")
+    wait_job_state(c, pair, "R", timeout=60)
+    assert _allocated(c, pair) in ({names[0], names[2]}, {names[1], names[3]}), _allocated(c, pair)
+    _cancel(c, pair)
+
+    wide = _submit(c, "-N", "3")
+
+    def topology_reason():
+        show = c.scontrol("show", "job", str(wide))
+        return show if "topology" in show.lower() else None
+
+    show = wait_until(topology_reason, timeout_s=60,
+                      desc="topology pending description")
+    assert "JobState=PENDING" in show, show
+
+    _write_topology(c, _tree_yaml(names, spine=True, leaves=paired))
+    code, out = c.cli_with_exit(["scontrol", "reconfigure"])
+    assert code == 0, out
+    wait_job_state(c, wide, "R", timeout=60)
+    assert len(_allocated(c, wide)) == 3
+    _cancel(c, wide)

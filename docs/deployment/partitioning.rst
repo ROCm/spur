@@ -123,9 +123,9 @@ neither ``-c`` nor ``--cpus-per-gpu``. Set or change it at runtime with
    scontrol update PartitionName=gpu DefCpuPerGPU=4
    scontrol update PartitionName=gpu DefCpuPerGPU=0   # clears it
 
-A partition can select a named topology from ``[topology] file`` for jobs that
-ask for locality (see :doc:`/admin-guide/topology`); an empty value returns it
-to the cluster default:
+A partition can select a named topology from ``[topology] file``, which then
+shapes placement of its jobs (see :doc:`/admin-guide/topology`); an empty value
+returns it to the cluster default:
 
 .. code-block:: bash
 

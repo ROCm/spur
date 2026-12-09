@@ -9,7 +9,6 @@ use spur_core::job::{Job, JobSpec};
 use spur_core::node::{Node, NodeSource};
 use spur_core::resource::{ResourceAllocations, ResourceSet};
 use spur_core::script_placement::ResolvedPlacement;
-use spur_core::topology::wants_locality;
 
 use crate::node_match::NodePlacement;
 
@@ -496,12 +495,19 @@ impl PlacementRequest {
                 }
             }
         }
-        let localities = if wants_locality(job.spec.topology.as_deref()) {
-            state.localities_for_job(job)
-        } else {
-            Vec::new()
-        };
-        for topology in &localities {
+        // Per candidate node: a locality hint compares ancestor chains once per
+        // leaf (depth^2) and matches each needed node back to the candidates
+        // (needed); an enforced tree repeats both under every switch above the
+        // node, which redundant uplinks can make more than depth.
+        let mut topology_work = 0usize;
+        for shape in state.placement_topologies(job) {
+            use crate::traits::TopologyShape;
+            let (topology, enforced) = match shape {
+                TopologyShape::Enforced(tree) => (tree, true),
+                TopologyShape::Hint(tree) => (tree, false),
+                TopologyShape::Unshaped => continue,
+            };
+            let mut depth = 0usize;
             for (name, switch) in &topology.switches {
                 budget.spend(64)?;
                 size.text(name)?;
@@ -509,7 +515,9 @@ impl PlacementRequest {
                 size.strings(&switch.children)?;
                 size.strings([&switch.parent].into_iter().flatten())?;
                 let mut current = Some(name.as_str());
+                let mut chain = 0usize;
                 for _ in 0..64 {
+                    chain += 1;
                     current = current
                         .and_then(|name| topology.switches.get(name))
                         .and_then(|switch| switch.parent.as_deref());
@@ -520,7 +528,18 @@ impl PlacementRequest {
                 if current.is_some() {
                     return None;
                 }
+                depth = depth.max(chain);
             }
+            let chain_work = depth
+                .checked_mul(depth)?
+                .checked_add((job.spec.num_nodes as usize).max(1))?;
+            let per_node = if enforced {
+                let above = topology.switches_above().values().map(Vec::len).max();
+                chain_work.checked_mul(above.unwrap_or(1))?
+            } else {
+                chain_work
+            };
+            topology_work = topology_work.max(per_node);
             for (node, switch) in &topology.node_switch {
                 size.text(node)?;
                 size.text(switch)?;
@@ -600,11 +619,7 @@ impl PlacementRequest {
             .checked_add(partition_work)?
             .checked_add(seed_work)?
             .checked_add(device_work)?
-            .checked_add(if localities.is_empty() {
-                0
-            } else {
-                n.checked_mul(64 * 64)?
-            })?
+            .checked_add(n.checked_mul(topology_work)?)?
             .checked_add(n.checked_mul(matching_work)?)?
             .checked_mul(partitions.max(1))?;
         Some(Self {

@@ -317,7 +317,8 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
    * - ``--topology``
      -
      - Prefer locality with ``block`` or ``tree``; ``none`` skips the hint.
-       An explicit same-fabric constraint still applies.
+       An explicit same-fabric constraint still applies. Has no effect on a
+       job a partition's enforced tree holds (see :ref:`submit-topology`).
    * - ``--hold``
      - ``-H``
      - Submit the job held; it will not start until released. Default off.
@@ -387,6 +388,12 @@ nearby nodes among candidates available by the earliest sufficient start time.
 Locality does not delay a job to wait for nearby nodes when enough candidates
 are already available. These options permit allocations across blocks when
 needed. Required nodes in an additive ``--nodelist`` still take precedence.
+
+A tree topology loaded from the administrator's topology file is enforced
+instead: a multi-node job in such a partition always stays under one switch and
+waits rather than spanning, whatever ``--topology`` says, unless the
+administrator's ``TopoOptional`` setting exempts it (see
+:doc:`/admin-guide/topology`).
 
 To require all allocated GPUs inside one block, add a same-fabric constraint.
 Both jobs below use the same partition and discovered topology:

@@ -1591,6 +1591,8 @@ fn cyclic_topology_defers_before_locality_search() {
     };
     let mut incoming = request(1, 0);
     incoming.spec.topology = Some("tree".into());
+    // Only a multi-node placement walks the tree.
+    incoming.spec.num_nodes = 2;
     let state = ClusterState {
         topologies: &spur_core::topology::TopologySet::single(
             spur_core::topology::DEFAULT_TOPOLOGY,
@@ -1620,6 +1622,8 @@ fn oversized_topology_parent_defers_before_ancestor_cloning() {
     };
     let mut incoming = request(1, 0);
     incoming.spec.topology = Some("tree".into());
+    // Only a multi-node placement walks the tree.
+    incoming.spec.num_nodes = 2;
     let state = ClusterState {
         topologies: &spur_core::topology::TopologySet::single(
             spur_core::topology::DEFAULT_TOPOLOGY,
