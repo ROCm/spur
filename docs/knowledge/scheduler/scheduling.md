@@ -69,6 +69,10 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   earliest-starting first, never across leaves without a common parent, else
   `TopologyUnavailable` (reported as `Resources` plus a description). `TopoOptional` skips it for
   jobs without a switch count. Immediate placement shares `plan_placement`, so trials obey it.
+- An enforced block topology routes every placement in its partitions, single-node included,
+  through `topology::place_in_blocks`: the smallest `block_sizes` level that holds the job (aligned
+  runs of base blocks in file order; none big enough means the whole topology), earliest start,
+  then fewest available nodes. Nodes outside every base block are never used.
 - `--switches` (`JobSpec::switches`) caps the leaves while `SwitchRequest::still_waiting`, counted
   from the later of submit and begin time; failures there are `SwitchesUnavailable`. The wait is
   resolved against `max_switch_wait_secs` at submit, because the scheduler has no config.

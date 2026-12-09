@@ -162,6 +162,29 @@ request a switch count with ``--switches``; other jobs are placed without it.
    file = "/etc/spur/topology.yaml"
    topology_param = ["TopoOptional"]
 
+Placement in a block topology
+-----------------------------
+
+A block topology from ``[topology] file`` is enforced the way Slurm's
+topology/block plugin enforces it. ``block_sizes`` lists the base block size
+followed by the larger sizes that are enforced; a block at a larger size is an
+aligned run of consecutive base blocks in file order. With
+``block_sizes: [8, 16, 32]``, a 16-node block is ``b0+b1`` or ``b2+b3``, never
+``b1+b2``.
+
+A job is placed inside one block of the smallest size that can hold it. Among
+blocks that can, the one whose nodes are free soonest wins, then the one with
+the fewest available nodes, which keeps large blocks free for large jobs.
+Inside that block the job takes as few smaller blocks and base blocks as it
+can. A job larger than the biggest enforced size may use any blocks. If no
+block can hold the job, it waits with reason ``Resources`` and a description
+naming the topology.
+
+As in Slurm, a partition with a block topology only uses nodes listed in some
+block, for single-node jobs too. Nodes named with an additive ``--nodelist``
+must all fall in the chosen block, or the job cannot run.
+``TopoOptional`` applies to block topologies as it does to trees.
+
 Inspecting topologies
 ---------------------
 

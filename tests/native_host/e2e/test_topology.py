@@ -215,3 +215,44 @@ def test_switches_waits_for_one_leaf_then_spans(unstarted_cluster):
     wait_job_state(c, job, "R", timeout=150)
     assert _allocated(c, job) == {names[0], names[2]}
     _cancel(c, job, *busy)
+
+
+def _block_yaml(names, sizes="[2, 4]"):
+    return "\n".join([
+        "- topology: rack",
+        "  cluster_default: true",
+        "  block:",
+        f"    block_sizes: {sizes}",
+        "    blocks:",
+        "      - block: b0",
+        f"        nodes: {names[0]},{names[1]}",
+        "      - block: b1",
+        f"        nodes: {names[2]},{names[3]}",
+    ]) + "\n"
+
+
+def _block_of(names, node):
+    return 0 if node in names[:2] else 1
+
+
+def test_block_topology_is_enforced(unstarted_cluster):
+    """E5a: a job stays inside one block while one fits it."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _block_yaml(names, sizes="[2]"))
+    c.start({"topology": {"file": path}})
+
+    pair = _submit(c, "-N", "2")
+    wait_job_state(c, pair, "R", timeout=60)
+    assert len({_block_of(names, node) for node in _allocated(c, pair)}) == 1
+    _cancel(c, pair)
+
+    busy = [_submit(c, "-N", "1", "--exclusive", "-w", node) for node in (names[1], names[3])]
+    for job in busy:
+        wait_job_state(c, job, "R", timeout=60)
+    waiting = _submit(c, "-N", "2")
+    wait_job_state(c, waiting, "PD", timeout=30)
+    _cancel(c, busy[0])
+    wait_job_state(c, waiting, "R", timeout=60)
+    assert _allocated(c, waiting) == {names[0], names[1]}
+    _cancel(c, waiting, busy[1])
