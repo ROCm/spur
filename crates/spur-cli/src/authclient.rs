@@ -120,8 +120,10 @@ pub fn refuse_ungranted_socket_mounts(mounts: &[String], granted: bool) -> anyho
     let Ok(socket) = resolve_socket_path(&cluster) else {
         return Ok(());
     };
-    for m in mounts {
-        let source = m.split(':').next().unwrap_or_default();
+    let entries = spur_core::container_mount::split(mounts)
+        .map_err(|e| anyhow::anyhow!("--container-mounts: {e}"))?;
+    for m in entries {
+        let source = m.split(':').next().unwrap_or_default().trim();
         if spur_core::native_mint::mount_source_exposes_socket(source, &socket) {
             anyhow::bail!(
                 "--container-mounts entry '{m}' would expose the credential socket {}, which \
@@ -445,6 +447,8 @@ mod tests {
             refuse_ungranted_socket_mounts(&mounts(&["/run/spur/c1/auth.sock:/s:ro"]), false);
         let granted = refuse_ungranted_socket_mounts(&mounts(&["/run/spur:/run/spur"]), true);
         let unrelated = refuse_ungranted_socket_mounts(&mounts(&["/data:/data"]), false);
+        let second_listed =
+            refuse_ungranted_socket_mounts(&mounts(&["/data:/data, /run/spur : /s"]), false);
         let sbatch = crate::sbatch::build_sbatch_job_spec(
             <crate::sbatch::SbatchArgs as clap::Parser>::parse_from([
                 "sbatch",
@@ -468,6 +472,11 @@ mod tests {
         assert!(socket_ro.is_err());
         assert!(granted.is_ok(), "the flag allows the mount");
         assert!(unrelated.is_ok());
+        let second_listed = second_listed.unwrap_err().to_string();
+        assert!(
+            second_listed.contains("'/run/spur : /s'"),
+            "{second_listed}"
+        );
         assert!(sbatch.is_err(), "sbatch refuses it before submitting");
     }
 
