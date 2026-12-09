@@ -34,6 +34,13 @@ is now applied. Upgrade every controller before using them: an older controller 
 places jobs without them. Clients built before this release reject the
 options.
 
+Topology job environment
+------------------------
+
+``SLURM_TOPOLOGY_ADDR``, ``SLURM_TOPOLOGY_ADDR_PATTERN`` and
+``SLURM_JOB_SEGMENT_SIZE`` need both an upgraded controller and an upgraded
+agent on the node. Until both are upgraded, jobs on that node run without them.
+
 Partition topologies
 --------------------
 

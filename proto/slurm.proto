@@ -1456,6 +1456,10 @@ message LaunchJobRequest {
   // How long the supervisor holds the job at its start gate before giving up, in seconds.
   // 0 = the agent's default.
   uint32 start_gate_timeout_secs = 18;
+  // This node's SLURM_TOPOLOGY_ADDR and SLURM_TOPOLOGY_ADDR_PATTERN in the cluster default
+  // topology. Empty from older controllers; the agent then sets neither.
+  string topology_addr = 19;
+  string topology_addr_pattern = 20;
 }
 
 // Why a launch was rejected, when the controller's response depends on it.
@@ -1929,6 +1933,9 @@ message RegisterJobAllocationRequest {
   // its own gets, Slurm-parity. 0 = unknown (older controller); the agent
   // falls back to its own detected total.
   uint64 node_memory_ceiling_mb = 14;
+  // See LaunchJobRequest.topology_addr.
+  string topology_addr = 15;
+  string topology_addr_pattern = 16;
 }
 
 message RegisterJobAllocationResponse {

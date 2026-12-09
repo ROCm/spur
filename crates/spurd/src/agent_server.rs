@@ -1496,6 +1496,14 @@ mod gpu_deny_tests {
     }
 }
 
+/// An address from the controller; empty from older controllers.
+fn topology_addr_from(addr: &str, pattern: &str) -> Option<spur_core::topology::TopologyAddr> {
+    (!addr.is_empty()).then(|| spur_core::topology::TopologyAddr {
+        addr: addr.to_string(),
+        pattern: pattern.to_string(),
+    })
+}
+
 pub struct TrackedJob {
     fabric_binding: Option<spur_core::fabric_binding::FabricBinding>,
     gpu_binding: Option<spur_core::gpu_binding::GpuBinding>,
@@ -1530,6 +1538,9 @@ pub struct TrackedJob {
     /// The job's cgroup, owned here so every launch path into the job can reach
     /// it. `None` when cgroup enforcement is off or no cgroup was created.
     cgroup_path: Option<std::path::PathBuf>,
+    /// This node's topology address from the controller, for step
+    /// environments. In memory only: `None` after an agent restart.
+    topology_addr: Option<spur_core::topology::TopologyAddr>,
 }
 
 impl crate::reporter::HeldRun for TrackedJob {
@@ -2673,6 +2684,7 @@ fn tracked_from_session(descriptor: &crate::stepd::StepdDescriptor, owns_job: bo
         nodelist: descriptor.resources.nodelist.clone(),
         mpi: descriptor.resources.mpi.clone(),
         run_attempt: descriptor.run_attempt,
+        topology_addr: None,
     }
 }
 
@@ -8109,6 +8121,11 @@ impl SlurmAgent for AgentService {
         senv.set_with_slurm_twin("SPUR_CPUS_ON_NODE", cpus_on_node);
         SpurEnv::set_per_gpu(&mut senv, &spec);
         senv.set("SPUR_CONTROLLER_ADDR", &self.reporter.controller_addr);
+        let topology_addr = topology_addr_from(&req.topology_addr, &req.topology_addr_pattern);
+        senv.set_topology_addr(topology_addr.as_ref());
+        if spec.segment_size > 0 {
+            senv.set_with_slurm_twin("SPUR_JOB_SEGMENT_SIZE", spec.segment_size);
+        }
 
         if array_job_id != 0 {
             senv.set_with_slurm_twin("SPUR_ARRAY_JOB_ID", array_job_id);
@@ -8789,6 +8806,7 @@ impl SlurmAgent for AgentService {
                         mpi: spec.mpi.clone(),
                         run_attempt,
                         cgroup_path: pty_cgroup_path.clone().or(result.cgroup_path),
+                        topology_addr: topology_addr.clone(),
                     },
                 );
                 if let Some(tracked) = jobs.get_mut(&job_id) {
@@ -9765,6 +9783,7 @@ impl SlurmAgent for AgentService {
                 // older controller keeps the previous stale-report-disabled behavior.
                 run_attempt: req.run_attempt,
                 cgroup_path,
+                topology_addr: topology_addr_from(&req.topology_addr, &req.topology_addr_pattern),
             },
         );
         // Commit under `running`, the order commit_job expects, so the job is
@@ -10051,6 +10070,7 @@ impl SlurmAgent for AgentService {
             allocation,
             job_nodelist,
             job_gated_rdma,
+            job_topology_addr,
         ) = {
             let jobs = self.running.lock().await;
             let tracked = jobs.get(&job_id).ok_or_else(|| {
@@ -10099,6 +10119,7 @@ impl SlurmAgent for AgentService {
                 Self::tracked_allocation(tracked),
                 tracked.nodelist.clone(),
                 tracked.gated_rdma.clone(),
+                tracked.topology_addr.clone(),
             )
         };
         self.check_step_allocation(&allocation, &job_nodelist)
@@ -10188,6 +10209,7 @@ impl SlurmAgent for AgentService {
         senv.set_with_slurm_twin("SPUR_NODELIST", &step_nodelist);
         senv.set_with_slurm_twin("SPUR_JOB_NODELIST", &job_nodelist);
         senv.set_with_slurm_twin("SPUR_CPUS_ON_NODE", cpus);
+        senv.set_topology_addr(job_topology_addr.as_ref());
         spur_core::task_launch::apply_gpu_bind_env(&mut gpu_env, &req.environment, &launch_gpus);
         senv.extend(&gpu_env);
         // The executor renumbers only the plan's env, not what the step inherited.
@@ -13745,6 +13767,7 @@ impl TrackedJob {
             mpi: String::new(),
             run_attempt: 0,
             cgroup_path,
+            topology_addr: None,
         }
     }
 }
@@ -13808,6 +13831,18 @@ impl AgentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_controller_sends_no_topology_addr() {
+        assert_eq!(topology_addr_from("", ""), None);
+        assert_eq!(
+            topology_addr_from("spine.leaf0.n1", "switch.switch.node"),
+            Some(spur_core::topology::TopologyAddr {
+                addr: "spine.leaf0.n1".into(),
+                pattern: "switch.switch.node".into(),
+            })
+        );
+    }
     use spur_core::device::Device;
     use spur_core::resource::ResourceSet;
     use tonic::Request;
@@ -27406,6 +27441,7 @@ mod tests {
             mpi: String::new(),
             run_attempt: 0,
             cgroup_path: None,
+            topology_addr: None,
         };
         svc.insert_test_job(job_id, tracked).await;
 
@@ -29049,6 +29085,7 @@ mod tests {
                 mpi: String::new(),
                 run_attempt,
                 cgroup_path: None,
+                topology_addr: None,
             };
             (t, pid)
         }
@@ -29602,6 +29639,7 @@ mod tests {
                 nodelist: String::new(),
                 mpi: String::new(),
                 run_attempt,
+                topology_addr: None,
             }
         }
         let job_id = 903;
@@ -29693,6 +29731,7 @@ mod tests {
                 nodelist: String::new(),
                 mpi: String::new(),
                 run_attempt: 1,
+                topology_addr: None,
             },
         )
         .await;

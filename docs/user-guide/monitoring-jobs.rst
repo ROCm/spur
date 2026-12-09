@@ -1062,7 +1062,8 @@ outside a grace) and ``end_time``. While the job is still running, ``end_time``
 is the projected end of its grace, not the time it finished: use ``job_state``
 to tell whether a job has ended. The same job object also reports
 ``cpus_per_gpu`` and ``memory_per_gpu``, both ``null`` when the job did not
-request them.
+request them, and its topology requests (``required_switches``,
+``segment_size`` and others; see :doc:`/admin-guide/topology`).
 
 Kubernetes cluster jobs
 ~~~~~~~~~~~~~~~~~~~~~~~

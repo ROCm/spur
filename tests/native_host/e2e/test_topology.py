@@ -326,3 +326,39 @@ def test_hostlist_functions_name_topology_units(unstarted_cluster):
 
     code, out = c.cli_with_exit(["sbatch", "-w", "block{nope}", "--wrap", "true"])
     assert code != 0 and "no unit" in out, out
+
+
+def test_jobs_see_their_topology_address(unstarted_cluster):
+    """E9: SLURM_TOPOLOGY_ADDR(_PATTERN) and SLURM_JOB_SEGMENT_SIZE."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _tree_yaml(names))
+    c.start({"topology": {"file": path}})
+
+    out = f"{c.remote_dir}/topo-addr.out"
+    job = c.sbatch([
+        "-N", "1", "-w", names[3], "-o", out, "--wrap",
+        'echo "ADDR=$SLURM_TOPOLOGY_ADDR PATTERN=$SLURM_TOPOLOGY_ADDR_PATTERN"; '
+        'srun -N 1 sh -c \'echo "STEP=$SLURM_TOPOLOGY_ADDR"\'; echo TOPO_DONE',
+    ])
+    assert parse_job_id(job), job
+    content = c.wait_output(out, "TOPO_DONE", timeout=120)
+    assert f"ADDR=spine.leaf1.{names[3]} PATTERN=switch.switch.node" in content, content
+    assert f"STEP=spine.leaf1.{names[3]}" in content, content
+
+
+def test_segment_size_reaches_the_job_environment(unstarted_cluster):
+    """E9: a block job sees its segment size and block address."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _block_yaml(names, sizes="[2]"))
+    c.start({"topology": {"file": path}})
+
+    out = f"{c.remote_dir}/segment-env.out"
+    job = c.sbatch([
+        "-N", "2", "--segment=2", "-o", out, "--wrap",
+        'echo "SEG=$SLURM_JOB_SEGMENT_SIZE PATTERN=$SLURM_TOPOLOGY_ADDR_PATTERN"; echo SEG_DONE',
+    ])
+    assert parse_job_id(job), job
+    content = c.wait_output(out, "SEG_DONE", timeout=120)
+    assert "SEG=2 PATTERN=block.node" in content, content

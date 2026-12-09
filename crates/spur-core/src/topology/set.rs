@@ -117,6 +117,93 @@ pub struct NamedTopology {
     pub enforced: bool,
 }
 
+/// A node's place in a topology, as Slurm's `SLURM_TOPOLOGY_ADDR` and
+/// `SLURM_TOPOLOGY_ADDR_PATTERN` report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyAddr {
+    pub addr: String,
+    pub pattern: String,
+}
+
+impl NamedTopology {
+    /// Slurm's node addresses: a tree gives one hostlist of the node's
+    /// switches per level, top level first (`spine.leaf0.n1`,
+    /// `switch.switch.node`); a block gives `b0.n1` (`block.node`); a flat
+    /// topology, or a node in no block, gives the bare node name (`node`).
+    pub fn node_addrs<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, TopologyAddr> {
+        let bare = |node: &str| TopologyAddr {
+            addr: node.to_string(),
+            pattern: "node".into(),
+        };
+        match &self.topology {
+            Topology::Tree(tree) if !tree.switches.is_empty() => {
+                let levels = tree.slurm_levels();
+                let top = levels.values().copied().max().unwrap_or(0);
+                let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+                for sw in tree.switches.values() {
+                    for child in &sw.children {
+                        parents.entry(child.as_str()).or_default().push(&sw.name);
+                    }
+                }
+                let pattern = format!("{}node", "switch.".repeat(top as usize + 1));
+                nodes
+                    .into_iter()
+                    .map(|node| {
+                        let mut by_level: Vec<Vec<String>> = vec![Vec::new(); top as usize + 1];
+                        let mut seen = HashSet::new();
+                        let mut stack: Vec<&str> = tree
+                            .node_switch
+                            .get(node)
+                            .map(String::as_str)
+                            .into_iter()
+                            .collect();
+                        while let Some(name) = stack.pop() {
+                            if !seen.insert(name) {
+                                continue;
+                            }
+                            if let Some(&level) = levels.get(name) {
+                                by_level[level as usize].push(name.to_string());
+                            }
+                            stack.extend(parents.get(name).into_iter().flatten());
+                        }
+                        let mut addr: String = by_level
+                            .iter()
+                            .rev()
+                            .map(|names| format!("{}.", crate::hostlist::compress(names)))
+                            .collect();
+                        addr.push_str(node);
+                        let addr = TopologyAddr {
+                            addr,
+                            pattern: pattern.clone(),
+                        };
+                        (node.to_string(), addr)
+                    })
+                    .collect()
+            }
+            Topology::Block(blocks) => nodes
+                .into_iter()
+                .map(|node| {
+                    let addr = match blocks.tree.node_switch.get(node) {
+                        Some(block) => TopologyAddr {
+                            addr: format!("{block}.{node}"),
+                            pattern: "block.node".into(),
+                        },
+                        None => bare(node),
+                    };
+                    (node.to_string(), addr)
+                })
+                .collect(),
+            _ => nodes
+                .into_iter()
+                .map(|node| (node.to_string(), bare(node)))
+                .collect(),
+        }
+    }
+}
+
 /// Named topologies, shaped like Slurm's `topology.yaml`.
 ///
 /// Never empty: without topology configuration it holds one flat `default`,
@@ -438,5 +525,52 @@ mod tests {
         for request in [None, Some("none"), Some("TREE"), Some("flat")] {
             assert!(!wants_locality(request), "{request:?}");
         }
+    }
+
+    fn addr(topology: &NamedTopology, node: &str) -> (String, String) {
+        let addr = topology.node_addrs([node]).remove(node).expect("address");
+        (addr.addr, addr.pattern)
+    }
+
+    #[test]
+    fn topology_addr_for_tree_node() {
+        let file = crate::topology::TopologyFile::parse_conf(
+            "SwitchName=leaf0 Nodes=n[0-1]\nSwitchName=leaf1 Nodes=n[2-3]\n\
+             SwitchName=spine0 Switches=leaf[0-1]\nSwitchName=spine1 Switches=leaf1\n\
+             SwitchName=core Switches=spine[0-1]\n",
+        )
+        .expect("valid tree");
+        let tree = &file.topologies[0];
+        assert_eq!(
+            addr(tree, "n0"),
+            (
+                "core.spine0.leaf0.n0".into(),
+                "switch.switch.switch.node".into()
+            )
+        );
+        assert_eq!(addr(tree, "n3").0, "core.spine[0-1].leaf1.n3");
+        assert_eq!(addr(tree, "n9").0, "...n9");
+    }
+
+    #[test]
+    fn topology_addr_for_block_node() {
+        let file = crate::topology::TopologyFile::parse_conf("BlockName=b0 Nodes=n[0-1]\n")
+            .expect("valid blocks");
+        let blocks = &file.topologies[0];
+        assert_eq!(addr(blocks, "n1"), ("b0.n1".into(), "block.node".into()));
+        assert_eq!(addr(blocks, "n7"), ("n7".into(), "node".into()));
+    }
+
+    #[test]
+    fn no_topology_addr_without_tree() {
+        assert_eq!(
+            addr(&named("flat", true), "n0"),
+            ("n0".into(), "node".into())
+        );
+        let empty = NamedTopology {
+            topology: Topology::Tree(TopologyTree::from_switches(&[])),
+            ..named("tree", true)
+        };
+        assert_eq!(addr(&empty, "n0"), ("n0".into(), "node".into()));
     }
 }

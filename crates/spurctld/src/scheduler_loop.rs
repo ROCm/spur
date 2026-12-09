@@ -3110,6 +3110,7 @@ struct AgentDispatchParams<'a> {
     script_placement: ResolvedPlacement,
     /// 0 keeps the agent's default gate timeout; a cluster job holds its script far longer.
     start_gate_timeout_secs: u32,
+    topology_addr: Option<spur_core::topology::TopologyAddr>,
 }
 
 /// Resolved output paths reported by an agent after a successful launch.
@@ -3397,6 +3398,16 @@ async fn dispatch_to_agent(
             node_memory_ceiling_mb: params.node_memory_ceiling_mb,
             script_placement: params.script_placement.to_string(),
             start_gate_timeout_secs: params.start_gate_timeout_secs,
+            topology_addr: params
+                .topology_addr
+                .as_ref()
+                .map(|t| t.addr.clone())
+                .unwrap_or_default(),
+            topology_addr_pattern: params
+                .topology_addr
+                .as_ref()
+                .map(|t| t.pattern.clone())
+                .unwrap_or_default(),
         })
         .await
         .map_err(dispatch_error_from_status)?;
@@ -3502,6 +3513,7 @@ struct AllocationRegisterParams {
     run_attempt: u32,
     /// The node's schedulable memory; see `AgentDispatchParams::node_memory_ceiling_mb`.
     node_memory_ceiling_mb: u64,
+    topology_addr: Option<spur_core::topology::TopologyAddr>,
 }
 
 /// Register a srun-only allocation on a node agent without launching a batch process.
@@ -3535,6 +3547,16 @@ async fn register_allocation_to_agent(
             user: params.user.clone(),
             run_attempt: params.run_attempt,
             node_memory_ceiling_mb: params.node_memory_ceiling_mb,
+            topology_addr: params
+                .topology_addr
+                .as_ref()
+                .map(|t| t.addr.clone())
+                .unwrap_or_default(),
+            topology_addr_pattern: params
+                .topology_addr
+                .as_ref()
+                .map(|t| t.pattern.clone())
+                .unwrap_or_default(),
         })
         .await
         .map_err(|s| RegisterError::Failed(s.into()))?
@@ -3621,6 +3643,7 @@ async fn register_allocation_on_nodes(
     let mut failures = 0u32;
     let total = dispatch_nodes.len() as u32;
     let dispatch_timeout = dispatch_deadline(&cluster);
+    let topology_addrs = cluster.topology_addrs(&dispatch_nodes);
 
     let mut set = tokio::task::JoinSet::new();
     for node_name in &dispatch_nodes {
@@ -3667,6 +3690,7 @@ async fn register_allocation_on_nodes(
             work_dir: spec.work_dir.clone(),
             run_attempt,
             node_memory_ceiling_mb,
+            topology_addr: topology_addrs.get(node_name).cloned(),
         };
         // Held for the whole call: a cut taken before this lands must not read
         // this job's absence as meaningful — the node's own answer is what the
@@ -3962,6 +3986,9 @@ async fn confirm_dispatch_on_nodes(
     run_attempt: u32,
     task_fanout: bool,
 ) -> DispatchConfirmOutcome {
+    let mut spec = spec;
+    spec.segment_size = cluster.effective_segment_size(&spec);
+    let topology_addrs = cluster.topology_addrs(&dispatch_nodes);
     let mut successes = 0u32;
     let mut failures = 0u32;
     let mut reserved_held = 0u32;
@@ -4122,6 +4149,7 @@ async fn confirm_dispatch_on_nodes(
                 node_memory_ceiling_mb,
                 script_placement,
                 start_gate_timeout_secs,
+                topology_addr: topology_addrs.get(node_name.as_str()).cloned(),
             };
             let pmix_plan = match build_pmix_plan_proto(&params, &spec, tasks_per_node) {
                 Ok(Some(plan)) => plan,
@@ -4175,6 +4203,7 @@ async fn confirm_dispatch_on_nodes(
         let node_index = node_idx as u32;
         let is_primary = task_offset == 0;
         let target_node = node_name.clone();
+        let topology_addr = topology_addrs.get(node_name.as_str()).cloned();
         let result_node = node_name.clone();
         let allocated = per_node_allocs.get(node_name).cloned().unwrap_or_default();
         let allocated_nodelist = allocated_nodelist.clone();
@@ -4214,6 +4243,7 @@ async fn confirm_dispatch_on_nodes(
                 node_memory_ceiling_mb,
                 script_placement,
                 start_gate_timeout_secs,
+                topology_addr,
             };
             let dispatch = dispatch_to_agent(&agent_addr, &params);
             // The join below drains every node, so one agent that accepts the call and never answers
