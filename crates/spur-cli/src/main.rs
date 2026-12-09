@@ -5,6 +5,7 @@ mod auth_keys;
 mod boolean;
 mod clap_exit;
 mod env_defaults;
+mod exclusive;
 mod exec;
 mod exit_fmt;
 mod export_env;

@@ -329,9 +329,10 @@ comma-separated partition lists. Partition names have no built-in rack meaning.
 
 Bare ``--exclusive`` retains whole-node allocation semantics. Combined with the
 same-fabric constraint, every GPU reserved on an exclusive node must belong to
-the selected block. ``ExclusiveTopo=YES`` is rejected for partitions; reserving a
-node does not reserve all nodes in its block. ``ExclusiveTopo=NO`` is accepted as
-Slurm's default. Steps inherit their parent allocation's
+the selected block. Reserving a node does not reserve all nodes in its block;
+whole-block exclusivity (``--exclusive=topo`` and a partition's
+``Exclusive=TOPO``) belongs to block topologies from the topology file, see
+:doc:`topology`. Steps inherit their parent allocation's
 binding. Adding a GPU property constraint to an existing step is rejected; specify
 it when creating the allocation.
 

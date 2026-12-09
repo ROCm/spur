@@ -215,6 +215,16 @@ of whose possible nodes is in a block (see below). As in Slurm, a job with
 segments cannot also name only some of its nodes with an additive
 ``--nodelist``.
 
+``--exclusive=topo`` gives a job its base blocks alone, as in Slurm: the job
+only starts in base blocks no other job is using, and the rest of each base
+block it uses stays empty until it ends. It implies ``--exclusive``. A
+partition's ``exclusive_topo = true`` (``scontrol`` ``Exclusive=TOPO``, or the
+deprecated ``ExclusiveTopo=YES``) applies it to every job submitted there; the
+setting is resolved when the job is submitted. Only block topologies support
+it: a job asking for it in a partition without a block topology from the
+topology file is rejected. A job none of whose possible nodes is in a block
+(see below) only gets whole nodes, as with plain ``--exclusive``.
+
 A job that could use some node listed in a block, single-node jobs included,
 only runs on block nodes. A job none of whose possible nodes (by partition,
 ``--nodelist``, ``--exclude``, ``--constraint`` and ``--reservation``) is in a

@@ -16,7 +16,7 @@ use spur_core::topology::{
 };
 
 use crate::partition_cap::PartitionNodeUsage;
-use crate::topology::SegmentPlan;
+use crate::topology::BlockOptions;
 
 /// An assignment of a job to one or more nodes.
 #[derive(Debug, Clone)]
@@ -49,9 +49,10 @@ pub enum TopologyShape<'a> {
     /// Placement must stay under one switch of this tree.
     Enforced(&'a TopologyTree),
     /// Placement must stay inside one block (or aggregated level) of these
-    /// blocks, and never uses nodes outside every block; as these segments
-    /// when set. Only a job that could use some block node gets this shape.
-    EnforcedBlocks(&'a BlockTopology, Option<SegmentPlan>),
+    /// blocks, never uses nodes outside every block, and honors these options
+    /// (segments, whole blocks). Only a job that could use some block node
+    /// gets this shape.
+    EnforcedBlocks(&'a BlockTopology, BlockOptions),
     /// Placement prefers nodes close together in this tree.
     Hint(&'a TopologyTree),
     /// Topology does not change where the job goes.
@@ -72,6 +73,25 @@ impl<'a> TopologyShape<'a> {
                 false
             }
         }
+    }
+}
+
+/// The topology `partition` selects among `partitions`, looked up in
+/// `topologies`; `None`, or a partition that selects none, gets the cluster
+/// default.
+pub fn partition_topology<'a>(
+    topologies: &'a TopologySet,
+    partitions: &'a [Partition],
+    partition: Option<&str>,
+) -> PartitionTopology<'a> {
+    let selected = partition
+        .and_then(|name| partitions.iter().find(|p| p.name == name))
+        .and_then(|p| p.topology.as_deref());
+    match selected {
+        None => PartitionTopology::Known(topologies.cluster_default()),
+        Some(name) => topologies
+            .get(name)
+            .map_or(PartitionTopology::Unknown(name), PartitionTopology::Known),
     }
 }
 
@@ -100,16 +120,7 @@ impl<'a> ClusterState<'a> {
     /// The topology placement uses in `partition`. `None` is a placement not
     /// scoped to one partition and gets the cluster default.
     pub fn topology_for(&self, partition: Option<&str>) -> PartitionTopology<'a> {
-        let selected = partition
-            .and_then(|name| self.partitions.iter().find(|p| p.name == name))
-            .and_then(|p| p.topology.as_deref());
-        match selected {
-            None => PartitionTopology::Known(self.topologies.cluster_default()),
-            Some(name) => self
-                .topologies
-                .get(name)
-                .map_or(PartitionTopology::Unknown(name), PartitionTopology::Known),
-        }
+        partition_topology(self.topologies, self.partitions, partition)
     }
 
     /// Node locality of the topology placement uses in `partition`; `None`
@@ -137,8 +148,11 @@ impl<'a> ClusterState<'a> {
         {
             let partition =
                 partition.and_then(|name| self.partitions.iter().find(|p| p.name == name));
-            let segments = crate::topology::segment_plan(job, partition);
-            return Some(TopologyShape::EnforcedBlocks(blocks, segments));
+            let options = BlockOptions {
+                segments: crate::topology::segment_plan(job, partition),
+                whole_blocks: job.spec.exclusive_topo,
+            };
+            return Some(TopologyShape::EnforcedBlocks(blocks, options));
         }
         if job.spec.num_nodes <= 1 {
             return Some(TopologyShape::Unshaped);

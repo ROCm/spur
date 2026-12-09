@@ -1861,6 +1861,7 @@ fn history_job_info(r: &db::JobRecord, show_actors: bool) -> JobInfo {
         segment_size: 0,
         spread_segments: false,
         consolidate_segments: false,
+        exclusive_topo: false,
         k8s: None,
     }
 }
