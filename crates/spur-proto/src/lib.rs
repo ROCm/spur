@@ -39,6 +39,11 @@ pub const REFUSAL_RESERVED_CPUS_HELD: &str = "reserved-cpus-held";
 /// the job's other steps, so the step stays runnable and srun retries it.
 pub const REFUSAL_STEP_SHARE_BUSY: &str = "step-share-busy";
 
+/// [`LAUNCH_REFUSAL_HEADER`] value on a `FailedPrecondition` start of a cluster job's k0s
+/// component: the job's memory on that node cannot hold the role's Kubernetes, which no retry
+/// changes. An older controller ignores it and retries as for any refused start.
+pub const REFUSAL_ALLOCATION_TOO_SMALL: &str = "allocation-too-small";
+
 fn has_launch_refusal(status: &tonic::Status, value: &str) -> bool {
     status
         .metadata()
@@ -68,6 +73,22 @@ pub fn step_share_busy(message: impl Into<String>) -> tonic::Status {
 pub fn is_step_share_busy(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::ResourceExhausted
         && has_launch_refusal(status, REFUSAL_STEP_SHARE_BUSY)
+}
+
+/// Builds the `FailedPrecondition` status for a cluster start whose allocation is too small.
+pub fn allocation_too_small(message: impl Into<String>) -> tonic::Status {
+    let mut status = tonic::Status::failed_precondition(message);
+    status.metadata_mut().insert(
+        LAUNCH_REFUSAL_HEADER,
+        tonic::metadata::MetadataValue::from_static(REFUSAL_ALLOCATION_TOO_SMALL),
+    );
+    status
+}
+
+/// Whether `status` refuses a cluster start because the allocation is too small.
+pub fn is_allocation_too_small(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && has_launch_refusal(status, REFUSAL_ALLOCATION_TOO_SMALL)
 }
 
 /// Transient and transport failures, including a client-side request timeout,
@@ -574,6 +595,18 @@ mod tests {
             tonic::metadata::MetadataValue::from_static(crate::REFUSAL_STEP_SHARE_BUSY),
         );
         assert!(!crate::is_step_share_busy(&wrong_code));
+    }
+
+    #[test]
+    fn an_allocation_too_small_refusal_is_recognised_only_with_its_marker() {
+        let refused = crate::allocation_too_small("512 MiB is too small");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(crate::is_allocation_too_small(&refused));
+        assert!(!crate::is_step_share_busy(&refused));
+        assert!(!crate::controller_rpc_retryable(&refused));
+        assert!(!crate::is_allocation_too_small(
+            &tonic::Status::failed_precondition("another job's component")
+        ));
     }
 
     #[test]

@@ -3012,7 +3012,26 @@ const START_BACKOFF_MAX: Duration = Duration::from_secs(600);
 pub(crate) enum StartOutcome {
     Started,
     Failed(String),
+    /// The agent refused because the job's allocation on the node cannot hold its role. Nothing
+    /// a retry changes, so a job cluster fails at once.
+    AllocationTooSmall(String),
     TimedOut,
+}
+
+/// Why a start RPC did not answer `started`.
+#[derive(Debug)]
+pub(crate) struct StartError {
+    detail: String,
+    allocation_too_small: bool,
+}
+
+impl From<String> for StartError {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            allocation_too_small: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3088,9 +3107,38 @@ impl StartTracker {
             let reason = match outcome {
                 StartOutcome::Started => continue,
                 StartOutcome::Failed(detail) => format!("start failed: {detail}"),
+                StartOutcome::AllocationTooSmall(detail) => {
+                    let reason = format!("start refused on {node}: {detail}");
+                    if self.fail_job_for_small_allocation(cluster, key, &reason) {
+                        continue;
+                    }
+                    reason
+                }
                 StartOutcome::TimedOut => "start timed out".to_string(),
             };
             self.record_failure(cluster, key, &node, &reason, phase, now);
+        }
+    }
+
+    /// Ends the job cluster's job with the agent's reason: a refusal like this repeats on every
+    /// start, so waiting out the provisioning timeout would only hold the nodes. The job's
+    /// failure starts the usual teardown of every node. `false` when nothing was failed, which
+    /// leaves the refusal to be recorded like any other failed start.
+    fn fail_job_for_small_allocation(
+        &mut self,
+        cluster: &ClusterManager,
+        key: ClusterKey,
+        reason: &str,
+    ) -> bool {
+        let ClusterKey::Job(job) = key else {
+            return false;
+        };
+        match cluster.propose_cluster_job_failure(job, reason.to_string()) {
+            Ok(failed) => failed,
+            Err(e) => {
+                warn!(job_id = job, error = %e, "could not fail the cluster job for its too small allocation");
+                false
+            }
         }
     }
 
@@ -3254,11 +3302,12 @@ pub(crate) fn set_reason_if_changed(
 
 /// `None` is a start that did not answer within `START_TIMEOUT`.
 fn start_outcome(
-    reply: Option<Result<spur_proto::proto::StartClusterComponentResponse, String>>,
+    reply: Option<Result<spur_proto::proto::StartClusterComponentResponse, StartError>>,
 ) -> StartOutcome {
     match reply {
         None => StartOutcome::TimedOut,
-        Some(Err(detail)) => StartOutcome::Failed(detail),
+        Some(Err(e)) if e.allocation_too_small => StartOutcome::AllocationTooSmall(e.detail),
+        Some(Err(e)) => StartOutcome::Failed(e.detail),
         Some(Ok(r)) if r.started => StartOutcome::Started,
         Some(Ok(r)) => StartOutcome::Failed(r.message),
     }
@@ -3282,11 +3331,18 @@ pub(crate) fn spawn_start_component(
         let fut = async {
             let mut client = crate::agent_client::connect(endpoint)
                 .await
-                .map_err(|e| format!("connect to agent failed: {e}"))?;
+                .map_err(|e| StartError::from(format!("connect to agent failed: {e}")))?;
             client
                 .start_cluster_component(request)
                 .await
-                .map_err(|e| format!("start_cluster_component failed: {}", e.message()))
+                .map_err(|e| StartError {
+                    allocation_too_small: spur_proto::is_allocation_too_small(&e),
+                    detail: if spur_proto::is_allocation_too_small(&e) {
+                        e.message().to_string()
+                    } else {
+                        format!("start_cluster_component failed: {}", e.message())
+                    },
+                })
         };
         let outcome = start_outcome(
             tokio::time::timeout(START_TIMEOUT, fut)
@@ -5085,8 +5141,16 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(start_outcome(None), StartOutcome::TimedOut));
+        let refused = StartError {
+            detail: "too small".into(),
+            allocation_too_small: true,
+        };
         assert!(matches!(
-            start_outcome(Some(Err("connect failed".into()))),
+            start_outcome(Some(Err(refused))),
+            StartOutcome::AllocationTooSmall(d) if d == "too small"
+        ));
+        assert!(matches!(
+            start_outcome(Some(Err("connect failed".to_string().into()))),
             StartOutcome::Failed(d) if d == "connect failed"
         ));
         assert!(matches!(

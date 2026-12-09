@@ -792,6 +792,19 @@ impl std::fmt::Display for JobRefused {
 
 impl std::error::Error for JobRefused {}
 
+/// A start refused because the job's memory on this node cannot hold the role's Kubernetes. The
+/// handler marks it so the controller fails the job at once: no retry can change it.
+#[derive(Debug)]
+pub struct AllocationRefused(String);
+
+impl std::fmt::Display for AllocationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AllocationRefused {}
+
 fn reset_pending() -> JobNotRecorded {
     JobNotRecorded(format!(
         "node {}: a reset of an earlier cluster is still running or owed on this node; retry",
@@ -2054,6 +2067,7 @@ enum AdoptOutcome {
 enum StartOutcome {
     Started(String),
     Refused(String),
+    AllocationTooSmall(String),
     Undetermined,
     JobNotRecorded(String),
     TeardownRunning,
@@ -2068,6 +2082,9 @@ impl StartOutcome {
         };
         if err.downcast_ref::<JobRefused>().is_some() {
             return Self::Refused(err.to_string());
+        }
+        if err.downcast_ref::<AllocationRefused>().is_some() {
+            return Self::AllocationTooSmall(err.to_string());
         }
         if err.downcast_ref::<UnitStateUndetermined>().is_some() {
             return Self::Undetermined;
@@ -2085,6 +2102,7 @@ impl StartOutcome {
         match self {
             Self::Started(state) => Ok(state),
             Self::Refused(message) => Err(JobRefused(message).into()),
+            Self::AllocationTooSmall(message) => Err(AllocationRefused(message).into()),
             Self::Undetermined => Err(UnitStateUndetermined.into()),
             Self::JobNotRecorded(message) => Err(JobNotRecorded(message).into()),
             Self::TeardownRunning => Err(TeardownInProgress.into()),
@@ -2173,6 +2191,11 @@ impl K0sAgent {
     /// The agent's own record of its jobs, which a cluster job's limits are derived from.
     pub fn set_job_allocation_lookup(&mut self, lookup: JobAllocationLookup) {
         self.job_allocation = Some(lookup);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_host_facts(&mut self, facts: HostFacts) {
+        self.host_facts = Arc::new(move || Ok(facts.clone()));
     }
 
     pub fn set_cgroup_config(&mut self, cgroup: spur_core::config::CgroupConfig) {
@@ -2715,7 +2738,7 @@ impl K0sAgent {
         }
         let (budget, host) = self.slice_budget(job).await?;
         let kubelet_args = kubelet_extra_args(role, job, &budget, &host).map_err(|e| {
-            JobRefused(format!(
+            AllocationRefused(format!(
                 "node {}: cluster job {job}: {e}",
                 kubernetes_node_name()
             ))
@@ -8246,6 +8269,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_allocation_too_small_for_its_role_is_refused_as_such() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = SystemctlLog::default();
+        let small = JobAllocation {
+            memory_mb: 1024,
+            ..recorded_job()
+        };
+        let agent = confined_agent(dir.path(), &log, Some(small));
+        let Err(err) = agent.confinement_for(ClusterRole::Controller, 7).await else {
+            panic!("1024 MiB cannot hold a control plane");
+        };
+        let refused = err.downcast_ref::<AllocationRefused>().expect("typed");
+        assert!(refused.to_string().contains("1280 MiB"), "{refused}");
+        assert!(
+            err.downcast_ref::<JobRefused>().is_none(),
+            "no other refusal is mistaken for it"
+        );
+        let outcome = StartOutcome::from_result(Err(err));
+        assert!(matches!(&outcome, StartOutcome::AllocationTooSmall(_)));
+        let back = outcome.into_result().unwrap_err();
+        assert!(back.downcast_ref::<AllocationRefused>().is_some());
+    }
+
+    #[tokio::test]
     async fn a_start_is_refused_while_another_jobs_reset_is_owed() {
         let dir = tempfile::TempDir::new().unwrap();
         let log = SystemctlLog::default();
@@ -8560,7 +8607,7 @@ mod tests {
             Err(e) => e,
         };
 
-        assert!(err.downcast_ref::<JobRefused>().is_some(), "{err:#}");
+        assert!(err.downcast_ref::<AllocationRefused>().is_some(), "{err:#}");
         assert!(err.to_string().contains("512 MiB"), "{err:#}");
     }
 

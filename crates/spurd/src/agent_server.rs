@@ -11673,6 +11673,12 @@ impl SlurmAgent for AgentService {
                 Err(Status::failed_precondition(e.to_string()))
             }
             Err(e)
+                if e.downcast_ref::<crate::cluster::AllocationRefused>()
+                    .is_some() =>
+            {
+                Err(spur_proto::allocation_too_small(e.to_string()))
+            }
+            Err(e)
                 if e.downcast_ref::<crate::cluster::UnitStateUndetermined>()
                     .is_some()
                     || e.downcast_ref::<crate::cluster::JobNotRecorded>().is_some()
@@ -31536,6 +31542,44 @@ mod tests {
             "{}",
             err.message()
         );
+    }
+
+    #[tokio::test]
+    async fn a_cluster_start_over_a_too_small_allocation_carries_the_refusal_marker() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut svc = cluster_job_service(dir.path());
+        let k0s = Arc::get_mut(&mut svc.k0s).expect("the agent is not shared yet");
+        k0s.set_enabled(true);
+        k0s.allow_start_under_double();
+        k0s.set_test_host_facts(crate::cluster_budget::HostFacts {
+            cpus: 4,
+            mem_total_bytes: 8 * 1024 * 1024 * 1024,
+            spur_root_memory_max_bytes: None,
+            spur_root_cpus: None,
+        });
+        k0s.set_job_allocation_lookup(Arc::new(|_| {
+            Box::pin(async {
+                Some(crate::cluster_budget::JobAllocation {
+                    cpus: 1,
+                    memory_mb: 512,
+                    memory_ceiling_mb: 0,
+                    cpu_ids: vec![0],
+                })
+            })
+        }));
+
+        let err = svc
+            .start_cluster_component(as_controller(StartClusterComponentRequest {
+                role: "worker".into(),
+                cluster_job_id: 7,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("512 MiB cannot hold a worker");
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(spur_proto::is_allocation_too_small(&err), "{err:?}");
+        assert!(err.message().contains("768 MiB"), "{}", err.message());
     }
 
     #[tokio::test]

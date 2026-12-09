@@ -39264,6 +39264,43 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_too_small_allocation_fails_the_job_on_the_first_tick_but_other_failures_retry() {
+        use crate::cluster_k8s::{ClusterKey, StartOutcome, StartTracker};
+        use spur_core::k0s::K0sPhase;
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let now = std::time::Instant::now();
+
+        let retried = running_cluster_job(&cm, "retried");
+        let mut starts = StartTracker::default();
+        starts.push_outcome("n1", StartOutcome::Failed("k0s missing".into()));
+        starts.absorb_outcomes(&cm, ClusterKey::Job(retried), K0sPhase::Provisioning, now);
+        assert_eq!(cm.get_job(retried).unwrap().state, JobState::Running);
+        wait_for("failure recorded", || {
+            cm.get_node("n1")
+                .and_then(|n| n.k0s_last_error)
+                .is_some_and(|r| r == "start failed: k0s missing")
+        });
+
+        let refused = running_cluster_job(&cm, "refused-small");
+        let mut starts = StartTracker::default();
+        starts.push_outcome(
+            "n1",
+            StartOutcome::AllocationTooSmall(
+                "the memory allocation of 512 MiB is too small".into(),
+            ),
+        );
+        starts.absorb_outcomes(&cm, ClusterKey::Job(refused), K0sPhase::Provisioning, now);
+        settle(&cm, refused, JobState::Failed);
+        let detail = cm.get_job(refused).unwrap().launch_failure_detail.unwrap();
+        assert!(
+            detail.contains("n1") && detail.contains("512 MiB is too small"),
+            "{detail}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_that_cannot_reach_its_agent_surfaces_as_the_nodes_reason() {
         use crate::cluster_k8s::{spawn_start_component, StartTracker};
         use spur_core::k0s::K0sPhase;

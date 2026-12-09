@@ -66,6 +66,9 @@ them with explicit `cargo:rerun-if-changed`.
 - A `ResourceExhausted` launch refusal over GPU reserved CPUs held under an
   older layout is marked with metadata `LAUNCH_REFUSAL_HEADER` =
   `REFUSAL_RESERVED_CPUS_HELD`; test it with `is_reserved_cpus_held_refusal()`.
+- A cluster-job start refused because the allocation cannot hold the role is a `FailedPrecondition`
+  marked `REFUSAL_ALLOCATION_TOO_SMALL` (`allocation_too_small`, `is_allocation_too_small`); the
+  controller fails the job at once on it, and ignores the marker's absence.
 - It is a trailer, not a `LaunchFailureKind` variant, so an older controller
   keeps its plain `ResourceExhausted` path (node cooldown).
 
