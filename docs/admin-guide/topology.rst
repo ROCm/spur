@@ -201,6 +201,20 @@ that block like any other waiting job. When no block can ever hold it, it stays
 pending with reason ``Resources`` and a description pointing to ``scontrol show
 topology``.
 
+A job can ask for its nodes in equal segments with ``--segment=N``; each
+segment is placed like a job of ``N`` nodes, in its own block, and is limited
+in the smaller blocks it spans by its own size. ``--spread-segments`` keeps
+segments on separate base blocks, and ``--consolidate-segments`` keeps every
+segment inside one block that can hold the whole job. A partition's
+``def_segment_size`` (Slurm ``DefSegmentSize``) applies to jobs that request no
+segment size; ``--segment=0`` opts out. A job whose node count is larger than
+its segment size and not a multiple of it is rejected at submission, and a
+segment size at least as large as the job is ignored. Segments need a block
+topology; tree topologies ignore them, and they have no effect for a job none
+of whose possible nodes is in a block (see below). As in Slurm, a job with
+segments cannot also name only some of its nodes with an additive
+``--nodelist``.
+
 A job that could use some node listed in a block, single-node jobs included,
 only runs on block nodes. A job none of whose possible nodes (by partition,
 ``--nodelist``, ``--exclude``, ``--constraint`` and ``--reservation``) is in a

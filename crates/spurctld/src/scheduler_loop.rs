@@ -9068,6 +9068,7 @@ pub(crate) mod tests {
                     def_mem_per_gpu: None,
                     def_cpu_per_gpu: None,
                     topology: None,
+                    def_segment_size: None,
                 }],
                 nodes: Vec::new(),
                 network: Default::default(),
@@ -11594,7 +11595,7 @@ pub(crate) mod tests {
             };
             cm.update_partition(
                 "p", None, None, None, None, None, None, None, false, None, None, None, None, None,
-                None, None, None, None, None, raise, None, None,
+                None, None, None, None, None, raise, None, None, None,
             )
             .unwrap();
             assert!(process_assignment(cm.clone(), planned, false).await);
