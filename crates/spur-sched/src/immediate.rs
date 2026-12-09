@@ -9,7 +9,6 @@ use spur_core::job::{Job, JobSpec};
 use spur_core::node::{Node, NodeSource};
 use spur_core::resource::{ResourceAllocations, ResourceSet};
 use spur_core::script_placement::ResolvedPlacement;
-use spur_core::topology::wants_locality;
 
 use crate::node_match::NodePlacement;
 
@@ -496,11 +495,7 @@ impl PlacementRequest {
                 }
             }
         }
-        let localities = if wants_locality(job.spec.topology.as_deref()) {
-            state.localities_for_job(job)
-        } else {
-            Vec::new()
-        };
+        let localities = state.placement_localities(job);
         for topology in &localities {
             for (name, switch) in &topology.switches {
                 budget.spend(64)?;

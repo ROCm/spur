@@ -57,16 +57,23 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   exclusive job blocks the whole node on the timeline.
 - Topology (`--topology=tree|block`) prefers locality only among nodes available by the earliest
   sufficient start: a later node never displaces a set that can start now. Immediate victim
-  trials use the same rule. Additive nodelist pinning still applies after reordering.
+  trials use the same rule. Additive nodelist pinning still applies after reordering. This hint
+  applies only to unenforced topologies.
 - `TopologySet` holds named topologies shaped like Slurm's `topology.yaml`. Legacy `[topology]`
-  maps to one topology named `default` (`DEFAULT_TOPOLOGY`); a `plugin` other than `tree` or
-  `block` (including unset) gives a flat `default`. A partition selects a topology through its own
+  maps to one unenforced topology named `default` (`DEFAULT_TOPOLOGY`); a `plugin` other than
+  `tree` or `block` (including unset) gives a flat `default`. `[topology] file` topologies are
+  enforced (`NamedTopology::enforced`). A partition selects a topology through its own
   `Partition::topology`, resolved per placement by `ClusterState::topology_for`; `TopologySet` keeps
   no partition mapping. A name the running config lacks resolves to `PartitionTopology::Unknown`,
   and placement in that partition fails (`TopologyUnknown`) instead of falling back to the default,
-  because a stale follower holds replicated names without the file. Both that refusal and the split
-  into per-partition plans (`plans_per_partition`, `ClusterState::topology_splits_partitions`)
-  apply only to jobs the topology shapes (`ClusterState::topology_shapes`).
+  because a stale follower holds replicated names without the file. Since a topology from the file
+  is enforced for every job, that refusal applies to every job in the partition. A known topology
+  splits a job into per-partition plans (`plans_per_partition`) when it shapes that job: it is
+  enforced, or the job asks for locality (`ClusterState::topology_splits_partitions`).
+- An enforced tree routes multi-node placement through `topology::place_in_tree`: one switch, the
+  earliest-starting first, never across leaves without a common parent, else
+  `TopologyUnavailable` (reported as `Resources` plus a description). `TopoOptional` skips it for
+  jobs without a switch count. Immediate placement shares `plan_placement`, so trials obey it.
 - **Common-window convergence:** per-node earliest starts converge to their max, and the common
   start is revalidated against reservations on every node (shifting forward can enter a
   reservation window on an otherwise-clear node), iterating until stable or a 365-day horizon.

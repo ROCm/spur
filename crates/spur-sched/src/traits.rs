@@ -86,9 +86,11 @@ impl<'a> ClusterState<'a> {
         }
     }
 
-    /// Distinct node localities `job` may be placed under: one per candidate
-    /// partition, or the cluster default when no partition matches.
-    pub fn localities_for_job(&self, job: &Job) -> Vec<&'a TopologyTree> {
+    /// Distinct node localities placement of `job` consults: the topology of
+    /// each candidate partition (or the cluster default when none matches) that
+    /// is enforced or whose locality the job asks for.
+    pub fn placement_localities(&self, job: &Job) -> Vec<&'a TopologyTree> {
+        let wants = wants_locality(job.spec.topology.as_deref());
         let candidates = crate::partition_cap::candidate_partitions(job, self.partitions);
         let names: Vec<Option<&str>> = if candidates.is_empty() {
             vec![None]
@@ -97,7 +99,13 @@ impl<'a> ClusterState<'a> {
         };
         let mut localities: Vec<&'a TopologyTree> = Vec::new();
         for name in names {
-            if let Some(tree) = self.locality_for(name) {
+            let PartitionTopology::Known(named) = self.topology_for(name) else {
+                continue;
+            };
+            if !(wants || named.enforced) {
+                continue;
+            }
+            if let Some(tree) = named.topology.locality() {
                 if !localities.iter().any(|seen| std::ptr::eq(*seen, tree)) {
                     localities.push(tree);
                 }
@@ -106,26 +114,22 @@ impl<'a> ClusterState<'a> {
         localities
     }
 
-    /// Whether `job` is placed by the topology of the partitions it may run
-    /// in. Only jobs that ask for locality are.
-    pub fn topology_shapes(&self, job: &Job) -> bool {
-        wants_locality(job.spec.topology.as_deref())
-    }
-
     /// Whether topology makes `job`'s placement differ between its candidate
-    /// partitions, so each must be planned on its own: a partition selects a
-    /// topology other than the cluster default, or one this controller has
-    /// not loaded, and that topology shapes the job.
+    /// partitions, so each must be planned on its own: a partition's topology
+    /// differs from the cluster default and one of the two shapes the job (it
+    /// is enforced, or the job asks for locality), or the partition names a
+    /// topology this controller has not loaded, which fails closed for every
+    /// job since a topology from the file would be enforced.
     pub fn topology_splits_partitions(&self, job: &Job, candidates: &[&Partition]) -> bool {
-        if !self.topology_shapes(job) {
-            return false;
-        }
         let default = self.topologies.cluster_default();
+        let wants = wants_locality(job.spec.topology.as_deref());
         candidates
             .iter()
             .any(|p| match self.topology_for(Some(&p.name)) {
                 PartitionTopology::Unknown(_) => true,
-                PartitionTopology::Known(named) => !std::ptr::eq(named, default),
+                PartitionTopology::Known(named) => {
+                    !std::ptr::eq(named, default) && (wants || named.enforced || default.enforced)
+                }
             })
     }
 
