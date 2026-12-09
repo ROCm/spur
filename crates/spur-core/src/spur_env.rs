@@ -40,6 +40,29 @@ impl SpurEnv {
         self.vars.insert(name.to_string(), value.to_string());
     }
 
+    /// `SLURM_TOPOLOGY_ADDR` and its pattern for the node the process runs on.
+    /// Without an address, inherited values are dropped: they describe the
+    /// node the environment came from.
+    pub fn set_topology_addr(&mut self, addr: Option<&crate::topology::TopologyAddr>) {
+        const NAMES: [&str; 4] = [
+            "SPUR_TOPOLOGY_ADDR",
+            "SLURM_TOPOLOGY_ADDR",
+            "SPUR_TOPOLOGY_ADDR_PATTERN",
+            "SLURM_TOPOLOGY_ADDR_PATTERN",
+        ];
+        match addr {
+            Some(addr) => {
+                self.set_with_slurm_twin("SPUR_TOPOLOGY_ADDR", &addr.addr);
+                self.set_with_slurm_twin("SPUR_TOPOLOGY_ADDR_PATTERN", &addr.pattern);
+            }
+            None => {
+                for name in NAMES {
+                    self.vars.remove(name);
+                }
+            }
+        }
+    }
+
     /// Merge a batch of raw key-value pairs (e.g. user-submitted environment,
     /// device injection plan, forwarded request environment).
     pub fn extend(&mut self, vars: &HashMap<String, String>) {
@@ -129,6 +152,29 @@ impl Default for SpurEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_addr_is_set_or_inherited_values_dropped() {
+        let addr = crate::topology::TopologyAddr {
+            addr: "b0.n1".into(),
+            pattern: "block.node".into(),
+        };
+        let mut env = SpurEnv::new();
+        env.set_topology_addr(Some(&addr));
+        let vars = env.into_map();
+        assert_eq!(vars["SLURM_TOPOLOGY_ADDR"], "b0.n1");
+        assert_eq!(vars["SPUR_TOPOLOGY_ADDR"], "b0.n1");
+        assert_eq!(vars["SLURM_TOPOLOGY_ADDR_PATTERN"], "block.node");
+
+        let mut env = SpurEnv::new();
+        env.extend(&vars);
+        env.set_topology_addr(None);
+        let vars = env.into_map();
+        assert!(
+            !vars.keys().any(|k| k.contains("TOPOLOGY_ADDR")),
+            "{vars:?}"
+        );
+    }
 
     #[test]
     fn twin_inserts_spur_and_slurm() {
