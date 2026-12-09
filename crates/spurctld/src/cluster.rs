@@ -5542,6 +5542,34 @@ impl ClusterManager {
         resolve_hostlist_functions(pattern, set.cluster_default()).map_err(|e| e.to_string())
     }
 
+    /// Each node's address in the cluster default topology, for the job
+    /// environment. Slurm's agents read theirs from the same topology.
+    pub fn topology_addrs(
+        &self,
+        nodes: &[String],
+    ) -> HashMap<String, spur_core::topology::TopologyAddr> {
+        self.topology_set(&self.config())
+            .cluster_default()
+            .node_addrs(nodes.iter().map(String::as_str))
+    }
+
+    /// The segment size a job is placed with (its own, or the `DefSegmentSize`
+    /// of the partition it runs in), when segments apply: an enforced block
+    /// topology and a size smaller than the job. Slurm reports it as
+    /// `SLURM_JOB_SEGMENT_SIZE`.
+    pub fn effective_segment_size(&self, job: &Job) -> Option<u32> {
+        let name = job
+            .effective_partition
+            .as_deref()
+            .or(job.spec.partition.as_deref())?;
+        let partitions = self.partitions.read();
+        let partition = partitions.iter().find(|p| p.name == name)?;
+        let config = self.config();
+        let topology = config.file_topology_for(partition)?;
+        spur_sched::topology::enforced_blocks(topology)?;
+        spur_sched::topology::segment_plan(job, Some(partition)).map(|plan| plan.size as u32)
+    }
+
     pub fn fabric_view(&self, now: DateTime<Utc>) -> spur_core::fabric::FabricView {
         Self::fabric_view_of(&self.config(), &self.get_nodes(), now)
     }
@@ -16866,6 +16894,73 @@ switches = "leaf0"
         })
         .unwrap();
         assert_eq!(nodes_of(&cm, "rack0").as_deref(), Some("n[1-2]"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn launch_carries_topology_addrs() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.conf");
+        std::fs::write(
+            &topology_path,
+            "SwitchName=leaf0 Nodes=n[1-2]\nSwitchName=spine Switches=leaf0\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"default\"\nnodes = \"ALL\"\ndefault = true\n\
+             def_segment_size = 2\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        let addrs = cm.topology_addrs(&["n1".into(), "n9".into()]);
+        assert_eq!(addrs["n1"].addr, "spine.leaf0.n1");
+        assert_eq!(addrs["n1"].pattern, "switch.switch.node");
+        assert_eq!(addrs["n9"].addr, "..n9");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn segment_size_is_reported_only_where_block_segments_apply() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &topology_path,
+            "- topology: rack\n  cluster_default: true\n  block:\n    blocks:\n      - block: b0\n        nodes: n[1-2]\n      - block: b1\n        nodes: n[3-4]\n\
+             - topology: ib\n  tree:\n    switches:\n      - switch: leaf\n        nodes: n[1-4]\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"blocks\"\nnodes = \"ALL\"\ndefault = true\ndef_segment_size = 2\n\
+             [[partitions]]\nname = \"trees\"\nnodes = \"ALL\"\ntopology = \"ib\"\ndef_segment_size = 2\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        let job = |partitions: &str, runs_in: &str, nodes: u32, own: Option<u32>| {
+            let mut spec = basic_spec("segments");
+            spec.partition = Some(partitions.into());
+            spec.num_nodes = nodes;
+            spec.segment_size = own;
+            let mut job = Job::new(1, spec);
+            job.effective_partition = Some(runs_in.into());
+            job
+        };
+        assert_eq!(
+            cm.effective_segment_size(&job("blocks,trees", "blocks", 4, None)),
+            Some(2),
+            "the partition the job runs in supplies the default"
+        );
+        assert_eq!(
+            cm.effective_segment_size(&job("blocks,trees", "trees", 4, None)),
+            None,
+            "trees do not use segments"
+        );
+        assert_eq!(
+            cm.effective_segment_size(&job("blocks", "blocks", 2, None)),
+            None,
+            "a segment as big as the job places it whole"
+        );
+        assert_eq!(
+            cm.effective_segment_size(&job("blocks", "blocks", 4, Some(1))),
+            Some(1)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
