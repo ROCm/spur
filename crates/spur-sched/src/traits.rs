@@ -174,13 +174,18 @@ impl<'a> ClusterState<'a> {
     /// Whether any node `job` could ever use in `partition` is in a block. As
     /// in Slurm, a job with no such node is placed as if the blocks did not
     /// exist. Node state, time and packing hints are ignored so placement,
-    /// trial cost and the per-partition split always agree.
+    /// trial cost and the per-partition split always agree. Discovered blocks
+    /// hold every job: a node leaves them when its fabric breaks, and jobs
+    /// wait for the fabric rather than run without it.
     fn could_use_a_block(
         &self,
         job: &Job,
         partition: Option<&str>,
         blocks: &BlockTopology,
     ) -> bool {
+        if blocks.discovered.is_some() {
+            return true;
+        }
         let placement = crate::node_match::NodePlacement::new_ignoring_preferred_nodes(job);
         let reservation = job
             .spec
@@ -204,6 +209,8 @@ impl<'a> ClusterState<'a> {
 
     /// Nodes in a partition whose enforced block topology lists them in no
     /// block, so the blocks do not apply to jobs that can only use them.
+    /// Discovered topologies are skipped: their blocks follow the fabric, and
+    /// they apply to every job.
     pub fn nodes_outside_blocks(&self) -> Vec<&'a str> {
         self.nodes
             .iter()
@@ -212,7 +219,9 @@ impl<'a> ClusterState<'a> {
                     .iter()
                     .any(|partition| match self.topology_for(Some(partition)) {
                         PartitionTopology::Known(named) => crate::topology::enforced_blocks(named)
-                            .is_some_and(|blocks| !blocks.holds_node(&node.name)),
+                            .is_some_and(|blocks| {
+                                blocks.discovered.is_none() && !blocks.holds_node(&node.name)
+                            }),
                         PartitionTopology::Unknown(_) => false,
                     })
             })
@@ -718,6 +727,43 @@ mod tests {
             script_placement_default: ScriptPlacement::default(),
         };
         assert_eq!(state.nodes_outside_blocks(), ["n2"]);
+    }
+
+    #[test]
+    fn discovered_blocks_hold_jobs_whose_nodes_left_the_fabric() {
+        let topologies = TopologySet::new(vec![spur_core::topology::NamedTopology {
+            name: "fabric".into(),
+            cluster_default: true,
+            topology: Topology::Block(spur_core::topology::BlockTopology::discovered(None)),
+            enforced: true,
+        }])
+        .expect("valid set");
+        let partitions = [partition("gpu", None)];
+        let nodes = [node_in("n0", &["gpu"])];
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        let job = Job::new(
+            1,
+            spur_core::job::JobSpec {
+                partition: Some("gpu".into()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            state.topology_shape(&job, Some("gpu")),
+            Some(TopologyShape::EnforcedBlocks(..))
+        ));
+        assert!(state.nodes_outside_blocks().is_empty());
     }
 
     #[test]
