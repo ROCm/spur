@@ -516,8 +516,11 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   (`render_limits_record`, `Confinement::limits`), because its kubelet arguments were sized for
   them. Adoption reads it back with `Slice=` and the quoted arguments (`parse_unit`), so a
   re-render is identical. A start for a role already tracked, or whose spurd unit is running but
-  not yet adopted, keeps that component's slice and arguments (`confinement_for`): a job's budget
-  is fixed, and if it changed, k0s is not restarted and the slice is not rewritten. If the tracked
+  not yet adopted, keeps that component's slice and arguments (`confinement_for`); so does a
+  stopped, untracked unit of the same job that carries its limits record
+  (`kept_from_stopped_unit`), so an upgraded agent does not size a cluster that was already
+  started afresh. A record at or below the worker floor is a damaged one and counts as none. A
+  job's budget is fixed, and if it changed, k0s is not restarted and the slice is not rewritten. If the tracked
   unit's slice file is gone (a reboot, or removed by hand while the slice stays active), the next
   start writes the file, reloads, starts the slice and re-applies `+hugetlb` before the unit starts.
   The heal tick does the same for a confined unit that is not running (`restore_slice`), which also

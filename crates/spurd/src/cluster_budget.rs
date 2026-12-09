@@ -21,6 +21,7 @@ const SLICE_SUFFIX: &str = ".slice";
 /// The allocation is too small to hold the overhead of a Kubernetes node and any pod.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AllocationTooSmall {
+    pub role: ClusterRole,
     pub allocated_bytes: u64,
     pub minimum_bytes: u64,
 }
@@ -29,14 +30,23 @@ impl std::fmt::Display for AllocationTooSmall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the memory allocation of {} MiB is too small for a Kubernetes node; it needs more than {} MiB",
+            "the memory allocation of {} MiB is too small for {}; it needs more than {} MiB",
             self.allocated_bytes / (1024 * 1024),
+            role_description(self.role),
             self.minimum_bytes / (1024 * 1024)
         )
     }
 }
 
 impl std::error::Error for AllocationTooSmall {}
+
+fn role_description(role: ClusterRole) -> &'static str {
+    match role {
+        ClusterRole::Single => "a single-node Kubernetes cluster",
+        ClusterRole::Worker => "a Kubernetes worker node",
+        ClusterRole::Controller => "a Kubernetes control-plane node",
+    }
+}
 
 fn overhead_reserve(role: ClusterRole) -> i128 {
     i128::from(if role == ClusterRole::Single {
@@ -161,7 +171,9 @@ pub fn render_limits_record(budget: &ClusterBudget) -> String {
     line
 }
 
-/// The budget recorded in a unit's text; None when the unit has no record or it is unreadable.
+/// The budget recorded in a unit's text; None when the unit has no record, or it is unreadable
+/// or names a limit no cluster job can have (at or below the smallest floor), which is a damaged
+/// record rather than a limit to restore.
 pub fn parse_limits_record(unit: &str) -> Option<ClusterBudget> {
     let fields = unit
         .lines()
@@ -179,10 +191,11 @@ pub fn parse_limits_record(unit: &str) -> Option<ClusterBudget> {
         Some(list) => Some(count_cpus(list).ok()?),
         None => None,
     };
+    let memory_max_bytes = memory_max_bytes.filter(|max| *max > memory_floor_bytes(false))?;
     Some(ClusterBudget {
         cpus,
         cpu_count,
-        memory_max_bytes: memory_max_bytes?,
+        memory_max_bytes,
     })
 }
 
@@ -263,6 +276,7 @@ fn check_floor(
     let minimum = i128::from(memory_floor(role));
     if allocated <= minimum {
         return Err(AllocationTooSmall {
+            role,
             allocated_bytes: u64::try_from(allocated).unwrap_or(0),
             minimum_bytes: u64::try_from(minimum).unwrap_or(u64::MAX),
         });
@@ -619,6 +633,19 @@ mod tests {
     }
 
     #[test]
+    fn an_absurd_limit_in_the_record_is_no_record() {
+        let at = |bytes: u64| {
+            parse_limits_record(&format!("# spurd-slice-limits: memory_max={bytes}\n"))
+        };
+        assert_eq!(at(0), None);
+        assert_eq!(at(768 * 1024 * 1024), None, "the worker floor itself");
+        assert_eq!(
+            at(768 * 1024 * 1024 + 1).map(|b| b.memory_max_bytes),
+            Some(768 * 1024 * 1024 + 1)
+        );
+    }
+
+    #[test]
     fn the_slice_name_has_no_dash_and_round_trips() {
         assert_eq!(slice_name(7), "spurk8s_7.slice");
         assert_eq!(slice_job("spurk8s_7.slice"), Some(7));
@@ -798,6 +825,7 @@ mod tests {
         assert_eq!(
             err,
             AllocationTooSmall {
+                role: ClusterRole::Single,
                 allocated_bytes: 1792 * 1024 * 1024,
                 minimum_bytes: 1792 * 1024 * 1024,
             }
@@ -826,11 +854,13 @@ mod tests {
         assert_eq!(
             err,
             AllocationTooSmall {
+                role: ClusterRole::Controller,
                 allocated_bytes: 1024 * 1024 * 1024,
                 minimum_bytes: 1280 * 1024 * 1024,
             }
         );
         assert!(err.to_string().contains("1280 MiB"), "{err}");
+        assert!(err.to_string().contains("control-plane node"), "{err}");
         assert!(at(1280).is_err(), "the floor itself is refused");
         assert!(at(1281).unwrap().is_empty());
     }

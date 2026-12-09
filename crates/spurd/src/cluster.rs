@@ -1648,6 +1648,15 @@ fn recorded_limits(confinement: Option<&Confinement>, job: u32) -> Option<Cluste
         .and_then(|c| c.limits.clone())
 }
 
+/// A stopped unit is kept only when it is this job's own and carries its limits.
+fn kept_from_stopped_unit(
+    confinement: Option<Confinement>,
+    job: u32,
+) -> Option<Option<Confinement>> {
+    recorded_limits(confinement.as_ref(), job)?;
+    Some(confinement)
+}
+
 fn note_unrecorded_limits(job: u32) {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2715,7 +2724,7 @@ impl K0sAgent {
         // (the file, a reload, the slice start, `+hugetlb`) first, even if the unit still runs.
         let existing = match tracked {
             Some(confinement) => Some(confinement),
-            None => tokio::time::timeout(UNIT_START_TIMEOUT, self.live_unit_confinement(role))
+            None => tokio::time::timeout(UNIT_START_TIMEOUT, self.live_unit_confinement(role, job))
                 .await
                 .ok()
                 .flatten(),
@@ -2737,12 +2746,8 @@ impl K0sAgent {
             note_unrecorded_limits(job);
         }
         let (budget, host) = self.slice_budget(job).await?;
-        let kubelet_args = kubelet_extra_args(role, job, &budget, &host).map_err(|e| {
-            AllocationRefused(format!(
-                "node {}: cluster job {job}: {e}",
-                kubernetes_node_name()
-            ))
-        })?;
+        let kubelet_args = kubelet_extra_args(role, job, &budget, &host)
+            .map_err(|e| AllocationRefused(format!("node {}: {e}", kubernetes_node_name())))?;
         let confinement = Confinement {
             slice: slice_name(job),
             kubelet_args,
@@ -2795,22 +2800,27 @@ impl K0sAgent {
         }
     }
 
-    /// A spurd unit of this role that is running but not tracked (a start that arrives before the
-    /// heal tick adopted it) keeps what it started with.
-    async fn live_unit_confinement(&self, role: ClusterRole) -> Option<Option<Confinement>> {
+    /// A spurd unit of this role that is not tracked keeps what it started with: a running one (a
+    /// start that arrives before the heal tick adopted it), and a stopped one of this job that
+    /// recorded its limits, so a restart after a `spurd` upgrade does not size it afresh.
+    async fn live_unit_confinement(
+        &self,
+        role: ClusterRole,
+        job: u32,
+    ) -> Option<Option<Confinement>> {
         if self.host_probes_blocked() {
             return None;
         }
         let probe = self.probe_supervisor(role);
-        if probe.unit_owner().await != UnitOwner::Spurd || probe.component_state().await != "active"
-        {
+        if probe.unit_owner().await != UnitOwner::Spurd {
             return None;
         }
-        probe
-            .read_cfg_from_unit()
-            .await
-            .ok()
-            .map(|cfg| cfg.confinement)
+        let active = probe.component_state().await == "active";
+        let confinement = probe.read_cfg_from_unit().await.ok()?.confinement;
+        if active {
+            return Some(confinement);
+        }
+        kept_from_stopped_unit(confinement, job)
     }
 
     async fn slice_file_present(&self, confinement: Option<&Confinement>) -> bool {
@@ -6759,7 +6769,7 @@ mod tests {
         agent.set_host_double(true);
 
         assert!(agent
-            .live_unit_confinement(ClusterRole::Worker)
+            .live_unit_confinement(ClusterRole::Worker, 7)
             .await
             .is_none());
         assert_eq!(agent.blocked_host_probes.load(Ordering::SeqCst), 1);
@@ -7211,6 +7221,30 @@ mod tests {
             before.and_then(|c| c.limits),
             "the slice is rebuilt as recorded"
         );
+    }
+
+    #[test]
+    fn a_stopped_unit_is_kept_only_for_its_own_job_and_with_its_record() {
+        let confinement = |slice: &str, limits: Option<ClusterBudget>| Confinement {
+            slice: slice.to_string(),
+            kubelet_args: vec!["--cgroup-root=/x".to_string()],
+            limits,
+        };
+        let limits = ClusterBudget {
+            cpus: None,
+            cpu_count: None,
+            memory_max_bytes: 3 * TEST_GIB,
+        };
+        let own = confinement("spurk8s_7.slice", Some(limits.clone()));
+        assert_eq!(
+            kept_from_stopped_unit(Some(own.clone()), 7),
+            Some(Some(own))
+        );
+        let other_job = confinement("spurk8s_5.slice", Some(limits));
+        assert_eq!(kept_from_stopped_unit(Some(other_job), 7), None);
+        let unrecorded = confinement("spurk8s_7.slice", None);
+        assert_eq!(kept_from_stopped_unit(Some(unrecorded), 7), None);
+        assert_eq!(kept_from_stopped_unit(None, 7), None);
     }
 
     #[tokio::test]
