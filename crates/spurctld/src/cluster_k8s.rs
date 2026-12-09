@@ -3008,12 +3008,17 @@ const START_TIMEOUT: Duration =
 const START_BACKOFF_FIRST: Duration = Duration::from_secs(60);
 const START_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
+/// Starts the node's recorded error when its agent refused the allocation as too small for the
+/// node's role.
+pub(crate) const ALLOCATION_REFUSED_PREFIX: &str = "allocation too small: ";
+
 #[derive(Debug)]
 pub(crate) enum StartOutcome {
     Started,
     Failed(String),
     /// The agent refused because the job's allocation on the node cannot hold its role. Nothing
-    /// a retry changes, so a job cluster fails at once.
+    /// a retry changes: the node's recorded error carries `ALLOCATION_REFUSED_PREFIX`, which the
+    /// job lifecycle fails the job on while its script is still held.
     AllocationTooSmall(String),
     TimedOut,
 }
@@ -3108,37 +3113,11 @@ impl StartTracker {
                 StartOutcome::Started => continue,
                 StartOutcome::Failed(detail) => format!("start failed: {detail}"),
                 StartOutcome::AllocationTooSmall(detail) => {
-                    let reason = format!("start refused on {node}: {detail}");
-                    if self.fail_job_for_small_allocation(cluster, key, &reason) {
-                        continue;
-                    }
-                    reason
+                    format!("{ALLOCATION_REFUSED_PREFIX}{detail}")
                 }
                 StartOutcome::TimedOut => "start timed out".to_string(),
             };
             self.record_failure(cluster, key, &node, &reason, phase, now);
-        }
-    }
-
-    /// Ends the job cluster's job with the agent's reason: a refusal like this repeats on every
-    /// start, so waiting out the provisioning timeout would only hold the nodes. The job's
-    /// failure starts the usual teardown of every node. `false` when nothing was failed, which
-    /// leaves the refusal to be recorded like any other failed start.
-    fn fail_job_for_small_allocation(
-        &mut self,
-        cluster: &ClusterManager,
-        key: ClusterKey,
-        reason: &str,
-    ) -> bool {
-        let ClusterKey::Job(job) = key else {
-            return false;
-        };
-        match cluster.propose_cluster_job_failure(job, reason.to_string()) {
-            Ok(failed) => failed,
-            Err(e) => {
-                warn!(job_id = job, error = %e, "could not fail the cluster job for its too small allocation");
-                false
-            }
         }
     }
 
@@ -3267,6 +3246,9 @@ impl StartTracker {
             self.in_flight.remove(&node.name);
             self.handles.remove(&node.name);
         }
+        if phase == K0sPhase::Provisioning && refused_for_allocation(node) {
+            return false;
+        }
         if phase != K0sPhase::Ready {
             return true;
         }
@@ -3282,6 +3264,14 @@ impl StartTracker {
         }
         now >= backoff.until
     }
+}
+
+/// A provisioning node whose agent refused its allocation is not started again: the job fails on
+/// the lifecycle's next tick, and the refusal would only repeat.
+fn refused_for_allocation(node: &spur_core::node::Node) -> bool {
+    node.k0s_last_error
+        .as_deref()
+        .is_some_and(|error| error.starts_with(ALLOCATION_REFUSED_PREFIX))
 }
 
 /// Writes only on a change, so a node that keeps failing the same way costs one Raft write

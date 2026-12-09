@@ -712,8 +712,8 @@ Jobs without ``--mem``, or with ``--mem-per-cpu`` or ``--mem-per-gpu``, are
 admitted and checked by the agent at start, which applies the minimum of the
 node's own role, control-plane-only nodes included. A node whose allocation is
 too small refuses to start, and the controller then fails the job at once with
-the agent's reason (the node and the minimum) instead of retrying until the
-provisioning timeout; a controller or agent from before this change retries
+the agent's reason (the node and the minimum), while its script is still held,
+instead of retrying until the provisioning timeout; a controller or agent from before this change retries
 until the timeout. Other start failures are still retried.
 
 A cluster started before an upgrade to the version with these limits has no

@@ -495,9 +495,13 @@ per tick through the same `reconcile_phase` path, keyed by `ClusterKey`.
   the kernel thrashes inside the slice before the pods' own OOM kill acts. An allocation not above
   the overhead plus 256Mi is refused (`AllocationRefused`, answered `FailedPrecondition` with the
   `spur_proto::REFUSAL_ALLOCATION_TOO_SMALL` trailer; a refused start of another kind has none).
-  The controller fails the job at once on that trailer (`StartTracker::absorb_outcomes`, through
-  `propose_cluster_job_failure`); every other failed start is retried until the provisioning
-  timeout, and an older controller or agent, with no trailer, does the same. The overhead constants,
+  The controller records it on the node with `ALLOCATION_REFUSED_PREFIX` (`absorb_outcomes`) and
+  stops starting that node while provisioning (`refused_for_allocation`); the job lifecycle then
+  fails the job (`allocation_refusal`, in `await_join`, so only while the script is still held),
+  through `end_job` like any other provisioning failure: the failure, then the held launch's
+  cancel. In `ready` the refusal is recorded and retried with the usual backoff and never fails a
+  running job. Every other failed start is retried until the provisioning timeout, and an older
+  controller or agent, with no trailer, does the same. The overhead constants,
   `memory_floor_bytes` and `control_plane_memory_floor_bytes` live in `spur_core::k8s_job`, shared
   with submit: a control-plane-only node (role controller, no kubelet, no `--system-reserved`) has
   the floor `CONTROL_PLANE_OVERHEAD_RESERVE_BYTES` plus the same 256Mi margin, checked by the
