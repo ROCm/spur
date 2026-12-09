@@ -25,7 +25,8 @@ use crate::partition_cap::{
 };
 use crate::timeline::{CapCheck, NodeTimeline, PartitionCharge, UNLIMITED_JOB_DURATION};
 use crate::topology::{
-    enforced_blocks, enforced_tree, order_by_locality, place_in_blocks, place_in_tree, SegmentPlan,
+    enforced_blocks, enforced_tree, order_by_locality, place_in_blocks, place_in_tree,
+    BlockOptions, SegmentPlan,
 };
 use crate::traits::{AdmitAll, Assignment, ClusterState, JobStart, Scheduler, StartAdmission};
 
@@ -1173,6 +1174,9 @@ impl BackfillScheduler {
                 if let Some(blocked) = node.layout_blocked_alloc() {
                     self.timelines[i].reserve(now, free_at, blocked);
                 }
+                if let Some(&held_until) = cluster.topologies.exclusive_holds().get(&node.name) {
+                    self.timelines[i].reserve(now, held_until, whole_node(node));
+                }
                 if self.report_unplaced {
                     debug!(
                         node = %node.name,
@@ -1647,6 +1651,9 @@ impl BackfillScheduler {
         duration: chrono::Duration,
         charge: ChargeTarget<'_>,
     ) {
+        for ni in exclusive_block_peers(job, cluster, &plan.nodes, charge.partition) {
+            self.timelines[ni].reserve(start, start + duration, whole_node(&cluster.nodes[ni]));
+        }
         for &ni in &plan.nodes {
             let node_alloc = plan
                 .per_node_alloc
@@ -1880,8 +1887,11 @@ impl BackfillScheduler {
                 limit.is_some() && nth_start(&placed, needed_nodes) > unconstrained;
             placed
         } else if let Some(blocks) = enforced_blocks(named, topo_optional, requests_switches(job)) {
-            let segments = segment_plan(job, scope.map(|s| s.partition));
-            place_in_blocks(node_starts, needed_nodes, blocks, segments, listed, name_of)
+            let options = BlockOptions {
+                segments: segment_plan(job, scope.map(|s| s.partition)),
+                whole_blocks: job.spec.exclusive_topo,
+            };
+            place_in_blocks(node_starts, needed_nodes, blocks, options, listed, name_of)
                 .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?
         } else {
             order_by_locality(
@@ -2023,6 +2033,47 @@ fn switch_limit(job: &Job, now: chrono::DateTime<Utc>) -> Option<usize> {
     switches
         .still_waiting(since, now)
         .then_some(switches.count as usize)
+}
+
+/// Every resource of `node`, to keep other jobs off it entirely.
+fn whole_node(node: &Node) -> ResourceAllocations {
+    build_exclusive_allocation(&node.total_resources, node.total_resources.memory_mb)
+}
+
+/// Nodes an `--exclusive=topo` job keeps to itself without running on them:
+/// the rest of the base blocks its `placed` nodes belong to.
+fn exclusive_block_peers(
+    job: &Job,
+    cluster: &ClusterState,
+    placed: &[usize],
+    partition: Option<&str>,
+) -> Vec<usize> {
+    if !job.spec.exclusive_topo {
+        return Vec::new();
+    }
+    let named = cluster.topologies.for_partition(partition);
+    let Some(blocks) = enforced_blocks(named, false, true) else {
+        return Vec::new();
+    };
+    let used: HashSet<&str> = placed
+        .iter()
+        .filter_map(|&ni| blocks.tree.node_switch.get(&cluster.nodes[ni].name))
+        .map(String::as_str)
+        .collect();
+    cluster
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(ni, node)| {
+            !placed.contains(ni)
+                && blocks
+                    .tree
+                    .node_switch
+                    .get(&node.name)
+                    .is_some_and(|block| used.contains(block.as_str()))
+        })
+        .map(|(ni, _)| ni)
+        .collect()
 }
 
 /// How the job splits into segments: its `--segment`, else the partition's
@@ -4408,6 +4459,60 @@ mod tests {
             assert_eq!(chosen, HashSet::from(["node001", "node002"]));
             assert_eq!(*start, now + Duration::minutes(30));
         }
+    }
+
+    fn two_block_cluster(nodes: &[Node]) -> spur_core::topology::TopologySet {
+        let file = spur_core::topology::TopologyFile::parse_conf(
+            "BlockName=b0 Nodes=node[001-002]\nBlockName=b1 Nodes=node[003-004]\nBlockSizes=2\n",
+        )
+        .expect("valid blocks");
+        assert_eq!(nodes.len(), 4);
+        spur_core::topology::TopologySet::new(file.topologies).expect("valid set")
+    }
+
+    #[test]
+    fn exclusive_topology_keeps_other_jobs_off_the_rest_of_its_block() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let nodes = make_nodes(4);
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let busy_until = HashMap::new();
+        let check = |topologies: &spur_core::topology::TopologySet, jobs: &[Job]| {
+            let cluster = ClusterState {
+                nodes: &nodes,
+                partitions: &partitions,
+                reservations: &[],
+                topologies,
+                fabric: None,
+                busy_until: &busy_until,
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            BackfillScheduler::new(10).schedule_jobs(jobs, &cluster, now, true, &mut AdmitAll)
+        };
+        let mut holder = make_job(1, 1, 1);
+        holder.spec.exclusive = true;
+        holder.spec.exclusive_topo = true;
+        let follower = make_job(2, 1, 1);
+        let topologies = two_block_cluster(&nodes);
+        let assignments = check(&topologies, &[holder, follower.clone()]);
+        assert_eq!(assignments.len(), 2);
+        let block = |node: &str| u8::from(node > "node002");
+        assert_ne!(
+            block(&assignments[0].nodes[0]),
+            block(&assignments[1].nodes[0]),
+            "{assignments:?}"
+        );
+
+        let held = two_block_cluster(&nodes).with_exclusive_holds(HashMap::from([
+            ("node001".to_string(), now + Duration::minutes(30)),
+            ("node002".to_string(), now + Duration::minutes(30)),
+        ]));
+        let assignments = check(&held, &[follower]);
+        assert!(block(&assignments[0].nodes[0]) == 1, "{assignments:?}");
     }
 
     #[test]

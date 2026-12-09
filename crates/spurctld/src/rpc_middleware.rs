@@ -300,6 +300,7 @@ mod tests {
                     def_cpu_per_gpu: None,
                     topology: None,
                     def_segment_size: None,
+                    exclusive_topo: Default::default(),
                 }],
                 nodes: Vec::new(),
                 network: Default::default(),

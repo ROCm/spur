@@ -26,9 +26,11 @@ needs an upgraded controller.
 Job switch and segment requests
 -------------------------------
 
-``--switches``, ``--segment``, ``--spread-segments``, ``--consolidate-segments``
-and a partition's ``def_segment_size`` are stored in the Raft log. Upgrade every controller
-before using them: an older controller that becomes leader ignores them and
+``--switches``, ``--segment``, ``--spread-segments``, ``--consolidate-segments``,
+``--exclusive=topo``, and a partition's ``def_segment_size`` and
+``exclusive_topo`` are stored in the Raft log.
+``scontrol update PartitionName=... ExclusiveTopo=YES`` used to be rejected and
+is now applied. Upgrade every controller before using them: an older controller that becomes leader ignores them and
 places jobs without them. Clients built before this release reject the
 options.
 

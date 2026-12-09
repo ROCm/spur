@@ -1780,6 +1780,13 @@ two minutes, and ``2-0:0:90`` is two days and two minutes.
        PartitionName=<name> DefSegmentSize=<n>`` or ``JobDefaults=DefSegmentSize=<n>``;
        ``0`` clears it. ``scontrol reconfigure`` applies it only when the file
        sets it.
+   * - ``exclusive_topo``
+     - bool
+     - ``false``
+     - Slurm ``Exclusive=TOPO``: every job submitted here holds its topology
+       base blocks alone, as with ``--exclusive=topo``. Needs a block topology
+       from ``[topology] file``. Set at runtime with ``scontrol update
+       PartitionName=<name> Exclusive=TOPO`` (or ``ExclusiveTopo=YES``).
    * - ``priority_tier``
      - integer
      - ``0``

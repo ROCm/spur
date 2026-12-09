@@ -860,6 +860,10 @@ pub struct JobSpec {
     /// the whole job.
     #[serde(default)]
     pub consolidate_segments: bool,
+    /// `--exclusive=topo`: the job's base blocks hold no other job. Implies
+    /// `exclusive`.
+    #[serde(default)]
+    pub exclusive_topo: bool,
 
     // Kubernetes pod options
     /// Enable host networking for the pod (for RDMA/NCCL).
@@ -977,6 +981,7 @@ impl Default for JobSpec {
             segment_size: None,
             spread_segments: false,
             consolidate_segments: false,
+            exclusive_topo: false,
             host_network: false,
             privileged: false,
             host_ipc: false,
