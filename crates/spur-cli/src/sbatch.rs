@@ -221,9 +221,16 @@ pub struct SbatchArgs {
     #[arg(long, overrides_with_all = ["requeue", "no_requeue"])]
     pub no_requeue: bool,
 
-    /// Exclusive node access
-    #[arg(long, overrides_with = "exclusive")]
-    pub exclusive: bool,
+    /// Exclusive node access; =topo also keeps the job's topology base blocks to it
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_parser = crate::exclusive::parse,
+        overrides_with = "exclusive"
+    )]
+    pub exclusive: Option<crate::exclusive::Exclusive>,
 
     /// Hold job
     #[arg(short = 'H', long, overrides_with = "hold")]
@@ -1141,7 +1148,8 @@ fn build_sbatch_job_spec_from(
         het_group: args.het_group.unwrap_or(0),
         array_spec: args.array.unwrap_or_default(),
         requeue: args.requeue && !args.no_requeue,
-        exclusive: args.exclusive,
+        exclusive: crate::exclusive::to_proto(args.exclusive).0,
+        exclusive_topo: crate::exclusive::to_proto(args.exclusive).1,
         hold: args.hold,
         comment: args.comment.unwrap_or_default(),
         wckey: String::new(),
@@ -1515,6 +1523,28 @@ mod tests {
 
     #[test]
     #[serial(env_injection)]
+    fn exclusive_topo_needs_an_equals_and_reaches_the_job_spec() {
+        let _env = EnvGuard::new();
+        let spec_for = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+            let args = resolve_sbatch_args(&[], &argv).expect("args");
+            build_sbatch_job_spec(args, None, "sbatch").expect("spec")
+        };
+        let topo = spec_for(&["sbatch", "--exclusive=topo", "--wrap", "true"]);
+        assert!(topo.exclusive && topo.exclusive_topo);
+        let bare = spec_for(&["sbatch", "--exclusive", "--wrap", "true"]);
+        assert!(bare.exclusive && !bare.exclusive_topo);
+        let none = spec_for(&["sbatch", "--wrap", "true"]);
+        assert!(!none.exclusive && !none.exclusive_topo);
+        let argv = ["sbatch", "--exclusive=user", "--wrap", "true"].map(String::from);
+        assert!(resolve_sbatch_args(&[], &argv).is_err());
+        let argv = ["sbatch", "--exclusive", "job.sh"].map(String::from);
+        let args = resolve_sbatch_args(&[], &argv).expect("bare flag before a script");
+        assert_eq!(args.exclusive, Some(crate::exclusive::Exclusive::Node));
+    }
+
+    #[test]
+    #[serial(env_injection)]
     fn segment_options_reach_the_job_spec() {
         let env = EnvGuard::new();
         let spec_for = |cli: &[&str]| {
@@ -1658,7 +1688,7 @@ echo "hello world"
     fn test_cli_overrides_directive_bool_flag() {
         // Bool flags: directive sets, CLI re-sets — must not error.
         let args = parse_merged(&["--exclusive"], &["sbatch", "--exclusive"]);
-        assert!(args.exclusive);
+        assert!(args.exclusive.is_some());
     }
 
     #[test]

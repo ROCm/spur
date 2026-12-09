@@ -60,7 +60,7 @@ pub fn place_in_blocks<'a, T>(
     candidates: Vec<(T, DateTime<Utc>)>,
     needed_nodes: usize,
     blocks: &BlockTopology,
-    segments: Option<SegmentPlan>,
+    options: BlockOptions,
     required: impl Fn(&T) -> bool,
     name_of: impl Fn(&T) -> &'a str,
 ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
@@ -89,7 +89,20 @@ pub fn place_in_blocks<'a, T>(
     if required_ids.iter().any(|&i| bblock_of[i].is_none()) || required_ids.len() > needed_nodes {
         return Err(TopologyUnplaced);
     }
-    let segments = segments.filter(|plan| plan.size > 0 && plan.size < needed_nodes);
+    let segments = options
+        .segments
+        .filter(|plan| plan.size > 0 && plan.size < needed_nodes);
+    let block_sizes: Vec<usize> = blocks
+        .order
+        .iter()
+        .map(|name| {
+            blocks
+                .tree
+                .switches
+                .get(name)
+                .map_or(0, |sw| sw.nodes.len())
+        })
+        .collect();
     if let Some(plan) = segments {
         // Slurm does not support a partial node list beside segments.
         if !needed_nodes.is_multiple_of(plan.size) || !required_ids.is_empty() {
@@ -116,6 +129,13 @@ pub fn place_in_blocks<'a, T>(
                 available[block].push(i);
             }
         }
+        if options.whole_blocks {
+            for (nodes, &size) in available.iter_mut().zip(&block_sizes) {
+                if nodes.len() < size {
+                    nodes.clear();
+                }
+            }
+        }
         let picked = match segments {
             Some(plan) => match place_segments(plan, blocks, &levels, available, needed_nodes) {
                 Some(picked) => picked,
@@ -140,6 +160,14 @@ pub fn place_in_blocks<'a, T>(
         return Ok(first.into_iter().map(|(_, candidate)| candidate).collect());
     }
     Err(TopologyUnplaced)
+}
+
+/// What a block placement must also honor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockOptions {
+    pub segments: Option<SegmentPlan>,
+    /// `--exclusive=topo`: only base blocks whose every node is free.
+    pub whole_blocks: bool,
 }
 
 /// How a job splits into segments of a block topology (Slurm `--segment`).
@@ -896,7 +924,7 @@ mod tests {
             candidates,
             needed,
             blocks,
-            None,
+            BlockOptions::default(),
             |n| required.contains(n),
             |n| *n,
         )
@@ -922,7 +950,10 @@ mod tests {
             candidates,
             needed,
             &four_blocks(sizes),
-            Some(plan),
+            BlockOptions {
+                segments: Some(plan),
+                whole_blocks: false,
+            },
             |_| false,
             |n| *n,
         )
@@ -946,6 +977,27 @@ mod tests {
             .iter()
             .map(|n| (n[1..].parse::<usize>().unwrap() - 1) / 4)
             .collect()
+    }
+
+    #[test]
+    fn exclusive_topology_only_uses_entirely_free_base_blocks() {
+        let candidates = free_except(&["n1"])
+            .into_iter()
+            .map(|(name, minutes)| (name, at(minutes)))
+            .collect();
+        let options = BlockOptions {
+            segments: None,
+            whole_blocks: true,
+        };
+        let placed =
+            place_in_blocks(candidates, 2, &four_blocks("4"), options, |_| false, |n| *n).unwrap();
+        let names: Vec<&str> = placed.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            blocks_used(&names),
+            BTreeSet::from([1]),
+            "b0 has a busy node"
+        );
+        assert!(placed.iter().all(|(_, start)| *start == at(0)));
     }
 
     #[test]

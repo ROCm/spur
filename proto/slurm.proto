@@ -408,6 +408,7 @@ message JobSpec {
   uint32 segment_size = 94;
   bool spread_segments = 95;
   bool consolidate_segments = 96;
+  bool exclusive_topo = 97;  // --exclusive=topo; implies exclusive
 }
 
 message K8sClusterSpec {
@@ -578,6 +579,7 @@ message JobInfo {
   uint32 segment_size = 102;      // requested segment size; 0 = none
   bool spread_segments = 103;
   bool consolidate_segments = 104;
+  bool exclusive_topo = 105;
 }
 
 // Slurm's Sockets/CoresPerSocket/ThreadsPerCore, from the agent's CPU topology
@@ -697,6 +699,7 @@ message PartitionInfo {
   optional uint32 def_cpu_per_gpu = 54;
   string topology = 55;  // named topology; empty = cluster default
   optional uint32 def_segment_size = 56;  // DefSegmentSize; absent = unset
+  bool exclusive_topo = 57;  // Exclusive=TOPO
 }
 
 // ============================================================
@@ -2573,6 +2576,7 @@ message CreatePartitionRequest {
   optional uint32 def_cpu_per_gpu = 27;  // absent or 0 = unset
   string topology = 28;  // named topology; empty = cluster default
   optional uint32 def_segment_size = 29;  // absent or 0 = unset
+  bool exclusive_topo = 30;  // Exclusive=TOPO
 }
 
 message UpdatePartitionRequest {
@@ -2627,6 +2631,7 @@ message UpdatePartitionRequest {
   optional uint32 def_cpu_per_gpu = 37;  // absent = no change; 0 = clear
   optional string topology = 38;  // named topology; absent = no change, empty = cluster default
   optional uint32 def_segment_size = 39;  // absent = no change; 0 = clear
+  optional bool exclusive_topo = 40;  // absent = no change
 }
 
 message DeletePartitionRequest {
