@@ -52,6 +52,7 @@ mod submitline;
 mod timearg;
 mod timefmt;
 mod token;
+mod topology_show;
 mod usage_scope;
 
 use std::path::Path;

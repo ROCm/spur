@@ -100,6 +100,7 @@ cleanup_controller_impl! {
         cluster_add_nodes(spur_proto::proto::ClusterAddNodesRequest) -> spur_proto::proto::ClusterAddNodesResponse;
         cluster_remove_nodes(spur_proto::proto::ClusterRemoveNodesRequest) -> spur_proto::proto::ClusterRemoveNodesResponse;
         get_fabric_topology(()) -> spur_proto::proto::GetFabricTopologyResponse;
+        get_topologies(()) -> spur_proto::proto::GetTopologiesResponse;
         validate_block_file(spur_proto::proto::ValidateBlockFileRequest) -> spur_proto::proto::GetFabricTopologyResponse;
 
 }
