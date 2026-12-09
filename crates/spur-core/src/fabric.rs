@@ -23,7 +23,10 @@ pub struct FabricBlockKey {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FabricDeviceKey {
     pub node: String,
-    #[serde(default = "gpu_gres", skip_serializing_if = "is_gpu_gres")]
+    #[serde(
+        default = "crate::device::gpu_gres",
+        skip_serializing_if = "is_gpu_gres"
+    )]
     pub gres_name: String,
     pub stable_id: u64,
 }
@@ -40,7 +43,7 @@ impl FabricDeviceKey {
     pub fn gpu(node: impl Into<String>, stable_id: u64) -> Self {
         Self {
             node: node.into(),
-            gres_name: gpu_gres(),
+            gres_name: crate::device::gpu_gres(),
             stable_id,
         }
     }
@@ -65,17 +68,13 @@ impl FabricDeviceKey {
         Self {
             node: key.node,
             gres_name: if key.gres_name.is_empty() {
-                gpu_gres()
+                crate::device::gpu_gres()
             } else {
                 key.gres_name
             },
             stable_id: key.stable_id,
         }
     }
-}
-
-fn gpu_gres() -> String {
-    crate::device::GPU_GRES.to_string()
 }
 
 fn is_gpu_gres(gres_name: &str) -> bool {

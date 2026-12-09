@@ -167,6 +167,9 @@ impl FabricBinding {
         if active.is_empty() || active.len() != self.active_endpoints.len() {
             return Err("invalid fabric binding endpoints".into());
         }
+        if self.members.iter().any(|member| !member.device.is_gpu()) {
+            return Err("fabric binding member is not a GPU".into());
+        }
         if !binding_gpu_ids_match(
             allocation,
             self.members.iter().map(|member| member.device.stable_id),
@@ -176,9 +179,6 @@ impl FabricBinding {
         for member in &self.members {
             if member.device.node != node || member.inventory_generation != allocation.generation {
                 return Err("fabric binding has a different node or inventory generation".into());
-            }
-            if !member.device.is_gpu() {
-                return Err("fabric binding member is not a GPU".into());
             }
             let mut matches = inventory
                 .gpus()
@@ -446,6 +446,11 @@ mod tests {
         assert!(binding
             .validate("test", "n1", &inventory, &allocation)
             .is_err());
+        binding.members[0].device.stable_id = 99;
+        assert_eq!(
+            binding.validate("test", "n1", &inventory, &allocation),
+            Err("fabric binding member is not a GPU".into())
+        );
     }
 
     #[test]

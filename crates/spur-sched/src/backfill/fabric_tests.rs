@@ -300,6 +300,41 @@ fn multiple_blocks_on_a_node_do_not_merge_device_capacity() {
 }
 
 #[test]
+fn a_non_gpu_member_never_admits_the_gpu_that_shares_its_id() {
+    let nodes = nodes(2);
+    let mut view = FabricView::from_nodes("test", &nodes, now(), 90);
+    for member in &mut view.blocks[0].members {
+        if member.device.stable_id == 42 {
+            member.device.gres_name = "nic".into();
+        }
+    }
+    let (scheduler, assignments) = run_with_view(&nodes, &[job(1, 2, 2)], true, view);
+    assert!(scheduler.fabric_unavailable_jobs().is_empty());
+    assert_eq!(assignments.len(), 1);
+    assert!(assignments[0]
+        .per_node_alloc
+        .values()
+        .all(|a| a.device_ids("gpu") == [43]));
+}
+
+#[test]
+fn non_gpu_members_do_not_make_a_block_look_larger() {
+    let nodes = nodes(4);
+    let mut view = FabricView::from_nodes("test", &nodes, now(), 90);
+    let rack0 = &mut view.blocks[0];
+    assert_eq!(rack0.key.physical_domain, "rack-0");
+    let mut nics: Vec<_> = rack0.members.clone();
+    for (offset, member) in nics.iter_mut().enumerate() {
+        member.device.gres_name = "nic".into();
+        member.device.stable_id = 90 + offset as u64;
+    }
+    rack0.members.extend(nics);
+    let (_, assignments) = run_with_view(&nodes, &[job(1, 2, 2)], true, view);
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0].nodes, ["n0", "n1"]);
+}
+
+#[test]
 fn unsupported_agent_cannot_satisfy_mandatory_policy() {
     let mut nodes = nodes(2);
     nodes[0].total_resources.fabric_binding_version = 0;
