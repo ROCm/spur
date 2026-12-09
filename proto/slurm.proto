@@ -682,6 +682,7 @@ message PartitionInfo {
   // Partition QOS whose limits bound every job in the partition; empty = none.
   string qos = 53;
   optional uint32 def_cpu_per_gpu = 54;
+  string topology = 55;  // named topology; empty = cluster default
 }
 
 // ============================================================
@@ -2526,6 +2527,7 @@ message CreatePartitionRequest {
   optional uint64 def_mem_per_gpu = 25;
   string qos = 26;  // partition QOS; empty = none
   optional uint32 def_cpu_per_gpu = 27;  // absent or 0 = unset
+  string topology = 28;  // named topology; empty = cluster default
 }
 
 message UpdatePartitionRequest {
@@ -2578,6 +2580,7 @@ message UpdatePartitionRequest {
   optional uint64 def_mem_per_gpu = 35;
   optional string qos = 36;  // partition QOS; absent = no change, empty = clear
   optional uint32 def_cpu_per_gpu = 37;  // absent = no change; 0 = clear
+  optional string topology = 38;  // named topology; absent = no change, empty = cluster default
 }
 
 message DeletePartitionRequest {

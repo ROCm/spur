@@ -75,6 +75,9 @@ pub struct Partition {
     /// CPUs per GPU for GPU jobs that set neither `-c` nor `--cpus-per-gpu`.
     #[serde(default)]
     pub def_cpu_per_gpu: Option<u32>,
+    /// Named topology placement uses here; `None` is the cluster default.
+    #[serde(default)]
+    pub topology: Option<String>,
 }
 
 impl Partition {
@@ -360,6 +363,7 @@ impl Default for Partition {
             def_mem_per_cpu: None,
             def_mem_per_gpu: None,
             def_cpu_per_gpu: None,
+            topology: None,
         }
     }
 }
@@ -591,6 +595,7 @@ mod tests {
             "def_mem_per_cpu",
             "def_mem_per_gpu",
             "def_cpu_per_gpu",
+            "topology",
         ] {
             assert!(fields.remove(field).is_some(), "{field} must serialize");
         }
@@ -599,6 +604,7 @@ mod tests {
         assert_eq!(back.max_mem_per_cpu, None);
         assert_eq!(back.def_mem_per_gpu, None);
         assert_eq!(back.def_cpu_per_gpu, None);
+        assert_eq!(back.topology, None);
     }
 
     #[test]
