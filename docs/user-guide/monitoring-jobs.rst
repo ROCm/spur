@@ -549,10 +549,11 @@ Flags:
      - Filter by account.
    * - ``--starttime``
      - ``-S``
-     - Earliest submit/start time to include.
+     - Start of the time window. Lists jobs still running or ended at or
+       after this time. Must not be later than ``--endtime``.
    * - ``--endtime``
      - ``-E``
-     - Latest time to include.
+     - End of the time window. Lists jobs submitted before this time.
    * - ``--state``
      - ``-s``
      - Filter by state (comma list). Accepted values (long or short code):
@@ -781,6 +782,13 @@ and it is charged no usage.
 
 Time arguments accept an absolute date (``YYYY-MM-DD`` or
 ``YYYY-MM-DDTHH:MM:SS``) or a relative offset (``now-7days``, ``now-6hours``).
+
+``-S`` and ``-E`` list every job active at any point in the window, as in
+Slurm, not only the jobs that started inside it. A job that began before ``-S``
+and ran past it is listed, and so is one submitted before ``-E`` that started
+later or is still running. Each row shows the job's whole ``Start``, ``End``
+and ``Elapsed``, so a job that spans two windows is listed in both with the
+same ``Elapsed``. ``-S`` later than ``-E`` is an error.
 
 .. code-block:: bash
 

@@ -681,9 +681,10 @@ impl SlurmAccounting for AccountingService {
         let show_actors = role.is_none_or(spur_core::rbac::Role::operates_jobs);
         let scope = self.scope_from(&request, role, auth.jobs_private(), true);
         let req = request.into_inner();
+        let window = history_window(req.start_after, req.start_before)?;
         let sql_user = match scoped_sql_user(&scope, &req.user) {
             ScopedUser::None => {
-                return Ok(Response::new(GetJobHistoryResponse { jobs: Vec::new() }));
+                return Ok(Response::new(history_response(Vec::new())));
             }
             ScopedUser::Query(user) => user,
         };
@@ -691,9 +692,6 @@ impl SlurmAccounting for AccountingService {
 
         let pool = self.pool()?;
         let pool = &pool;
-
-        let start_after = timestamp_to_utc(req.start_after)?;
-        let start_before = timestamp_to_utc(req.start_before)?;
 
         let states: Vec<String> = req
             .states
@@ -711,8 +709,7 @@ impl SlurmAccounting for AccountingService {
             &db::JobHistoryQuery {
                 user,
                 account,
-                start_after,
-                start_before,
+                window,
                 states: &states,
                 job_ids: &req.job_ids,
                 limit: req.limit,
@@ -732,7 +729,7 @@ impl SlurmAccounting for AccountingService {
             .map(|r| history_job_info(r, show_actors))
             .collect();
 
-        Ok(Response::new(GetJobHistoryResponse { jobs }))
+        Ok(Response::new(history_response(jobs)))
     }
 
     async fn get_preemption_usage(
@@ -1723,6 +1720,37 @@ fn timestamp_to_utc(ts: Option<prost_types::Timestamp>) -> Result<Option<DateTim
         })
 }
 
+fn history_response(jobs: Vec<JobInfo>) -> GetJobHistoryResponse {
+    GetJobHistoryResponse {
+        jobs,
+        selected_by_overlap: true,
+    }
+}
+
+/// The bounds of a job history window. One that ends before it starts would
+/// select the jobs spanning the gap, so it is refused, as Slurm's `sacct` does.
+fn history_window(
+    start: Option<prost_types::Timestamp>,
+    end: Option<prost_types::Timestamp>,
+) -> Result<db::HistoryWindow, Status> {
+    let window = db::HistoryWindow {
+        start: timestamp_to_utc(start)?,
+        end: timestamp_to_utc(end)?,
+    };
+    if let Some((start, end)) = window
+        .start
+        .zip(window.end)
+        .filter(|(start, end)| start > end)
+    {
+        return Err(Status::invalid_argument(format!(
+            "window start (start_after, {}) is later than window end (start_before, {})",
+            start.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            end.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        )));
+    }
+    Ok(window)
+}
+
 fn datetime_to_proto(dt: DateTime<Utc>) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: dt.timestamp(),
@@ -2532,13 +2560,13 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unavailable);
 
         fix_auth(&service, auth_hiding(&["jobs"]));
-        let jobs = service
+        let history = service
             .get_job_history(history_for("bob"))
             .await
             .unwrap()
-            .into_inner()
-            .jobs;
-        assert!(jobs.is_empty());
+            .into_inner();
+        assert!(history.jobs.is_empty());
+        assert!(history.selected_by_overlap);
 
         let err = service
             .get_job_history(history_for(""))
@@ -2878,6 +2906,45 @@ mod tests {
         };
         let err = timestamp_to_utc(Some(ts)).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    fn proto_seconds(seconds: i64) -> Option<prost_types::Timestamp> {
+        Some(prost_types::Timestamp { seconds, nanos: 0 })
+    }
+
+    #[test]
+    fn a_history_window_that_ends_before_it_starts_is_refused() {
+        let err =
+            history_window(proto_seconds(1_700_000_001), proto_seconds(1_700_000_000)).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "window start (start_after, 2023-11-14T22:13:21Z) is later than window end \
+             (start_before, 2023-11-14T22:13:20Z)"
+        );
+    }
+
+    #[tokio::test]
+    async fn job_history_refuses_a_backwards_window_before_reading_the_database() {
+        let service = AccountingService::unavailable("no DB needed for this test");
+        let request = Request::new(GetJobHistoryRequest {
+            start_after: proto_seconds(1_700_000_001),
+            start_before: proto_seconds(1_700_000_000),
+            ..Default::default()
+        });
+        let err = service.get_job_history(request).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn a_history_window_may_be_one_instant_or_open_ended() {
+        let at = DateTime::from_timestamp(1_700_000_000, 0);
+        let instant = proto_seconds(1_700_000_000);
+        let window = |start, end| db::HistoryWindow { start, end };
+        assert_eq!(history_window(instant, instant).unwrap(), window(at, at));
+        assert_eq!(history_window(instant, None).unwrap(), window(at, None));
+        assert_eq!(history_window(None, instant).unwrap(), window(None, at));
+        assert_eq!(history_window(None, None).unwrap(), window(None, None));
     }
 
     #[test]
