@@ -73,6 +73,8 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   through `topology::place_in_blocks`: the smallest `block_sizes` level that holds the job (aligned
   runs of base blocks in file order; none big enough means the whole topology), earliest start,
   then fewest available nodes. Nodes outside every base block are never used.
+  `SegmentPlan` (job `segment_size`, else the partition's `def_segment_size`) places each segment
+  as its own block job; a partition with `def_segment_size` forces per-partition planning.
 - `--switches` (`JobSpec::switches`) caps the leaves while `SwitchRequest::still_waiting`, counted
   from the later of submit and begin time; failures there are `SwitchesUnavailable`. The wait is
   resolved against `max_switch_wait_secs` at submit, because the scheduler has no config.

@@ -25,7 +25,7 @@ use crate::partition_cap::{
 };
 use crate::timeline::{CapCheck, NodeTimeline, PartitionCharge, UNLIMITED_JOB_DURATION};
 use crate::topology::{
-    enforced_blocks, enforced_tree, order_by_locality, place_in_blocks, place_in_tree,
+    enforced_blocks, enforced_tree, order_by_locality, place_in_blocks, place_in_tree, SegmentPlan,
 };
 use crate::traits::{AdmitAll, Assignment, ClusterState, JobStart, Scheduler, StartAdmission};
 
@@ -1880,7 +1880,8 @@ impl BackfillScheduler {
                 limit.is_some() && nth_start(&placed, needed_nodes) > unconstrained;
             placed
         } else if let Some(blocks) = enforced_blocks(named, topo_optional, requests_switches(job)) {
-            place_in_blocks(node_starts, needed_nodes, blocks, listed, name_of)
+            let segments = segment_plan(job, scope.map(|s| s.partition));
+            place_in_blocks(node_starts, needed_nodes, blocks, segments, listed, name_of)
                 .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?
         } else {
             order_by_locality(
@@ -2024,6 +2025,21 @@ fn switch_limit(job: &Job, now: chrono::DateTime<Utc>) -> Option<usize> {
         .then_some(switches.count as usize)
 }
 
+/// How the job splits into segments: its `--segment`, else the partition's
+/// `DefSegmentSize`. A size of 0 opts out, as in Slurm.
+fn segment_plan(job: &Job, partition: Option<&Partition>) -> Option<SegmentPlan> {
+    let size = job
+        .spec
+        .segment_size
+        .or_else(|| partition.and_then(|p| p.def_segment_size))
+        .filter(|&size| size > 0)?;
+    Some(SegmentPlan {
+        size: size as usize,
+        spread: job.spec.spread_segments,
+        consolidate: job.spec.consolidate_segments,
+    })
+}
+
 /// Placement is planned per candidate partition when one caps or reshapes the
 /// request, or selects its own topology; otherwise one plan covers them all.
 fn plans_per_partition(candidates: &[&Partition]) -> bool {
@@ -2032,6 +2048,7 @@ fn plans_per_partition(candidates: &[&Partition]) -> bool {
             || p.has_memory_policy()
             || p.max_mem_per_node.is_some()
             || p.topology.is_some()
+            || p.def_segment_size.is_some()
     })
 }
 

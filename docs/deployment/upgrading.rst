@@ -23,13 +23,14 @@ available from ``scontrol topology show`` and ``spur control topology show``;
 update scripts that read the old output to use those commands. The new output
 needs an upgraded controller.
 
-Job switch requests
--------------------
+Job switch and segment requests
+-------------------------------
 
-``--switches`` is stored with the job in the Raft log. Upgrade every controller
-before using it: an older controller that becomes leader ignores the request
-and places the job without it. Clients built before this release reject the
-option.
+``--switches``, ``--segment``, ``--spread-segments``, ``--consolidate-segments``
+and a partition's ``def_segment_size`` are stored in the Raft log. Upgrade every controller
+before using them: an older controller that becomes leader ignores them and
+places jobs without them. Clients built before this release reject the
+options.
 
 Partition topologies
 --------------------

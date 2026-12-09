@@ -849,6 +849,17 @@ pub struct JobSpec {
     /// placement may use while the job waits for one.
     #[serde(default)]
     pub switches: Option<SwitchRequest>,
+    /// `--segment`: nodes per segment of a block topology allocation; unset
+    /// takes the partition's `def_segment_size`.
+    #[serde(default)]
+    pub segment_size: Option<u32>,
+    /// `--spread-segments`: segments never share a base block.
+    #[serde(default)]
+    pub spread_segments: bool,
+    /// `--consolidate-segments`: every segment inside one block that holds
+    /// the whole job.
+    #[serde(default)]
+    pub consolidate_segments: bool,
 
     // Kubernetes pod options
     /// Enable host networking for the pod (for RDMA/NCCL).
@@ -963,6 +974,9 @@ impl Default for JobSpec {
             spread_job: false,
             topology: None,
             switches: None,
+            segment_size: None,
+            spread_segments: false,
+            consolidate_segments: false,
             host_network: false,
             privileged: false,
             host_ipc: false,

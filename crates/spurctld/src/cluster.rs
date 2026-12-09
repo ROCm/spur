@@ -89,6 +89,31 @@ fn launch_backoff_secs(interval_secs: u32, cap: u64, requeue_count: u32) -> u64 
         .min(spur_core::config::MAX_LAUNCH_BACKOFF_SECS)
 }
 
+/// A node count larger than the segment size must be a multiple of it, as
+/// Slurm requires at submit for `--segment` and a partition's `DefSegmentSize`.
+fn check_segment_size(spec: &JobSpec, partitions: &[Partition]) -> Result<(), SubmitError> {
+    let nodes = spec.num_nodes.max(1);
+    let requested = spur_core::partition::requested_partition_names(spec.partition.as_deref())
+        .collect::<Vec<_>>();
+    let sizes = std::iter::once(spec.segment_size).chain(
+        partitions
+            .iter()
+            .filter(|p| {
+                requested.is_empty() && p.is_default || requested.contains(&p.name.as_str())
+            })
+            .filter(|_| spec.segment_size.is_none())
+            .map(|p| p.def_segment_size),
+    );
+    for size in sizes.flatten().filter(|&size| size > 0) {
+        if size < nodes && !nodes.is_multiple_of(size) {
+            return Err(SubmitError::invalid(format!(
+                "node count {nodes} is not a multiple of segment size {size}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Check and parse `[topology] file`, so a bad file fails startup or
 /// reconfigure before it replaces a working topology.
 fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Result<()> {
@@ -1823,6 +1848,7 @@ impl ClusterManager {
             config.scheduler.default_time_limit_minutes,
             wall_caps,
         );
+        check_segment_size(&spec, &partitions)?;
         // Resolved now so the scheduler, which has no config, reads one number.
         spec.switches = spec
             .switches
@@ -7601,6 +7627,7 @@ impl ClusterManager {
         limits: PartitionLimitsUpdate,
         qos: Option<Option<String>>,
         topology: Option<Option<String>>,
+        def_segment_size: Option<Option<u32>>,
     ) -> Result<(), PartitionError> {
         if !self.partitions.read().iter().any(|p| p.name == name) {
             return Err(PartitionError::not_found(format!(
@@ -7665,6 +7692,7 @@ impl ClusterManager {
             resource_limits,
             qos,
             topology,
+            def_segment_size,
         })
         .map_err(|e| PartitionError::raft(e.to_string()))?;
         self.warn_partition_cap_overcommits_in(name);
@@ -7960,6 +7988,8 @@ impl ClusterManager {
                     .iter()
                     .find(|pc| pc.name == part.name)
                     .and_then(spur_core::config::PartitionConfig::topology_update),
+                // Like preempt_exempt_time: only a value the file sets wins.
+                def_segment_size: part.def_segment_size.map(Some),
             })
             .map_err(|e| anyhow::anyhow!("reconfigure: update {}: {e}", part.name))?;
         }
@@ -11499,6 +11529,7 @@ impl ClusterManager {
                 resource_limits,
                 qos,
                 topology,
+                def_segment_size,
             } => {
                 {
                     let mut partitions = self.partitions.write();
@@ -11568,6 +11599,9 @@ impl ClusterManager {
                         }
                         if let Some(t) = topology {
                             part.topology.clone_from(t);
+                        }
+                        if let Some(size) = def_segment_size {
+                            part.def_segment_size = *size;
                         }
                         if let Some(limits) = resource_limits.as_ref().and_then(|u| u.merged(part))
                         {
@@ -15323,6 +15357,7 @@ pub(crate) mod tests {
                 def_mem_per_gpu: None,
                 def_cpu_per_gpu: None,
                 topology: None,
+                def_segment_size: None,
             }],
             nodes: Vec::new(),
             network: Default::default(),
@@ -15809,6 +15844,7 @@ pub(crate) mod tests {
             PartitionLimitsUpdate::default(),
             Some(Some("usercap".into())),
             None,
+            None,
         )
         .unwrap();
 
@@ -16234,6 +16270,7 @@ switches = "leaf0"
                 PartitionLimitsUpdate::default(),
                 None,
                 topology,
+                None,
             )
         };
         assert!(update(Some(Some("missing".into()))).is_err());
@@ -16289,6 +16326,7 @@ switches = "leaf0"
             PartitionLimitsUpdate::default(),
             None,
             Some(Some("racks".into())),
+            None,
         )
         .unwrap();
         std::fs::write(&topology_path, "- topology: ib\n  flat: true\n").unwrap();
@@ -17394,6 +17432,91 @@ state = "UP"
         assert_eq!(submit(request(Some(30))).max_wait_secs, Some(30));
         let id = cm.submit_job(basic_spec("plain")).unwrap().job_id;
         assert_eq!(cm.get_job(id).unwrap().spec.switches, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_rejects_node_counts_that_do_not_split_into_segments() {
+        let dir = TempDir::new().unwrap();
+        let mut config = test_config();
+        config.partitions[0].def_segment_size = Some(4);
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        let submit = |nodes: u32, segment: Option<u32>| {
+            let mut spec = basic_spec("segments");
+            spec.num_nodes = nodes;
+            spec.num_tasks = nodes;
+            spec.segment_size = segment;
+            cm.submit_job(spec)
+        };
+        let error = submit(6, None).unwrap_err().to_string();
+        assert!(
+            error.contains("not a multiple of segment size 4"),
+            "{error}"
+        );
+        assert!(submit(8, None).is_ok());
+        assert!(
+            submit(2, None).is_ok(),
+            "a segment larger than the job is ignored"
+        );
+        assert!(
+            submit(6, Some(3)).is_ok(),
+            "the job's own size wins over the default"
+        );
+        let error = submit(6, Some(4)).unwrap_err().to_string();
+        assert!(error.contains("segment size 4"), "{error}");
+        assert!(submit(6, Some(0)).is_ok(), "0 opts out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partition_default_segment_size_is_set_and_cleared() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        cm.create_partition(Partition {
+            name: "seg".into(),
+            def_segment_size: Some(8),
+            ..Default::default()
+        })
+        .unwrap();
+        let size = |cm: &ClusterManager| {
+            cm.get_partitions()
+                .into_iter()
+                .find(|p| p.name == "seg")
+                .and_then(|p| p.def_segment_size)
+        };
+        assert_eq!(size(&cm), Some(8));
+        let update = |value: Option<Option<u32>>| {
+            cm.update_partition(
+                "seg",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                PartitionLimitsUpdate::default(),
+                None,
+                None,
+                value,
+            )
+        };
+        update(Some(Some(4))).unwrap();
+        assert_eq!(size(&cm), Some(4));
+        update(None).unwrap();
+        assert_eq!(size(&cm), Some(4), "absent leaves it alone");
+        update(Some(None)).unwrap();
+        assert_eq!(size(&cm), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -18955,6 +19078,7 @@ state = "UP"
             def_mem_per_gpu: None,
             def_cpu_per_gpu: None,
             topology: None,
+            def_segment_size: None,
         });
         config.hooks.job_submit = Some(write_hook_script(&dir, r#"echo '{"partition":"small"}'"#));
         let cm = test_cluster_with_config(&dir, config).await;
@@ -19332,6 +19456,7 @@ state = "UP"
             def_mem_per_gpu: None,
             def_cpu_per_gpu: None,
             topology: None,
+            def_segment_size: None,
         });
         config.hooks.job_submit_lua = Some(write_lua_script(
             &dir,
@@ -48177,6 +48302,7 @@ state = "UP"
                 def_mem_per_gpu: None,
                 def_cpu_per_gpu: None,
                 topology: None,
+                def_segment_size: None,
             },
             spur_core::config::PartitionConfig {
                 name: "train".into(),
@@ -48207,6 +48333,7 @@ state = "UP"
                 def_mem_per_gpu: None,
                 def_cpu_per_gpu: None,
                 topology: None,
+                def_segment_size: None,
             },
         ];
         let cm = Arc::new(ClusterManager::new(cfg, dir.path()).unwrap());
@@ -48278,6 +48405,7 @@ state = "UP"
             def_mem_per_gpu: None,
             def_cpu_per_gpu: None,
             topology: None,
+            def_segment_size: None,
         }];
         let cm = Arc::new(ClusterManager::new(cfg, dir.path()).unwrap());
         let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), cm.clone())
@@ -50581,6 +50709,7 @@ state = "UP"
             qos: None,
             resource_limits: None,
             topology: None,
+            def_segment_size: None,
         });
 
         let gpu = cm
@@ -50708,6 +50837,7 @@ state = "UP"
             qos: None,
             resource_limits: None,
             topology: None,
+            def_segment_size: None,
         });
 
         assert_eq!(
@@ -50757,6 +50887,7 @@ state = "UP"
             qos: None,
             resource_limits: None,
             topology: None,
+            def_segment_size: None,
         });
 
         let parts = cm.get_partitions();
@@ -50825,6 +50956,7 @@ state = "UP"
                 None,
                 grace_time,
                 PartitionLimitsUpdate::default(),
+                None,
                 None,
                 None,
             )

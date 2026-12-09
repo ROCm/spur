@@ -3003,6 +3003,9 @@ fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
         topology: s.topology.clone().unwrap_or_default(),
         req_switch: s.switches.map_or(0, |switches| switches.count),
         wait4switch: s.switches.and_then(|switches| switches.max_wait_secs),
+        segment_size: s.segment_size.unwrap_or(0),
+        spread_segments: s.spread_segments,
+        consolidate_segments: s.consolidate_segments,
         host_network: s.host_network,
         privileged: s.privileged,
         host_ipc: s.host_ipc,
@@ -3299,6 +3302,9 @@ async fn dispatch_to_agent(
         topology: spec.topology.clone().unwrap_or_default(),
         req_switch: spec.switches.map_or(0, |switches| switches.count),
         wait4switch: spec.switches.and_then(|switches| switches.max_wait_secs),
+        segment_size: spec.segment_size.unwrap_or(0),
+        spread_segments: spec.spread_segments,
+        consolidate_segments: spec.consolidate_segments,
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,
@@ -8625,6 +8631,7 @@ pub(crate) mod tests {
                     def_mem_per_gpu: None,
                     def_cpu_per_gpu: None,
                     topology: None,
+                    def_segment_size: None,
                 }],
                 nodes: Vec::new(),
                 network: Default::default(),
@@ -10964,7 +10971,7 @@ pub(crate) mod tests {
             };
             cm.update_partition(
                 "p", None, None, None, None, None, None, None, false, None, None, None, None, None,
-                None, None, None, None, None, raise, None, None,
+                None, None, None, None, None, raise, None, None, None,
             )
             .unwrap();
             assert!(process_assignment(cm.clone(), planned, false).await);
