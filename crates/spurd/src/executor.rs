@@ -2792,8 +2792,7 @@ fn claim_job_spool_dir(
     gid: u32,
     daemon_is_root: bool,
 ) -> std::io::Result<ScratchDir> {
-    std::fs::create_dir_all(base)?;
-    let dir = ScratchDir::open(base)?.subdir(OsStr::new(&format!("job{job_id}")), 0o750)?;
+    let dir = open_job_spool_root(base)?.subdir(OsStr::new(&format!("job{job_id}")), 0o750)?;
     let owner = dir.owner_uid()?;
     if !crate::scratch::may_claim_spool_dir(daemon_is_root, owner, uid) {
         warn!(
@@ -2809,6 +2808,63 @@ fn claim_job_spool_dir(
     }
     dir.set_mode(0o750)?;
     Ok(dir)
+}
+
+fn open_job_spool_root(base: &Path) -> std::io::Result<ScratchDir> {
+    use nix::fcntl::{openat, AtFlags, OFlag};
+    use nix::sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode};
+    use std::os::unix::fs::MetadataExt;
+
+    match ScratchDir::open(base) {
+        Ok(root) => return Ok(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = base
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = base.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "spool root has no name")
+    })?;
+    let parent = open_job_spool_root(parent)?;
+    match mkdirat(&parent, name, Mode::from_bits_truncate(0o755)) {
+        Ok(()) => {}
+        Err(nix::errno::Errno::EEXIST) => return ScratchDir::open(base),
+        Err(error) => return Err(error.into()),
+    }
+    let expected = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    let directory: std::fs::File = openat(
+        &parent,
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    let metadata = directory.metadata()?;
+    if expected.st_dev != metadata.dev()
+        || expected.st_ino != metadata.ino()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err(std::io::Error::other(
+            "new spool root changed during creation",
+        ));
+    }
+    // Group traversal must survive a restrictive umask without changing an existing root.
+    fchmod(&directory, Mode::from_bits_truncate(0o755))?;
+    let attached = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    let root = ScratchDir::open(base)?;
+    let reopened = fstat(&root)?;
+    if attached.st_dev != metadata.dev()
+        || attached.st_ino != metadata.ino()
+        || reopened.st_dev != metadata.dev()
+        || reopened.st_ino != metadata.ino()
+    {
+        return Err(std::io::Error::other(
+            "new spool root changed during creation",
+        ));
+    }
+    Ok(root)
 }
 
 /// Build the error for a spool dir that could not be created under any candidate
@@ -2861,11 +2917,17 @@ fn spool_failure_context(chosen: &Path, others: &[(PathBuf, std::io::Error)]) ->
 }
 
 /// Remove a job's spool directory (best-effort), mirroring Slurm purging its
-/// batchdir after completion. Tries both candidate roots since the fallback
+/// batchdir after completion. Tries every candidate root since the fallback
 /// location isn't recorded.
 pub fn cleanup_job_spool(job_id: JobId) {
     for base in default_job_spool_candidates() {
-        let _ = std::fs::remove_dir_all(base.join(format!("job{}", job_id)));
+        let Err(error) = crate::spool_fs::cleanup_job_spool_under(&base, job_id) else {
+            continue;
+        };
+        match crate::spool_fs::kept_reason(&error) {
+            Some(reason) => warn!(job_id, root = %base.display(), "kept job spool: {reason}"),
+            None => warn!(job_id, root = %base.display(), %error, "failed to clean job spool"),
+        }
     }
 }
 
@@ -2971,7 +3033,25 @@ pub(crate) fn stage_user_script(
     uid: u32,
     gid: u32,
 ) -> Result<PathBuf, LaunchError> {
-    let spool_dir = create_job_spool_dir(job_id, uid, gid)?;
+    stage_user_script_under(
+        &default_job_spool_candidates(),
+        job_id,
+        step_id,
+        script,
+        uid,
+        gid,
+    )
+}
+
+fn stage_user_script_under(
+    candidates: &[PathBuf],
+    job_id: JobId,
+    step_id: spur_core::step::StepId,
+    script: &str,
+    uid: u32,
+    gid: u32,
+) -> Result<PathBuf, LaunchError> {
+    let spool_dir = create_job_spool_dir_under(candidates, job_id, uid, gid)?;
     write_spool_scratch(
         &spool_dir,
         &user_script_name(step_id),
@@ -4952,16 +5032,26 @@ mod tests {
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();
         let job_id: JobId = 987_654_322;
-        let path = stage_user_script(job_id, spur_core::step::STEP_BATCH, "echo hi\n", uid, gid)
-            .unwrap_or_else(|e| panic!("stage user script: {e}"));
-        let spool = create_job_spool_dir(job_id, uid, gid)
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let roots = vec![root.path().to_owned()];
+        let path = stage_user_script_under(
+            &roots,
+            job_id,
+            spur_core::step::STEP_BATCH,
+            "echo hi\n",
+            uid,
+            gid,
+        )
+        .unwrap_or_else(|e| panic!("stage user script: {e}"));
+        let spool = create_job_spool_dir_under(&roots, job_id, uid, gid)
             .unwrap_or_else(|e| panic!("create spool dir: {e}"));
 
         assert_eq!(path.parent(), Some(spool.path()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "echo hi\n");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        cleanup_job_spool(job_id);
+        crate::spool_fs::cleanup_job_spool_under(root.path(), job_id).unwrap();
         assert!(!path.exists());
     }
 
@@ -5063,15 +5153,64 @@ mod tests {
 
     #[test]
     fn job_spool_dir_round_trips_create_and_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "SPUR_SPOOL_ROOT_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "executor::tests::job_spool_dir_round_trips_create_and_cleanup",
+                ])
+                .env(CHILD, "1");
+            unsafe {
+                command.pre_exec(|| {
+                    libc::umask(0o002);
+                    Ok(())
+                });
+            }
+            let output = command.output().expect("isolated spool creation test");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();
-        // A job id unlikely to collide with a real job on the test host; as a
-        // non-root runner this resolves to the temp-dir fallback.
         let job_id: JobId = 987_654_321;
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let intermediate = parent.path().join("nested");
+        let root = intermediate.join("spool");
+        let roots = vec![root.clone()];
         // LaunchError has no Debug impl on purpose (it must not be convertible
         // back into an anyhow::Error), so report it through Display.
-        let dir = create_job_spool_dir(job_id, uid, gid)
+        let dir = create_job_spool_dir_under(&roots, job_id, uid, gid)
             .unwrap_or_else(|e| panic!("create spool dir: {e}"));
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&intermediate)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(parent.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
         assert!(dir.path().is_dir());
         write_spool_scratch(
             &dir,
@@ -5081,7 +5220,69 @@ mod tests {
             "write job script",
         )
         .unwrap_or_else(|e| panic!("write job script: {e}"));
-        cleanup_job_spool(job_id);
+        crate::spool_fs::cleanup_job_spool_under(&root, job_id).unwrap();
+        assert!(!dir.path().exists());
+    }
+
+    #[test]
+    fn an_existing_unsafe_spool_root_keeps_its_mode_and_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("spool");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::write(root.join("sentinel"), "preserved").unwrap();
+        let (uid, gid) = runner_ids();
+        let dir = create_job_spool_dir_under(std::slice::from_ref(&root), 41, uid, gid)
+            .unwrap_or_else(|e| panic!("create spool dir: {e}"));
+        std::fs::write(dir.join("sentinel"), "job data").unwrap();
+
+        let error = crate::spool_fs::cleanup_job_spool_under(&root, 41).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("sentinel")).unwrap(),
+            "preserved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sentinel")).unwrap(),
+            "job data"
+        );
+    }
+
+    #[test]
+    fn an_existing_symlinked_spool_root_supports_creation_and_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("target");
+        let root = parent.path().join("spool");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(target.join("sentinel"), "preserved").unwrap();
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        let (uid, gid) = runner_ids();
+        let dir = create_job_spool_dir_under(std::slice::from_ref(&root), 41, uid, gid)
+            .unwrap_or_else(|e| panic!("create spool dir: {e}"));
+        std::fs::write(dir.join("sentinel"), "job data").unwrap();
+
+        crate::spool_fs::cleanup_job_spool_under(&root, 41).unwrap();
+
+        assert!(std::fs::symlink_metadata(&root)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("sentinel")).unwrap(),
+            "preserved"
+        );
         assert!(!dir.path().exists());
     }
 

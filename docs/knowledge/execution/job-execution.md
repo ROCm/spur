@@ -339,3 +339,149 @@ the new `spurd` reconnects over their sockets. On startup:
 5. Each recovered session is reported to the controller
    (`report_stepd_recovery`), which may fence it; a fenced session is torn
    down.
+
+### Orphan job spools
+
+After initial completion replay, runtime pruning, supervisor adoption and
+stale-session settlement, `spurd` makes one pass over direct `job<id>`
+directories under `/var/spool/spur` and, for a non-root agent, the
+temporary-directory `spur` fallback. This pass finishes before the agent starts
+its RPC server and background runtime pruning, and is bounded by a 60-second budget; anything not decided by then is
+retained and logged. Heartbeats continue throughout startup. The roots are fixed
+and not configurable; the configured controller state directory does not add a
+spool root, and no periodic spool scan is installed (restarting `spurd` is the
+only trigger).
+
+Symlinks in a root's path are followed, as for normal completion cleanup; nothing
+beneath the root is followed. A `job<id>` entry that is itself a symlink, or a
+spool containing a mount point, is kept and logged so an admin can clean it by
+hand. Startup only scans roots whose resolved directory is owned by the daemon
+and not group- or world-writable. Normal completion cleanup uses the same safe-parent requirement; unsafe
+shared or foreign roots are retained.
+
+The agent queries the controller in sorted batches of 128 job IDs without other
+filters and with `GetJobsRequest.require_authoritative` enabled. These strict
+reads forward to the leader and require a bounded quorum confirmation and apply
+catch-up; ordinary job queries retain their existing local fallback. Terminal
+jobs are eligible for cleanup only when `GetJobsResponse.authoritative` confirms
+fresh controller state. Missing jobs also require
+`GetJobsResponse.unrestricted_visibility` and an id below
+`GetJobsResponse.next_job_id`, the controller's issue high-water mark. A
+freshly bootstrapped or wiped controller cannot confirm ids it has not reached
+yet; ids below a raised `first_job_id` count as issued and purged. Upgrade
+controllers before agents to enable automatic spool cleanup. Older controllers
+default the authority flag to false, so every candidate remains protected.
+
+With `[auth] plugin = "spur"` and `private_data` including `jobs`, spurd's root
+identity sees only root's jobs unless it is an Operator or Administrator, so
+other users' spools are retained and a log line says why.
+
+Local ownership takes precedence: tracked jobs, reserved allocations, active
+steps, supervisors and every retained runtime session protect the entire job
+spool across attempts and sibling steps. Completed sessions still waiting for
+completion or output replay are retained. Asynchronous supervisor recovery
+reports keep their existing retry behavior; startup cleanup does not wait for
+them. Read-only cgroup population checks and a process inventory also protect
+surviving workloads:
+
+- a `spurstepd` supervisor, recognised by comm, argv[0] or exe name only when
+  its real and effective uid are the daemon's, protects the job in its
+  arguments, even if its runtime record disappeared; such a process without a
+  job id retains every candidate;
+- a valid `SPUR_JOB_ID`, `SPUR_JOBID`, `SLURM_JOB_ID` or `SLURM_JOBID` in a
+  process environment protects that job id; unparsable values are ignored;
+- kernel threads are recognized only by `PF_KTHREAD` in `stat` and skip
+  userspace-environment reads, which can return `ESRCH` on newer kernels.
+  Their directories and descriptors are still inspected; a classification
+  change during the scan invalidates the inventory;
+- a working directory or open file inside a spool protects it, matched by path
+  and by inode (for holders on the spool's filesystem), so hardlinks and bind
+  mounts are recognised. Bind exports of spool subtrees and aliases of their
+  parent directories in the agent's or a live task's mount namespace protect
+  the source even without cwd/fd holders. All
+  cwd, roots and descriptors use stable `O_PATH` pins for their path and cached
+  inode identity, including network/FUSE holders. No forced
+  filesystem refresh is requested. Mount tables resolve references absent from
+  a task's chroot view; displayed paths cannot classify a holder's filesystem.
+  A process that is exiting mid-scan is skipped. Only `stat` reads treat `ESRCH`
+  as disappearance; errors inspecting a task whose final `stat` is live retain
+  the inventory. Reading other processes needs
+  `CAP_SYS_PTRACE`. The inventory is refreshed after controller replies, before any job's
+  lifecycle lock is taken, so a read blocked on a hung process strands no lock.
+
+Unsafe or unreadable roots, uncertain activity information, unknown job states,
+non-authoritative responses and restricted missing-job responses cause folders
+to be retained with a log message. A transport failure, `Unavailable` or
+`DeadlineExceeded` is retried with backoff for up to 20 seconds per query; any other
+failed controller query stops further batches and startup continues.
+
+Automatic deletion is skipped when cgroups are disabled or cgroup v2 is absent. Traversal streams
+directory entries and stops at 256 levels (the inode check holds two
+descriptors per level, deletion one); deletion is depth-first, so a deeper tree
+may be partly removed before it is kept. A directory that keeps refilling is
+kept. Completion cleanup has its own 60-second budget. Traversal uses `openat2`
+where available and otherwise combines `openat` with no-follow opens and
+descriptor mount IDs. Deletion follows neither symlinks nor mount points and
+shares the per-job launch/teardown lock, except for container rootfs trees
+already moved into the trash.
+One spool that cannot be walked or deleted does not hold back the others.
+
+Logs record deletions, retention reasons, errors and the final count. A failed
+or partial deletion is reconsidered on the next startup; the container trash is
+the only persistent queue, deleted without asking the controller again.
+
+Unnamed container rootfs dirs (`job_<id>`, `step_<id>_<step>`, step ids from
+0; `--container-name` refuses these forms) under `container::container_dir()`
+are candidates too, but only with a marker file in the daemon-private
+`spur:automatic` dir that `setup_rootfs` writes before populating the rootfs
+(legacy and named dirs have none). Markers go with the rootfs on teardown and
+startup prunes markers whose dir is gone. Candidates are keyed by the same job
+id and gated the same way; `/proc/<pid>/root` joins the inventory, and a rootfs
+counts as held when its base or overlay `merged` root inode is held (no full
+walk). Holders are classified with the same pinned per-namespace inventory as
+spools, so a pivoted container's root counts. A mount in the host
+or any scanned namespace whose source is the rootfs or a subtree of it (same
+device, `root` field under the rootfs path) keeps it. Mounts at or beneath the
+base are unmounted deepest-first without `MNT_DETACH`, for up to four rounds;
+any that remain keep it. The entry is then reopened: its identity may change
+only when a mount on the entry itself was removed, and the uncovered directory
+is checked against held inodes. Still in the startup worker, under the job's
+lifecycle lock, the entry is renamed (`RENAME_NOREPLACE`, a wall-clock suffix)
+into `spur:trash` in the container dir (opened beneath the root, owner-only:
+spool-root checks plus no group/other access), so a relaunch never finds the
+old tree at its path; a rename that fails, or whose moved entry no longer
+matches, keeps it in place for the next start (unless moving it back fails too,
+which is logged and leaves it in the trash). The trash is emptied after the
+agent serves, one entry at a time, without the lock, with no time budget and a
+stop flag set when the agent exits by any path. Entries left by an
+interrupted run are found by discovery and deleted without asking the
+controller.
+Binds are matched only on the container dir's filesystem, so a bind of an
+overlay layer's subtree is not detected.
+
+This pass does not roll back failed launches or run epilogs. Deleting a spool
+does not establish epilog completion or change node-drain policy.
+
+### Cleanup retirement safeguards
+
+Activity is refreshed after controller queries and inspects all task directories,
+not only process leaders. Incomplete task scans retain candidates; a mount
+namespace no live task is in (held by a descriptor or nsfs mount) is not a holder. Proc scans hold no job
+lifecycle lock; lock contention retains candidates instead of aging the snapshot.
+Deletion takes directories top-down into daemon ownership with mode `0700` and
+checks captured attachments. This fences different-UID users; daemon-UID and
+host-root mutations are outside that permission boundary. Unsafe completion
+parents are retained too. A stopped walk may leave partially removed or fenced
+internal directories for the next safe attempt.
+
+Mount inventories are scoped by both namespace and task root: `mountinfo` is
+filtered through the task's chroot. The cached `RootIdentity` includes the mount
+ID; stable views are combined and a foreign namespace needs a complete root
+view before deletion. A namespace visible only through partial chroots cannot
+prove the absence of exported sources. Unreadable same-UID
+processes remain possible holders even when automatic rootfs storage is private.
+
+`claim_job_spool_dir` creates a missing spool root through its pinned parent
+with explicit safe permissions. The new root stays attached and daemon-owned
+through the permission change. Existing roots, including symlinks, keep their
+permissions; completion cleanup still refuses unsafe parents.

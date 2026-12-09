@@ -372,8 +372,10 @@ subdirectory
 submitter's
 submitters
 subnet
+subtree
 sudo
 symlink
+symlinked
 symlinks
 sysfs
 systemd
@@ -409,6 +411,7 @@ uninstall
 uninstallation
 unioned
 unlaunched
+unmount
 unoptimized
 Unplaceable
 unschedulable

@@ -925,10 +925,18 @@ message GetJobsRequest {
   string reservation = 9;
   // Filter: only jobs that request a Kubernetes cluster.
   bool k8s_only = 10;
+  // Require quorum-confirmed leader state; fail if freshness cannot be established.
+  bool require_authoritative = 11;
 }
 
 message GetJobsResponse {
   repeated JobInfo jobs = 1;
+  // Caller visibility only; request filters still apply.
+  bool unrestricted_visibility = 2;
+  // True only after a quorum-backed leader read with committed state applied.
+  bool authoritative = 3;
+  // Set with authoritative; ids at or above it were never issued by this cluster.
+  uint32 next_job_id = 4;
 }
 
 message GetJobRequest {

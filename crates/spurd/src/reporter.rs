@@ -668,6 +668,20 @@ impl NodeReporter {
         Ok(())
     }
 
+    pub(crate) async fn query_spool_jobs(
+        &self,
+        job_ids: Vec<u32>,
+    ) -> anyhow::Result<spur_proto::proto::GetJobsResponse> {
+        let req = spur_proto::proto::GetJobsRequest {
+            job_ids,
+            require_authoritative: true,
+            ..Default::default()
+        };
+        self.with_controller(move |mut client| async move { client.get_jobs(req).await })
+            .await
+            .context("startup job spool query failed")
+    }
+
     pub async fn report_stepd_recovery(
         &self,
         job_id: u32,
@@ -909,6 +923,18 @@ fn should_reregister(status: &tonic::Status) -> bool {
 /// heartbeat returns FailedPrecondition for nothing else.
 fn is_deleted_node(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
+}
+
+/// A failed spool query worth retrying, e.g. while the controllers elect a leader.
+pub(crate) fn spool_query_retryable(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<crate::controller_auth::ConnectAuthError>() {
+        Some(crate::controller_auth::ConnectAuthError::Transport(_)) => true,
+        Some(crate::controller_auth::ConnectAuthError::Status(status)) => matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+        ),
+        None => false,
+    }
 }
 
 /// Whether a connect/RPC failure means the dialed endpoint is unreachable or wedged,
@@ -2088,6 +2114,33 @@ pub fn resource_to_proto(r: &ResourceSet) -> ProtoResourceSet {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_transient_spool_query_failures_are_retried() {
+        use crate::controller_auth::ConnectAuthError;
+        let status = |status: tonic::Status| anyhow::Error::new(ConnectAuthError::Status(status));
+        assert!(spool_query_retryable(&status(tonic::Status::unavailable(
+            "election"
+        ))));
+        assert!(spool_query_retryable(&status(
+            tonic::Status::deadline_exceeded("slow")
+        )));
+        for permanent in [
+            tonic::Status::failed_precondition("old leader"),
+            tonic::Status::internal("forward failed"),
+            tonic::Status::permission_denied("not allowed"),
+            tonic::Status::resource_exhausted("goaway"),
+        ] {
+            assert!(!spool_query_retryable(&status(permanent)));
+        }
+        assert!(!spool_query_retryable(&anyhow::anyhow!(
+            "not an RPC failure"
+        )));
+        assert!(spool_query_retryable(
+            &status(tonic::Status::unavailable("election"))
+                .context("startup job spool query failed")
+        ));
+    }
     fn observed_topology(domain: &str) -> spur_devices::topology::DeviceTopology {
         use spur_devices::topology::*;
         DeviceTopology {
