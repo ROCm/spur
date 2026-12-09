@@ -29,6 +29,7 @@ from __future__ import annotations
 import re
 import time
 
+import paramiko
 import pytest
 
 from cluster import (
@@ -936,6 +937,18 @@ def _assert_worker_inside_slice(c, index: int, job_id: int) -> None:
             )
 
 
+def _despite_transport_errors(fn, attempts: int = 3):
+    """Calls ``fn`` again only when the connection to the node fails; a result is never retried,
+    so a check made through it stays a single look."""
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except (paramiko.SSHException, EOFError, OSError):
+            if attempt == attempts - 1:
+                raise
+            time.sleep(2)
+
+
 def _container_residue(c, index: int, job_id: int) -> list[str]:
     """What a cluster job's teardown must have removed besides the k0s units and data
     directory (see :meth:`k8s_node_leftovers`): its processes, mounts and slice. Processes are
@@ -1038,7 +1051,7 @@ class TestClusterResourceLimits:
         for node in nodes:
             c.wait_node_schedulable(node)
         for index in indices:
-            residue = _container_residue(c, index, job)
+            residue = _despite_transport_errors(lambda: _container_residue(c, index, job))
             assert not residue, (
                 f"{c.node_names[index]} was returned to scheduling with job {job} still on it: {residue}"
             )
