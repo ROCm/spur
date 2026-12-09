@@ -107,6 +107,10 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   as its own block job. The plan (`topology::segment_plan`) is part of the `EnforcedBlocks` shape,
   so partitions with different segment defaults split per-partition planning only where blocks
   apply. Trials pay 2 · needed more per node and blocks · (blocks + 1) per segment.
+- A `source: discovered` block entry parses to `BlockTopology::discovered` with no blocks;
+  `TopologyConfig::build_set` replaces it every pass with `BlockTopology::with_fabric`, which reads
+  `TopologyTree::from_fabric`. Anything that changes `from_fabric` membership (including widening
+  `fabric::takes_part`) changes which nodes enforced discovered blocks can use.
 - `--exclusive=topo` (`JobSpec::exclusive_topo`, also set at submit from a partition's
   `exclusive_topo`, and implying `exclusive`) uses only fully free base blocks
   (`BlockOptions::whole_blocks`, carried in the `EnforcedBlocks` shape). `reserve_plan` reserves the

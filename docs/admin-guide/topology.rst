@@ -88,6 +88,33 @@ or blocks:
 Field names are case insensitive, ``#`` starts a comment and a trailing
 backslash continues a line. A file cannot mix switches and blocks.
 
+Discovered blocks
+~~~~~~~~~~~~~~~~~
+
+A Spur extension to ``topology.yaml`` takes the blocks of a block topology from the
+fabric membership the agents report (see :doc:`fabric-observation`) instead of
+listing them:
+
+.. code-block:: yaml
+
+   - topology: fabric
+     cluster_default: true
+     block:
+       source: discovered
+       block_sizes: [4, 8]
+
+Each fabric block whose nodes belong wholly to it becomes a base block, and the
+blocks follow fabric changes on every scheduling pass without reloading the
+file. ``source: discovered`` cannot be combined with a ``blocks`` list, and
+``topology.conf`` has no equivalent. With ``block_sizes``, a discovered block
+with fewer nodes than the base size is not used; without it, the smallest
+discovered block is the base size. Discovered blocks aggregate in the order of
+their fabric names. Nodes with split, incomplete or unhealthy fabric membership
+belong to no block, so block placement does not use them until the fabric
+reports them again. Until any fabric is reported, the topology has no blocks
+and jobs placed with it wait. ``scontrol show topology`` lists the blocks as
+currently discovered.
+
 Rules
 ~~~~~
 
