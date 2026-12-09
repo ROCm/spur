@@ -4,11 +4,11 @@
 //! A gRPC codec with identical wire behaviour to the default prost codec, but a
 //! richer error when a decode fails. On failure it logs prost's own error plus a
 //! best-effort, schema-less locator: the field path and byte offset of the first
-//! length-delimited leaf that is not valid UTF-8, with a hex window and digest.
+//! length-delimited leaf that is not valid UTF-8, with a digest of the message.
 //! That offset is only a heuristic candidate — a non-UTF-8 byte can sit in a
 //! legitimate bytes or packed field rather than at the real fault — so it never
-//! replaces prost's error. The raw bytes may belong to another caller, so they
-//! stay in the log and never go to the client; the status carries prost's
+//! replaces prost's error. A hex window of the bytes there is logged only at
+//! debug level, and never goes to the client; the status carries prost's
 //! structural error, the length, and the candidate offset — never the bytes.
 
 use std::marker::PhantomData;
@@ -97,9 +97,17 @@ fn describe_decode_failure<U>(bytes: &[u8], error: &prost::DecodeError) -> Statu
                 error = %error,
                 candidate_field_path = %path_str(&path),
                 candidate_offset = offset,
-                window = %hex_window(bytes, offset),
                 "a message failed to decode; a non-UTF-8 byte in a length-delimited \
                  field is a heuristic candidate for the fault"
+            );
+            // The window is request content (a job script or environment can
+            // carry credentials), so it stays out of the default log.
+            tracing::debug!(
+                message_type = type_name,
+                sha256 = %digest,
+                candidate_offset = offset,
+                window = %hex_window(bytes, offset),
+                "bytes at the candidate offset of a message that failed to decode"
             );
             Status::internal(format!(
                 "{type_name} failed to decode ({len} bytes): {error}; \
@@ -400,6 +408,74 @@ mod tests {
         buf.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
         assert!(!looks_like_message(&buf));
         assert!(first_invalid_utf8(&buf).is_none());
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturingWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturingWriter {
+        type Writer = CapturingWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn decode_failure_log(level: tracing::Level, bytes: &[u8]) -> String {
+        let err = SubmitJobRequest::decode(bytes).expect_err("the frame fails to decode");
+        let log = CapturingWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(level)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            describe_decode_failure::<SubmitJobRequest>(bytes, &err)
+        });
+        let captured = log.0.lock().unwrap().clone();
+        String::from_utf8(captured).unwrap()
+    }
+
+    #[test]
+    fn request_bytes_are_logged_only_at_debug_level() {
+        let secret = b"API_TOKEN=s3cr3t-value";
+        let mut script = b"#!/bin/bash\n_".to_vec();
+        script.extend_from_slice(secret);
+        let mut bytes = submit_with_script(&script);
+        let at = bytes
+            .windows(secret.len())
+            .position(|w| w == secret)
+            .expect("script bytes present")
+            - 1;
+        bytes[at] = 0xff;
+        let secret_hex = to_hex(secret);
+
+        let info = decode_failure_log(tracing::Level::INFO, &bytes);
+        assert!(
+            info.contains(&format!("candidate_offset={at}")),
+            "the warning still locates the candidate: {info}"
+        );
+        assert!(
+            !info.contains(&secret_hex) && !info.contains("window="),
+            "request bytes reached the default log: {info}"
+        );
+
+        let debug = decode_failure_log(tracing::Level::DEBUG, &bytes);
+        assert!(
+            debug.contains(&secret_hex),
+            "debug level still carries the byte window: {debug}"
+        );
     }
 
     #[test]

@@ -89,7 +89,7 @@ where
                         peer = peer.as_deref().unwrap_or("unknown"),
                         forwarded,
                         "a request failed to decode on this controller; see the codec log line \
-                         for the offset and byte window"
+                         for the candidate offset"
                     );
                 }
             }
