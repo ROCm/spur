@@ -46,6 +46,9 @@ pub enum ScontrolCommand {
         entity: String,
         /// Entity name or ID
         name: Option<String>,
+        /// `show topology` filters: unit=NAME and node=NAME
+        #[arg(hide = true)]
+        filters: Vec<String>,
     },
     /// Create a partition or reservation (Slurm-compatible inline syntax)
     ///
@@ -362,7 +365,20 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         ScontrolCommand::Topology { command } => {
             crate::fabric_cli::run(&args.controller, command).await
         }
-        ScontrolCommand::Show { entity, name } => {
+        ScontrolCommand::Show {
+            entity,
+            name,
+            filters,
+        } => {
+            if entity.eq_ignore_ascii_case("topology") {
+                let query = crate::topology_show::TopologyQuery::parse(
+                    name.iter().chain(&filters).map(String::as_str),
+                )?;
+                return crate::topology_show::show(&args.controller, &query).await;
+            }
+            if let Some(extra) = filters.first() {
+                bail!("scontrol show {entity}: unexpected argument '{extra}'");
+            }
             let env = job_nodelist_env(|v| std::env::var(v).ok());
             if let Some(out) = show_hostlist(&entity, name.as_deref(), env.as_deref()) {
                 print!("{}", out?);
@@ -708,16 +724,6 @@ fn show_hostlist(
 
 async fn show(controller: &str, entity: &str, name: Option<&str>, oneliner: bool) -> Result<()> {
     let entity = entity.to_lowercase();
-    if entity == "topology" {
-        if name.is_some() {
-            bail!("show topology does not accept a name; use topology show");
-        }
-        return crate::fabric_cli::run(
-            controller,
-            crate::fabric_cli::TopologyCommand::Show { json: false },
-        )
-        .await;
-    }
     // Parsed before connecting so a malformed id surfaces its own error, not a connect failure.
     let job_ids = match entity.as_str() {
         "job" | "jobs" => parse_show_job_ids(name)?,

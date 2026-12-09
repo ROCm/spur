@@ -366,6 +366,61 @@ impl TopologyTree {
         result
     }
 
+    /// Slurm switch levels: leaves are 0 and a switch is one above its highest
+    /// child. Cycles cannot occur here; both builders reject them.
+    pub fn slurm_levels(&self) -> HashMap<String, u32> {
+        fn level<'a>(
+            name: &'a str,
+            tree: &'a TopologyTree,
+            memo: &mut HashMap<&'a str, u32>,
+            depth: usize,
+        ) -> u32 {
+            if let Some(&known) = memo.get(name) {
+                return known;
+            }
+            let children = tree
+                .switches
+                .get(name)
+                .map(|sw| sw.children.as_slice())
+                .unwrap_or_default();
+            let value = if depth > tree.switches.len() {
+                0
+            } else {
+                children
+                    .iter()
+                    .filter(|child| tree.switches.contains_key(child.as_str()))
+                    .map(|child| level(child, tree, memo, depth + 1) + 1)
+                    .max()
+                    .unwrap_or(0)
+            };
+            memo.insert(name, value);
+            value
+        }
+        let mut memo = HashMap::new();
+        for name in self.switches.keys() {
+            level(name, self, &mut memo, 0);
+        }
+        memo.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
+    /// Every node attached at or below `switch`, sorted.
+    pub fn nodes_under(&self, switch: &str) -> Vec<String> {
+        let mut nodes = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![switch];
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(sw) = self.switches.get(name) else {
+                continue;
+            };
+            nodes.extend(sw.nodes.iter().cloned());
+            stack.extend(sw.children.iter().map(String::as_str));
+        }
+        nodes.into_iter().collect()
+    }
+
     /// Distance between two switches (not nodes).
     fn switch_distance(&self, a: &str, b: &str) -> u32 {
         if a == b {
@@ -724,6 +779,21 @@ mod tests {
         assert_eq!(tree.switches.get("fabric0").unwrap().depth, 0);
         assert_eq!(tree.switches.get("rack01").unwrap().depth, 1);
         assert_eq!(tree.switches.get("rack02").unwrap().depth, 1);
+    }
+
+    #[test]
+    fn slurm_levels_count_up_from_the_leaves() {
+        let tree = TopologyTree::from_switches(&make_tree_config());
+        let levels = tree.slurm_levels();
+        assert_eq!(levels["rack01"], 0);
+        assert_eq!(levels["rack02"], 0);
+        assert_eq!(levels["fabric0"], 1);
+        assert_eq!(tree.nodes_under("fabric0").len(), 8);
+        assert_eq!(
+            tree.nodes_under("rack01"),
+            ["node001", "node002", "node003", "node004"]
+        );
+        assert!(tree.nodes_under("missing").is_empty());
     }
 
     #[test]
