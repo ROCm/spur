@@ -1401,13 +1401,10 @@ impl Job {
     /// of a per-node script, else the batch node (the first allocated). The one
     /// selection both the last report and the completing timeout's force-finish use.
     pub fn reported_outcome(&self) -> ReportedOutcome {
-        let deciding_node = self
-            .first_failed_node
-            .as_deref()
-            .or_else(|| self.allocated_nodes.first().map(String::as_str))
-            .unwrap_or_default();
-        let (derived_state, exit_code, raw_signal) =
-            Self::derived_completion(&self.node_completions, deciding_node);
+        let (derived_state, exit_code, raw_signal) = Self::derived_completion(
+            &self.node_completions,
+            self.deciding_node().unwrap_or_default(),
+        );
         // spurd flags an OOM kill with a sentinel bit in the signal; strip it so
         // the stored signal is the real SIGKILL and the state says OUT_OF_MEMORY.
         let signal = raw_signal & !OOM_SIGNAL_FLAG;
@@ -1425,6 +1422,14 @@ impl Job {
             signal,
             reason,
         }
+    }
+
+    /// The node whose exit is the run's: the first failed copy of a per-node
+    /// script, else the batch node.
+    pub fn deciding_node(&self) -> Option<&str> {
+        self.first_failed_node
+            .as_deref()
+            .or_else(|| self.allocated_nodes.first().map(String::as_str))
     }
 
     /// Derive a job's `ExitCode` and state from per-node completions, matching
@@ -1487,6 +1492,8 @@ impl Job {
             JobState::Timeout
         } else if self.cancel_signaled_at.is_some() {
             JobState::Cancelled
+        } else if self.launch_failure_detail.is_some() {
+            JobState::Failed
         } else {
             derived_state
         };
@@ -1496,6 +1503,9 @@ impl Job {
             JobState::Timeout => PendingReason::TimeLimit,
             // A cancel, user or scheduler, is not a fault to explain.
             JobState::Cancelled => PendingReason::None,
+            JobState::Failed if self.launch_failure_detail.is_some() => {
+                PendingReason::JobLaunchFailure
+            }
             _ if signal != 0 => PendingReason::RaisedSignal,
             _ if exit_code != 0 => PendingReason::NonZeroExitCode,
             _ => PendingReason::None,
@@ -3160,6 +3170,24 @@ mod tests {
         // A script that traps SIGTERM, checkpoints, and exits 0 still ran out of
         // time; the run's outcome is not the handler's exit status.
         let (state, reason) = timed_out_job().completion_verdict(JobState::Completed, 0, 0, false);
+        assert_eq!(state, JobState::Timeout);
+        assert_eq!(reason, PendingReason::TimeLimit);
+    }
+
+    #[test]
+    fn completion_verdict_names_a_launch_failure_unless_something_stronger_ended_the_run() {
+        let mut job = make_job();
+        job.launch_failure_detail = Some("pivot_root failed".into());
+
+        let (state, reason) = job.completion_verdict(JobState::Completed, 0, 0, false);
+        assert_eq!(state, JobState::Failed);
+        assert_eq!(reason, PendingReason::JobLaunchFailure);
+
+        let (state, _) = job.completion_verdict(JobState::Failed, 1, 0, true);
+        assert_eq!(state, JobState::OutOfMemory);
+
+        job.time_limit_signaled_at = Some(chrono::Utc::now());
+        let (state, reason) = job.completion_verdict(JobState::Failed, 0, 15, false);
         assert_eq!(state, JobState::Timeout);
         assert_eq!(reason, PendingReason::TimeLimit);
     }

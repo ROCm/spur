@@ -2155,6 +2155,9 @@ message ReportJobStatusRequest {
   // job shares the interactive step id, so this names which one exited.
   // Absent from a legacy agent.
   optional uint32 pty_step_id = 12;
+  // Set when this node accepted the job and its supervisor died before the batch
+  // script started: why it could not start. Absent for a script that ran.
+  optional string launch_failure = 13;
 }
 
 // ============================================================

@@ -179,6 +179,14 @@ impl Job {
     }
 
     fn failure_reason(&self) -> (EndReason, Option<String>) {
+        // Only the supervisor knows the script never started: an exit code
+        // cannot, since the same 127 is a missing command inside the script.
+        if self.pending_reason == PendingReason::JobLaunchFailure {
+            return (
+                EndReason::JobLaunchFailure,
+                self.launch_failure_detail.clone(),
+            );
+        }
         if !self.unreported_nodes.is_empty() {
             let nodes = self.unreported_nodes.join(",");
             return (
@@ -202,6 +210,18 @@ impl Job {
         };
         (EndReason::NonZeroExitCode, hint.map(str::to_owned))
     }
+}
+
+/// Longest launch-failure detail kept. It goes into the Raft log and the
+/// accounting row, and a node controls its length.
+pub const MAX_LAUNCH_FAILURE_DETAIL_BYTES: usize = 1024;
+
+/// A node's launch-failure detail as recorded: trimmed, cut on a character
+/// boundary at [`MAX_LAUNCH_FAILURE_DETAIL_BYTES`], `None` when empty.
+pub fn recorded_launch_failure_detail(detail: &str) -> Option<String> {
+    let detail = detail.trim();
+    let detail = &detail[..detail.floor_char_boundary(MAX_LAUNCH_FAILURE_DETAIL_BYTES)];
+    (!detail.is_empty()).then(|| detail.to_string())
 }
 
 /// Human-readable name for a terminating signal, spelled as Slurm prints it in
@@ -511,6 +531,58 @@ mod tests {
         assert_eq!(
             job.end_reason(JobState::Failed).0,
             EndReason::NonZeroExitCode
+        );
+    }
+
+    #[test]
+    fn a_launch_failure_before_the_script_is_not_a_script_exit() {
+        let mut job = failed(0, 9);
+        job.pending_reason = PendingReason::JobLaunchFailure;
+        job.launch_failure_detail = Some("open stdout: permission denied".into());
+        assert_eq!(
+            job.end_reason(JobState::Failed),
+            (
+                EndReason::JobLaunchFailure,
+                Some("open stdout: permission denied".into())
+            )
+        );
+    }
+
+    #[test]
+    fn a_launch_failure_detail_is_kept_up_to_the_cap() {
+        let at_cap = "x".repeat(MAX_LAUNCH_FAILURE_DETAIL_BYTES);
+        assert_eq!(
+            recorded_launch_failure_detail(&at_cap).as_deref(),
+            Some(at_cap.as_str())
+        );
+        let over = format!("{at_cap}tail");
+        assert_eq!(
+            recorded_launch_failure_detail(&over).as_deref(),
+            Some(at_cap.as_str())
+        );
+        assert_eq!(
+            recorded_launch_failure_detail("  open stdout: denied\n").as_deref(),
+            Some("open stdout: denied")
+        );
+        assert_eq!(recorded_launch_failure_detail(" \n"), None);
+    }
+
+    #[test]
+    fn a_launch_failure_detail_is_cut_on_a_character_boundary() {
+        let straddling = format!("{}é", "x".repeat(MAX_LAUNCH_FAILURE_DETAIL_BYTES - 1));
+        let recorded = recorded_launch_failure_detail(&straddling).expect("non-empty detail");
+        assert_eq!(recorded, "x".repeat(MAX_LAUNCH_FAILURE_DETAIL_BYTES - 1));
+    }
+
+    #[test]
+    fn a_script_exit_stays_a_script_exit() {
+        assert_eq!(
+            failed(1, 0).end_reason(JobState::Failed).0,
+            EndReason::NonZeroExitCode
+        );
+        assert_eq!(
+            failed(0, 9).end_reason(JobState::Failed).0,
+            EndReason::RaisedSignal
         );
     }
 
