@@ -540,6 +540,7 @@ impl SpoolRoot {
             Err(error)
                 if kind == SpoolKind::Rootfs && error.raw_os_error() == Some(libc::EXDEV) =>
             {
+                // `open_child` already refused any name but a single component, so this stays beneath.
                 Ok(openat(
                     &self.directory,
                     name,
@@ -626,7 +627,7 @@ impl SpoolRoot {
                 RenameFlags::RENAME_NOREPLACE,
             ) {
                 tracing::error!(job_id = spool.job_id, entry = ?name, root = %trash.path.display(), %error,
-                    "a changed entry could not be moved back out of the trash; the next start deletes it");
+                    "a changed entry could not be moved back out of the trash; the trash cleanup deletes it");
             }
             return Err(io::Error::other(Kept(CHANGED)));
         }

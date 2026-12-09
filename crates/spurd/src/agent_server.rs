@@ -5099,7 +5099,10 @@ impl RootfsCleanup {
             let pending =
                 tokio::task::spawn_blocking(move || crate::startup_spool::trash_contents(&root))
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_else(|error| {
+                        warn!(%error, panic = error.is_panic(), "container trash scan failed");
+                        Vec::new()
+                    });
             crate::startup_spool::delete_pending_rootfs(pending, task_stop).await;
         });
         #[cfg(not(test))]
