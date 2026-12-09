@@ -16,6 +16,7 @@ use spur_core::topology::{
 };
 
 use crate::partition_cap::PartitionNodeUsage;
+use crate::topology::SegmentPlan;
 
 /// An assignment of a job to one or more nodes.
 #[derive(Debug, Clone)]
@@ -48,8 +49,9 @@ pub enum TopologyShape<'a> {
     /// Placement must stay under one switch of this tree.
     Enforced(&'a TopologyTree),
     /// Placement must stay inside one block (or aggregated level) of these
-    /// blocks, and never uses nodes outside every block.
-    EnforcedBlocks(&'a BlockTopology),
+    /// blocks, and never uses nodes outside every block; as these segments
+    /// when set.
+    EnforcedBlocks(&'a BlockTopology, Option<SegmentPlan>),
     /// Placement prefers nodes close together in this tree.
     Hint(&'a TopologyTree),
     /// Topology does not change where the job goes.
@@ -60,7 +62,7 @@ impl<'a> TopologyShape<'a> {
     pub fn tree(self) -> Option<&'a TopologyTree> {
         match self {
             Self::Enforced(tree) | Self::Hint(tree) => Some(tree),
-            Self::EnforcedBlocks(blocks) => Some(&blocks.tree),
+            Self::EnforcedBlocks(blocks, _) => Some(&blocks.tree),
             Self::Unshaped => None,
         }
     }
@@ -70,9 +72,11 @@ impl<'a> TopologyShape<'a> {
             (Self::Enforced(a), Self::Enforced(b)) | (Self::Hint(a), Self::Hint(b)) => {
                 std::ptr::eq(a, b)
             }
-            (Self::EnforcedBlocks(a), Self::EnforcedBlocks(b)) => std::ptr::eq(a, b),
+            (Self::EnforcedBlocks(a, sa), Self::EnforcedBlocks(b, sb)) => {
+                std::ptr::eq(a, b) && sa == sb
+            }
             (Self::Unshaped, Self::Unshaped) => true,
-            (Self::Enforced(_) | Self::EnforcedBlocks(_) | Self::Hint(_) | Self::Unshaped, _) => {
+            (Self::Enforced(_) | Self::EnforcedBlocks(..) | Self::Hint(_) | Self::Unshaped, _) => {
                 false
             }
         }
@@ -137,7 +141,10 @@ impl<'a> ClusterState<'a> {
         // Nodes outside every block are unusable even for one node, as in
         // Slurm; trees only constrain how several nodes combine.
         if let Some(blocks) = crate::topology::enforced_blocks(named) {
-            return Some(TopologyShape::EnforcedBlocks(blocks));
+            let partition =
+                partition.and_then(|name| self.partitions.iter().find(|p| p.name == name));
+            let segments = crate::topology::segment_plan(job, partition);
+            return Some(TopologyShape::EnforcedBlocks(blocks, segments));
         }
         if job.spec.num_nodes <= 1 {
             return Some(TopologyShape::Unshaped);
@@ -513,7 +520,7 @@ mod tests {
         let single = Job::new(1, Default::default());
         assert!(matches!(
             state.topology_shape(&single, Some("blocks")),
-            Some(TopologyShape::EnforcedBlocks(_))
+            Some(TopologyShape::EnforcedBlocks(..))
         ));
         let candidates: Vec<&Partition> = partitions.iter().collect();
         assert!(state.topology_splits_partitions(&single, &candidates));

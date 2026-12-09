@@ -103,6 +103,10 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   not apply to blocks, as in Slurm, whose block plugin ignores it. Placement levels and the
   `AggregatedBlock=` records of `scontrol show topology` both come from
   `BlockTopology::level_units` (`aggregated_blocks` builds the records); change them together.
+  `SegmentPlan` (job `segment_size`, else the partition's `def_segment_size`) places each segment
+  as its own block job. The plan (`topology::segment_plan`) is part of the `EnforcedBlocks` shape,
+  so partitions with different segment defaults split per-partition planning only where blocks
+  apply. Trials pay 2 · needed more per node and blocks · (blocks + 1) per segment.
 - `--switches` (`JobSpec::switches`) caps the leaves while `SwitchRequest::still_waiting`, counted
   from the later of submit and begin time; failures there are `SwitchesUnavailable`. The wait is
   resolved against `max_switch_wait_secs` at submit, because the scheduler has no config. A switch
