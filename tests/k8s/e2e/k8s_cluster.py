@@ -510,6 +510,9 @@ class ClusterFixture:
             ),
             lambda: self.core_v1.delete_namespaced_service("spurctld", self.namespace),
             lambda: self.core_v1.delete_namespaced_service(
+                "spurctld-client", self.namespace
+            ),
+            lambda: self.core_v1.delete_namespaced_service(
                 "spur-k8s-operator", self.namespace
             ),
             lambda: self.core_v1.delete_namespaced_secret("spur-config", self.namespace),
