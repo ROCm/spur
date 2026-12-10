@@ -679,8 +679,8 @@ pub struct ClusterManager {
     /// The provisioning timeout the lifecycle loop runs with, fixed at construction. The agent's start
     /// gate derives from it, so a live config change must not move one without the other.
     k8s_provisioning_timeout_secs: u64,
-    /// The kubelet pull settings the rendered k0s config uses, fixed at construction like the timeout,
-    /// so the `spur k8s up` warning describes what k0s gets.
+    /// The kubelet pull settings sent to each k0s node, fixed at construction like the timeout, so
+    /// a reload does not give the nodes of one cluster different values.
     kubelet_pulls: spur_core::k0s::KubeletPullConfig,
     /// Live cluster configuration, swapped wholesale by `reconfigure()`.
     ///
@@ -39532,6 +39532,7 @@ state = "UP"
         let request = crate::cluster_k8s::start_request(
             crate::cluster_k8s::ClusterKey::Legacy,
             "worker".into(),
+            None,
             None,
             None,
             None,

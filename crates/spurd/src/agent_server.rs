@@ -11798,6 +11798,7 @@ impl SlurmAgent for AgentService {
                 req.k0s_config,
                 req.node_ip,
                 req.cluster_job_id,
+                req.kubelet_config,
             )
             .await
         {

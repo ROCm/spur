@@ -125,6 +125,7 @@ pub(crate) fn start_request(
     join_token: Option<String>,
     k0s_config: Option<String>,
     node_ip: Option<String>,
+    kubelet_config: Option<String>,
 ) -> StartClusterComponentRequest {
     StartClusterComponentRequest {
         role,
@@ -132,6 +133,7 @@ pub(crate) fn start_request(
         k0s_config,
         node_ip,
         cluster_job_id: key.agent_job_id(),
+        kubelet_config,
     }
 }
 
@@ -2328,7 +2330,6 @@ fn controller_k0s_config(
         &sans,
         cp_count,
         mesh_native,
-        net.kubelet_pulls,
     )
 }
 
@@ -2401,7 +2402,14 @@ async fn converge_provisioning(
         // The bootstrap seeds etcd — no join token. Its k0s config pins the CIDRs and CNI mode for
         // the whole cluster.
         let k0s_config = Some(controller_k0s_config(net, node, cp_count));
-        let request = start_request(key, role_str(role), None, k0s_config, None);
+        let request = start_request(
+            key,
+            role_str(role),
+            None,
+            k0s_config,
+            None,
+            net.kubelet_pulls.kubelet_drop_in(),
+        );
         spawn_start_component(cluster, starts, &node.name, request);
     }
     // Don't mint join tokens for secondary CPs / workers until the bootstrap's etcd is seeded and its
@@ -2468,7 +2476,14 @@ async fn converge_provisioning(
             },
         };
         starts.note_failed_unit(cluster, node, component.as_deref(), phase, now);
-        let request = start_request(key, role_str(role), Some(token), k0s_config, node_ip);
+        let request = start_request(
+            key,
+            role_str(role),
+            Some(token),
+            k0s_config,
+            node_ip,
+            net.kubelet_pulls.kubelet_drop_in(),
+        );
         spawn_start_component(cluster, starts, &node.name, request);
     }
     maybe_mark_ready(cluster, key, &active_cp);
@@ -4027,21 +4042,6 @@ mod tests {
                 max_parallel_image_pulls: Some(3),
             }
         );
-    }
-
-    #[test]
-    fn controller_k0s_config_carries_kubelet_pulls_for_both_cnis() {
-        for cni in ["kuberouter", "calico"] {
-            let mut net = test_net(true, cni);
-            net.kubelet_pulls = spur_core::k0s::KubeletPullConfig {
-                serialize_image_pulls: Some(false),
-                max_parallel_image_pulls: Some(3),
-            };
-            let node = mesh_node("cp", Some("10.44.0.1"), Some("pk"), None, None);
-            let y = controller_k0s_config(&net, &node, 1);
-            assert!(y.contains("serializeImagePulls: false"), "{cni}: {y}");
-            assert!(y.contains("maxParallelImagePulls: 3"), "{cni}: {y}");
-        }
     }
 
     #[test]

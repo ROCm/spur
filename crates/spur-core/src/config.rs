@@ -1685,7 +1685,8 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub allow_admin_kubeconfig: bool,
     /// Kubelet `serializeImagePulls` on every k0s node. Unset = kubelet default (serial pulls).
-    /// Read by spurctld when it renders the k0s config; a running cluster needs `spur k8s down`/`up`.
+    /// spurctld reads it at startup and sends it to spurd, which writes a kubelet drop-in; a
+    /// running cluster needs `spur k8s down`/`up`.
     #[serde(default)]
     pub serialize_image_pulls: Option<bool>,
     /// Kubelet `maxParallelImagePulls`. Needs `serialize_image_pulls = false`; unset = no limit.

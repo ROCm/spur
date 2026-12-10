@@ -3715,38 +3715,34 @@ fill all slots, a small image waits until one slot is free. Thus do one of these
 - Do not set a limit. The disk and the network of the node must then be able to
   take the load of all pulls at the same time.
 
-``spurctld`` reads the two fields at startup and writes them into the k0s
-worker profile ``default``, which applies to all k0s nodes. ``spurd`` does not
-read them. In a controller HA setup, give the two fields the same values in the
-``spur.conf`` of each ``spurctld``.
+``spurctld`` reads the two fields at startup. When it starts k0s on a node, it
+sends the values to ``spurd``. ``spurd`` writes them into the kubelet drop-in
+file ``/etc/k0s/kubelet.conf.d/spurd.conf`` and gives the kubelet the
+``--config-dir`` flag. The values in the drop-in file replace the values from
+the k0s configuration. ``spurd`` does not read the two fields from its own
+``spur.conf``. In a controller HA setup, give the two fields the same values in
+the ``spur.conf`` of each ``spurctld``.
 
-Spur writes the k0s configuration only when it starts a k0s controller. To apply
-a change to a running cluster, do these steps. Do not use ``--reset``, because
-it removes ``/var/lib/k0s`` and with it all the images on the node.
+When neither field is set, ``spurd`` removes its drop-in file, and the kubelet
+uses the values from k0s.
+
+An older ``spurd`` ignores the values. The kubelet on that node then pulls one
+image at a time. Update ``spurd`` on all k0s nodes before you set the fields.
+
+The kubelet reads the drop-in file only when it starts. To apply a change to a
+running cluster, do these steps. Do not use ``--reset``, because it removes
+``/var/lib/k0s`` and with it all the images on the node.
 
 1. Change the fields in ``spur.conf`` on each controller node and restart each
    ``spurctld``.
 2. Run ``spur k8s down``. Wait until ``spur k8s status`` shows no k0s role.
 3. Run ``spur k8s up``.
-4. On a single node, do steps 2 and 3 a second time. The kubelet reads its
-   configuration only when it starts, and on a node that ran before, k0s writes
-   the new configuration after the kubelet started. The kubelet thus gets the
-   new values at its second start.
-5. Make sure that the kubelet uses the values:
+4. Make sure that the kubelet uses the values:
 
    .. code-block:: bash
 
       k0s kubectl get --raw "/api/v1/nodes/<node>/proxy/configz" \
         | jq '.kubeletconfig | {serializeImagePulls, maxParallelImagePulls}'
-
-Do the full procedure after each change of the two fields. If a k0s controller
-restarts later with a different configuration, the k0s controllers of an HA
-cluster have different worker profiles.
-
-When one of the two fields is set, ``spur k8s up`` and the ``spurctld`` log show
-a warning about step 4. Spur cannot see the values that the kubelet uses, so the
-warning also shows for a new cluster. Use the ``configz`` check above to know
-if step 4 is necessary.
 
 ``[federation]``, ``[topology]``, ``[burst_buffer]``
 ----------------------------------------------------

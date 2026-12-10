@@ -1080,6 +1080,7 @@ fn start_and_stop_requests_carry_the_cluster_job_id() {
             Some("token".into()),
             Some("cfg".into()),
             Some("10.44.0.2".into()),
+            Some("drop-in".into()),
         )
     };
     let job = start(ClusterKey::Job(7));
@@ -1088,6 +1089,7 @@ fn start_and_stop_requests_carry_the_cluster_job_id() {
     assert_eq!(job.join_token.as_deref(), Some("token"));
     assert_eq!(job.k0s_config.as_deref(), Some("cfg"));
     assert_eq!(job.node_ip.as_deref(), Some("10.44.0.2"));
+    assert_eq!(job.kubelet_config.as_deref(), Some("drop-in"));
     assert_eq!(start(ClusterKey::Legacy).cluster_job_id, 0);
 
     assert_eq!(stop_request(ClusterKey::Job(7), true).cluster_job_id, 7);
