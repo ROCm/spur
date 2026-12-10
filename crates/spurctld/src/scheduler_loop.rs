@@ -12333,7 +12333,15 @@ pub(crate) mod tests {
             let retries =
                 crate::cluster::MAX_SPARED_DISPATCHES + cm.config().controller.max_batch_requeue;
             for refusal in 1..=retries {
-                assert!(!process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+                assert!(
+                    !process_assignment(
+                        cm.clone(),
+                        assignment(job_id, &["n1"]),
+                        false,
+                        &OwnerGroups::none()
+                    )
+                    .await
+                );
                 wait_for("backoff applied", || {
                     cm.get_job(job_id).is_some_and(|j| j.run_attempt == refusal)
                 });
@@ -12343,7 +12351,15 @@ pub(crate) mod tests {
                 reason,
                 "JobLaunchFailure (a tmpfs container mount needs a newer spurd on n1)"
             );
-            assert!(!process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+            assert!(
+                !process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             wait_for("held at the requeue limit", || {
                 cm.get_job(job_id)
                     .is_some_and(|j| j.pending_reason == PendingReason::JobHoldMaxRequeue)
@@ -12351,7 +12367,15 @@ pub(crate) mod tests {
             assert!(old_launches.lock().unwrap().is_empty());
 
             let upgraded = tmpfs_job("tmpfs-on-new-agent");
-            assert!(process_assignment(cm.clone(), assignment(upgraded, &["n2"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(upgraded, &["n2"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             assert_eq!(new_launches.lock().unwrap().len(), 1);
         }
 
