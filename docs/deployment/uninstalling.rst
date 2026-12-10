@@ -69,7 +69,7 @@ On each node, make sure that the reset is complete before you continue:
 Remove what the reset keeps
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A successful ``k0s reset`` removes these items. This list is for k0s ``v1.36.2+k0s.0``,
+A successful ``k0s reset`` removes these items. This list is for k0s ``v1.36.5+k0s.0``,
 the version that Spur installs by default:
 
 * ``/var/lib/k0s``, with the cluster state, the k0s component binaries and the kubelet
