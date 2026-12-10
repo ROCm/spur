@@ -259,11 +259,11 @@ pub struct ProbesConfig {
     pub enabled: bool,
     /// Probe HTTP listen address. Bound as given.
     #[serde(default = "default_probes_listen_addr")]
-    pub listen_addr: String,
+    pub listen_addr: std::net::SocketAddr,
 }
 
-fn default_probes_listen_addr() -> String {
-    "[::]:6823".into()
+fn default_probes_listen_addr() -> std::net::SocketAddr {
+    std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 6823))
 }
 
 impl Default for ProbesConfig {
@@ -272,20 +272,6 @@ impl Default for ProbesConfig {
             enabled: true,
             listen_addr: default_probes_listen_addr(),
         }
-    }
-}
-
-impl ProbesConfig {
-    /// Listen socket.
-    ///
-    /// Returns an error if `listen_addr` is not a valid `SocketAddr`.
-    pub fn effective_listen_addr(&self) -> Result<std::net::SocketAddr, ConfigError> {
-        self.listen_addr
-            .parse::<std::net::SocketAddr>()
-            .map_err(|e| ConfigError::InvalidValue {
-                field: "probes.listen_addr".into(),
-                value: e.to_string(),
-            })
     }
 }
 
@@ -4848,16 +4834,26 @@ grp_wall_window_days = {days}
     /// every replica permanently unready.
     #[test]
     fn probes_default_to_all_interfaces_whatever_metrics_does() {
-        let metrics = MetricsConfig::default();
-        assert_eq!(metrics.bind, MetricsBind::Loopback);
+        let config = SlurmConfig::load_from_str(r#"cluster_name = "x""#).unwrap();
+        assert_eq!(config.metrics.bind, MetricsBind::Loopback);
+        assert_eq!(config.probes, ProbesConfig::default());
+        assert!(config.probes.enabled);
+        assert!(!config.probes.listen_addr.ip().is_loopback());
+        assert_eq!(config.probes.listen_addr.port(), 6823);
 
-        let probes = ProbesConfig::default();
-        assert!(probes.enabled);
-        let addr = probes
-            .effective_listen_addr()
-            .expect("default probe address parses");
-        assert!(!addr.ip().is_loopback());
-        assert_eq!(addr.port(), 6823);
+        let partial =
+            SlurmConfig::load_from_str("cluster_name = \"x\"\n[probes]\nenabled = false\n")
+                .unwrap();
+        assert!(!partial.probes.enabled);
+        assert_eq!(partial.probes.listen_addr, "[::]:6823".parse().unwrap());
+    }
+
+    #[test]
+    fn a_probe_address_typo_fails_at_config_load() {
+        let err = SlurmConfig::load_from_str(
+            "cluster_name = \"x\"\n[probes]\nlisten_addr = \"[::]:68233\"\n",
+        );
+        assert!(err.is_err());
     }
 
     #[test]

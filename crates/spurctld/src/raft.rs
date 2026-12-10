@@ -58,6 +58,13 @@ pub const RAFT_SNAPSHOT_MAX_CHUNK_SIZE: u64 = 1024 * 1024;
 /// node is treated as not leading rather than stalling its caller.
 const LEADER_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+const ELECTION_TIMEOUT_MIN_MS: u64 = 1500;
+
+/// A leader whose quorum has been silent this long may already be replaced:
+/// a follower starts an election after `election_timeout_min`.
+pub const QUORUM_ACK_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_millis(ELECTION_TIMEOUT_MIN_MS);
+
 /// Build a Raft gRPC client with message-size limits raised to
 /// `RAFT_MAX_MESSAGE_SIZE`. Used by both the live network path and tests so the
 /// exact transport configuration is covered.
@@ -945,10 +952,19 @@ impl RaftHandle {
         live_leader_from_rx(&rx)
     }
 
-    /// Whether the RaftCore task is still running. openraft moves the metrics
-    /// sender into RaftCore, so the channel closes exactly when that task ends.
     pub fn is_core_running(&self) -> bool {
-        self.raft.metrics().has_changed().is_ok()
+        !core_stopped(&self.raft.metrics())
+    }
+
+    /// Whether this node leads and a quorum acknowledged it within `max_age`.
+    /// Reads the metrics only: no RPC to the peers and no wait for apply.
+    pub fn leads_with_recent_quorum(&self, max_age: std::time::Duration) -> bool {
+        let rx = self.raft.metrics();
+        if live_leader_from_rx(&rx) != Some(self.node_id) {
+            return false;
+        }
+        let ack_age_ms = rx.borrow().millis_since_quorum_ack;
+        ack_age_ms.is_some_and(|ms| u128::from(ms) <= max_age.as_millis())
     }
 
     /// Resolves with the [`Fatal`] that stopped the Raft core.
@@ -994,10 +1010,18 @@ fn live_leader(metrics: &openraft::RaftMetrics<NodeId, openraft::BasicNode>) -> 
 fn live_leader_from_rx(
     rx: &tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, openraft::BasicNode>>,
 ) -> Option<NodeId> {
-    if rx.has_changed().is_err() {
+    if core_stopped(rx) {
         return None;
     }
     live_leader(&rx.borrow())
+}
+
+/// openraft moves the metrics sender into RaftCore, so the channel closes
+/// exactly when that task ends.
+fn core_stopped(
+    rx: &tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, openraft::BasicNode>>,
+) -> bool {
+    rx.has_changed().is_err()
 }
 
 /// Returns the recorded `Fatal`, or `Panicked` if the sender closed while
@@ -1418,7 +1442,7 @@ pub async fn start_raft_with_recovery_mode(
 ) -> anyhow::Result<RaftHandle> {
     let config = Config {
         heartbeat_interval: 500,
-        election_timeout_min: 1500,
+        election_timeout_min: ELECTION_TIMEOUT_MIN_MS,
         election_timeout_max: 3000,
         snapshot_max_chunk_size: RAFT_SNAPSHOT_MAX_CHUNK_SIZE,
         ..Default::default()

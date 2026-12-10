@@ -3209,10 +3209,12 @@ that cannot reach the process makes every replica unready for good.
      - Restart
      - Start the probe HTTP server.
    * - ``listen_addr``
-     - string
+     - socket address
      - ``"[::]:6823"``
      - Restart
-     - Probe HTTP listen address. Bound as given, with no loopback policy.
+     - Probe HTTP listen address. Bound as given, with no loopback policy. A value
+       that is not an address fails at config load, and a port that cannot be bound
+       stops ``spurctld`` at startup.
 
 The two routes are ``/livez`` and ``/readyz``. See
 :doc:`/user-guide/monitoring-jobs`.

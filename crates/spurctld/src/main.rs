@@ -331,10 +331,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if config.probes.enabled {
-        let probes_addr = config.probes.effective_listen_addr()?;
-        let health_raft = raft_handle.clone();
+        let listener = tokio::net::TcpListener::bind(config.probes.listen_addr)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot bind probes.listen_addr {}: {e}",
+                    config.probes.listen_addr
+                )
+            })?;
+        let probe_raft = raft_handle.clone();
         tokio::spawn(async move {
-            if let Err(e) = metrics_server::serve_probes(probes_addr, health_raft).await {
+            if let Err(e) = metrics_server::serve_probes(listener, probe_raft).await {
                 tracing::error!(error = %e, "probe server failed");
             }
         });
