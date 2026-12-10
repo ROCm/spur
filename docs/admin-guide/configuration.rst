@@ -3537,10 +3537,6 @@ lets Spur **own** and provision a k0s cluster.
 Spur-managed k0s cluster. When disabled (the default), ``spurd`` never touches
 systemd or k0s.
 
-Three names are different: ``cluster_name`` is the name of the Spur cluster,
-``[cluster]`` is the k0s Kubernetes cluster that Spur installs and manages, and
-``[kubernetes]`` is for Spur in a Kubernetes cluster that exists already.
-
 This section is split across both daemons: the controller reads the network and
 control-plane fields at startup, while ``spurd`` reads the on-node fields at its
 own startup. Only ``allow_admin_kubeconfig`` is reloadable.
