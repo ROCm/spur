@@ -24,6 +24,7 @@ from k8s_cluster import (
     delete_pod,
     delete_pvc,
     exec_in_pod,
+    give_admin_pod_a_root_token,
     pod_state,
     scale_controllers,
     service_endpoint_pods,
@@ -116,6 +117,7 @@ class TestRaftMembership:
     def test_grow_to_three_shrink_to_two_and_survive_a_leader_loss(self, seed_cluster):
         ns = seed_cluster.namespace
         start_admin_pod(ns, seed_cluster.config.image)
+        give_admin_pod_a_root_token(ns, "spurctld-0")
 
         status = leader_status(ns)
         assert voters(status) == {1}, status

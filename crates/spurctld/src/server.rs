@@ -34,6 +34,7 @@ use crate::step_claims;
 
 use spur_core::native_peer::FORWARDED_HEADER;
 const LEADER_HEADER: &str = "x-spur-leader";
+const MEMBERSHIP_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const STEPD_RECOVERY_COHORT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Where a request should run: locally on the leader, or forwarded to it.
@@ -1597,6 +1598,24 @@ impl ControllerService {
             .map_err(|e| Status::unavailable(format!("read raft membership: {e}")))
     }
 
+    /// Ask every voter except this node for `ClusterProbe`.
+    async fn probe_other_voters(
+        &self,
+        membership: &openraft::Membership<u64, BasicNode>,
+    ) -> Vec<(u64, String, crate::raft::ProbeSupport)> {
+        let voters: Vec<(u64, String)> = membership
+            .voter_ids()
+            .filter(|id| *id != self.raft.node_id)
+            .filter_map(|id| membership.get_node(&id).map(|n| (id, n.addr.clone())))
+            .collect();
+        let mut answers = Vec::with_capacity(voters.len());
+        for (id, addr) in voters {
+            let support = crate::raft::probe_support(&addr).await;
+            answers.push((id, addr, support));
+        }
+        answers
+    }
+
     /// Refuse a promote unless every other voter answers `ClusterProbe`. A voter
     /// on a build without it cannot reach a node that only the replicated
     /// membership names, so it would fall out of the cluster as soon as it became
@@ -1606,16 +1625,48 @@ impl ControllerService {
         &self,
         membership: &openraft::Membership<u64, BasicNode>,
     ) -> Result<(), Status> {
-        let voters: Vec<(u64, String)> = membership
-            .voter_ids()
-            .filter(|id| *id != self.raft.node_id)
-            .filter_map(|id| membership.get_node(&id).map(|n| (id, n.addr.clone())))
-            .collect();
-        for (id, addr) in voters {
-            let support = crate::raft::probe_support(&addr).await;
+        for (id, addr, support) in self.probe_other_voters(membership).await {
             voter_probe_ruling(id, &addr, support)?;
         }
         Ok(())
+    }
+
+    /// Refuse to remove a voter unless the voters that answer, this node
+    /// included, are a majority of the voters before and after the change. The
+    /// change commits through a joint configuration that needs both majorities,
+    /// so without them it stalls every write until the missing voters return.
+    async fn refuse_remove_without_a_quorum(
+        &self,
+        membership: &openraft::Membership<u64, BasicNode>,
+        node_id: u64,
+    ) -> Result<(), Status> {
+        let mut answering = std::collections::BTreeSet::from([self.raft.node_id]);
+        for (id, _, support) in self.probe_other_voters(membership).await {
+            if support != crate::raft::ProbeSupport::Unreachable {
+                answering.insert(id);
+            }
+        }
+        let voters = membership.voter_ids().collect();
+        remove_quorum_ruling(&voters, node_id, &answering)
+    }
+
+    /// The raft membership writes hand the replicated log to an address the
+    /// caller names, so a user name the client asserts is not enough: the caller
+    /// needs a verified credential in every auth mode, also under `permissive`.
+    async fn require_membership_operator(
+        &self,
+        user: &str,
+        identity: Option<&spur_core::auth::Identity>,
+    ) -> Result<(), Status> {
+        if identity.is_none() {
+            return Err(Status::unauthenticated(
+                "changing the raft membership needs a verified credential (a JWT from \
+                 `spur token user` or a native credential); the controller does not trust \
+                 a user name that the client sends",
+            ));
+        }
+        self.require_operator(user, identity, "change raft membership")
+            .await
     }
 
     /// Reservations are managed by the strict operator bar.
@@ -2253,6 +2304,58 @@ fn voter_probe_ruling(
         ))),
         ProbeSupport::Unreachable => Err(Status::failed_precondition(format!(
             "voter {id} at {addr} did not answer; remove a dead voter before you promote"
+        ))),
+    }
+}
+
+/// See [`ControllerService::refuse_remove_without_a_quorum`]. `answering`
+/// holds the voters that answered the probe, the leader included.
+fn remove_quorum_ruling(
+    voters: &std::collections::BTreeSet<u64>,
+    node_id: u64,
+    answering: &std::collections::BTreeSet<u64>,
+) -> Result<(), Status> {
+    let remaining: std::collections::BTreeSet<u64> =
+        voters.iter().copied().filter(|id| *id != node_id).collect();
+    if remaining.is_empty() {
+        // openraft refuses an empty membership with its own message.
+        return Ok(());
+    }
+    let has_majority =
+        |set: &std::collections::BTreeSet<u64>| 2 * set.intersection(answering).count() > set.len();
+    if has_majority(voters) && has_majority(&remaining) {
+        return Ok(());
+    }
+    let silent: Vec<String> = voters.difference(answering).map(u64::to_string).collect();
+    Err(Status::failed_precondition(format!(
+        "voters {} did not answer. Without them the voters before and after removing node \
+         {node_id} have no majority, so the change cannot commit and would stop every write \
+         until they return. Bring them back first",
+        silent.join(", ")
+    )))
+}
+
+/// openraft waits until a membership change commits, which needs a majority of
+/// the old and the new voters. Bound the wait so the caller is not held open
+/// while voters are missing.
+async fn bounded_membership_write<T>(
+    op: &str,
+    write: impl std::future::Future<
+        Output = Result<
+            T,
+            openraft::error::RaftError<
+                u64,
+                openraft::error::ClientWriteError<u64, openraft::BasicNode>,
+            >,
+        >,
+    >,
+) -> Result<T, Status> {
+    match tokio::time::timeout(MEMBERSHIP_WRITE_TIMEOUT, write).await {
+        Ok(result) => result.map_err(|e| membership_write_status(op, e)),
+        Err(_) => Err(Status::deadline_exceeded(format!(
+            "{op}: the change did not commit within {}s. It can already be in the raft log \
+             and take effect when enough voters answer; check `spur admin raft status`",
+            MEMBERSHIP_WRITE_TIMEOUT.as_secs()
         ))),
     }
 }
@@ -5598,7 +5701,7 @@ impl SlurmController for ControllerService {
             )
             .asserted_actor(&req.user),
         );
-        self.require_operator(&req.user, identity.as_ref(), "change raft membership")
+        self.require_membership_operator(&req.user, identity.as_ref())
             .await?;
 
         let node_id = validate_raft_node_id(req.node_id)?;
@@ -5618,11 +5721,13 @@ impl SlurmController for ControllerService {
 
         // Non-blocking: the caller watches the learner catch up with
         // `spur admin raft status` rather than holding the RPC open.
-        self.raft
-            .raft
-            .add_learner(node_id, BasicNode::new(address.to_string()), false)
-            .await
-            .map_err(|e| membership_write_status("add learner", e))?;
+        bounded_membership_write(
+            "add learner",
+            self.raft
+                .raft
+                .add_learner(node_id, BasicNode::new(address.to_string()), false),
+        )
+        .await?;
         info!(node_id, address, "added raft learner");
         Ok(Response::new(()))
     }
@@ -5643,7 +5748,7 @@ impl SlurmController for ControllerService {
             Annotation::new(&format!("raft node {}", req.node_id), serde_json::json!({}))
                 .asserted_actor(&req.user),
         );
-        self.require_operator(&req.user, identity.as_ref(), "change raft membership")
+        self.require_membership_operator(&req.user, identity.as_ref())
             .await?;
 
         let node_id = validate_raft_node_id(req.node_id)?;
@@ -5659,14 +5764,14 @@ impl SlurmController for ControllerService {
             self.raft.config.replication_lag_threshold,
         )?;
 
-        self.raft
-            .raft
-            .change_membership(
+        bounded_membership_write(
+            "promote to voter",
+            self.raft.raft.change_membership(
                 openraft::ChangeMembers::AddVoterIds([node_id].into()),
                 false,
-            )
-            .await
-            .map_err(|e| membership_write_status("promote to voter", e))?;
+            ),
+        )
+        .await?;
         info!(node_id, "promoted raft learner to voter");
         Ok(Response::new(()))
     }
@@ -5687,22 +5792,27 @@ impl SlurmController for ControllerService {
             Annotation::new(&format!("raft node {}", req.node_id), serde_json::json!({}))
                 .asserted_actor(&req.user),
         );
-        self.require_operator(&req.user, identity.as_ref(), "change raft membership")
+        self.require_membership_operator(&req.user, identity.as_ref())
             .await?;
 
         let node_id = validate_raft_node_id(req.node_id)?;
-        let change = remove_membership_change(&self.current_membership().await?, node_id)?;
+        let membership = self.current_membership().await?;
+        let change = remove_membership_change(&membership, node_id)?;
         let role = match change {
-            openraft::ChangeMembers::RemoveVoters(_) => "voter",
+            openraft::ChangeMembers::RemoveVoters(_) => {
+                self.refuse_remove_without_a_quorum(&membership, node_id)
+                    .await?;
+                "voter"
+            }
             _ => "learner",
         };
         // retain = false drops a voter entirely instead of leaving it a learner
         // that the leader keeps replicating to.
-        self.raft
-            .raft
-            .change_membership(change, false)
-            .await
-            .map_err(|e| membership_write_status("remove member", e))?;
+        bounded_membership_write(
+            "remove member",
+            self.raft.raft.change_membership(change, false),
+        )
+        .await?;
         info!(node_id, role, "removed raft member");
         Ok(Response::new(()))
     }
@@ -22389,38 +22499,42 @@ mod tests {
         );
     }
 
-    /// Every raft membership mutation stands behind the strict operator bar, so a
-    /// caller the controller cannot vouch for is denied even under `permissive`.
+    /// Every raft membership mutation needs a verified credential, so a caller
+    /// with none is denied even under `permissive`, also when it names `root`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raft_mutations_refuse_an_unidentified_caller() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = test_service(&dir).await;
-        let user = "no_such_user_in_nss_7f3a".to_string();
 
-        let err = svc
-            .raft_add_learner(Request::new(RaftAddLearnerRequest {
-                user: user.clone(),
-                node_id: 2,
-                address: "127.0.0.1:6821".into(),
-            }))
-            .await
-            .expect_err("add-learner must refuse an unidentified caller");
-        assert_eq!(err.code(), Code::PermissionDenied);
+        for user in ["root", "no_such_user_in_nss_7f3a"] {
+            let err = svc
+                .raft_add_learner(Request::new(RaftAddLearnerRequest {
+                    user: user.into(),
+                    node_id: 2,
+                    address: "127.0.0.1:6821".into(),
+                }))
+                .await
+                .expect_err("add-learner must refuse an unidentified caller");
+            assert_eq!(err.code(), Code::Unauthenticated, "{user}");
 
-        let err = svc
-            .raft_promote_voter(Request::new(RaftPromoteVoterRequest {
-                user: user.clone(),
-                node_id: 2,
-            }))
-            .await
-            .expect_err("promote must refuse an unidentified caller");
-        assert_eq!(err.code(), Code::PermissionDenied);
+            let err = svc
+                .raft_promote_voter(Request::new(RaftPromoteVoterRequest {
+                    user: user.into(),
+                    node_id: 2,
+                }))
+                .await
+                .expect_err("promote must refuse an unidentified caller");
+            assert_eq!(err.code(), Code::Unauthenticated, "{user}");
 
-        let err = svc
-            .raft_remove_voter(Request::new(RaftRemoveVoterRequest { user, node_id: 2 }))
-            .await
-            .expect_err("remove must refuse an unidentified caller");
-        assert_eq!(err.code(), Code::PermissionDenied);
+            let err = svc
+                .raft_remove_voter(Request::new(RaftRemoveVoterRequest {
+                    user: user.into(),
+                    node_id: 1,
+                }))
+                .await
+                .expect_err("remove must refuse an unidentified caller");
+            assert_eq!(err.code(), Code::Unauthenticated, "{user}");
+        }
 
         // A denied mutation must not have touched the membership.
         let members = svc
@@ -22705,6 +22819,43 @@ mod tests {
             .await
             .expect_err("the only voter cannot leave");
         assert_eq!(err.code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn remove_quorum_ruling_needs_a_majority_before_and_after() {
+        let set = |ids: &[u64]| {
+            ids.iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<u64>>()
+        };
+        let voters = set(&[1, 2, 3]);
+
+        // Node 3 is down: removing it leaves {1, 2}, both up.
+        assert!(remove_quorum_ruling(&voters, 3, &set(&[1, 2])).is_ok());
+
+        // Node 3 is down: removing the live node 2 leaves {1, 3} with one voter up.
+        let err = remove_quorum_ruling(&voters, 2, &set(&[1, 2])).unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().starts_with("voters 3 did not answer"),
+            "{}",
+            err.message()
+        );
+
+        // All up: any voter can go.
+        assert!(remove_quorum_ruling(&voters, 2, &voters).is_ok());
+
+        // Five voters, two down: each dead voter can go, one at a time.
+        let five = set(&[1, 2, 3, 4, 5]);
+        assert!(remove_quorum_ruling(&five, 4, &set(&[1, 2, 3])).is_ok());
+        assert!(remove_quorum_ruling(&set(&[1, 2, 3, 5]), 5, &set(&[1, 2, 3])).is_ok());
+        assert!(remove_quorum_ruling(&five, 3, &set(&[1, 2, 3])).is_err());
+
+        // Two voters, the other down: the old configuration has no majority.
+        assert!(remove_quorum_ruling(&set(&[1, 2]), 2, &set(&[1])).is_err());
+
+        // The last voter is left to openraft, which refuses an empty membership.
+        assert!(remove_quorum_ruling(&set(&[1]), 1, &set(&[1])).is_ok());
     }
 
     #[test]

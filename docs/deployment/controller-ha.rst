@@ -168,6 +168,17 @@ remember that a quorum is a majority of the voters: three voters tolerate one
 failure, five tolerate two. Remove the member from the cluster before you stop
 its process, so the quorum never counts a member that is gone.
 
+Before it removes a voter, ``remove`` asks the other voters whether they
+answer. It refuses unless the voters that answer are a majority both of the
+voters before the change and of the voters after it. The change commits
+through a joint configuration that needs both majorities, so without them it
+would stop every write until the missing voters return. With three voters and
+node 3 down, ``remove 3`` passes, but ``remove 2`` is refused.
+
+A membership change that does not commit within 30 seconds returns
+``DEADLINE_EXCEEDED``. The change can already be in the Raft log and take
+effect later, so read ``spur admin raft status`` before you run it again.
+
 You can remove the leader. It commits its own removal, then stops to lead: it
 reports no leader, its readiness probe fails, and it stops all leader-only
 work, such as scheduling and job dispatch. The remaining voters elect a new
@@ -207,10 +218,16 @@ Read the status
 Permissions
 -----------
 
-The three mutations need an operator: a cluster admin credential, or a caller
-that ``root`` or a member of ``sudo``/``wheel`` runs. This is stricter than the
-ordinary admin check, which lets an unidentified caller through in the default
-``permissive`` authentication mode. ``status`` is a read and needs no operator.
+The three mutations need a verified credential in every authentication mode:
+a JWT from ``spur token user``, or a native credential with ``[auth] plugin =
+"spur"``. The controller does not accept the user name that a client sends
+without a credential, also not in the default ``permissive`` mode. With
+``[auth] mode = "disabled"`` the controller verifies no credential, so it
+refuses the three mutations.
+
+The verified caller must also be an operator: a cluster admin, or ``root`` or
+a member of ``sudo``/``wheel`` on the controller host. ``status`` is a read and
+needs no operator.
 
 Limits
 ------

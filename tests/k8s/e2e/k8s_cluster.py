@@ -40,6 +40,7 @@ HA_TIMEOUT = 90
 NODE_REGISTER_TIMEOUT = 300
 CLUSTER_SCOPED_KINDS = frozenset({"ClusterRole", "ClusterRoleBinding"})
 ADMIN_POD = "spur-admin"
+RAFT_SEED_JWT_KEY = "e2e-raft-membership-key"
 
 
 def wait_until(
@@ -145,6 +146,9 @@ class FixtureConfig:
     replicas: int
     image: str
     config_toml: str
+    # Must equal [auth] jwt_key in config_toml. The operator gets it too, or it
+    # rejects the credential the controller then presents to it.
+    jwt_key: str | None = None
 
     @classmethod
     def single_node(cls) -> FixtureConfig:
@@ -172,13 +176,18 @@ default_time = "10m"
     @classmethod
     def raft_seed(cls) -> FixtureConfig:
         """One controller that names only itself, so that a later replica is a
-        node past the seed list and has to be added at runtime."""
+        node past the seed list and has to be added at runtime. It has a JWT key
+        because the raft membership commands need a verified credential."""
         image = os.environ.get("SPUR_CI_IMAGE", _DEFAULT_IMAGE)
         return cls(
             replicas=1,
             image=image,
-            config_toml="""
+            jwt_key=RAFT_SEED_JWT_KEY,
+            config_toml=f"""
 cluster_name = "k8s-ci-raft-seed"
+
+[auth]
+jwt_key = "{RAFT_SEED_JWT_KEY}"
 
 [controller]
 peers = [
@@ -433,6 +442,11 @@ class ClusterFixture:
             value = patch_namespace_in_value(value, self.namespace)
             value.setdefault("metadata", {})["namespace"] = self.namespace
             _override_workload(value, self.config.image, replicas)
+            if self.config.jwt_key and value.get("kind") == "Deployment":
+                container = value["spec"]["template"]["spec"]["containers"][0]
+                container.setdefault("env", []).append(
+                    {"name": "SPUR_JWT_KEY", "value": self.config.jwt_key}
+                )
             kind = value.get("kind", "")
             name = value["metadata"]["name"]
             self._delete_resource(kind, name)
@@ -976,6 +990,28 @@ def start_admin_pod(namespace: str, image: str) -> None:
         lambda: pod_state(namespace, ADMIN_POD)[0] == "Running",
         DEFAULT_TIMEOUT * 2,
         f"admin pod {ADMIN_POD} not running",
+    )
+
+
+def give_admin_pod_a_root_token(namespace: str, controller_pod: str) -> None:
+    """Mint a JWT for root on a controller, which holds the signing key, and
+    store it as the admin pod's ~/.spur/token. Without a credential the raft
+    membership commands are refused."""
+    out = exec_in_pod(
+        namespace,
+        controller_pod,
+        ["spur", "token", "user", "--user=root", "--config=/etc/spur/spur.conf"],
+    )
+    token = out.strip().split("\n")[0]
+    assert token.count(".") == 2, f"unexpected token output: {out}"
+    exec_in_pod(
+        namespace,
+        ADMIN_POD,
+        [
+            "sh",
+            "-c",
+            f"umask 077 && mkdir -p ~/.spur && printf %s {shlex.quote(token)} > ~/.spur/token",
+        ],
     )
 
 
