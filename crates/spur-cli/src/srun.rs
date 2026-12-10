@@ -2769,6 +2769,7 @@ fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::
         gpu_devices: Vec::new(),
         cpus: 1,
         memory_mb: 0,
+        device_env: Default::default(),
     }
 }
 

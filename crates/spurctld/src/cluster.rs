@@ -949,6 +949,7 @@ fn epilog_hook_context(job_id: JobId, job: Option<&Job>) -> spur_core::hooks::Ho
         memory_mb: job
             .map(|j| hook_memory_mb(&j.spec, &j.per_node_alloc))
             .unwrap_or(0),
+        device_env: Default::default(),
     }
 }
 

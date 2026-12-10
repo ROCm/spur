@@ -23,6 +23,13 @@ rejects a container directory that resolves to the root filesystem.
 Jobs that start Docker containers must label them
 `spur_job_id=${SPUR_JOB_ID}`. See [DOCKER_CONTAINERS.md](DOCKER_CONTAINERS.md).
 
+`nic-prolog.sh` clears the RDMA queue pairs of the job's AMD AI NICs with
+`nicctl`, as the AMD network device plugin does on Kubernetes, so a job does
+not inherit queue pairs from the previous one. It reads the NICs' PCI addresses
+from `PCIDEVICE_AMD_COM_NIC` and `PCIDEVICE_AMD_COM_VNIC`, skips virtual
+machines and hosts without `nicctl`, and refuses the job when a clear fails
+(`SPUR_NIC_QP_CLEAR_REQUIRED=0` only logs it). See the AI NICs admin guide.
+
 `exporter-prolog.sh` and `exporter-epilog.sh` write and remove per-GPU JSON
 under `/var/run/exporter/` for AMD Device Metrics Exporter, one file per GPU
 named by its render ID. An exporter
