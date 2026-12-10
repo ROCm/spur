@@ -333,6 +333,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             &mut pending,
             &mut idle_fill_candidates,
             |job| cluster.resolve_qos(job),
+            |id| job_is_pending(&cluster, id),
         );
         if pending.is_empty() && idle_fill_candidates.is_empty() {
             cluster.stage_in_and_report_refusals(&stage_in, &mut limits);
@@ -1141,10 +1142,11 @@ impl Placement<'_> {
                     cluster.cool_down_node_for(node, Duration::from_secs(kill_wait as u64));
                 }
                 let settle = chrono::Duration::seconds(kill_wait as i64 + interval_secs as i64 + 1);
-                reclaim_in_flight.insert(
-                    reclaim.reclaimer,
-                    ReclaimInFlight::new(reclaim, Utc::now() + settle),
-                );
+                let until = Utc::now() + settle;
+                let reject_cooldown = config.controller.dispatch_reject_cooldown_secs;
+                let cap = until + chrono::Duration::seconds(reject_cooldown as i64);
+                reclaim_in_flight
+                    .insert(reclaim.reclaimer, ReclaimInFlight::new(reclaim, until, cap));
                 return DispatchDecision::Reclaimed;
             }
         }
@@ -1250,6 +1252,7 @@ pub(crate) fn test_pass_with_reclaims<'a>(
         &mut pending,
         &mut idle_fill_candidates,
         |job| cluster.resolve_qos(job),
+        |id| job_is_pending(cluster, id),
     );
     let in_quota = pending.len();
     let view = PassView::read(cluster, &pending);
@@ -2323,15 +2326,23 @@ fn idle_fill_exempt_window(base_secs: u32, preempt_requeue_count: u32) -> i64 {
 }
 
 /// A reclaim whose freed capacity stays held for its reclaimer until `until`: the kill
-/// wait, one scheduler interval and 1 s after the reclaim.
+/// wait, one scheduler interval and 1 s after the reclaim. While the reclaimer is still
+/// pending the hold lasts up to `cap`, which adds `dispatch_reject_cooldown_secs`: a
+/// first dispatch the agent rejects (the victim still holds the GPUs) puts the
+/// reclaimer in a back-off, and without the hold its victim would retake the nodes.
 pub(crate) struct ReclaimInFlight {
     until: DateTime<Utc>,
+    cap: DateTime<Utc>,
     reclaim: Reclaim,
 }
 
 impl ReclaimInFlight {
-    pub(crate) fn new(reclaim: Reclaim, until: DateTime<Utc>) -> Self {
-        Self { until, reclaim }
+    pub(crate) fn new(reclaim: Reclaim, until: DateTime<Utc>, cap: DateTime<Utc>) -> Self {
+        Self {
+            until,
+            cap,
+            reclaim,
+        }
     }
 }
 
@@ -2341,14 +2352,18 @@ impl ReclaimInFlight {
 /// would retake the freed capacity, and the reclaimer would reclaim it again after
 /// the exempt window, forever. Any other pending job the reclaimer may evict starts
 /// the same loop, so it is kept off the freed nodes. `qos` resolves a job's QOS.
+/// A reclaim settles at `until`, or at `cap` while `is_pending` says its reclaimer is
+/// still pending. `is_pending` reads the job state, not the pass lists: a reclaimer in
+/// its dispatch back-off is pending but absent from them.
 pub(crate) fn hold_for_reclaims_in_flight(
     in_flight: &mut HashMap<spur_core::job::JobId, ReclaimInFlight>,
     now: DateTime<Utc>,
     in_quota: &mut Vec<spur_core::job::Job>,
     borrowers: &mut Vec<spur_core::job::Job>,
     qos: impl Fn(&spur_core::job::Job) -> spur_core::accounting::Qos,
+    is_pending: impl Fn(spur_core::job::JobId) -> bool,
 ) {
-    in_flight.retain(|_, r| r.until > now);
+    in_flight.retain(|reclaimer, r| r.until > now || (r.cap > now && is_pending(*reclaimer)));
     if in_flight.is_empty() {
         return;
     }
@@ -2382,6 +2397,12 @@ pub(crate) fn hold_for_reclaims_in_flight(
             }
         }
     }
+}
+
+fn job_is_pending(cluster: &ClusterManager, id: spur_core::job::JobId) -> bool {
+    cluster
+        .get_job(id)
+        .is_some_and(|job| job.state == spur_core::job::JobState::Pending)
 }
 
 /// The outcome of one reclaim: the nodes freed, which the caller holds out of the
@@ -7084,7 +7105,7 @@ pub(crate) mod tests {
                 victims,
                 ceiling,
             };
-            (reclaimer, ReclaimInFlight::new(reclaim, until))
+            (reclaimer, ReclaimInFlight::new(reclaim, until, until))
         }
 
         /// `burst` (priority 5) and `dear` (priority 20) are reclaimable through
@@ -7117,7 +7138,14 @@ pub(crate) mod tests {
             let mut reclaims = HashMap::from([in_flight(2, vec![1], None, until)]);
             let mut pending = vec![queued(1, None), queued(2, None), queued(3, None)];
 
-            hold_for_reclaims_in_flight(&mut reclaims, now, &mut pending, &mut vec![], test_qos);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
             assert_eq!(
                 job_ids(&pending),
                 vec![2, 3],
@@ -7125,13 +7153,55 @@ pub(crate) mod tests {
             );
 
             let mut pending = vec![queued(1, None)];
-            hold_for_reclaims_in_flight(&mut reclaims, until, &mut pending, &mut vec![], test_qos);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                until,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
             assert_eq!(
                 job_ids(&pending),
                 vec![1],
                 "a settled reclaim holds nothing back"
             );
             assert!(reclaims.is_empty());
+        }
+
+        #[test]
+        fn a_reclaim_holds_its_victims_past_the_timer_while_its_reclaimer_is_pending() {
+            let now = Utc::now();
+            let until = now + chrono::Duration::seconds(10);
+            let cap = until + chrono::Duration::seconds(30);
+            let held = || {
+                let (claim, r) = in_flight(2, vec![1], None, until);
+                HashMap::from([(claim, ReclaimInFlight { cap, ..r })])
+            };
+            // The rejected reclaimer waits out its back-off, so it is not in the pass.
+            let pass = |reclaims: &mut HashMap<_, _>, at, pending: bool| {
+                let mut jobs = vec![queued(1, None), queued(3, None)];
+                hold_for_reclaims_in_flight(reclaims, at, &mut jobs, &mut vec![], test_qos, |_| {
+                    pending
+                });
+                job_ids(&jobs)
+            };
+
+            let mut reclaims = held();
+            assert_eq!(pass(&mut reclaims, until, true), vec![3]);
+            assert_eq!(
+                pass(&mut reclaims, cap, true),
+                vec![1, 3],
+                "released at the cap"
+            );
+            assert!(reclaims.is_empty());
+
+            let mut reclaims = held();
+            assert_eq!(
+                pass(&mut reclaims, until, false),
+                vec![1, 3],
+                "released when the reclaimer has left Pending"
+            );
         }
 
         #[test]
@@ -7144,12 +7214,26 @@ pub(crate) mod tests {
             let candidates: Vec<_> = [6, 1, 4, 2, 5, 3].map(|id| queued(id, None)).into();
 
             let mut pending = candidates.clone();
-            hold_for_reclaims_in_flight(&mut reclaims, now, &mut pending, &mut vec![], test_qos);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
             assert_eq!(job_ids(&pending), vec![6, 4, 5]);
 
             let mut pending = candidates;
             let later = now + chrono::Duration::seconds(15);
-            hold_for_reclaims_in_flight(&mut reclaims, later, &mut pending, &mut vec![], test_qos);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                later,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
             assert_eq!(job_ids(&pending), vec![6, 1, 4, 5]);
         }
 
@@ -7163,12 +7247,26 @@ pub(crate) mod tests {
             let mut pending = vec![queued(2, Some("burst")), burst_elsewhere, queued(4, None)];
             let mut borrowers = vec![queued(5, None)];
 
-            hold_for_reclaims_in_flight(&mut reclaims, now, &mut pending, &mut borrowers, test_qos);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut borrowers,
+                test_qos,
+                |_| true,
+            );
             assert_eq!(excluded(&pending), vec![Some("n1"), Some("n9,n1"), None]);
             assert_eq!(excluded(&borrowers), vec![Some("n1")]);
 
             let mut pending = vec![queued(2, Some("burst"))];
-            hold_for_reclaims_in_flight(&mut reclaims, until, &mut pending, &mut vec![], test_qos);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                until,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
             assert_eq!(
                 excluded(&pending),
                 vec![None],
@@ -7184,7 +7282,14 @@ pub(crate) mod tests {
             let mut pending = vec![queued(2, Some("burst")), queued(3, Some("dear"))];
             let mut borrowers = vec![queued(9, Some("burst")), queued(4, Some("dear"))];
 
-            hold_for_reclaims_in_flight(&mut reclaims, now, &mut pending, &mut borrowers, test_qos);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut borrowers,
+                test_qos,
+                |_| true,
+            );
             assert_eq!(excluded(&pending), vec![Some("n1"), None]);
             assert_eq!(
                 excluded(&borrowers),
@@ -9770,7 +9875,8 @@ pub(crate) mod tests {
 
             let now = Utc::now();
             let until = now + chrono::Duration::seconds(10);
-            let mut reclaims = HashMap::from([(claim, ReclaimInFlight::new(reclaim, until))]);
+            let mut reclaims =
+                HashMap::from([(claim, ReclaimInFlight::new(reclaim, until, until))]);
             assert_eq!(
                 test_pass_with_reclaims(&cm, &mut reclaims, now).started(),
                 vec![claim],

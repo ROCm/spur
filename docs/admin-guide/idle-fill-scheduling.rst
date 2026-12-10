@@ -174,8 +174,10 @@ A requeued job does not compete for the capacity freed for the job that reclaime
 it. The requeued job stays out of scheduling for ``kill_wait_secs``, one scheduler
 interval and one more second after the reclaim, even when it has the same or a
 higher priority. In the same period, other jobs that the reclaiming job could
-reclaim do not start on the freed nodes. The hold ends at that time, also when the
-reclaiming job has not started yet.
+reclaim do not start on the freed nodes. When the reclaiming job is still pending
+at that time, for example because a node rejected its first launch, the hold
+continues for at most ``dispatch_reject_cooldown_secs`` more. The hold ends when
+the reclaiming job leaves the pending state or when this limit is reached.
 
 The fate is always requeue, whatever ``PreemptMode`` the job's QOS or partition
 sets. A QOS with ``preemptmode=cancel`` still has its borrowed runs requeued, not
