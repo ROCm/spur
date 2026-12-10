@@ -36,6 +36,10 @@ pub struct SqueueArgs {
     #[arg(short = 't', long)]
     pub states: Option<String>,
 
+    /// Accepted for Slurm compatibility (hidden no-op)
+    #[arg(long, hide = true)]
+    pub only_job_state: bool,
+
     /// Show only these job IDs (comma-separated)
     #[arg(short = 'j', long)]
     pub jobs: Option<String>,
@@ -153,6 +157,8 @@ struct QueryPlan {
     k8s_only: bool,
     noheader: bool,
     states: Vec<spur_proto::proto::JobState>,
+    /// `-t` named only `CONFIGURING`, which no Spur job enters.
+    matches_nothing: bool,
     sort_keys: Vec<SortKey>,
     user: String,
 }
@@ -202,8 +208,19 @@ fn plan_query(
         .filter(|_| !explicit_columns)
         .map(|fmt| format_engine::parse_format(fmt, &format_engine::squeue_header));
 
-    let states = match args.states.as_deref() {
-        Some(s) => parse_states_arg(s)?,
+    // Slurm's CONFIGURING (nodes still booting) is accepted for compatibility; no
+    // Spur job enters it, so it is dropped and, alone, matches no job.
+    let requested = args.states.as_deref().map(|s| {
+        let kept: Vec<_> = s
+            .split(',')
+            .filter(|t| !matches!(t.trim().to_uppercase().as_str(), "CF" | "CONFIGURING"))
+            .collect();
+        (kept.len() < s.split(',').count(), kept.join(","))
+    });
+    let matches_nothing = matches!(&requested, Some((true, kept)) if kept.trim().is_empty());
+    let states = match requested {
+        _ if matches_nothing => Vec::new(),
+        Some((_, s)) => parse_states_arg(&s)?,
         None if args.start => vec![spur_proto::proto::JobState::JobPending],
         None => default_squeue_states(),
     };
@@ -229,6 +246,7 @@ fn plan_query(
         k8s_only: args.k8s,
         noheader: args.noheader,
         states,
+        matches_nothing,
         sort_keys,
         user,
     })
@@ -259,6 +277,13 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
     crate::resource_opts::require_k8s_job_capability(&mut client, plan.k8s_only).await?;
+
+    if plan.matches_nothing {
+        render_lines(&plan, &[])
+            .iter()
+            .for_each(|line| println!("{line}"));
+        return Ok(());
+    }
 
     let response = client
         .get_jobs(GetJobsRequest {
@@ -1401,6 +1426,27 @@ mod tests {
         assert!(expand_node_filter("").is_err());
         assert!(expand_node_filter("   ").is_err());
         assert!(expand_node_filter("node[1-").is_err());
+    }
+
+    #[test]
+    fn configuring_state_and_only_job_state_are_accepted() {
+        let plan_for = |argv: &[&str]| {
+            plan_query(
+                &SqueueArgs::try_parse_from(argv).unwrap(),
+                || Ok("u".into()),
+            )
+            .unwrap()
+        };
+        let mixed = plan_for(&[
+            "squeue",
+            "--only-job-state",
+            "-t",
+            "pending,configuring,running",
+        ]);
+        assert_eq!(mixed.states, vec![P::JobPending, P::JobRunning]);
+        assert!(!mixed.matches_nothing);
+        assert!(plan_for(&["squeue", "-t", "CF"]).matches_nothing);
+        assert!(!plan_for(&["squeue", "-t", "all"]).matches_nothing);
     }
 
     #[test]

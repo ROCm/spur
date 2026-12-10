@@ -205,6 +205,17 @@ pub struct SbatchArgs {
     #[arg(long, overrides_with_all = ["requeue", "no_requeue"])]
     pub no_requeue: bool,
 
+    /// Accepted for Slurm compatibility (hidden no-op, 0 or 1). Spur only starts a
+    /// job on responding nodes, which is what `--wait-all-nodes=1` asks for.
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u8).range(0..=1))]
+    pub wait_all_nodes: Option<u8>,
+
+    /// Accepted for Slurm compatibility (hidden no-op). Spur never copies the
+    /// submitting shell's resource limits, which is Slurm's `--propagate=NONE`.
+    /// `=` is required so a bare `--propagate` cannot swallow the next argument.
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "ALL")]
+    pub propagate: Option<String>,
+
     /// Exclusive node access
     #[arg(long, overrides_with = "exclusive")]
     pub exclusive: bool,
@@ -663,6 +674,8 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
         out.requeue = dir.requeue;
         out.no_requeue = dir.no_requeue;
     }
+    fallback!(wait_all_nodes, "wait_all_nodes");
+    fallback!(propagate, "propagate");
     fallback!(exclusive, "exclusive");
     fallback!(hold, "hold");
     fallback!(comment, "comment");
@@ -1539,6 +1552,15 @@ echo "hello world"
         let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
         let cli: Vec<String> = cli.iter().map(|s| s.to_string()).collect();
         resolve_sbatch_args(&directives, &cli).expect("parse failed")
+    }
+
+    #[test]
+    fn slurm_launcher_directives_are_accepted() {
+        let args = parse_merged(&["--wait-all-nodes=1", "--propagate=NONE"], &["sbatch"]);
+        assert_eq!(args.wait_all_nodes, Some(1));
+        assert_eq!(args.propagate.as_deref(), Some("NONE"));
+        let bad = resolve_sbatch_args(&["--wait-all-nodes=2".into()], &["sbatch".into()]);
+        assert!(bad.is_err());
     }
 
     #[test]

@@ -357,6 +357,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             crate::fabric_cli::run(&args.controller, command).await
         }
         ScontrolCommand::Show { entity, name } => {
+            let (entity, name) = split_show_target(entity, name)?;
             let env = job_nodelist_env(|v| std::env::var(v).ok());
             if let Some(out) = show_hostlist(&entity, name.as_deref(), env.as_deref()) {
                 print!("{}", out?);
@@ -694,6 +695,19 @@ fn show_hostlist(
         }
         _ => None,
     }
+}
+
+/// Accepts Slurm's `show <entity>=<name>` spelling (e.g. `show node=n1`) as well as
+/// `show <entity> <name>`.
+fn split_show_target(entity: String, name: Option<String>) -> Result<(String, Option<String>)> {
+    let Some((entity_part, name_part)) = entity.split_once('=') else {
+        return Ok((entity, name));
+    };
+    if let Some(extra) = name {
+        bail!("scontrol: show takes one target; got '{entity}' and '{extra}'");
+    }
+    let name = (!name_part.is_empty()).then(|| name_part.to_string());
+    Ok((entity_part.to_string(), name))
 }
 
 async fn show(controller: &str, entity: &str, name: Option<&str>, oneliner: bool) -> Result<()> {
@@ -4706,6 +4720,27 @@ mod tests {
             err.to_string().contains("Job 999999 not found"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn show_target_accepts_entity_equals_name() {
+        let split = |entity: &str, name: Option<&str>| {
+            split_show_target(entity.to_string(), name.map(str::to_string))
+        };
+        assert_eq!(
+            split("node=n1", None).unwrap(),
+            ("node".into(), Some("n1".into()))
+        );
+        assert_eq!(
+            split("job=42", None).unwrap(),
+            ("job".into(), Some("42".into()))
+        );
+        assert_eq!(
+            split("node", Some("n1")).unwrap(),
+            ("node".into(), Some("n1".into()))
+        );
+        assert_eq!(split("node=", None).unwrap(), ("node".into(), None));
+        assert!(split("node=n1", Some("n2")).is_err());
     }
 
     #[test]
