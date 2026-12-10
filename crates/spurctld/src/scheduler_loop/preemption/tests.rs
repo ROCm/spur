@@ -470,7 +470,9 @@ fn topology_victims_enable_normal_scheduler_placement() {
         let state = ClusterState {
             topologies: &spur_core::topology::TopologySet::single(
                 spur_core::topology::DEFAULT_TOPOLOGY,
-                spur_core::topology::Topology::Block(topology),
+                spur_core::topology::Topology::Block(
+                    spur_core::topology::BlockTopology::from_tree(topology),
+                ),
             ),
             ..f.state()
         };

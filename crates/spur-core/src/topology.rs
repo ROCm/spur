@@ -8,9 +8,19 @@ use serde::{Deserialize, Serialize};
 use crate::hostlist;
 
 mod set;
+mod slurm_file;
 pub use set::{
-    wants_locality, NamedTopology, Topology, TopologySet, TopologySetError, DEFAULT_TOPOLOGY,
+    wants_locality, BlockTopology, NamedTopology, Topology, TopologySet, TopologySetError,
+    DEFAULT_TOPOLOGY,
 };
+pub use slurm_file::{TopologyFile, TopologyFileError, MAX_TOPOLOGY_FILE_BYTES};
+
+/// A switch as a configuration declares it, before parent links are derived.
+pub(crate) struct DeclaredSwitch {
+    pub name: String,
+    pub nodes: Vec<String>,
+    pub children: Vec<String>,
+}
 
 /// A switch in the fabric hierarchy.
 ///
@@ -109,57 +119,56 @@ impl TopologyTree {
     /// Each entry defines a switch with either `nodes` (leaf) or `switches` (aggregation).
     /// Parent links and depths are computed automatically.
     pub fn from_switches(switch_configs: &[SwitchConfig]) -> Self {
+        Self::from_declared(
+            switch_configs
+                .iter()
+                .map(|sc| DeclaredSwitch {
+                    name: sc.name.clone(),
+                    nodes: sc
+                        .nodes
+                        .as_deref()
+                        .map(|pattern| hostlist::expand(pattern).unwrap_or_default())
+                        .unwrap_or_default(),
+                    children: sc
+                        .switches
+                        .as_deref()
+                        .map(|pattern| pattern.split(',').map(|s| s.trim().to_string()).collect())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Build a tree from switches in declaration order.
+    ///
+    /// A switch listed as a child of several parents (redundant fat-tree
+    /// uplinks) keeps the first parent declared; locality only needs one path.
+    pub(crate) fn from_declared(declared: Vec<DeclaredSwitch>) -> Self {
         let mut switches = HashMap::new();
         let mut node_switch = HashMap::new();
-
-        // First pass: create all switches
-        for sc in switch_configs {
-            let nodes = if let Some(ref node_pattern) = sc.nodes {
-                hostlist::expand(node_pattern).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-
-            let children = if let Some(ref sw_pattern) = sc.switches {
-                sw_pattern
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            // Map nodes to this switch
-            for node in &nodes {
-                node_switch.insert(node.clone(), sc.name.clone());
+        let mut child_to_parent: HashMap<String, String> = HashMap::new();
+        for sw in &declared {
+            for child in &sw.children {
+                child_to_parent
+                    .entry(child.clone())
+                    .or_insert_with(|| sw.name.clone());
             }
-
+        }
+        for sw in declared {
+            for node in &sw.nodes {
+                node_switch.insert(node.clone(), sw.name.clone());
+            }
+            let parent = child_to_parent.get(&sw.name).cloned();
             switches.insert(
-                sc.name.clone(),
+                sw.name.clone(),
                 Switch {
-                    name: sc.name.clone(),
-                    nodes,
-                    children,
-                    parent: None,
+                    name: sw.name,
+                    nodes: sw.nodes,
+                    children: sw.children,
+                    parent,
                     depth: 0,
                 },
             );
-        }
-
-        // Second pass: set parent links
-        let child_to_parent: HashMap<String, String> = switches
-            .values()
-            .flat_map(|sw| {
-                sw.children
-                    .iter()
-                    .map(move |child| (child.clone(), sw.name.clone()))
-            })
-            .collect();
-
-        for (child_name, parent_name) in &child_to_parent {
-            if let Some(child) = switches.get_mut(child_name) {
-                child.parent = Some(parent_name.clone());
-            }
         }
 
         // Third pass: compute depths (BFS from roots)
@@ -480,7 +489,7 @@ impl TopologyConfig {
             return TopologySet::flat();
         };
         let topology = if self.plugin == "block" {
-            Topology::Block(tree)
+            Topology::Block(BlockTopology::from_tree(tree))
         } else {
             Topology::Tree(tree)
         };
