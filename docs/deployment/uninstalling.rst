@@ -43,6 +43,15 @@ and the join token ``/etc/k0s/token``, and runs ``systemctl daemon-reload``. It 
 deletes the CDI spec ``/etc/cdi/amd.json``. When a node is done, its ``spurd`` log shows
 ``k0s component stopped reset=true``.
 
+.. warning::
+
+   ``spurd`` deletes ``/etc/cdi/amd.json`` after each successful stop, with or without
+   ``--reset``. It does not look for the ``spur.amd.com/auto-detected`` annotation, so it
+   also deletes an ``amd.json`` that other software wrote. On a worker or single node with
+   AMD GPUs, ``spur k8s up`` also writes over ``/etc/cdi/amd.json`` without this check.
+   If other software on the host uses this file, make a backup copy of it before
+   ``spur k8s up`` and before ``spur k8s down``.
+
 In ``spur k8s status``, the line of each node keeps its k0s role (for example ``single``)
 for some time after the ``k0s component stopped`` line is in the ``spurd`` log. While a
 node shows a role, ``spur k8s up`` fails with ``cluster teardown is in progress``. On a
@@ -473,8 +482,8 @@ The k0s cluster has its own life cycle. Neither teardown mode above touches it.
      - destroyed
    * - GPU CDI spec
      - ``/etc/cdi/amd.json``
-     - destroyed
-     - destroyed
+     - destroyed, also when other software wrote it
+     - destroyed, also when other software wrote it
    * - PersistentVolume data (local-path)
      - ``/var/lib/local-path-provisioner``
      - preserved
