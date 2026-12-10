@@ -10065,17 +10065,22 @@ impl ClusterManager {
                     warn!(job_id = *job_id, node = %name, "refusing a JobStart onto an unregistered node");
                     return ClientResponse::default();
                 }
+                // Nothing would ever free a charge for a job that is not in `jobs`.
+                let Some(job) = jobs.get_mut(job_id) else {
+                    warn!(job_id = *job_id, "refusing a JobStart for an unknown job");
+                    return ClientResponse::default();
+                };
                 // Durable backstop for `reserve_placement`'s own pre-check: a racing
                 // second propose for the same job must not double-charge nodes.
                 // Not gated on Pending: a log written before placements were
                 // reserved ahead of dispatch applies JobStart to a Running job.
-                if jobs.get(job_id).is_some_and(Job::holds_a_placement) {
+                if job.holds_a_placement() {
                     warn!(job_id = *job_id, "ignoring a duplicate JobStart replay");
                     return ClientResponse::default();
                 }
                 // A cancel can apply between `reserve_placement`'s Pending check and
                 // this entry. Nothing frees a charge on a job that has ended.
-                if jobs.get(job_id).is_some_and(|job| job.state.is_terminal()) {
+                if job.state.is_terminal() {
                     warn!(
                         job_id = *job_id,
                         "refusing a JobStart for a job that already ended"
@@ -10084,44 +10089,39 @@ impl ClusterManager {
                 }
                 // The exclusion is in the log, so every replica refuses the same entry;
                 // a placement chosen before a `JobExcludeUpdate` applied lands here.
-                if let Some(node) = jobs
-                    .get(job_id)
-                    .and_then(|job| excluded_node(job, node_names))
-                {
+                if let Some(node) = excluded_node(job, node_names) {
                     warn!(job_id = *job_id, node = %node, "refusing a JobStart onto an excluded node");
                     return ClientResponse::default();
                 }
                 response.job_started = true;
-                if let Some(job) = jobs.get_mut(job_id) {
-                    // start_time is set on activation (see JobStateChange), not
-                    // here: a job that never gets past this reservation never ran.
-                    job.allocated_nodes = node_names.clone();
-                    job.allocated_resources = Some(resources.clone());
-                    job.per_node_alloc = per_node_alloc.clone();
-                    job.set_pending_reason(PendingReason::None);
-                    job.srun_step_dispatch = *srun_step_dispatch;
-                    job.resolved_placement = *resolved_placement;
-                    job.run_attempt = (*run_attempt).max(job.run_attempt);
-                    job.idle_fill = *idle_fill;
-                    job.start_in_partition(effective_partition.clone(), *memory_adjustment);
-                    job.launch_failure_detail = None;
-                    // A new run supersedes any prior preemption provenance; clear so
-                    // this run's accounting record does not inherit the previous one's.
-                    job.preempted_by = None;
-                    job.preempt_mode = None;
-                    job.preempt_qos = None;
-                    // Followers never age earmarks, so a placed owner must drop them on every replica.
-                    self.preempt_freed_nodes.write().retain(|_, owners| {
-                        owners.remove(job_id);
-                        !owners.is_empty()
-                    });
-                    // Same reason, and it must be here rather than at requeue:
-                    // the finished run's record is written after that apply.
-                    job.derived_exit_code = 0;
-                    job.exit_signal = 0;
-                    job.unreported_nodes.clear();
-                    job.node_failure = None;
-                }
+                // start_time is set on activation (see JobStateChange), not
+                // here: a job that never gets past this reservation never ran.
+                job.allocated_nodes = node_names.clone();
+                job.allocated_resources = Some(resources.clone());
+                job.per_node_alloc = per_node_alloc.clone();
+                job.set_pending_reason(PendingReason::None);
+                job.srun_step_dispatch = *srun_step_dispatch;
+                job.resolved_placement = *resolved_placement;
+                job.run_attempt = (*run_attempt).max(job.run_attempt);
+                job.idle_fill = *idle_fill;
+                job.start_in_partition(effective_partition.clone(), *memory_adjustment);
+                job.launch_failure_detail = None;
+                // A new run supersedes any prior preemption provenance; clear so
+                // this run's accounting record does not inherit the previous one's.
+                job.preempted_by = None;
+                job.preempt_mode = None;
+                job.preempt_qos = None;
+                // Followers never age earmarks, so a placed owner must drop them on every replica.
+                self.preempt_freed_nodes.write().retain(|_, owners| {
+                    owners.remove(job_id);
+                    !owners.is_empty()
+                });
+                // Same reason, and it must be here rather than at requeue:
+                // the finished run's record is written after that apply.
+                job.derived_exit_code = 0;
+                job.exit_signal = 0;
+                job.unreported_nodes.clear();
+                job.node_failure = None;
                 let node_count = node_names.len().max(1) as u32;
                 for name in node_names {
                     if let Some(node) = nodes.get_mut(name) {
@@ -16647,6 +16647,34 @@ state = "UP"
             !started.job_started,
             "reserve_placement must see the refusal, so the scheduler does not dispatch"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_jobstart_for_an_unknown_job_charges_no_node() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        let res = scalar_alloc(4, 8000);
+
+        let started = cm
+            .propose(WalOperation::JobStart {
+                job_id: 4242,
+                nodes: vec!["n1".into()],
+                resources: res.clone(),
+                per_node_alloc: per_node_for(&["n1"], res),
+                srun_step_dispatch: false,
+                run_attempt: 1,
+                idle_fill: false,
+                effective_partition: None,
+                memory_adjustment: None,
+                preemption_observation: None,
+                resolved_placement: None,
+                at: None,
+            })
+            .expect("propose JobStart");
+
+        assert!(!started.job_started);
+        assert_eq!(cm.get_node("n1").unwrap().alloc_resources.cpus, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
