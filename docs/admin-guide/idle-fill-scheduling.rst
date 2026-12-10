@@ -171,8 +171,11 @@ not used, because a suspended job keeps its node allocation and would never
 release the capacity.
 
 A requeued job does not compete for the capacity freed for the job that reclaimed
-it. It stays out of scheduling until that job has had the chance to start on it,
-even when the requeued job has the same or a higher priority.
+it. The requeued job stays out of scheduling for ``kill_wait_secs``, one scheduler
+interval and one more second after the reclaim, even when it has the same or a
+higher priority. In the same period, other jobs that the reclaiming job could
+reclaim do not start on the freed nodes. The hold ends at that time, also when the
+reclaiming job has not started yet.
 
 The fate is always requeue, whatever ``PreemptMode`` the job's QOS or partition
 sets. A QOS with ``preemptmode=cancel`` still has its borrowed runs requeued, not
