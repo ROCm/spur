@@ -137,6 +137,7 @@ mod tests {
                 gpu_devices: vec![7],
                 cpus: 1,
                 memory_mb: 64,
+                device_env: Default::default(),
             },
             phase,
         }

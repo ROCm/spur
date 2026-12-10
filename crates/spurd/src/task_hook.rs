@@ -274,6 +274,7 @@ mod tests {
             gpu_devices: Vec::new(),
             cpus: 1,
             memory_mb: 128,
+            device_env: Default::default(),
         }
     }
 

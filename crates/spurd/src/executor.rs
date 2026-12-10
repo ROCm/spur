@@ -719,6 +719,7 @@ fn prolog_context(cfg: &JobLaunchConfig) -> spur_core::hooks::HookContext {
         gpu_devices: cfg.devices.gpus().to_vec(),
         cpus: cfg.cpus,
         memory_mb: cfg.memory_mb,
+        device_env: Default::default(),
     }
 }
 
@@ -933,6 +934,7 @@ async fn spawn_job_process(
             gpu_devices: cfg.devices.gpus().to_vec(),
             cpus,
             memory_mb,
+            device_env: Default::default(),
         };
         let result = crate::task_hook::run_task_prolog(task_prolog, &ctx, env, cgroup_path.path())
             .await
@@ -970,6 +972,7 @@ async fn spawn_job_process(
                 gpu_devices: cfg.devices.gpus().to_vec(),
                 cpus,
                 memory_mb,
+                device_env: Default::default(),
             };
             (
                 epilog,

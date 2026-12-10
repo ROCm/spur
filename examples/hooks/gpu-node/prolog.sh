@@ -9,6 +9,9 @@ set -euo pipefail
 HOOKS="${SPUR_HOOKS:-/opt/spur/hooks}"
 
 "${HOOKS}/prolog-main.sh"
+if [[ -x "${HOOKS}/nic-prolog.sh" ]]; then
+    "${HOOKS}/nic-prolog.sh"
+fi
 "${HOOKS}/exporter-prolog.sh" || {
     echo "[WARN] exporter prolog failed; job readiness passed" >&2
     exit 0

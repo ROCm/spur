@@ -65,9 +65,14 @@ export SPUR_HOOK_MIN_FREE_INODES="${SPUR_HOOK_MIN_FREE_INODES:-1000}"
 export SPUR_PROLOG_FAIL_ON_DIRTY="${SPUR_PROLOG_FAIL_ON_DIRTY:-1}"
 # Prolog/epilog: attempt to kill orphan GPU PIDs and stale containers before failing.
 export SPUR_HOOK_CLEAN_ORPHANS="${SPUR_HOOK_CLEAN_ORPHANS:-1}"
+# Prolog: clear the RDMA queue pairs of the job's AI NICs (nic-prolog.sh); 0 skips it.
+export SPUR_NIC_QP_CLEAR="${SPUR_NIC_QP_CLEAR:-1}"
+# Prolog: exit 1 (drain node) if a queue-pair clear fails; 0 only logs it.
+export SPUR_NIC_QP_CLEAR_REQUIRED="${SPUR_NIC_QP_CLEAR_REQUIRED:-1}"
 
 export SPUR_HOOK_DOCKER_TIMEOUT="${SPUR_HOOK_DOCKER_TIMEOUT:-30}"
 export SPUR_HOOK_GPU_TIMEOUT="${SPUR_HOOK_GPU_TIMEOUT:-60}"
+export SPUR_HOOK_NIC_TIMEOUT="${SPUR_HOOK_NIC_TIMEOUT:-20}"
 export SPUR_HOOK_RM_TIMEOUT="${SPUR_HOOK_RM_TIMEOUT:-300}"
 export SPUR_HOOK_SETTLE_TIMEOUT="${SPUR_HOOK_SETTLE_TIMEOUT:-15}"
 
