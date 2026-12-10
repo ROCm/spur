@@ -148,9 +148,14 @@ CREATE INDEX IF NOT EXISTS idx_jobs_user ON jobs(user_name);
 CREATE INDEX IF NOT EXISTS idx_jobs_account ON jobs(account);
 CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state);
 CREATE INDEX IF NOT EXISTS idx_jobs_submit_time ON jobs(submit_time);
+-- Read only by controllers that still select job history by start time.
 CREATE INDEX IF NOT EXISTS idx_jobs_start_time ON jobs(start_time);
--- Serves the GrpWall aggregate, which otherwise scans all job history per refresh;
--- a first-refresh timeout leaves the budget unapplied. end_time leads: it bounds the window.
+-- Serves a job history window that starts recently, which otherwise scans all
+-- history when it matches fewer rows than the limit.
+CREATE INDEX IF NOT EXISTS idx_jobs_end_time ON jobs(end_time);
+-- Serves the GrpWall aggregate, which with no index on end_time scans all job history
+-- per refresh; a first-refresh timeout leaves the budget unapplied. end_time leads: it
+-- bounds the window.
 CREATE INDEX IF NOT EXISTS idx_jobs_grp_wall_window ON jobs(end_time, qos, start_time)
     WHERE qos <> '' AND start_time IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_usage_period ON usage(period_start, period_end);
@@ -802,14 +807,22 @@ pub struct JobRecord {
     pub ended_by_uid: Option<u32>,
 }
 
+/// The time window of a job history query. A `None` bound is open.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryWindow {
+    /// Keeps jobs still running or ended at or after it.
+    pub start: Option<DateTime<Utc>>,
+    /// Keeps jobs submitted before it.
+    pub end: Option<DateTime<Utc>>,
+}
+
 /// Filters for [`get_job_history`]. A `None` or empty-slice field is an
 /// unconstrained dimension; the default value matches everything.
 #[derive(Default)]
 pub struct JobHistoryQuery<'a> {
     pub user: Option<&'a str>,
     pub account: Option<&'a str>,
-    pub start_after: Option<DateTime<Utc>>,
-    pub start_before: Option<DateTime<Utc>>,
+    pub window: HistoryWindow,
     pub states: &'a [String],
     pub job_ids: &'a [JobId],
     pub limit: u32,
@@ -847,6 +860,19 @@ fn push_coordinated(
         .push("))");
 }
 
+/// Keeps jobs active at any point in the window, as Slurm's `sacct -S/-E` does,
+/// so a job that began before the window and ran into it is still reported.
+fn push_active_in_window(qb: &mut QueryBuilder<sqlx::Postgres>, window: HistoryWindow) {
+    if let Some(start) = window.start {
+        qb.push(" AND (end_time IS NULL OR end_time >= ")
+            .push_bind(start)
+            .push(")");
+    }
+    if let Some(end) = window.end {
+        qb.push(" AND submit_time < ").push_bind(end);
+    }
+}
+
 /// The statement [`get_job_history`] runs, including the coordinator predicate
 /// and the row limit. Split out so a test can check that order without a database.
 fn job_history_query(query: &JobHistoryQuery<'_>) -> QueryBuilder<sqlx::Postgres> {
@@ -866,12 +892,7 @@ fn job_history_query(query: &JobHistoryQuery<'_>) -> QueryBuilder<sqlx::Postgres
     if let Some(a) = query.account.filter(|a| !a.is_empty()) {
         qb.push(" AND account = ").push_bind(a);
     }
-    if let Some(after) = query.start_after {
-        qb.push(" AND start_time >= ").push_bind(after);
-    }
-    if let Some(before) = query.start_before {
-        qb.push(" AND start_time <= ").push_bind(before);
-    }
+    push_active_in_window(&mut qb, query.window);
     if !query.states.is_empty() {
         qb.push(" AND state IN (");
         let mut sep = qb.separated(", ");
@@ -900,7 +921,13 @@ pub async fn get_job_history(
     pool: &PgPool,
     query: &JobHistoryQuery<'_>,
 ) -> anyhow::Result<Vec<JobRecord>> {
-    let rows = job_history_query(query).build().fetch_all(pool).await?;
+    // Not cached: the best plan depends on the window and the limit, and a cached
+    // statement can settle on a generic plan that reads all history.
+    let rows = job_history_query(query)
+        .build()
+        .persistent(false)
+        .fetch_all(pool)
+        .await?;
 
     let records = rows
         .iter()
@@ -1429,6 +1456,56 @@ mod history_query_tests {
             history_query_limit(1_000_000),
             i64::from(spur_core::accounting::MAX_JOB_HISTORY_FETCH)
         );
+    }
+
+    #[test]
+    fn the_history_window_bounds_end_time_and_submit_time() {
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let query = JobHistoryQuery {
+            window: HistoryWindow {
+                start: Some(at),
+                end: Some(at),
+            },
+            ..Default::default()
+        };
+        let sql = job_history_query(&query).sql();
+        let sql = sql.as_str();
+        assert!(
+            sql.contains(" AND (end_time IS NULL OR end_time >= $1)"),
+            "{sql}"
+        );
+        assert!(sql.contains(" AND submit_time < $2"), "{sql}");
+        // The select list names start_time, so only a comparison on it is ruled out.
+        assert!(!sql.contains("start_time >="), "{sql}");
+        assert!(!sql.contains("start_time <"), "{sql}");
+    }
+
+    #[test]
+    fn each_history_window_bound_applies_on_its_own() {
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let only_start = JobHistoryQuery {
+            window: HistoryWindow {
+                start: Some(at),
+                end: None,
+            },
+            ..Default::default()
+        };
+        let sql = job_history_query(&only_start).sql();
+        let sql = sql.as_str();
+        assert!(sql.contains("end_time >= $1"), "{sql}");
+        assert!(!sql.contains("submit_time <"), "{sql}");
+
+        let only_end = JobHistoryQuery {
+            window: HistoryWindow {
+                start: None,
+                end: Some(at),
+            },
+            ..Default::default()
+        };
+        let sql = job_history_query(&only_end).sql();
+        let sql = sql.as_str();
+        assert!(sql.contains("submit_time < $1"), "{sql}");
+        assert!(!sql.contains("end_time >="), "{sql}");
     }
 
     #[test]
@@ -2955,18 +3032,21 @@ mod job_history_tests {
         assert_eq!(failed[0].exit_signal, 9);
         assert_eq!(failed[0].derived_exit_code, 137);
 
-        let after = get_job_history(
+        let active_since_t2 = get_job_history(
             &pool,
             &JobHistoryQuery {
                 user: Some(&user_a),
-                start_after: Some(t2),
+                window: HistoryWindow {
+                    start: Some(t2),
+                    end: None,
+                },
                 limit: 100,
                 ..Default::default()
             },
         )
         .await?;
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].job_id, id2);
+        assert_eq!(active_since_t2.len(), 1);
+        assert_eq!(active_since_t2[0].job_id, id2);
 
         let limited = get_job_history(
             &pool,
@@ -3036,6 +3116,224 @@ mod job_history_tests {
 
         delete_jobs(&pool, &ids).await?;
         Ok(())
+    }
+
+    struct WindowCase {
+        what: &'static str,
+        submitted: DateTime<Utc>,
+        /// `None` for a job cancelled while it was still pending.
+        started: Option<DateTime<Utc>>,
+        /// `None` for a job that is still running.
+        ended: Option<DateTime<Utc>>,
+        selected: bool,
+    }
+
+    async fn seed_cancelled_while_pending(
+        pool: &PgPool,
+        job_id: JobId,
+        user: &str,
+        case: &WindowCase,
+    ) -> anyhow::Result<()> {
+        let end_time = case
+            .ended
+            .ok_or_else(|| anyhow::anyhow!("a pending job has no accounting row"))?;
+        let mut job = submitted_job(job_id);
+        job.spec.user = user.to_string();
+        job.submit_time = case.submitted;
+        let cancelled = JobEndRecord {
+            end_time,
+            ..cancel_record(&job)
+        };
+        let mut conn = pool.acquire().await?;
+        record_job_end(&mut conn, &cancelled).await
+    }
+
+    async fn seed_window_case(
+        pool: &PgPool,
+        job_id: JobId,
+        user: &str,
+        case: &WindowCase,
+    ) -> anyhow::Result<()> {
+        let Some(started) = case.started else {
+            return seed_cancelled_while_pending(pool, job_id, user, case).await;
+        };
+        start(
+            pool,
+            job_id,
+            "window",
+            user,
+            "",
+            "debug",
+            1,
+            1,
+            1,
+            0,
+            case.submitted,
+            started,
+            "",
+        )
+        .await?;
+        let Some(ended) = case.ended else {
+            return Ok(());
+        };
+        end(pool, job_id, "COMPLETED", 0, ended, 0, 0).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn job_history_window_selects_jobs_active_inside_it() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let user = format!("spur_window_{}", std::process::id());
+        let hour = Duration::hours(1);
+        let opens = Utc::now() - hour * 6;
+        let closes = opens + hour * 2;
+
+        let cases = [
+            WindowCase {
+                what: "was over before the window opened",
+                submitted: opens - hour * 3,
+                started: Some(opens - hour * 2),
+                ended: Some(opens - hour),
+                selected: false,
+            },
+            WindowCase {
+                what: "began before the window and ran into it",
+                submitted: opens - hour * 2,
+                started: Some(opens - hour),
+                ended: Some(opens + hour),
+                selected: true,
+            },
+            WindowCase {
+                what: "ended exactly as the window opened",
+                submitted: opens - hour * 2,
+                started: Some(opens - hour),
+                ended: Some(opens),
+                selected: true,
+            },
+            WindowCase {
+                what: "began and ended inside the window",
+                submitted: opens + hour / 4,
+                started: Some(opens + hour / 2),
+                ended: Some(opens + hour),
+                selected: true,
+            },
+            WindowCase {
+                what: "began inside the window and outlived it",
+                submitted: closes - hour,
+                started: Some(closes - hour / 2),
+                ended: Some(closes + hour),
+                selected: true,
+            },
+            WindowCase {
+                what: "began before the window and is still running",
+                submitted: opens - hour * 2,
+                started: Some(opens - hour),
+                ended: None,
+                selected: true,
+            },
+            WindowCase {
+                what: "was submitted inside the window and started after it",
+                submitted: closes - hour,
+                started: Some(closes + hour),
+                ended: Some(closes + hour * 2),
+                selected: true,
+            },
+            WindowCase {
+                what: "was cancelled inside the window before it started",
+                submitted: opens - hour,
+                started: None,
+                ended: Some(opens + hour),
+                selected: true,
+            },
+            WindowCase {
+                what: "was submitted exactly as the window closed",
+                submitted: closes,
+                started: Some(closes + hour / 2),
+                ended: Some(closes + hour),
+                selected: false,
+            },
+            WindowCase {
+                what: "was submitted after the window closed and is still running",
+                submitted: closes + hour,
+                started: Some(closes + hour * 2),
+                ended: None,
+                selected: false,
+            },
+        ];
+        let ids: Vec<JobId> = (60..).map(test_job_id).take(cases.len()).collect();
+
+        delete_jobs(&pool, &ids).await.ok();
+        let history = async {
+            for (&id, case) in ids.iter().zip(&cases) {
+                seed_window_case(&pool, id, &user, case).await?;
+            }
+            get_job_history(
+                &pool,
+                &JobHistoryQuery {
+                    user: Some(&user),
+                    window: HistoryWindow {
+                        start: Some(opens),
+                        end: Some(closes),
+                    },
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+        .await;
+        delete_jobs(&pool, &ids).await.ok();
+        sqlx::query("DELETE FROM usage WHERE user_name = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await?;
+
+        let history = history?;
+        for (&id, case) in ids.iter().zip(&cases) {
+            assert_eq!(
+                history.iter().any(|r| r.job_id == id),
+                case.selected,
+                "a job that {}",
+                case.what
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn the_history_statement_is_not_left_prepared() -> anyhow::Result<()> {
+        // One connection, so the check reads the session that ran the query.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("DATABASE_URL")?)
+            .await?;
+        migrate(&pool).await?;
+        let query = JobHistoryQuery {
+            limit: 1,
+            ..Default::default()
+        };
+        get_job_history(&pool, &query).await?;
+        let cached = "SELECT $1::int";
+        sqlx::query(cached).bind(1_i32).execute(&pool).await?;
+
+        assert_eq!(
+            prepared_statements(&pool, cached).await?,
+            1,
+            "with the statement cache off this test proves nothing"
+        );
+        let history = job_history_query(&query).sql();
+        assert_eq!(prepared_statements(&pool, history.as_str()).await?, 0);
+        Ok(())
+    }
+
+    async fn prepared_statements(pool: &PgPool, sql: &str) -> anyhow::Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM pg_prepared_statements WHERE statement = $1")
+                .bind(sql)
+                .fetch_one(pool)
+                .await?,
+        )
     }
 
     #[tokio::test]
@@ -3126,8 +3424,7 @@ mod job_history_tests {
                 &JobHistoryQuery {
                     user: None,
                     account: None,
-                    start_after: None,
-                    start_before: None,
+                    window: HistoryWindow::default(),
                     states: &[],
                     job_ids: &[id],
                     limit: 10,

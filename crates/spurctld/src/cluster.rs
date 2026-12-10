@@ -1011,6 +1011,8 @@ struct NodeExit<'a> {
     run_attempt: u32,
     /// Sent as `JobCopyExited`, the only report that ends a per-node run copy by copy.
     copy_exit: bool,
+    /// The supervisor's reason for dying before the batch script started, if it did.
+    launch_detail: Option<&'a str>,
 }
 
 /// What applying a [`NodeExit`] did beyond its job: the slices it returned, the
@@ -3578,7 +3580,8 @@ impl ClusterManager {
         true
     }
 
-    /// Record completion from one allocated node (multi-node COMPLETING flow).
+    /// [`Self::node_complete_with_launch_detail`] for a script that ran.
+    #[cfg(test)]
     pub fn node_complete(
         &self,
         job_id: JobId,
@@ -3586,6 +3589,27 @@ impl ClusterManager {
         exit_code: i32,
         signal: i32,
         run_attempt: u32,
+    ) -> Result<NodeCompleteResult, NodeCompleteError> {
+        self.node_complete_with_launch_detail(
+            job_id,
+            node_name,
+            exit_code,
+            signal,
+            run_attempt,
+            None,
+        )
+    }
+
+    /// Record completion from one allocated node (multi-node COMPLETING flow), with
+    /// the supervisor's own reason when it died before the batch script started.
+    pub(crate) fn node_complete_with_launch_detail(
+        &self,
+        job_id: JobId,
+        node_name: &str,
+        exit_code: i32,
+        signal: i32,
+        run_attempt: u32,
+        launch_detail: Option<String>,
     ) -> Result<NodeCompleteResult, NodeCompleteError> {
         let copy_exit = {
             let jobs = self.jobs.read();
@@ -3645,6 +3669,7 @@ impl ClusterManager {
                 signal,
                 run_attempt,
                 at: None,
+                launch_detail,
             }
         } else {
             WalOperation::JobNodeComplete {
@@ -3654,6 +3679,7 @@ impl ClusterManager {
                 signal,
                 run_attempt,
                 at: None,
+                launch_detail,
             }
         };
         let resp = self
@@ -9605,6 +9631,13 @@ impl ClusterManager {
                 signal: exit.signal,
             },
         );
+        // Only from the node whose exit becomes the run's, so the reason and the
+        // exit code always describe the same node.
+        if job.deciding_node() == Some(exit.node) {
+            if let Some(detail) = exit.launch_detail.filter(|d| !d.is_empty()) {
+                job.launch_failure_detail = Some(detail.to_string());
+            }
+        }
 
         let others_run_on = in_grace || (per_node && job.first_failed_node.is_none());
         let released = if per_node && others_run_on && !job.all_nodes_completed() {
@@ -10537,6 +10570,7 @@ impl ClusterManager {
                 exit_code,
                 signal,
                 run_attempt,
+                launch_detail,
                 ..
             }
             | WalOperation::JobCopyExited {
@@ -10545,6 +10579,7 @@ impl ClusterManager {
                 exit_code,
                 signal,
                 run_attempt,
+                launch_detail,
                 ..
             } => {
                 let Some(job) = jobs.get_mut(job_id) else {
@@ -10556,6 +10591,7 @@ impl ClusterManager {
                     signal: *signal,
                     run_attempt: *run_attempt,
                     copy_exit: matches!(op, WalOperation::JobCopyExited { .. }),
+                    launch_detail: launch_detail.as_deref(),
                 };
                 let effect =
                     Self::apply_node_exit(job, &mut nodes, &self.steps.read(), &exit, timestamp);
@@ -20784,6 +20820,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         let job = cm.get_job(1).unwrap();
@@ -20867,6 +20904,7 @@ state = "UP"
             signal: spur_core::job::OOM_SIGNAL_FLAG | 9,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         assert_eq!(cm.get_job(1).unwrap().state, JobState::OutOfMemory);
         assert_eq!(
@@ -21489,6 +21527,7 @@ state = "UP"
             signal: spur_core::job::OOM_SIGNAL_FLAG | 9,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         let job = cm.get_job(1).unwrap();
@@ -21539,6 +21578,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         let job = cm.get_job(1).unwrap();
         assert_eq!(job.state, JobState::Completing);
@@ -21553,6 +21593,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         assert_eq!(cm.get_job(1).unwrap().state, JobState::Completing);
 
@@ -21563,6 +21604,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         let job = cm.get_job(1).unwrap();
@@ -21645,6 +21687,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         let job = cm.get_job(1).unwrap();
         assert_eq!(job.state, JobState::Failed);
@@ -21715,6 +21758,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         let swept = cm
@@ -21786,6 +21830,7 @@ state = "UP"
             signal: 9,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         let job = cm.get_job(1).unwrap();
         assert_eq!((job.derived_exit_code, job.exit_signal), (5, 9));
@@ -21889,6 +21934,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         assert!(r1.jobs_finalized.is_empty());
         assert_eq!(cm.get_job(1).unwrap().state, JobState::Completing);
@@ -21900,6 +21946,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         let f = r2
             .jobs_finalized
@@ -22044,6 +22091,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         let result = cm.node_complete(1, "n2", 0, 0, 0).unwrap();
@@ -22763,6 +22811,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         let job = cm.get_job(1).unwrap();
@@ -22788,6 +22837,7 @@ state = "UP"
                 signal: 0,
                 run_attempt: 0,
                 at: None,
+                launch_detail: None,
             });
         }
 
@@ -22846,6 +22896,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         cm.cancel_job(1, "testuser").unwrap();
@@ -23043,6 +23094,7 @@ state = "UP"
             signal: 15,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
 
         let fin = &resp.jobs_finalized[0];
@@ -23175,6 +23227,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
 
         let job = cm.get_job(job_id).unwrap();
@@ -23340,6 +23393,7 @@ state = "UP"
             signal: 11,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
 
         let fin = &resp.jobs_finalized[0];
@@ -23347,6 +23401,37 @@ state = "UP"
         assert_eq!(
             fin.reason_detail.as_deref(),
             Some("signal 11 (Segmentation_fault)")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_supervisor_that_died_before_the_script_records_the_launch_reason() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        let job_id = run_job_on(&cm, "never-started", "worker1");
+
+        let resp = cm.apply_operation(&WalOperation::JobNodeComplete {
+            job_id,
+            node_name: "worker1".into(),
+            exit_code: 1,
+            signal: 0,
+            run_attempt: 0,
+            at: None,
+            launch_detail: Some("open stdout: permission denied".into()),
+        });
+
+        let fin = &resp.jobs_finalized[0];
+        assert_eq!(fin.state, JobState::Failed);
+        assert_eq!(fin.reason, EndReason::JobLaunchFailure);
+        assert_eq!(
+            fin.reason_detail.as_deref(),
+            Some("open stdout: permission denied")
+        );
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(
+            job.state_reason(),
+            "JobLaunchFailure (open stdout: permission denied)"
         );
     }
 
@@ -23637,6 +23722,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
         let resp = cm.apply_operation(&WalOperation::JobNodeComplete {
             job_id,
@@ -23645,6 +23731,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
 
         let fin = &resp.jobs_finalized[0];
@@ -23734,6 +23821,33 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_never_started_ends_a_per_node_job_as_a_launch_failure() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job_id = running_per_node_job(&cm, &["n1", "n2"]);
+
+        cm.node_complete_with_launch_detail(
+            job_id,
+            "n1",
+            1,
+            0,
+            0,
+            Some("TaskProlog failed".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            cm.get_job(job_id).unwrap().first_failed_node.as_deref(),
+            Some("n1"),
+            "sent as a copy exit"
+        );
+        cm.node_complete(job_id, "n2", 0, 15, 0).unwrap();
+
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!((job.state, job.exit_code), (JobState::Failed, Some(1)));
+        assert_eq!(job.state_reason(), "JobLaunchFailure (TaskProlog failed)");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_older_leaders_node_report_ends_a_per_node_run_as_it_did_there() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
@@ -23746,6 +23860,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
 
         let job = cm.get_job(job_id).unwrap();
@@ -23885,6 +24000,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         };
 
         cm.apply_operation(&copy_exit(3));
@@ -23947,6 +24063,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         };
 
         cm.apply_operation(&node_report(3));
@@ -24351,6 +24468,7 @@ state = "UP"
                 signal: 0,
                 run_attempt: 0,
                 copy_exit,
+                launch_detail: None,
             }
         }
 
@@ -24389,6 +24507,68 @@ state = "UP"
             assert_eq!(effect.released, ["n1", "n2"]);
             assert_eq!(effect.finalized.map(|f| f.state), Some(JobState::Completed));
             assert_eq!((charged(&nodes, "n1"), charged(&nodes, "n2")), (0, 0));
+        }
+
+        fn refused<'a>(node: &'a str, detail: &'a str, copy_exit: bool) -> NodeExit<'a> {
+            NodeExit {
+                launch_detail: Some(detail),
+                ..exit(node, 1, copy_exit)
+            }
+        }
+
+        fn batch_host_run(names: &[&str]) -> (Job, HashMap<String, Node>) {
+            let (mut job, nodes) = per_node_run(names);
+            job.resolved_placement = Some(ResolvedPlacement::BatchHost);
+            (job, nodes)
+        }
+
+        #[test]
+        fn the_first_failed_copy_names_the_launch_failure_not_the_batch_node() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2"]);
+            let steps = Steps::new();
+            apply(&mut job, &mut nodes, &steps, refused("n2", "on n2", true));
+
+            let effect = apply(&mut job, &mut nodes, &steps, refused("n1", "on n1", false));
+
+            let finalized = effect.finalized.expect("both nodes reported");
+            assert_eq!(finalized.reason, EndReason::JobLaunchFailure);
+            assert_eq!(finalized.reason_detail.as_deref(), Some("on n2"));
+            assert_eq!(job.exit_code, Some(1));
+        }
+
+        #[test]
+        fn a_launch_failure_after_a_copy_failed_does_not_relabel_its_exit() {
+            let (mut job, mut nodes) = per_node_run(&["n1", "n2"]);
+            let steps = Steps::new();
+            apply(&mut job, &mut nodes, &steps, exit("n2", 3, true));
+
+            let effect = apply(&mut job, &mut nodes, &steps, refused("n1", "on n1", false));
+
+            let finalized = effect.finalized.expect("both nodes reported");
+            assert_eq!(finalized.reason, EndReason::NonZeroExitCode);
+            assert_eq!(job.exit_code, Some(3));
+            assert!(job.launch_failure_detail.is_none());
+        }
+
+        #[test]
+        fn under_batch_host_only_the_batch_node_names_a_launch_failure() {
+            let (mut job, mut nodes) = batch_host_run(&["n1", "n2"]);
+            let steps = Steps::new();
+            apply(&mut job, &mut nodes, &steps, refused("n2", "on n2", false));
+            assert!(job.launch_failure_detail.is_none());
+
+            let effect = apply(&mut job, &mut nodes, &steps, exit("n1", 1, false));
+            assert_eq!(
+                effect.finalized.map(|f| f.reason),
+                Some(EndReason::NonZeroExitCode)
+            );
+
+            let (mut job, mut nodes) = batch_host_run(&["n1", "n2"]);
+            apply(&mut job, &mut nodes, &steps, refused("n1", "on n1", false));
+            let effect = apply(&mut job, &mut nodes, &steps, exit("n2", 0, false));
+            let finalized = effect.finalized.expect("both nodes reported");
+            assert_eq!(finalized.reason, EndReason::JobLaunchFailure);
+            assert_eq!(finalized.reason_detail.as_deref(), Some("on n1"));
         }
 
         #[test]
@@ -24498,6 +24678,7 @@ state = "UP"
             signal: 0,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
 
         assert_eq!(resp.jobs_finalized[0].reason, EndReason::None);
@@ -24559,6 +24740,7 @@ state = "UP"
                 signal,
                 run_attempt: 0,
                 at: None,
+                launch_detail: None,
             });
 
             assert_eq!(resp.jobs_finalized[0].reason, expected, "signal {signal}");
@@ -26367,6 +26549,7 @@ state = "UP"
             signal: 15,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         });
         assert_eq!(done.jobs_finalized.len(), 1);
         assert_eq!(done.jobs_finalized[0].state, JobState::Preempted);
@@ -27223,6 +27406,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         assert!(
             resp.jobs_finalized.is_empty(),
@@ -41167,6 +41351,7 @@ state = "UP"
             signal: 0,
             at: Some(at),
             run_attempt: 0,
+            launch_detail: None,
         });
         cm.run_all_finalized_side_effects(&resp);
         resp
@@ -42579,6 +42764,7 @@ state = "UP"
                 signal: 9 | spur_core::job::OOM_SIGNAL_FLAG,
                 at: Some(grace_exit_at()),
                 run_attempt: 0,
+                launch_detail: None,
             });
             cm.run_all_finalized_side_effects(&resp);
 
@@ -44857,6 +45043,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
         settle(&cm, job_a, JobState::Completing);
         assert_eq!(
@@ -49035,6 +49222,7 @@ state = "UP"
             signal: 0,
             at: None,
             run_attempt: 0,
+            launch_detail: None,
         });
 
         let node = cm.get_node("n1").unwrap();

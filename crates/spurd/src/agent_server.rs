@@ -1703,6 +1703,7 @@ async fn run_completion_hooks_and_report(
                 step_id: None,
                 node_token: node_token.to_string(),
                 pty_step_id: None,
+                launch_failure: None,
             },
         )
         .await;
@@ -2840,6 +2841,7 @@ pub(crate) fn monitor_recovered_stepds(
                         step_id: Some(completion.step_id),
                         node_token: reporter.node_token(),
                         pty_step_id: completion.pty_step_id,
+                        launch_failure: None,
                     },
                 )
                 .await
@@ -3122,6 +3124,115 @@ fn settle_lost_teardown(
     }
 }
 
+/// A real workload exit wins, so a failure file cannot relabel a script that
+/// ran; with only an invented exit or none, the failure file is the outcome.
+fn completion_for_dead_supervisor(
+    recorded_exit: Option<(i32, i32)>,
+    exit_was_synthesized: bool,
+    launch_failure: Option<String>,
+) -> (i32, i32, Option<String>) {
+    if let Some((code, signal)) = recorded_exit.filter(|_| !exit_was_synthesized) {
+        return (code, signal, None);
+    }
+    if launch_failure.is_some() {
+        return (1, 0, launch_failure);
+    }
+    match recorded_exit {
+        Some((code, signal)) => (code, signal, None),
+        None => (0, nix::sys::signal::Signal::SIGKILL as i32, None),
+    }
+}
+
+#[cfg(test)]
+mod dead_supervisor_completion {
+    use super::completion_for_dead_supervisor;
+
+    #[test]
+    fn a_synthesized_kill_keeps_a_recorded_launch_failure() {
+        let (code, signal, reason) = completion_for_dead_supervisor(
+            Some((0, 9)),
+            true,
+            Some("open stdout: permission denied".into()),
+        );
+        assert_eq!((code, signal), (1, 0));
+        assert_eq!(reason.as_deref(), Some("open stdout: permission denied"));
+    }
+
+    #[test]
+    fn a_real_exit_is_not_relabeled_when_a_failure_file_exists() {
+        let (code, signal, reason) =
+            completion_for_dead_supervisor(Some((1, 0)), false, Some("supervisor polling".into()));
+        assert_eq!((code, signal), (1, 0));
+        assert!(reason.is_none());
+    }
+
+    #[test]
+    fn a_death_with_no_record_stays_a_kill() {
+        let (code, signal, reason) = completion_for_dead_supervisor(None, false, None);
+        assert_eq!((code, signal), (0, 9));
+        assert!(reason.is_none());
+    }
+
+    fn dead_supervisor_outcome(
+        store: &crate::stepd::StepdStore,
+        error: &crate::executor::LaunchError,
+    ) -> (i32, i32, Option<String>) {
+        let session_dir = store
+            .prepare_session_dir(46, 1, spur_core::step::STEP_BATCH)
+            .expect("prepare session directory");
+        crate::stepd::record_executor_failure(&session_dir, "", 0, 0, error);
+        let launch_failure = store.launch_failure(46, 1, spur_core::step::STEP_BATCH);
+        completion_for_dead_supervisor(None, false, launch_failure)
+    }
+
+    #[tokio::test]
+    async fn a_script_that_ran_before_a_post_spawn_error_is_not_a_launch_failure() {
+        use tokio::io::AsyncReadExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("script-ran");
+        let cgroup = temp.path().join("cgroup");
+        std::fs::create_dir(&cgroup).expect("create cgroup directory");
+        std::fs::write(cgroup.join("cgroup.procs"), b"").expect("write cgroup.procs");
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("touch '{}'", marker.display()))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the script");
+        // EOF on stdout means the script exited; it stays unreaped, as in the race.
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        stdout
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect("read stdout");
+        assert!(marker.exists(), "the script must have run");
+
+        let error =
+            crate::executor::refuse_unjoined_workload(true, Some(cgroup.as_path()), &mut child)
+                .await
+                .expect_err("an exited script is not in its cgroup");
+        let store = crate::stepd::StepdStore::new(temp.path().join("state"));
+        let (code, signal, reason) = dead_supervisor_outcome(&store, &error);
+
+        assert!(error.workload_spawned());
+        assert_eq!((code, signal), (0, 9));
+        assert!(reason.is_none(), "reported as a launch failure: {reason:?}");
+    }
+
+    #[test]
+    fn an_error_before_spawn_is_still_a_launch_failure() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = crate::stepd::StepdStore::new(temp.path());
+        let error = crate::executor::LaunchError::Other(anyhow::anyhow!("open stdout: denied"));
+
+        let (code, signal, reason) = dead_supervisor_outcome(&store, &error);
+
+        assert_eq!((code, signal), (1, 0));
+        assert_eq!(reason.as_deref(), Some("open stdout: denied"));
+    }
+}
+
 async fn fence_dead_stepd(
     context: &CompletionListenerContext,
     descriptor: crate::stepd::StepdDescriptor,
@@ -3159,14 +3270,22 @@ async fn fence_dead_stepd(
         )
         .ok()
         .flatten();
-    let (exit_code, signal) =
-        recorded_exit.unwrap_or((0, nix::sys::signal::Signal::SIGKILL as i32));
-    if recorded_exit.is_none() {
-        if let Some(reason) = store.recorded_failure(
+    let exit_was_synthesized = store
+        .observed_exit_was_synthesized(
             descriptor.job_id,
             descriptor.run_attempt,
             descriptor.step_id,
-        ) {
+        )
+        .unwrap_or(false);
+    let recorded_failure = store.launch_failure(
+        descriptor.job_id,
+        descriptor.run_attempt,
+        descriptor.step_id,
+    );
+    let (exit_code, signal, launch_failure) =
+        completion_for_dead_supervisor(recorded_exit, exit_was_synthesized, recorded_failure);
+    if recorded_exit.is_none() {
+        if let Some(reason) = &launch_failure {
             warn!(job_id = descriptor.job_id, run_attempt = descriptor.run_attempt, %reason,
                 "stepd recorded why its launch failed before dying");
         }
@@ -3196,6 +3315,7 @@ async fn fence_dead_stepd(
             step_id: Some(descriptor.step_id),
             node_token: reporter.node_token(),
             pty_step_id: descriptor.pty_step_id,
+            launch_failure,
         },
     )
     .await;
@@ -3356,6 +3476,7 @@ async fn handle_completion_notification(
                     step_id: Some(step_id),
                     node_token: context.reporter.node_token(),
                     pty_step_id: descriptor.pty_step_id,
+                    launch_failure: None,
                 },
             )
             .await;
@@ -3451,19 +3572,37 @@ async fn replay_runtime_completions(
                 .epilog_failed
                 .then(|| drain_for(EPILOG_FAILED_DRAIN_REASON)),
         };
+        let recorded_failure = store.launch_failure(
+            completion.job_id,
+            completion.run_attempt,
+            completion.step_id,
+        );
+        let exit_was_synthesized = store
+            .observed_exit_was_synthesized(
+                completion.job_id,
+                completion.run_attempt,
+                completion.step_id,
+            )
+            .unwrap_or(false);
+        let (exit_code, signal, launch_failure) = completion_for_dead_supervisor(
+            Some((completion.exit_code, completion.signal)),
+            exit_was_synthesized,
+            recorded_failure,
+        );
         if report_runtime_completion(
             store,
             controller_addr,
             CompletionReport {
                 job_id: completion.job_id,
-                exit_code: completion.exit_code,
-                signal: completion.signal,
+                exit_code,
+                signal,
                 run_attempt: completion.run_attempt,
                 reporting_node,
                 drain: drain.as_ref(),
                 step_id: Some(completion.step_id),
                 node_token: node_token.to_string(),
                 pty_step_id: completion.pty_step_id,
+                launch_failure,
             },
         )
         .await
@@ -3589,6 +3728,7 @@ async fn report_orphan_cleanup_completion(
             drain: None,
             node_token: node_token.to_owned(),
             pty_step_id: None,
+            launch_failure: None,
         },
     )
     .await
@@ -4367,6 +4507,13 @@ struct ContainerLaunchRequest {
     auth_socket: bool,
 }
 
+/// Failed precondition, as for an image the node cannot resolve: for a batch job the
+/// controller reads it as the agent refusing the job, not as a node fault.
+fn container_mounts(values: &[String]) -> Result<Vec<crate::container::BindMount>, Status> {
+    crate::container::parse_mounts(values)
+        .map_err(|e| Status::failed_precondition(format!("--container-mounts: {e:#}")))
+}
+
 fn build_container_launch(
     cluster_id: &str,
     allow_root_jobs: bool,
@@ -4378,11 +4525,7 @@ fn build_container_launch(
     ),
     Status,
 > {
-    let mounts: Vec<crate::container::BindMount> = req
-        .mounts
-        .iter()
-        .filter_map(|m| crate::container::parse_mount(m).ok())
-        .collect();
+    let mounts = container_mounts(&req.mounts)?;
 
     let mut cfg = crate::container::ContainerConfig {
         image: req.image.clone(),
@@ -4423,10 +4566,7 @@ fn build_container_launch(
             .map_err(|e| Status::internal(format!("container setup failed: {e}")))?;
 
     Ok((
-        executor::ContainerLaunchConfig {
-            config: cfg,
-            rootfs,
-        },
+        executor::ContainerLaunchConfig::new(cfg, rootfs),
         rootfs_mode,
     ))
 }
@@ -7336,6 +7476,8 @@ pub(crate) struct CompletionReport<'a> {
     pub node_token: String,
     /// See [`crate::stepd::StepdDescriptor::pty_step_id`].
     pub pty_step_id: Option<spur_core::step::StepId>,
+    /// The supervisor's reason when it died before the batch script started.
+    pub launch_failure: Option<String>,
 }
 
 pub(crate) async fn report_completion(controller_addr: &str, report: CompletionReport<'_>) -> bool {
@@ -7349,6 +7491,7 @@ pub(crate) async fn report_completion(controller_addr: &str, report: CompletionR
         step_id,
         node_token,
         pty_step_id,
+        launch_failure,
     } = report;
     // Wire `state` is derived from `exit_code` alone (advisory): a signaled job
     // reports Completed/0 because the controller's validator requires
@@ -7358,6 +7501,7 @@ pub(crate) async fn report_completion(controller_addr: &str, report: CompletionR
 
     let result = retry_controller_rpc(move |attempt| {
         let node_token = node_token.clone();
+        let launch_failure = launch_failure.clone();
         async move {
             let channel = spur_client::connect_channel(controller_addr)
                 .await
@@ -7379,13 +7523,14 @@ pub(crate) async fn report_completion(controller_addr: &str, report: CompletionR
                 state,
                 exit_code,
                 signal,
-                message: format!("exit_code={}", exit_code),
+                message: format!("exit_code={exit_code}"),
                 drain_node: drain.is_some(),
                 drain_reason: drain.as_ref().map(|d| d.reason.clone()).unwrap_or_default(),
                 reporting_node: reporting_node.to_string(),
                 run_attempt,
                 node_token,
                 pty_step_id,
+                launch_failure,
             };
             client.report_job_status(req).await.map_err(|e| {
                 warn!(
@@ -7802,12 +7947,18 @@ impl SlurmAgent for AgentService {
 
         // Validated before the credential is recorded or the previous run fenced: a
         // recorded credential's duplicate counts as launched, and a fence is final.
+        // The mount list is checked here for the same reason.
         let placement = launch_placement(&req.script_placement, &spec.script)?;
         let allocation_holder = holds_for_batch_host(placement, task_offset, req.task_fanout);
         let script = if allocation_holder {
             batch_companion_hold_script().to_string()
         } else {
             build_job_script(&spec.script, &spec.argv, &spec.script_args)?
+        };
+        let user_mounts = if spec.container_image.is_empty() {
+            Vec::new()
+        } else {
+            container_mounts(&spec.container_mounts)?
         };
         if let Some(cred) = &verified_cred {
             match self.launch_acceptance.accept(cred) {
@@ -8021,11 +8172,7 @@ impl SlurmAgent for AgentService {
         let (launch_script, rootfs_mode) = if !spec.container_image.is_empty() {
             info!(job_id, image = %spec.container_image, "launching containerized job");
 
-            let mounts: Vec<crate::container::BindMount> = spec
-                .container_mounts
-                .iter()
-                .filter_map(|m| crate::container::parse_mount(m).ok())
-                .collect();
+            let mounts = user_mounts;
 
             let username = spec.user.clone();
             let uid = spec.uid;
@@ -8089,7 +8236,6 @@ impl SlurmAgent for AgentService {
             )
             .map_err(|e| Status::internal(format!("container setup failed: {}", e)))?;
 
-            // Copy user script into rootfs/tmp/ so it's accessible after pivot_root
             crate::container::write_entry_script(
                 &rootfs,
                 &format!("spur_job_{job_id}.sh"),
@@ -8102,7 +8248,7 @@ impl SlurmAgent for AgentService {
 
             // The launch_script passed to executor is the user's script
             // (used as fallback for non-container path; for container path,
-            // the executor reads from rootfs/tmp/ directly).
+            // the executor runs the copy written into the rootfs above).
             (script, rootfs_mode)
         } else {
             (script, crate::container::RootfsMode::Extracted)
@@ -8364,7 +8510,7 @@ impl SlurmAgent for AgentService {
         let container_launch = if !spec.container_image.is_empty() {
             match (container_config.take(), rootfs_path.take()) {
                 (Some(config), Some(rootfs)) => {
-                    Some(executor::ContainerLaunchConfig { config, rootfs })
+                    Some(executor::ContainerLaunchConfig::new(config, rootfs))
                 }
                 _ => {
                     cleanup.fail().await;
@@ -10547,11 +10693,7 @@ impl SlurmAgent for AgentService {
             let step_uid = req.uid;
             let step_gid = req.gid;
 
-            let mounts: Vec<crate::container::BindMount> = c
-                .mounts
-                .iter()
-                .filter_map(|m| crate::container::parse_mount(m).ok())
-                .collect();
+            let mounts = container_mounts(&c.mounts)?;
 
             let username = env
                 .get("USER")
@@ -10661,15 +10803,10 @@ impl SlurmAgent for AgentService {
                 })?;
                 format!("#!/bin/bash\n{joined}\n")
             };
-            crate::container::write_entry_script(
-                &rootfs,
-                &format!("spur_step_{job_id}_{step_id}.sh"),
-                &step_script_content,
-            )
-            .map_err(|e| Status::internal(format!("failed to write step script: {e}")))?;
-
-            // Script path inside the container (after pivot_root, host paths are gone).
-            let script_in_container = format!("/tmp/spur_step_{}_{}.sh", job_id, step_id);
+            let script_name = format!("spur_step_{job_id}_{step_id}.sh");
+            crate::container::write_entry_script(&rootfs, &script_name, &step_script_content)
+                .map_err(|e| Status::internal(format!("failed to write step script: {e}")))?;
+            let script_in_container = crate::container::entry_script_path(&script_name);
 
             // Run the container step. The guard kills the child before
             // removing the rootfs — preventing a live-process vs rm-rf race
@@ -14776,8 +14913,16 @@ mod tests {
         assert!(svc.active_steps.lock().await.is_empty());
     }
 
-    #[tokio::test]
-    async fn a_refused_launch_leaves_its_credential_unrecorded() {
+    /// A service that verifies credentials, and a signed job credential for it.
+    fn credentialed_launch_fixture(
+        job_id: u32,
+        script: &str,
+        image: &str,
+    ) -> (
+        AgentService,
+        spur_core::native_cred::ExecutionCredential,
+        String,
+    ) {
         use spur_core::native_cred::{CredentialKind, ExecutionCredential, NodeResourceSlice};
 
         let mut svc = test_agent_service(test_reporter());
@@ -14792,12 +14937,11 @@ mod tests {
             spur_core::native_jwks::Ed25519VerifyKeySet::from_bytes(public.as_bytes(), now)
                 .expect("verification"),
         ));
-        let script = "#!/bin/bash\ntrue\n";
         let credential = ExecutionCredential {
             kind: CredentialKind::Job,
             cluster_id: svc.cluster_id.clone(),
             key_id: String::new(),
-            job_id: 79,
+            job_id,
             step_id: 0,
             run_attempt: 1,
             user: "fixture".into(),
@@ -14813,25 +14957,29 @@ mod tests {
                 memory_mb: 0,
                 devices: vec![],
             }],
-            command_digest: spur_core::native_exec::command_digest(script, &[], ""),
-            container_digest: None,
+            command_digest: spur_core::native_exec::command_digest(script, &[], image),
+            container_digest: spur_core::native_exec::container_digest(image),
             issued_at: now,
             not_before: now,
             expires_at: now + 3600,
             credential_id: [2; 16],
         };
+        let token = spur_core::native_exec::sign_execution(credential.clone(), &signing, now)
+            .expect("token");
+        (svc, credential, token)
+    }
+
+    #[tokio::test]
+    async fn a_refused_launch_leaves_its_credential_unrecorded() {
+        let script = "#!/bin/bash\ntrue\n";
+        let (svc, credential, token) = credentialed_launch_fixture(79, script, "");
 
         let refused = svc
             .launch_job(Request::new(LaunchJobRequest {
                 job_id: 79,
                 run_attempt: 1,
                 script_placement: "per-socket".into(),
-                execution_credential: spur_core::native_exec::sign_execution(
-                    credential.clone(),
-                    &signing,
-                    now,
-                )
-                .expect("token"),
+                execution_credential: token,
                 spec: Some(JobSpec {
                     uid: 1000,
                     gid: 1000,
@@ -14852,6 +15000,46 @@ mod tests {
             svc.launch_acceptance.accept(&credential),
             Ok(true),
             "a retry must launch rather than read as already launched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_with_an_unusable_mount_is_refused_again_when_retransmitted() {
+        let script = "#!/bin/bash\ntrue\n";
+        let image = "/nonexistent/bogus-job-image.sqsh";
+        let (svc, credential, token) = credentialed_launch_fixture(80, script, image);
+        let request = || {
+            Request::new(LaunchJobRequest {
+                job_id: 80,
+                run_attempt: 1,
+                execution_credential: token.clone(),
+                spec: Some(JobSpec {
+                    uid: 1000,
+                    gid: 1000,
+                    name: "j".into(),
+                    script: script.into(),
+                    num_tasks: 1,
+                    num_nodes: 1,
+                    cpus_per_task: 1,
+                    container_image: image.into(),
+                    container_mounts: vec!["pvc:claim:/data:ro".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+
+        for _ in ["first", "retransmitted"] {
+            let err = svc
+                .launch_job(request())
+                .await
+                .expect_err("a pvc mount on a native node must be refused");
+            assert_refused_naming_mount(err, "pvc:claim:/data:ro");
+        }
+        assert_eq!(
+            svc.launch_acceptance.accept(&credential),
+            Ok(true),
+            "neither refusal may record the credential as launched"
         );
     }
 
@@ -20498,10 +20686,10 @@ mod tests {
             device_plan: None,
         };
         let cfg = executor::JobLaunchConfig {
-            container: Some(executor::ContainerLaunchConfig {
-                config: container,
-                rootfs: std::path::PathBuf::from("/tmp/rootfs"),
-            }),
+            container: Some(executor::ContainerLaunchConfig::new(
+                container,
+                std::path::PathBuf::from("/tmp/rootfs"),
+            )),
             ..namespace_test_config()
         };
         let ns = launch_namespaces(&cfg, false);
@@ -22969,6 +23157,66 @@ mod tests {
         })
     }
 
+    fn assert_refused_naming_mount(err: Status, spec: &str) {
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "{}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("--container-mounts")
+                && err.message().contains(&format!("'{spec}'")),
+            "{}",
+            err.message()
+        );
+    }
+
+    // The mounts are checked before the image, so the bogus image never decides the code.
+    #[tokio::test]
+    async fn a_step_with_a_mount_the_node_cannot_apply_is_refused_and_names_it() {
+        for supervised in [false, true] {
+            let (svc, job_id) = run_command_test_setup().await;
+            let svc = if supervised {
+                svc.with_supervised_launch()
+            } else {
+                svc
+            };
+            let mut req = run_command_with_bogus_image(job_id);
+            req.get_mut().container.as_mut().unwrap().mounts = vec!["/a:/a,pvc:claim:/data".into()];
+            let err = svc
+                .run_command(req)
+                .await
+                .expect_err("a pvc mount on a native node must be refused");
+            assert_refused_naming_mount(err, "pvc:claim:/data");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_job_with_a_mount_the_node_cannot_apply_is_refused_and_names_it() {
+        let svc = test_agent_service(test_reporter());
+        let err = svc
+            .launch_job(Request::new(LaunchJobRequest {
+                job_id: 81,
+                spec: Some(JobSpec {
+                    uid: 1000,
+                    name: "j".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    num_tasks: 1,
+                    num_nodes: 1,
+                    cpus_per_task: 1,
+                    work_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                    container_image: "/nonexistent/bogus-job-image.sqsh".into(),
+                    container_mounts: vec!["pvc:claim:/data:ro".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a pvc mount on a native node must be refused");
+        assert_refused_naming_mount(err, "pvc:claim:/data:ro");
+    }
+
     /// A root agent runs every batch job in fresh PID and mount namespaces; a
     /// step naming its own image there must build its own container, not join
     /// those namespaces and drop the image. Proven by the step reaching image
@@ -23864,10 +24112,7 @@ mod tests {
                 fabric_domain: "7".into(),
             },
             members: vec![FabricMember {
-                device: FabricDeviceKey {
-                    node: "test-node".into(),
-                    stable_id: 42,
-                },
+                device: FabricDeviceKey::gpu("test-node", 42),
                 endpoint: "1".into(),
                 inventory_generation: 7,
             }],

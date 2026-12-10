@@ -330,9 +330,11 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      -
      - Do not requeue the job after a node failure or time limit. This is the
        default. Unlike Slurm, preemption and ``scontrol requeue`` still requeue
-       the job, as do reclaim and launch failures. Either flag overrides the
-       other, including a ``#SBATCH`` line, and the later flag wins when both
-       appear on the command line.
+       the job, as do reclaim and a launch that fails while the job is being
+       dispatched. A node that accepts the job and then cannot start the batch
+       script ends it ``JobLaunchFailure`` without a requeue. Either flag
+       overrides the other, including a ``#SBATCH`` line, and the later flag
+       wins when both appear on the command line.
    * - ``--begin``
      -
      - Defer start until a time, e.g. ``now+2hours`` or an ISO 8601 timestamp.

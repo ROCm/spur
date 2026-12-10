@@ -3326,12 +3326,17 @@ impl SlurmController for ControllerService {
         // `Job::derived_completion`.
         let completion_result = if !req.reporting_node.is_empty() && reports_whole_job(req.step_id)
         {
-            Some(self.cluster.node_complete(
+            let launch_detail = req
+                .launch_failure
+                .as_deref()
+                .and_then(spur_core::end_reason::recorded_launch_failure_detail);
+            Some(self.cluster.node_complete_with_launch_detail(
                 req.job_id,
                 &req.reporting_node,
                 req.exit_code,
                 req.signal,
                 req.run_attempt,
+                launch_detail,
             ))
         } else {
             None
@@ -3782,6 +3787,8 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
+        normalize_step_mounts(req.container.as_mut())?;
+
         if job.state != spur_core::job::JobState::Running {
             return Err(Status::failed_precondition(format!(
                 "job {} is not running (state: {:?})",
@@ -3814,6 +3821,11 @@ impl SlurmController for ControllerService {
             Status::unavailable(format!("node {target_node} is not currently registered"))
         })?;
         let node_addr = node_comm_socket(&node, &target_node)?;
+        refuse_tmpfs_on_old_agent(
+            resolve_step_container(req.container.clone(), &job.spec).as_ref(),
+            &node,
+            &target_node,
+        )?;
 
         let step_id = self.cluster.allocate_step_id(job_id);
 
@@ -4509,6 +4521,8 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
+        normalize_step_mounts(req.container.as_mut())?;
+
         // Not allocated_nodes: a node that already reported has finished its part
         // of the job, and may already belong to another one.
         let running_nodes = job.running_nodes();
@@ -4595,6 +4609,7 @@ impl SlurmController for ControllerService {
                             continue;
                         }
                     };
+                    refuse_tmpfs_on_old_agent(step_container.as_ref(), &node, &node_name)?;
                     if step_takes_own_share(req.resources.as_ref())
                         && !node.supports(spur_core::node::CAP_STEP_RESOURCES)
                     {
@@ -6135,11 +6150,45 @@ fn finish_failed_step(
     }))
 }
 
+/// Checked whether or not there is an image: the Kubernetes agent runs an image-less
+/// job in a default image and applies its mounts.
+fn container_mounts_for(mounts: &[String]) -> Result<Vec<String>, Status> {
+    spur_core::container_mount::normalize(mounts)
+        .map_err(|e| Status::invalid_argument(format!("--container-mounts: {e}")))
+}
+
+/// Refuses a step's mounts at the controller, so the step is never recorded and the
+/// agent is never the first to find the list invalid.
+fn normalize_step_mounts(container: Option<&mut ContainerSpec>) -> Result<(), Status> {
+    let Some(container) = container else {
+        return Ok(());
+    };
+    container.mounts = container_mounts_for(&container.mounts)?;
+    Ok(())
+}
+
+/// An agent that predates tmpfs mounts binds a relative `tmpfs` path, which fails the
+/// launch, or drops a four-field entry and runs the step without it.
+fn refuse_tmpfs_on_old_agent(
+    container: Option<&ContainerSpec>,
+    node: &spur_core::node::Node,
+    node_name: &str,
+) -> Result<(), Status> {
+    let wants = container.is_some_and(|c| spur_core::container_mount::wants_tmpfs(&c.mounts));
+    if !wants || node.supports(spur_core::node::CAP_CONTAINER_TMPFS) {
+        return Ok(());
+    }
+    Err(Status::failed_precondition(format!(
+        "a tmpfs mount needs a newer spurd than the one on {node_name}: upgrade spurd on {node_name}"
+    )))
+}
+
 fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
     let mut gres = spec.gres;
     for lic in &spec.licenses {
         gres.push(format!("license:{}", lic));
     }
+    let container_mounts = container_mounts_for(&spec.container_mounts)?;
 
     let gpus = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus);
     let gpus_per_node = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_node);
@@ -6306,7 +6355,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         } else {
             Some(spec.container_image)
         },
-        container_mounts: spec.container_mounts,
+        container_mounts,
         container_workdir: if spec.container_workdir.is_empty() {
             None
         } else {
@@ -9248,6 +9297,7 @@ mod tests {
             signal: 0,
             run_attempt: 1,
             at: None,
+            launch_detail: None,
         };
 
         cluster.apply_operation(&copy_exit("n1", 0));
@@ -9785,6 +9835,7 @@ mod tests {
                 signal: 0,
                 run_attempt: 0,
                 at: Some(signaled_at),
+                launch_detail: None,
             });
             apply(&WalOperation::JobPreemptCancel {
                 preemption_claim: None,
@@ -13417,6 +13468,43 @@ mod tests {
         assert!(
             n2_cancelled.lock().unwrap().is_empty(),
             "the failed copy has already ended"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_could_not_start_names_its_launch_failure_up_to_the_cap() {
+        use spur_core::end_reason::MAX_LAUNCH_FAILURE_DETAIL_BYTES;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let (n1, _) = spawn_cancel_recording_agent().await;
+        let (n2, _) = spawn_cancel_recording_agent().await;
+        let job_id = running_two_node_job(&svc, "./train\n", n1.port(), n2.port()).await;
+        let run_attempt = svc.cluster.get_job(job_id).expect("job").run_attempt;
+        let detail = format!("TaskProlog failed: {}", "x".repeat(2000));
+
+        svc.report_job_status(Request::new(ReportJobStatusRequest {
+            job_id,
+            state: JobState::Failed.to_proto_i32(),
+            exit_code: 1,
+            reporting_node: "n1".into(),
+            run_attempt,
+            launch_failure: Some(detail.clone()),
+            ..Default::default()
+        }))
+        .await
+        .expect("completion report accepted");
+        report_node_exit(&svc, job_id, "n2", 0).await;
+
+        let job = svc.cluster.get_job(job_id).expect("job");
+        assert_eq!((job.state, job.exit_code), (JobState::Failed, Some(1)));
+        assert_eq!(
+            job.pending_reason,
+            spur_core::job::PendingReason::JobLaunchFailure
+        );
+        assert_eq!(
+            job.launch_failure_detail.as_deref(),
+            Some(&detail[..MAX_LAUNCH_FAILURE_DETAIL_BYTES])
         );
     }
 
@@ -21267,6 +21355,136 @@ mod tests {
         let core = proto_to_job_spec(spec).unwrap();
         assert_eq!(core.num_tasks, 4);
         assert_eq!(core.effective_num_nodes(), 4);
+    }
+
+    #[test]
+    fn proto_to_job_spec_stores_a_comma_mount_list_as_separate_mounts() {
+        let spec = spur_proto::proto::JobSpec {
+            container_image: "img.sqsh".into(),
+            container_mounts: vec!["/data:/data,/models:/models:ro".into(), "tmpfs:/c".into()],
+            ..Default::default()
+        };
+        let core = proto_to_job_spec(spec).unwrap();
+        assert_eq!(
+            core.container_mounts,
+            vec!["/data:/data", "/models:/models:ro", "tmpfs:/c"]
+        );
+    }
+
+    #[test]
+    fn proto_to_job_spec_rejects_a_mount_it_cannot_parse_and_names_it() {
+        let spec = spur_proto::proto::JobSpec {
+            container_image: "img.sqsh".into(),
+            container_mounts: vec!["/data:/data,/scratch".into()],
+            ..Default::default()
+        };
+        let status = proto_to_job_spec(spec).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.message().starts_with("--container-mounts: ")
+                && status.message().contains("'/scratch'"),
+            "{}",
+            status.message()
+        );
+    }
+
+    #[test]
+    fn proto_to_job_spec_checks_the_mounts_of_a_job_without_an_image() {
+        let imageless = |mounts: &str| spur_proto::proto::JobSpec {
+            container_mounts: vec![mounts.into()],
+            ..Default::default()
+        };
+        let status = proto_to_job_spec(imageless("/data:/data,/scratch")).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.message().contains("'/scratch'"),
+            "{}",
+            status.message()
+        );
+        assert_eq!(
+            proto_to_job_spec(imageless("tmpfs :/c:size=1M"))
+                .unwrap()
+                .container_mounts,
+            vec!["tmpfs:/c:size=1M"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_job_step_refuses_a_bad_mount_before_the_step_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let steps_before = svc.cluster.get_steps(job_id).len();
+
+        let err = svc
+            .create_job_step(Request::new(CreateJobStepRequest {
+                job_id,
+                command: vec!["true".into()],
+                num_tasks: 1,
+                cpus_per_task: 1,
+                user: "ubuntu".into(),
+                container: Some(ContainerSpec {
+                    image: "img.sqsh".into(),
+                    mounts: vec!["/a:/a,/b:/b:z".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a step mount that does not parse must be refused");
+
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("'/b:/b:z'"), "{}", err.message());
+        assert_eq!(svc.cluster.get_steps(job_id).len(), steps_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_refuses_a_bad_mount() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+
+        let err = svc
+            .run_step(Request::new(RunStepRequest {
+                job_id,
+                command: vec!["true".into()],
+                user: "ubuntu".into(),
+                container: Some(ContainerSpec {
+                    image: "img.sqsh".into(),
+                    mounts: vec!["/a:/a,/b:/b:z".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a step mount that does not parse must be refused");
+
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().contains("'/b:/b:z'"), "{}", err.message());
+    }
+
+    #[test]
+    fn a_step_with_a_tmpfs_mount_is_refused_on_an_agent_without_tmpfs() {
+        let container = |mounts: &[&str]| ContainerSpec {
+            image: "img.sqsh".into(),
+            mounts: mounts.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        };
+        let old = spur_core::node::Node::new("n1".into(), Default::default());
+        let mut current = spur_core::node::Node::new("n2".into(), Default::default());
+        current.capabilities = vec![spur_core::node::CAP_CONTAINER_TMPFS.into()];
+        let tmpfs = container(&["/a:/a,tmpfs:/cache"]);
+
+        let err = refuse_tmpfs_on_old_agent(Some(&tmpfs), &old, "n1").unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("upgrade spurd on n1"),
+            "{}",
+            err.message()
+        );
+        assert!(refuse_tmpfs_on_old_agent(Some(&tmpfs), &current, "n2").is_ok());
+        assert!(refuse_tmpfs_on_old_agent(Some(&container(&["/a:/a"])), &old, "n1").is_ok());
+        assert!(refuse_tmpfs_on_old_agent(None, &old, "n1").is_ok());
     }
 
     #[test]

@@ -32,6 +32,23 @@ in `docs/admin-guide/accounting.rst`; this page covers what that page does not.
 - **Job records.** `AccountingNotifier` writes job start/end with retries; a
   write that exhausts them is left for the reconcile loop to repair.
 
+## Job history window
+
+- `push_active_in_window` compares the bare `end_time` column so that
+  `idx_jobs_end_time` can serve it. Wrapping the column in an expression (for
+  example `COALESCE`) stops the index qualifying.
+- `idx_jobs_end_time` only helps a window that starts recently, where few rows
+  have a later `end_time`. For a window that ends long ago the planner walks
+  `idx_jobs_submit_time` back from the window end, and reads all earlier
+  history when fewer rows match than the limit. No btree serves the overlap of
+  two time ranges. The scan holds one connection of the pool that job start
+  and end writes share.
+- `get_job_history` does not cache its statement (`persistent(false)`). The
+  best plan depends on the window bounds and the limit, and a cached statement
+  can settle on a generic plan that ignores `idx_jobs_end_time`.
+- The window sees one row per job, written only by `record_job_start` and
+  `record_job_end`, so a job has none until it first starts or ends.
+
 ## Limit semantics
 
 - **`INFINITE` vs `0`.** `spur_core::accounting::INFINITE` (`u32::MAX`) on the

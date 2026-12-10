@@ -107,6 +107,10 @@ partial loss, a missing held GPU retains its accounting identity with an
 unavailable marker. These markers participate in inventory refresh and disable
 affected block placement; identity retention does not establish device presence.
 
+``FabricDeviceKey.gres_name`` names a block member's device kind. It is empty
+for GPUs, the only kind that takes part in fabric membership, so older clients
+read the same keys as before.
+
 The shared model uses vendor-neutral physical/fabric domain references,
 endpoint IDs, locality, capacity, observation status, and diagnostics.
 ``amd-ualink`` is its first discovery source. Internally, CDI carries the

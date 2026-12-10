@@ -1766,6 +1766,48 @@ own process group, and sees ``SPUR_HOOK_GROUP_TOKEN`` as the ``epilog`` does.
 A launch that fails after the supervisor started, and a supervisor the agent
 loses, still do not run the node ``epilog``.
 
+.. _upgrading-history-window:
+
+Job history time window (``sacct -S``/``-E``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``sacct -S``/``-E`` now list every job active at any point in the window, as in
+Slurm: a job still running or ended at or after ``-S``, and submitted before
+``-E``. Before, they listed the jobs that started inside the window. Three
+kinds of job are listed now that were left out:
+
+- a job that began before ``-S`` and was still running at ``-S``;
+- a job submitted before ``-E`` that started after it;
+- a job cancelled before it started, which has no start time.
+
+A job is therefore listed in every window between its submission and its end,
+each time with its whole ``Elapsed``. A script that adds up ``Elapsed`` over
+consecutive windows, for example one report per day, now counts a job once per
+window, where it used to count it once, on the day it started.
+
+``-S`` later than ``-E`` is now an error, as in Slurm. Before, it printed no
+jobs.
+
+The controller that answers ``sacct`` applies the rule. Until every controller
+is upgraded, the same command lists different jobs depending on which
+controller it reaches. A client that calls ``GetJobHistory`` itself gets the
+same rule: ``start_after`` later than ``start_before`` is ``INVALID_ARGUMENT``,
+and ``selected_by_overlap`` in the response tells which rule answered.
+
+The first upgraded controller adds an index on the end time of the job records
+when it starts. Until the index is built, which takes longer the more job
+history there is, that controller answers accounting requests as unavailable
+and job start and end records wait. A record that waits longer than about 30
+seconds is written by a later reconcile pass, except the end of a job that
+never started, which is then missing from job history.
+
+The index serves a window that starts recently. A window that ends long ago
+and matches fewer jobs than ``--limit`` reads all the history before ``-E``, so
+it can be slower than it was.
+
+Rolling back needs no database change: an older controller leaves the index in
+place and lists the jobs that started inside the window again.
+
 See Also
 --------
 

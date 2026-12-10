@@ -856,6 +856,7 @@ fn capabilities_for(euid: u32) -> Vec<String> {
         spur_core::node::CAP_SIGNAL_JOB.to_string(),
         spur_core::node::CAP_STEP_RESOURCES.to_string(),
         spur_core::node::CAP_SCRIPT_PLACEMENT.to_string(),
+        spur_core::node::CAP_CONTAINER_TMPFS.to_string(),
     ];
     if advertises_k8s_job_cluster(euid) {
         capabilities.push(spur_core::node::CAP_K8S_JOB_CLUSTER.to_string());
@@ -1599,7 +1600,7 @@ fn startup_inventory_without_baseline(
 
 /// Plain GPUs without fabric evidence stay untouched, so a failed scan does not churn their inventory.
 pub fn mark_fabric_unavailable(resources: &mut ResourceSet, declared: bool) {
-    for gpu in resources.gpus_mut() {
+    for gpu in spur_core::fabric::fabric_devices_mut(resources) {
         let observed = gpu.topology.as_ref().is_some_and(|t| t.fabric.is_some());
         if declared || observed {
             mark_gpu_fabric_unavailable(gpu);
@@ -1608,15 +1609,15 @@ pub fn mark_fabric_unavailable(resources: &mut ResourceSet, declared: bool) {
 }
 
 pub fn retain_native_fabric_loss(old: &ResourceSet, fresh: &mut ResourceSet) {
-    let observed: std::collections::HashMap<_, _> = old
-        .gpus()
+    let observed: std::collections::HashMap<_, _> = spur_core::fabric::fabric_devices(old)
         .filter_map(|gpu| {
             let fabric = gpu.topology.as_ref()?.fabric.as_ref()?;
-            (fabric.source != "device-discovery").then_some((gpu.stable_id, fabric))
+            (fabric.source != "device-discovery")
+                .then_some(((gpu.gres_name.as_str(), gpu.stable_id), fabric))
         })
         .collect();
-    for gpu in fresh.gpus_mut() {
-        let Some(previous) = observed.get(&gpu.stable_id) else {
+    for gpu in spur_core::fabric::fabric_devices_mut(fresh) {
+        let Some(previous) = observed.get(&(gpu.gres_name.as_str(), gpu.stable_id)) else {
             continue;
         };
         let topology = gpu.topology.get_or_insert_with(Default::default);
@@ -2211,6 +2212,31 @@ mod tests {
         let previous = unavailable.clone();
         mark_fabric_unavailable(&mut unavailable, false);
         assert_eq!(previous, unavailable);
+    }
+
+    #[test]
+    fn fabric_markers_skip_devices_that_do_not_take_part() {
+        let mut nic = Device::new("nic", "pollara400", 128, 0);
+        nic.topology = Some(observed_topology("15"));
+        let mut gpu = gpu(0, 128);
+        gpu.topology = Some(observed_topology("15"));
+        let baseline = ResourceSet {
+            devices: vec![gpu, nic],
+            ..Default::default()
+        };
+
+        let mut marked = baseline.clone();
+        mark_fabric_unavailable(&mut marked, true);
+        assert_eq!(marked.devices[1], baseline.devices[1]);
+        assert_ne!(marked.devices[0], baseline.devices[0]);
+
+        let mut fresh = baseline.clone();
+        for device in &mut fresh.devices {
+            device.topology.as_mut().unwrap().fabric = None;
+        }
+        retain_native_fabric_loss(&baseline, &mut fresh);
+        assert!(fresh.devices[0].topology.as_ref().unwrap().fabric.is_some());
+        assert!(fresh.devices[1].topology.as_ref().unwrap().fabric.is_none());
     }
 
     #[test]
@@ -3372,6 +3398,7 @@ mod tests {
                 "signal-job".to_string(),
                 "step-resources".to_string(),
                 "script-placement".to_string(),
+                "container-tmpfs".to_string(),
                 "k8s-job-cluster".to_string(),
             ]
         );
@@ -3386,6 +3413,7 @@ mod tests {
                 "signal-job".to_string(),
                 "step-resources".to_string(),
                 "script-placement".to_string(),
+                "container-tmpfs".to_string(),
             ]
         );
     }

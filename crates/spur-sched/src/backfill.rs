@@ -769,9 +769,12 @@ impl BackfillScheduler {
         } else {
             vec![None]
         };
+        let gpu_members = |block: &spur_core::fabric::FabricBlock| {
+            block.members.iter().filter(|m| m.device.is_gpu()).count()
+        };
         blocks.sort_by(|a, b| {
-            a.map(|b| (b.members.len(), &b.key))
-                .cmp(&b.map(|b| (b.members.len(), &b.key)))
+            a.map(|b| (gpu_members(b), &b.key))
+                .cmp(&b.map(|b| (gpu_members(b), &b.key)))
         });
         let mut nodes = cluster.nodes.to_vec();
         for block in blocks {
@@ -783,6 +786,7 @@ impl BackfillScheduler {
                 block
                     .members
                     .iter()
+                    .filter(|m| m.device.is_gpu())
                     .map(|m| (m.device.node.as_str(), m.device.stable_id))
                     .collect()
             });

@@ -594,6 +594,10 @@ async fn process_assignment_inner(
             return false;
         }
     }
+    if let Err(refusal) = crate::container_mounts::require_tmpfs_support(&spec, &placement_nodes) {
+        refuse_run_placement(&cluster, &job, refusal);
+        return false;
+    }
 
     if let Some(refusal) =
         cluster_job_start_refusal(&cluster, &spec, &placement_nodes, owner_groups)
@@ -12305,6 +12309,50 @@ pub(crate) mod tests {
             assert!(reason.contains("n2") && !reason.contains("n1"), "{reason}");
             assert!(launches1.lock().unwrap().is_empty());
             assert!(launches2.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_tmpfs_job_placed_on_an_old_agent_is_backed_off_then_held() {
+            use spur_core::job::PendingReason;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (old, old_launches) = spawn_mock_agent_capturing_launches().await;
+            let (new, new_launches) = spawn_mock_agent_capturing_launches().await;
+            register_node_with_capabilities(&cm, "n1", old, placement_capable());
+            let mut tmpfs_capable = placement_capable();
+            tmpfs_capable.push(spur_core::node::CAP_CONTAINER_TMPFS.to_string());
+            register_node_with_capabilities(&cm, "n2", new, tmpfs_capable);
+            let tmpfs_job = |name: &str| {
+                let mut spec = runner_spec(name, 1);
+                spec.container_mounts = vec!["tmpfs:/cache:size=64M".into()];
+                submit_and_wait(&cm, spec)
+            };
+
+            let job_id = tmpfs_job("tmpfs-on-old-agent");
+            let retries =
+                crate::cluster::MAX_SPARED_DISPATCHES + cm.config().controller.max_batch_requeue;
+            for refusal in 1..=retries {
+                assert!(!process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+                wait_for("backoff applied", || {
+                    cm.get_job(job_id).is_some_and(|j| j.run_attempt == refusal)
+                });
+            }
+            let reason = cm.get_job(job_id).unwrap().state_reason();
+            assert_eq!(
+                reason,
+                "JobLaunchFailure (a tmpfs container mount needs a newer spurd on n1)"
+            );
+            assert!(!process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+            wait_for("held at the requeue limit", || {
+                cm.get_job(job_id)
+                    .is_some_and(|j| j.pending_reason == PendingReason::JobHoldMaxRequeue)
+            });
+            assert!(old_launches.lock().unwrap().is_empty());
+
+            let upgraded = tmpfs_job("tmpfs-on-new-agent");
+            assert!(process_assignment(cm.clone(), assignment(upgraded, &["n2"]), false).await);
+            assert_eq!(new_launches.lock().unwrap().len(), 1);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

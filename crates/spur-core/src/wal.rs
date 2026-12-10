@@ -133,6 +133,10 @@ pub enum WalOperation {
         run_attempt: u32,
         #[serde(default)]
         at: Option<chrono::DateTime<chrono::Utc>>,
+        /// Set when this node accepted the job and its supervisor died before
+        /// the batch script started. Absent on older log entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_detail: Option<String>,
     },
     /// The time-limit watchdog signalled a running job for exhausting its wall
     /// clock. Durable so the grace period survives a leadership change and so
@@ -554,6 +558,9 @@ pub enum WalOperation {
         signal: i32,
         run_attempt: u32,
         at: Option<chrono::DateTime<chrono::Utc>>,
+        /// As on `JobNodeComplete`. Absent on older log entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_detail: Option<String>,
     },
     /// Upsert a cluster job's Kubernetes cluster. Only a `Provisioning` set creates a record; a
     /// `Down` record keeps its lists and takes only a `Down` set, which can add a reset request.
@@ -1587,6 +1594,7 @@ mod tests {
             signal: 9,
             run_attempt: 0,
             at: None,
+            launch_detail: None,
         };
         let json = serde_json::to_string(&op).unwrap();
         let back: WalOperation = serde_json::from_str(&json).unwrap();
@@ -1617,6 +1625,7 @@ mod tests {
             signal: 0,
             run_attempt: 2,
             at: None,
+            launch_detail: None,
         };
         let now = chrono::Utc::now();
         op.stamp_occurred_at(now);
@@ -1638,6 +1647,60 @@ mod tests {
                 (job_id, node_name.as_str(), exit_code, run_attempt),
                 (7, "n2", 3, 2)
             ),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn job_node_complete_without_launch_detail_still_deserializes() {
+        const OLD: &str =
+            r#"{"JobNodeComplete":{"job_id":1,"node_name":"n0","exit_code":0,"signal":9}}"#;
+        let op: WalOperation = serde_json::from_str(OLD)
+            .expect("a log entry from before launch_detail must still replay");
+        match op {
+            WalOperation::JobNodeComplete {
+                signal,
+                launch_detail,
+                ..
+            } => {
+                assert_eq!(signal, 9);
+                assert!(launch_detail.is_none());
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn job_copy_exited_without_launch_detail_still_deserializes() {
+        const OLD: &str = r#"{"JobCopyExited":{"job_id":7,"node_name":"n2","exit_code":1,"signal":0,"run_attempt":2,"at":null}}"#;
+        let op: WalOperation = serde_json::from_str(OLD)
+            .expect("a log entry from before launch_detail must still replay");
+        match op {
+            WalOperation::JobCopyExited {
+                exit_code,
+                launch_detail,
+                ..
+            } => {
+                assert_eq!(exit_code, 1);
+                assert!(launch_detail.is_none());
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        let with_detail = WalOperation::JobCopyExited {
+            job_id: 7,
+            node_name: "n2".into(),
+            exit_code: 1,
+            signal: 0,
+            run_attempt: 2,
+            at: None,
+            launch_detail: Some("TaskProlog failed".into()),
+        };
+        let json = serde_json::to_string(&with_detail).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            WalOperation::JobCopyExited { launch_detail, .. } => {
+                assert_eq!(launch_detail.as_deref(), Some("TaskProlog failed"))
+            }
             _ => panic!("wrong variant"),
         }
     }

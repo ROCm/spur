@@ -129,6 +129,9 @@ message FabricBlockKey {
 message FabricDeviceKey {
   string node = 1;
   uint64 stable_id = 2;
+  // Empty means "gpu": stable ids are unique only per gres name, and every
+  // member was a GPU before this field existed.
+  string gres_name = 3;
 }
 
 message FabricMember {
@@ -359,7 +362,7 @@ message JobSpec {
 
   // Container
   string container_image = 70;     // OCI image ref or squashfs path
-  repeated string container_mounts = 71;  // "/src:/dst:ro" bind mounts
+  repeated string container_mounts = 71;  // "/src:/dst[:ro]", "tmpfs:/dst[:size=N]", "pvc:claim:/dst"; an entry may hold a comma list
   string container_workdir = 72;   // Workdir inside container
   string container_name = 73;      // Named container (persists across jobs)
   bool container_readonly = 74;    // Read-only rootfs
@@ -1558,7 +1561,7 @@ message StepResources {
 // fields. An empty `image` means no container.
 message ContainerSpec {
   string image = 1;                 // OCI image ref or squashfs path
-  repeated string mounts = 2;       // "/src:/dst:ro" bind mounts
+  repeated string mounts = 2;       // Same forms as JobSpec.container_mounts
   string workdir = 3;               // Working directory inside the container
   string name = 4;                  // Named container (persists across jobs)
   bool readonly = 5;                // Read-only rootfs
@@ -2002,7 +2005,12 @@ message RecordJobEndRequest {
 message GetJobHistoryRequest {
   string user = 1;
   string account = 2;
+  // Window start: selects jobs still running or ended at or after it. Neither
+  // bound compares the start time; the names stay so existing clients keep
+  // compiling.
   google.protobuf.Timestamp start_after = 3;
+  // Window end: selects jobs submitted before it. A value earlier than
+  // start_after is INVALID_ARGUMENT.
   google.protobuf.Timestamp start_before = 4;
   repeated JobState states = 5;
   uint32 limit = 6;
@@ -2011,6 +2019,10 @@ message GetJobHistoryRequest {
 
 message GetJobHistoryResponse {
   repeated JobInfo jobs = 1;
+  // Set by a controller that selects jobs as GetJobHistoryRequest describes.
+  // An older one, which selects the jobs started inside the window, leaves it
+  // false, so a client that clips rows to the window can refuse its answer.
+  bool selected_by_overlap = 2;
 }
 
 // Audit/transaction log query. All string filters are optional (empty = no
@@ -2155,6 +2167,9 @@ message ReportJobStatusRequest {
   // job shares the interactive step id, so this names which one exited.
   // Absent from a legacy agent.
   optional uint32 pty_step_id = 12;
+  // Set when this node accepted the job and its supervisor died before the batch
+  // script started: why it could not start. Absent for a script that ran.
+  optional string launch_failure = 13;
 }
 
 // ============================================================

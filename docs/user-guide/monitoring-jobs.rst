@@ -549,10 +549,11 @@ Flags:
      - Filter by account.
    * - ``--starttime``
      - ``-S``
-     - Earliest submit/start time to include.
+     - Start of the time window. Lists jobs still running or ended at or
+       after this time. Must not be later than ``--endtime``.
    * - ``--endtime``
      - ``-E``
-     - Latest time to include.
+     - End of the time window. Lists jobs submitted before this time.
    * - ``--state``
      - ``-s``
      - Filter by state (comma list). Accepted values (long or short code):
@@ -744,8 +745,17 @@ example ``sacct -n -s FAILED,NODE_FAIL --format=Reason`` piped through
      - A node the job ran on was removed from the cluster; the detail names
        the node and the removal reason.
    * - ``JobLaunchFailure``
-     - NODE_FAIL
-     - The job could not be started on every node; the detail says why.
+     - NODE_FAIL or FAILED
+     - The job could not be started on every node (NODE_FAIL), or a node
+       accepted the job but could not start the batch script there, for
+       example because a ``TaskProlog`` failed (FAILED). The detail says why. The
+       FAILED case has ExitCode ``1:0`` and is not requeued. On a multi-node
+       job the detail comes from the node whose exit is the job's: the first
+       node whose copy failed when every node runs the script, otherwise the
+       batch host. A script that itself exits or is signalled stays
+       ``NonZeroExitCode`` or ``RaisedSignal``, as does a supervisor that was
+       killed without recording why. A cancel, time limit or OOM kill still
+       takes precedence.
 
 ``EndedBy`` is the user who cancelled the job, for ``UserCancel`` and
 ``AdminCancel``; a ``SystemCancel`` has no user and, like every other reason,
@@ -772,6 +782,13 @@ and it is charged no usage.
 
 Time arguments accept an absolute date (``YYYY-MM-DD`` or
 ``YYYY-MM-DDTHH:MM:SS``) or a relative offset (``now-7days``, ``now-6hours``).
+
+``-S`` and ``-E`` list every job active at any point in the window, as in
+Slurm, not only the jobs that started inside it. A job that began before ``-S``
+and ran past it is listed, and so is one submitted before ``-E`` that started
+later or is still running. Each row shows the job's whole ``Start``, ``End``
+and ``Elapsed``, so a job that spans two windows is listed in both with the
+same ``Elapsed``. ``-S`` later than ``-E`` is an error.
 
 .. code-block:: bash
 
