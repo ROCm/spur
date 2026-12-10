@@ -197,9 +197,11 @@ Show accounts
 
    sacctmgr show account
 
-The default columns leave out the account's QOS allow-list. Add it with
-``format=Account,QOS`` or ``--long``, or read it from the account row of
-``sacctmgr show association`` (see `Show associations`_).
+The default columns leave out the account's QOS allow-list and default QOS.
+Add them with ``format=Account,DefQOS,QOS`` or ``--long``, or read them from
+the account row of ``sacctmgr show association`` (see `Show associations`_).
+Both columns show the evaluated values, including what the account inherits
+from its parents.
 
 With ``private_data = ["accounts"]``, a User sees an account only when they
 coordinate it. A user who coordinates nothing is denied once the association
@@ -290,26 +292,22 @@ Account-level QOS
 ~~~~~~~~~~~~~~~~~
 
 Set ``defaultqos=`` and ``qos=`` once on an account instead of on every user.
-Each QOS named must exist, and if both are given the default must be in the
-allow-list.
+Sub-accounts and users that set neither inherit them (see `Account keys`_).
+Each QOS named must exist, and the default must be on the account's evaluated
+list.
 
 .. code-block:: bash
 
    sacctmgr modify account name=ml set defaultqos=normal qos=normal,highprio
 
 A job submitted without ``--qos`` falls back to the account's ``defaultqos``
-when its user association has none; see :ref:`qos-resolution` for the full
-order. The account default:
-
-- only picks a QOS when the job names none. Unlike a user's own
-  ``defaultqos``, it never limits which QOS members may request with ``--qos``.
-- is skipped for a member whose allow-list (their own ``qos=``, or the
-  account's when they have none) excludes it.
-- is not inherited by sub-accounts; only the job's direct account is used, as
-  with the allow-list.
+when its user sets none; see :ref:`qos-resolution` for the full order. A
+default only picks a QOS for a job that names none. Neither an account's nor a
+user's default permits a QOS the list leaves out, and a job skips a default
+it is not permitted to use.
 
 ``sacctmgr show user`` and ``show assoc`` list the default a submit applies,
-including one inherited from the account.
+including one inherited from an account.
 
 Managing users
 --------------

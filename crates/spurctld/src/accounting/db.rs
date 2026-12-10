@@ -1804,7 +1804,6 @@ pub struct AccountUpdate<'a> {
     pub fairshare: Option<i32>,
     pub max_running_jobs: Option<Option<i32>>,
     pub grp_tres: Option<Option<&'a str>>,
-    pub default_qos: Option<Option<&'a str>>,
     pub allowed_qos: Option<Option<&'a str>>,
     pub default_qos: Option<Option<&'a str>>,
 }
@@ -1836,9 +1835,6 @@ pub async fn upsert_account<'a>(
     }
     if let Some(v) = u.grp_tres {
         updates.push(("grp_tres", SqlVal::NullText(v)));
-    }
-    if let Some(v) = u.default_qos {
-        updates.push(("default_qos", SqlVal::NullText(v)));
     }
     if let Some(v) = u.allowed_qos {
         updates.push(("allowed_qos", SqlVal::NullText(v)));
@@ -1966,7 +1962,6 @@ pub async fn list_accounts<'e>(
             fairshare_weight: r.get("fairshare_weight"),
             max_running_jobs: r.get("max_running_jobs"),
             grp_tres: r.get("grp_tres"),
-            default_qos: r.get("default_qos"),
             allowed_qos: r.get("allowed_qos"),
             default_qos: r.get("default_qos"),
         })
@@ -2238,7 +2233,6 @@ pub async fn list_users_visible(
             admin_level: r.get("admin_level"),
             default_account: r.get("default_account"),
             default_qos: r.get("default_qos"),
-            account_default_qos: r.get("account_default_qos"),
             allowed_qos: r.get("allowed_qos"),
             max_running_jobs: r.get("max_running_jobs"),
             max_submit_jobs: r.get("max_submit_jobs"),
@@ -2299,7 +2293,7 @@ async fn apply_qos_inheritance(pool: &PgPool, users: &mut [UserRecord]) -> anyho
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UserRecord {
     pub name: String,
     pub account: String,

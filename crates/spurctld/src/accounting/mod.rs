@@ -409,13 +409,8 @@ pub async fn association_maps(pool: &PgPool) -> anyhow::Result<crate::associatio
         })
         .collect();
 
-    let accounts = db::list_accounts(pool).await?;
-    // No account allow-list map: list_users already folds it into allowed_qos.
-    let account_default_qos: HashMap<String, String> = accounts
-        .iter()
-        .filter_map(|a| a.default_qos.clone().map(|dq| (a.name.clone(), dq)))
-        .collect();
-    let parent_of: HashMap<String, String> = accounts
+    let parent_of: HashMap<String, String> = db::list_accounts(pool)
+        .await?
         .into_iter()
         .filter_map(|account| {
             account
@@ -436,7 +431,6 @@ pub async fn association_maps(pool: &PgPool) -> anyhow::Result<crate::associatio
         allowed_qos,
         admin_level,
         coordinators,
-        account_default_qos,
         loaded: true,
     })
 }

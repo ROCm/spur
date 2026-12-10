@@ -47,14 +47,11 @@ snapshot size. See :ref:`preemption-outcome-export`.
 Account QOS allow-list compatibility
 ------------------------------------
 
-Account QOS allow-lists (``sacctmgr add/modify account ... qos=``) add
-``allowed_qos`` and ``default_qos`` columns to the ``accounts`` table, created
-automatically at startup. A stored list may be a replacement (``normal,burst``)
-or an add/remove edit (``+expedite,-standby``). Upgrade every controller before
-setting one. An older controller ignores an account's ``qos`` and
-``defaultqos``: ``sacctmgr`` reports the account as added or modified, but
-neither is stored. On a user, it rejects a ``qos+=`` or ``qos-=`` value as an
-unknown QOS name.
+An account's ``qos`` and ``defaultqos`` now flow down to its sub-accounts, and
+a stored list may be a replacement (``normal,burst``) or an add/remove edit
+(``+expedite,-standby``). Upgrade every controller before setting an edit. An
+older controller applies an account's list and default only to users directly
+in it, and rejects a ``qos+=`` or ``qos-=`` value as an unknown QOS name.
 
 ``sacctmgr show user`` (``UserInfo.allowed_qos`` and ``UserInfo.default_qos``)
 now returns the evaluated list and the inherited default, not only what was
@@ -66,10 +63,10 @@ since those mark an add or remove. Rename any such QOS before upgrading. A
 stored list that mixes one with plain names reads as exactly the names listed,
 and ``qos+=``/``qos-=`` on it is refused until it is replaced with ``qos=``.
 
-**Rollback.** An older controller leaves the columns in place but does not read
-them. Users who have no ``qos=`` of their own stop inheriting the account's
-list, including anything that account inherited from its parent, and may again
-use any QOS. Exact lists set directly on users are unaffected. A stored
+**Rollback.** An older controller reads the same columns but does not walk the
+tree. A user who has no ``qos=`` of their own falls back only to their direct
+account's list and default, so a user whose account sets nothing may again use
+any QOS. Exact lists set directly on users are unaffected. A stored
 add/remove edit (``+name``) is read as a literal QOS name, so a user it applies
 to can use only their default QOS, if they have one, until the edit is
 replaced with ``qos=``.
@@ -83,6 +80,12 @@ Default QOS admission changes
    associations before upgrading, using ``sacctmgr show user`` on the old
    controller.
 
+- **Account lists and defaults reach sub-accounts.** Before, a sub-account
+  that set no ``qos=`` of its own allowed any QOS and ignored its parent's
+  ``defaultqos``. Now it inherits both, so its users may lose access to QOS
+  the parent's list leaves out. Rows of ``sacctmgr show assoc`` for accounts
+  with a parent are affected. To keep a sub-account's current access, give it
+  its own ``qos=`` list naming the QOS it needs before upgrading.
 - **A default QOS alone no longer limits the user.** Before, an association
   with ``defaultqos=`` and no ``qos=`` list anywhere above it could only use
   that one QOS. Now it may name any QOS, and the default only applies to a job

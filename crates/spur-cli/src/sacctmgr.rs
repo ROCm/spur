@@ -284,7 +284,6 @@ const ACCOUNT_KEYS: &[&str] = &[
     "maxjobs",
     "grptres",
     "rawusage",
-    "defaultqos",
     "qos",
     "qos+",
     "qos-",
@@ -871,9 +870,6 @@ fn build_modify_account_request(
         .or_else(|| p.get("account"))
         .ok_or_else(|| anyhow::anyhow!("name= required"))?
         .clone();
-    let default_qos = p.get("defaultqos").cloned();
-    let allowed_qos = p.get("qos").cloned();
-    check_default_in_allow_list(default_qos.as_deref(), allowed_qos.as_deref())?;
     Ok(CreateAccountRequest {
         name,
         description: p.get("description").cloned(),
@@ -3575,7 +3571,6 @@ mod tests {
             fairshare_weight: 5.0,
             max_running_jobs: 10,
             grp_tres: "node=4,cpu=256".into(),
-            default_qos: String::new(),
             allowed_qos: String::new(),
             default_qos: String::new(),
         }

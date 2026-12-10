@@ -8,7 +8,7 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use sqlx::PgPool;
 use tokio::sync::Notify;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use spur_core::accounting::AccountLimits;
 
@@ -21,38 +21,7 @@ pub(crate) struct Snapshot {
     pub(crate) allowed_qos: HashMap<(String, String), HashSet<String>>,
     pub(crate) admin_level: HashMap<String, String>,
     pub(crate) coordinators: HashSet<(String, String)>,
-    pub(crate) account_default_qos: HashMap<String, String>,
     pub(crate) loaded: bool,
-}
-
-/// An association's default QOS sources. Only `association` entitles an
-/// explicit `--qos`; `account` only picks a QOS when none is given.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct DefaultQos {
-    pub association: Option<String>,
-    pub account: Option<String>,
-}
-
-impl Snapshot {
-    /// The account default is dropped if the member's allow-list excludes it.
-    fn default_qos(&self, user: &str, account: &str) -> DefaultQos {
-        let key = (user.to_owned(), account.to_owned());
-        let association = self.default_qos.get(&key).cloned();
-        let account_default = self.account_default_qos.get(account).filter(|dq| {
-            let permitted = self
-                .allowed_qos
-                .get(&key)
-                .is_none_or(|a| a.is_empty() || a.contains(*dq));
-            if !permitted {
-                debug!(user, account, qos = %dq, "account default QOS not in member's allow-list, ignoring");
-            }
-            permitted
-        });
-        DefaultQos {
-            association,
-            account: account_default.cloned(),
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -216,14 +185,8 @@ impl AssociationCache {
     /// validate one against the other's stale snapshot (see `resolve()`).
     /// Permissive while the cache hasn't loaded — at startup before the
     /// first fetch completes, or while the accounting DB stays
-    /// unreachable/erroring. A stale association default entitles nothing.
-    pub fn check_qos_authorized(
-        &self,
-        user: &str,
-        account: &str,
-        qos: &str,
-        qos_exists: impl Fn(&str) -> bool,
-    ) -> Result<(), String> {
+    /// unreachable/erroring.
+    pub fn check_qos_authorized(&self, user: &str, account: &str, qos: &str) -> Result<(), String> {
         let snapshot = self.snapshot.read();
         if !snapshot.loaded {
             return Ok(());
@@ -264,10 +227,12 @@ impl AssociationCache {
                         .memberships
                         .contains(&(user.to_owned(), acct.clone()))
             });
-        let default_qos = effective_account
-            .as_deref()
-            .map(|acct| snapshot.default_qos(user, acct))
-            .unwrap_or_default();
+        let default_qos = effective_account.as_ref().and_then(|acct| {
+            snapshot
+                .default_qos
+                .get(&(user.to_owned(), acct.clone()))
+                .cloned()
+        });
         let allowed_qos = effective_account
             .as_ref()
             .and_then(|acct| snapshot.allowed_qos.get(&(user.to_owned(), acct.clone())))
@@ -366,14 +331,6 @@ impl AssociationCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn insert_account_default_qos(&self, account: &str, qos: &str) {
-        let mut snap = self.snapshot.write();
-        snap.account_default_qos
-            .insert(account.to_owned(), qos.to_owned());
-        snap.loaded = true;
-    }
-
-    #[cfg(test)]
     pub(crate) fn insert_default_account(&self, user: &str, account: &str) {
         let mut snap = self.snapshot.write();
         snap.memberships
@@ -423,7 +380,6 @@ impl AssociationCache {
                         allowed_qos = snap.allowed_qos.len(),
                         admin_level = snap.admin_level.len(),
                         coordinators = snap.coordinators.len(),
-                        account_default_qos = snap.account_default_qos.len(),
                         "association cache initialized"
                     );
                     cache.replace(snap);
@@ -595,7 +551,7 @@ mod tests {
         cache.insert_default_qos("alice", "other", "highprio");
         let (account, qos, _) = cache.resolve("alice", Some("other"));
         assert_eq!(account.as_deref(), Some("other"));
-        assert_eq!(qos, assoc_default("highprio"));
+        assert_eq!(qos.as_deref(), Some("highprio"));
     }
 
     #[test]
@@ -605,7 +561,7 @@ mod tests {
         cache.insert_default_qos("alice", "research", "highprio");
         let (account, qos, _) = cache.resolve("alice", None);
         assert_eq!(account.as_deref(), Some("research"));
-        assert_eq!(qos, assoc_default("highprio"));
+        assert_eq!(qos.as_deref(), Some("highprio"));
     }
 
     #[test]
@@ -626,7 +582,7 @@ mod tests {
             account, None,
             "old default_account must not survive the swap"
         );
-        assert_eq!(qos, DefaultQos::default());
+        assert_eq!(qos, None);
     }
 
     #[test]
@@ -657,7 +613,7 @@ mod tests {
     fn check_qos_authorized_unloaded_cache_is_permissive() {
         let cache = AssociationCache::new();
         assert!(cache
-            .check_qos_authorized("alice", "research", "anything", |_| true)
+            .check_qos_authorized("alice", "research", "anything")
             .is_ok());
     }
 
@@ -667,7 +623,7 @@ mod tests {
         let cache = AssociationCache::new();
         cache.insert_default_qos("alice", "research", "highprio");
         assert!(cache
-            .check_qos_authorized("alice", "research", "highprio", |_| true)
+            .check_qos_authorized("alice", "research", "highprio")
             .is_ok());
         assert!(cache
             .check_qos_authorized("alice", "research", "other-teams-qos")
@@ -679,7 +635,7 @@ mod tests {
         let cache = AssociationCache::new();
         cache.insert_association("alice", "research");
         assert!(cache
-            .check_qos_authorized("alice", "research", "anything", |_| true)
+            .check_qos_authorized("alice", "research", "anything")
             .is_ok());
     }
 
@@ -690,7 +646,7 @@ mod tests {
         let cache = AssociationCache::new();
         cache.insert_default_qos("bob", "eng", "highprio");
         let err = cache
-            .check_qos_authorized("alice", "research", "anything", |_| true)
+            .check_qos_authorized("alice", "research", "anything")
             .unwrap_err();
         assert!(err.contains("not associated with account 'research'"));
     }
@@ -699,14 +655,10 @@ mod tests {
     fn check_qos_authorized_allows_any_member_of_the_allow_list() {
         let cache = AssociationCache::new();
         cache.insert_allowed_qos("alice", "research", &["a", "b", "c"]);
+        assert!(cache.check_qos_authorized("alice", "research", "a").is_ok());
+        assert!(cache.check_qos_authorized("alice", "research", "c").is_ok());
         assert!(cache
-            .check_qos_authorized("alice", "research", "a", |_| true)
-            .is_ok());
-        assert!(cache
-            .check_qos_authorized("alice", "research", "c", |_| true)
-            .is_ok());
-        assert!(cache
-            .check_qos_authorized("alice", "research", "other-teams-qos", |_| true)
+            .check_qos_authorized("alice", "research", "other-teams-qos")
             .is_err());
     }
 
@@ -720,68 +672,6 @@ mod tests {
             .is_err());
         assert!(cache
             .check_qos_authorized("alice", "research", "burst")
-            .is_ok());
-    }
-
-    fn assoc_default(qos: &str) -> DefaultQos {
-        DefaultQos {
-            association: Some(qos.to_owned()),
-            account: None,
-        }
-    }
-
-    #[test]
-    fn account_default_inherited_only_within_user_allow_list() {
-        let cache = AssociationCache::new();
-        cache.insert_allowed_qos("alice", "research", &["normal"]);
-        cache.insert_account_default_qos("research", "highprio");
-        assert_eq!(
-            cache.resolve("alice", Some("research")).1,
-            DefaultQos::default()
-        );
-        assert!(cache
-            .check_qos_authorized("alice", "research", "highprio", |_| true)
-            .is_err());
-        assert!(cache
-            .check_qos_authorized("alice", "research", "normal", |_| true)
-            .is_ok());
-    }
-
-    #[test]
-    fn account_default_does_not_narrow_an_unscoped_member() {
-        let cache = AssociationCache::new();
-        cache.insert_association("alice", "research");
-        cache.insert_account_default_qos("research", "normal");
-        assert_eq!(
-            cache.resolve("alice", Some("research")).1,
-            DefaultQos {
-                association: None,
-                account: Some("normal".into()),
-            }
-        );
-        assert!(cache
-            .check_qos_authorized("alice", "research", "highprio", |_| true)
-            .is_ok());
-    }
-
-    #[test]
-    fn only_the_association_default_entitles() {
-        let cache = AssociationCache::new();
-        cache.insert_default_qos("alice", "research", "normal");
-        cache.insert_account_default_qos("research", "batch");
-        assert_eq!(
-            cache.resolve("alice", Some("research")).1,
-            DefaultQos {
-                association: Some("normal".into()),
-                account: Some("batch".into()),
-            }
-        );
-        assert!(cache
-            .check_qos_authorized("alice", "research", "batch", |_| true)
-            .is_err());
-        // A stale association default entitles nothing, so the member is unscoped.
-        assert!(cache
-            .check_qos_authorized("alice", "research", "highprio", |q| q != "normal")
             .is_ok());
     }
 

@@ -2047,9 +2047,7 @@ impl ClusterManager {
                     if let Some(qos) = spec.qos.as_deref().filter(|q| !q.is_empty()) {
                         if let Some(account) = spec.account.as_deref().filter(|a| !a.is_empty()) {
                             self.association_cache
-                                .check_qos_authorized(&spec.user, account, qos, |name| {
-                                    self.qos_cache.get(name).is_some()
-                                })
+                                .check_qos_authorized(&spec.user, account, qos)
                                 .map_err(SubmitError::invalid)?;
                         }
                     }
@@ -5704,9 +5702,7 @@ impl ClusterManager {
                     .or(job_account.as_deref());
                 if let Some(acct) = effective_account {
                     self.association_cache
-                        .check_qos_authorized(&job_user, acct, &q, |name| {
-                            self.qos_cache.get(name).is_some()
-                        })
+                        .check_qos_authorized(&job_user, acct, &q)
                         .map_err(JobUpdateRefusal::InvalidArgument)?;
                 }
                 Some(q)

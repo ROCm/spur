@@ -213,7 +213,6 @@ mod tests {
             fairshare_weight: weight,
             max_running_jobs: None,
             grp_tres: None,
-            default_qos: None,
             allowed_qos: None,
             default_qos: None,
         }
@@ -636,7 +635,6 @@ mod tests {
             fairshare_weight: 100,
             max_running_jobs: None,
             grp_tres: None,
-            default_qos: None,
             allowed_qos: None,
             default_qos: None,
         }];
@@ -691,7 +689,6 @@ mod tests {
             fairshare_weight: 100,
             max_running_jobs: None,
             grp_tres: None,
-            default_qos: None,
             allowed_qos: None,
             default_qos: None,
         }];

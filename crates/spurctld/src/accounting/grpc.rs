@@ -1429,11 +1429,11 @@ impl SlurmAccounting for AccountingService {
         let users = records
             .into_iter()
             .map(|r| UserInfo {
-                default_qos: effective_default_qos(&r).unwrap_or_default(),
                 name: r.name,
                 account: r.account,
                 admin_level: r.admin_level,
                 default_account: r.default_account.unwrap_or_default(),
+                default_qos: r.default_qos.unwrap_or_default(),
                 allowed_qos: r.allowed_qos.unwrap_or_default(),
                 max_running_jobs: limit_to_wire(r.max_running_jobs),
                 max_submit_jobs: limit_to_wire(r.max_submit_jobs),
@@ -2086,28 +2086,6 @@ mod tests {
             db_job_state_str_to_proto("NODE_FAIL"),
             JobState::JobNodeFail as i32
         );
-    }
-
-    #[test]
-    fn effective_default_qos_falls_back_to_a_permitted_account_default() {
-        let rec = |own: Option<&str>, acct: Option<&str>, allowed: Option<&str>| db::UserRecord {
-            default_qos: own.map(Into::into),
-            account_default_qos: acct.map(Into::into),
-            allowed_qos: allowed.map(Into::into),
-            ..Default::default()
-        };
-        let eff = |r: db::UserRecord| effective_default_qos(&r);
-        assert_eq!(
-            eff(rec(Some("own"), Some("acct"), None)).as_deref(),
-            Some("own")
-        );
-        assert_eq!(eff(rec(None, Some("acct"), None)).as_deref(), Some("acct"));
-        assert_eq!(
-            eff(rec(None, Some("acct"), Some("a, acct"))).as_deref(),
-            Some("acct")
-        );
-        assert_eq!(eff(rec(None, Some("acct"), Some("other"))), None);
-        assert_eq!(eff(rec(None, None, None)), None);
     }
 
     #[test]
