@@ -679,6 +679,9 @@ pub struct ClusterManager {
     /// The provisioning timeout the lifecycle loop runs with, fixed at construction. The agent's start
     /// gate derives from it, so a live config change must not move one without the other.
     k8s_provisioning_timeout_secs: u64,
+    /// The kubelet pull settings the rendered k0s config uses, fixed at construction like the timeout,
+    /// so the `spur k8s up` warning describes what k0s gets.
+    kubelet_pulls: spur_core::k0s::KubeletPullConfig,
     /// Live cluster configuration, swapped wholesale by `reconfigure()`.
     ///
     /// Held behind `RwLock<Arc<_>>` so `reconfigure` can atomically replace it
@@ -1299,6 +1302,10 @@ impl ClusterManager {
         self.k8s_provisioning_timeout_secs
     }
 
+    pub fn kubelet_pulls(&self) -> spur_core::k0s::KubeletPullConfig {
+        self.kubelet_pulls
+    }
+
     /// Swaps the live config as `reconfigure()` does, without its other effects.
     #[cfg(test)]
     pub(crate) fn replace_config_for_test(&self, config: SlurmConfig) {
@@ -1346,9 +1353,11 @@ impl ClusterManager {
                  effective value so the controller's timeout fires before the agent gives up"
             );
         }
+        let kubelet_pulls = config.cluster.kubelet_pulls();
         let cm = Self {
             cluster_loops_started,
             k8s_provisioning_timeout_secs,
+            kubelet_pulls,
             config: RwLock::new(Arc::new(config)),
             scheduler_interval_secs,
             config_path,

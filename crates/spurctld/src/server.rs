@@ -5277,7 +5277,7 @@ impl SlurmController for ControllerService {
             )
             .map_err(|e| Status::internal(format!("set k0s phase: {e}")))?;
         let mut message = "k0s cluster provisioning requested".to_string();
-        if let Some(warning) = image_pull_warning(self.cluster.config().cluster.kubelet_pulls()) {
+        if let Some(warning) = image_pull_warning(self.cluster.kubelet_pulls()) {
             warn!("{warning}");
             message = format!("{message}\nwarning: {warning}");
         }
@@ -7713,6 +7713,10 @@ mod tests {
         for pulls in [
             KubeletPullConfig {
                 serialize_image_pulls: Some(false),
+                max_parallel_image_pulls: None,
+            },
+            KubeletPullConfig {
+                serialize_image_pulls: Some(true),
                 max_parallel_image_pulls: None,
             },
             KubeletPullConfig {

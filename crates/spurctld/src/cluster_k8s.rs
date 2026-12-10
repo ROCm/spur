@@ -85,7 +85,7 @@ impl ClusterNetworking {
             cni: config.cluster.cni.clone(),
             control_plane_node: config.cluster.control_plane_node.clone(),
             provisioning_timeout: Duration::from_secs(cluster.k8s_provisioning_timeout_secs()),
-            kubelet_pulls: config.cluster.kubelet_pulls(),
+            kubelet_pulls: cluster.kubelet_pulls(),
         }
     }
 
@@ -4013,6 +4013,9 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let cluster = crate::cluster::ClusterManager::new(config.clone(), dir.path()).unwrap();
+        let reloaded =
+            spur_core::config::SlurmConfig::load_from_str("cluster_name = \"t\"\n").unwrap();
+        cluster.replace_config_for_test(reloaded);
         let net = ClusterNetworking::from_config(&config, &cluster);
         assert_eq!(net.cni, "calico");
         assert_eq!(net.pod_cidr, "192.0.2.0/24");
