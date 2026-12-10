@@ -34,7 +34,7 @@ Deploy
 
 .. note::
 
-   Before applying, review the manifests and update namespaces, image names/tags, resource limits, and storage classes to match your environment. Ensure the ``--controller`` argument in ``spurd.yaml`` includes the ``http://`` scheme (e.g. ``http://spurctld.spur.svc.cluster.local:6817``).
+   Before applying, review the manifests and update namespaces, image names/tags, resource limits, and storage classes to match your environment. Ensure the ``--controller`` argument in ``spurd.yaml`` includes the ``http://`` scheme (e.g. ``http://spurctld-client.spur.svc.cluster.local:6817``).
 
 .. warning::
 
@@ -74,6 +74,25 @@ controller:
    kubectl apply -f examples/k8s/spurd.yaml
    kubectl apply -f examples/k8s/operator.yaml
    kubectl apply -f examples/k8s/pdb.yaml
+
+Controller Services and probes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``spurctld.yaml`` creates two Services for the same Pods:
+
+- ``spurctld`` is headless and is for Raft peer discovery only. It sets
+  ``publishNotReadyAddresses: true``: the replicas must resolve each other to
+  elect a leader, and readiness waits for that leader, so without it a cold
+  start never finishes. Because of this setting it also returns replicas that
+  are not ready.
+- ``spurctld-client`` honours readiness. Point every client at it: ``spurd``
+  (``--controller``), the operator (``--controller-addr``) and the CLI.
+
+The probes are HTTP on port ``6823``: ``/livez`` for liveness and ``/readyz``
+for readiness. ``/readyz`` fails while a replica knows no leader, and on a
+leader that has lost its quorum, so ``spurctld-client`` sends no traffic to a
+replica that cannot answer. See :doc:`/user-guide/monitoring-jobs` for what
+each route checks.
 
 Configuration
 -------------

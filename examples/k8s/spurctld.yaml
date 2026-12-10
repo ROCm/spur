@@ -112,18 +112,24 @@ spec:
           # A TCP probe on 6817 only proves the listener is up, also on a
           # replica that knows no leader and cannot answer a read. These read
           # Raft instead.
+          # The kubelet defaults are written out: a replica that fails readiness
+          # leaves the Service after failureThreshold x periodSeconds (30 s).
           readinessProbe:
             httpGet:
               path: /readyz
               port: 6823
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /livez
               port: 6823
             initialDelaySeconds: 15
             periodSeconds: 20
+            timeoutSeconds: 1
+            failureThreshold: 3
       volumes:
         - name: config
           # spur.conf carries accounting.database_url, which holds a password, so
