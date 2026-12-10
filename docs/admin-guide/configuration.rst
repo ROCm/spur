@@ -3639,7 +3639,7 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - integer
      - none (no limit)
      - Restart + ``spur k8s down``/``up``
-     - Kubelet ``maxParallelImagePulls``. Must be 1 or more, and requires
+     - Kubelet ``maxParallelImagePulls``. Must be 1 to 2147483647, and requires
        ``serialize_image_pulls = false``. See `Image pulls`_.
    * - ``k0s_version``
      - string

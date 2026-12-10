@@ -3242,10 +3242,11 @@ impl SlurmConfig {
                 }
             }
             if let Some(max) = self.cluster.max_parallel_image_pulls {
-                if max == 0 {
+                // The kubelet field is an int32: a larger value would fail only at provisioning.
+                if max == 0 || i32::try_from(max).is_err() {
                     return Err(ConfigError::InvalidValue {
                         field: "cluster.max_parallel_image_pulls".into(),
-                        value: "0 (must be >= 1)".into(),
+                        value: format!("{max} (must be 1 to {})", i32::MAX),
                     });
                 }
                 // The kubelet ignores the limit while pulls are serialized; reject it rather than
@@ -4553,6 +4554,10 @@ cni_mtu = 1400
         assert!(load("serialize_image_pulls=false\n").is_ok());
         assert!(load("serialize_image_pulls=true\n").is_ok());
         assert!(load("serialize_image_pulls=false\nmax_parallel_image_pulls=0\n").is_err());
+        assert!(load("serialize_image_pulls=false\nmax_parallel_image_pulls=2147483647\n").is_ok());
+        assert!(
+            load("serialize_image_pulls=false\nmax_parallel_image_pulls=2147483648\n").is_err()
+        );
         assert!(load("max_parallel_image_pulls=2\n").is_err());
         assert!(load("serialize_image_pulls=true\nmax_parallel_image_pulls=1\n").is_err());
     }
