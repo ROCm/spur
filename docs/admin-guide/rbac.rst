@@ -122,6 +122,16 @@ lookup fails, the job waits instead. A grant that rested only on the submitter's
 credential (a JWT ``admin`` claim or a native UID 0 credential) cannot be
 re-read at start and stands.
 
+When ``admin_groups`` or ``operator_groups`` is set, the controller reads the
+groups of a cluster job's owner in a short-lived child process of its own
+binary, at submit and at start. The child shows in ``ps`` and in process
+accounting as ``spurctld --owner-groups <user>``. The controller needs ``/proc``
+and permission to run its own binary for this. If the lookup cannot run, or does
+not answer within five seconds, the job waits at start. At submit, the job
+fails with an error that asks for a retry, but only when no other source grants
+the role. A lookup that ran and reported an error, for example an unknown user,
+counts as no groups.
+
 A job cluster's admin kubeconfig (``spur k8s kubeconfig <job id | name>``) goes
 to the job's owner and to Administrators, not to other Operators.
 

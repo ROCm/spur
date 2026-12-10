@@ -420,8 +420,15 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
         let jobs_started_cycle = start_assignments(
             &cluster,
             &placement,
-            |user| crate::k8s_submit::lookup_owner_groups(&user),
-            OWNER_GROUP_LOOKUP_TIMEOUT,
+            |user| async move {
+                crate::owner_group_lookup::lookup_owner_groups_in_child(
+                    user,
+                    OWNER_GROUP_LOOKUP_TIMEOUT,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            },
+            OWNER_GROUP_PASS_BACKSTOP,
             || raft.ensure_leader(),
             &progress,
         )
@@ -440,16 +447,17 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
 /// Starts a pass's assignments one after another and returns how many jobs started. The owners'
 /// groups are read once up front, so a slow group source delays the pass by one lookup bound
 /// instead of one per cluster job.
-async fn start_assignments<L, C, Fut>(
+async fn start_assignments<L, LFut, C, Fut>(
     cluster: &Arc<ClusterManager>,
     placement: &Placement<'_>,
     lookup: L,
-    lookup_bound: Duration,
+    lookup_deadline: Duration,
     still_leader: C,
     progress: &ProgressMark,
 ) -> u64
 where
-    L: Fn(String) -> Result<Vec<String>, String> + Clone + Send + 'static,
+    L: Fn(String) -> LFut,
+    LFut: std::future::Future<Output = Result<Vec<String>, String>> + Send + 'static,
     C: Fn() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
@@ -459,7 +467,7 @@ where
         placement.assignments,
     );
     let waited_on_lookups = !owners.is_empty();
-    let owner_groups = resolve_owner_groups(lookup_bound, owners, lookup).await;
+    let owner_groups = resolve_owner_groups(owners, lookup, lookup_deadline).await;
     if waited_on_lookups {
         // The lookups can take as long as the bound, and openraft never steps down on lost quorum.
         progress.mark();
@@ -3746,9 +3754,16 @@ fn refuse_run_placement(
     }
 }
 
-/// Bound on one owner's group lookup, at submit and at start. Past it the groups count as
-/// unreadable: a job waits at start, and submit judges the owner on the other sources.
+/// Bound on one owner's group lookup, at submit and at start; its child is killed at the bound.
+/// Past it the groups count as unreadable: a job waits at start, and submit judges the owner on
+/// the other sources.
 pub(crate) const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Backstop on a whole pass of lookups: the bound, the time to reap a killed child, and a margin.
+/// Only a lookup that ignores its own bound reaches it.
+const OWNER_GROUP_PASS_BACKSTOP: Duration = OWNER_GROUP_LOOKUP_TIMEOUT
+    .saturating_add(crate::owner_group_lookup::REAP_GRACE)
+    .saturating_add(Duration::from_secs(1));
 
 /// Assignments earlier in the pass (prolog, dispatch) can take long, and a permission answer must
 /// not be acted on long after it was read.
@@ -3828,33 +3843,34 @@ fn cluster_job_owners(
         .collect()
 }
 
-/// Looks every owner up at once. A lookup that fails, panics or overruns `bound` is an `Err` for
-/// that owner only.
-async fn resolve_owner_groups<F>(
-    bound: Duration,
+/// Looks every owner up at once. A lookup that fails, panics or is still running at `deadline`
+/// (its task is aborted) is an `Err` for that owner only.
+async fn resolve_owner_groups<L, LFut>(
     owners: BTreeSet<String>,
-    lookup: F,
+    lookup: L,
+    deadline: Duration,
 ) -> OwnerGroups
 where
-    F: Fn(String) -> Result<Vec<String>, String> + Clone + Send + 'static,
+    L: Fn(String) -> LFut,
+    LFut: std::future::Future<Output = Result<Vec<String>, String>> + Send + 'static,
 {
     let read_at = Instant::now();
-    // An NSS lookup can block on the network; keep it off the scheduler's runtime threads.
     let started: Vec<_> = owners
         .into_iter()
         .map(|owner| {
-            let lookup = lookup.clone();
-            let name = owner.clone();
-            (name, tokio::task::spawn_blocking(move || lookup(owner)))
+            let handle = tokio::spawn(lookup(owner.clone()));
+            (owner, handle)
         })
         .collect();
-    let deadline = tokio::time::Instant::now() + bound;
+    let deadline = tokio::time::Instant::now() + deadline;
     let mut answers = Vec::with_capacity(started.len());
-    for (owner, handle) in started {
-        let answer = match tokio::time::timeout_at(deadline, handle).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(join_error)) => Err(join_error.to_string()),
-            Err(_) => Err("the group lookup did not answer in time".to_string()),
+    for (owner, mut handle) in started {
+        let answer = match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(joined) => joined.unwrap_or_else(|e| Err(e.to_string())),
+            Err(_) => {
+                handle.abort();
+                Err("the group lookup did not answer in time".to_string())
+            }
         };
         if let Err(error) = &answer {
             debug!(%owner, %error, "could not read the owner's groups");
@@ -11693,24 +11709,34 @@ pub(crate) mod tests {
             );
         }
 
+        const TEST_DEADLINE: Duration = Duration::from_secs(60);
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_lookup_that_never_completes_is_an_error_at_the_deadline() {
+            let lookup = |_user: String| std::future::pending::<Result<Vec<String>, String>>();
+
+            let groups = resolve_owner_groups(owners(&["stuck"]), lookup, Duration::ZERO).await;
+
+            assert!(groups.for_owner("stuck").is_err());
+        }
+
         fn owners(names: &[&str]) -> BTreeSet<String> {
             names.iter().map(|n| n.to_string()).collect()
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn owner_lookups_of_one_pass_run_at_the_same_time() {
-            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let barrier = Arc::new(tokio::sync::Barrier::new(3));
             let lookup = move |_user: String| {
-                barrier.wait();
-                Ok(vec!["ops".to_string()])
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    Ok(vec!["ops".to_string()])
+                }
             };
 
-            let groups = resolve_owner_groups(
-                Duration::from_secs(60),
-                owners(&["amy", "bob", "cy"]),
-                lookup,
-            )
-            .await;
+            let groups =
+                resolve_owner_groups(owners(&["amy", "bob", "cy"]), lookup, TEST_DEADLINE).await;
 
             for user in ["amy", "bob", "cy"] {
                 assert_eq!(
@@ -11767,9 +11793,9 @@ pub(crate) mod tests {
             let counted = calls.clone();
             let lookup = move |user: String| {
                 *counted.lock().unwrap().entry(user).or_default() += 1;
-                Ok(Vec::new())
+                std::future::ready(Ok(Vec::new()))
             };
-            resolve_owner_groups(Duration::from_secs(60), owners(&["amy", "bob"]), lookup).await;
+            resolve_owner_groups(owners(&["amy", "bob"]), lookup, TEST_DEADLINE).await;
             let calls = calls.lock().unwrap();
             assert_eq!(calls.len(), 2);
             assert!(calls.values().all(|&n| n == 1), "{calls:?}");
@@ -11813,31 +11839,18 @@ pub(crate) mod tests {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn no_owners_spawn_no_lookup() {
-            let lookup =
-                |_user: String| -> Result<Vec<String>, String> { panic!("no owner was asked for") };
-            let groups =
-                resolve_owner_groups(Duration::from_secs(60), BTreeSet::new(), lookup).await;
+            let lookup = |_user: String| async {
+                panic!("no owner was asked for");
+                #[allow(unreachable_code)]
+                Ok(Vec::new())
+            };
+            let groups = resolve_owner_groups(BTreeSet::new(), lookup, TEST_DEADLINE).await;
             assert!(groups.for_owner("amy").is_err());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn a_lookup_that_does_not_answer_within_the_bound_is_unreadable() {
-            let (release, stuck) = std::sync::mpsc::channel::<()>();
-            let stuck = Arc::new(std::sync::Mutex::new(stuck));
-            let lookup = move |_user: String| {
-                let _ = stuck.lock().unwrap().recv();
-                Ok(vec!["ops".to_string()])
-            };
-
-            let groups = resolve_owner_groups(Duration::ZERO, owners(&["hung"]), lookup).await;
-            drop(release);
-
-            assert!(groups.for_owner("hung").is_err());
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_panicking_lookup_fails_only_its_owner() {
-            let lookup = |user: String| {
+            let lookup = |user: String| async move {
                 if user == "bad" {
                     panic!("nss crashed");
                 }
@@ -11845,8 +11858,7 @@ pub(crate) mod tests {
             };
 
             let groups =
-                resolve_owner_groups(Duration::from_secs(60), owners(&["bad", "good"]), lookup)
-                    .await;
+                resolve_owner_groups(owners(&["bad", "good"]), lookup, TEST_DEADLINE).await;
 
             assert!(groups.for_owner("bad").is_err());
             assert_eq!(groups.for_owner("good"), Ok(vec!["ops".to_string()]));
@@ -11942,7 +11954,7 @@ pub(crate) mod tests {
             let counted = lookups.clone();
             let lookup = move |user: String| {
                 *counted.lock().unwrap().entry(user).or_default() += 1;
-                answer.clone()
+                std::future::ready(answer.clone())
             };
             let checks = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let counted_checks = checks.clone();
@@ -11955,7 +11967,7 @@ pub(crate) mod tests {
                 cm,
                 &placement,
                 lookup,
-                Duration::from_secs(60),
+                TEST_DEADLINE,
                 still_leader,
                 &ProgressMark::default(),
             )
