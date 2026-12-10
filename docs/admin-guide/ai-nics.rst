@@ -163,7 +163,7 @@ The example:
 
 * Clears nothing and lets the job start on a virtual machine or a host without
   ``nicctl``, as the device plugin does: ``nicctl`` manages the card through its
-  physical function, which a VM does not see.
+  physical function, which a virtual machine does not see.
 * Refuses the job (prolog exit 1) when ``nicctl`` fails, a NIC has no LIF in
   ``nicctl``, or a clear does not report success. It checks every NIC before
   clearing any. The node is drained, and by default a batch job is held until
