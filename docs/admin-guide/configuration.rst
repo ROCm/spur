@@ -2253,9 +2253,14 @@ WireGuard mesh networking and the agent port.
    credentials; enable it with ``RUST_LOG=info,spur_proto::codec=debug`` while
    diagnosing. The bytes never go back to the client; the client's error carries
    the message type, the decode error, the length, and the candidate offset. A
-   separate warning records the method, the peer, and whether the request was
-   ``forwarded``, so it alone tells a corrupted direct request from a corrupted
-   forwarded one (the ``audit_rpcs`` log does not carry that flag).
+   second warning, from the controller's RPC layer, records the method, the peer,
+   and whether the request was ``forwarded``, so together they tell a corrupted
+   direct request from a corrupted forwarded one (the ``audit_rpcs`` log does not
+   carry that flag). One case reads differently: when the leader cannot decode a
+   request a follower forwarded, the follower passes the leader's error back to
+   its client and also logs the RPC-layer warning, with ``forwarded=false`` and
+   no codec warning beside it; the codec warning for that request is in the
+   leader's log.
 
 ``[rlimits]``
 -------------
