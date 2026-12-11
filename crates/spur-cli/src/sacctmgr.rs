@@ -74,7 +74,8 @@ const SACCTMGR_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// entity's fields in that one page.
 const ADD_FIELDS_HELP: &str = "\
 Fields (key=value), by entity:
-  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres, qos, defaultqos
+  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres,
+            defaultqos, qos
   user      name, account, defaultaccount, adminlevel, defaultqos, qos,
             maxrunningjobs, maxsubmitjobs, grpsubmit, maxtresperjob, grptres, maxwall
   qos       name, description, priority, preemptmode, preempt, preemptexempttime,
@@ -92,7 +93,8 @@ keeping whatever was inherited.";
 /// immediately-preemptable).
 const MODIFY_FIELDS_HELP: &str = "\
 Fields (key=value), by entity:
-  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres, qos, defaultqos
+  account   name, description, organization, parent, fairshare, maxrunningjobs, grptres,
+            defaultqos, qos
   user      name, account, defaultaccount, adminlevel, defaultqos, qos,
             maxrunningjobs, maxsubmitjobs, grpsubmit, maxtresperjob, grptres, maxwall
   qos       name, description, priority, preemptmode, preempt, preemptexempttime,
@@ -284,10 +286,10 @@ const ACCOUNT_KEYS: &[&str] = &[
     "maxjobs",
     "grptres",
     "rawusage",
+    "defaultqos",
     "qos",
     "qos+",
     "qos-",
-    "defaultqos",
 ];
 
 /// Selectors `delete account` / `delete qos` accept: the entity name only.
@@ -534,11 +536,11 @@ async fn add(entity: &str, params: &[String], addr: &str) -> Result<()> {
                     .unwrap_or("root"),
                 req.fairshare_weight.unwrap_or_default()
             );
-            if let Some(q) = req.allowed_qos.as_deref().filter(|q| !q.is_empty()) {
-                println!("  QOS        = {q}");
-            }
             if let Some(q) = req.default_qos.as_deref().filter(|q| !q.is_empty()) {
                 println!("  DefQOS     = {q}");
+            }
+            if let Some(q) = req.allowed_qos.as_deref().filter(|q| !q.is_empty()) {
+                println!("  QOS        = {q}");
             }
             println!(" Account added.");
             Ok(())
@@ -853,8 +855,8 @@ fn build_add_account_request(
         fairshare_weight: Some(fairshare),
         max_running_jobs: Some(max_jobs),
         grp_tres: Some(p.get("grptres").cloned().unwrap_or_default()),
-        allowed_qos: qos_assignment(p)?,
         default_qos: p.get("defaultqos").cloned(),
+        allowed_qos: qos_assignment(p)?,
     })
 }
 
@@ -883,8 +885,8 @@ fn build_modify_account_request(
             .map(|(k, v)| parse_limit(k, v))
             .transpose()?,
         grp_tres: p.get("grptres").cloned(),
-        allowed_qos: qos_assignment(p)?,
         default_qos: p.get("defaultqos").cloned(),
+        allowed_qos: qos_assignment(p)?,
     })
 }
 
@@ -2705,10 +2707,10 @@ mod tests {
             "maxrunningjobs",
             "maxjobs",
             "grptres",
+            "defaultqos",
             "qos",
             "qos+",
             "qos-",
-            "defaultqos",
         ];
         for field in parsed_fields {
             let p = parse_params(&["name=acct".into(), format!("{field}=1")]);
@@ -3571,8 +3573,8 @@ mod tests {
             fairshare_weight: 5.0,
             max_running_jobs: 10,
             grp_tres: "node=4,cpu=256".into(),
-            allowed_qos: String::new(),
             default_qos: String::new(),
+            allowed_qos: String::new(),
         }
     }
 

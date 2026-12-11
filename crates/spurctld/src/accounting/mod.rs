@@ -409,8 +409,8 @@ pub async fn association_maps(pool: &PgPool) -> anyhow::Result<crate::associatio
         })
         .collect();
 
-    let parent_of: HashMap<String, String> = db::list_accounts(pool)
-        .await?
+    let accounts = db::list_accounts(pool).await?;
+    let parent_of: HashMap<String, String> = accounts
         .into_iter()
         .filter_map(|account| {
             account

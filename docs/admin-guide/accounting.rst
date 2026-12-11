@@ -188,7 +188,9 @@ Delete an account
 
 An account that still has sub-accounts cannot be deleted: they would lose the
 QOS list and default they inherit from it. Delete them, or move them under
-another parent, first.
+another parent, first. An account that still has users cannot be deleted
+either; the error names them. Remove each one with ``sacctmgr delete user
+name=<user> account=<account>`` first.
 
 Show accounts
 ~~~~~~~~~~~~~~
@@ -277,10 +279,10 @@ Account keys
      - QOS used when a user in this account (or a child account) does not set
        their own and does not name one on the job. The nearest account that
        sets one wins. A write that leaves this account, or a user directly in
-       it, with a default that is not on its evaluated list is rejected. As in
-       Slurm, sub-accounts are not re-checked; their jobs skip a default that
-       is off the list (see `How a job's QOS is resolved`_). Set
-       ``defaultqos=`` empty to inherit again.
+       it, with a default that is not on its evaluated list is rejected. Like
+       released Slurm (through 25.11), sub-accounts are not re-checked; their
+       jobs skip a default that is off the list (see `How a job's QOS is
+       resolved`_). Set ``defaultqos=`` empty to inherit again.
 
 .. note::
 
@@ -306,8 +308,9 @@ default only picks a QOS for a job that names none. Neither an account's nor a
 user's default permits a QOS the list leaves out, and a job skips a default
 it is not permitted to use.
 
-``sacctmgr show user`` and ``show assoc`` list the default a submit applies,
-including one inherited from an account.
+``sacctmgr show user`` and ``show assoc`` list each association's default,
+including one inherited from an account. A submit skips a listed default that
+is not in the ``QOS`` column.
 
 Managing users
 --------------
@@ -390,7 +393,9 @@ accounts the caller coordinates (see :ref:`private-data`).
 ``MaxSubmit``, ``GrpSubmit``, ``MaxWall``, ``MaxTRES``, ``GrpTRES``), so you can
 read back what ``add``/``modify user`` set. An unset limit renders as a blank
 cell. The ``QOS`` column is the evaluated allow-list: the user's own edit
-applied on top of the account chain. ``Def QOS`` is the user's own default, or
+applied on top of the account chain. A blank ``QOS`` column means no list
+applies, so any QOS is allowed, or that ``qos-=`` removed every name the
+association inherited, so none is. ``Def QOS`` is the user's own default, or
 the nearest account's when the user has none.
 
 .. code-block:: text
@@ -494,11 +499,13 @@ User keys
 
 .. note::
 
-   As in Slurm, an ``add`` or ``modify`` that leaves an association with a
-   default it cannot use is rejected with "these associations would not have
-   access to their default QOS". The check uses the evaluated list and the
-   inherited default, so ``modify user ... set qos=b`` fails when the account's
-   default ``a`` is not in it. Set ``defaultqos=b`` in the same command.
+   An ``add`` or ``modify`` that leaves an association with a default it
+   cannot use is rejected with "these associations would not have access to
+   their default QOS". Slurm runs this check on ``add user`` and ``modify``;
+   Spur also runs it on ``add account``. The check uses the evaluated list and
+   the inherited default, so ``modify user ... set qos=b`` fails when the
+   account's default ``a`` is not in it. Set ``defaultqos=b`` in the same
+   command.
    ``defaultqos`` alone, with no list anywhere above, is valid. It is the QOS a
    job gets when it names none, and it does not limit which QOS the user may
    name. To limit the user to it, also set ``qos=`` to that name.
@@ -542,10 +549,19 @@ Delete a QOS
    sacctmgr delete qos name=highprio
 
 As in Slurm, deleting a QOS also removes it from every account and user
-``qos`` list and clears every ``defaultqos`` that names it. A list set with
-``qos=`` whose only name was the deleted QOS inherits again. When nothing
-above that account or user sets a list, inheriting would allow every QOS, so
-the delete is refused and names them; give them another ``qos=`` list first.
+``qos`` list. A list set with ``qos=`` whose only name was the deleted QOS
+inherits again. When nothing above that account or user sets a list,
+inheriting would allow every QOS, so the delete is refused and names them;
+give them another ``qos=`` list first.
+
+Spur also clears every ``defaultqos`` that names the deleted QOS, so an
+account or user whose default it was falls back to the nearest account default
+above it. Slurm instead leaves such an association with no usable default.
+
+A list in a database upgraded from an older release may still name a deleted
+QOS (see :doc:`/deployment/upgrading`). Such a name grants nothing.
+``qos-=<name>`` removes it even though the QOS no longer exists, or replace the
+whole list with ``qos=``.
 
 Show QOS
 ~~~~~~~~
@@ -1567,11 +1583,12 @@ At submit, Spur resolves the job's QOS in this order, matching Slurm:
    what the job gets when it names none. A default does not add a name that
    the list left out. Otherwise the job is rejected with ``QOS 'X' does not
    exist`` or ``QOS 'X' is not permitted for user '…' under account '…'``.
-2. Otherwise the **default QOS**: the user's own, or the nearest account's
-   when the user has none. It is used only when it still exists and is
-   permitted by the rule above. A default that is not permitted, or names a
-   deleted QOS, is ignored with a warning, as Slurm ignores a default that is
-   not in the association's list.
+2. Otherwise the **default QOS**: the user's own, else the nearest account's,
+   when it exists and is permitted by the rule above. As in Slurm, a default
+   that is not usable is ignored, and the job moves on to the next step, not
+   to an account's default. Deleting a QOS clears the defaults that name it
+   (see `Delete a QOS`_), so a user whose own default was deleted gets the
+   nearest account's from then on.
 3. Otherwise, when the association's evaluated list has exactly one QOS, that
    QOS.
 4. Otherwise the cluster fallback **``accounting.default_qos``**, when it is

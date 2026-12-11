@@ -14,6 +14,7 @@ use spur_core::accounting::AccountLimits;
 
 #[derive(Default)]
 pub(crate) struct Snapshot {
+    /// Per association: the user's own default, or the account chain's.
     pub(crate) default_qos: HashMap<(String, String), String>,
     pub(crate) default_account: HashMap<String, String>,
     pub(crate) memberships: HashSet<(String, String)>,
@@ -206,11 +207,11 @@ impl AssociationCache {
         }
     }
 
-    /// The effective account (given, or the user's default), that
-    /// association's default QOS, and its allow-list. `None` for the list
-    /// means none applies (any QOS is allowed); `Some` of an empty set allows
-    /// no QOS. Resolved under a single read lock so a concurrent refresh can't
-    /// yield a torn combination.
+    /// The effective account (given, or the user's default), its default QOS
+    /// (the user's own, else the account chain's) and allow-list (`None` when
+    /// no list applies, so any QOS is allowed; an empty set allows none), read
+    /// under one lock so a concurrent refresh can't yield a torn old/new
+    /// combination.
     pub fn resolve(
         &self,
         user: &str,

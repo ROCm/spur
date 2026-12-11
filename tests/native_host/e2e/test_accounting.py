@@ -1386,31 +1386,30 @@ class TestSacctmgrQosAuthorization:
             assert job_id is not None, f"{qos} must be usable once the list is cleared"
             wait_job(c, job_id, timeout=30)
 
-    def test_stale_association_default_does_not_block_unrelated_explicit_qos(self, accounting_cluster):
-        # An association's pinned default can go stale (its QOS deleted
-        # cluster-wide) without disturbing authorization for an unrelated,
-        # still-valid explicit --qos.
+    def test_deleting_a_users_default_qos_falls_back_to_the_account_default(self, accounting_cluster):
+        # Spur clears the defaults naming a deleted QOS, so the user's own
+        # default gives way to the account's, both when shown and at submit.
         c = accounting_cluster
         user = c.nodes[0].user
 
         c.sacctmgr(["add", "qos", "name=stalegoal"])
         c.sacctmgr(["add", "qos", "name=stalesurvivor"])
-        c.sacctmgr(["add", "account", "name=staleacct"])
+        c.sacctmgr(["add", "account", "name=staleacct", "defaultqos=stalesurvivor"])
         c.sacctmgr(["add", "user", f"name={user}", "account=staleacct", "defaultqos=stalegoal"])
         c.sacctmgr(["delete", "qos", "name=stalegoal"])
 
-        # Like Slurm, deleting a QOS also clears the defaults that named it.
         shown = c.sacctmgr(["show", "user", f"user={user}"])
         row = next(ln for ln in shown.splitlines() if "staleacct" in ln)
         assert "stalegoal" not in row, f"deleted QOS must leave the default:\n{shown}"
+        assert "stalesurvivor" in row, f"the account default must apply:\n{shown}"
         time.sleep(15)
 
         script = c.write_file("qos-stale-default.sh", "#!/bin/bash\ntrue\n")
-        job_id = parse_job_id(
-            c.sbatch(["-J", "qos-stale", "-N", "1", "-A", "staleacct", "--qos=stalesurvivor", script])
-        )
-        assert job_id is not None, "explicit --qos must succeed despite a stale pinned default"
+        job_id = parse_job_id(c.sbatch(["-J", "qos-stale", "-N", "1", "-A", "staleacct", script]))
+        assert job_id is not None, "a job with no --qos must still be accepted"
         wait_job(c, job_id, timeout=30)
+        show = c.scontrol("show", "job", str(job_id))
+        assert "QOS=stalesurvivor" in show, f"expected the account default: {show!r}"
 
     def test_no_qos_job_under_a_list_gets_its_only_qos_or_is_rejected(self, accounting_cluster):
         # A restricted association omitting --qos must never receive a

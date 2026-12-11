@@ -54,14 +54,24 @@ older controller applies an account's list and default only to users directly
 in it, and rejects a ``qos+=`` or ``qos-=`` value as an unknown QOS name.
 
 ``sacctmgr show user`` (``UserInfo.allowed_qos`` and ``UserInfo.default_qos``)
-now returns the evaluated list and the inherited default, not only what was
-set on the user. A script that reads these and writes them back pins the
-inherited values on the user.
+now includes what the user inherits from every account above them, not only
+from their direct account, and shows an inherited default even when it is off
+the list. ``sacctmgr show account`` and the account rows of
+``sacctmgr show assoc`` (``AccountInfo.allowed_qos`` and
+``AccountInfo.default_qos``) now show the evaluated list and the inherited
+default instead of what was set on the account. An add/remove edit shows as
+the names it leaves: an account holding ``-burst`` under no list shows every
+other QOS. A script that reads these and writes them back pins the inherited
+values on the user or account.
 
 A QOS name starting with ``+`` or ``-`` can no longer be created or modified,
 since those mark an add or remove. Rename any such QOS before upgrading. A
 stored list that mixes one with plain names reads as exactly the names listed,
-and ``qos+=``/``qos-=`` on it is refused until it is replaced with ``qos=``.
+and ``qos+=``/``qos-=`` on it is refused until it is replaced with ``qos=``. A
+stored list made only of such names now reads as an edit: ``-old`` alone,
+which allowed only the QOS named ``-old``, removes ``old`` from the inherited
+list instead, and with no list above it allows every other QOS. Replace such
+lists with ``qos=`` before upgrading.
 
 **Rollback.** An older controller reads the same columns but does not walk the
 tree. A user who has no ``qos=`` of their own falls back only to their direct
@@ -89,19 +99,25 @@ Default QOS admission changes
 - **A default QOS alone no longer limits the user.** Before, an association
   with ``defaultqos=`` and no ``qos=`` list anywhere above it could only use
   that one QOS. Now it may name any QOS, and the default only applies to a job
-  that names none. Rows that show a ``Def QOS`` and an empty ``QOS`` column
-  are affected. To keep the old limit, set ``qos=`` to the default on each one
-  before upgrading, for example
+  that names none. Rows with an empty ``QOS`` column and a ``Def QOS`` set on
+  the user itself are affected. A ``Def QOS`` that comes from the account
+  (compare with ``sacctmgr show account format=Account,DefQOS``) never limited
+  the user, so leave those rows alone. To keep the old limit, set ``qos=`` to
+  the default on each affected one before upgrading, for example
   ``sacctmgr modify user name=alice account=physics set qos=normal``.
 - **A default QOS that is not on the allow-list is now skipped.** Before, a
   job that named no QOS ran under the association's default even when the
-  default was missing from the ``qos=`` list. Now, as in Slurm, the default is
-  ignored. The job gets the only QOS on the list, or the cluster
-  ``default_qos`` when the list includes it. Otherwise it is refused with
+  default was missing from the ``qos=`` list, and a job could name that
+  default with ``--qos``. Now, as in Slurm, the default is ignored, and naming
+  it is refused as not permitted. A job that names no QOS gets the only QOS
+  on the list, or the cluster ``default_qos`` when the list includes it.
+  Otherwise it is refused with
   ``no permitted QOS resolves``. Rows whose ``Def QOS`` is not in their ``QOS``
   column are affected. Add the default to the list, or change the default.
-  As in Slurm, a write that leaves the account it changes, or a user directly
-  in it, with such a default is refused; sub-accounts are not re-checked.
+  A write that leaves the account it changes, or a user directly in it, with
+  such a default is refused (Slurm checks ``add user`` and ``modify``, Spur
+  also ``add account``). Like released Slurm (through 25.11), sub-accounts are
+  not re-checked.
 - **A job under a QOS list never runs with no QOS.** Before, a job that named
   no QOS under an association with a ``qos=`` list but no usable default ran
   with no QOS. Now it is refused unless the list has exactly one QOS. Give
@@ -111,16 +127,26 @@ Default QOS admission changes
   nothing above it sets a list, that would allow every QOS, so the delete is
   refused until the list is replaced. The same holds for ``qos-=`` of a
   list's last name.
+- **Defaults naming a deleted QOS are cleared at startup.** Before, deleting
+  a QOS left the account and user defaults that named it, and a job that named
+  no QOS skipped such a user default for the account's. Each controller now
+  clears these defaults when it starts, so the user falls back to the nearest
+  account default, as such a job did before. Lists are not cleaned up, since
+  removing a name could empty a ``qos=`` list and open it to every QOS. A list
+  may still name a deleted QOS, which grants nothing. Remove the name with
+  ``qos-=<name>``, which accepts a name the list holds even though the QOS no
+  longer exists, or replace the list with ``qos=``.
 - **Account parents are checked.** ``parent=`` must name an existing account
   (or ``root``, the top of the tree) and cannot be one of the account's own
   sub-accounts. An account with sub-accounts can no longer be deleted; delete
   or move them first. Before, a misspelled or deleted parent silently made its
   children top-level accounts, which with inherited lists would drop their
-  QOS limits.
+  QOS limits. Deleting an account that still has users, which failed with a
+  database error, is now refused with a message naming them.
 
 **Rollback.** An older controller restores the old submit rules. Associations
 you gave an explicit ``qos=`` list keep it. Lists and defaults trimmed by a
-QOS deletion stay trimmed.
+QOS deletion, and defaults cleared at startup, stay trimmed.
 
 Kubernetes cluster jobs
 -----------------------

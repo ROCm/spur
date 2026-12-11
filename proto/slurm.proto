@@ -2258,7 +2258,9 @@ message AddUserRequest {
   optional string admin_level = 3;
   optional bool is_default = 4;
   // Default QOS for this user's association with `account`. Unset preserves
-  // the stored default; explicit empty clears it.
+  // the stored default; empty clears it, so the user falls back to the
+  // nearest account default. A QOS that does not exist, or a write that
+  // leaves the user's default off their evaluated list, is rejected.
   optional string default_qos = 5;
   // Association-level resource limits for `user` within `account`. See the
   // message-level comment for the unset/INFINITE/literal sentinel semantics.

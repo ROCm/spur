@@ -54,16 +54,27 @@ impl QosWrite {
         matches!(self, Self::Delta { .. })
     }
 
-    pub(crate) fn names(&self) -> Vec<&str> {
+    /// Names that must exist. A removal of a name the `stored` edit still
+    /// lists is exempt, so an entry left by a deleted QOS can be cleaned up;
+    /// any other unknown name is a typo.
+    pub(crate) fn names_to_check(&self, stored: Option<&str>) -> Vec<&str> {
         match self {
             Self::Clear => Vec::new(),
             Self::Exact(names) => names.iter().map(String::as_str).collect(),
             Self::Delta { add, remove } => add
                 .iter()
-                .chain(remove.iter())
+                .chain(remove.iter().filter(|name| !lists(stored, name)))
                 .map(String::as_str)
                 .collect(),
         }
+    }
+}
+
+fn lists(raw: Option<&str>, name: &str) -> bool {
+    match parse_level(raw) {
+        QosLevel::Inherit => false,
+        QosLevel::Exact(names) => names.iter().any(|listed| listed == name),
+        QosLevel::Adjust { add, remove } => add.iter().chain(&remove).any(|listed| listed == name),
     }
 }
 
@@ -153,7 +164,7 @@ pub(crate) fn parse_write(field: Option<&str>) -> Result<Option<QosWrite>, Strin
 
 /// The column value to store. `None` is SQL NULL, which means inherit. A
 /// delta on a stored value that does not parse is refused: re-encoding it
-/// could turn a legacy `-name` into a removal.
+/// could turn a legacy `-name` listed beside plain names into a removal.
 pub(crate) fn apply_write(
     current: Option<&str>,
     write: &QosWrite,
@@ -178,7 +189,7 @@ pub(crate) fn apply_write(
 /// The stored edit with `name` dropped, which Slurm does to every
 /// association when a QOS is deleted. An exact list left empty inherits.
 /// A value that does not parse is kept as is: re-encoding it could turn a
-/// legacy `-name` into a removal.
+/// legacy `-name` listed beside plain names into a removal.
 pub(crate) fn strip_name(raw: Option<&str>, name: &str) -> Option<String> {
     let Ok(level) = try_parse_level(raw) else {
         return raw.map(str::to_owned);
@@ -577,6 +588,19 @@ mod tests {
         assert!(science.qos.limited);
         assert!(science.qos.names.is_empty());
         assert_eq!(science.qos.restriction(), Some(String::new()));
+    }
+
+    #[test]
+    fn only_a_removal_the_stored_edit_lists_skips_the_existence_check() {
+        let write = parse_write(Some("+burst,-gone,-typo"))
+            .unwrap()
+            .expect("a write");
+        assert_eq!(write.names_to_check(Some("normal,gone")), ["burst", "typo"]);
+        assert_eq!(write.names_to_check(None), ["burst", "gone", "typo"]);
+        let exact = parse_write(Some("normal,gone")).unwrap().expect("a write");
+        assert_eq!(exact.names_to_check(Some("gone")), ["normal", "gone"]);
+        let typo = parse_write(Some("-typo")).unwrap().expect("a write");
+        assert_eq!(typo.names_to_check(Some("a,a")), ["typo"]);
     }
 
     #[test]

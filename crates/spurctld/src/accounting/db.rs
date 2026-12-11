@@ -23,6 +23,8 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
         .bind(SCHEMA_LOCK_OBJ)
         .execute(&mut *tx)
         .await?;
+    // `SCHEMA` clears defaults naming a deleted QOS, racing live grant writes.
+    lock_qos_grants(&mut tx).await?;
     sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
     sqlx::raw_sql(super::preemption::SCHEMA)
         .execute(&mut *tx)
@@ -197,6 +199,13 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS grp_tres TEXT;
 -- default_qos NULL likewise inherits the nearest parent's default.
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS allowed_qos TEXT;
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS default_qos TEXT;
+-- Older controllers deleted a QOS without clearing the defaults naming it.
+-- Clear them as `delete qos` now does, so the nearest account default applies.
+-- Idempotent: a no-op once clean.
+UPDATE accounts SET default_qos = NULL
+WHERE default_qos IS NOT NULL AND default_qos NOT IN (SELECT name FROM qos);
+UPDATE associations SET default_qos = NULL
+WHERE default_qos IS NOT NULL AND default_qos NOT IN (SELECT name FROM qos);
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS preempt TEXT NOT NULL DEFAULT '';
 ALTER TABLE qos ALTER COLUMN preempt_mode SET DEFAULT '';
 ALTER TABLE qos ADD COLUMN IF NOT EXISTS preempt_exempt_time INTEGER;
@@ -1804,8 +1813,8 @@ pub struct AccountUpdate<'a> {
     pub fairshare: Option<i32>,
     pub max_running_jobs: Option<Option<i32>>,
     pub grp_tres: Option<Option<&'a str>>,
-    pub allowed_qos: Option<Option<&'a str>>,
     pub default_qos: Option<Option<&'a str>>,
+    pub allowed_qos: Option<Option<&'a str>>,
 }
 
 /// Create or update an account, writing only the fields set in `u`. `modify`
@@ -1836,11 +1845,11 @@ pub async fn upsert_account<'a>(
     if let Some(v) = u.grp_tres {
         updates.push(("grp_tres", SqlVal::NullText(v)));
     }
-    if let Some(v) = u.allowed_qos {
-        updates.push(("allowed_qos", SqlVal::NullText(v)));
-    }
     if let Some(v) = u.default_qos {
         updates.push(("default_qos", SqlVal::NullText(v)));
+    }
+    if let Some(v) = u.allowed_qos {
+        updates.push(("allowed_qos", SqlVal::NullText(v)));
     }
     upsert_row(conn, UpsertTable::Accounts, &keys, &updates).await
 }
@@ -1849,6 +1858,16 @@ pub async fn upsert_account<'a>(
 pub async fn child_accounts(conn: &mut PgConnection, name: &str) -> anyhow::Result<Vec<String>> {
     Ok(
         sqlx::query_scalar("SELECT name FROM accounts WHERE parent_account = $1 ORDER BY name")
+            .bind(name)
+            .fetch_all(&mut *conn)
+            .await?,
+    )
+}
+
+/// Users with an association in `name`.
+pub async fn account_users(conn: &mut PgConnection, name: &str) -> anyhow::Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT DISTINCT name FROM users WHERE account = $1 ORDER BY name")
             .bind(name)
             .fetch_all(&mut *conn)
             .await?,
@@ -1949,8 +1968,12 @@ pub async fn list_accounts<'e>(
     exec: impl sqlx::PgExecutor<'e>,
 ) -> anyhow::Result<Vec<AccountRecord>> {
     let rows = sqlx::query(
-        "SELECT name, description, organization, parent_account, fairshare_weight, max_running_jobs, grp_tres, allowed_qos, default_qos FROM accounts ORDER BY name"
-    ).fetch_all(exec).await?;
+        "SELECT name, description, organization, parent_account, fairshare_weight, \
+         max_running_jobs, grp_tres, default_qos, allowed_qos \
+         FROM accounts ORDER BY name",
+    )
+    .fetch_all(exec)
+    .await?;
 
     Ok(rows
         .iter()
@@ -1962,8 +1985,8 @@ pub async fn list_accounts<'e>(
             fairshare_weight: r.get("fairshare_weight"),
             max_running_jobs: r.get("max_running_jobs"),
             grp_tres: r.get("grp_tres"),
-            allowed_qos: r.get("allowed_qos"),
             default_qos: r.get("default_qos"),
+            allowed_qos: r.get("allowed_qos"),
         })
         .collect())
 }
@@ -1978,11 +2001,11 @@ pub struct AccountRecord {
     pub max_running_jobs: Option<i32>,
     /// Account resource allocation as a TRES string; None = unlimited.
     pub grp_tres: Option<String>,
+    /// This account's own default QOS. None means inherit the parent's.
+    pub default_qos: Option<String>,
     /// Raw QOS edit for the account. None means inherit. A plain list
     /// replaces the parent; `+name`/`-name` adds or removes.
     pub allowed_qos: Option<String>,
-    /// This account's own default QOS. None means inherit the parent's.
-    pub default_qos: Option<String>,
 }
 
 /// Update the partition-less association's columns, inserting the row if none
@@ -2047,17 +2070,6 @@ pub struct UserUpdate<'a> {
     pub max_wall_min: Option<Option<i32>>,
 }
 
-/// Per-user advisory lock serializing writes to one user's rows. It is
-/// transaction-scoped, so it needs the caller's transaction to hold it, and
-/// Postgres lets one transaction take it again without blocking itself.
-async fn lock_user(conn: &mut PgConnection, user: &str) -> anyhow::Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
-        .bind(user)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
-}
-
 /// Add or modify a user-account association, writing only the fields set in `u`
 /// (partial patch). `is_default`: `Some(true)` makes this the default (demoting the
 /// user's others), `Some(false)` clears it, `None` preserves it but still defaults a
@@ -2068,10 +2080,14 @@ pub async fn add_user<'a>(
     account: &'a str,
     u: UserUpdate<'a>,
 ) -> anyhow::Result<Upserted> {
-    // Concurrent modifies of two different accounts for the same user must
-    // serialize, otherwise both could win the demote race below and end up
-    // default.
-    lock_user(conn, user).await?;
+    // Per-user advisory lock so concurrent modifies of two different accounts
+    // for the same user serialize — otherwise both could win the demote race
+    // below and end up default. Cheap: add_user is admin-path. The lock is
+    // transaction-scoped, so it needs the caller's transaction to hold it.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)")
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
 
     // Clear the default on the user's other rows *before* the upsert sets it
     // here, so the `one_default_account_per_user` unique index never sees two
@@ -2299,6 +2315,7 @@ pub struct UserRecord {
     pub account: String,
     pub admin_level: String,
     pub default_account: Option<String>,
+    /// The user's own default, or the account chain's when they set none.
     pub default_qos: Option<String>,
     /// Evaluated allow-list: the user's edit on top of the account chain.
     /// `None` means no list is set anywhere above them, so any QOS is allowed.
@@ -2473,9 +2490,10 @@ pub struct EmptiedList {
     pub user: Option<String>,
 }
 
-/// Drop a deleted QOS from every account and user list and default, as Slurm
-/// does. Otherwise a QOS created later under the same name would silently
-/// regain every grant the old one had. Run under [`lock_qos_grants`].
+/// Drop a deleted QOS from every account and user list, as Slurm does, and
+/// clear the defaults naming it so the nearest account default applies.
+/// Otherwise a QOS created later under the same name would silently regain
+/// every grant the old one had. Run under [`lock_qos_grants`].
 pub async fn strip_qos_references(
     conn: &mut PgConnection,
     name: &str,
@@ -5019,6 +5037,103 @@ mod job_history_tests {
 
     #[tokio::test]
     #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn migrate_clears_defaults_naming_a_deleted_qos() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let pid = std::process::id();
+        let live = format!("spur_staledef_live_{pid}");
+        let gone = format!("spur_staledef_gone_{pid}");
+        let kept = format!("spur_staledef_kept_{pid}");
+        let stale = format!("spur_staledef_stale_{pid}");
+        let user = format!("spur_staledef_user_{pid}");
+        let cleanup = || async {
+            sqlx::query("DELETE FROM associations WHERE user_name = $1")
+                .bind(&user)
+                .execute(&pool)
+                .await?;
+            sqlx::query("DELETE FROM users WHERE name = $1")
+                .bind(&user)
+                .execute(&pool)
+                .await?;
+            sqlx::query("DELETE FROM accounts WHERE name = ANY($1)")
+                .bind([&kept, &stale])
+                .execute(&pool)
+                .await?;
+            sqlx::query("DELETE FROM qos WHERE name = $1")
+                .bind(&live)
+                .execute(&pool)
+                .await?;
+            anyhow::Ok(())
+        };
+        cleanup().await?;
+
+        // What an older controller left behind: defaults naming a QOS that
+        // `delete qos` removed without touching them.
+        upsert_qos(
+            &mut *pool.acquire().await?,
+            &live,
+            QosUpdate {
+                priority: Some(0),
+                ..Default::default()
+            },
+        )
+        .await?;
+        for (account, default_qos) in [(&kept, &live), (&stale, &gone)] {
+            upsert_account(
+                &mut *pool.acquire().await?,
+                account,
+                AccountUpdate {
+                    description: Some("d"),
+                    default_qos: Some(Some(default_qos.as_str())),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        add_user(
+            &mut *pool.acquire().await?,
+            &user,
+            &kept,
+            UserUpdate {
+                admin_level: Some("none"),
+                is_default: Some(true),
+                default_qos: Some(Some(gone.as_str())),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        for run in 1..=2 {
+            migrate(&pool).await?;
+            let accounts: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT name, default_qos FROM accounts WHERE name = ANY($1) ORDER BY name",
+            )
+            .bind([&kept, &stale])
+            .fetch_all(&pool)
+            .await?;
+            assert_eq!(
+                accounts,
+                vec![(kept.clone(), Some(live.clone())), (stale.clone(), None)],
+                "run {run}: only the default naming a missing QOS is cleared"
+            );
+            let own: Option<String> =
+                sqlx::query_scalar("SELECT default_qos FROM associations WHERE user_name = $1")
+                    .bind(&user)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(own, None, "run {run}: the user's stale default is cleared");
+            let users = list_users(&pool, Some(&kept), Some(&user)).await?;
+            assert_eq!(
+                users[0].default_qos.as_deref(),
+                Some(live.as_str()),
+                "run {run}: the user falls back to the account default"
+            );
+        }
+
+        cleanup().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
     async fn migrate_resets_legacy_off_qos_but_not_a_later_explicit_off() -> anyhow::Result<()> {
         let pool = test_pool().await?;
         let name = format!("spur_qos_off_migration_{}", std::process::id());
@@ -5471,6 +5586,8 @@ mod job_history_tests {
             anyhow::Ok(())
         };
         cleanup().await?;
+        // The startup migration clears defaults naming a missing QOS.
+        upsert_qos(&mut *pool.acquire().await?, "normal", QosUpdate::default()).await?;
 
         upsert_account(
             &mut *pool.acquire().await?,
@@ -6330,6 +6447,13 @@ mod txn_tests {
             .bind(&account)
             .execute(&pool)
             .await?;
+        // The startup migration clears defaults naming a missing QOS.
+        upsert_qos(
+            &mut *pool.acquire().await?,
+            "highprio",
+            QosUpdate::default(),
+        )
+        .await?;
 
         upsert_account(
             &mut *pool.acquire().await?,

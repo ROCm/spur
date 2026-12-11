@@ -181,11 +181,11 @@ struct StagedQos {
     emptied: bool,
 }
 
-/// Take the QOS grants lock, check every name the write mentions (including
-/// one being removed: an unknown name is a typo), and apply the edit. Names
-/// are checked against the live DB, not `QosCache`, so a QOS created just now
-/// is accepted, and under the lock, so a concurrent `delete qos` cannot slip
-/// in before the write commits.
+/// Take the QOS grants lock, check the names the write mentions exist
+/// (`QosWrite::names_to_check`), and apply the edit. Names are checked against
+/// the live DB, not `QosCache`, so a QOS created just now is accepted, and
+/// under the lock, so a concurrent `delete qos` cannot slip in before the
+/// write commits.
 async fn stage_qos_write(
     conn: &mut sqlx::PgConnection,
     grantee: Grantee<'_>,
@@ -193,7 +193,17 @@ async fn stage_qos_write(
     default_qos: Option<&str>,
 ) -> Result<StagedQos, Status> {
     db::lock_qos_grants(conn).await.map_err(internal)?;
-    let mut names = write.map(qos_level::QosWrite::names).unwrap_or_default();
+    let current = match write {
+        Some(write) if write.needs_current() => match grantee {
+            Grantee::Account(account) => db::account_allowed_qos(conn, account).await,
+            Grantee::User { user, account } => db::user_allowed_qos(conn, user, account).await,
+        }
+        .map_err(internal)?,
+        _ => None,
+    };
+    let mut names = write
+        .map(|write| write.names_to_check(current.as_deref()))
+        .unwrap_or_default();
     names.extend(default_qos.filter(|name| !name.is_empty()));
     let missing = db::missing_qos(&mut *conn, &names)
         .await
@@ -204,19 +214,9 @@ async fn stage_qos_write(
     let Some(write) = write else {
         return Ok(StagedQos::default());
     };
-    let current = if write.needs_current() {
-        match grantee {
-            Grantee::Account(account) => db::account_allowed_qos(conn, account).await,
-            Grantee::User { user, account } => db::user_allowed_qos(conn, user, account).await,
-        }
-        .map_err(internal)?
-    } else {
-        None
-    };
     let stored =
         qos_level::apply_write(current.as_deref(), write).map_err(Status::invalid_argument)?;
-    let emptied = write.needs_current()
-        && qos_level::emptied_exact_list(current.as_deref(), stored.as_deref());
+    let emptied = qos_level::emptied_exact_list(current.as_deref(), stored.as_deref());
     Ok(StagedQos {
         stored: Some(stored),
         emptied,
@@ -273,7 +273,7 @@ impl QosTree {
 
     /// Refuse a write that leaves `account` and its users, or just `user`
     /// under it, unable to use their own default QOS, as Slurm does. Like
-    /// Slurm, sub-accounts are not checked.
+    /// released Slurm (through 25.11), sub-accounts are not checked.
     async fn refuse_denied_defaults(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -1024,8 +1024,8 @@ impl SlurmAccounting for AccountingService {
             fairshare: req.fairshare_weight.map(fairshare_to_i32).transpose()?,
             max_running_jobs: nullable_limit(req.max_running_jobs, "max_running_jobs")?,
             grp_tres: nullable_str(&req.grp_tres),
-            allowed_qos: staged.stored.as_ref().map(Option::as_deref),
             default_qos: nullable_str(&req.default_qos),
+            allowed_qos: staged.stored.as_ref().map(Option::as_deref),
         };
         let result = db::upsert_account(&mut tx, &req.name, update)
             .await
@@ -1040,8 +1040,8 @@ impl SlurmAccounting for AccountingService {
             ("fairshare_weight", req.fairshare_weight.map(Into::into)),
             ("max_running_jobs", req.max_running_jobs.map(Into::into)),
             ("grp_tres", req.grp_tres.map(Into::into)),
-            ("allowed_qos", req.allowed_qos.map(Into::into)),
             ("default_qos", req.default_qos.map(Into::into)),
+            ("allowed_qos", req.allowed_qos.map(Into::into)),
         ]);
         write_txn_in_band(
             &mut tx,
@@ -1078,6 +1078,18 @@ impl SlurmAccounting for AccountingService {
                  another parent first",
                 req.name,
                 children.join(", ")
+            )));
+        }
+        let users = db::account_users(&mut tx, &req.name)
+            .await
+            .map_err(internal)?;
+        if !users.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "account '{}' still has users: {}. Remove them with \
+                 'sacctmgr delete user name=<user> account={}' first",
+                req.name,
+                users.join(", "),
+                req.name
             )));
         }
         db::delete_account(&mut tx, &req.name)
@@ -1164,11 +1176,11 @@ impl SlurmAccounting for AccountingService {
                     fairshare_weight: r.fairshare_weight as f64,
                     max_running_jobs: limit_to_wire(r.max_running_jobs),
                     grp_tres: r.grp_tres.unwrap_or_default(),
-                    allowed_qos: effect
-                        .map(|effect| effect.qos.display())
-                        .unwrap_or_default(),
                     default_qos: effect
                         .and_then(|effect| effect.default_qos.clone())
+                        .unwrap_or_default(),
+                    allowed_qos: effect
+                        .map(|effect| effect.qos.display())
                         .unwrap_or_default(),
                 }
             })
@@ -3287,8 +3299,20 @@ mod tests {
         let top = format!("spur_grants_top_{pid}");
         let mid = format!("spur_grants_mid_{pid}");
         let leaf = format!("spur_grants_leaf_{pid}");
+        let open = format!("spur_grants_open_{pid}");
+        let user = format!("spur_grants_user_{pid}");
         let cleanup = || async {
-            for account in [&leaf, &mid, &top] {
+            for query in [
+                "DELETE FROM associations WHERE user_name = $1",
+                "DELETE FROM users WHERE name = $1",
+            ] {
+                sqlx::query(query)
+                    .bind(&user)
+                    .execute(&pool)
+                    .await
+                    .expect("delete user");
+            }
+            for account in [&leaf, &mid, &top, &open] {
                 sqlx::query("DELETE FROM accounts WHERE name = $1")
                     .bind(account)
                     .execute(&pool)
@@ -3356,6 +3380,20 @@ mod tests {
             .create_account(account(&top, None, Some(&qos_a)))
             .await
             .expect("narrow top");
+        let denied = service
+            .create_account(Request::new(CreateAccountRequest {
+                name: top.clone(),
+                default_qos: Some(qos_b.clone()),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a default off the account's own list must be refused");
+        assert_eq!(denied.code(), tonic::Code::InvalidArgument, "{denied:?}");
+        assert!(
+            denied.message().contains("would not have access"),
+            "{denied:?}"
+        );
+
         let opening = service
             .create_account(account(&top, None, Some(&format!("-{qos_a}"))))
             .await
@@ -3381,6 +3419,138 @@ mod tests {
             vec![qos_a.clone()],
             "a refused write rolls back"
         );
+
+        service
+            .create_account(account(&open, None, None))
+            .await
+            .expect("create an account with no list");
+        service
+            .add_user(Request::new(AddUserRequest {
+                user: user.clone(),
+                account: open.clone(),
+                allowed_qos: Some(qos_b.clone()),
+                ..Default::default()
+            }))
+            .await
+            .expect("add a user with a qos= list");
+        let opening_user = service
+            .delete_qos(Request::new(DeleteQosRequest {
+                name: qos_b.clone(),
+            }))
+            .await
+            .expect_err("deleting the only QOS of a user's list with none above would open it");
+        assert_eq!(
+            opening_user.code(),
+            tonic::Code::FailedPrecondition,
+            "{opening_user:?}"
+        );
+        assert!(
+            opening_user
+                .message()
+                .contains(&format!("A={open} U={user}")),
+            "{opening_user:?}"
+        );
+
+        service
+            .create_account(Request::new(CreateAccountRequest {
+                name: leaf.clone(),
+                default_qos: Some(qos_b.clone()),
+                ..Default::default()
+            }))
+            .await
+            .expect("a default with no list above is usable");
+        let moving = service
+            .create_account(account(&leaf, Some(&top), None))
+            .await
+            .expect_err("moving under a parent whose list excludes the default must be refused");
+        assert_eq!(moving.code(), tonic::Code::InvalidArgument, "{moving:?}");
+        assert!(
+            moving
+                .message()
+                .contains(&format!("DefQOS={qos_b} A={leaf}")),
+            "{moving:?}"
+        );
+        let leaf_parent = db::list_accounts(&pool)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|record| record.name == leaf)
+            .and_then(|record| record.parent);
+        assert_eq!(leaf_parent, None, "a refused move rolls back");
+
+        cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn delete_account_refuses_while_users_remain() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("DB connect");
+        db::migrate(&pool).await.expect("migrate");
+        let service = AccountingService::unavailable("test");
+        service.install_pool(pool.clone());
+
+        let pid = std::process::id();
+        let account = format!("spur_delacct_{pid}");
+        let user = format!("spur_delacct_user_{pid}");
+        let cleanup = || async {
+            for query in [
+                "DELETE FROM associations WHERE account = $1",
+                "DELETE FROM users WHERE account = $1",
+                "DELETE FROM accounts WHERE name = $1",
+            ] {
+                sqlx::query(query)
+                    .bind(&account)
+                    .execute(&pool)
+                    .await
+                    .expect("cleanup");
+            }
+        };
+        cleanup().await;
+
+        service
+            .create_account(Request::new(CreateAccountRequest {
+                name: account.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect("create account");
+        service
+            .add_user(Request::new(AddUserRequest {
+                user: user.clone(),
+                account: account.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect("add user");
+
+        let delete = || {
+            service.delete_account(Request::new(DeleteAccountRequest {
+                name: account.clone(),
+            }))
+        };
+        let refused = delete()
+            .await
+            .expect_err("deleting an account that still has users must be refused");
+        assert_eq!(
+            refused.code(),
+            tonic::Code::FailedPrecondition,
+            "{refused:?}"
+        );
+        assert!(refused.message().contains(&user), "{refused:?}");
+
+        service
+            .remove_user(Request::new(RemoveUserRequest {
+                user: user.clone(),
+                account: account.clone(),
+            }))
+            .await
+            .expect("remove user");
+        delete().await.expect("an account without users is deleted");
 
         cleanup().await;
     }

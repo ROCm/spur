@@ -14869,11 +14869,12 @@ const QOS_ACCOUNTING_HINT: &str =
     " (hint: accounting may not be enabled on this controller -- check controller logs)";
 
 /// Resolve a job's QOS at submit, in Slurm's order. An explicit `--qos` must
-/// exist and be permitted for the association. Otherwise the first permitted
-/// of: the association default, the only QOS on the association's list, and
-/// the cluster fallback (`accounting.default_qos`). When a list applies and
-/// none of them is on it the job is rejected; with no list it is rejected only
-/// under `accounting.require_qos`, else accepted with no QOS.
+/// exist and be permitted for the association. Otherwise the association's
+/// default (the user's own, else the account chain's) when it exists and is
+/// permitted, then the only QOS on the association's list, then the cluster
+/// fallback (`accounting.default_qos`). When a list applies and none of them
+/// is on it the job is rejected; with no list it is rejected only under
+/// `accounting.require_qos`, else accepted with no QOS.
 fn apply_default_qos(
     spec: &mut JobSpec,
     assoc_cache: &AssociationCache,
@@ -14909,19 +14910,20 @@ fn apply_default_qos(
     }
 
     let account = account.as_deref().unwrap_or_default();
+    // As in Slurm, an unusable default is skipped, never replaced by a parent's.
     if let Some(default_qos) = default_qos {
         if qos_cache.get(&default_qos).is_none() {
             warn!(
                 user = %spec.user, account, qos = %default_qos,
-                "association default QOS no longer exists, ignoring"
+                "default QOS no longer exists, ignoring"
             );
         } else if qos_permitted(allowed_qos.as_ref(), &default_qos) {
             spec.qos = Some(default_qos);
             return Ok(());
         } else {
-            warn!(
+            debug!(
                 user = %spec.user, account, qos = %default_qos,
-                "association default QOS is not on its allow-list, ignoring"
+                "default QOS is not on its allow-list, ignoring"
             );
         }
     }
@@ -46309,6 +46311,44 @@ state = "UP"
 
         super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap();
         assert_eq!(spec.qos, None, "must not fail submission on stale data");
+    }
+
+    #[test]
+    fn apply_default_qos_stale_default_falls_through_to_the_only_listed_qos() {
+        let assoc = AssociationCache::new();
+        assoc.insert_allowed_qos("testuser", "research", &["burst", "deleted-qos"]);
+        assoc.insert_default_qos("testuser", "research", "deleted-qos");
+        let qos = qos_cache_with(&["burst", "normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("normal", false)).unwrap();
+        assert_eq!(spec.qos.as_deref(), Some("burst"));
+    }
+
+    #[test]
+    fn apply_default_qos_stale_default_falls_through_to_the_cluster_default() {
+        let assoc = AssociationCache::new();
+        assoc.insert_default_qos("testuser", "research", "deleted-qos");
+        let qos = qos_cache_with(&["batch", "normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("normal", false)).unwrap();
+        assert_eq!(spec.qos.as_deref(), Some("normal"));
+    }
+
+    #[test]
+    fn apply_default_qos_skips_an_existing_default_off_the_list_for_the_cluster_default() {
+        let assoc = AssociationCache::new();
+        assoc.insert_allowed_qos("testuser", "research", &["batch", "burst"]);
+        assoc.insert_default_qos("testuser", "research", "normal");
+        let qos = qos_cache_with(&["batch", "burst", "normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("burst", false)).unwrap();
+        assert_eq!(spec.qos.as_deref(), Some("burst"));
     }
 
     #[test]
