@@ -53,11 +53,14 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   Per-task GPU and CPU counts over an uneven task split (`-N2 -n7` is [4,3]) give non-uniform
   per-node allocations; `plan_per_node_alloc()` resolves them at the actual start and defers the
   whole placement if any node cannot hold its share.
-- NICs follow GPUs: `build_node_allocation()` picks `nic`/`vnic` through
-  `ResourceSet::pick_devices_near()`, round-robin over the allocation's GPUs (same PCIe root,
-  then NUMA node, then inventory order). It relies on `devices_typed_first()` sorting `gpu`
-  before them. It only reorders the free ids `available_device_ids()` returns, so
-  `can_satisfy_with_allocated()` and the timeline stay count-based; keep it that way.
+- NICs follow GPUs: `build_node_allocation()` ends with `pair_nics()`, which picks `nic`/`vnic`
+  through `ResourceSet::pick_devices_near()`, round-robin over the allocation's GPUs (same PCIe
+  root, then NUMA node, then inventory order). Anything that changes an allocation's GPU ids
+  after `build_node_allocation()` must call `pair_nics()` again; `plan_gpu_job`'s window re-pick
+  does, against `accumulated_at(start)`. Never call it on an exclusive allocation: it keeps
+  only the requested NICs, dropping the rest of the node's. Pairing only reorders the free ids
+  `available_device_ids()` returns, so `can_satisfy_with_allocated()` and the timeline stay
+  count-based; keep it that way.
 - Exclusive jobs time their earliest start against the node's full capacity, so a 1-CPU
   exclusive job blocks the whole node on the timeline.
 - Topology (`--topology=tree|block`) prefers locality only among nodes available by the earliest

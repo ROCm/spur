@@ -820,27 +820,18 @@ pub fn build_node_allocation(
     alloc.generation = inventory.generation;
 
     for (key, count) in request.devices_typed_first() {
-        if count == 0 {
+        if count == 0 || pairs_with_gpus(inventory, &key.gres_name) {
             continue;
         }
         if inventory.allocates_by_id(&key.gres_name) {
             let mut effective_alloc = current_alloc.clone();
             effective_alloc.add(&alloc);
-            let device_type = key.device_type.as_deref();
-            // `devices_typed_first` sorts `gpu` before `nic`/`vnic`, so the GPU picks
-            // they pair with are already in `alloc`.
-            let picked = if DeviceClass::of(&key.gres_name) == DeviceClass::Nic {
-                inventory.pick_devices_near(
-                    &effective_alloc,
-                    &key.gres_name,
-                    device_type,
-                    count,
-                    &alloc.device_ids(GPU_GRES),
-                    alloc.device_ids(&key.gres_name).len(),
-                )
-            } else {
-                inventory.pick_devices(&effective_alloc, &key.gres_name, device_type, count)
-            };
+            let picked = inventory.pick_devices(
+                &effective_alloc,
+                &key.gres_name,
+                key.device_type.as_deref(),
+                count,
+            );
             alloc
                 .devices
                 .entry(key.gres_name.clone())
@@ -858,7 +849,47 @@ pub fn build_node_allocation(
         }
     }
 
+    pair_nics(inventory, current_alloc, request, &mut alloc);
     alloc
+}
+
+/// Picks `request`'s NICs beside the GPUs `alloc` holds now, replacing any NICs
+/// it already holds. Anything that changes an allocation's GPUs must call it again,
+/// except on an exclusive allocation, whose NICs it would cut to the requested ones.
+pub fn pair_nics(
+    inventory: &ResourceSet,
+    current_alloc: &ResourceAllocations,
+    request: &ResourceRequest,
+    alloc: &mut ResourceAllocations,
+) {
+    alloc
+        .devices
+        .retain(|gres_name, _| !pairs_with_gpus(inventory, gres_name));
+    let gpus = alloc.device_ids(GPU_GRES);
+    for (key, count) in request.devices_typed_first() {
+        if count == 0 || !pairs_with_gpus(inventory, &key.gres_name) {
+            continue;
+        }
+        let mut effective_alloc = current_alloc.clone();
+        effective_alloc.add(alloc);
+        let picked = inventory.pick_devices_near(
+            &effective_alloc,
+            &key.gres_name,
+            key.device_type.as_deref(),
+            count,
+            &gpus,
+            alloc.device_ids(&key.gres_name).len(),
+        );
+        alloc
+            .devices
+            .entry(key.gres_name.clone())
+            .or_default()
+            .extend(picked);
+    }
+}
+
+fn pairs_with_gpus(inventory: &ResourceSet, gres_name: &str) -> bool {
+    DeviceClass::of(gres_name) == DeviceClass::Nic && inventory.allocates_by_id(gres_name)
 }
 
 #[cfg(test)]
@@ -2319,6 +2350,18 @@ mod nic_pairing_tests {
         let held = holding(&[("gpu", &[GPU[1], GPU[2], GPU[3]])]);
         let alloc = build_node_allocation(&paired_node(), &held, &request(1, "nic", 3));
         assert_eq!(alloc.device_ids("nic"), vec![NIC[0], NIC[1], NIC[3]]);
+    }
+
+    #[test]
+    fn pair_nics_repicks_beside_gpus_changed_after_allocation() {
+        let node = paired_node();
+        let mut alloc = build_node_allocation(&node, &holding(&[]), &request(1, "nic", 1));
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[0]]);
+        alloc
+            .devices
+            .insert(GPU_GRES.into(), vec![AllocatedDevice::injectable(GPU[3])]);
+        pair_nics(&node, &holding(&[]), &request(1, "nic", 1), &mut alloc);
+        assert_eq!(alloc.device_ids("nic"), vec![NIC[3]]);
     }
 
     #[test]

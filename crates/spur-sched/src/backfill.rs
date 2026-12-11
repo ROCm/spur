@@ -958,6 +958,15 @@ impl BackfillScheduler {
                         }
                         if wanted > 0 {
                             allocation.devices.insert("gpu".into(), available);
+                            // An exclusive allocation already holds every NIC.
+                            if !job.spec.exclusive {
+                                spur_core::resource::pair_nics(
+                                    &node.total_resources,
+                                    &self.timelines[index].accumulated_at(start),
+                                    &base_node_request(job),
+                                    allocation,
+                                );
+                            }
                         }
                         if let Some(block) = block {
                             let Ok(binding) =
