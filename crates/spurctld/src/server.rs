@@ -2782,7 +2782,7 @@ impl SlurmController for ControllerService {
             &config.cluster_name,
             &self.cluster.get_nodes(),
             chrono::Utc::now(),
-            config.controller.heartbeat_timeout_secs.unwrap_or(90),
+            config.controller.effective_heartbeat_timeout_secs(),
             false,
         );
         Ok(Response::new((&view).into()))
