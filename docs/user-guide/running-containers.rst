@@ -63,7 +63,11 @@ runs inside the container.
        root is not enforced yet; the flag is refused rather than silently
        ignored.)
    * - ``--container-mount-home``
-     - Mount your home directory into the container.
+     - Mount your home directory into the container. Off by default;
+       ``--no-container-mount-home`` turns it back off.
+   * - ``--container-writable``
+     - Accepted for pyxis compatibility. The container root is already
+       writable, so it has no effect.
    * - ``--container-env KEY=VAL``
      - Set an environment variable inside the container. Repeatable.
    * - ``--container-entrypoint <cmd>``

@@ -251,8 +251,16 @@ pub struct SbatchArgs {
     pub container_readonly: bool,
 
     /// Mount user home directory in container
-    #[arg(long, overrides_with = "container_mount_home")]
+    #[arg(long, overrides_with_all = ["container_mount_home", "no_container_mount_home"])]
     pub container_mount_home: bool,
+
+    /// Do not mount the home directory: the default, spelled as in pyxis
+    #[arg(long, overrides_with_all = ["container_mount_home", "no_container_mount_home"])]
+    pub no_container_mount_home: bool,
+
+    /// Accepted for pyxis compatibility (hidden no-op): the container root is already writable
+    #[arg(long, hide = true)]
+    pub container_writable: bool,
 
     /// Set environment variable inside container (KEY=VAL)
     #[arg(long)]
@@ -673,7 +681,13 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(container_workdir, "container_workdir");
     fallback!(container_name, "container_name");
     fallback!(container_readonly, "container_readonly");
-    fallback!(container_mount_home, "container_mount_home");
+    // Two spellings of one choice, like --requeue/--no-requeue.
+    if is_default(cli_matches, "container_mount_home")
+        && is_default(cli_matches, "no_container_mount_home")
+    {
+        out.container_mount_home = dir.container_mount_home;
+        out.no_container_mount_home = dir.no_container_mount_home;
+    }
     fallback!(container_entrypoint, "container_entrypoint");
     fallback!(container_remap_root, "container_remap_root");
     fallback!(container_auth_socket, "container_auth_socket");
@@ -1539,6 +1553,23 @@ echo "hello world"
         let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
         let cli: Vec<String> = cli.iter().map(|s| s.to_string()).collect();
         resolve_sbatch_args(&directives, &cli).expect("parse failed")
+    }
+
+    #[test]
+    fn pyxis_container_flags_are_accepted() {
+        let args = parse_merged(
+            &["--container-mount-home", "--container-writable"],
+            &["sbatch", "--no-container-mount-home"],
+        );
+        assert!(
+            !args.container_mount_home,
+            "CLI --no-container-mount-home wins"
+        );
+        let args = parse_merged(
+            &["--no-container-mount-home"],
+            &["sbatch", "--container-mount-home"],
+        );
+        assert!(args.container_mount_home);
     }
 
     #[test]

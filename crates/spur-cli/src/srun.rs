@@ -191,8 +191,16 @@ pub struct SrunArgs {
     pub container_readonly: bool,
 
     /// Mount user home directory in container
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["container_mount_home", "no_container_mount_home"])]
     pub container_mount_home: bool,
+
+    /// Do not mount the home directory: the default, spelled as in pyxis
+    #[arg(long, overrides_with_all = ["container_mount_home", "no_container_mount_home"])]
+    pub no_container_mount_home: bool,
+
+    /// Accepted for pyxis compatibility (hidden no-op): the container root is already writable
+    #[arg(long, hide = true)]
+    pub container_writable: bool,
 
     /// Set environment variable inside container (KEY=VAL)
     #[arg(long)]
@@ -3897,6 +3905,19 @@ mod tests {
         resolve_srun_env(&matches, &mut args).expect("env resolution failed");
         resolve_job_option_conflicts(&matches, &mut args).expect("conflict resolution failed");
         args
+    }
+
+    #[test]
+    fn pyxis_container_flags_are_accepted() {
+        let args = resolve_standalone(&[
+            "srun",
+            "--container-mount-home",
+            "--no-container-mount-home",
+            "--container-writable",
+            "hostname",
+        ]);
+        assert!(!args.container_mount_home && args.container_writable);
+        assert_eq!(args.command, vec!["hostname"]);
     }
 
     #[test]
