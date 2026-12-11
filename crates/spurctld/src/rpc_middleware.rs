@@ -88,8 +88,8 @@ where
                         method = %operation,
                         peer = peer.as_deref().unwrap_or("unknown"),
                         forwarded,
-                        "a request failed to decode on this controller; see the codec log line \
-                         for the candidate offset"
+                        "a request failed to decode, on this controller or on the leader it was \
+                         forwarded to; see the codec log line for the candidate offset"
                     );
                 }
             }
