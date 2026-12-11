@@ -106,7 +106,7 @@ fn image_dir() -> PathBuf {
 /// 1. `$SPUR_CONTAINER_DIR` environment variable
 /// 2. `/var/spool/spur/containers` if writable
 /// 3. `~/.spur/containers/` as user-local fallback
-fn container_dir() -> PathBuf {
+pub(crate) fn container_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("SPUR_CONTAINER_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);
@@ -577,7 +577,11 @@ pub fn parse_mounts(values: &[String]) -> anyhow::Result<Vec<BindMount>> {
 ///
 /// Handles both overlay (unmount) and extracted (rm -rf) modes.
 pub fn cleanup_rootfs(base: &str, mode: &RootfsMode) {
-    let base_dir = container_dir().join(base);
+    cleanup_rootfs_under(&container_dir(), base, mode);
+}
+
+pub(crate) fn cleanup_rootfs_under(cdir: &Path, base: &str, mode: &RootfsMode) {
+    let base_dir = cdir.join(base);
     if !base_dir.exists() {
         return;
     }

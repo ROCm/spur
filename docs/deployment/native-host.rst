@@ -163,6 +163,86 @@ The two daemons are configured with command-line flags. The most common are belo
    in use. ``[devices]`` inventory is also re-discovered periodically after
    startup; see :doc:`../admin-guide/configuration`.
 
+Orphan job spool cleanup
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Each job keeps its script and step output in ``/var/spool/spur/job<id>``. A
+``spurd`` not running as root falls back to ``/tmp/spur/job<id>``
+(``$TMPDIR/spur`` if set) when the first cannot be created. The directory is
+removed when the job finishes. Directories left behind by a crash or a lost job
+are removed once, each time ``spurd`` starts, before it accepts work:
+
+* A directory is removed only after the leader controller confirms the job has
+  finished, or confirms it no longer exists and its id is below the next id the
+  controller will issue. Any doubt keeps it.
+* Running work keeps its directory: jobs and steps tracked by the agent, a
+  surviving ``spurstepd`` for the job, a populated job cgroup, any process with
+  ``SPUR_JOB_ID``, ``SPUR_JOBID``, ``SLURM_JOB_ID`` or ``SLURM_JOBID`` set to
+  the job's id, or any process with its working directory or an open file
+  inside it. Bind mounts that export a spool subtree or an alias of its parent,
+  in the agent's or a live process's mount namespace, also protect the source,
+  even without an open file or working directory there.
+* A spool root is scanned only if it is owned by the ``spurd`` user and not
+  writable by group or others; otherwise ``skipped unsafe or unreadable spool
+  root`` is logged and it is left alone.
+* The pass is skipped when ``[cgroup] enabled = false`` or the host has no
+  cgroup v2. If no controller leader answers, ``spurd`` retries each query for
+  up to 20 seconds. The pass stops after 60 seconds, keeping whatever it has not
+  decided, and the next start continues. Heartbeats run during the pass, so
+  a launch sent to the node in that window is refused and retried later,
+  possibly on the same node, and new steps of jobs already running there fail
+  until the pass ends.
+* ``spurd`` reads every process's environment, working directory, root, open
+  files and mount namespace to find holders. It needs ``CAP_SYS_PTRACE`` for
+  this; when a read fails or a view is incomplete the directories are kept. A
+  mount namespace that no process lives in, such as one kept by ``snapd`` or
+  ``ip netns``, holds nothing in use and does not stop cleanup.
+* New spool roots are created with mode ``0755``. An existing root that is not
+  owned by the ``spurd`` user or is writable by group or others is left alone,
+  and spools in it are not removed at job end either; fix it with ``chown``
+  and ``chmod go-w``.
+* Before deleting, Spur makes each directory owned by itself with mode ``0700``
+  so another user cannot move parts of the tree out of the way. If deletion
+  stops partway, the rest stays in that state until the next start retries it.
+  Do not modify Spur's internal directories while cleanup is running.
+* Symlinks in the spool path (for example ``/var/spool`` on another disk) are
+  followed. A ``job<id>`` entry that is itself a symlink, a spool containing a
+  mount point, or a tree deeper than 256 levels is logged with ``kept job
+  spool: <reason>`` for manual removal; a deep tree may be partly removed.
+* With ``[auth] plugin = "spur"`` and ``private_data`` including ``jobs``,
+  ``spurd`` calls the controller as its own user (``root`` on a standard
+  install), which sees only its own jobs unless it is an Operator or
+  Administrator. Other users' directories are then kept and ``retaining job
+  spools the controller does not show`` is logged. Give that user the Operator role (for example through ``operator_groups``)
+  to let cleanup proceed; ``allow_uid_zero_administrator = true`` also works but
+  makes root on every node a cluster Administrator.
+* Run one ``spurd`` per host. The spool and cgroup roots are fixed, so a second
+  agent from another cluster on the same host could remove the first agent's
+  leftover directories.
+
+Log messages, at info or warn level unless noted:
+
+* ``retained job spools: controller has not confirmed terminality or absence``
+  and ``retained directories: activity inventory uncertain``, with a count per
+  batch of 128 job ids.
+* ``retained directories: local lifecycle is busy`` and ``retained locally owned
+  directories`` for work the agent still tracks; ``retained job spool: runtime
+  session, cgroup or process still holds it`` for an active holder.
+* ``retained remaining job spools`` and ``stopped startup spool cleanup at its
+  time budget`` when the 60 seconds run out; ``startup spool cleanup worker
+  exceeded its time budget`` with the number of undecided directories.
+* ``stopped startup spool queries: the controller does not support
+  authoritative job queries`` while a controller is older than the agent.
+* ``skipped startup job spool cleanup: cgroups are disabled`` (or ``cgroup v2 is
+  unavailable``), ``skipped unsafe
+  or unreadable spool root``, ``startup spool discovery failed`` and ``stopped
+  startup spool queries`` when the pass cannot run.
+* ``deleted orphan job spool``, ``kept job spool: <reason>`` and ``failed to
+  delete orphan job spool; will reconsider on next startup`` per directory.
+  Each retained path is also logged at debug level.
+* ``startup job spool cleanup finished deleted=<n> retained=<n> errors=<n>``
+  ends the pass.
+
 Quick Start: Two-Node Cluster
 -----------------------------
 

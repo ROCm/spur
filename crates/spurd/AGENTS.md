@@ -27,6 +27,8 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
+- Cancel teardown and its controller report run together in a detached task, so
+  dropping the CancelJob RPC cannot interrupt cleanup or lose the report.
 - Signal routing. The tracked process is sometimes a *launcher*, not the workload:
   `unshare` (rootful batch script, standalone `srun`), `nsenter` (a step joining its
   job), or a container's waiting parent (any agent); `TrackedProcess::of_launch`
@@ -233,4 +235,25 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   descriptor's `cgroup_path` under `<tmp>`, calls `with_runtime_state_dir`, and keeps a numbered
   step of the job tracked: with the job's last session gone it reaps the job's cgroup under the
   real cgroup root, which no descriptor field redirects.
+- Startup spool cleanup requires an authoritative controller response; absence
+  is confirmed only below `next_job_id`. See the orphan cleanup section in
+  `docs/knowledge/execution/job-execution.md` for startup ordering and safeguards.
+- Spool and cgroup roots are fixed paths: independent clusters on one host can
+  remove each other's leftovers. Native-host E2E runs need disposable nodes.
+- Reading other processes during startup cleanup needs `CAP_SYS_PTRACE`;
+  uncertain process inventories retain the batch.
+
 - Live k0s/systemd tests are `#[ignore]` and need root plus `SPUR_CLUSTER_DERISK=1`.
+
+## Cleanup safety boundaries
+
+- Scan all `/proc/<pid>/task/<tid>` state after authoritative queries, outside
+  lifecycle locks. Contention keeps candidates; never wait using stale activity.
+- Fence deletion top-down through pinned directory FDs with daemon ownership and
+  `0700`, under an already protected parent. Keep attachment checks. Different-UID
+  job users cannot detach descendants; daemon-UID and host-root actors are trusted.
+- Missing task inventories keep candidates. A mount namespace no live task is in
+  (an nsfs bind or descriptor) is not a holder; live tasks' namespaces need complete views.
+- Classify cwd, roots and descriptors through stable O_PATH pins by path and
+  cached inode identity; pathname remoteness must not hide local holders behind a
+  remote chroot.

@@ -372,6 +372,7 @@ subdirectory
 submitter's
 submitters
 subnet
+subtree
 sudo
 symlink
 symlinks
