@@ -1200,7 +1200,7 @@ fn format_nic_topology(nic: &spur_proto::proto::Device) -> String {
     };
     let text = |value: Option<&str>| value.unwrap_or("unknown").escape_debug().to_string();
     format!(
-        "   NICDevice={} Gres={} StableId={} PCI={} PCIRoot={} NUMA={} Type={}\n",
+        "   NICDevice={} NICGres={} StableId={} PCI={} PCIRoot={} NUMA={} NICType={}\n",
         nic.index,
         nic.gres_name.escape_debug(),
         nic.stable_id,
@@ -4882,15 +4882,15 @@ mod tests {
         let detail = format_node_detail(&node);
         assert!(
             detail.contains(
-                "   NICDevice=2 Gres=vnic StableId=327936 PCI=0000:05:00.1 \
-                 PCIRoot=pci0000:00 NUMA=1 Type=pollara400\n"
+                "   NICDevice=2 NICGres=vnic StableId=327936 PCI=0000:05:00.1 \
+                 PCIRoot=pci0000:00 NUMA=1 NICType=pollara400\n"
             ),
             "{detail}"
         );
         assert!(
             detail.contains(
-                "   NICDevice=0 Gres=nic StableId=9 PCI=unknown PCIRoot=unknown \
-                 NUMA=unknown Type=pollara400\n"
+                "   NICDevice=0 NICGres=nic StableId=9 PCI=unknown PCIRoot=unknown \
+                 NUMA=unknown NICType=pollara400\n"
             ),
             "{detail}"
         );
@@ -4898,6 +4898,12 @@ mod tests {
         assert!(
             detail.find("GPUDevice=") < detail.find("NICDevice="),
             "{detail}"
+        );
+        let one_line = render_record(detail, true);
+        assert_eq!(
+            one_line.matches(" Gres=").count(),
+            1,
+            "only the node-level Gres= key: {one_line}"
         );
     }
 

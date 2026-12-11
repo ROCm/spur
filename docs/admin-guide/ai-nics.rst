@@ -62,7 +62,7 @@ per NIC with its PCI address, PCIe root (host bridge) and NUMA node:
 
    Gres=gpu:mi300x:8,nic:pollara400:8
    ...
-   NICDevice=0 Gres=nic StableId=327680 PCI=0000:05:00.0 PCIRoot=pci0000:00 NUMA=0 Type=pollara400
+   NICDevice=0 NICGres=nic StableId=327680 PCI=0000:05:00.0 PCIRoot=pci0000:00 NUMA=0 NICType=pollara400
 
 Values discovery could not read print as ``unknown``. A NIC from an on-disk CDI
 spec gets a ``NICDevice=`` line only if the spec carries the
