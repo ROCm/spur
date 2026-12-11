@@ -2047,9 +2047,7 @@ impl ClusterManager {
                     if let Some(qos) = spec.qos.as_deref().filter(|q| !q.is_empty()) {
                         if let Some(account) = spec.account.as_deref().filter(|a| !a.is_empty()) {
                             self.association_cache
-                                .check_qos_authorized(&spec.user, account, qos, |name| {
-                                    self.qos_cache.get(name).is_some()
-                                })
+                                .check_qos_authorized(&spec.user, account, qos)
                                 .map_err(SubmitError::invalid)?;
                         }
                     }
@@ -5704,9 +5702,7 @@ impl ClusterManager {
                     .or(job_account.as_deref());
                 if let Some(acct) = effective_account {
                     self.association_cache
-                        .check_qos_authorized(&job_user, acct, &q, |name| {
-                            self.qos_cache.get(name).is_some()
-                        })
+                        .check_qos_authorized(&job_user, acct, &q)
                         .map_err(JobUpdateRefusal::InvalidArgument)?;
                 }
                 Some(q)
@@ -14872,11 +14868,13 @@ fn step_end_state(exit_code: i32, oom_killed: bool, cancelled: bool) -> StepStat
 const QOS_ACCOUNTING_HINT: &str =
     " (hint: accounting may not be enabled on this controller -- check controller logs)";
 
-/// Resolve a job's QOS at submit, in Slurm's order: explicit `--qos` (must
-/// exist and be permitted for the association) → association default →
-/// account default → cluster fallback (`accounting.default_qos`, also gated
-/// by the association's allow-list) → reject if `accounting.require_qos`,
-/// else accept with no QOS.
+/// Resolve a job's QOS at submit, in Slurm's order. An explicit `--qos` must
+/// exist and be permitted for the association. Otherwise the association's
+/// default (the user's own, else the account chain's) when it exists and is
+/// permitted, then the only QOS on the association's list, then the cluster
+/// fallback (`accounting.default_qos`). When a list applies and none of them
+/// is on it the job is rejected; with no list it is rejected only under
+/// `accounting.require_qos`, else accepted with no QOS.
 fn apply_default_qos(
     spec: &mut JobSpec,
     assoc_cache: &AssociationCache,
@@ -14888,22 +14886,7 @@ fn apply_default_qos(
     // the account, default QOS, and allow-list under a single lock, so a
     // concurrent cache refresh can't validate one against the other's
     // stale snapshot.
-    let (account, defaults, allowed_qos) = assoc_cache.resolve(&spec.user, given_account);
-    // A stale default (removed from qos_cache since it was set) is skipped.
-    let existing = |source: &str, qos: Option<String>| {
-        let qos = qos?;
-        if qos_cache.get(&qos).is_some() {
-            return Some(qos);
-        }
-        warn!(
-            user = %spec.user,
-            account = account.as_deref().unwrap_or_default(),
-            qos = %qos,
-            "{source} default QOS no longer exists, ignoring"
-        );
-        None
-    };
-    let association_default = existing("association", defaults.association);
+    let (account, default_qos, allowed_qos) = assoc_cache.resolve(&spec.user, given_account);
 
     if let Some(name) = spec.qos.as_deref().filter(|n| !n.is_empty()) {
         if qos_cache.get(name).is_none() {
@@ -14916,9 +14899,7 @@ fn apply_default_qos(
                 "QOS '{name}' does not exist{hint}"
             )));
         }
-        // Only the association's own default entitles: an account default
-        // picks a QOS but never narrows the list, as in Slurm.
-        if !qos_permitted(&allowed_qos, association_default.as_deref(), name) {
+        if !qos_permitted(allowed_qos.as_ref(), name) {
             return Err(SubmitError::invalid(format!(
                 "QOS '{name}' is not permitted for user '{}' under account '{}'",
                 spec.user,
@@ -14928,17 +14909,32 @@ fn apply_default_qos(
         return Ok(());
     }
 
-    if let Some(default_qos) = association_default.or_else(|| existing("account", defaults.account))
-    {
-        spec.qos = Some(default_qos);
+    let account = account.as_deref().unwrap_or_default();
+    // As in Slurm, an unusable default is skipped, never replaced by a parent's.
+    if let Some(default_qos) = default_qos {
+        if qos_cache.get(&default_qos).is_none() {
+            warn!(
+                user = %spec.user, account, qos = %default_qos,
+                "default QOS no longer exists, ignoring"
+            );
+        } else if qos_permitted(allowed_qos.as_ref(), &default_qos) {
+            spec.qos = Some(default_qos);
+            return Ok(());
+        } else {
+            debug!(
+                user = %spec.user, account, qos = %default_qos,
+                "default QOS is not on its allow-list, ignoring"
+            );
+        }
+    }
+
+    if let Some(only) = sole_existing_qos(allowed_qos.as_ref(), qos_cache) {
+        spec.qos = Some(only);
         return Ok(());
     }
 
-    // A configured fallback naming a nonexistent QOS is a hard error — silently
-    // ignoring it would leave the job unenforced, the gap this closes. A fallback
-    // that exists but isn't permitted for this association degrades like a stale
-    // default instead, since it reflects the association's own restriction, not
-    // a misconfiguration.
+    // A fallback naming a nonexistent QOS is a misconfiguration, so it fails
+    // loudly rather than leaving every job without a QOS.
     let fallback = accounting.default_qos.trim();
     if !fallback.is_empty() {
         if qos_cache.get(fallback).is_none() {
@@ -14951,18 +14947,19 @@ fn apply_default_qos(
                 "configured default QOS '{fallback}' does not exist{hint}"
             )));
         }
-        if qos_permitted(&allowed_qos, None, fallback) {
+        if qos_permitted(allowed_qos.as_ref(), fallback) {
             spec.qos = Some(fallback.to_string());
             return Ok(());
         }
-        warn!(
-            user = %spec.user,
-            account = account.as_deref().unwrap_or_default(),
-            qos = %fallback,
-            "cluster default QOS not permitted for this association, ignoring"
-        );
     }
 
+    if allowed_qos.is_some() {
+        return Err(SubmitError::invalid(format!(
+            "no permitted QOS resolves for user '{}' under account '{account}': name one \
+             with --qos or give the association a default on its qos list",
+            spec.user
+        )));
+    }
     if accounting.require_qos {
         return Err(SubmitError::invalid(
             "no QOS specified and no default QOS is configured for this user/account",
@@ -14970,6 +14967,19 @@ fn apply_default_qos(
     }
 
     Ok(())
+}
+
+/// The association's only allowed QOS, when its list has exactly one that
+/// still exists.
+fn sole_existing_qos(
+    allowed_qos: Option<&HashSet<String>>,
+    qos_cache: &QosCache,
+) -> Option<String> {
+    let mut existing = allowed_qos?
+        .iter()
+        .filter(|name| qos_cache.get(name).is_some());
+    let only = existing.next()?;
+    existing.next().is_none().then(|| only.clone())
 }
 
 /// Expand a job spec into one or more submittable specs. For non-array jobs,
@@ -43168,6 +43178,8 @@ state = "UP"
             ..Default::default()
         });
         cm.association_cache()
+            .insert_allowed_qos("testuser", "research", &["highprio"]);
+        cm.association_cache()
             .insert_default_qos("testuser", "research", "highprio");
         let mut spec = basic_spec("q");
         spec.account = Some("research".into());
@@ -43204,7 +43216,7 @@ state = "UP"
             "rejected update must leave the existing QOS untouched"
         );
 
-        // The association's own default QOS is still accepted explicitly.
+        // A QOS on the allow-list is still accepted explicitly.
         cm.update_job(
             id,
             None,
@@ -43238,6 +43250,8 @@ state = "UP"
             name: "other-teams-qos".into(),
             ..Default::default()
         });
+        cm.association_cache()
+            .insert_allowed_qos("testuser", "research", &["highprio"]);
         cm.association_cache()
             .insert_default_qos("testuser", "research", "highprio");
         let id = submit_and_wait(&cm, basic_spec("q"));
@@ -43306,6 +43320,7 @@ state = "UP"
             .insert_allowed_qos("testuser", "research", &["a", "b"]);
         let mut spec = basic_spec("q");
         spec.account = Some("research".into());
+        spec.qos = Some("a".into());
         let id = submit_and_wait(&cm, spec);
 
         cm.update_job(
@@ -46299,6 +46314,44 @@ state = "UP"
     }
 
     #[test]
+    fn apply_default_qos_stale_default_falls_through_to_the_only_listed_qos() {
+        let assoc = AssociationCache::new();
+        assoc.insert_allowed_qos("testuser", "research", &["burst", "deleted-qos"]);
+        assoc.insert_default_qos("testuser", "research", "deleted-qos");
+        let qos = qos_cache_with(&["burst", "normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("normal", false)).unwrap();
+        assert_eq!(spec.qos.as_deref(), Some("burst"));
+    }
+
+    #[test]
+    fn apply_default_qos_stale_default_falls_through_to_the_cluster_default() {
+        let assoc = AssociationCache::new();
+        assoc.insert_default_qos("testuser", "research", "deleted-qos");
+        let qos = qos_cache_with(&["batch", "normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("normal", false)).unwrap();
+        assert_eq!(spec.qos.as_deref(), Some("normal"));
+    }
+
+    #[test]
+    fn apply_default_qos_skips_an_existing_default_off_the_list_for_the_cluster_default() {
+        let assoc = AssociationCache::new();
+        assoc.insert_allowed_qos("testuser", "research", &["batch", "burst"]);
+        assoc.insert_default_qos("testuser", "research", "normal");
+        let qos = qos_cache_with(&["batch", "burst", "normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("burst", false)).unwrap();
+        assert_eq!(spec.qos.as_deref(), Some("burst"));
+    }
+
+    #[test]
     fn apply_default_qos_falls_back_to_cluster_default() {
         // No --qos and no association default → cluster fallback applies.
         let assoc = AssociationCache::new();
@@ -46324,46 +46377,71 @@ state = "UP"
         assert_eq!(spec.qos.as_deref(), Some("highprio"));
     }
 
+    const NO_PERMITTED_QOS: &str = "no permitted QOS resolves for user 'testuser' under account \
+         'research': name one with --qos or give the association a default on its qos list";
+
     #[test]
-    fn apply_default_qos_cluster_fallback_ignored_outside_allow_list() {
-        // Association is restricted to an allow-list that omits the cluster
-        // fallback; omitting --qos must not silently grant it.
+    fn apply_default_qos_rejects_when_the_fallback_is_outside_the_allow_list() {
+        // Omitting --qos must neither grant the fallback nor run the job
+        // with no QOS at all.
         let assoc = AssociationCache::new();
         assoc.insert_allowed_qos("testuser", "research", &["a", "b"]);
         let qos = qos_cache_with(&["a", "b", "cluster-default"]);
         let mut spec = basic_spec("j");
         spec.account = Some("research".into());
 
-        super::apply_default_qos(
-            &mut spec,
-            &assoc,
-            &qos,
-            &acct_cfg_with("cluster-default", false),
-        )
-        .unwrap();
-        assert_eq!(spec.qos, None, "unauthorized fallback must not be assigned");
+        for require_qos in [false, true] {
+            let err = super::apply_default_qos(
+                &mut spec,
+                &assoc,
+                &qos,
+                &acct_cfg_with("cluster-default", require_qos),
+            )
+            .unwrap_err();
+            assert_eq!(err, SubmitError::invalid(NO_PERMITTED_QOS));
+            assert_eq!(spec.qos, None);
+        }
     }
 
     #[test]
-    fn apply_default_qos_cluster_fallback_outside_allow_list_with_require_qos_errors() {
+    fn apply_default_qos_rejects_an_allow_list_with_no_default_or_fallback() {
         let assoc = AssociationCache::new();
         assoc.insert_allowed_qos("testuser", "research", &["a", "b"]);
-        let qos = qos_cache_with(&["a", "b", "cluster-default"]);
+        let qos = qos_cache_with(&["a", "b"]);
         let mut spec = basic_spec("j");
         spec.account = Some("research".into());
 
-        let err = super::apply_default_qos(
-            &mut spec,
-            &assoc,
-            &qos,
-            &acct_cfg_with("cluster-default", true),
-        )
-        .unwrap_err();
+        let err = super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap_err();
+        assert_eq!(err, SubmitError::invalid(NO_PERMITTED_QOS));
+    }
+
+    #[test]
+    fn apply_default_qos_rejects_an_empty_allow_list() {
+        let assoc = AssociationCache::new();
+        assoc.insert_allowed_qos("testuser", "research", &[]);
+        let qos = qos_cache_with(&["normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        let err =
+            super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("normal", false))
+                .unwrap_err();
+        assert_eq!(err, SubmitError::invalid(NO_PERMITTED_QOS));
+    }
+
+    #[test]
+    fn apply_default_qos_uses_the_only_qos_on_the_allow_list() {
+        let assoc = AssociationCache::new();
+        assoc.insert_allowed_qos("testuser", "research", &["burst", "deleted"]);
+        let qos = qos_cache_with(&["burst", "normal"]);
+        let mut spec = basic_spec("j");
+        spec.account = Some("research".into());
+
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("normal", false)).unwrap();
         assert_eq!(
-            err,
-            SubmitError::invalid(
-                "no QOS specified and no default QOS is configured for this user/account"
-            )
+            spec.qos.as_deref(),
+            Some("burst"),
+            "the only existing allowed QOS beats the cluster fallback"
         );
     }
 
@@ -46478,9 +46556,9 @@ state = "UP"
     }
 
     #[test]
-    fn apply_default_qos_explicit_unauthorized_qos_is_rejected() {
-        // An explicit QOS that exists but isn't the association's own default
-        // must be rejected, not silently accepted.
+    fn apply_default_qos_explicit_is_not_limited_to_the_default() {
+        // The default is what a job gets when it names no QOS. Naming another
+        // one is allowed when no allow-list applies.
         let assoc = AssociationCache::new();
         assoc.insert_default_qos("testuser", "research", "highprio");
         let qos = qos_cache_with(&["highprio", "other-teams-qos"]);
@@ -46488,13 +46566,8 @@ state = "UP"
         spec.account = Some("research".into());
         spec.qos = Some("other-teams-qos".into());
 
-        let err = super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap_err();
-        assert_eq!(
-            err,
-            SubmitError::invalid(
-                "QOS 'other-teams-qos' is not permitted for user 'testuser' under account 'research'"
-            )
-        );
+        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap();
+        assert_eq!(spec.qos.as_deref(), Some("other-teams-qos"));
     }
 
     #[test]
@@ -46541,12 +46614,11 @@ state = "UP"
 
     #[test]
     fn apply_default_qos_explicit_rejects_other_accounts_qos() {
-        // A user in two accounts, each pinned to its own QOS, must not be
-        // able to borrow one account's QOS while submitting under the
-        // other.
+        // A user in two accounts, each with its own allow-list, must not be
+        // able to use one account's QOS while submitting under the other.
         let assoc = AssociationCache::new();
-        assoc.insert_default_qos("testuser", "hyperloom", "hyperloom-qos");
-        assoc.insert_default_qos("testuser", "primus", "primus-qos");
+        assoc.insert_allowed_qos("testuser", "hyperloom", &["hyperloom-qos"]);
+        assoc.insert_allowed_qos("testuser", "primus", &["primus-qos"]);
         let qos = qos_cache_with(&["hyperloom-qos", "primus-qos"]);
         let mut spec = basic_spec("j");
         spec.account = Some("hyperloom".into());
@@ -46610,78 +46682,23 @@ state = "UP"
     }
 
     #[test]
-    fn apply_default_qos_inherits_account_default() {
+    fn apply_default_qos_skips_a_default_outside_the_allow_list() {
         let assoc = AssociationCache::new();
-        assoc.insert_association("testuser", "research");
-        assoc.insert_account_default_qos("research", "batch");
-        let qos = qos_cache_with(&["batch", "normal"]);
+        assoc.insert_allowed_qos("testuser", "research", &["burst"]);
+        assoc.insert_default_qos("testuser", "research", "normal");
+        let qos = qos_cache_with(&["burst", "normal"]);
         let mut spec = basic_spec("j");
         spec.account = Some("research".into());
-
-        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("normal", false)).unwrap();
-        assert_eq!(spec.qos.as_deref(), Some("batch"));
-    }
-
-    #[test]
-    fn apply_default_qos_stale_association_default_falls_back_to_account_default() {
-        let assoc = AssociationCache::new();
-        assoc.insert_default_qos("testuser", "research", "deleted-qos");
-        assoc.insert_account_default_qos("research", "batch");
-        let qos = qos_cache_with(&["batch"]);
-        let mut spec = basic_spec("j");
-        spec.account = Some("research".into());
-
-        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg_with("", true)).unwrap();
-        assert_eq!(spec.qos.as_deref(), Some("batch"));
-    }
-
-    #[test]
-    fn apply_default_qos_account_default_does_not_narrow_explicit_qos() {
-        let assoc = AssociationCache::new();
-        assoc.insert_association("testuser", "research");
-        assoc.insert_account_default_qos("research", "normal");
-        let qos = qos_cache_with(&["normal", "highprio"]);
-        let mut spec = basic_spec("j");
-        spec.account = Some("research".into());
-        spec.qos = Some("highprio".into());
 
         super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap();
-        assert_eq!(spec.qos.as_deref(), Some("highprio"));
-    }
+        assert_eq!(spec.qos.as_deref(), Some("burst"));
 
-    #[test]
-    fn apply_default_qos_stale_association_default_does_not_scope_to_account_default() {
-        let assoc = AssociationCache::new();
-        assoc.insert_default_qos("testuser", "research", "deleted-qos");
-        assoc.insert_account_default_qos("research", "batch");
-        let qos = qos_cache_with(&["batch", "highprio"]);
-        let mut spec = basic_spec("j");
-        spec.account = Some("research".into());
-        spec.qos = Some("highprio".into());
-
-        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap();
-        assert_eq!(spec.qos.as_deref(), Some("highprio"));
-    }
-
-    #[test]
-    fn apply_default_qos_account_default_outside_user_allow_list_is_not_inherited() {
-        let assoc = AssociationCache::new();
-        assoc.insert_allowed_qos("testuser", "research", &["normal"]);
-        assoc.insert_account_default_qos("research", "highprio");
-        let qos = qos_cache_with(&["normal", "highprio"]);
-
-        let mut spec = basic_spec("j");
-        spec.account = Some("research".into());
-        super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap();
-        assert_eq!(
-            spec.qos, None,
-            "account default must not bypass the allow-list"
+        spec.qos = Some("normal".into());
+        let err = super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).unwrap_err();
+        assert!(
+            err.to_string().contains("QOS 'normal' is not permitted"),
+            "{err}"
         );
-
-        let mut spec = basic_spec("j");
-        spec.account = Some("research".into());
-        spec.qos = Some("highprio".into());
-        assert!(super::apply_default_qos(&mut spec, &assoc, &qos, &acct_cfg()).is_err());
     }
 
     // ── array-parent dependency: cancel + display synthesis ──────

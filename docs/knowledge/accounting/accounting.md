@@ -65,6 +65,67 @@ in `docs/admin-guide/accounting.rst`; this page covers what that page does not.
 - `TresRecord::parse` rejects unknown types and unit-suffixed values
   (`mem=1G`) instead of silently dropping them.
 
+## QOS lists and defaults
+
+Implemented in `spurctld/src/accounting/qos_level.rs`. An `allowed_qos` cell
+stores an edit, not the evaluated list: NULL inherits, `a,b` replaces
+(`QosLevel::Exact`), and `+a,-b` adds and removes on top of the parent
+(`QosLevel::Adjust`). `evaluate_accounts` folds the edits from the root down
+the `parent_account` chain, and `effective_user` applies the user's edit last.
+The top of the tree is "every QOS" (`EffectiveQos::unrestricted`), so a removal
+with no list above starts from every existing QOS name (`list_qos_names`) and
+an add there leaves access open. An exact list left empty by `-` or by QOS
+deletion inherits again. `default_qos` is the user's own (an empty string
+counts as unset), else the nearest account's. A stored cell that does not
+parse (legacy `+`/`-` names mixed with plain ones) reads as the exact names
+stored (`parse_level`); `strip_name` leaves it untouched and `apply_write`
+refuses a `qos+=`/`qos-=` on it. A legacy cell of only `+`/`-` names parses,
+as an edit. A parent missing from `accounts` ends the walk, treating the
+account as top of the tree.
+
+"No list" and "an empty list" are different states, and the cache keeps them
+apart: `association_maps` inserts an `allowed_qos` entry, even an empty set,
+whenever a list applies, and `qos_permitted` reads a missing key as any QOS
+and a present empty set as none. Change both together.
+
+Every write that changes QOS grants takes one transaction-scoped advisory lock,
+`lock_qos_grants` (`SCHEMA_LOCK_CLASS`, `QOS_GRANTS_LOCK_OBJ`): account and
+user writes that restate `qos`, `defaultqos` or `parent`, `delete qos`,
+`delete account`, and `db::migrate`, which takes it after the schema lock;
+nothing takes the two in the other order. Under it, `stage_qos_write` (`grpc.rs`) checks the named QOS
+exist and applies a `qos+=`/`qos-=` to the stored edit. `QosWrite::names_to_check`
+exempts a removal of a name the stored edit still lists, so an entry naming a
+deleted QOS can be removed; nothing strips such entries automatically, since
+that could empty an exact list and open it to every QOS. After the write,
+`check_qos_grants` re-evaluates the tree in the same transaction and refuses:
+
+- a parent that does not exist or is a sub-account of the account
+  (`parent_problem`). `root` with no such account means top of the tree
+  (`IMPLICIT_ROOT`);
+- a `qos-=` that emptied an exact list when nothing above sets one
+  (`emptied_exact_list`), since inheriting would allow every QOS;
+- a default off the evaluated list for the account or a user directly in it
+  (`defaults_without_access`). Like released Slurm (through 25.11),
+  sub-accounts are not re-checked.
+
+`delete qos` runs `strip_qos_references`, which drops the name from every edit,
+clears defaults naming it, and returns each exact list it emptied
+(`EmptiedList`); the delete is refused if any of them is then unlimited.
+Slurm strips only the lists; clearing defaults is Spur's, so the nearest
+account default applies instead. `db::migrate` clears defaults naming a QOS
+missing from `qos` on every start, for rows an older controller's `delete qos`
+left behind.
+`delete account` is refused while `child_accounts` or `account_users` is
+non-empty; the `users` foreign key would reject it anyway, with an opaque error.
+
+At submit, `apply_default_qos` (`cluster.rs`) resolves a job with no `--qos` to
+the association's default (own, else inherited, as one value from
+`AssociationCache::resolve`) when it exists in `QosCache` and is permitted. As
+in Slurm, an unusable default is skipped, never replaced by an account's. Then
+the only existing QOS on the list, then `accounting.default_qos` when
+permitted. With a list and none of these, the job is rejected; with no list,
+only `require_qos` rejects it.
+
 ## QOS enforcement points
 
 1. **Submit gate** (`check_qos_submit_limits`): submit-count limits always deny,

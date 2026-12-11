@@ -4,8 +4,12 @@
 """E2E tests for account-level DefaultQOS and AllowedQOS.
 
 Proves that QOS can be set on accounts (not just user associations) and
-that the scheduler resolves QOS through the account-level fallback chain:
-  user-association default → account default → cluster default.
+that the scheduler resolves a job without --qos through the chain:
+  the association's default (the user's own, else the account default
+  inherited down the account tree) → the only QOS on the list → cluster
+  default.
+A default only fills in a job that names no QOS; it never permits a QOS the
+association's list leaves out.
 
 Requires Postgres on node 0 (the accounting_cluster fixture, which skips
 when Docker is unavailable).
@@ -77,7 +81,7 @@ class TestAccountDefaultQos:
         assert "acctmod1|modqos2" in out
 
     def test_modify_account_defaultqos_not_in_allowlist_rejected(self, accounting_cluster):
-        """defaultqos must be in the qos allow-list when both are set."""
+        """The server refuses an account default that is off its own list."""
         c = accounting_cluster
         c.sacctmgr(["add", "qos", "name=allowed1"])
         c.sacctmgr(["add", "qos", "name=notallowed1"])
@@ -85,7 +89,16 @@ class TestAccountDefaultQos:
             "sacctmgr", "add", "account", "name=acctbad1",
             "defaultqos=notallowed1", "qos=allowed1",
         ])
-        assert "must be included in qos" in out, out
+        assert "would not have access to their default QOS" in out, out
+        listed = c.sacctmgr(["show", "account", "format=Account", "-n", "-P"])
+        assert "acctbad1" not in listed, listed
+
+        c.sacctmgr(["add", "account", "name=acctbad2", "qos=allowed1"])
+        out = c.cli_allow_fail([
+            "sacctmgr", "modify", "account", "name=acctbad2",
+            "set", "defaultqos=notallowed1",
+        ])
+        assert "would not have access to their default QOS" in out, out
 
     def test_add_account_unknown_defaultqos_rejected(self, accounting_cluster):
         """The server rejects an account defaultqos= naming a missing QOS."""
@@ -182,34 +195,50 @@ class TestAccountQosResolution:
         )
         c.cli_allow_fail(["scancel", str(job_id)])
 
-    def test_account_default_outside_user_allowlist_not_granted(self, accounting_cluster):
-        """An account default the user's allow-list excludes is neither
-        assigned nor authorized for that user."""
+    def test_user_list_excluding_the_account_default_is_refused(self, accounting_cluster):
+        """A user list that leaves out the default they inherit is refused,
+        as Slurm refuses an association without access to its default."""
         c = accounting_cluster
         c.sacctmgr(["add", "qos", "name=usernormal"])
         c.sacctmgr(["add", "qos", "name=accthigh"])
-        c.sacctmgr([
-            "add", "account", "name=teamscope", "defaultqos=accthigh",
+        c.sacctmgr(["add", "account", "name=teamscope", "defaultqos=accthigh"])
+        out = c.cli_allow_fail([
+            "sacctmgr", "add", "user", f"name={c.nodes[0].user}",
+            "account=teamscope", "qos=usernormal",
         ])
+        assert "would not have access to their default QOS" in out, out
+
+    def test_inherited_default_off_the_list_is_skipped(self, accounting_cluster):
+        """A sub-account default inherited from above but off the
+        sub-account's own list is neither assigned nor authorized."""
+        c = accounting_cluster
+        c.sacctmgr(["add", "qos", "name=subnormal"])
+        c.sacctmgr(["add", "qos", "name=subhigh"])
+        c.sacctmgr(["add", "account", "name=scopetop"])
         c.sacctmgr([
-            "add", "user", f"name={c.nodes[0].user}", "account=teamscope",
-            "qos=usernormal",
+            "add", "account", "name=scopeleaf", "parent=scopetop", "qos=subnormal",
+        ])
+        c.sacctmgr(["add", "user", f"name={c.nodes[0].user}", "account=scopeleaf"])
+        # Like released Slurm (through 25.11), a write to the parent does not
+        # re-check sub-accounts.
+        c.sacctmgr([
+            "modify", "account", "name=scopetop", "set", "defaultqos=subhigh",
         ])
         time.sleep(_CACHE_SETTLE)
 
         script = c.write_file("acctqos-scope.sh", "#!/bin/bash\nsleep 5\n")
         rc, out = c.sbatch_with_exit([
-            "-J", "acctqos-scope", "-A", "teamscope", "-q", "accthigh", script,
+            "-J", "acctqos-scope", "-A", "scopeleaf", "-q", "subhigh", script,
         ])
         assert rc != 0 and "not permitted" in out, out
 
         job_id = parse_job_id(
-            c.sbatch(["-J", "acctqos-scope", "-A", "teamscope", script])
+            c.sbatch(["-J", "acctqos-scope", "-A", "scopeleaf", script])
         )
         assert job_id is not None
         show = c.scontrol("show", "job", str(job_id))
-        assert "QOS=accthigh" not in show, (
-            f"account default outside the user's allow-list must not be inherited:\n{show}"
+        assert "QOS=subnormal" in show, (
+            f"a default off the list must be skipped for the list's only QOS:\n{show}"
         )
         c.cli_allow_fail(["scancel", str(job_id)])
 

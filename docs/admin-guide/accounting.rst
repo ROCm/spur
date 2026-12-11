@@ -28,9 +28,11 @@ each builds on the one before it:
   ``sacctmgr``; the cluster already exists once the controller is running.
 - **Account** — a group that owns usage and limits (a project, team, or lab).
   Accounts form a tree: an account may have a **parent** account, and limits and
-  fairshare flow down the hierarchy. An account may also carry a QOS allow-list;
-  a user who has no allow-list of their own uses their direct account's list.
-  The list is not inherited from parent accounts.
+  fairshare flow down the hierarchy. An account may carry a QOS allow-list and a
+  default QOS. Both travel down the tree: a child account and a user who set
+  nothing of their own use the nearest parent's. ``qos=`` on a lower account or
+  on a user replaces that inherited list. ``qos+=`` adds a name and ``qos-=``
+  removes one, and a later change to the parent still flows through.
 - **User** — a person who submits jobs. A user is attached to one or more
   accounts.
 - **Association** — the tuple ``(cluster, account, user, partition)`` that binds
@@ -102,7 +104,8 @@ disabled until ``database_url`` names a reachable PostgreSQL database.
 ``default_qos``
    Cluster-wide fallback QOS applied at submit when a job otherwise resolves to
    no QOS. Mirrors Slurm's fallback QOS (its built-in ``normal``). Must name an
-   existing QOS.
+   existing QOS. An association with a QOS list only gets it when the list
+   includes it (see `How a job's QOS is resolved`_).
 
    :Default: ``""`` (no fallback)
 
@@ -159,7 +162,11 @@ Create a child account (hierarchy)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Build the account tree with ``parent=``. An account with no parent renders as a
-child of ``root``.
+child of ``root``, and ``parent=root`` means the same as no parent unless you
+created an account named ``root``. Any other parent must already exist, and an
+account cannot be moved under one of its own sub-accounts. Running ``add
+account`` again for an existing account without ``parent=`` keeps its current
+parent; use ``modify account ... set parent=`` to move it.
 
 .. code-block:: bash
 
@@ -179,6 +186,12 @@ Delete an account
 
    sacctmgr delete account name=ml
 
+An account that still has sub-accounts cannot be deleted: they would lose the
+QOS list and default they inherit from it. Delete them, or move them under
+another parent, first. An account that still has users cannot be deleted
+either; the error names them. Remove each one with ``sacctmgr delete user
+name=<user> account=<account>`` first.
+
 Show accounts
 ~~~~~~~~~~~~~~
 
@@ -186,9 +199,11 @@ Show accounts
 
    sacctmgr show account
 
-The default columns leave out the account's QOS allow-list. Add it with
-``format=Account,QOS`` or ``--long``, or read it from the account row of
-``sacctmgr show association`` (see `Show associations`_).
+The default columns leave out the account's QOS allow-list and default QOS.
+Add them with ``format=Account,DefQOS,QOS`` or ``--long``, or read them from
+the account row of ``sacctmgr show association`` (see `Show associations`_).
+Both columns show the evaluated values, including what the account inherits
+from its parents.
 
 With ``private_data = ["accounts"]``, a User sees an account only when they
 coordinate it. A user who coordinates nothing is denied once the association
@@ -244,15 +259,30 @@ Account keys
      - ``""``
      - Aggregate TRES cap for the account (see `TRES`_).
    * - ``qos``
-     - unset
-     - Comma-separated allow-list of QOS this account may use. A user in the
-       account who has no ``qos=`` of their own inherits this list, both for
-       ``sacctmgr show user`` and for job admission. Set ``qos=`` empty to clear
-       it.
+     - unset (inherit)
+     - Allow-list of QOS this account may use. Unset inherits the parent's list.
+       ``qos=a,b`` replaces it, for this account and anyone below who does not
+       set their own. ``qos+=a`` adds a name and ``qos-=a`` removes one, keeping
+       the inherited names. When nothing above sets a list, every QOS is
+       allowed: ``qos+=a`` then changes nothing, and ``qos-=a`` allows every
+       QOS except ``a``, including ones created later. ``qos=`` with nothing
+       after it inherits again, and so does removing the last name of a list
+       set with ``qos=`` (as in Slurm, that widens access to the inherited
+       list). When nothing above sets a list, that removal would allow every
+       QOS, so it is refused; use ``qos=`` instead. Removing every name you
+       inherited leaves no QOS allowed. A user who sets nothing of
+       their own uses this evaluated list, both in ``sacctmgr show`` and when a
+       job is admitted. A QOS name may not start with ``+`` or ``-``, which
+       mark an add or remove.
    * - ``defaultqos``
-     - unset
-     - QOS applied to jobs of users in the account who have no ``defaultqos=`` of
-       their own. Set ``defaultqos=`` empty to clear it.
+     - unset (inherit)
+     - QOS used when a user in this account (or a child account) does not set
+       their own and does not name one on the job. The nearest account that
+       sets one wins. A write that leaves this account, or a user directly in
+       it, with a default that is not on its evaluated list is rejected. Like
+       released Slurm (through 25.11), sub-accounts are not re-checked; their
+       jobs skip a default that is off the list (see `How a job's QOS is
+       resolved`_). Set ``defaultqos=`` empty to inherit again.
 
 .. note::
 
@@ -264,26 +294,23 @@ Account-level QOS
 ~~~~~~~~~~~~~~~~~
 
 Set ``defaultqos=`` and ``qos=`` once on an account instead of on every user.
-Each QOS named must exist, and if both are given the default must be in the
-allow-list.
+Sub-accounts and users that set neither inherit them (see `Account keys`_).
+Each QOS named must exist, and the default must be on the account's evaluated
+list.
 
 .. code-block:: bash
 
    sacctmgr modify account name=ml set defaultqos=normal qos=normal,highprio
 
 A job submitted without ``--qos`` falls back to the account's ``defaultqos``
-when its user association has none; see :ref:`qos-resolution` for the full
-order. The account default:
+when its user sets none; see :ref:`qos-resolution` for the full order. A
+default only picks a QOS for a job that names none. Neither an account's nor a
+user's default permits a QOS the list leaves out, and a job skips a default
+it is not permitted to use.
 
-- only picks a QOS when the job names none. Unlike a user's own
-  ``defaultqos``, it never limits which QOS members may request with ``--qos``.
-- is skipped for a member whose allow-list (their own ``qos=``, or the
-  account's when they have none) excludes it.
-- is not inherited by sub-accounts; only the job's direct account is used, as
-  with the allow-list.
-
-``sacctmgr show user`` and ``show assoc`` list the default a submit applies,
-including one inherited from the account.
+``sacctmgr show user`` and ``show assoc`` list each association's default,
+including one inherited from an account. A submit skips a listed default that
+is not in the ``QOS`` column.
 
 Managing users
 --------------
@@ -365,8 +392,11 @@ accounts the caller coordinates (see :ref:`private-data`).
 ``show user`` also prints the per-association limits (``MaxJobs``,
 ``MaxSubmit``, ``GrpSubmit``, ``MaxWall``, ``MaxTRES``, ``GrpTRES``), so you can
 read back what ``add``/``modify user`` set. An unset limit renders as a blank
-cell. The ``QOS`` column is the user's own allow-list, or the account's list
-when the user has none.
+cell. The ``QOS`` column is the evaluated allow-list: the user's own edit
+applied on top of the account chain. A blank ``QOS`` column means no list
+applies, so any QOS is allowed, or that ``qos-=`` removed every name the
+association inherited, so none is. ``Def QOS`` is the user's own default, or
+the nearest account's when the user has none.
 
 .. code-block:: text
 
@@ -398,7 +428,9 @@ The columns are ``User``, ``Account``, ``Partition``, ``Share``, ``QOS``, and
 weight (distinct from the account's weight — changing the account's weight
 does not change it) and ``Default`` is the association's default QOS. On the
 account row, ``Share`` is the account's fairshare weight and ``QOS`` is the
-account allow-list. ``Partition`` is blank for an all-partitions association.
+account's evaluated allow-list, including what it inherits from its parent.
+``Default`` on that row is the account's own default QOS, or the nearest
+parent's. ``Partition`` is blank for an all-partitions association.
 ``Share`` is blank only when the controller does not report a weight (an older
 controller predating the column); a stored weight of ``0`` renders ``0``.
 
@@ -433,12 +465,16 @@ User keys
        ``Administrator``/``SuperUser``). Any other value is rejected. Only the
        admin level currently confers privilege.
    * - ``defaultqos``
-     - ``""``
-     - QOS applied when the user does not request one.
+     - inherited
+     - QOS applied when the user does not request one. When unset, the user
+       uses the nearest account's ``defaultqos``. It must be on the user's
+       evaluated allow-list; see the note below.
    * - ``qos``
      - inherited
-     - Comma-separated allow-list of QOS the user may request. When unset, the
-       user uses the account's ``qos`` list. An explicit list replaces it.
+     - QOS the user may request. When unset, the user uses the account's
+       evaluated list, including what that account inherited. ``qos=a,b``
+       replaces it. ``qos+=a`` adds a name and ``qos-=a`` removes one.
+       ``qos=`` with nothing after it inherits again.
    * - ``maxrunningjobs`` (alias ``maxjobs``)
      - unset (no limit)
      - Maximum jobs running at once for this association. See
@@ -463,9 +499,16 @@ User keys
 
 .. note::
 
-   If both ``qos=`` and ``defaultqos=`` are given, the default **must** appear in
-   the allow-list, or the command is rejected. ``defaultqos`` alone (no ``qos=``
-   list) is valid and scopes the user to that single QOS.
+   An ``add`` or ``modify`` that leaves an association with a default it
+   cannot use is rejected with "these associations would not have access to
+   their default QOS". Slurm runs this check on ``add user`` and ``modify``;
+   Spur also runs it on ``add account``. The check uses the evaluated list and
+   the inherited default, so ``modify user ... set qos=b`` fails when the
+   account's default ``a`` is not in it. Set ``defaultqos=b`` in the same
+   command.
+   ``defaultqos`` alone, with no list anywhere above, is valid. It is the QOS a
+   job gets when it names none, and it does not limit which QOS the user may
+   name. To limit the user to it, also set ``qos=`` to that name.
 
 .. note::
 
@@ -504,6 +547,21 @@ Delete a QOS
 .. code-block:: bash
 
    sacctmgr delete qos name=highprio
+
+As in Slurm, deleting a QOS also removes it from every account and user
+``qos`` list. A list set with ``qos=`` whose only name was the deleted QOS
+inherits again. When nothing above that account or user sets a list,
+inheriting would allow every QOS, so the delete is refused and names them;
+give them another ``qos=`` list first.
+
+Spur also clears every ``defaultqos`` that names the deleted QOS, so an
+account or user whose default it was falls back to the nearest account default
+above it. Slurm instead leaves such an association with no usable default.
+
+A list in a database upgraded from an older release may still name a deleted
+QOS (see :doc:`/deployment/upgrading`). Such a name grants nothing.
+``qos-=<name>`` removes it even though the QOS no longer exists, or replace the
+whole list with ``qos=``.
 
 Show QOS
 ~~~~~~~~
@@ -1519,19 +1577,26 @@ How a job's QOS is resolved
 At submit, Spur resolves the job's QOS in this order, matching Slurm:
 
 1. **Explicit** ``--qos`` on the job. The named QOS must exist **and** be
-   permitted for the association: present in the user's allow-list, or in the
-   account's allow-list when the user has none, or equal to the user
-   association's own default. An account default never restricts this.
-   Otherwise the job is rejected with ``QOS 'X' does not exist`` or
-   ``QOS 'X' is not permitted for user '…' under account '…'``.
-2. Otherwise the **user association's default QOS**, if it still exists. A
-   stale default (deleted QOS) is ignored with a warning.
-3. Otherwise the **account's default QOS**, if it still exists and the
-   member's allow-list permits it.
-4. Otherwise the cluster fallback **``accounting.default_qos``**. A configured
-   fallback that exists but is not permitted for the association is ignored with
-   a warning.
-5. Otherwise, if ``accounting.require_qos`` is ``true``, the job is **rejected**
+   permitted. The usable names are the user's edit applied on top of the
+   account's evaluated list (itself inherited down the account tree). With no
+   list set anywhere above the user, any QOS may be named; the default is only
+   what the job gets when it names none. A default does not add a name that
+   the list left out. Otherwise the job is rejected with ``QOS 'X' does not
+   exist`` or ``QOS 'X' is not permitted for user '…' under account '…'``.
+2. Otherwise the **default QOS**: the user's own, else the nearest account's,
+   when it exists and is permitted by the rule above. As in Slurm, a default
+   that is not usable is ignored, and the job moves on to the next step, not
+   to an account's default. Deleting a QOS clears the defaults that name it
+   (see `Delete a QOS`_), so a user whose own default was deleted gets the
+   nearest account's from then on.
+3. Otherwise, when the association's evaluated list has exactly one QOS, that
+   QOS.
+4. Otherwise the cluster fallback **``accounting.default_qos``**, when it is
+   permitted.
+5. Otherwise, when a list applies to the association, the job is **rejected**
+   (``no permitted QOS resolves for user '…' under account '…'``). A restricted
+   association never runs a job with no QOS.
+6. Otherwise, if ``accounting.require_qos`` is ``true``, the job is **rejected**
    (``no QOS specified and no default QOS is configured for this user/account``).
    If ``require_qos`` is ``false``, the job runs with no QOS.
 
