@@ -3686,6 +3686,10 @@ and for running a cluster as a job.
    fabric observations; native discovery takes precedence. Defaults to no
    topology. Jobs require single-block placement with
    ``--constraint='same(gpu.fabric_domain_id)'``; see :doc:`fabric-observation`.
+   ``file`` (absolute path, default unset) loads a Slurm ``topology.yaml`` or
+   ``topology.conf`` with named topologies instead; it cannot be combined with
+   ``plugin``, ``switches`` or ``block_size``, and agents never read it. See
+   :doc:`topology`.
 
 ``[burst_buffer]``
    **Reload: Live.** Burst-buffer capacity. ``total_gb`` (integer, default ``0``)
@@ -3702,6 +3706,8 @@ The controller validates ``spur.conf`` on load and refuses to start on error:
 - ``controller.max_batch_requeue`` must be ``>= 1``.
 - ``controller.max_stale_node_fraction`` must be greater than ``0`` and at most ``1``.
 - With ``[topology] plugin = "tree"``, ``[[topology.switches]]`` must not form a cycle.
+- ``[topology] file`` must be an absolute path to a valid topology file, and
+  cannot be combined with ``plugin``, ``switches`` or ``block_size``.
 - When ``[cluster]`` is enabled:
 
   - ``distro`` must be ``"k0s"``.
