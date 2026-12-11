@@ -145,9 +145,16 @@ pub struct SrunArgs {
     #[arg(long)]
     pub reservation: Option<String>,
 
-    /// Exclusive node allocation
-    #[arg(long)]
-    pub exclusive: bool,
+    /// Exclusive node allocation; =topo also keeps the job's topology base blocks to it
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_parser = crate::exclusive::parse,
+        overrides_with = "exclusive"
+    )]
+    pub exclusive: Option<crate::exclusive::Exclusive>,
 
     /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
     #[arg(long)]
@@ -911,7 +918,8 @@ fn build_srun_job_spec(
         nodelist: args.nodelist.clone().unwrap_or_default(),
         exclude: args.exclude.clone().unwrap_or_default(),
         reservation: args.reservation.clone().unwrap_or_default(),
-        exclusive: args.exclusive,
+        exclusive: crate::exclusive::to_proto(args.exclusive).0,
+        exclusive_topo: crate::exclusive::to_proto(args.exclusive).1,
         mpi: mpi.to_string(),
         licenses: args.licenses.clone(),
         container_image: container
@@ -4430,7 +4438,7 @@ mod tests {
         assert_eq!(args.cpus_per_task, None);
         assert!(args.partition.is_none());
         assert!(args.mpi.is_none());
-        assert!(!args.exclusive);
+        assert!(args.exclusive.is_none());
         assert!(!args.label);
     }
 

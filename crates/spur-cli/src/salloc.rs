@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::env_defaults::{
-    apply_csv, apply_flag, apply_num_opt_nonzero, apply_str, apply_string, was_cli_set,
-};
+use crate::env_defaults::{apply_csv, apply_num_opt_nonzero, apply_str, apply_string, was_cli_set};
 use crate::resource_opts::{option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT};
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
@@ -119,9 +117,16 @@ pub struct SallocArgs {
     #[arg(long)]
     pub reservation: Option<String>,
 
-    /// Exclusive node allocation
-    #[arg(long)]
-    pub exclusive: bool,
+    /// Exclusive node allocation; =topo also keeps the job's topology base blocks to it
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_parser = crate::exclusive::parse,
+        overrides_with = "exclusive"
+    )]
+    pub exclusive: Option<crate::exclusive::Exclusive>,
 
     /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
     #[arg(long)]
@@ -491,7 +496,8 @@ fn build_salloc_job_spec(
         gpus_per_task,
         script: "#!/bin/bash\nsleep infinity\n".into(),
         time_limit,
-        exclusive: args.exclusive,
+        exclusive: crate::exclusive::to_proto(args.exclusive).0,
+        exclusive_topo: crate::exclusive::to_proto(args.exclusive).1,
         constraint: args.constraint.clone().unwrap_or_default(),
         submit_line: submit_line.to_string(),
         nodelist: nodelist.unwrap_or_default(),
@@ -629,9 +635,8 @@ fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::erro
         &["SPUR_RESERVATION", "SALLOC_RESERVATION"],
         &mut args.reservation,
     );
-    apply_flag(
+    crate::exclusive::apply_env(
         matches,
-        "exclusive",
         &["SPUR_EXCLUSIVE", "SALLOC_EXCLUSIVE"],
         &mut args.exclusive,
     );
@@ -973,10 +978,10 @@ mod tests {
         let env = EnvGuard::new();
 
         env.set("SALLOC_EXCLUSIVE", "yes");
-        assert!(resolve_from(&["salloc"]).exclusive);
+        assert!(resolve_from(&["salloc"]).exclusive.is_some());
 
         env.set("SALLOC_EXCLUSIVE", "0");
-        assert!(!resolve_from(&["salloc"]).exclusive);
+        assert!(resolve_from(&["salloc"]).exclusive.is_none());
     }
 
     #[test]

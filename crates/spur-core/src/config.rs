@@ -1377,6 +1377,9 @@ pub struct PartitionConfig {
     /// Slurm `DefSegmentSize`: the segment size of a job that requests none.
     #[serde(default)]
     pub def_segment_size: Option<u32>,
+    /// Slurm `Exclusive=TOPO`: every job here holds its base blocks alone.
+    #[serde(default)]
+    pub exclusive_topo: bool,
 }
 
 impl PartitionConfig {
@@ -2748,6 +2751,23 @@ impl SlurmConfig {
             .unwrap_or_else(|| vec![crate::topology::DEFAULT_TOPOLOGY.to_string()])
     }
 
+    /// The topology from `[topology] file` that placement uses in
+    /// `partition`, or `None` without a file.
+    pub fn file_topology_for(
+        &self,
+        partition: &crate::partition::Partition,
+    ) -> Option<&crate::topology::NamedTopology> {
+        let file = self.topology.as_ref()?.loaded_file.as_ref()?;
+        match &partition.topology {
+            Some(name) => file.topologies.iter().find(|t| &t.name == name),
+            None => file
+                .topologies
+                .iter()
+                .find(|t| t.cluster_default)
+                .or_else(|| file.topologies.first()),
+        }
+    }
+
     /// Every partition's topology names one this configuration defines. Run
     /// after the topology file is loaded.
     pub fn check_partition_topologies(&self) -> Result<(), ConfigError> {
@@ -3436,6 +3456,7 @@ impl SlurmConfig {
                 def_cpu_per_gpu: pc.def_cpu_per_gpu,
                 topology: pc.topology.clone().filter(|t| !t.is_empty()),
                 def_segment_size: pc.def_segment_size.filter(|&size| size > 0),
+                exclusive_topo: pc.exclusive_topo,
                 ..Default::default()
             })
             .collect()

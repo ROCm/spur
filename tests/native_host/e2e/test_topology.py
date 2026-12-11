@@ -273,3 +273,21 @@ def test_segments_split_a_job_across_blocks(unstarted_cluster):
 
     code, out = c.sbatch_with_exit(["-N", "3", "--segment=2", "--wrap", "true"])
     assert code != 0 and "segment size 2" in out, out
+
+
+def test_exclusive_topo_keeps_its_base_block(unstarted_cluster):
+    """E5c: --exclusive=topo holds the rest of its base block."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _block_yaml(names, sizes="[2]"))
+    c.start({"topology": {"file": path}})
+
+    holder = _submit(c, "-N", "1", "--exclusive=topo")
+    wait_job_state(c, holder, "R", timeout=60)
+    (held,) = _allocated(c, holder)
+    other = [_submit(c, "-N", "1") for _ in range(2)]
+    for job in other:
+        wait_job_state(c, job, "R", timeout=60)
+        (node,) = _allocated(c, job)
+        assert _block_of(names, node) != _block_of(names, held), (node, held)
+    _cancel(c, holder, *other)

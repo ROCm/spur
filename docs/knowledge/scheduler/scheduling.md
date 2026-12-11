@@ -75,6 +75,11 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   then fewest available nodes. Nodes outside every base block are never used.
   `SegmentPlan` (job `segment_size`, else the partition's `def_segment_size`) places each segment
   as its own block job; a partition with `def_segment_size` forces per-partition planning.
+- `--exclusive=topo` (`JobSpec::exclusive_topo`, also set at submit from a partition's
+  `exclusive_topo`, and implying `exclusive`) uses only fully free base blocks
+  (`BlockOptions::whole_blocks`). `reserve_plan` reserves the rest of its blocks for the pass via
+  `exclusive_block_peers`; across passes `PassView` rebuilds the same holds from running jobs into
+  `TopologySet::exclusive_holds`, which seed the timelines.
 - `--switches` (`JobSpec::switches`) caps the leaves while `SwitchRequest::still_waiting`, counted
   from the later of submit and begin time; failures there are `SwitchesUnavailable`. The wait is
   resolved against `max_switch_wait_secs` at submit, because the scheduler has no config.

@@ -4115,6 +4115,7 @@ impl SlurmController for ControllerService {
             qos: Some(req.qos).filter(|q| !q.is_empty()),
             topology: Some(req.topology).filter(|t| !t.is_empty()),
             def_segment_size: req.def_segment_size.filter(|&size| size > 0),
+            exclusive_topo: req.exclusive_topo,
             ..Default::default()
         };
         limits.apply_to(&mut partition);
@@ -4239,6 +4240,7 @@ impl SlurmController for ControllerService {
                 req.topology.map(|t| Some(t).filter(|t| !t.is_empty())),
                 req.def_segment_size
                     .map(|size| Some(size).filter(|&s| s > 0)),
+                req.exclusive_topo,
             )
             .map_err(partition_rpc_status)?;
 
@@ -6441,6 +6443,7 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         segment_size: (spec.segment_size > 0).then_some(spec.segment_size),
         spread_segments: spec.spread_segments,
         consolidate_segments: spec.consolidate_segments,
+        exclusive_topo: spec.exclusive_topo,
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,
@@ -6775,6 +6778,7 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
         segment_size: job.spec.segment_size.unwrap_or(0),
         spread_segments: job.spec.spread_segments,
         consolidate_segments: job.spec.consolidate_segments,
+        exclusive_topo: job.spec.exclusive_topo,
         // Filled by annotate_jobs_with_planned_reservations: the scheduler's
         // plan lives on the cluster, not the job record.
         planned_start_time: None,
@@ -7234,6 +7238,7 @@ fn partition_to_proto(part: &spur_core::partition::Partition) -> PartitionInfo {
         def_cpu_per_gpu: part.def_cpu_per_gpu,
         topology: part.topology.clone().unwrap_or_default(),
         def_segment_size: part.def_segment_size,
+        exclusive_topo: part.exclusive_topo,
     }
 }
 
@@ -20383,6 +20388,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(partition_to_proto(&part).def_segment_size, Some(8));
+        let exclusive = proto_to_job_spec(JobSpec {
+            name: "j".into(),
+            exclusive: true,
+            exclusive_topo: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(exclusive.exclusive_topo);
+        assert!(job_to_proto(&spur_core::job::Job::new(1, exclusive)).exclusive_topo);
+        let part = spur_core::partition::Partition {
+            name: "rack".into(),
+            exclusive_topo: true,
+            ..Default::default()
+        };
+        assert!(partition_to_proto(&part).exclusive_topo);
     }
 
     #[test]
