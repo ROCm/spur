@@ -248,7 +248,7 @@ async fn resync_job(pool: &PgPool, job: &Job, row_missing: bool, needs_start_bac
     }
 }
 
-async fn write_start(conn: &mut sqlx::PgConnection, job: &Job) -> anyhow::Result<()> {
+async fn write_start(connection: &mut sqlx::PgConnection, job: &Job) -> anyhow::Result<()> {
     let spec = &job.spec;
     let memory_mb = job
         .allocated_resources
@@ -257,7 +257,7 @@ async fn write_start(conn: &mut sqlx::PgConnection, job: &Job) -> anyhow::Result
         .unwrap_or(0);
     let start_time = job.start_time.unwrap_or(job.submit_time);
     db::record_job_start(
-        conn,
+        connection,
         &db::JobStartRecord {
             job_id: job.job_id,
             name: spec.name.clone(),
@@ -285,12 +285,12 @@ async fn write_start(conn: &mut sqlx::PgConnection, job: &Job) -> anyhow::Result
     .await
 }
 
-async fn write_end(conn: &mut sqlx::PgConnection, job: &Job) -> anyhow::Result<()> {
+async fn write_end(connection: &mut sqlx::PgConnection, job: &Job) -> anyhow::Result<()> {
     let state = accounting_state(job);
     let (reason, reason_detail) = job.end_reason(state);
     let ended_by = job.ended_by(reason);
     db::record_job_end(
-        conn,
+        connection,
         &db::JobEndRecord {
             preemption_usage: Some(job.preemption_usage.clone()),
             job_id: job.job_id,
@@ -636,13 +636,13 @@ mod tests {
         let job = test_job(job_id, JobState::Completed);
 
         // Simulate the outage: only the end notification ever lands.
-        let mut conn = pool.acquire().await?;
+        let mut connection = pool.acquire().await?;
         db::record_job_end(
-            &mut conn,
+            &mut connection,
             &bare_end(job_id, job.state.display(), job.end_time.unwrap()),
         )
         .await?;
-        drop(conn);
+        drop(connection);
 
         let bare = db::job_accounting_states(&pool, &[job_id])
             .await?
@@ -780,9 +780,9 @@ mod tests {
         // already recorded it successfully.
         let job = test_job(job_id, JobState::Completed);
         {
-            let mut conn = pool.acquire().await?;
+            let mut connection = pool.acquire().await?;
             db::record_job_start(
-                &mut conn,
+                &mut connection,
                 &db::JobStartRecord {
                     job_id,
                     name: job.spec.name.clone(),
@@ -806,7 +806,7 @@ mod tests {
             )
             .await?;
             db::record_job_end(
-                &mut conn,
+                &mut connection,
                 &bare_end(job_id, "COMPLETED", job.end_time.unwrap()),
             )
             .await?;
