@@ -36,8 +36,9 @@ Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`.
   A bare `status`/`kubeconfig` skips the check and makes no extra RPC.
 - `sbatch --k8s` picks its body in `choose_body_source` order: `--wrap`, then a script file,
   then piped stdin, then, with no script on a terminal, the built-in `WAIT_SCRIPT`; empty
-  stdin also becomes the wait script. `#SBATCH --k8s*` directives are read only from a script
-  file, never from stdin. `--k8s` takes its value only as `--k8s=k0s` (`require_equals`) so that
+  stdin also becomes the wait script. `#SBATCH` directives (`--k8s*` included) are read
+  from a script file or a piped script; `directive_script` reads a piped script once, before
+  directives resolve, and the same text becomes the body. `--k8s` takes its value only as `--k8s=k0s` (`require_equals`) so that
   `--k8s job.sh` does not swallow the script; the consequence is that `--k8s k0s` reads `k0s`
   as the script.
 

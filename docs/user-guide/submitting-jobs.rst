@@ -28,8 +28,8 @@ Spur takes the job's script body from one of three sources:
 
      spur submit --wrap "python quick.py"
 
-- **stdin** — pipe a script in. This errors if stdin is a terminal and no script
-  file is given.
+- **stdin** — pipe a script in. Its ``#SBATCH`` lines are applied as they are for a
+  script file. This errors if stdin is a terminal and no script file is given.
 
   .. code-block:: bash
 
