@@ -913,15 +913,19 @@ fn format_node_detail(node: &spur_proto::proto::NodeInfo) -> String {
         if let Some(revision) = &resources.block_file_revision {
             let _ = writeln!(out, "   BlockFileRevision={revision}");
         }
-        for gpu in crate::gres_fmt::node_devices(resources)
-            .iter()
-            .filter(|device| device.gres_name == "gpu")
-        {
+        let devices = crate::gres_fmt::node_devices(resources);
+        for gpu in devices.iter().filter(|device| device.gres_name == "gpu") {
             let cpus = node
                 .gpu_cpus
                 .iter()
                 .find(|entry| entry.stable_id == gpu.stable_id);
             out.push_str(&format_gpu_topology(gpu, cpus));
+        }
+        for nic in devices
+            .iter()
+            .filter(|device| matches!(device.gres_name.as_str(), "nic" | "vnic"))
+        {
+            out.push_str(&format_nic_topology(nic));
         }
     }
     if let Some(line) = node_spec_line(node) {
@@ -1188,6 +1192,25 @@ fn state_name(state: i32) -> &'static str {
     spur_core::job::JobState::from_proto_i32(state)
         .map(|s| s.display())
         .unwrap_or("UNKNOWN")
+}
+
+fn format_nic_topology(nic: &spur_proto::proto::Device) -> String {
+    let Some(topology) = &nic.topology else {
+        return String::new();
+    };
+    let text = |value: Option<&str>| value.unwrap_or("unknown").escape_debug().to_string();
+    format!(
+        "   NICDevice={} NICGres={} StableId={} PCI={} PCIRoot={} NUMA={} NICType={}\n",
+        nic.index,
+        nic.gres_name.escape_debug(),
+        nic.stable_id,
+        text(topology.pci_bdf.as_deref()),
+        text(topology.pci_root.as_deref()),
+        topology
+            .numa_node
+            .map_or_else(|| "unknown".into(), |v| v.to_string()),
+        nic.device_type.escape_debug(),
+    )
 }
 
 fn format_gpu_topology(
@@ -4817,6 +4840,71 @@ mod tests {
         assert!(one_line.starts_with("NodeName=n1 State="), "{one_line}");
         assert!(one_line.contains(" Arch=x86_64 OS=Linux "), "{one_line}");
         assert!(one_line.ends_with(" CpuLoad=0\n"), "{one_line}");
+    }
+
+    #[test]
+    fn node_detail_lists_each_nics_pci_root_and_numa_node() {
+        use spur_proto::proto::{Device, DeviceTopology, ResourceSet};
+        let nic = |gres: &str, index, stable_id, topology| Device {
+            gres_name: gres.into(),
+            device_type: "pollara400".into(),
+            index,
+            stable_id,
+            topology,
+            ..Default::default()
+        };
+        let node = spur_proto::proto::NodeInfo {
+            total_resources: Some(ResourceSet {
+                devices: vec![
+                    Device {
+                        gres_name: "gpu".into(),
+                        topology: Some(DeviceTopology::default()),
+                        ..Default::default()
+                    },
+                    nic(
+                        "vnic",
+                        2,
+                        0x50100,
+                        Some(DeviceTopology {
+                            pci_bdf: Some("0000:05:00.1".into()),
+                            pci_root: Some("pci0000:00".into()),
+                            numa_node: Some(1),
+                            ..Default::default()
+                        }),
+                    ),
+                    nic("nic", 0, 9, Some(DeviceTopology::default())),
+                    nic("nic", 1, 10, None),
+                ],
+                ..Default::default()
+            }),
+            ..idle_node()
+        };
+        let detail = format_node_detail(&node);
+        assert!(
+            detail.contains(
+                "   NICDevice=2 NICGres=vnic StableId=327936 PCI=0000:05:00.1 \
+                 PCIRoot=pci0000:00 NUMA=1 NICType=pollara400\n"
+            ),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(
+                "   NICDevice=0 NICGres=nic StableId=9 PCI=unknown PCIRoot=unknown \
+                 NUMA=unknown NICType=pollara400\n"
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("StableId=10 "), "{detail}");
+        assert!(
+            detail.find("GPUDevice=") < detail.find("NICDevice="),
+            "{detail}"
+        );
+        let one_line = render_record(detail, true);
+        assert_eq!(
+            one_line.matches(" Gres=").count(),
+            1,
+            "only the node-level Gres= key: {one_line}"
+        );
     }
 
     #[test]

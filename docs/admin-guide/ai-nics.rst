@@ -55,11 +55,19 @@ so it survives reboots and driver reloads. An on-disk CDI spec of kind
 ``amd.com/nic`` or ``amd.com/vnic`` replaces discovery for that kind, and
 discovery does not log the functions of a kind it replaces.
 
-``scontrol show node`` lists the NICs with the node's other GRES:
+``scontrol show node`` lists the NICs with the node's other GRES, then one line
+per NIC with its PCI address, PCIe root (host bridge) and NUMA node:
 
 .. code-block:: text
 
    Gres=gpu:mi300x:8,nic:pollara400:8
+   ...
+   NICDevice=0 NICGres=nic StableId=327680 PCI=0000:05:00.0 PCIRoot=pci0000:00 NUMA=0 NICType=pollara400
+
+Values discovery could not read print as ``unknown``. A NIC from an on-disk CDI
+spec gets a ``NICDevice=`` line only if the spec carries the
+``spur.amd.com/topology`` annotation, and a node whose ``spurd`` predates this
+reporting shows no ``NICDevice=`` lines.
 
 Requesting NICs
 ---------------
