@@ -91,9 +91,12 @@ How NICs are chosen
 
 When a job gets GPUs and NICs on the same node, each GPU in turn takes the
 free NIC closest to it: one on the same PCIe root (host bridge), else one on
-the same NUMA node, else the next free NIC. A request for more NICs than GPUs
-keeps going round the GPUs. ``--gres=gpu:2,vnic:2`` on a node with one NIC
-card per PCIe root therefore gets a virtual function on each GPU's card, so
+the same NUMA node, else the next free NIC. A request for fewer NICs than GPUs
+serves GPUs on different NUMA nodes first, then on different PCIe roots: when
+a job's ``gpu:4`` spans two sockets, ``vnic:2`` gets one NIC on each. A
+request for more NICs than GPUs keeps going round the GPUs, and ``nic`` and
+``vnic`` share one round. ``--gres=gpu:2,vnic:2`` on a node with one NIC card
+per PCIe root therefore gets a virtual function on each GPU's card, so
 GPUDirect RDMA traffic stays off the CPU interconnect.
 
 This is a preference, not a requirement: a job never waits for a closer NIC,
