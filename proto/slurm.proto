@@ -641,6 +641,10 @@ message NodeInfo {
   SocketCoreThread socket_core_thread = 67;
   repeated GpuCpus gpu_cpus = 68;      // GPUs with neither list known are left out
   repeated string capabilities = 69;   // the agent's registration capabilities
+  // Slurm's NodeAddr and NodeHostName: where to reach the node and its OS hostname. Both fall
+  // back to the node name, as in Slurm; empty only from a controller that predates them.
+  string node_addr = 70;
+  string node_hostname = 71;
 }
 
 message PartitionInfo {

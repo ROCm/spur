@@ -890,6 +890,14 @@ fn format_node_detail(node: &spur_proto::proto::NodeInfo) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let _ = writeln!(out, "NodeName={}", node.name);
+    // An older controller sends neither; print nothing rather than empty values.
+    if !node.node_addr.is_empty() {
+        let _ = writeln!(
+            out,
+            "   NodeAddr={} NodeHostName={}",
+            node.node_addr, node.node_hostname
+        );
+    }
     let _ = writeln!(
         out,
         "   State={} Reason={}",
@@ -3825,6 +3833,21 @@ mod tests {
     }
 
     #[test]
+    fn node_detail_reports_node_addr_and_hostname() {
+        let node = spur_proto::proto::NodeInfo {
+            name: "n1".into(),
+            node_addr: "10.0.0.7".into(),
+            node_hostname: "host-7".into(),
+            ..idle_node()
+        };
+        let detail = format_node_detail(&node);
+        assert!(
+            detail.starts_with("NodeName=n1\n   NodeAddr=10.0.0.7 NodeHostName=host-7\n"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn node_state_display_plain_idle() {
         assert_eq!(node_state_display(&idle_node()), "IDLE");
     }
@@ -4880,6 +4903,7 @@ mod tests {
             ..idle_node()
         };
         let detail = format_node_detail(&node);
+        assert!(!detail.contains("NodeAddr="), "{detail}");
         assert!(
             detail.contains(
                 "   NICDevice=2 NICGres=vnic StableId=327936 PCI=0000:05:00.1 \
