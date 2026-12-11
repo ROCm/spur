@@ -256,3 +256,20 @@ def test_block_topology_is_enforced(unstarted_cluster):
     wait_job_state(c, waiting, "R", timeout=60)
     assert _allocated(c, waiting) == {names[0], names[1]}
     _cancel(c, waiting, busy[1])
+
+
+def test_segments_split_a_job_across_blocks(unstarted_cluster):
+    """E5b: --segment puts each segment in its own block."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _block_yaml(names, sizes="[2, 4]"))
+    c.start({"topology": {"file": path}})
+
+    job = _submit(c, "-N", "4", "--segment=2")
+    wait_job_state(c, job, "R", timeout=60)
+    assert _allocated(c, job) == set(names)
+    assert "SegmentSize=2" in c.scontrol("show", "job", str(job))
+    _cancel(c, job)
+
+    code, out = c.sbatch_with_exit(["-N", "3", "--segment=2", "--wrap", "true"])
+    assert code != 0 and "segment size 2" in out, out

@@ -1374,6 +1374,9 @@ pub struct PartitionConfig {
     /// Named topology (Slurm `Topology=`); unset uses the cluster default.
     #[serde(default)]
     pub topology: Option<String>,
+    /// Slurm `DefSegmentSize`: the segment size of a job that requests none.
+    #[serde(default)]
+    pub def_segment_size: Option<u32>,
 }
 
 impl PartitionConfig {
@@ -3432,6 +3435,7 @@ impl SlurmConfig {
                 def_mem_per_gpu: pc.def_mem_per_gpu,
                 def_cpu_per_gpu: pc.def_cpu_per_gpu,
                 topology: pc.topology.clone().filter(|t| !t.is_empty()),
+                def_segment_size: pc.def_segment_size.filter(|&size| size > 0),
                 ..Default::default()
             })
             .collect()

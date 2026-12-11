@@ -153,6 +153,18 @@ pub struct SrunArgs {
     #[arg(long)]
     pub switches: Option<String>,
 
+    /// Nodes per segment of a block topology allocation (0 = no segments)
+    #[arg(long)]
+    pub segment: Option<u32>,
+
+    /// Keep segments on separate base blocks
+    #[arg(long)]
+    pub spread_segments: bool,
+
+    /// Place every segment inside one block that holds the whole job
+    #[arg(long)]
+    pub consolidate_segments: bool,
+
     /// MPI type (none, pmix). Inside an allocation, omit to inherit the job setting.
     #[arg(long)]
     pub mpi: Option<String>,
@@ -481,6 +493,12 @@ fn resolve_srun_env(matches: &ArgMatches, args: &mut SrunArgs) -> Result<()> {
         &["SLURM_REQ_SWITCH"],
         &["SLURM_WAIT4SWITCH"],
     );
+    crate::env_defaults::apply_parsed_opt(
+        matches,
+        "segment",
+        &["SRUN_SEGMENT_SIZE"],
+        &mut args.segment,
+    )?;
     apply_str(
         matches,
         "job_name",
@@ -858,6 +876,9 @@ fn build_srun_job_spec(
     Ok(JobSpec {
         req_switch,
         wait4switch,
+        segment_size: args.segment.unwrap_or(0),
+        spread_segments: args.spread_segments,
+        consolidate_segments: args.consolidate_segments,
         name: args
             .job_name
             .clone()

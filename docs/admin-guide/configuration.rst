@@ -1772,6 +1772,14 @@ two minutes, and ``2-0:0:90`` is two days and two minutes.
        PartitionName=<name> Topology=<name>``; ``Topology=`` restores the cluster
        default. ``scontrol reconfigure`` leaves a runtime value in place when
        this key is absent; ``topology = ""`` clears it.
+   * - ``def_segment_size``
+     - integer or null
+     - ``null`` (none)
+     - Slurm ``DefSegmentSize``: the segment size of a job that requests none
+       (see :doc:`topology`). Set at runtime with ``scontrol update
+       PartitionName=<name> DefSegmentSize=<n>`` or ``JobDefaults=DefSegmentSize=<n>``;
+       ``0`` clears it. ``scontrol reconfigure`` applies it only when the file
+       sets it.
    * - ``priority_tier``
      - integer
      - ``0``
