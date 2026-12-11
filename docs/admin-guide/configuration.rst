@@ -2253,6 +2253,20 @@ WireGuard mesh networking and the agent port.
    request was ``forwarded``, so it alone tells a corrupted direct request from a
    corrupted forwarded one (the ``audit_rpcs`` log does not carry that flag).
 
+.. note::
+
+   **Log output while the controller replays its Raft log.** At startup,
+   ``spurctld`` applies again each Raft log entry that is on disk, to rebuild
+   its state. During this replay it does not log ``INFO``, ``DEBUG``, or
+   ``TRACE`` events, because they describe changes that occurred before the
+   restart, for example a partition creation. ``WARN`` and ``ERROR`` events
+   stay visible, with the ``wal_replay`` span and the log ``index`` of the
+   entry. This applies to each ``--log-level`` and ``RUST_LOG`` value, also to
+   target filters such as ``RUST_LOG=warn,spurctld::cluster=info``. The
+   ``raft store recovered from disk`` line (``INFO``, target ``spurctld::raft``)
+   shows ``replay_upto``, the last replayed index. Entries after that index,
+   which include all new changes, log as usual.
+
 ``[rlimits]``
 -------------
 
