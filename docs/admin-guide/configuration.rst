@@ -3187,6 +3187,38 @@ OpenMetrics HTTP export from ``spurctld``.
      - Serve the per-job/user/account metrics route. While ``false`` that route
        returns 404. High cardinality on a busy cluster; enable deliberately.
 
+``[probes]``
+------------
+
+Liveness and readiness HTTP from ``spurctld``. Separate from ``[metrics]`` on
+purpose: metrics bind to loopback by default and can be turned off, and a probe
+that cannot reach the process makes every replica unready for good.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 10 18 14 36
+
+   * - Field
+     - Type
+     - Default
+     - Reload
+     - Description
+   * - ``enabled``
+     - bool
+     - ``true``
+     - Restart
+     - Start the probe HTTP server.
+   * - ``listen_addr``
+     - socket address
+     - ``"[::]:6823"``
+     - Restart
+     - Probe HTTP listen address. Bound as given, with no loopback policy. A value
+       that is not an address fails at config load, and a port that cannot be bound
+       stops ``spurctld`` at startup.
+
+The two routes are ``/livez`` and ``/readyz``. See
+:doc:`/user-guide/monitoring-jobs`.
+
 ``[rest_api]``
 --------------
 
