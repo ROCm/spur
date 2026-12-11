@@ -24,7 +24,9 @@ use crate::partition_cap::{
     partition_cap_ok, planned_memory_adjustment, resolution_rank, TresCharge,
 };
 use crate::timeline::{CapCheck, NodeTimeline, PartitionCharge, UNLIMITED_JOB_DURATION};
-use crate::topology::{enforced_tree, order_by_locality, place_in_tree};
+use crate::topology::{
+    enforced_blocks, enforced_tree, order_by_locality, place_in_blocks, place_in_tree,
+};
 use crate::traits::{AdmitAll, Assignment, ClusterState, JobStart, Scheduler, StartAdmission};
 
 /// Backfill scheduler.
@@ -1855,44 +1857,39 @@ impl BackfillScheduler {
         let named = cluster
             .topologies
             .for_partition(scope.map(|s| s.partition.name.as_str()));
+        let topo_optional = cluster.topologies.topo_optional();
+        let listed = |ni: &usize| {
+            placement.nodelist_is_additive() && placement.is_listed(&cluster.nodes[*ni].name)
+        };
+        let name_of = |ni: &usize| cluster.nodes[*ni].name.as_str();
+        let candidates = node_starts.len();
         let mut waits_for_switches = false;
-        node_starts = match enforced_tree(
-            named,
-            cluster.topologies.topo_optional(),
-            requests_switches(job),
-        ) {
-            Some(tree) => {
-                let candidates = node_starts.len();
-                let limit = switch_limit(job, now);
-                let unplaced = if limit.is_some() {
-                    UnplacedKind::SwitchesUnavailable
-                } else {
-                    UnplacedKind::TopologyUnavailable
-                };
-                let unconstrained = nth_start(&node_starts, needed_nodes);
-                let placed = place_in_tree(
-                    node_starts,
-                    needed_nodes,
-                    tree,
-                    limit,
-                    |ni| {
-                        placement.nodelist_is_additive()
-                            && placement.is_listed(&cluster.nodes[*ni].name)
-                    },
-                    |ni| cluster.nodes[*ni].name.as_str(),
-                )
+        node_starts = if let Some(tree) =
+            enforced_tree(named, topo_optional, requests_switches(job))
+        {
+            let limit = switch_limit(job, now);
+            let unplaced = if limit.is_some() {
+                UnplacedKind::SwitchesUnavailable
+            } else {
+                UnplacedKind::TopologyUnavailable
+            };
+            let unconstrained = nth_start(&node_starts, needed_nodes);
+            let placed = place_in_tree(node_starts, needed_nodes, tree, limit, listed, name_of)
                 .map_err(|_| (unplaced, candidates))?;
-                waits_for_switches =
-                    limit.is_some() && nth_start(&placed, needed_nodes) > unconstrained;
-                placed
-            }
-            None => order_by_locality(
+            waits_for_switches =
+                limit.is_some() && nth_start(&placed, needed_nodes) > unconstrained;
+            placed
+        } else if let Some(blocks) = enforced_blocks(named, topo_optional, requests_switches(job)) {
+            place_in_blocks(node_starts, needed_nodes, blocks, listed, name_of)
+                .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?
+        } else {
+            order_by_locality(
                 node_starts,
                 needed_nodes,
                 job.spec.topology.as_deref(),
                 named.topology.locality(),
-                |ni| cluster.nodes[*ni].name.as_str(),
-            ),
+                name_of,
+            )
         };
 
         if placement.nodelist_is_additive() {
@@ -4335,6 +4332,65 @@ mod tests {
         );
         let placed: HashSet<&str> = assignments[0].nodes.iter().map(String::as_str).collect();
         assert_eq!(placed, HashSet::from(["node001", "node003"]));
+    }
+
+    #[test]
+    fn enforced_blocks_wait_for_room_in_one_block_and_legacy_blocks_span() {
+        use spur_core::topology::{
+            BlockTopology, NamedTopology, Topology, TopologyFile, TopologySet,
+        };
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let (nodes, busy_until, _) = split_leaves_cluster(true);
+        let file = TopologyFile::parse_conf(
+            "BlockName=b0 Nodes=node[001-002]\nBlockName=b1 Nodes=node[003-004]\nBlockSizes=2\n",
+        )
+        .expect("valid blocks");
+        let enforced_blocks = match file.topologies.into_iter().next().map(|t| t.topology) {
+            Some(Topology::Block(blocks)) => blocks,
+            other => panic!("expected blocks, got {other:?}"),
+        };
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        for enforced in [true, false] {
+            let blocks = if enforced {
+                enforced_blocks.clone()
+            } else {
+                BlockTopology::from_tree(enforced_blocks.tree.clone())
+            };
+            let topologies = TopologySet::new(vec![NamedTopology {
+                name: "rack".into(),
+                cluster_default: true,
+                topology: Topology::Block(blocks),
+                enforced,
+            }])
+            .expect("valid set");
+            let cluster = ClusterState {
+                nodes: &nodes,
+                partitions: &partitions,
+                reservations: &[],
+                topologies: &topologies,
+                fabric: None,
+                busy_until: &busy_until,
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            let mut job = make_job(1, 2, 1);
+            job.spec.topology = Some("block".into());
+            let mut sched = BackfillScheduler::new(1);
+            let assignments = sched.schedule_jobs(&[job], &cluster, now, true, &mut AdmitAll);
+            if !enforced {
+                assert_eq!(assignments.len(), 1, "a hint may span blocks");
+                continue;
+            }
+            assert!(assignments.is_empty(), "no block has two free nodes now");
+            let (chosen, start) = &sched.planned_job_starts()[&1];
+            let chosen: HashSet<&str> = chosen.iter().map(String::as_str).collect();
+            assert_eq!(chosen, HashSet::from(["node001", "node002"]));
+            assert_eq!(*start, now + Duration::minutes(30));
+        }
     }
 
     #[test]
