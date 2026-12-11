@@ -88,6 +88,8 @@ enum UnplacedKind {
     RefusedAtStart,
     /// No switch or block of the partition's enforced topology can hold the job.
     TopologyUnavailable,
+    /// The job still waits for a placement on its `--switches` count of leaves.
+    SwitchesUnavailable,
 }
 
 impl UnplacedKind {
@@ -103,6 +105,7 @@ impl UnplacedKind {
             Self::PartitionCapNeverFits => "partition_cap_never_fits",
             Self::RefusedAtStart => "refused_at_start",
             Self::TopologyUnavailable => "topology_unavailable",
+            Self::SwitchesUnavailable => "switches_unavailable",
         }
     }
 }
@@ -362,6 +365,15 @@ impl BackfillScheduler {
         self.last_outcome
             .iter()
             .filter(|(_, outcome)| outcome.kind == UnplacedKind::TopologyUnavailable)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Jobs the last `schedule()` left waiting for their `--switches` count.
+    pub fn switches_unavailable_jobs(&self) -> Vec<JobId> {
+        self.last_outcome
+            .iter()
+            .filter(|(_, outcome)| outcome.kind == UnplacedKind::SwitchesUnavailable)
             .map(|(id, _)| *id)
             .collect()
     }
@@ -1440,11 +1452,12 @@ impl BackfillScheduler {
             } else {
                 handoffs.owner_planned(job.job_id, picked, plan.start, now);
                 self.reserve_plan(job, cluster, &plan, plan.start, duration, charge);
-                note(
-                    UnplacedKind::FutureSlotReserved,
-                    plan.nodes.len(),
-                    Some(plan.start),
-                );
+                let kind = if plan.waits_for_switches {
+                    UnplacedKind::SwitchesUnavailable
+                } else {
+                    UnplacedKind::FutureSlotReserved
+                };
+                note(kind, plan.nodes.len(), Some(plan.start));
             }
         }
         if let Some((_, components)) = het_open {
@@ -1476,6 +1489,8 @@ struct PlacementPlan {
     nodes: Vec<usize>,
     start: chrono::DateTime<Utc>,
     per_node_alloc: HashMap<String, ResourceAllocations>,
+    /// The `--switches` limit, not capacity, is what pushes the start later.
+    waits_for_switches: bool,
 }
 
 /// Partition a placement is restricted to and checked against.
@@ -1840,6 +1855,7 @@ impl BackfillScheduler {
         let named = cluster
             .topologies
             .for_partition(scope.map(|s| s.partition.name.as_str()));
+        let mut waits_for_switches = false;
         node_starts = match enforced_tree(
             named,
             cluster.topologies.topo_optional(),
@@ -1847,17 +1863,28 @@ impl BackfillScheduler {
         ) {
             Some(tree) => {
                 let candidates = node_starts.len();
-                place_in_tree(
+                let limit = switch_limit(job, now);
+                let unplaced = if limit.is_some() {
+                    UnplacedKind::SwitchesUnavailable
+                } else {
+                    UnplacedKind::TopologyUnavailable
+                };
+                let unconstrained = nth_start(&node_starts, needed_nodes);
+                let placed = place_in_tree(
                     node_starts,
                     needed_nodes,
                     tree,
+                    limit,
                     |ni| {
                         placement.nodelist_is_additive()
                             && placement.is_listed(&cluster.nodes[*ni].name)
                     },
                     |ni| cluster.nodes[*ni].name.as_str(),
                 )
-                .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?
+                .map_err(|_| (unplaced, candidates))?;
+                waits_for_switches =
+                    limit.is_some() && nth_start(&placed, needed_nodes) > unconstrained;
+                placed
             }
             None => order_by_locality(
                 node_starts,
@@ -1959,8 +1986,19 @@ impl BackfillScheduler {
             nodes: assigned_nodes.into_iter().map(|(ni, _)| ni).collect(),
             start: earliest,
             per_node_alloc,
+            waits_for_switches,
         })
     }
+}
+
+/// When the first `needed` of `starts`, by start time, are all free.
+fn nth_start(
+    starts: &[(usize, chrono::DateTime<Utc>)],
+    needed: usize,
+) -> Option<chrono::DateTime<Utc>> {
+    let mut times: Vec<_> = starts.iter().map(|(_, t)| *t).collect();
+    times.sort();
+    times.get(needed.checked_sub(1)?).copied()
 }
 
 /// Record which of the allocation's CPUs its GPUs' reserved cores cover. Only
@@ -1972,8 +2010,21 @@ fn stamp_allocation(node: &Node, alloc: &mut ResourceAllocations) {
 }
 
 /// Whether the job asks for a maximum leaf-switch count (`--switches`).
-fn requests_switches(_job: &Job) -> bool {
-    false
+fn requests_switches(job: &Job) -> bool {
+    job.spec.switches.is_some()
+}
+
+/// The leaf-switch limit placement must meet now: set while the job still
+/// waits for its `--switches` count, counted from when it became eligible.
+fn switch_limit(job: &Job, now: chrono::DateTime<Utc>) -> Option<usize> {
+    let switches = job.spec.switches?;
+    let since = job
+        .spec
+        .begin_time
+        .map_or(job.submit_time, |begin| begin.max(job.submit_time));
+    switches
+        .still_waiting(since, now)
+        .then_some(switches.count as usize)
 }
 
 /// Placement is planned per candidate partition when one caps or reshapes the
@@ -4204,6 +4255,86 @@ mod tests {
             assert_eq!(chosen, HashSet::from(["node001", "node002"]));
             assert_eq!(*start, now + Duration::minutes(30));
         }
+    }
+
+    #[test]
+    fn switch_count_holds_a_job_to_one_leaf_until_its_wait_runs_out() {
+        use spur_core::topology::{NamedTopology, Topology, TopologySet};
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let (nodes, busy_until, _) = split_leaves_cluster(true);
+        let tree = TopologyTree::from_switches(&[
+            SwitchConfig {
+                name: "leaf0".into(),
+                nodes: Some("node[001-002]".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "leaf1".into(),
+                nodes: Some("node[003-004]".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "spine".into(),
+                nodes: None,
+                switches: Some("leaf0,leaf1".into()),
+            },
+        ]);
+        let topologies = TopologySet::new(vec![NamedTopology {
+            name: "ib".into(),
+            cluster_default: true,
+            topology: Topology::Tree(tree),
+            enforced: true,
+        }])
+        .expect("valid set");
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let cluster = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &busy_until,
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
+        };
+        let job = |submitted_minutes_ago: i64| {
+            let mut job = make_job(1, 2, 1);
+            job.submit_time = now - Duration::minutes(submitted_minutes_ago);
+            job.spec.switches = Some(spur_core::job::SwitchRequest {
+                count: 1,
+                max_wait_secs: Some(600),
+            });
+            job
+        };
+
+        let mut sched = BackfillScheduler::new(1);
+        assert!(sched
+            .schedule_jobs(&[job(0)], &cluster, now, true, &mut AdmitAll)
+            .is_empty());
+        let (chosen, start) = &sched.planned_job_starts()[&1];
+        let chosen: HashSet<&str> = chosen.iter().map(String::as_str).collect();
+        assert_eq!(chosen, HashSet::from(["node001", "node002"]));
+        assert_eq!(*start, now + Duration::minutes(30));
+        assert_eq!(
+            sched.switches_unavailable_jobs(),
+            [1],
+            "two nodes are free now, so the switch count is what it waits for"
+        );
+
+        let mut sched = BackfillScheduler::new(1);
+        let assignments = sched.schedule_jobs(&[job(20)], &cluster, now, true, &mut AdmitAll);
+        assert!(sched.switches_unavailable_jobs().is_empty());
+        assert_eq!(
+            assignments.len(),
+            1,
+            "the wait ran out, so any switch will do"
+        );
+        let placed: HashSet<&str> = assignments[0].nodes.iter().map(String::as_str).collect();
+        assert_eq!(placed, HashSet::from(["node001", "node003"]));
     }
 
     #[test]

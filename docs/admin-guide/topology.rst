@@ -147,6 +147,11 @@ Nodes named with an additive ``--nodelist`` must all sit under the chosen
 switch. The job's ``--topology`` option has no effect in such a partition,
 since placement always follows the topology.
 
+A job submitted with ``--switches=count[@time]`` is placed on at most
+``count`` leaf switches while its wait lasts, then like any other job. The
+wait is capped by ``[scheduler] max_switch_wait_secs`` (300 seconds by
+default); see :doc:`/user-guide/submitting-jobs`.
+
 ``topology_param = ["TopoOptional"]`` in ``[topology]`` matches Slurm's
 ``TopologyParam=TopoOptional``: jobs are held to the tree only when they
 request a switch count with ``--switches``; other jobs are placed without it.

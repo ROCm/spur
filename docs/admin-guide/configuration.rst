@@ -599,6 +599,13 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - Cluster-wide default CPUs per allocated GPU for a GPU job that sets neither
        ``-c`` nor ``--cpus-per-gpu`` and whose partition sets no
        ``def_cpu_per_gpu``. Must be greater than ``0``.
+   * - ``max_switch_wait_secs``
+     - integer
+     - ``300``
+     - Live
+     - Slurm's ``max_switch_wait``: the longest a job submitted with
+       ``--switches`` may wait for its switch count, and the wait of one that
+       names no time. Applied when the job is submitted.
    * - ``default_time_limit_minutes``
      - integer
      - ``0``

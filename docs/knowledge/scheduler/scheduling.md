@@ -69,6 +69,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   earliest-starting first, never across leaves without a common parent, else
   `TopologyUnavailable` (reported as `Resources` plus a description). `TopoOptional` skips it for
   jobs without a switch count. Immediate placement shares `plan_placement`, so trials obey it.
+- `--switches` (`JobSpec::switches`) caps the leaves while `SwitchRequest::still_waiting`, counted
+  from the later of submit and begin time; failures there are `SwitchesUnavailable`. The wait is
+  resolved against `max_switch_wait_secs` at submit, because the scheduler has no config.
 - **Common-window convergence:** per-node earliest starts converge to their max, and the common
   start is revalidated against reservations on every node (shifting forward can enter a
   reservation window on an otherwise-clear node), iterating until stable or a 365-day horizon.

@@ -1823,6 +1823,10 @@ impl ClusterManager {
             config.scheduler.default_time_limit_minutes,
             wall_caps,
         );
+        // Resolved now so the scheduler, which has no config, reads one number.
+        spec.switches = spec
+            .switches
+            .map(|switches| switches.capped(config.scheduler.max_switch_wait_secs));
 
         // Reject unknown/malformed dependency types up front so users get a
         // clear error instead of a silently-deadlocked job (e.g. `expand:N`).
@@ -8655,6 +8659,36 @@ impl ClusterManager {
                     );
                 }
             }
+        }
+    }
+
+    /// Explain jobs still waiting for a placement within their `--switches`
+    /// count; once the wait runs out they are placed without it.
+    pub fn annotate_switches_pending(&self, ids: &[JobId]) {
+        let mut jobs = self.jobs.write();
+        for id in ids {
+            let Some(job) = jobs.get_mut(id) else {
+                continue;
+            };
+            let Some(switches) = job.spec.switches else {
+                continue;
+            };
+            if job.state != JobState::Pending
+                || job.pending_reason.is_scheduling_hold()
+                || job.reason_explains_begin_hold(Utc::now())
+            {
+                continue;
+            }
+            let wait = spur_core::config::format_time_seconds(Some(i64::from(
+                switches.max_wait_secs.unwrap_or(0),
+            )));
+            job.set_pending_reason_desc(
+                PendingReason::Resources,
+                format!(
+                    "Resources: waiting up to {wait} for nodes on at most {} leaf switch(es)",
+                    switches.count
+                ),
+            );
         }
     }
 
@@ -17345,6 +17379,30 @@ state = "UP"
         assert_eq!(cm.live_k8s_cluster_job("dev"), Some(first));
         cm.jobs.write().get_mut(&first).unwrap().state = JobState::Completed;
         assert_eq!(cm.live_k8s_cluster_job("dev"), Some(later));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_resolves_the_switch_wait_against_max_switch_wait() {
+        let dir = TempDir::new().unwrap();
+        let mut config = test_config();
+        config.scheduler.max_switch_wait_secs = 120;
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        let submit = |switches: spur_core::job::SwitchRequest| {
+            let mut spec = basic_spec("switches");
+            spec.switches = Some(switches);
+            let id = cm.submit_job(spec).unwrap().job_id;
+            cm.get_job(id).unwrap().spec.switches.unwrap()
+        };
+        let request = |max_wait_secs| spur_core::job::SwitchRequest {
+            count: 1,
+            max_wait_secs,
+        };
+        assert_eq!(submit(request(None)).max_wait_secs, Some(120));
+        assert_eq!(submit(request(Some(600))).max_wait_secs, Some(120));
+        assert_eq!(submit(request(Some(30))).max_wait_secs, Some(30));
+        let id = cm.submit_job(basic_spec("plain")).unwrap().job_id;
+        assert_eq!(cm.get_job(id).unwrap().spec.switches, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

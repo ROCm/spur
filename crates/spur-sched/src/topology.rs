@@ -41,6 +41,7 @@ pub fn place_in_tree<'a, T>(
     candidates: Vec<(T, DateTime<Utc>)>,
     needed_nodes: usize,
     tree: &TopologyTree,
+    max_leaves: Option<usize>,
     required: impl Fn(&T) -> bool,
     name_of: impl Fn(&T) -> &'a str,
 ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
@@ -63,14 +64,31 @@ pub fn place_in_tree<'a, T>(
         if under.len() < needed_nodes || !required_ids.iter().all(|id| under.contains(id)) {
             continue;
         }
-        let picked = pick_under(
-            &candidates,
-            under,
-            &required_ids,
-            needed_nodes,
-            tree,
-            &name_of,
-        );
+        let picked = match max_leaves {
+            None => pick_under(
+                &candidates,
+                under,
+                &required_ids,
+                needed_nodes,
+                tree,
+                &name_of,
+            ),
+            Some(limit) => {
+                let few = pick_on_few_leaves(
+                    &candidates,
+                    under,
+                    &required_ids,
+                    needed_nodes,
+                    limit,
+                    tree,
+                    &name_of,
+                );
+                match few {
+                    Some(picked) => picked,
+                    None => continue,
+                }
+            }
+        };
         let Some(start) = picked.iter().map(|&i| candidates[i].1).max() else {
             continue;
         };
@@ -127,6 +145,76 @@ fn subtree_members<'a, 't, T>(
         }
     }
     members
+}
+
+/// The `needed` candidates under one switch drawn from at most `limit` leaf
+/// switches (Slurm `--switches`), at the earliest start that allows it.
+fn pick_on_few_leaves<'a, T>(
+    candidates: &[(T, DateTime<Utc>)],
+    under: &[usize],
+    required: &BTreeSet<usize>,
+    needed: usize,
+    limit: usize,
+    tree: &TopologyTree,
+    name_of: &impl Fn(&T) -> &'a str,
+) -> Option<Vec<usize>> {
+    let leaf_of = |i: usize| {
+        tree.node_switch
+            .get(name_of(&candidates[i].0))
+            .map(String::as_str)
+    };
+    let required_leaves: BTreeSet<&str> = required.iter().filter_map(|&i| leaf_of(i)).collect();
+    if required_leaves.len() > limit {
+        return None;
+    }
+    let required_ready = required.iter().map(|&i| candidates[i].1).max();
+    let mut times: Vec<DateTime<Utc>> = under.iter().map(|&i| candidates[i].1).collect();
+    times.sort();
+    times.dedup();
+    for time in times {
+        if required_ready.is_some_and(|ready| ready > time) {
+            continue;
+        }
+        let mut by_leaf: HashMap<&str, Vec<usize>> = HashMap::new();
+        for &i in under.iter().filter(|&&i| candidates[i].1 <= time) {
+            if let Some(leaf) = leaf_of(i) {
+                by_leaf.entry(leaf).or_default().push(i);
+            }
+        }
+        let mut others: Vec<(&str, usize)> = by_leaf
+            .iter()
+            .filter(|(leaf, _)| !required_leaves.contains(*leaf))
+            .map(|(leaf, members)| (*leaf, members.len()))
+            .collect();
+        others.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let chosen: Vec<&str> = required_leaves
+            .iter()
+            .copied()
+            .chain(others.iter().map(|(leaf, _)| *leaf))
+            .take(limit)
+            .collect();
+        let pool: usize = chosen
+            .iter()
+            .map(|leaf| by_leaf.get(leaf).map_or(0, Vec::len))
+            .sum();
+        if pool < needed {
+            continue;
+        }
+        let mut picked: Vec<usize> = required.iter().copied().collect();
+        for &i in chosen
+            .iter()
+            .flat_map(|leaf| by_leaf.get(leaf).into_iter().flatten())
+        {
+            if picked.len() == needed {
+                break;
+            }
+            if !picked.contains(&i) {
+                picked.push(i);
+            }
+        }
+        return Some(picked);
+    }
+    None
 }
 
 /// The `needed` candidates under one switch: required ones, then the earliest
@@ -314,6 +402,7 @@ mod tests {
             candidates,
             needed,
             tree,
+            None,
             |name| required.contains(name),
             |name| *name,
         )
@@ -398,6 +487,76 @@ mod tests {
             Err(TopologyUnplaced)
         );
         assert_eq!(place(&[("u1", 0)], 1, &tree, &[]).unwrap(), [("u1", 0)]);
+    }
+
+    /// Three two-node leaves under one spine.
+    fn three_leaves() -> TopologyTree {
+        TopologyTree::from_switches(&[
+            SwitchConfig {
+                name: "a".into(),
+                nodes: Some("n[1-2]".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "b".into(),
+                nodes: Some("n[3-4]".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "c".into(),
+                nodes: Some("n[5-6]".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "spine".into(),
+                nodes: None,
+                switches: Some("a,b,c".into()),
+            },
+        ])
+    }
+
+    fn place_limited(
+        candidates: &[(&'static str, i64)],
+        needed: usize,
+        limit: usize,
+    ) -> Result<Vec<(&'static str, i64)>, TopologyUnplaced> {
+        let candidates = candidates
+            .iter()
+            .map(|&(name, minutes)| (name, at(minutes)))
+            .collect();
+        place_in_tree(
+            candidates,
+            needed,
+            &three_leaves(),
+            Some(limit),
+            |_| false,
+            |name| *name,
+        )
+        .map(|placed| {
+            placed
+                .into_iter()
+                .map(|(name, start)| (name, (start - at(0)).num_minutes()))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn switch_limit_caps_the_leaves_a_placement_uses() {
+        // n2 and n4 are busy: three leaves are needed for four nodes now.
+        let candidates = [
+            ("n1", 0),
+            ("n3", 0),
+            ("n5", 0),
+            ("n6", 0),
+            ("n2", 30),
+            ("n4", 60),
+        ];
+        let any = sorted(place_limited(&candidates, 4, 3).unwrap());
+        assert_eq!(any, ["n1", "n3", "n5", "n6"]);
+        let two = place_limited(&candidates, 4, 2).unwrap();
+        assert_eq!(sorted(two.clone()), ["n1", "n2", "n5", "n6"]);
+        assert_eq!(two.iter().map(|(_, start)| *start).max(), Some(30));
+        assert_eq!(place_limited(&candidates, 4, 1), Err(TopologyUnplaced));
     }
 
     #[test]

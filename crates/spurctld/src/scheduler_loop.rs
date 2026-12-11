@@ -1077,6 +1077,7 @@ pub(crate) fn report_unscheduled(
     cluster.annotate_partition_cap_pending(&unplaced, scheduler.partition_cap_blocks());
     cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
     cluster.annotate_topology_pending(&scheduler.topology_unavailable_jobs());
+    cluster.annotate_switches_pending(&scheduler.switches_unavailable_jobs());
 }
 
 /// A pass's `assignments` for `pending`, whose `borrowers` are its idle-fill candidates.
@@ -3122,6 +3123,8 @@ fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
         }),
         spread_job: s.spread_job,
         topology: s.topology.clone().unwrap_or_default(),
+        req_switch: s.switches.map_or(0, |switches| switches.count),
+        wait4switch: s.switches.and_then(|switches| switches.max_wait_secs),
         host_network: s.host_network,
         privileged: s.privileged,
         host_ipc: s.host_ipc,
@@ -3416,6 +3419,8 @@ async fn dispatch_to_agent(
         }),
         spread_job: spec.spread_job,
         topology: spec.topology.clone().unwrap_or_default(),
+        req_switch: spec.switches.map_or(0, |switches| switches.count),
+        wait4switch: spec.switches.and_then(|switches| switches.max_wait_secs),
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,

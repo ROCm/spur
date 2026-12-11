@@ -6431,6 +6431,10 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
         } else {
             Some(spec.topology)
         },
+        switches: (spec.req_switch > 0).then_some(spur_core::job::SwitchRequest {
+            count: spec.req_switch,
+            max_wait_secs: spec.wait4switch,
+        }),
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,
@@ -6757,6 +6761,11 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
             .saturating_add(job.user_requeue_count),
         batch_flag: job.spec.is_batch(),
         exclusive: job.spec.exclusive,
+        req_switch: job.spec.switches.map_or(0, |switches| switches.count),
+        wait4switch: job
+            .spec
+            .switches
+            .and_then(|switches| switches.max_wait_secs),
         // Filled by annotate_jobs_with_planned_reservations: the scheduler's
         // plan lives on the cluster, not the job record.
         planned_start_time: None,
@@ -20307,6 +20316,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(partition_to_proto(&part).def_cpu_per_gpu, Some(8));
+    }
+
+    #[test]
+    fn switch_requests_cross_the_wire_both_ways() {
+        let spec = proto_to_job_spec(JobSpec {
+            name: "j".into(),
+            req_switch: 2,
+            wait4switch: Some(90),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            spec.switches,
+            Some(spur_core::job::SwitchRequest {
+                count: 2,
+                max_wait_secs: Some(90),
+            })
+        );
+        let info = job_to_proto(&spur_core::job::Job::new(1, spec));
+        assert_eq!((info.req_switch, info.wait4switch), (2, Some(90)));
+        let plain = proto_to_job_spec(JobSpec {
+            name: "j".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(plain.switches, None);
+        let info = job_to_proto(&spur_core::job::Job::new(1, plain));
+        assert_eq!((info.req_switch, info.wait4switch), (0, None));
     }
 
     #[test]

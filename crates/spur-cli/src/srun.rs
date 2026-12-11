@@ -149,6 +149,10 @@ pub struct SrunArgs {
     #[arg(long)]
     pub exclusive: bool,
 
+    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
+    #[arg(long)]
+    pub switches: Option<String>,
+
     /// MPI type (none, pmix). Inside an allocation, omit to inherit the job setting.
     #[arg(long)]
     pub mpi: Option<String>,
@@ -471,6 +475,12 @@ const MEM_ENV_CONFLICT: &str =
 /// allocation's output vars), a few read genuine `SRUN_*`, and each also
 /// accepts its `SPUR_*` native twin. CLI always overrides env.
 fn resolve_srun_env(matches: &ArgMatches, args: &mut SrunArgs) -> Result<()> {
+    crate::switches::apply_env(
+        matches,
+        &mut args.switches,
+        &["SLURM_REQ_SWITCH"],
+        &["SLURM_WAIT4SWITCH"],
+    );
     apply_str(
         matches,
         "job_name",
@@ -843,7 +853,11 @@ fn build_srun_job_spec(
         (build_command_script(&args.command)?, Some(args))
     };
 
+    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
+
     Ok(JobSpec {
+        req_switch,
+        wait4switch,
         name: args
             .job_name
             .clone()
