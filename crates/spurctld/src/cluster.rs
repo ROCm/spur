@@ -70,6 +70,11 @@ use quota_ledger::{QuotaLedger, QuotaView};
 /// so operator runbooks and log greps written against Slurm keep working.
 pub const LAUNCH_FAILURE_HELD_DESC: &str = "launch failed requeued held";
 
+/// Pending description for a job that its partition's enforced topology cannot
+/// hold: no switch (or block) connects enough of the eligible nodes.
+pub const TOPOLOGY_UNAVAILABLE_DESC: &str =
+    "Resources: no single switch or block of the partition's topology can hold the job; inspect scontrol show topology";
+
 /// Seconds to defer a job by after its `requeue_count`-th launch failure,
 /// doubling per attempt from the same base the preemption requeue uses.
 ///
@@ -8629,6 +8634,25 @@ impl ClusterManager {
                         "GpuPropertiesUnavailable: no GPU placement with capable agents satisfies the requested properties; inspect control show node"
                     };
                     job.set_pending_reason_desc(PendingReason::Resources, description);
+                }
+            }
+        }
+    }
+
+    /// Explain jobs no unit of their enforced topology can hold, as Slurm
+    /// reports them: `Resources`, with the topology named in the description.
+    pub fn annotate_topology_pending(&self, ids: &[JobId]) {
+        let mut jobs = self.jobs.write();
+        for id in ids {
+            if let Some(job) = jobs.get_mut(id) {
+                if job.state == JobState::Pending
+                    && !job.pending_reason.is_scheduling_hold()
+                    && !job.reason_explains_begin_hold(Utc::now())
+                {
+                    job.set_pending_reason_desc(
+                        PendingReason::Resources,
+                        TOPOLOGY_UNAVAILABLE_DESC,
+                    );
                 }
             }
         }

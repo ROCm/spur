@@ -1076,6 +1076,7 @@ pub(crate) fn report_unscheduled(
     cluster.update_pending_reasons(&unplaced, state);
     cluster.annotate_partition_cap_pending(&unplaced, scheduler.partition_cap_blocks());
     cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
+    cluster.annotate_topology_pending(&scheduler.topology_unavailable_jobs());
 }
 
 /// A pass's `assignments` for `pending`, whose `borrowers` are its idle-fill candidates.

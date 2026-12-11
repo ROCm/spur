@@ -164,3 +164,33 @@ def test_show_topology_prints_slurm_records(unstarted_cluster):
 
     code, out = c.cli_with_exit(["scontrol", "topology", "show"])
     assert code == 0, out
+
+
+def _leaf_of(names, node):
+    return 0 if node in names[:2] else 1
+
+
+def test_tree_topology_is_enforced(unstarted_cluster):
+    """E2: jobs stay under one switch; leaves without a common parent never combine."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _tree_yaml(names, spine=False))
+    c.start({"topology": {"file": path}})
+
+    pair = _submit(c, "-N", "2")
+    wait_job_state(c, pair, "R", timeout=60)
+    leaves = {_leaf_of(names, node) for node in _allocated(c, pair)}
+    assert len(leaves) == 1, _allocated(c, pair)
+    _cancel(c, pair)
+
+    wide = _submit(c, "-N", "3")
+    wait_job_state(c, wide, "PD", timeout=30)
+    show = c.scontrol("show", "job", str(wide))
+    assert "topology" in show.lower(), show
+
+    _write_topology(c, _tree_yaml(names, spine=True))
+    code, out = c.cli_with_exit(["scontrol", "reconfigure"])
+    assert code == 0, out
+    wait_job_state(c, wide, "R", timeout=60)
+    assert len(_allocated(c, wide)) == 3
+    _cancel(c, wide)

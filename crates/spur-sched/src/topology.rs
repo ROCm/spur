@@ -3,8 +3,176 @@
 
 //! Topology-aware ordering of placement candidates.
 
+use std::collections::{BTreeSet, HashMap};
+
 use chrono::{DateTime, Utc};
-use spur_core::topology::{wants_locality, TopologyTree};
+use spur_core::topology::{wants_locality, NamedTopology, Topology, TopologyTree};
+
+/// No switch subtree of an enforced tree can hold the job's nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopologyUnplaced;
+
+/// The tree placement must stay inside, or `None` when `named` only hints at
+/// locality. With Slurm's `TopoOptional`, only jobs asking for a switch count
+/// are held to the tree.
+pub fn enforced_tree(
+    named: &NamedTopology,
+    topo_optional: bool,
+    requests_switches: bool,
+) -> Option<&TopologyTree> {
+    if !named.enforced || (topo_optional && !requests_switches) {
+        return None;
+    }
+    match &named.topology {
+        Topology::Tree(tree) => Some(tree),
+        Topology::Block(_) | Topology::Flat => None,
+    }
+}
+
+/// Place a multi-node job under one switch of an enforced tree, as Slurm's
+/// topology/tree does: never across leaves without a common parent.
+///
+/// `candidates` are in placement order (earliest start first). Among switches
+/// that can hold the job, the one with the earliest start wins, then the
+/// lowest level, then the fewest candidates (best fit). Nodes `required` by an
+/// additive node list must all fall under the chosen switch. Returns exactly
+/// the chosen nodes, required ones first.
+pub fn place_in_tree<'a, T>(
+    candidates: Vec<(T, DateTime<Utc>)>,
+    needed_nodes: usize,
+    tree: &TopologyTree,
+    required: impl Fn(&T) -> bool,
+    name_of: impl Fn(&T) -> &'a str,
+) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
+    if needed_nodes <= 1 {
+        return Ok(candidates);
+    }
+    let required_ids: BTreeSet<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (item, _))| required(item))
+        .map(|(index, _)| index)
+        .collect();
+    if required_ids.len() > needed_nodes {
+        return Err(TopologyUnplaced);
+    }
+    let members = subtree_members(&candidates, tree, &name_of);
+    let levels = tree.slurm_levels();
+    let mut best: Option<(SwitchRank, Vec<usize>)> = None;
+    for (switch, under) in &members {
+        if under.len() < needed_nodes || !required_ids.iter().all(|id| under.contains(id)) {
+            continue;
+        }
+        let picked = pick_under(
+            &candidates,
+            under,
+            &required_ids,
+            needed_nodes,
+            tree,
+            &name_of,
+        );
+        let Some(start) = picked.iter().map(|&i| candidates[i].1).max() else {
+            continue;
+        };
+        let key = (
+            start,
+            levels.get(*switch).copied().unwrap_or(0),
+            under.len(),
+            *switch,
+        );
+        if best.as_ref().is_none_or(|(held, _)| key < *held) {
+            best = Some((key, picked));
+        }
+    }
+    let Some((_, picked)) = best else {
+        return Err(TopologyUnplaced);
+    };
+    let picked: BTreeSet<usize> = picked.into_iter().collect();
+    let (mut first, mut rest): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| picked.contains(index))
+        .partition(|(index, _)| required_ids.contains(index));
+    first.append(&mut rest);
+    Ok(first.into_iter().map(|(_, candidate)| candidate).collect())
+}
+
+/// How a switch that can hold the job ranks: earliest start, then lowest
+/// level, then fewest candidates (best fit), then name.
+type SwitchRank<'a> = (DateTime<Utc>, u32, usize, &'a str);
+
+/// Switch name -> indexes of candidates attached at or below it, in candidate
+/// order. Candidates the tree does not know belong to no switch.
+fn subtree_members<'a, 't, T>(
+    candidates: &[(T, DateTime<Utc>)],
+    tree: &'t TopologyTree,
+    name_of: &impl Fn(&T) -> &'a str,
+) -> HashMap<&'t str, Vec<usize>> {
+    let mut members: HashMap<&'t str, Vec<usize>> = HashMap::new();
+    for (index, (item, _)) in candidates.iter().enumerate() {
+        let Some(leaf) = tree.node_switch.get(name_of(item)) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        let mut current = tree
+            .switches
+            .get_key_value(leaf.as_str())
+            .map(|(k, _)| k.as_str());
+        while let Some(name) = current {
+            if !seen.insert(name) {
+                break;
+            }
+            members.entry(name).or_default().push(index);
+            current = tree.switches.get(name).and_then(|sw| sw.parent.as_deref());
+        }
+    }
+    members
+}
+
+/// The `needed` candidates under one switch: required ones, then the earliest
+/// others, preferring as few leaf switches as the start time allows.
+fn pick_under<'a, T>(
+    candidates: &[(T, DateTime<Utc>)],
+    under: &[usize],
+    required: &BTreeSet<usize>,
+    needed: usize,
+    tree: &TopologyTree,
+    name_of: &impl Fn(&T) -> &'a str,
+) -> Vec<usize> {
+    let optional: Vec<usize> = under
+        .iter()
+        .copied()
+        .filter(|i| !required.contains(i))
+        .collect();
+    let wanted = needed - required.len();
+    let Some(&cutoff) = optional.get(wanted.saturating_sub(1)) else {
+        return required.iter().copied().collect();
+    };
+    let window_start = candidates[cutoff].1.max(
+        required
+            .iter()
+            .map(|&i| candidates[i].1)
+            .max()
+            .unwrap_or(candidates[cutoff].1),
+    );
+    let window: Vec<usize> = optional
+        .iter()
+        .copied()
+        .filter(|&i| candidates[i].1 <= window_start)
+        .collect();
+    let names: Vec<&str> = window.iter().map(|&i| name_of(&candidates[i].0)).collect();
+    let local = tree.select_local_nodes(&names, wanted);
+    let mut picked: Vec<usize> = required.iter().copied().collect();
+    for name in local {
+        if let Some(&index) = window
+            .iter()
+            .find(|&&i| name_of(&candidates[i].0) == name && !picked.contains(&i))
+        {
+            picked.push(index);
+        }
+    }
+    picked
+}
 
 /// Move the topologically closest `needed_nodes` candidates to the front.
 ///
@@ -106,6 +274,151 @@ mod tests {
 
     fn names(candidates: &[(&'static str, i64)]) -> Vec<&'static str> {
         candidates.iter().map(|(name, _)| *name).collect()
+    }
+
+    /// leaf0 = n1-n2, leaf1 = n3-n5, and optionally a spine over both.
+    fn enforced(spine: bool) -> TopologyTree {
+        let mut switches = vec![
+            SwitchConfig {
+                name: "leaf0".into(),
+                nodes: Some("n[1-2]".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "leaf1".into(),
+                nodes: Some("n[3-5]".into()),
+                switches: None,
+            },
+        ];
+        if spine {
+            switches.push(SwitchConfig {
+                name: "spine".into(),
+                nodes: None,
+                switches: Some("leaf0,leaf1".into()),
+            });
+        }
+        TopologyTree::from_switches(&switches)
+    }
+
+    fn place(
+        candidates: &[(&'static str, i64)],
+        needed: usize,
+        tree: &TopologyTree,
+        required: &[&str],
+    ) -> Result<Vec<(&'static str, i64)>, TopologyUnplaced> {
+        let candidates = candidates
+            .iter()
+            .map(|&(name, minutes)| (name, at(minutes)))
+            .collect();
+        place_in_tree(
+            candidates,
+            needed,
+            tree,
+            |name| required.contains(name),
+            |name| *name,
+        )
+        .map(|placed| {
+            placed
+                .into_iter()
+                .map(|(name, start)| (name, (start - at(0)).num_minutes()))
+                .collect()
+        })
+    }
+
+    fn sorted(placed: Vec<(&'static str, i64)>) -> Vec<&'static str> {
+        let mut names = names(&placed);
+        names.sort();
+        names
+    }
+
+    const ALL_NOW: [(&str, i64); 5] = [("n1", 0), ("n3", 0), ("n2", 0), ("n4", 0), ("n5", 0)];
+
+    #[test]
+    fn enforced_tree_places_on_the_lowest_best_fitting_switch() {
+        let tree = enforced(true);
+        assert_eq!(
+            sorted(place(&ALL_NOW, 2, &tree, &[]).unwrap()),
+            ["n1", "n2"]
+        );
+        assert_eq!(
+            sorted(place(&ALL_NOW, 3, &tree, &[]).unwrap()),
+            ["n3", "n4", "n5"]
+        );
+        let spanning = sorted(place(&ALL_NOW, 4, &tree, &[]).unwrap());
+        assert_eq!(spanning.len(), 4);
+        assert!(
+            ["n3", "n4", "n5"].iter().all(|n| spanning.contains(n)),
+            "{spanning:?}"
+        );
+    }
+
+    #[test]
+    fn enforced_tree_never_spans_disconnected_leaves() {
+        assert_eq!(
+            place(&ALL_NOW, 4, &enforced(false), &[]),
+            Err(TopologyUnplaced)
+        );
+        assert_eq!(
+            sorted(place(&ALL_NOW, 3, &enforced(false), &[]).unwrap()),
+            ["n3", "n4", "n5"]
+        );
+    }
+
+    #[test]
+    fn enforced_tree_waits_for_a_switch_instead_of_spanning() {
+        let tree = enforced(false);
+        let candidates = [("n1", 0), ("n3", 0), ("n2", 10), ("n4", 20), ("n5", 30)];
+        let placed = place(&candidates, 2, &tree, &[]).unwrap();
+        assert_eq!(sorted(placed.clone()), ["n1", "n2"]);
+        assert_eq!(placed.iter().map(|(_, start)| *start).max(), Some(10));
+    }
+
+    #[test]
+    fn enforced_tree_keeps_required_nodes_and_their_switch() {
+        let tree = enforced(false);
+        let placed = place(&ALL_NOW, 2, &tree, &["n4"]).unwrap();
+        assert_eq!(placed[0].0, "n4", "required nodes lead");
+        assert_eq!(sorted(placed), ["n3", "n4"]);
+        assert_eq!(
+            place(&ALL_NOW, 2, &tree, &["n1", "n3"]),
+            Err(TopologyUnplaced)
+        );
+    }
+
+    #[test]
+    fn enforced_tree_ignores_nodes_outside_the_topology() {
+        let tree = enforced(false);
+        let candidates = [("u1", 0), ("u2", 0), ("n4", 0), ("n5", 0)];
+        assert_eq!(
+            sorted(place(&candidates, 2, &tree, &[]).unwrap()),
+            ["n4", "n5"]
+        );
+        assert_eq!(
+            place(&[("u1", 0), ("u2", 0)], 2, &tree, &[]),
+            Err(TopologyUnplaced)
+        );
+        assert_eq!(place(&[("u1", 0)], 1, &tree, &[]).unwrap(), [("u1", 0)]);
+    }
+
+    #[test]
+    fn only_enforced_trees_constrain_placement() {
+        let named = |topology: Topology, enforced: bool| NamedTopology {
+            name: "t".into(),
+            cluster_default: true,
+            topology,
+            enforced,
+        };
+        let tree = named(Topology::Tree(enforced(true)), true);
+        assert!(enforced_tree(&tree, false, false).is_some());
+        assert!(
+            enforced_tree(&tree, true, false).is_none(),
+            "TopoOptional without --switches"
+        );
+        assert!(enforced_tree(&tree, true, true).is_some());
+        assert!(
+            enforced_tree(&named(Topology::Tree(enforced(true)), false), false, true).is_none()
+        );
+        assert!(enforced_tree(&named(Topology::Flat, true), false, true).is_none());
     }
 
     #[test]

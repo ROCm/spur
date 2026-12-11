@@ -24,7 +24,7 @@ use crate::partition_cap::{
     partition_cap_ok, planned_memory_adjustment, resolution_rank, TresCharge,
 };
 use crate::timeline::{CapCheck, NodeTimeline, PartitionCharge, UNLIMITED_JOB_DURATION};
-use crate::topology::order_by_locality;
+use crate::topology::{enforced_tree, order_by_locality, place_in_tree};
 use crate::traits::{AdmitAll, Assignment, ClusterState, JobStart, Scheduler, StartAdmission};
 
 /// Backfill scheduler.
@@ -86,6 +86,8 @@ enum UnplacedKind {
     PartitionCapNeverFits,
     /// Placeable, but the caller's admission refused the start or the future slot.
     RefusedAtStart,
+    /// No switch or block of the partition's enforced topology can hold the job.
+    TopologyUnavailable,
 }
 
 impl UnplacedKind {
@@ -100,6 +102,7 @@ impl UnplacedKind {
             Self::FutureSlotReserved => "future_slot_reserved",
             Self::PartitionCapNeverFits => "partition_cap_never_fits",
             Self::RefusedAtStart => "refused_at_start",
+            Self::TopologyUnavailable => "topology_unavailable",
         }
     }
 }
@@ -351,6 +354,16 @@ impl BackfillScheduler {
             report_unplaced: false,
             ..Self::new(self.max_jobs)
         }
+    }
+
+    /// Jobs the last `schedule()` left pending because no unit of their
+    /// enforced topology can hold them.
+    pub fn topology_unavailable_jobs(&self) -> Vec<JobId> {
+        self.last_outcome
+            .iter()
+            .filter(|(_, outcome)| outcome.kind == UnplacedKind::TopologyUnavailable)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     pub fn fabric_unavailable_jobs(&self) -> Vec<JobId> {
@@ -1824,13 +1837,36 @@ impl BackfillScheduler {
             return Err((UnplacedKind::TooFewCandidates, node_starts.len()));
         }
 
-        node_starts = order_by_locality(
-            node_starts,
-            needed_nodes,
-            job.spec.topology.as_deref(),
-            cluster.locality_for(scope.map(|s| s.partition.name.as_str())),
-            |ni| cluster.nodes[*ni].name.as_str(),
-        );
+        let named = cluster
+            .topologies
+            .for_partition(scope.map(|s| s.partition.name.as_str()));
+        node_starts = match enforced_tree(
+            named,
+            cluster.topologies.topo_optional(),
+            requests_switches(job),
+        ) {
+            Some(tree) => {
+                let candidates = node_starts.len();
+                place_in_tree(
+                    node_starts,
+                    needed_nodes,
+                    tree,
+                    |ni| {
+                        placement.nodelist_is_additive()
+                            && placement.is_listed(&cluster.nodes[*ni].name)
+                    },
+                    |ni| cluster.nodes[*ni].name.as_str(),
+                )
+                .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?
+            }
+            None => order_by_locality(
+                node_starts,
+                needed_nodes,
+                job.spec.topology.as_deref(),
+                named.topology.locality(),
+                |ni| cluster.nodes[*ni].name.as_str(),
+            ),
+        };
 
         if placement.nodelist_is_additive() {
             node_starts.sort_by_key(|(ni, _)| !placement.is_listed(&cluster.nodes[*ni].name));
@@ -1933,6 +1969,11 @@ fn stamp_allocation(node: &Node, alloc: &mut ResourceAllocations) {
     if let Some(layout) = node.core_layout.as_ref().filter(|l| l.pools().is_some()) {
         layout.stamp(alloc);
     }
+}
+
+/// Whether the job asks for a maximum leaf-switch count (`--switches`).
+fn requests_switches(_job: &Job) -> bool {
+    false
 }
 
 /// Placement is planned per candidate partition when one caps or reshapes the
@@ -4086,6 +4127,142 @@ mod tests {
         assert!(assignments[0].nodes.contains(&"node001".to_string()));
     }
 
+    /// Two leaves without a common parent; node002 and node004 are busy, so no
+    /// leaf has two free nodes now. node002 frees first.
+    fn split_leaves_cluster(
+        enforced: bool,
+    ) -> (
+        Vec<Node>,
+        HashMap<String, chrono::DateTime<Utc>>,
+        spur_core::topology::TopologySet,
+    ) {
+        use spur_core::topology::{NamedTopology, Topology, TopologySet};
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let mut nodes = make_nodes(4);
+        nodes[1].alloc_resources = ResourceAllocations::with_scalar(64, 0);
+        nodes[3].alloc_resources = ResourceAllocations::with_scalar(64, 0);
+        let busy_until = HashMap::from([
+            ("node002".into(), now + Duration::minutes(30)),
+            ("node004".into(), now + Duration::minutes(60)),
+        ]);
+        let tree = TopologyTree::from_switches(&[
+            SwitchConfig {
+                name: "leaf0".into(),
+                nodes: Some("node[001-002]".into()),
+                switches: None,
+            },
+            SwitchConfig {
+                name: "leaf1".into(),
+                nodes: Some("node[003-004]".into()),
+                switches: None,
+            },
+        ]);
+        let topologies = TopologySet::new(vec![NamedTopology {
+            name: "ib".into(),
+            cluster_default: true,
+            topology: Topology::Tree(tree),
+            enforced,
+        }])
+        .expect("valid set");
+        (nodes, busy_until, topologies)
+    }
+
+    #[test]
+    fn enforced_tree_waits_for_a_free_leaf_and_a_hint_spans_leaves() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        for enforced in [true, false] {
+            let (nodes, busy_until, topologies) = split_leaves_cluster(enforced);
+            let cluster = ClusterState {
+                nodes: &nodes,
+                partitions: &partitions,
+                reservations: &[],
+                topologies: &topologies,
+                fabric: None,
+                busy_until: &busy_until,
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            let mut job = make_job(1, 2, 1);
+            job.spec.topology = Some("tree".into());
+            let mut sched = BackfillScheduler::new(1);
+            let assignments = sched.schedule_jobs(&[job], &cluster, now, true, &mut AdmitAll);
+            if !enforced {
+                assert_eq!(assignments.len(), 1, "a hint may span leaves");
+                let nodes: HashSet<&str> =
+                    assignments[0].nodes.iter().map(String::as_str).collect();
+                assert_eq!(nodes, HashSet::from(["node001", "node003"]));
+                continue;
+            }
+            assert!(assignments.is_empty(), "no leaf has two free nodes now");
+            let (chosen, start) = &sched.planned_job_starts()[&1];
+            let chosen: HashSet<&str> = chosen.iter().map(String::as_str).collect();
+            assert_eq!(chosen, HashSet::from(["node001", "node002"]));
+            assert_eq!(*start, now + Duration::minutes(30));
+        }
+    }
+
+    #[test]
+    fn immediate_placement_honors_an_enforced_tree() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        for enforced in [true, false] {
+            let (nodes, busy_until, topologies) = split_leaves_cluster(enforced);
+            let cluster = ClusterState {
+                nodes: &nodes,
+                partitions: &partitions,
+                reservations: &[],
+                topologies: &topologies,
+                fabric: None,
+                busy_until: &busy_until,
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            let mut budget = crate::immediate::SearchBudget::default();
+            let request =
+                crate::immediate::PlacementRequest::new(&make_job(1, 2, 1), &cluster, &mut budget)
+                    .expect("within budget");
+            let placed = BackfillScheduler::new(1)
+                .place_now(&request, &cluster, now, &mut budget)
+                .expect("within budget");
+            assert_eq!(placed.is_some(), !enforced, "enforced={enforced}");
+        }
+    }
+
+    #[test]
+    fn enforced_tree_without_room_reports_the_topology() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let (nodes, busy_until, topologies) = split_leaves_cluster(true);
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let cluster = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &busy_until,
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
+        };
+        let mut sched = BackfillScheduler::new(1);
+        let assignments =
+            sched.schedule_jobs(&[make_job(1, 3, 1)], &cluster, now, true, &mut AdmitAll);
+        assert!(assignments.is_empty());
+        assert_eq!(sched.topology_unavailable_jobs(), [1]);
+    }
+
     #[test]
     fn each_partition_places_with_its_own_topology() {
         use spur_core::topology::{NamedTopology, Topology, TopologySet};
@@ -4155,7 +4332,7 @@ mod tests {
         };
         assert_eq!(placed("ib"), ["node001", "node003"]);
         assert_eq!(placed("plain"), ["node001", "node002"]);
-        assert_eq!(cluster.localities_for_job(&make_job(1, 2, 1)).len(), 0);
+        assert_eq!(cluster.placement_localities(&make_job(1, 2, 1)).len(), 0);
     }
 
     #[test]
