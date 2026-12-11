@@ -679,6 +679,9 @@ pub struct ClusterManager {
     /// The provisioning timeout the lifecycle loop runs with, fixed at construction. The agent's start
     /// gate derives from it, so a live config change must not move one without the other.
     k8s_provisioning_timeout_secs: u64,
+    /// The kubelet pull settings sent to each k0s node, fixed at construction like the timeout, so
+    /// a reload does not give the nodes of one cluster different values.
+    kubelet_pulls: spur_core::k0s::KubeletPullConfig,
     /// Live cluster configuration, swapped wholesale by `reconfigure()`.
     ///
     /// Held behind `RwLock<Arc<_>>` so `reconfigure` can atomically replace it
@@ -1299,6 +1302,10 @@ impl ClusterManager {
         self.k8s_provisioning_timeout_secs
     }
 
+    pub fn kubelet_pulls(&self) -> spur_core::k0s::KubeletPullConfig {
+        self.kubelet_pulls
+    }
+
     /// Swaps the live config as `reconfigure()` does, without its other effects.
     #[cfg(test)]
     pub(crate) fn replace_config_for_test(&self, config: SlurmConfig) {
@@ -1346,9 +1353,11 @@ impl ClusterManager {
                  effective value so the controller's timeout fires before the agent gives up"
             );
         }
+        let kubelet_pulls = config.cluster.kubelet_pulls();
         let cm = Self {
             cluster_loops_started,
             k8s_provisioning_timeout_secs,
+            kubelet_pulls,
             config: RwLock::new(Arc::new(config)),
             scheduler_interval_secs,
             config_path,
@@ -38944,6 +38953,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         };
         crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("both assigned", || {
@@ -38992,6 +39002,7 @@ state = "UP"
             cni: "calico".into(),
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         }
     }
 
@@ -39281,6 +39292,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: Some("node-a".into()),
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         };
         let mut tokens = crate::cluster_k8s::StartTracker::default();
         crate::cluster_k8s::reconcile_phase(
@@ -39309,6 +39321,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         }
     }
 
@@ -39522,6 +39535,7 @@ state = "UP"
             None,
             None,
             None,
+            None,
         );
         spawn_start_component(&cm, &mut starts, "node-a", request);
         assert!(starts.is_in_flight("node-a"));
@@ -39623,6 +39637,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         };
         let mut tokens = crate::cluster_k8s::StartTracker::default();
         // A token cached from the torn-down incarnation must not survive the Down tick: reusing it
@@ -39839,6 +39854,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         };
         crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("both nodes assigned k0s roles", || {
@@ -39893,6 +39909,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: Some("node-a".into()),
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         };
         crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("scoped nodes assigned", || {
@@ -40037,6 +40054,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         };
         crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("all four assigned", || {
@@ -40104,6 +40122,7 @@ state = "UP"
             cni: "kuberouter".into(),
             control_plane_node: None,
             provisioning_timeout: std::time::Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         };
         crate::cluster_k8s::provision_assignments(&cm, &net, &cm.k8s_cluster_views()[0]).unwrap();
         wait_for("all assigned", || {

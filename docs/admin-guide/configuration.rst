@@ -3629,6 +3629,18 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - Allow the controller to hand out a cluster-admin kubeconfig. Without
        verified identities it also lets the owner of a cluster job fetch that
        job's kubeconfig. Reloadable, so it can be turned off without a restart.
+   * - ``serialize_image_pulls``
+     - bool
+     - none
+     - Restart + ``spur k8s down``/``up``
+     - Kubelet ``serializeImagePulls`` on all k0s nodes. ``false`` lets the kubelet
+       pull more than one image at a time. See `Image pulls`_.
+   * - ``max_parallel_image_pulls``
+     - integer
+     - none (no limit)
+     - Restart + ``spur k8s down``/``up``
+     - Kubelet ``maxParallelImagePulls``. Must be 1 to 2147483647, and requires
+       ``serialize_image_pulls = false``. See `Image pulls`_.
    * - ``k0s_version``
      - string
      - pinned
@@ -3654,6 +3666,83 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
 
 See :doc:`/deployment/managed-kubernetes` for provisioning a Spur-owned cluster
 and for running a cluster as a job.
+
+.. _image-pulls:
+
+Image pulls
+"""""""""""
+
+By default, the kubelet of a k0s node pulls one image at a time. A small image
+then waits behind all large images that are in the queue before it. On a new GPU
+node with many large model images, this wait can be longer than 10 minutes.
+
+To let the kubelet pull images in parallel, set these fields on all controller
+nodes:
+
+.. code-block:: toml
+
+   [cluster]
+   serialize_image_pulls = false
+   max_parallel_image_pulls = 4  # example only, see the guidance below
+
+.. list-table:: Pull modes
+   :header-rows: 1
+   :widths: 25 25 50
+
+   * - ``serialize_image_pulls``
+     - ``max_parallel_image_pulls``
+     - Result
+   * - not set
+     - not set
+     - Spur does not change the kubelet. One pull at a time.
+   * - ``true``
+     - not set
+     - One pull at a time.
+   * - ``false``
+     - not set
+     - Parallel pulls, no limit.
+   * - ``false``
+     - ``N``
+     - A maximum of ``N`` pulls at the same time.
+   * - not set or ``true``
+     - ``N``
+     - Validation error. ``spurctld`` does not start.
+
+How to select the limit: the limit is a number of slots. When ``N`` large images
+fill all slots, a small image waits until one slot is free. Thus do one of these:
+
+- Set ``N`` larger than the number of large pulls that can run at the same time.
+- Do not set a limit. The disk and the network of the node must then be able to
+  take the load of all pulls at the same time.
+
+``spurctld`` reads the two fields at startup. When it starts k0s on a node, it
+sends the values to ``spurd``. ``spurd`` writes them into the kubelet drop-in
+file ``/etc/k0s/kubelet.conf.d/spurd.conf`` and gives the kubelet the
+``--config-dir`` flag. The values in the drop-in file replace the values from
+the k0s configuration. ``spurd`` does not read the two fields from its own
+``spur.conf``. In a controller HA setup, give the two fields the same values in
+the ``spur.conf`` of each ``spurctld``.
+
+When neither field is set, ``spurd`` removes its drop-in file, and the kubelet
+uses the values from k0s.
+
+An older ``spurd`` ignores the values. The kubelet on that node then pulls one
+image at a time. Update ``spurd`` on all k0s nodes before you set the fields.
+
+The kubelet reads the drop-in file only when it starts. To apply a change to a
+running cluster, do these steps. Do not use ``--reset``, because it removes
+``/var/lib/k0s`` and with it all the images on the node.
+
+1. Change the fields in ``spur.conf`` on each controller node and restart each
+   ``spurctld``.
+2. Run ``spur k8s down``. Wait until ``spur k8s status`` shows no k0s role.
+3. Run ``spur k8s up``.
+4. Make sure that the kubelet uses the values:
+
+   .. code-block:: bash
+
+      k0s kubectl get --raw "/api/v1/nodes/<node>/proxy/configz" \
+        | jq '.kubeletconfig | {serializeImagePulls, maxParallelImagePulls}'
 
 ``[federation]``, ``[topology]``, ``[burst_buffer]``
 ----------------------------------------------------

@@ -1703,6 +1703,9 @@ message StartClusterComponentRequest {
   optional string node_ip = 4;
   // The job this cluster belongs to. 0 = the cluster brought up with `spur k8s up`.
   uint32 cluster_job_id = 5;
+  // Rendered KubeletConfiguration drop-in for the kubelet `--config-dir`. Empty = the agent
+  // removes its drop-in, and the kubelet keeps the k0s values.
+  optional string kubelet_config = 6;
 }
 message StartClusterComponentResponse {
   bool started = 1;
