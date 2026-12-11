@@ -7066,6 +7066,12 @@ fn node_to_proto(node: &spur_core::node::Node) -> NodeInfo {
             })
             .collect(),
         capabilities: node.capabilities.clone(),
+        node_addr: node.address.clone().unwrap_or_else(|| node.name.clone()),
+        node_hostname: if node.hostname.is_empty() {
+            node.name.clone()
+        } else {
+            node.hostname.clone()
+        },
     }
 }
 
@@ -20028,6 +20034,23 @@ mod tests {
         assert_eq!(
             stored("sbatch \u{1b}[2Kjob.sh"),
             Some("sbatch  [2Kjob.sh".to_string())
+        );
+    }
+
+    #[test]
+    fn node_to_proto_reports_address_and_hostname_like_slurm() {
+        let mut node = spur_core::node::Node::new("n1".into(), Default::default());
+        let info = node_to_proto(&node);
+        assert_eq!(
+            (info.node_addr.as_str(), info.node_hostname.as_str()),
+            ("n1", "n1")
+        );
+        node.address = Some("10.0.0.7".into());
+        node.hostname = "host-7".into();
+        let info = node_to_proto(&node);
+        assert_eq!(
+            (info.node_addr.as_str(), info.node_hostname.as_str()),
+            ("10.0.0.7", "host-7")
         );
     }
 
