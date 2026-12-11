@@ -251,7 +251,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
     // eviction is not just churn: it defeats the priority order, because the cheapest
     // victim goes first and the dearer one follows a second later anyway. Remember
     // which reclaimer has capacity in flight and leave it alone until it lands.
-    let mut reclaim_in_flight: HashMap<spur_core::job::JobId, DateTime<Utc>> = HashMap::new();
+    let mut reclaim_in_flight: HashMap<spur_core::job::JobId, ReclaimInFlight> = HashMap::new();
     let mut was_leader = false;
 
     loop {
@@ -323,10 +323,18 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
         // stay fresh even with nothing schedulable.
         let ClassifiedPass {
             jobs: mut pending,
-            idle_fill_candidates,
+            mut idle_fill_candidates,
             mut limits,
             stage_in,
         } = cluster.apply_classification(cluster.classify_pending_jobs());
+        hold_for_reclaims_in_flight(
+            &mut reclaim_in_flight,
+            Utc::now(),
+            &mut pending,
+            &mut idle_fill_candidates,
+            |job| cluster.resolve_qos(job),
+            |id| job_is_pending(&cluster, id),
+        );
         if pending.is_empty() && idle_fill_candidates.is_empty() {
             cluster.stage_in_and_report_refusals(&stage_in, &mut limits);
             // Nothing pending means nothing can be planned either.
@@ -1132,7 +1140,7 @@ impl Placement<'_> {
         view: &PassView,
         scheduler: &BackfillScheduler,
         limits: &mut LimitAdmission<'_>,
-        reclaim_in_flight: &mut HashMap<spur_core::job::JobId, DateTime<Utc>>,
+        reclaim_in_flight: &mut HashMap<spur_core::job::JobId, ReclaimInFlight>,
         interval_secs: u64,
     ) -> DispatchDecision {
         if self.assignments.len() == self.pending.len() {
@@ -1162,8 +1170,6 @@ impl Placement<'_> {
         // recovering lent capacity is preferable to evicting a job with a claim to it.
         let config = cluster.config();
         if config.scheduler.idle_fill_enabled {
-            let now = Utc::now();
-            reclaim_in_flight.retain(|_, until| *until > now);
             let reclaimers = reclaimers(
                 self.pending,
                 self.assignments,
@@ -1171,7 +1177,7 @@ impl Placement<'_> {
                 limits,
                 &view.fabric,
             );
-            let (freed, owner) = reclaim_for_unplaced(
+            if let Some(reclaim) = reclaim_for_unplaced(
                 cluster,
                 &reclaimers,
                 self.borrowers,
@@ -1181,19 +1187,20 @@ impl Placement<'_> {
                 &mut SearchBudget::default(),
                 |job| limits.fits(job),
             )
-            .await;
-            if !freed.is_empty() {
+            .await
+            {
                 // Cancel delivery precedes workload exit. Give the owner the kill
                 // grace plus a scheduler tick before looking for another victim.
                 let kill_wait = cluster.config().scheduler.effective_kill_wait_secs();
-                for node in &freed {
+                for node in &reclaim.freed_nodes {
                     cluster.cool_down_node_for(node, Duration::from_secs(kill_wait as u64));
                 }
-                if let Some(id) = owner {
-                    let settle =
-                        chrono::Duration::seconds(kill_wait as i64 + interval_secs as i64 + 1);
-                    reclaim_in_flight.insert(id, Utc::now() + settle);
-                }
+                let settle = chrono::Duration::seconds(kill_wait as i64 + interval_secs as i64 + 1);
+                let until = Utc::now() + settle;
+                let reject_cooldown = config.controller.dispatch_reject_cooldown_secs;
+                let cap = until + chrono::Duration::seconds(reject_cooldown as i64);
+                reclaim_in_flight
+                    .insert(reclaim.reclaimer, ReclaimInFlight::new(reclaim, until, cap));
                 return DispatchDecision::Reclaimed;
             }
         }
@@ -1277,12 +1284,30 @@ impl TestPass<'_> {
 
 #[cfg(test)]
 pub(crate) fn test_pass(cluster: &ClusterManager) -> TestPass<'_> {
+    test_pass_with_reclaims(cluster, &mut HashMap::new(), Utc::now())
+}
+
+/// [`test_pass`] with `in_flight` held as the loop holds it at `now`.
+#[cfg(test)]
+pub(crate) fn test_pass_with_reclaims<'a>(
+    cluster: &'a ClusterManager,
+    in_flight: &mut HashMap<spur_core::job::JobId, ReclaimInFlight>,
+    now: DateTime<Utc>,
+) -> TestPass<'a> {
     let ClassifiedPass {
         jobs: mut pending,
-        idle_fill_candidates,
+        mut idle_fill_candidates,
         mut limits,
         stage_in,
     } = cluster.apply_classification(cluster.classify_pending_jobs());
+    hold_for_reclaims_in_flight(
+        in_flight,
+        now,
+        &mut pending,
+        &mut idle_fill_candidates,
+        |job| cluster.resolve_qos(job),
+        |id| job_is_pending(cluster, id),
+    );
     let in_quota = pending.len();
     let view = PassView::read(cluster, &pending);
     pending.extend(idle_fill_candidates.into_iter().map(|mut job| {
@@ -1739,7 +1764,8 @@ pub(crate) async fn reclaim_for(
         |_| true,
     )
     .await
-    .0
+    .map(|reclaim| reclaim.freed_nodes)
+    .unwrap_or_default()
 }
 
 /// The victim search over a given pass state, as the scheduler loop runs it.
@@ -2353,13 +2379,103 @@ fn idle_fill_exempt_window(base_secs: u32, preempt_requeue_count: u32) -> i64 {
         .min(CAP_SECS)
 }
 
+/// A reclaim whose freed capacity stays held for its reclaimer until `until`: the kill
+/// wait, one scheduler interval and 1 s after the reclaim. While the reclaimer is still
+/// pending the hold lasts up to `cap`, which adds `dispatch_reject_cooldown_secs`: a
+/// first dispatch the agent rejects (the victim still holds the GPUs) puts the
+/// reclaimer in a back-off, and without the hold its victim would retake the nodes.
+pub(crate) struct ReclaimInFlight {
+    until: DateTime<Utc>,
+    cap: DateTime<Utc>,
+    reclaim: Reclaim,
+}
+
+impl ReclaimInFlight {
+    pub(crate) fn new(reclaim: Reclaim, until: DateTime<Utc>, cap: DateTime<Utc>) -> Self {
+        Self {
+            until,
+            cap,
+            reclaim,
+        }
+    }
+}
+
+/// Drops the reclaims settled by `now` and holds the capacity of the others for their
+/// reclaimers. A requeued victim is pending again, and when it sorts ahead of its
+/// reclaimer (equal priority, lower job ID, or a burst QOS with a higher priority) it
+/// would retake the freed capacity, and the reclaimer would reclaim it again after
+/// the exempt window, forever. Any other pending job the reclaimer may evict starts
+/// the same loop, so it is kept off the freed nodes. `qos` resolves a job's QOS.
+/// A reclaim settles at `until`, or at `cap` while `is_pending` says its reclaimer is
+/// still pending. `is_pending` reads the job state, not the pass lists: a reclaimer in
+/// its dispatch back-off is pending but absent from them.
+pub(crate) fn hold_for_reclaims_in_flight(
+    in_flight: &mut HashMap<spur_core::job::JobId, ReclaimInFlight>,
+    now: DateTime<Utc>,
+    in_quota: &mut Vec<spur_core::job::Job>,
+    borrowers: &mut Vec<spur_core::job::Job>,
+    qos: impl Fn(&spur_core::job::Job) -> spur_core::accounting::Qos,
+    is_pending: impl Fn(spur_core::job::JobId) -> bool,
+) {
+    in_flight.retain(|reclaimer, r| r.until > now || (r.cap > now && is_pending(*reclaimer)));
+    if in_flight.is_empty() {
+        return;
+    }
+    let victims: HashSet<spur_core::job::JobId> = in_flight
+        .values()
+        .flat_map(|r| r.reclaim.victims.iter().copied())
+        .collect();
+    for (jobs, borrowed) in [(in_quota, false), (borrowers, true)] {
+        jobs.retain(|job| !victims.contains(&job.job_id));
+        for job in jobs.iter_mut() {
+            let qos = qos(job);
+            if !borrowed && !qos.idle_fill_preemptable {
+                continue;
+            }
+            let freed = in_flight
+                .iter()
+                .filter(|(reclaimer, r)| {
+                    **reclaimer != job.job_id && r.reclaim.ceiling.is_none_or(|c| qos.priority < c)
+                })
+                .flat_map(|(_, r)| r.reclaim.freed_nodes.iter().map(String::as_str));
+            let exclude: Vec<&str> = job
+                .spec
+                .exclude
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .into_iter()
+                .chain(freed)
+                .collect();
+            if !exclude.is_empty() {
+                job.spec.exclude = Some(exclude.join(","));
+            }
+        }
+    }
+}
+
+fn job_is_pending(cluster: &ClusterManager, id: spur_core::job::JobId) -> bool {
+    cluster
+        .get_job(id)
+        .is_some_and(|job| job.state == spur_core::job::JobState::Pending)
+}
+
+/// The outcome of one reclaim: the nodes freed, which the caller holds out of the
+/// next cycle for the kill wait, and the jobs evicted.
+pub(crate) struct Reclaim {
+    reclaimer: spur_core::job::JobId,
+    freed_nodes: Vec<String>,
+    victims: Vec<spur_core::job::JobId>,
+    /// An opportunistic reclaimer's QOS priority: it evicts only work strictly below it.
+    ceiling: Option<i32>,
+}
+
 /// The jobs in `pending` the pass didn't start that idle-fill reclaim may free nodes
 /// for. Nodes can't help a job its limits refused: freeing them would evict a
 /// borrowed run for nothing.
 fn reclaimers<'j>(
     pending: &'j [spur_core::job::Job],
     assignments: &[Assignment],
-    in_flight: &HashMap<spur_core::job::JobId, DateTime<Utc>>,
+    in_flight: &HashMap<spur_core::job::JobId, ReclaimInFlight>,
     limits: &LimitAdmission<'_>,
     fabric: &spur_sched::traits::FabricSchedulingContext,
 ) -> Vec<&'j spur_core::job::Job> {
@@ -2428,8 +2544,7 @@ fn reclaim_may_help(
 }
 
 /// Reclaim capacity lent to borrowed jobs, on behalf of in-quota jobs the pass could
-/// not place. Returns the nodes freed, which the caller holds out of the next cycle
-/// until the agents have confirmed the kill.
+/// not place.
 ///
 /// Separate from `try_preempt`: the pool is borrowed runs, an opportunistic
 /// reclaimer sits under a QOS priority ceiling, and the eviction is always
@@ -2451,16 +2566,16 @@ pub(crate) async fn reclaim_for_unplaced(
     assigned: &[Assignment],
     budget: &mut SearchBudget,
     fits: impl Fn(&spur_core::job::Job) -> bool,
-) -> (Vec<String>, Option<spur_core::job::JobId>) {
+) -> Option<Reclaim> {
     let exempt_secs = sched.idle_fill_exempt_secs;
     let now = Utc::now();
     if unplaced.is_empty() || !reclaim_may_help(cluster, exempt_secs, now) {
-        return (Vec::new(), None);
+        return None;
     }
     let Some(snapshot) = PreemptionSnapshot::capture(cluster, cluster_state, assigned, now, budget)
     else {
         warn!("reclaim snapshot deferred: input limit, work limit, or inconsistent allocation records");
-        return (Vec::new(), None);
+        return None;
     };
     let snapshot_state = snapshot.state(cluster_state);
     let cluster_state = &snapshot_state;
@@ -2515,7 +2630,7 @@ pub(crate) async fn reclaim_for_unplaced(
         });
     }
     if reclaimable.is_empty() {
-        return (Vec::new(), None);
+        return None;
     }
 
     let reclaimable_ids: HashSet<spur_core::job::JobId> =
@@ -2573,6 +2688,7 @@ pub(crate) async fn reclaim_for_unplaced(
         };
 
         let mut freed = Vec::new();
+        let mut evicted = Vec::new();
         for victim in reclaimable.iter().filter(|r| victims.contains(&r.job_id)) {
             // Always requeue, whatever PreemptMode the victim's QOS or partition
             // configures. Suspend never releases the allocation, which is the one
@@ -2608,6 +2724,7 @@ pub(crate) async fn reclaim_for_unplaced(
                     )
                     .await;
                     freed.extend(victim.nodes.iter().cloned());
+                    evicted.push(victim.job_id);
                 }
                 Err(e) => {
                     follow_late_preemption(
@@ -2626,10 +2743,15 @@ pub(crate) async fn reclaim_for_unplaced(
         if !freed.is_empty() {
             // One reclaim per cycle: the next pass re-derives everything from the
             // committed state rather than reasoning about a half-applied plan.
-            return (freed, Some(reclaimer.job_id));
+            return Some(Reclaim {
+                reclaimer: reclaimer.job_id,
+                freed_nodes: freed,
+                victims: evicted,
+                ceiling,
+            });
         }
     }
-    (Vec::new(), None)
+    None
 }
 
 /// A heap entry: QOS cost, then the configured order, then node name. The index and
@@ -7115,6 +7237,218 @@ pub(crate) mod tests {
             assert!(victim_set_with_handoffs(&fits, &pool, &nodes, &HashMap::new()).is_some());
         }
 
+        fn queued(id: spur_core::job::JobId, qos: Option<&str>) -> Job {
+            let mut job = reclaimer(1, 1);
+            job.job_id = id;
+            job.spec.qos = qos.map(String::from);
+            job
+        }
+
+        fn in_flight(
+            reclaimer: spur_core::job::JobId,
+            victims: Vec<spur_core::job::JobId>,
+            ceiling: Option<i32>,
+            until: DateTime<Utc>,
+        ) -> (spur_core::job::JobId, ReclaimInFlight) {
+            let reclaim = Reclaim {
+                reclaimer,
+                freed_nodes: vec!["n1".into()],
+                victims,
+                ceiling,
+            };
+            (reclaimer, ReclaimInFlight::new(reclaim, until, until))
+        }
+
+        /// `burst` (priority 5) and `dear` (priority 20) are reclaimable through
+        /// their QOS flag; every other job's QOS is the default.
+        fn test_qos(job: &Job) -> spur_core::accounting::Qos {
+            let priority = match job.spec.qos.as_deref() {
+                Some("burst") => 5,
+                Some("dear") => 20,
+                _ => return Default::default(),
+            };
+            spur_core::accounting::Qos {
+                priority,
+                idle_fill_preemptable: true,
+                ..Default::default()
+            }
+        }
+
+        fn job_ids(jobs: &[Job]) -> Vec<spur_core::job::JobId> {
+            jobs.iter().map(|j| j.job_id).collect()
+        }
+
+        fn excluded(jobs: &[Job]) -> Vec<Option<&str>> {
+            jobs.iter().map(|j| j.spec.exclude.as_deref()).collect()
+        }
+
+        #[test]
+        fn a_reclaim_holds_its_victims_until_it_expires() {
+            let now = Utc::now();
+            let until = now + chrono::Duration::seconds(10);
+            let mut reclaims = HashMap::from([in_flight(2, vec![1], None, until)]);
+            let mut pending = vec![queued(1, None), queued(2, None), queued(3, None)];
+
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
+            assert_eq!(
+                job_ids(&pending),
+                vec![2, 3],
+                "the victim must not compete with its reclaimer"
+            );
+
+            let mut pending = vec![queued(1, None)];
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                until,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
+            assert_eq!(
+                job_ids(&pending),
+                vec![1],
+                "a settled reclaim holds nothing back"
+            );
+            assert!(reclaims.is_empty());
+        }
+
+        #[test]
+        fn a_reclaim_holds_its_victims_past_the_timer_while_its_reclaimer_is_pending() {
+            let now = Utc::now();
+            let until = now + chrono::Duration::seconds(10);
+            let cap = until + chrono::Duration::seconds(30);
+            let held = || {
+                let (claim, r) = in_flight(2, vec![1], None, until);
+                HashMap::from([(claim, ReclaimInFlight { cap, ..r })])
+            };
+            // The rejected reclaimer waits out its back-off, so it is not in the pass.
+            let pass = |reclaims: &mut HashMap<_, _>, at, pending: bool| {
+                let mut jobs = vec![queued(1, None), queued(3, None)];
+                hold_for_reclaims_in_flight(reclaims, at, &mut jobs, &mut vec![], test_qos, |_| {
+                    pending
+                });
+                job_ids(&jobs)
+            };
+
+            let mut reclaims = held();
+            assert_eq!(pass(&mut reclaims, until, true), vec![3]);
+            assert_eq!(
+                pass(&mut reclaims, cap, true),
+                vec![1, 3],
+                "released at the cap"
+            );
+            assert!(reclaims.is_empty());
+
+            let mut reclaims = held();
+            assert_eq!(
+                pass(&mut reclaims, until, false),
+                vec![1, 3],
+                "released when the reclaimer has left Pending"
+            );
+        }
+
+        #[test]
+        fn overlapping_reclaims_hold_all_victims_without_reordering_other_jobs() {
+            let now = Utc::now();
+            let mut reclaims = HashMap::from([
+                in_flight(5, vec![1, 2], None, now + chrono::Duration::seconds(10)),
+                in_flight(6, vec![2, 3], None, now + chrono::Duration::seconds(20)),
+            ]);
+            let candidates: Vec<_> = [6, 1, 4, 2, 5, 3].map(|id| queued(id, None)).into();
+
+            let mut pending = candidates.clone();
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
+            assert_eq!(job_ids(&pending), vec![6, 4, 5]);
+
+            let mut pending = candidates;
+            let later = now + chrono::Duration::seconds(15);
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                later,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
+            assert_eq!(job_ids(&pending), vec![6, 1, 4, 5]);
+        }
+
+        #[test]
+        fn a_reclaim_keeps_every_job_its_reclaimer_may_evict_off_the_freed_nodes() {
+            let now = Utc::now();
+            let until = now + chrono::Duration::seconds(10);
+            let mut reclaims = HashMap::from([in_flight(9, vec![1], None, until)]);
+            let mut burst_elsewhere = queued(3, Some("burst"));
+            burst_elsewhere.spec.exclude = Some("n9".into());
+            let mut pending = vec![queued(2, Some("burst")), burst_elsewhere, queued(4, None)];
+            let mut borrowers = vec![queued(5, None)];
+
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut borrowers,
+                test_qos,
+                |_| true,
+            );
+            assert_eq!(excluded(&pending), vec![Some("n1"), Some("n9,n1"), None]);
+            assert_eq!(excluded(&borrowers), vec![Some("n1")]);
+
+            let mut pending = vec![queued(2, Some("burst"))];
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                until,
+                &mut pending,
+                &mut vec![],
+                test_qos,
+                |_| true,
+            );
+            assert_eq!(
+                excluded(&pending),
+                vec![None],
+                "an expired reclaim frees the nodes"
+            );
+        }
+
+        #[test]
+        fn an_opportunistic_reclaim_keeps_off_only_the_jobs_below_its_priority() {
+            let now = Utc::now();
+            let until = now + chrono::Duration::seconds(10);
+            let mut reclaims = HashMap::from([in_flight(9, vec![1], Some(10), until)]);
+            let mut pending = vec![queued(2, Some("burst")), queued(3, Some("dear"))];
+            let mut borrowers = vec![queued(9, Some("burst")), queued(4, Some("dear"))];
+
+            hold_for_reclaims_in_flight(
+                &mut reclaims,
+                now,
+                &mut pending,
+                &mut borrowers,
+                test_qos,
+                |_| true,
+            );
+            assert_eq!(excluded(&pending), vec![Some("n1"), None]);
+            assert_eq!(
+                excluded(&borrowers),
+                vec![None, None],
+                "nor the reclaimer itself"
+            );
+        }
+
         #[test]
         fn an_unplaceable_job_evicts_nothing_however_long_it_waits() {
             // The denial-of-service `try_preempt` would have allowed (D2): a job that
@@ -9525,6 +9859,193 @@ pub(crate) mod tests {
             assert_eq!(after.state, JobState::Running);
             assert!(after.preempt_grace().is_some());
             assert_eq!(suspend_calls.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn reclaim_reports_evicted_jobs_and_leaves_unplaceable_requests_alone() {
+            use spur_core::accounting::Qos;
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, cancel_calls) = spawn_mock_agent().await;
+            register_node_at(&cm, "n1", addr);
+            cm.qos_cache().insert(Qos {
+                name: "burst".into(),
+                idle_fill_preemptable: true,
+                ..Default::default()
+            });
+            let victim = submit_and_wait(
+                &cm,
+                JobSpec {
+                    user: "testuser".into(),
+                    qos: Some("burst".into()),
+                    cpus_per_task: 4,
+                    ..Default::default()
+                },
+            );
+            let allocation = ResourceAllocations::with_scalar(4, 0);
+            cm.start_job(
+                victim,
+                vec!["n1".into()],
+                allocation.clone(),
+                HashMap::from([("n1".into(), allocation)]),
+            )
+            .unwrap();
+            settle(&cm, victim, JobState::Running);
+            let reclaimer_id = submit_and_wait(
+                &cm,
+                JobSpec {
+                    user: "testuser".into(),
+                    cpus_per_task: 4,
+                    ..Default::default()
+                },
+            );
+            let mut reclaimer = cm.get_job(reclaimer_id).unwrap();
+            let nodes = cm.get_nodes();
+            let state = ClusterState {
+                nodes: &nodes,
+                partitions: &[],
+                reservations: &[],
+                topologies: &spur_core::topology::TopologySet::default(),
+                fabric: None,
+                busy_until: &HashMap::new(),
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            let mut sched = cm.config().scheduler.clone();
+            sched.idle_fill_exempt_secs = 0;
+
+            reclaimer.spec.cpus_per_task = 5;
+            assert!(reclaim_for_unplaced(
+                &cm,
+                &[&reclaimer],
+                &HashSet::new(),
+                &state,
+                &sched,
+                &[],
+                &mut SearchBudget::default(),
+                |_| true,
+            )
+            .await
+            .is_none());
+            assert_eq!(cm.get_job(victim).unwrap().state, JobState::Running);
+            assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
+
+            reclaimer.spec.cpus_per_task = 4;
+            let reclaim = reclaim_for_unplaced(
+                &cm,
+                &[&reclaimer],
+                &HashSet::new(),
+                &state,
+                &sched,
+                &[],
+                &mut SearchBudget::default(),
+                |_| true,
+            )
+            .await
+            .expect("the claim can run after the burst job is requeued");
+            assert_eq!(reclaim.reclaimer, reclaimer_id);
+            assert_eq!(reclaim.freed_nodes, vec!["n1"]);
+            assert_eq!(reclaim.victims, vec![victim]);
+            assert!(cancel_calls.load(Ordering::SeqCst) >= 1);
+            settle(&cm, victim, JobState::Pending);
+            let requeued = cm.get_job(victim).unwrap();
+            assert_eq!(requeued.preempt_requeue_count, 1);
+            assert!(requeued.allocated_nodes.is_empty());
+
+            assert!(reclaim_for_unplaced(
+                &cm,
+                &[&reclaimer],
+                &HashSet::new(),
+                &state,
+                &sched,
+                &[],
+                &mut SearchBudget::default(),
+                |_| true,
+            )
+            .await
+            .is_none());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_second_burst_job_does_not_take_the_capacity_reclaimed_for_a_claim() {
+            use spur_core::accounting::Qos;
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_at(&cm, "n1", addr);
+            cm.qos_cache().insert(Qos {
+                name: "burst".into(),
+                idle_fill_preemptable: true,
+                ..Default::default()
+            });
+            let spec = |qos: Option<&str>| JobSpec {
+                user: "testuser".into(),
+                qos: qos.map(String::from),
+                cpus_per_task: 4,
+                time_limit: Some(chrono::Duration::minutes(10)),
+                ..Default::default()
+            };
+            let running = submit_and_wait(&cm, spec(Some("burst")));
+            let allocation = ResourceAllocations::with_scalar(4, 0);
+            cm.start_job(
+                running,
+                vec!["n1".into()],
+                allocation.clone(),
+                HashMap::from([("n1".into(), allocation)]),
+            )
+            .unwrap();
+            settle(&cm, running, JobState::Running);
+            let queued_burst = submit_and_wait(&cm, spec(Some("burst")));
+            let claim = submit_and_wait(&cm, spec(None));
+
+            let nodes = cm.get_nodes();
+            let state = ClusterState {
+                nodes: &nodes,
+                partitions: &[],
+                reservations: &[],
+                topologies: &spur_core::topology::TopologySet::default(),
+                fabric: None,
+                busy_until: &HashMap::new(),
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            let mut sched = cm.config().scheduler.clone();
+            sched.idle_fill_exempt_secs = 0;
+            let reclaim = reclaim_for_unplaced(
+                &cm,
+                &[&cm.get_job(claim).unwrap()],
+                &HashSet::new(),
+                &state,
+                &sched,
+                &[],
+                &mut SearchBudget::default(),
+                |_| true,
+            )
+            .await
+            .expect("the claim can run after the running burst job is requeued");
+            assert_eq!(reclaim.victims, vec![running]);
+            settle(&cm, running, JobState::Pending);
+
+            let now = Utc::now();
+            let until = now + chrono::Duration::seconds(10);
+            let mut reclaims =
+                HashMap::from([(claim, ReclaimInFlight::new(reclaim, until, until))]);
+            assert_eq!(
+                test_pass_with_reclaims(&cm, &mut reclaims, now).started(),
+                vec![claim],
+                "neither burst job may take the reclaimed node"
+            );
+            let started = test_pass_with_reclaims(&cm, &mut reclaims, until).started();
+            assert!(
+                started.contains(&queued_burst) || started.contains(&running),
+                "without the hold a burst job sorts first and retakes the node: {started:?}"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13809,18 +14330,12 @@ pub(crate) mod tests {
                     ..Default::default()
                 });
 
-                let (freed, freed_for) = reclaim_once(&cm, &hunter).await;
-
-                assert!(freed.is_empty());
-                assert_eq!(freed_for, None);
+                assert!(reclaim_once(&cm, &hunter).await.is_none());
                 let bystander = cm.get_job(bystander.job_id).unwrap();
                 assert_eq!(bystander.state, JobState::Running);
             }
 
-            async fn reclaim_once(
-                cm: &Arc<ClusterManager>,
-                reclaimer: &Job,
-            ) -> (Vec<String>, Option<spur_core::job::JobId>) {
+            async fn reclaim_once(cm: &Arc<ClusterManager>, reclaimer: &Job) -> Option<Reclaim> {
                 let nodes = cm.get_nodes();
                 let partitions = cm.get_partitions();
                 let reservations = cm.get_reservations();
@@ -14180,7 +14695,7 @@ pub(crate) mod tests {
 
                 let mut sched = cm.config().scheduler.clone();
                 sched.idle_fill_exempt_secs = 0;
-                let (freed, freed_for) = reclaim_for_unplaced(
+                let reclaim = reclaim_for_unplaced(
                     &cm,
                     &[&hunter],
                     &HashSet::new(),
@@ -14192,8 +14707,7 @@ pub(crate) mod tests {
                 )
                 .await;
 
-                assert!(freed.is_empty());
-                assert_eq!(freed_for, None);
+                assert!(reclaim.is_none());
                 let job = cm.get_job(borrowed).unwrap();
                 assert_eq!(job.state, JobState::Running);
                 assert!(job.preempt_pending.is_some());

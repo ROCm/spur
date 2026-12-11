@@ -886,7 +886,8 @@ usual output.
 Values that contain spaces, such as a node's ``Reason=`` or a job's
 ``Comment=``, are printed as-is, so a field-splitting parser should anchor on
 the next ``Key=`` rather than on whitespace alone. Repeated lines become
-repeated keys on the one line (a node prints one ``GPUDevice=`` group per GPU),
+repeated keys on the one line (a node prints one ``GPUDevice=`` group per GPU
+and one ``NICDevice=`` group per AI NIC),
 so a parser that builds a key-to-value map keeps only the last of them.
 
 Expanding node lists — ``scontrol show hostnames`` / ``hostlist``
