@@ -8737,8 +8737,12 @@ mod tests {
             cluster: &crate::cluster::ClusterManager,
             spec: &spur_core::job::JobSpec,
         ) -> Option<crate::k8s_submit::K8sStartRefusal> {
-            crate::scheduler_loop::cluster_job_start_refusal(cluster, spec, &[], |_| Ok(Vec::new()))
-                .await
+            crate::scheduler_loop::cluster_job_start_refusal(
+                cluster,
+                spec,
+                &[],
+                &crate::scheduler_loop::OwnerGroups::none(),
+            )
         }
         assert_eq!(start(&svc.cluster, &spec).await, None);
 
@@ -8773,11 +8777,12 @@ mod tests {
         // Submit and start must agree: disabled auth permits the owner at start too, so a non-root,
         // non-operator owner is not cancelled after being admitted.
         let stored = svc.cluster.get_job(id).unwrap().spec;
-        let refusal =
-            crate::scheduler_loop::cluster_job_start_refusal(&svc.cluster, &stored, &[], |_| {
-                Ok(Vec::new())
-            })
-            .await;
+        let refusal = crate::scheduler_loop::cluster_job_start_refusal(
+            &svc.cluster,
+            &stored,
+            &[],
+            &crate::scheduler_loop::OwnerGroups::none(),
+        );
         assert_eq!(refusal, None, "disabled auth permits the owner at start");
     }
 

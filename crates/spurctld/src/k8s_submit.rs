@@ -271,6 +271,15 @@ pub fn k8s_submit_grant(auth: &AuthConfig, inputs: SubmitInputs<'_>) -> SubmitGr
     }
 }
 
+/// Whether the owner's grant stands whatever the evidence says, so reading it is pointless.
+pub fn grant_stands_without_evidence(
+    owner: &str,
+    auth_disabled: bool,
+    submit_grant_unverifiable: bool,
+) -> bool {
+    auth_disabled || submit_grant_unverifiable || owner == "root"
+}
+
 /// The owner-privilege re-check, run at start and at submit to decide whether the submit verdict can
 /// be re-read. It catches a revoked owner; an unreadable source defers rather than cancels.
 pub fn evaluate_grant(
@@ -279,7 +288,9 @@ pub fn evaluate_grant(
     auth_disabled: bool,
     submit_grant_unverifiable: bool,
 ) -> StartGrant {
-    if auth_disabled || submit_grant_unverifiable || owner == "root" || evidence.permits {
+    if grant_stands_without_evidence(owner, auth_disabled, submit_grant_unverifiable)
+        || evidence.permits
+    {
         return StartGrant::Permitted;
     }
     if evidence.complete {

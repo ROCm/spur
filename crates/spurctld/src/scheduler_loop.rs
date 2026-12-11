@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -425,29 +425,15 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             DispatchDecision::Dispatch { .. } => {}
         }
 
-        let mut jobs_started_cycle = 0u64;
-        let total_assignments = assignments.len();
-        for (done, assignment) in assignments.into_iter().enumerate() {
-            // `Assignment` carries no tier information, but this loop appended the
-            // candidates, so results are tagged by job-ID membership rather than by
-            // changing the scheduler's signature (§5.2).
-            let borrowed = borrow_ids.contains(&assignment.job_id);
-            let started = process_assignment(cluster.clone(), assignment, borrowed).await;
-            progress.mark();
-            if started {
-                jobs_started_cycle += 1;
-                continue;
-            }
-            // openraft never steps down on lost quorum, so re-confirm before the
-            // next assignment's prolog and placement write.
-            if !raft.ensure_leader().await {
-                info!(
-                    skipped = total_assignments - done - 1,
-                    "leadership not confirmed mid-pass; leaving the remaining assignments"
-                );
-                break;
-            }
-        }
+        let jobs_started_cycle = start_assignments(
+            &cluster,
+            &placement,
+            |user| crate::k8s_submit::lookup_owner_groups(&user),
+            OWNER_GROUP_LOOKUP_TIMEOUT,
+            || raft.ensure_leader(),
+            &progress,
+        )
+        .await;
 
         let cycle_time_us = cycle_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         cluster.record_sched_cycle(
@@ -457,6 +443,65 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             hit_depth_limit,
         );
     }
+}
+
+/// Starts a pass's assignments one after another and returns how many jobs started. The owners'
+/// groups are read once up front, so a slow group source delays the pass by one lookup bound
+/// instead of one per cluster job.
+async fn start_assignments<L, C, Fut>(
+    cluster: &Arc<ClusterManager>,
+    placement: &Placement<'_>,
+    lookup: L,
+    lookup_bound: Duration,
+    still_leader: C,
+    progress: &ProgressMark,
+) -> u64
+where
+    L: Fn(String) -> Result<Vec<String>, String> + Clone + Send + 'static,
+    C: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let owners = cluster_job_owners(
+        &cluster.config().auth,
+        placement.pending,
+        placement.assignments,
+    );
+    let waited_on_lookups = !owners.is_empty();
+    let owner_groups = resolve_owner_groups(lookup_bound, owners, lookup).await;
+    if waited_on_lookups {
+        // The lookups can take as long as the bound, and openraft never steps down on lost quorum.
+        progress.mark();
+        if !still_leader().await {
+            info!("leadership not confirmed after the group lookups; leaving the assignments");
+            return 0;
+        }
+    }
+
+    let mut started_count = 0u64;
+    let total = placement.assignments.len();
+    for (done, assignment) in placement.assignments.iter().cloned().enumerate() {
+        // `Assignment` carries no tier information, but this loop appended the
+        // candidates, so results are tagged by job-ID membership rather than by
+        // changing the scheduler's signature (§5.2).
+        let borrowed = placement.borrowers.contains(&assignment.job_id);
+        let started =
+            process_assignment(cluster.clone(), assignment, borrowed, &owner_groups).await;
+        progress.mark();
+        if started {
+            started_count += 1;
+            continue;
+        }
+        // openraft never steps down on lost quorum, so re-confirm before the
+        // next assignment's prolog and placement write.
+        if !still_leader().await {
+            info!(
+                skipped = total - done - 1,
+                "leadership not confirmed mid-pass; leaving the remaining assignments"
+            );
+            break;
+        }
+    }
+    started_count
 }
 
 /// Process one scheduler assignment: dispatch/confirm on its nodes, start the
@@ -472,6 +517,7 @@ async fn process_assignment(
     cluster: Arc<ClusterManager>,
     assignment: spur_sched::traits::Assignment,
     borrowed: bool,
+    owner_groups: &OwnerGroups,
 ) -> bool {
     let mut attempt = None;
     let job_id = assignment.job_id;
@@ -480,6 +526,7 @@ async fn process_assignment(
         cluster.clone(),
         assignment,
         borrowed,
+        owner_groups,
         observation,
         &mut attempt,
     )
@@ -498,6 +545,7 @@ async fn process_assignment_inner(
     cluster: Arc<ClusterManager>,
     assignment: spur_sched::traits::Assignment,
     borrowed: bool,
+    owner_groups: &OwnerGroups,
     observation: Option<u64>,
     actual_attempt: &mut Option<u32>,
 ) -> bool {
@@ -559,10 +607,8 @@ async fn process_assignment_inner(
         return false;
     }
 
-    if let Some(refusal) = cluster_job_start_refusal(&cluster, &spec, &placement_nodes, |user| {
-        crate::k8s_submit::lookup_owner_groups(&user)
-    })
-    .await
+    if let Some(refusal) =
+        cluster_job_start_refusal(&cluster, &spec, &placement_nodes, owner_groups)
     {
         refuse_cluster_job_start(&cluster, &job, refusal);
         return false;
@@ -3822,51 +3868,133 @@ fn refuse_run_placement(
     }
 }
 
-/// Assignments are handled one after another, so a hung directory lookup would stall every job's
-/// start; past this bound the owner's groups count as unreadable and the job waits.
+/// Bound on one owner's group lookup, at submit and at start. Past it the groups count as
+/// unreadable: a job waits at start, and submit judges the owner on the other sources.
 pub(crate) const OWNER_GROUP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn group_lookup_within<F>(bound: Duration, lookup: F) -> Result<Vec<String>, String>
+/// Assignments earlier in the pass (prolog, dispatch) can take long, and a permission answer must
+/// not be acted on long after it was read.
+const OWNER_GROUPS_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// The owners' group answers one scheduler pass read before its first assignment.
+#[derive(Debug)]
+pub(crate) struct OwnerGroups {
+    answers: HashMap<String, Result<Vec<String>, String>>,
+    read_at: Instant,
+}
+
+impl OwnerGroups {
+    fn from_answers_at<I>(answers: I, read_at: Instant) -> Self
+    where
+        I: IntoIterator<Item = (String, Result<Vec<String>, String>)>,
+    {
+        Self {
+            answers: answers.into_iter().collect(),
+            read_at,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_answers<I>(answers: I) -> Self
+    where
+        I: IntoIterator<Item = (String, Result<Vec<String>, String>)>,
+    {
+        Self::from_answers_at(answers, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self::from_answers(std::iter::empty())
+    }
+
+    /// Fails closed: an owner nobody looked up, or an answer that has grown stale, is unreadable.
+    pub(crate) fn for_owner(&self, user: &str) -> Result<Vec<String>, String> {
+        self.for_owner_at(user, Instant::now())
+    }
+
+    fn for_owner_at(&self, user: &str, now: Instant) -> Result<Vec<String>, String> {
+        if now.saturating_duration_since(self.read_at) > OWNER_GROUPS_MAX_AGE {
+            return Err("the owner's groups were read too long ago to rely on".to_string());
+        }
+        self.answers
+            .get(user)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("the groups of {user} were not looked up")))
+    }
+}
+
+/// The owners whose groups this pass's start checks must read: those of assigned cluster jobs
+/// whose grant does not already stand without evidence.
+fn cluster_job_owners(
+    auth: &spur_core::config::AuthConfig,
+    pending: &[spur_core::job::Job],
+    assignments: &[Assignment],
+) -> BTreeSet<String> {
+    if !crate::k8s_submit::owner_groups_wanted(auth) {
+        return BTreeSet::new();
+    }
+    let auth_disabled = auth.mode == spur_core::config::AuthMode::Disabled;
+    let assigned: HashSet<_> = assignments.iter().map(|a| a.job_id).collect();
+    pending
+        .iter()
+        .filter(|job| assigned.contains(&job.job_id))
+        .filter_map(|job| Some((job, job.spec.k8s.as_ref()?)))
+        .filter(|(job, k8s)| {
+            !crate::k8s_submit::grant_stands_without_evidence(
+                &job.spec.user,
+                auth_disabled,
+                k8s.submit_grant_unverifiable,
+            )
+        })
+        .map(|(job, _)| job.spec.user.clone())
+        .collect()
+}
+
+/// Looks every owner up at once. A lookup that fails, panics or overruns `bound` is an `Err` for
+/// that owner only.
+async fn resolve_owner_groups<F>(
+    bound: Duration,
+    owners: BTreeSet<String>,
+    lookup: F,
+) -> OwnerGroups
 where
-    F: std::future::Future<Output = Result<Vec<String>, String>>,
+    F: Fn(String) -> Result<Vec<String>, String> + Clone + Send + 'static,
 {
-    tokio::time::timeout(bound, lookup)
-        .await
-        .unwrap_or_else(|_| Err("the group lookup did not answer in time".to_string()))
+    let read_at = Instant::now();
+    // An NSS lookup can block on the network; keep it off the scheduler's runtime threads.
+    let started: Vec<_> = owners
+        .into_iter()
+        .map(|owner| {
+            let lookup = lookup.clone();
+            let name = owner.clone();
+            (name, tokio::task::spawn_blocking(move || lookup(owner)))
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut answers = Vec::with_capacity(started.len());
+    for (owner, handle) in started {
+        let answer = match tokio::time::timeout_at(deadline, handle).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(join_error)) => Err(join_error.to_string()),
+            Err(_) => Err("the group lookup did not answer in time".to_string()),
+        };
+        if let Err(error) = &answer {
+            debug!(%owner, %error, "could not read the owner's groups");
+        }
+        answers.push((owner, answer));
+    }
+    OwnerGroups::from_answers_at(answers, read_at)
 }
 
 /// Re-checked at start: the owner's permission may have been revoked since submit, and an agent
 /// that cannot run a cluster job must not be charged for one.
-pub(crate) async fn cluster_job_start_refusal<F>(
+pub(crate) fn cluster_job_start_refusal(
     cluster: &ClusterManager,
     spec: &spur_core::job::JobSpec,
     nodes: &[Node],
-    lookup_groups: F,
-) -> Option<crate::k8s_submit::K8sStartRefusal>
-where
-    F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
-{
-    cluster_job_start_refusal_within(
-        OWNER_GROUP_LOOKUP_TIMEOUT,
-        cluster,
-        spec,
-        nodes,
-        lookup_groups,
-    )
-    .await
-}
-
-async fn cluster_job_start_refusal_within<F>(
-    lookup_bound: Duration,
-    cluster: &ClusterManager,
-    spec: &spur_core::job::JobSpec,
-    nodes: &[Node],
-    lookup_groups: F,
-) -> Option<crate::k8s_submit::K8sStartRefusal>
-where
-    F: FnOnce(String) -> Result<Vec<String>, String> + Send + 'static,
-{
-    spec.k8s.as_ref()?;
+    owner_groups: &OwnerGroups,
+) -> Option<crate::k8s_submit::K8sStartRefusal> {
+    let k8s = spec.k8s.as_ref()?;
     // Checked here as well as at submit: a failover can leave a controller that booted without
     // the lifecycle loop.
     if !cluster.cluster_loops_started() {
@@ -3874,23 +4002,30 @@ where
             crate::k8s_submit::FEATURE_OFF_MESSAGE.to_string(),
         ));
     }
-    let groups = if crate::k8s_submit::owner_groups_wanted(&cluster.config().auth) {
-        let user = spec.user.clone();
-        // An NSS lookup can block on the network; keep it off the scheduler's runtime threads.
-        let lookup = async {
-            tokio::task::spawn_blocking(move || lookup_groups(user))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-        };
-        group_lookup_within(lookup_bound, lookup).await
+    let config = cluster.config();
+    // Honour disabled auth at start as submit does: the site turned identity off, so the owner
+    // name is client-asserted and the start must not cancel what submit admitted.
+    let auth_disabled = config.auth.mode == spur_core::config::AuthMode::Disabled;
+    let needs_groups = crate::k8s_submit::owner_groups_wanted(&config.auth)
+        && !crate::k8s_submit::grant_stands_without_evidence(
+            &spec.user,
+            auth_disabled,
+            k8s.submit_grant_unverifiable,
+        );
+    let groups = if needs_groups {
+        owner_groups.for_owner(&spec.user)
     } else {
         Ok(Vec::new())
     };
+    let lookup_error = groups.as_ref().err().cloned();
     let evidence = crate::k8s_submit::read_owner_evidence(cluster, spec, groups);
-    // Honour disabled auth at start as submit does: the site turned identity off, so the owner
-    // name is client-asserted and the start must not cancel what submit admitted.
-    let auth_disabled = cluster.config().auth.mode == spur_core::config::AuthMode::Disabled;
-    crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence, auth_disabled)
+    let refusal = crate::k8s_submit::k8s_start_refusal(spec, nodes, evidence, auth_disabled);
+    if let (Some(reason), Some(crate::k8s_submit::K8sStartRefusal::OwnerUndetermined(_))) =
+        (&lookup_error, &refusal)
+    {
+        warn!(owner = %spec.user, %reason, "the owner's groups are unreadable");
+    }
+    refusal
 }
 
 /// Waits for a condition outside the job's control without spending the requeue budget, so the job
@@ -9159,7 +9294,15 @@ pub(crate) mod tests {
             register_node_at(&cm, "n1", addr);
             let owner = submit_and_wait(&cm, batch_spec("usage-owner", 1));
             preempt_for_assignment(&cm, owner);
-            assert!(process_assignment(cm.clone(), assignment(owner, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(owner, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             assert_eq!(cm.preemption_usage().used, 1);
             assert_eq!(cm.preemption_usage().open, 0);
         }
@@ -10718,7 +10861,15 @@ pub(crate) mod tests {
 
             let job_id = submit_and_wait(&cm, batch_spec("prolog-fail", 1));
             preempt_for_assignment(&cm, job_id);
-            assert!(!process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+            assert!(
+                !process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             assert_eq!(
                 cm.preemption_usage().unused_count(
                     spur_core::preemption_usage::UnusedReason::LaunchFailed,
@@ -10788,7 +10939,13 @@ pub(crate) mod tests {
             spec.srun_job = true;
             let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
             assert!(!started, "a prolog failure must not start the job");
 
             assert!(
@@ -10824,7 +10981,13 @@ pub(crate) mod tests {
             spec.srun_job = true;
             let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
             assert!(!started);
 
             // nohold_on_prolog_fail: the node still drains (the prolog gates access
@@ -11398,7 +11561,13 @@ pub(crate) mod tests {
             let mut spec = batch_spec("plain-batch", 1);
             spec.tasks_per_node = Some(2);
             let job_id = submit_and_wait(&cm, spec);
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(started, "a clean single-node batch dispatch must start");
             let job = cm.get_job(job_id).unwrap();
@@ -11416,7 +11585,13 @@ pub(crate) mod tests {
             register_node_at(&cm, "n1", addr);
 
             let job_id = submit_and_wait(&cm, batch_spec("borrowed-batch", 1));
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), true).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                true,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(started, "a clean single-node batch dispatch must start");
             let job = cm.get_job(job_id).unwrap();
@@ -11464,7 +11639,7 @@ pub(crate) mod tests {
                 None, None, None, None, None, raise, None,
             )
             .unwrap();
-            assert!(process_assignment(cm.clone(), planned, false).await);
+            assert!(process_assignment(cm.clone(), planned, false, &OwnerGroups::none()).await);
 
             let job = cm.get_job(job_id).unwrap();
             assert_eq!(job.spec.memory_per_node_mb, Some(4096));
@@ -11479,7 +11654,13 @@ pub(crate) mod tests {
             // for an assignment computed against a snapshot that's since gone
             // stale (e.g. the job was deleted/expired between scheduling and
             // this call).
-            let started = process_assignment(cm.clone(), assignment(999, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(999, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(!started);
         }
@@ -11494,7 +11675,13 @@ pub(crate) mod tests {
             register_node_at(&cm, "n1", bad_addr);
 
             let job_id = submit_and_wait(&cm, batch_spec("plain-batch-unreachable", 1));
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(
                 !started,
@@ -11520,7 +11707,13 @@ pub(crate) mod tests {
             assert!(spec.script.is_none());
             let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["k1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["k1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(
                 !started,
@@ -11546,7 +11739,13 @@ pub(crate) mod tests {
             spec.script = Some("#!/bin/bash\necho hi\n".into());
             let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["k1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["k1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(
                 started,
@@ -11583,7 +11782,13 @@ pub(crate) mod tests {
             let mut spec = batch_spec("plain-batch-fanout", 1);
             spec.tasks_per_node = Some(4);
             let job_id = submit_and_wait(&cm, spec);
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(started, "a clean single-node batch dispatch must start");
             assert_eq!(
@@ -11612,7 +11817,13 @@ pub(crate) mod tests {
             spec.tasks_per_node = Some(4);
             spec.script = Some("#!/bin/bash\necho hi\n".into());
             let job_id = submit_and_wait(&cm, spec);
-            let started = process_assignment(cm.clone(), assignment(job_id, &["k1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["k1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(
                 started,
@@ -11665,7 +11876,13 @@ pub(crate) mod tests {
             let revoked = submit_and_wait(&cm, cluster_job_spec("revoked", "alice"));
             cm.association_cache().insert_admin_level("alice", "None");
             assert!(
-                !process_assignment(cm.clone(), assignment(revoked, &["n1"]), false).await,
+                !process_assignment(
+                    cm.clone(),
+                    assignment(revoked, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await,
                 "the loaded accounting cache no longer grants the owner an operator level"
             );
             wait_for("cluster job cancelled", || {
@@ -11682,7 +11899,15 @@ pub(crate) mod tests {
 
             for owner in ["root", "erin"] {
                 let id = submit_and_wait(&cm, cluster_job_spec(&format!("ok-{owner}"), owner));
-                assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                assert!(
+                    process_assignment(
+                        cm.clone(),
+                        assignment(id, &["n1"]),
+                        false,
+                        &OwnerGroups::none()
+                    )
+                    .await
+                );
                 cm.cancel_job_as_system(id).unwrap();
             }
         }
@@ -11697,7 +11922,15 @@ pub(crate) mod tests {
                 .insert_admin_level("olga", "Operator");
 
             let id = submit_and_wait(&cm, cluster_job_spec("op", "olga"));
-            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             assert!(cm.get_job(id).unwrap().holds_a_placement());
         }
 
@@ -11715,7 +11948,15 @@ pub(crate) mod tests {
             cm.replace_config_for_test(lowered);
 
             let id = submit_and_wait(&cm, cluster_job_spec("dev", "olga"));
-            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
 
             let launches = launches.lock().unwrap();
             assert_eq!(
@@ -11739,7 +11980,15 @@ pub(crate) mod tests {
             spec.environment
                 .insert("KUBECONFIG".into(), "/tmp/mine".into());
             let id = submit_and_wait(&cm, spec);
-            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
 
             let job = cm.get_job(id).unwrap();
             assert_eq!(job.state, JobState::Running);
@@ -11780,7 +12029,15 @@ pub(crate) mod tests {
             register_node_at(&cm, "n1", addr);
 
             let id = submit_and_wait(&cm, batch_spec("plain", 1));
-            assert!(process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
 
             assert_eq!(cm.get_job(id).unwrap().state, JobState::Running);
             assert_eq!(starts.load(Ordering::SeqCst), 1);
@@ -11802,7 +12059,15 @@ pub(crate) mod tests {
             assert!(!cm.association_cache().is_loaded());
 
             let id = submit_and_wait(&cm, cluster_job_spec("cold", "olga"));
-            assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(
+                !process_assignment(
+                    cm.clone(),
+                    assignment(id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             wait_for("back-off applied", || {
                 cm.get_job(id)
                     .is_some_and(|j| j.pending_reason == PendingReason::JobLaunchFailure)
@@ -11822,20 +12087,17 @@ pub(crate) mod tests {
         async fn a_group_lookup_that_does_not_answer_is_undetermined() {
             use crate::k8s_submit::K8sStartRefusal;
 
-            let answer = group_lookup_within(Duration::ZERO, std::future::pending()).await;
-            assert!(answer.is_err());
-            let prompt =
-                group_lookup_within(Duration::from_secs(5), async { Ok(vec!["ops".into()]) });
-            assert_eq!(prompt.await, Ok(vec!["ops".to_string()]));
-
             let dir = TempDir::new().unwrap();
             let mut config = cluster_jobs_config();
             config.auth.operator_groups = vec!["ops".into()];
             let cm = test_cluster_with_config(&dir, config).await;
             let spec = cluster_job_spec("hung", "gina");
-            let lookup = |_user: String| Err("the group lookup did not answer in time".to_string());
+            let owner_groups = OwnerGroups::from_answers([(
+                "gina".to_string(),
+                Err("the group lookup did not answer in time".to_string()),
+            )]);
             assert!(matches!(
-                cluster_job_start_refusal(&cm, &spec, &[], lookup).await,
+                cluster_job_start_refusal(&cm, &spec, &[], &owner_groups),
                 Some(K8sStartRefusal::OwnerUndetermined(_))
             ));
         }
@@ -11854,7 +12116,15 @@ pub(crate) mod tests {
             let id = submit_and_wait(&cm, cluster_job_spec("patient", "olga"));
             let refusals = crate::cluster::MAX_SPARED_DISPATCHES + 4;
             for attempt in 1..=refusals {
-                assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                assert!(
+                    !process_assignment(
+                        cm.clone(),
+                        assignment(id, &["n1"]),
+                        false,
+                        &OwnerGroups::none()
+                    )
+                    .await
+                );
                 wait_for("deferral recorded", || {
                     cm.get_job(id).is_some_and(|j| j.run_attempt >= attempt)
                 });
@@ -11874,17 +12144,18 @@ pub(crate) mod tests {
             config.auth.operator_groups = vec!["ops".into()];
             let cm = test_cluster_with_config(&dir, config).await;
             let spec = cluster_job_spec("grp", "gina");
-            let refusal = |lookup: fn(String) -> Result<Vec<String>, String>| {
-                cluster_job_start_refusal(&cm, &spec, &[], lookup)
+            let refusal = |answer: Result<Vec<String>, String>| {
+                let owner_groups = OwnerGroups::from_answers([("gina".to_string(), answer)]);
+                cluster_job_start_refusal(&cm, &spec, &[], &owner_groups)
             };
 
-            assert_eq!(refusal(|_| Ok(vec!["ops".into()])).await, None);
+            assert_eq!(refusal(Ok(vec!["ops".into()])), None);
             assert!(matches!(
-                refusal(|_| Ok(vec!["users".into()])).await,
+                refusal(Ok(vec!["users".into()])),
                 Some(K8sStartRefusal::OwnerNotPermitted(_))
             ));
             assert!(matches!(
-                refusal(|_| Err("nss unreachable".into())).await,
+                refusal(Err("nss unreachable".into())),
                 Some(K8sStartRefusal::OwnerUndetermined(_))
             ));
         }
@@ -11912,11 +12183,19 @@ pub(crate) mod tests {
                 },
             );
             assert!(matches!(
-                cluster_job_start_refusal(&cm, &spec, &[], |_| Ok(Vec::new())).await,
+                cluster_job_start_refusal(&cm, &spec, &[], &OwnerGroups::none()),
                 Some(K8sStartRefusal::FeatureOff(_))
             ));
 
-            assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+            assert!(
+                !process_assignment(
+                    cm.clone(),
+                    assignment(id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             wait_for("job cancelled", || {
                 cm.get_job(id)
                     .is_some_and(|j| j.state == JobState::Cancelled)
@@ -11924,31 +12203,385 @@ pub(crate) mod tests {
             assert!(launches.lock().unwrap().is_empty());
 
             let ordinary = submit_and_wait(&cm, batch_spec("ordinary", 1));
-            assert!(process_assignment(cm.clone(), assignment(ordinary, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(ordinary, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
+        }
+
+        fn owners(names: &[&str]) -> BTreeSet<String> {
+            names.iter().map(|n| n.to_string()).collect()
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn the_start_check_bounds_a_group_lookup_that_never_completes() {
+        async fn owner_lookups_of_one_pass_run_at_the_same_time() {
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let lookup = move |_user: String| {
+                barrier.wait();
+                Ok(vec!["ops".to_string()])
+            };
+
+            let groups = resolve_owner_groups(
+                Duration::from_secs(60),
+                owners(&["amy", "bob", "cy"]),
+                lookup,
+            )
+            .await;
+
+            for user in ["amy", "bob", "cy"] {
+                assert_eq!(
+                    groups.for_owner(user),
+                    Ok(vec!["ops".to_string()]),
+                    "{user}"
+                );
+            }
+        }
+
+        fn jobs_and_assignments(
+            specs: Vec<JobSpec>,
+        ) -> (
+            Vec<spur_core::job::Job>,
+            Vec<spur_sched::traits::Assignment>,
+        ) {
+            let jobs: Vec<_> = specs
+                .into_iter()
+                .zip(1u32..)
+                .map(|(spec, id)| spur_core::job::Job::new(id, spec))
+                .collect();
+            let assignments = jobs.iter().map(|j| assignment(j.job_id, &["n1"])).collect();
+            (jobs, assignments)
+        }
+
+        #[test]
+        fn one_owner_is_collected_per_distinct_cluster_job_owner() {
+            let mut auth = cluster_jobs_config().auth;
+            auth.operator_groups = vec!["ops".into()];
+            let (jobs, assignments) = jobs_and_assignments(vec![
+                cluster_job_spec("one", "amy"),
+                cluster_job_spec("two", "amy"),
+                cluster_job_spec("three", "bob"),
+                batch_spec("plain", 1),
+            ]);
+
+            let wanted = cluster_job_owners(&auth, &jobs, &assignments);
+            assert_eq!(wanted, owners(&["amy", "bob"]));
+            assert!(cluster_job_owners(&auth, &jobs, &assignments[3..]).is_empty());
+            assert_eq!(
+                cluster_job_owners(&auth, &jobs, &assignments[..1]),
+                owners(&["amy"]),
+                "only assigned jobs contribute"
+            );
+
+            auth.operator_groups = Vec::new();
+            auth.admin_groups = Vec::new();
+            assert!(cluster_job_owners(&auth, &jobs, &assignments).is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn each_distinct_owner_is_looked_up_once() {
+            let calls: Arc<std::sync::Mutex<HashMap<String, u32>>> = Arc::default();
+            let counted = calls.clone();
+            let lookup = move |user: String| {
+                *counted.lock().unwrap().entry(user).or_default() += 1;
+                Ok(Vec::new())
+            };
+            resolve_owner_groups(Duration::from_secs(60), owners(&["amy", "bob"]), lookup).await;
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.values().all(|&n| n == 1), "{calls:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_owner_whose_grant_stands_is_not_looked_up_and_still_starts() {
+            let mut cases = Vec::new();
+            let mut unverifiable = cluster_job_spec("unverifiable", "olga");
+            if let Some(k8s) = unverifiable.k8s.as_mut() {
+                k8s.submit_grant_unverifiable = true;
+            }
+            cases.push((cluster_jobs_config(), unverifiable));
+            cases.push((cluster_jobs_config(), cluster_job_spec("root", "root")));
+            let mut disabled = cluster_jobs_config();
+            disabled.auth.mode = spur_core::config::AuthMode::Disabled;
+            cases.push((disabled, cluster_job_spec("disabled", "olga")));
+
+            for (mut config, spec) in cases {
+                config.auth.operator_groups = vec!["ops".into()];
+                let name = spec
+                    .k8s
+                    .as_ref()
+                    .map(|k| k.name.clone())
+                    .unwrap_or_default();
+                let (jobs, assignments) = jobs_and_assignments(vec![spec.clone()]);
+                assert!(
+                    cluster_job_owners(&config.auth, &jobs, &assignments).is_empty(),
+                    "{name}"
+                );
+
+                let dir = TempDir::new().unwrap();
+                let cm = test_cluster_with_config(&dir, config).await;
+                assert_eq!(
+                    cluster_job_start_refusal(&cm, &spec, &[], &OwnerGroups::none()),
+                    None,
+                    "{name}"
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn no_owners_spawn_no_lookup() {
+            let lookup =
+                |_user: String| -> Result<Vec<String>, String> { panic!("no owner was asked for") };
+            let groups =
+                resolve_owner_groups(Duration::from_secs(60), BTreeSet::new(), lookup).await;
+            assert!(groups.for_owner("amy").is_err());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_lookup_that_does_not_answer_within_the_bound_is_unreadable() {
+            let (release, stuck) = std::sync::mpsc::channel::<()>();
+            let stuck = Arc::new(std::sync::Mutex::new(stuck));
+            let lookup = move |_user: String| {
+                let _ = stuck.lock().unwrap().recv();
+                Ok(vec!["ops".to_string()])
+            };
+
+            let groups = resolve_owner_groups(Duration::ZERO, owners(&["hung"]), lookup).await;
+            drop(release);
+
+            assert!(groups.for_owner("hung").is_err());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_panicking_lookup_fails_only_its_owner() {
+            let lookup = |user: String| {
+                if user == "bad" {
+                    panic!("nss crashed");
+                }
+                Ok(vec!["ops".to_string()])
+            };
+
+            let groups =
+                resolve_owner_groups(Duration::from_secs(60), owners(&["bad", "good"]), lookup)
+                    .await;
+
+            assert!(groups.for_owner("bad").is_err());
+            assert_eq!(groups.for_owner("good"), Ok(vec!["ops".to_string()]));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn owner_answers_fail_closed_when_absent_or_stale() {
             use crate::k8s_submit::K8sStartRefusal;
+
+            let read_at = Instant::now();
+            let groups = OwnerGroups::from_answers_at(
+                [("gina".to_string(), Ok(vec!["ops".to_string()]))],
+                read_at,
+            );
+            assert_eq!(
+                groups.for_owner_at("gina", read_at + OWNER_GROUPS_MAX_AGE),
+                Ok(vec!["ops".to_string()])
+            );
+            assert!(groups.for_owner_at("someone-else", read_at).is_err());
+            let later = read_at + OWNER_GROUPS_MAX_AGE + Duration::from_secs(1);
+            assert!(groups.for_owner_at("gina", later).is_err());
 
             let dir = TempDir::new().unwrap();
             let mut config = cluster_jobs_config();
             config.auth.operator_groups = vec!["ops".into()];
             let cm = test_cluster_with_config(&dir, config).await;
-            let spec = cluster_job_spec("hung", "gina");
-            let (release, stuck) = std::sync::mpsc::channel::<()>();
-            let lookup = move |_user: String| {
-                let _ = stuck.recv();
-                Ok(vec!["ops".to_string()])
-            };
-
-            let refusal =
-                cluster_job_start_refusal_within(Duration::ZERO, &cm, &spec, &[], lookup).await;
-            drop(release);
+            let spec = cluster_job_spec("late", "gina");
             assert!(matches!(
-                refusal,
+                cluster_job_start_refusal(&cm, &spec, &[], &OwnerGroups::none()),
                 Some(K8sStartRefusal::OwnerUndetermined(_))
             ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cluster_job_starts_or_waits_on_the_pass_answer() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let mut config = cluster_jobs_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(&dir, config).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_with_capabilities(&cm, "n1", addr, cluster_capable());
+
+            let waiting = submit_and_wait(&cm, cluster_job_spec("waits", "wendy"));
+            let unreadable = OwnerGroups::from_answers([("wendy".to_string(), Err("down".into()))]);
+            assert!(
+                !process_assignment(cm.clone(), assignment(waiting, &["n1"]), false, &unreadable)
+                    .await
+            );
+            wait_for("deferral recorded", || {
+                cm.get_job(waiting).is_some_and(|j| j.run_attempt >= 1)
+            });
+            let job = cm.get_job(waiting).unwrap();
+            assert_eq!(job.state, JobState::Pending);
+            assert_eq!(job.requeue_count, 0);
+
+            let starting = submit_and_wait(&cm, cluster_job_spec("starts", "olga"));
+            let permitted =
+                OwnerGroups::from_answers([("olga".to_string(), Ok(vec!["ops".to_string()]))]);
+            assert!(
+                process_assignment(cm.clone(), assignment(starting, &["n1"]), false, &permitted)
+                    .await
+            );
+            assert_eq!(cm.get_job(starting).unwrap().state, JobState::Running);
+        }
+
+        struct PassRun {
+            started: u64,
+            lookups: HashMap<String, u32>,
+            leader_checks: u32,
+        }
+
+        async fn run_start_assignments(
+            cm: &Arc<ClusterManager>,
+            ids: &[spur_core::job::JobId],
+            answer: Result<Vec<String>, String>,
+            leader: bool,
+        ) -> PassRun {
+            let pending: Vec<_> = ids.iter().filter_map(|id| cm.get_job(*id)).collect();
+            let assignments: Vec<_> = ids
+                .iter()
+                .zip(["n1", "n2", "n3"])
+                .map(|(id, node)| assignment(*id, &[node]))
+                .collect();
+            let borrowers = HashSet::new();
+            let placement = Placement {
+                pending: &pending,
+                assignments: &assignments,
+                borrowers: &borrowers,
+            };
+            let lookups: Arc<std::sync::Mutex<HashMap<String, u32>>> = Arc::default();
+            let counted = lookups.clone();
+            let lookup = move |user: String| {
+                *counted.lock().unwrap().entry(user).or_default() += 1;
+                answer.clone()
+            };
+            let checks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let counted_checks = checks.clone();
+            let still_leader = move || {
+                counted_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::ready(leader)
+            };
+
+            let started = start_assignments(
+                cm,
+                &placement,
+                lookup,
+                Duration::from_secs(60),
+                still_leader,
+                &ProgressMark::default(),
+            )
+            .await;
+            let lookups = lookups.lock().unwrap().clone();
+            PassRun {
+                started,
+                lookups,
+                leader_checks: checks.load(std::sync::atomic::Ordering::SeqCst),
+            }
+        }
+
+        async fn pass_cluster(dir: &TempDir) -> Arc<ClusterManager> {
+            let mut config = cluster_jobs_config();
+            config.auth.operator_groups = vec!["ops".into()];
+            let cm = test_cluster_with_config(dir, config).await;
+            let (addr, _) = spawn_mock_agent().await;
+            for node in ["n1", "n2", "n3"] {
+                register_node_with_capabilities(&cm, node, addr, cluster_capable());
+            }
+            cm
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_pass_looks_each_owner_up_once_and_starts_every_job() {
+            let dir = TempDir::new().unwrap();
+            let cm = pass_cluster(&dir).await;
+            let first = submit_and_wait(&cm, cluster_job_spec("one", "amy"));
+            let second = submit_and_wait(&cm, cluster_job_spec("two", "amy"));
+            let ordinary = submit_and_wait(&cm, batch_spec("plain", 1));
+
+            let run = run_start_assignments(
+                &cm,
+                &[first, second, ordinary],
+                Ok(vec!["ops".to_string()]),
+                true,
+            )
+            .await;
+
+            assert_eq!(run.started, 3);
+            assert_eq!(run.lookups, HashMap::from([("amy".to_string(), 1)]));
+            assert_eq!(run.leader_checks, 1, "one re-check after the lookups");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_unreadable_owner_makes_only_its_job_wait() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = pass_cluster(&dir).await;
+            let cluster_job = submit_and_wait(&cm, cluster_job_spec("one", "amy"));
+            let ordinary = submit_and_wait(&cm, batch_spec("plain", 1));
+
+            let run =
+                run_start_assignments(&cm, &[cluster_job, ordinary], Err("nss down".into()), true)
+                    .await;
+
+            assert_eq!(run.started, 1);
+            wait_for("deferral recorded", || {
+                cm.get_job(cluster_job).is_some_and(|j| j.run_attempt >= 1)
+            });
+            let waiting = cm.get_job(cluster_job).unwrap();
+            assert_eq!(waiting.state, JobState::Pending);
+            assert_eq!(waiting.requeue_count, 0);
+            assert_eq!(cm.get_job(ordinary).unwrap().state, JobState::Running);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_pass_starts_nothing_when_leadership_is_lost_during_the_lookups() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = pass_cluster(&dir).await;
+            let cluster_job = submit_and_wait(&cm, cluster_job_spec("one", "amy"));
+            let ordinary = submit_and_wait(&cm, batch_spec("plain", 1));
+
+            let run = run_start_assignments(
+                &cm,
+                &[cluster_job, ordinary],
+                Ok(vec!["ops".to_string()]),
+                false,
+            )
+            .await;
+
+            assert_eq!(run.started, 0);
+            assert_eq!(run.leader_checks, 1);
+            for id in [cluster_job, ordinary] {
+                let job = cm.get_job(id).unwrap();
+                assert_eq!(job.state, JobState::Pending);
+                assert_eq!(job.run_attempt, 0);
+                assert!(!job.holds_a_placement());
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_pass_without_cluster_jobs_neither_looks_up_nor_checks_leadership() {
+            let dir = TempDir::new().unwrap();
+            let cm = pass_cluster(&dir).await;
+            let ordinary = submit_and_wait(&cm, batch_spec("plain", 1));
+
+            let run = run_start_assignments(&cm, &[ordinary], Ok(Vec::new()), true).await;
+
+            assert_eq!(run.started, 1);
+            assert!(run.lookups.is_empty());
+            assert_eq!(run.leader_checks, 0);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11963,7 +12596,15 @@ pub(crate) mod tests {
             register_node_with_capabilities(&cm, "n2", current, cluster_capable());
 
             let id = submit_and_wait(&cm, cluster_job_spec("needs-agent", "root"));
-            assert!(!process_assignment(cm.clone(), assignment(id, &["n1", "n2"]), false).await);
+            assert!(
+                !process_assignment(
+                    cm.clone(),
+                    assignment(id, &["n1", "n2"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             wait_for("back-off applied", || {
                 cm.get_job(id)
                     .is_some_and(|j| j.pending_reason == PendingReason::JobLaunchFailure)
@@ -11982,7 +12623,15 @@ pub(crate) mod tests {
             assert!(old_launches.lock().unwrap().is_empty());
 
             let ordinary = submit_and_wait(&cm, batch_spec("ordinary", 1));
-            assert!(process_assignment(cm.clone(), assignment(ordinary, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(ordinary, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11999,7 +12648,15 @@ pub(crate) mod tests {
                 + cm.config().controller.max_batch_requeue
                 + 3;
             for attempt in 1..=refusals {
-                assert!(!process_assignment(cm.clone(), assignment(id, &["n1"]), false).await);
+                assert!(
+                    !process_assignment(
+                        cm.clone(),
+                        assignment(id, &["n1"]),
+                        false,
+                        &OwnerGroups::none()
+                    )
+                    .await
+                );
                 wait_for("deferral recorded", || {
                     cm.get_job(id).is_some_and(|j| j.run_attempt >= attempt)
                 });
@@ -12041,7 +12698,15 @@ pub(crate) mod tests {
             spec.script_placement = Some(ScriptPlacement::BatchHost);
             let job_id = submit_and_wait(&cm, spec);
 
-            assert!(process_assignment(cm.clone(), assignment(job_id, &["n1", "n2"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["n1", "n2"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             for launches in [launches1, launches2] {
                 let launches = launches.lock().unwrap();
                 assert_eq!(launches.len(), 1);
@@ -12070,7 +12735,15 @@ pub(crate) mod tests {
 
             let job_id = submit_and_wait(&cm, runner_spec("defaulted", 1));
 
-            assert!(process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             assert_eq!(launches.lock().unwrap()[0].script_placement, "batch-host");
             let job = cm.get_job(job_id).unwrap();
             assert_eq!(job.spec.script_placement, None, "kept as submitted");
@@ -12091,7 +12764,13 @@ pub(crate) mod tests {
             let job_id = submit_and_wait(&cm, runner_spec("k8s-runner", 2));
 
             assert!(
-                !process_assignment(cm.clone(), assignment(job_id, &["k1", "k2"]), false).await
+                !process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["k1", "k2"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
             );
             wait_for("hold applied", || {
                 cm.get_job(job_id).is_some_and(|j| j.priority == 0)
@@ -12128,7 +12807,13 @@ pub(crate) mod tests {
             let spared = crate::cluster::MAX_SPARED_DISPATCHES;
             for refusal in 1..=spared + 1 {
                 assert!(
-                    !process_assignment(cm.clone(), assignment(job_id, &["n1", "n2"]), false).await
+                    !process_assignment(
+                        cm.clone(),
+                        assignment(job_id, &["n1", "n2"]),
+                        false,
+                        &OwnerGroups::none()
+                    )
+                    .await
                 );
                 wait_for("backoff applied", || {
                     cm.get_job(job_id).is_some_and(|j| j.run_attempt == refusal)
@@ -12169,7 +12854,15 @@ pub(crate) mod tests {
             let retries =
                 crate::cluster::MAX_SPARED_DISPATCHES + cm.config().controller.max_batch_requeue;
             for refusal in 1..=retries {
-                assert!(!process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+                assert!(
+                    !process_assignment(
+                        cm.clone(),
+                        assignment(job_id, &["n1"]),
+                        false,
+                        &OwnerGroups::none()
+                    )
+                    .await
+                );
                 wait_for("backoff applied", || {
                     cm.get_job(job_id).is_some_and(|j| j.run_attempt == refusal)
                 });
@@ -12179,7 +12872,15 @@ pub(crate) mod tests {
                 reason,
                 "JobLaunchFailure (a tmpfs container mount needs a newer spurd on n1)"
             );
-            assert!(!process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+            assert!(
+                !process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             wait_for("held at the requeue limit", || {
                 cm.get_job(job_id)
                     .is_some_and(|j| j.pending_reason == PendingReason::JobHoldMaxRequeue)
@@ -12187,7 +12888,15 @@ pub(crate) mod tests {
             assert!(old_launches.lock().unwrap().is_empty());
 
             let upgraded = tmpfs_job("tmpfs-on-new-agent");
-            assert!(process_assignment(cm.clone(), assignment(upgraded, &["n2"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(upgraded, &["n2"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             assert_eq!(new_launches.lock().unwrap().len(), 1);
         }
 
@@ -12204,7 +12913,13 @@ pub(crate) mod tests {
             );
 
             let job_id = submit_and_wait(&cm, batch_spec("batch-memory-ceiling", 1));
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(started, "a clean single-node batch dispatch must start");
             assert_eq!(
@@ -12226,7 +12941,13 @@ pub(crate) mod tests {
             let mut spec = batch_spec("srun-memory-ceiling", 1);
             spec.srun_job = true;
             let job_id = submit_and_wait(&cm, spec);
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(started, "a clean single-node srun allocation must start");
             assert_eq!(
@@ -12254,7 +12975,13 @@ pub(crate) mod tests {
             spec.interactive = true;
             let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(
                 started,
@@ -12282,7 +13009,13 @@ pub(crate) mod tests {
             spec.srun_job = true;
             let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(!started);
             assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Pending);
@@ -12309,8 +13042,13 @@ pub(crate) mod tests {
             spec.srun_job = true;
             let job_id = submit_and_wait(&cm, spec);
 
-            let started =
-                process_assignment(cm.clone(), assignment(job_id, &["n1", "n2"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1", "n2"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(!started);
             assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Pending);
@@ -12343,8 +13081,13 @@ pub(crate) mod tests {
             spec.srun_job = true;
             let job_id = submit_and_wait(&cm, spec);
 
-            let started =
-                process_assignment(cm.clone(), assignment(job_id, &["n1", "n2"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1", "n2"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(!started);
             let job = cm.get_job(job_id).unwrap();
@@ -12389,7 +13132,8 @@ pub(crate) mod tests {
             let mut bad_assignment = assignment(job_id, &["n1", "n2"]);
             bad_assignment.per_node_alloc.remove("n2");
 
-            let started = process_assignment(cm.clone(), bad_assignment, false).await;
+            let started =
+                process_assignment(cm.clone(), bad_assignment, false, &OwnerGroups::none()).await;
 
             assert!(
                 !started,
@@ -12590,7 +13334,13 @@ pub(crate) mod tests {
 
             let job_id = submit_and_wait(&cm, batch_spec("unreleasable", 1));
             preempt_for_assignment(&cm, job_id);
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
             assert_eq!(
                 cm.preemption_usage().unused_count(
                     spur_core::preemption_usage::UnusedReason::LaunchFailed,
@@ -12639,7 +13389,13 @@ pub(crate) mod tests {
 
             let job_id = submit_and_wait(&cm, batch_spec("superseded", 1));
             assert!(
-                process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await,
+                process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await,
                 "the job must reach Running first"
             );
             let current = cm.get_job(job_id).unwrap().run_attempt;
@@ -12695,7 +13451,7 @@ pub(crate) mod tests {
                 cpus_per_gpu: None,
             });
 
-            assert!(process_assignment(cm.clone(), planned, false).await);
+            assert!(process_assignment(cm.clone(), planned, false, &OwnerGroups::none()).await);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -12713,7 +13469,13 @@ pub(crate) mod tests {
             spec.interactive = true;
             let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
 
             assert!(
                 !started,
@@ -12770,7 +13532,13 @@ pub(crate) mod tests {
             let first_observation = cm
                 .preemption_observation(job_id)
                 .expect("first observation");
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+            let started = process_assignment(
+                cm.clone(),
+                assignment(job_id, &["n1"]),
+                false,
+                &OwnerGroups::none(),
+            )
+            .await;
             assert!(
                 !started,
                 "a job whose PrologSlurmctld fails must not count as started"
@@ -12794,7 +13562,15 @@ pub(crate) mod tests {
 
             std::fs::write(&script, "#!/bin/bash\nexit 0\n").expect("successful retry prolog");
             assert_eq!(cm.preemption_observation(job_id), Some(first_observation));
-            assert!(process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await);
+            assert!(
+                process_assignment(
+                    cm.clone(),
+                    assignment(job_id, &["n1"]),
+                    false,
+                    &OwnerGroups::none()
+                )
+                .await
+            );
             cm.node_complete(victim, "n2", 0, 0, victim_attempt)
                 .expect("late victim release");
             let usage = cm.preemption_usage();
@@ -12822,7 +13598,13 @@ pub(crate) mod tests {
 
             let cm_task = cm.clone();
             let handle = tokio::spawn(async move {
-                process_assignment(cm_task, assignment(job_id, &["n1"]), false).await
+                process_assignment(
+                    cm_task,
+                    assignment(job_id, &["n1"]),
+                    false,
+                    &OwnerGroups::none(),
+                )
+                .await
             });
 
             // Simulate a concurrent scancel landing while the (delayed)

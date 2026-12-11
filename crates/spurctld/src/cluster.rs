@@ -16964,8 +16964,12 @@ state = "UP"
         );
         assert!(cm.pending_jobs().is_empty());
         assert!(matches!(
-            crate::scheduler_loop::cluster_job_start_refusal(&cm, &spec, &[], |_| Ok(Vec::new()))
-                .await,
+            crate::scheduler_loop::cluster_job_start_refusal(
+                &cm,
+                &spec,
+                &[],
+                &crate::scheduler_loop::OwnerGroups::none()
+            ),
             Some(K8sStartRefusal::FeatureOff(_))
         ));
     }
@@ -16983,8 +16987,12 @@ state = "UP"
         cm.submit_job(spec.clone())
             .expect("the loops booted with the feature are still running");
         assert_eq!(
-            crate::scheduler_loop::cluster_job_start_refusal(&cm, &spec, &[], |_| Ok(Vec::new()))
-                .await,
+            crate::scheduler_loop::cluster_job_start_refusal(
+                &cm,
+                &spec,
+                &[],
+                &crate::scheduler_loop::OwnerGroups::none()
+            ),
             None
         );
     }
