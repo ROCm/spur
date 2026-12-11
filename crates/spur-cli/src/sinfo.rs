@@ -53,7 +53,7 @@ pub struct SinfoArgs {
     pub long: bool,
 
     /// Node-oriented (one line per node)
-    #[arg(short = 'N', long)]
+    #[arg(short = 'N', long = "Node", visible_alias = "node-oriented")]
     pub node_oriented: bool,
 
     /// List reasons nodes are down, drained, draining, or in error state
@@ -649,6 +649,13 @@ mod tests {
             node.reservation_maint = maint;
         }
         node
+    }
+
+    #[test]
+    fn node_oriented_accepts_slurm_and_spur_spellings() {
+        for flag in ["-N", "--Node", "--node-oriented"] {
+            assert!(parse_sinfo_args(&["sinfo", flag]).node_oriented, "{flag}");
+        }
     }
 
     #[test]

@@ -257,6 +257,20 @@ pub struct SrunArgs {
     #[arg(long)]
     pub overlap: bool,
 
+    /// Accepted for Slurm compatibility (hidden no-op): step output already streams.
+    #[arg(short = 'u', long, hide = true)]
+    pub unbuffered: bool,
+
+    /// Suppress srun's informational messages; warnings and errors still print
+    #[arg(short = 'Q', long)]
+    pub quiet: bool,
+
+    /// Accepted for Slurm compatibility (hidden no-op). Spur never copies the
+    /// submitting shell's resource limits, which is Slurm's `--propagate=NONE`.
+    /// `=` is required so a bare `--propagate` cannot swallow the next argument.
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "ALL")]
+    pub propagate: Option<String>,
+
     /// Controller address
     #[arg(
         long,
@@ -1511,7 +1525,7 @@ async fn dispatch_step(
         }
     };
 
-    if !resp.node.is_empty() {
+    if !resp.node.is_empty() && !args.quiet {
         eprintln!("srun: dispatched to node {}", resp.node);
     }
 
@@ -1768,12 +1782,14 @@ async fn run_standalone_srun(
     }
     let job_id = submit_resp.job_id;
 
-    eprintln!("srun: Pending job allocation {}...", job_id);
+    if !args.quiet {
+        eprintln!("srun: Pending job allocation {}...", job_id);
+    }
 
     let ctrl_c_handle = install_ctrl_c_cancel(client.clone(), job_id, submit_user.clone());
 
     let running = wait_for_job_running(&mut client, job_id).await?;
-    if !running.nodelist.is_empty() {
+    if !running.nodelist.is_empty() && !args.quiet {
         eprintln!("srun: job {} running on {}", job_id, running.nodelist);
     }
 
@@ -1794,7 +1810,9 @@ async fn run_standalone_srun(
 
     if args.pty {
         ctrl_c_handle.abort();
-        eprintln!("srun: opening interactive session on {}", running.nodelist);
+        if !args.quiet {
+            eprintln!("srun: opening interactive session on {}", running.nodelist);
+        }
         let result = run_interactive_pty(
             &mut client,
             job_id,
@@ -3897,6 +3915,16 @@ mod tests {
         resolve_srun_env(&matches, &mut args).expect("env resolution failed");
         resolve_job_option_conflicts(&matches, &mut args).expect("conflict resolution failed");
         args
+    }
+
+    #[test]
+    fn slurm_launcher_flags_are_accepted() {
+        let args = resolve_standalone(&["srun", "--propagate=NONE", "-u", "-Q", "hostname"]);
+        assert!(args.unbuffered && args.quiet);
+        assert_eq!(args.propagate.as_deref(), Some("NONE"));
+        // A bare --propagate must not take the command as its value.
+        let bare = resolve_standalone(&["srun", "--propagate", "hostname"]);
+        assert_eq!(bare.command, vec!["hostname"]);
     }
 
     #[test]
