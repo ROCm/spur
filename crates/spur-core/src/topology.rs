@@ -12,8 +12,8 @@ mod set;
 mod slurm_file;
 pub use functions::{has_hostlist_functions, resolve_hostlist_functions, HostlistFunctionError};
 pub use set::{
-    wants_locality, BlockTopology, DiscoveredBlocks, NamedTopology, Topology, TopologySet,
-    TopologySetError, DEFAULT_TOPOLOGY,
+    wants_locality, BlockTopology, DiscoveredBlocks, NamedTopology, Topology, TopologyAddr,
+    TopologySet, TopologySetError, DEFAULT_TOPOLOGY,
 };
 pub use slurm_file::{TopologyFile, TopologyFileError, MAX_TOPOLOGY_FILE_BYTES};
 
@@ -510,6 +510,17 @@ impl TopologyConfig {
             );
         }
         Ok(())
+    }
+
+    /// Whether `build_set` reads the fabric view: for discovered blocks, or
+    /// a legacy tree or block plugin that falls back to fabric membership.
+    pub fn reads_fabric(&self) -> bool {
+        match &self.loaded_file {
+            Some(file) => file.topologies.iter().any(|named| {
+                matches!(&named.topology, Topology::Block(block) if block.discovered.is_some())
+            }),
+            None => matches!(self.plugin.as_str(), "tree" | "block"),
+        }
     }
 
     pub fn topo_optional(&self) -> bool {

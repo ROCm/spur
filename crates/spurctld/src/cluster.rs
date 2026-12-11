@@ -5486,6 +5486,49 @@ impl ClusterManager {
         resolve_hostlist_functions(pattern, set.cluster_default()).map_err(|e| e.to_string())
     }
 
+    /// Each node's address in the cluster default topology, for the job
+    /// environment. Slurm's agents read theirs from the same topology.
+    pub fn topology_addrs(
+        &self,
+        nodes: &[String],
+    ) -> HashMap<String, spur_core::topology::TopologyAddr> {
+        let config = self.config();
+        let Some(topology) = config.topology.as_ref() else {
+            return spur_core::topology::TopologySet::flat()
+                .cluster_default()
+                .node_addrs(nodes.iter().map(String::as_str));
+        };
+        let view = if topology.reads_fabric() {
+            self.fabric_view(Utc::now())
+        } else {
+            spur_core::fabric::FabricView {
+                namespace: config.cluster_name.clone(),
+                blocks: Vec::new(),
+                unresolved: Vec::new(),
+                notices: Vec::new(),
+            }
+        };
+        topology
+            .build_set(&self.get_nodes(), &view)
+            .cluster_default()
+            .node_addrs(nodes.iter().map(String::as_str))
+    }
+
+    /// The segment size a job is placed with: its own, or its partition's
+    /// `DefSegmentSize`. Slurm reports it as `SLURM_JOB_SEGMENT_SIZE`.
+    pub fn effective_segment_size(&self, spec: &JobSpec) -> Option<u32> {
+        spec.segment_size
+            .or_else(|| {
+                let name = spec.partition.as_deref()?;
+                self.partitions
+                    .read()
+                    .iter()
+                    .find(|p| p.name == name)
+                    .and_then(|p| p.def_segment_size)
+            })
+            .filter(|&size| size > 0)
+    }
+
     pub fn fabric_view(&self, now: DateTime<Utc>) -> spur_core::fabric::FabricView {
         let config = self.config();
         let nodes = self.get_nodes();
@@ -16539,6 +16582,36 @@ switches = "leaf0"
         })
         .unwrap();
         assert_eq!(nodes_of(&cm, "rack0").as_deref(), Some("n[1-2]"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn launch_carries_topology_addrs_and_the_effective_segment_size() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.conf");
+        std::fs::write(
+            &topology_path,
+            "SwitchName=leaf0 Nodes=n[1-2]\nSwitchName=spine Switches=leaf0\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"default\"\nnodes = \"ALL\"\ndefault = true\n\
+             def_segment_size = 2\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        let addrs = cm.topology_addrs(&["n1".into(), "n9".into()]);
+        assert_eq!(addrs["n1"].addr, "spine.leaf0.n1");
+        assert_eq!(addrs["n1"].pattern, "switch.switch.node");
+        assert_eq!(addrs["n9"].addr, "..n9");
+
+        let mut spec = basic_spec("segments");
+        spec.partition = Some("default".into());
+        assert_eq!(cm.effective_segment_size(&spec), Some(2));
+        spec.segment_size = Some(4);
+        assert_eq!(cm.effective_segment_size(&spec), Some(4));
+        spec.segment_size = None;
+        spec.partition = Some("other".into());
+        assert_eq!(cm.effective_segment_size(&spec), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
