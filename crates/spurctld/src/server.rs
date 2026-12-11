@@ -1430,35 +1430,50 @@ impl ControllerService {
         spec: &mut spur_core::job::JobSpec,
         identity: Option<&spur_core::auth::Identity>,
     ) -> Result<(), Status> {
+        self.authorize_k8s_cluster_job_with(spec, identity, |user| {
+            crate::owner_group_lookup::lookup_owner_groups_in_task(
+                user,
+                crate::scheduler_loop::OWNER_GROUP_LOOKUP_TIMEOUT,
+            )
+        })
+        .await
+    }
+
+    async fn authorize_k8s_cluster_job_with<L, LFut>(
+        &self,
+        spec: &mut spur_core::job::JobSpec,
+        identity: Option<&spur_core::auth::Identity>,
+        lookup: L,
+    ) -> Result<(), Status>
+    where
+        L: FnOnce(String) -> LFut,
+        LFut: std::future::Future<
+            Output = Result<Vec<String>, crate::owner_group_lookup::LookupError>,
+        >,
+    {
+        use crate::owner_group_lookup::LookupError;
+
         if spec.k8s.is_none() {
             return Ok(());
         }
         let config = self.cluster.config();
         let auth = &config.auth;
         let cache = self.cluster.association_cache();
-        let (groups, lookup_timed_out) = match identity {
+        let (groups, lookup_retryable) = match identity {
             Some(id) if crate::k8s_submit::owner_groups_wanted(auth) => {
-                let user = id.user.clone();
-                // An NSS lookup can block on the network; keep it off the runtime threads and bound
-                // it as the start path does, so a hung directory cannot stall the submit handler.
-                let lookup = async {
-                    tokio::task::spawn_blocking(move || {
-                        crate::k8s_submit::lookup_owner_groups(&user)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-                };
-                match tokio::time::timeout(
-                    crate::scheduler_loop::OWNER_GROUP_LOOKUP_TIMEOUT,
-                    lookup,
-                )
-                .await
-                {
-                    Ok(result) => (result, false),
-                    Err(_) => (
-                        Err("the owner's group lookup did not answer in time".into()),
-                        true,
-                    ),
+                match lookup(id.user.clone()).await {
+                    Ok(groups) => (Ok(groups), false),
+                    Err(error) => {
+                        let retryable =
+                            matches!(error, LookupError::TimedOut | LookupError::Unavailable(_));
+                        let user = &id.user;
+                        if retryable {
+                            warn!(%user, %error, "could not read the cluster job owner's groups");
+                        } else {
+                            debug!(%user, %error, "the owner's group lookup reported an error");
+                        }
+                        (Err(error.to_string()), retryable)
+                    }
                 }
             }
             _ => (Ok(Vec::new()), false),
@@ -1478,12 +1493,12 @@ impl ControllerService {
             },
         );
         if !grant.permitted {
-            // A timed-out group lookup never grants (and never flags the grant), but it is transient:
-            // the caller may be granted by a group once the directory answers, so ask for a retry
-            // rather than denying permanently.
-            if lookup_timed_out {
+            // A lookup that timed out or could not run never grants (and never flags the grant), but
+            // it is transient: the caller may be granted by a group once the directory answers, so
+            // ask for a retry rather than denying permanently.
+            if lookup_retryable {
                 return Err(Status::unavailable(
-                    "checking the owner's group membership timed out; retry the cluster job submit",
+                    "could not check the owner's group membership; retry the cluster job submit",
                 ));
             }
             return Err(Status::permission_denied(
@@ -8737,8 +8752,12 @@ mod tests {
             cluster: &crate::cluster::ClusterManager,
             spec: &spur_core::job::JobSpec,
         ) -> Option<crate::k8s_submit::K8sStartRefusal> {
-            crate::scheduler_loop::cluster_job_start_refusal(cluster, spec, &[], |_| Ok(Vec::new()))
-                .await
+            crate::scheduler_loop::cluster_job_start_refusal(
+                cluster,
+                spec,
+                &[],
+                &crate::scheduler_loop::OwnerGroups::none(),
+            )
         }
         assert_eq!(start(&svc.cluster, &spec).await, None);
 
@@ -8773,11 +8792,12 @@ mod tests {
         // Submit and start must agree: disabled auth permits the owner at start too, so a non-root,
         // non-operator owner is not cancelled after being admitted.
         let stored = svc.cluster.get_job(id).unwrap().spec;
-        let refusal =
-            crate::scheduler_loop::cluster_job_start_refusal(&svc.cluster, &stored, &[], |_| {
-                Ok(Vec::new())
-            })
-            .await;
+        let refusal = crate::scheduler_loop::cluster_job_start_refusal(
+            &svc.cluster,
+            &stored,
+            &[],
+            &crate::scheduler_loop::OwnerGroups::none(),
+        );
         assert_eq!(refusal, None, "disabled auth permits the owner at start");
     }
 
@@ -8785,20 +8805,78 @@ mod tests {
     async fn a_failed_group_lookup_does_not_make_a_grant_unverifiable() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut config = k0s_test_config();
-        // The user is unknown to the host, so the group lookup fails.
         config.auth.operator_groups = vec!["ops".into()];
         let svc = test_service_with(&dir, config).await;
-        register_plain_node(&svc, "n1", 6818).await;
         svc.cluster
             .association_cache()
             .insert_admin_level("olga", "Operator");
-        let id = svc
-            .submit_job(identity_request("olga", k8s_submit_spec("dev")))
+        let identity = spur_core::auth::Identity {
+            user: "olga".into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin: false,
+            trusted_unix: true,
+        };
+        let mut spec = proto_to_job_spec(k8s_submit_spec("dev")).expect("a valid spec");
+        spec.user = "olga".into();
+
+        svc.authorize_k8s_cluster_job_with(&mut spec, Some(&identity), |_| async {
+            Err(crate::owner_group_lookup::LookupError::Failed(
+                "nss down".into(),
+            ))
+        })
+        .await
+        .expect("accounting grants olga whatever the group lookup says");
+
+        let flagged = spec.k8s.as_ref().map(|k| k.submit_grant_unverifiable);
+        assert_eq!(flagged, Some(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_retries_a_lookup_that_could_not_answer_but_not_one_that_failed() {
+        use crate::owner_group_lookup::LookupError;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = k0s_test_config();
+        config.auth.operator_groups = vec!["ops".into()];
+        let svc = test_service_with(&dir, config).await;
+        let identity = spur_core::auth::Identity {
+            user: "olga".into(),
+            uid: 1001,
+            gid: 1001,
+            is_admin: false,
+            trusted_unix: true,
+        };
+        let authorize =
+            |answer: Result<Vec<String>, LookupError>| {
+                let svc = &svc;
+                let identity = &identity;
+                async move {
+                    let mut spec = proto_to_job_spec(k8s_submit_spec("dev")).expect("a valid spec");
+                    spec.user = "olga".into();
+                    svc.authorize_k8s_cluster_job_with(&mut spec, Some(identity), |_| async move {
+                        answer
+                    })
+                    .await
+                }
+            };
+
+        for retryable in [
+            LookupError::TimedOut,
+            LookupError::Unavailable("could not start".into()),
+        ] {
+            let refused = authorize(Err(retryable.clone())).await;
+            assert_eq!(
+                refused.unwrap_err().code(),
+                tonic::Code::Unavailable,
+                "{retryable:?}"
+            );
+        }
+        let failed = authorize(Err(LookupError::Failed("nss down".into()))).await;
+        assert_eq!(failed.unwrap_err().code(), tonic::Code::PermissionDenied);
+        authorize(Ok(vec!["ops".into()]))
             .await
-            .expect("accounting grants olga whatever the group lookup says")
-            .into_inner()
-            .job_id;
-        assert!(!stored_grant_flag(&svc, id));
+            .expect("a group the site lists grants olga");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

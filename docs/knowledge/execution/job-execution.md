@@ -28,10 +28,29 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
   decides from the sources the controller can re-read for the owner. An owner none of
   them permits has the job held with the reason and cancelled by the system; a source
   that cannot be read yet (accounting cache cold, group lookup failed) backs the job
-  off and never cancels it. A node without `CAP_K8S_JOB_CLUSTER` (too old, or `spurd` not
-  running as root) defers the job the same way (`defer_job_without_spending_requeues`): the
-  job stays pending with the reason naming the nodes and never spends `max_batch_requeue`,
-  so it starts by itself once the agents are fixed.
+  off and never cancels it. `start_assignments` looks the owners' groups up once per
+  pass, all at once, before the first assignment (`resolve_owner_groups`), so a slow
+  group source costs one `OWNER_GROUP_LOOKUP_TIMEOUT` per pass. Each lookup (start and
+  submit) runs in a child of the controller's own binary (`lookup_owner_groups_in_child`:
+  `/proc/self/exe` plus `HELPER_MARKER`), killed and reaped at the bound; that child is
+  the only caller of the NSS lookup `lookup_owner_groups`, never a `spawn_blocking`
+  thread, which could not be cancelled. The bound covers the wait for one of
+  `MAX_CONCURRENT_LOOKUPS` permits as well as the run; the kill is waited for at most
+  `REAP_GRACE`, and `resolve_owner_groups` aborts a lookup still running at
+  `OWNER_GROUP_PASS_BACKSTOP`, so a child that survives SIGKILL cannot stall the pass.
+  A pass normally waits one `OWNER_GROUP_LOOKUP_TIMEOUT`, at most
+  `OWNER_GROUP_PASS_BACKSTOP`. `LookupError` separates `TimedOut`, `Unavailable` (a
+  signal, an exit other than `HELPER_FAILURE_EXIT`, a spawn or parse failure) and
+  `Failed` (the helper's own exit, or an oversized answer). At submit, `TimedOut` and
+  `Unavailable` are retryable only when no other source grants. Owners whose grant stands without evidence
+  (`grant_stands_without_evidence`) are not looked up. An owner
+  with no answer, or an answer older than `OWNER_GROUPS_MAX_AGE`, counts as unreadable
+  and the job waits. Leadership is re-confirmed after any lookup that was waited on, and
+  a pass that lost it starts nothing. A node without `CAP_K8S_JOB_CLUSTER` (too old, or
+  `spurd` not running as root) defers the job the same way
+  (`defer_job_without_spending_requeues`): the job stays pending with the reason naming
+  the nodes and never spends `max_batch_requeue`, so it starts by itself once the agents
+  are fixed.
 
 ## 2. Agent-side launch
 
