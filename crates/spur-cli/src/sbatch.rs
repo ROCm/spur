@@ -902,6 +902,27 @@ fn candidate_script_path(cli_args: &[String]) -> Option<String> {
     pre.script
 }
 
+/// The script whose `#SBATCH` lines hold directives: the script file, or a script piped on
+/// stdin (`sbatch < job.sh`). A piped script is read here, once, and returned as the second
+/// value so the same text becomes the job body.
+fn directive_script(
+    cli_args: &[String],
+    stdin_is_terminal: bool,
+    read_stdin: impl FnOnce() -> std::io::Result<String>,
+) -> Result<(Option<String>, Option<String>)> {
+    if let Some(path) = candidate_script_path(cli_args) {
+        return Ok((std::fs::read_to_string(path).ok(), None));
+    }
+    let piped = !stdin_is_terminal
+        && SbatchArgs::try_parse_from(cli_args)
+            .is_ok_and(|pre| pre.wrap.is_none() && pre.script.is_none());
+    if !piped {
+        return Ok((None, None));
+    }
+    let script = read_stdin()?;
+    Ok((Some(script.clone()), Some(script)))
+}
+
 /// Slurm allocates one task per node unless `-n` is given, so the default
 /// scales with `-N` instead of being a fixed 1. `--ntasks-per-node=K` raises
 /// that default to `nodes * K`, keeping `SLURM_NTASKS` and accounting in step
@@ -933,6 +954,8 @@ fn default_job_name(job_name: Option<&str>, script: Option<&str>, is_wrap: bool)
     script.unwrap_or("sbatch").to_string()
 }
 
+/// Tests' entry point: reads the real stdin when it is the script source.
+#[cfg(test)]
 pub(crate) fn build_sbatch_job_spec(
     args: SbatchArgs,
     nodelist: Option<String>,
@@ -943,12 +966,14 @@ pub(crate) fn build_sbatch_job_spec(
         nodelist,
         submit_line,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
-        || {
-            let mut buf = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-            Ok(buf)
-        },
+        read_all_stdin,
     )
+}
+
+fn read_all_stdin() -> std::io::Result<String> {
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+    Ok(buf)
 }
 
 /// `read_stdin` is only called when stdin is the script source, so a caller can supply a fixed
@@ -1174,8 +1199,9 @@ fn build_sbatch_job_spec_from(
 }
 
 pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
-    let script_content =
-        candidate_script_path(&cli_args).and_then(|p| std::fs::read_to_string(&p).ok());
+    let stdin_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let (script_content, piped_script) =
+        directive_script(&cli_args, stdin_is_terminal, read_all_stdin)?;
 
     let directive_args = script_content
         .as_deref()
@@ -1199,7 +1225,13 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
     let controller = args.controller.clone();
     let parsable = args.parsable;
     let wait = args.wait;
-    let job_spec = build_sbatch_job_spec(args, nodelist, &crate::submitline::render(&cli_args))?;
+    let job_spec = build_sbatch_job_spec_from(
+        args,
+        nodelist,
+        &crate::submitline::render(&cli_args),
+        stdin_is_terminal,
+        || piped_script.map_or_else(read_all_stdin, Ok),
+    )?;
     let submit_user = job_spec.user.clone();
 
     // Submit to controller
@@ -2320,6 +2352,30 @@ echo "hello world"
         assert_eq!(
             choose_body_source(None, Some("job.sh".into()), false, true).unwrap(),
             BodySource::File("job.sh".into())
+        );
+    }
+
+    #[test]
+    fn piped_script_directives_size_the_job() {
+        let script = "#!/bin/sh\n#SBATCH --cpus-per-task=4\n#SBATCH --mem=2048M\nhostname\n";
+        let cli = vec!["sbatch".to_string(), "--parsable".to_string()];
+        let (text, piped) = directive_script(&cli, false, || Ok(script.to_string())).unwrap();
+        let directives = parse_sbatch_directives(text.as_deref().unwrap());
+        let args = resolve_sbatch_args(&directives, &cli).unwrap();
+        let spec =
+            build_sbatch_job_spec_from(args, None, "sbatch", false, || Ok(piped.clone().unwrap()))
+                .unwrap();
+        assert_eq!(spec.cpus_per_task, 4);
+        assert_eq!(spec.memory_per_node_mb, 2048);
+        assert_eq!(spec.script, script);
+
+        // On a terminal, or with --wrap, stdin is not the script and is left unread.
+        let unread = || -> std::io::Result<String> { panic!("stdin must not be read") };
+        assert_eq!(directive_script(&cli, true, unread).unwrap(), (None, None));
+        let wrap = vec!["sbatch".into(), "--wrap".into(), "hostname".into()];
+        assert_eq!(
+            directive_script(&wrap, false, unread).unwrap(),
+            (None, None)
         );
     }
 
