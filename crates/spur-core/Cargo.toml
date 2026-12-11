@@ -10,6 +10,7 @@ spur-devices = { path = "../spur-devices" }
 spur-proto = { path = "../spur-proto" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
 toml = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }

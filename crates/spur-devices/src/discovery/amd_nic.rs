@@ -10,9 +10,10 @@ use tracing::{debug, info, warn};
 
 use crate::cdi::annotations;
 use crate::cdi::spec::{CdiDevice, CdiSpec, ContainerEdits, GENERATED_CDI_VERSION};
-use crate::pci::stable_id_from_bdf;
+use crate::pci::{pci_root, stable_id_from_bdf};
 use crate::registry::entry::kind_to_gres_name;
 use crate::sysfs::{char_device_node, read_numa_node, read_sysfs_string, under_root};
+use crate::topology::DeviceTopology;
 
 const PENSANDO_VENDOR: &str = "0x1dd8";
 const IONIC_DRIVER: &str = "ionic";
@@ -186,6 +187,7 @@ struct DiscoveredNic {
     uverbs: String,
     netdev: Option<String>,
     numa_node: Option<u32>,
+    pci_root: Option<String>,
 }
 
 /// One spec per NIC kind present, devices in BDF order, and what became of
@@ -264,6 +266,7 @@ fn discover_nic(
         uverbs,
         netdev: first_entry(&function.join("net")),
         numa_node: read_numa_node(function),
+        pci_root: pci_root(function),
         rdma_device,
         bdf: bdf.to_owned(),
     })
@@ -377,6 +380,18 @@ fn nic_annotations(nic: &DiscoveredNic) -> HashMap<String, String> {
     if let Some(numa) = nic.numa_node {
         ann.insert(annotations::NUMA_NODE.into(), numa.to_string());
     }
+    let topology = DeviceTopology {
+        pci_bdf: Some(nic.bdf.clone()),
+        numa_node: nic.numa_node,
+        pci_root: nic.pci_root.clone(),
+        ..Default::default()
+    };
+    match serde_json::to_string(&topology) {
+        Ok(value) => {
+            ann.insert(annotations::TOPOLOGY.into(), value);
+        }
+        Err(error) => warn!(%error, bdf = %nic.bdf, "cannot serialize NIC topology"),
+    }
     ann
 }
 
@@ -401,6 +416,8 @@ mod tests {
         auxiliary: bool,
         netdev: Option<&'a str>,
         numa_node: &'a str,
+        /// Empty places the function outside any PCI host bridge.
+        host_bridge: &'a str,
     }
 
     impl<'a> PciFunction<'a> {
@@ -414,12 +431,13 @@ mod tests {
                 auxiliary: false,
                 netdev: Some(netdev),
                 numa_node: "0",
+                host_bridge: "pci0000:00",
             }
         }
 
         fn write(&self, root: &Path) {
             let sys = root.join("sys");
-            let real = sys.join("devices/pci0000:00").join(self.bdf);
+            let real = sys.join("devices").join(self.host_bridge).join(self.bdf);
             fs::create_dir_all(&real).unwrap();
             fs::write(real.join("vendor"), format!("{}\n", self.vendor)).unwrap();
             fs::write(real.join("device"), format!("{}\n", self.device)).unwrap();
@@ -827,5 +845,64 @@ mod tests {
             stable_id_from_bdf("0000:05:00.0").unwrap()
         );
         assert!(registry.has_injectable("vnic"));
+    }
+
+    fn registered_topology(root: &Path) -> HashMap<String, crate::topology::DeviceTopology> {
+        let specs = discover_nic_cdi_from_root(root).specs;
+        let mut registry = DeviceRegistry::new();
+        registry.populate(
+            &CdiCache::load_with(&[], Some(&specs)),
+            &GresCache::default(),
+        );
+        registry
+            .list()
+            .iter()
+            .filter_map(|e| Some((e.pci_bdf.clone()?, e.topology.clone()?)))
+            .collect()
+    }
+
+    #[test]
+    fn each_nic_reports_the_pci_root_it_hangs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        PciFunction {
+            host_bridge: "pci0000:80",
+            numa_node: "1",
+            ..PciFunction::pollara("0000:85:00.0", "ionic_1", "enp133s0")
+        }
+        .write(root);
+        PciFunction {
+            device: "0x1003",
+            ..PciFunction::pollara("0000:05:00.1", "ionic_2", "enp5s0v0")
+        }
+        .write(root);
+        uverbs(root, "uverbs0", "ionic_1");
+        uverbs(root, "uverbs2", "ionic_2");
+
+        let topology = registered_topology(root);
+        let pf = &topology["0000:85:00.0"];
+        assert_eq!(pf.pci_root.as_deref(), Some("pci0000:80"));
+        assert_eq!(pf.pci_bdf.as_deref(), Some("0000:85:00.0"));
+        assert_eq!(pf.numa_node, Some(1));
+        let vf = &topology["0000:05:00.1"];
+        assert_eq!(vf.pci_root.as_deref(), Some("pci0000:00"));
+        assert_eq!(vf.numa_node, Some(0));
+    }
+
+    #[test]
+    fn a_nic_outside_any_host_bridge_still_reports_its_numa_node() {
+        let dir = tempfile::tempdir().unwrap();
+        PciFunction {
+            host_bridge: "",
+            numa_node: "1",
+            ..PciFunction::pollara("0000:05:00.0", "ionic_0", "enp5s0")
+        }
+        .write(dir.path());
+        uverbs(dir.path(), "uverbs0", "ionic_0");
+
+        let topology = registered_topology(dir.path());
+        let nic = &topology["0000:05:00.0"];
+        assert_eq!(nic.pci_root, None);
+        assert_eq!(nic.numa_node, Some(1));
     }
 }

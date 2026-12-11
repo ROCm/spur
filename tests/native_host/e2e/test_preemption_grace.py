@@ -579,9 +579,12 @@ class TestGracePartialExitMultiNode:
         _create_graced_qos_pair(cluster)
         # The flag exists on the controller node only, so only the step there leaves on the warning.
         flag = cluster.write_file("partial-exit.flag", "", executable=False)
-        victim = _submit_victim(cluster, "partial", sbatch_args=[], nodes=2,
+        # Both jobs share the flag's node and one other. A free third node would let the
+        # preemptor start, and finish, before the victim's other node ends its kill wait.
+        nodelist = [f"--nodelist={','.join(cluster.node_names[:2])}"]
+        victim = _submit_victim(cluster, "partial", sbatch_args=nodelist, nodes=2,
                                 step_on_term=f"[ -e {flag} ] && exit 0")
-        aggressor_id = _queue_aggressor(cluster, "partial", sbatch_args=[], nodes=2)
+        aggressor_id = _queue_aggressor(cluster, "partial", sbatch_args=nodelist, nodes=2)
 
         try:
             _wait_for_warning(cluster, victim)

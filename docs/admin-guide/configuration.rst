@@ -2212,7 +2212,9 @@ WireGuard mesh networking and the agent port.
      - Not implemented
      - ``"info"``
      - Intended log level. Use the ``--log-level`` flag or the ``RUST_LOG``
-       environment variable instead.
+       environment variable instead. ``spurd`` logs the command line of a job
+       step or an exec into a running job only at ``debug``, because arguments
+       can carry credentials.
    * - ``format``
      - string
      - Not implemented
@@ -2243,15 +2245,22 @@ WireGuard mesh networking and the agent port.
    **Diagnosing a message that failed to decode.** If a controller cannot decode
    a request, it logs a warning naming the message type, its length, its SHA-256,
    and the underlying decode error. For an invalid-UTF-8 field such as a corrupted
-   job script it adds a *candidate* location — the field path, the byte offset of
-   the first non-UTF-8 byte, and a short hex window — flagged as a heuristic,
-   because a non-UTF-8 byte can fall in a legitimate binary field rather than at
-   the real fault. The surrounding bytes may belong to another caller, so they
-   stay in the log and never go back to the client; the client's error carries the
-   message type, the decode error, the length, and the candidate offset — never
-   the bytes. That same warning records the method, the peer, and whether the
-   request was ``forwarded``, so it alone tells a corrupted direct request from a
-   corrupted forwarded one (the ``audit_rpcs`` log does not carry that flag).
+   job script it adds a *candidate* location — the field path and the byte offset
+   of the first non-UTF-8 byte — flagged as a heuristic, because a non-UTF-8 byte
+   can fall in a legitimate binary field rather than at the real fault. A hex
+   window of the bytes at that offset is logged only at debug level, because it is
+   request content such as a job script or environment that can carry
+   credentials; enable it with ``RUST_LOG=info,spur_proto::codec=debug`` while
+   diagnosing. The bytes never go back to the client; the client's error carries
+   the message type, the decode error, the length, and the candidate offset. A
+   second warning, from the controller's RPC layer, records the method, the peer,
+   and whether the request was ``forwarded``, so together they tell a corrupted
+   direct request from a corrupted forwarded one (the ``audit_rpcs`` log does not
+   carry that flag). One case reads differently: when the leader cannot decode a
+   request a follower forwarded, the follower passes the leader's error back to
+   its client and also logs the RPC-layer warning, with ``forwarded=false`` and
+   no codec warning beside it; the codec warning for that request is in the
+   leader's log.
 
 ``[rlimits]``
 -------------

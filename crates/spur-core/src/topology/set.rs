@@ -12,7 +12,7 @@ pub const DEFAULT_TOPOLOGY: &str = "default";
 #[derive(Debug, Clone)]
 pub enum Topology {
     Tree(TopologyTree),
-    Block(TopologyTree),
+    Block(BlockTopology),
     Flat,
 }
 
@@ -20,8 +20,35 @@ impl Topology {
     /// Switch or block membership used to keep a job's nodes close; flat has none.
     pub fn locality(&self) -> Option<&TopologyTree> {
         match self {
-            Self::Tree(tree) | Self::Block(tree) => Some(tree),
+            Self::Tree(tree) => Some(tree),
+            Self::Block(block) => Some(&block.tree),
             Self::Flat => None,
+        }
+    }
+}
+
+/// Base blocks, each a parentless switch in `tree`, and the aggregation levels
+/// that Slurm's `BlockSizes` enforces over them.
+#[derive(Debug, Clone)]
+pub struct BlockTopology {
+    pub tree: TopologyTree,
+    /// Node counts of the enforced levels, base block size first. Empty when
+    /// the topology came from legacy config, which enforces no levels.
+    pub block_sizes: Vec<usize>,
+    /// Base block names in declaration order; adjacent blocks aggregate.
+    pub order: Vec<String>,
+}
+
+impl BlockTopology {
+    /// Blocks without declared levels or order, as legacy config and fabric
+    /// discovery produce them.
+    pub fn from_tree(tree: TopologyTree) -> Self {
+        let mut order: Vec<String> = tree.switches.keys().cloned().collect();
+        order.sort();
+        Self {
+            tree,
+            block_sizes: Vec::new(),
+            order,
         }
     }
 }
@@ -31,6 +58,9 @@ pub struct NamedTopology {
     pub name: String,
     pub cluster_default: bool,
     pub topology: Topology,
+    /// Placement must honor this topology (Slurm semantics). Topologies from
+    /// the legacy `[topology]` section are only a locality hint.
+    pub enforced: bool,
 }
 
 /// Named topologies, shaped like Slurm's `topology.yaml`.
@@ -72,6 +102,7 @@ impl TopologySet {
                 name: name.into(),
                 cluster_default: true,
                 topology,
+                enforced: false,
             }],
             default: 0,
         }
@@ -123,6 +154,7 @@ mod tests {
             name: name.into(),
             cluster_default,
             topology: Topology::Flat,
+            enforced: false,
         }
     }
 

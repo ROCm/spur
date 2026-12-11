@@ -470,7 +470,9 @@ fn topology_victims_enable_normal_scheduler_placement() {
         let state = ClusterState {
             topologies: &spur_core::topology::TopologySet::single(
                 spur_core::topology::DEFAULT_TOPOLOGY,
-                spur_core::topology::Topology::Block(topology),
+                spur_core::topology::Topology::Block(
+                    spur_core::topology::BlockTopology::from_tree(topology),
+                ),
             ),
             ..f.state()
         };
@@ -1948,20 +1950,18 @@ async fn reclaim_without_borrowers_skips_snapshot_work() {
     cluster.apply_operation(&register);
     let incoming = request(1, 0);
     let mut budget = SearchBudget::default();
-    assert_eq!(
-        super::super::reclaim_for_unplaced(
-            &cluster,
-            &[&incoming],
-            &HashSet::new(),
-            &f.state(),
-            &Default::default(),
-            &[],
-            &mut budget,
-            |_| true,
-        )
-        .await,
-        (Vec::new(), None)
-    );
+    assert!(super::super::reclaim_for_unplaced(
+        &cluster,
+        &[&incoming],
+        &HashSet::new(),
+        &f.state(),
+        &Default::default(),
+        &[],
+        &mut budget,
+        |_| true,
+    )
+    .await
+    .is_none());
     assert_eq!(budget.work_left, SearchBudget::default().work_left);
     assert_eq!(budget.calls_left, SearchBudget::default().calls_left);
 }
