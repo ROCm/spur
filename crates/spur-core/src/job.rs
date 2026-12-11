@@ -831,6 +831,9 @@ pub struct JobSpec {
     /// Present when the job is a Kubernetes cluster rather than a batch script.
     #[serde(default)]
     pub k8s: Option<crate::k8s_job::K8sJobSpec>,
+    /// Other users the owner lets run work inside this job.
+    #[serde(default)]
+    pub share: crate::share::JobShare,
 }
 
 impl Default for JobSpec {
@@ -915,6 +918,7 @@ impl Default for JobSpec {
             client_keepalive: false,
             script_placement: None,
             k8s: None,
+            share: crate::share::JobShare::default(),
         }
     }
 }
