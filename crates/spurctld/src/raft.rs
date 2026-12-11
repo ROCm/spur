@@ -132,6 +132,10 @@ pub struct ClientResponse {
     /// holding a placement, and left its exclusion unchanged.
     #[serde(default)]
     pub exclude_applied: bool,
+    /// True when a `JobTimeLimitSet` without `may_lengthen` would have raised the
+    /// job's limit, and left it unchanged.
+    #[serde(default)]
+    pub time_limit_raise_refused: bool,
     /// False when a `JobPreemptSignaled` found the job no longer Running at that
     /// run, or already warned, and left it unchanged.
     #[serde(default)]

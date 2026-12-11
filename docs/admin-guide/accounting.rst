@@ -856,8 +856,8 @@ the smallest is what it inherits. A job that may run in several partitions takes
 the smallest partition QOS ``maxwall`` among them.
 
 The limit is filled in at submit, so ``squeue`` and ``scontrol show job`` report
-it, and it is the job's own limit from then on: a later change to the QOS does
-not move it.
+it, and it is the job's own limit from then on: by default a later change to the
+QOS does not move it (see :ref:`reapply-max-wall`).
 
 Precedence for a job that requests nothing, first match winning:
 
@@ -882,12 +882,77 @@ applied over it.
 
    Jobs already running when this behaviour arrives keep the unbounded limit they
    were submitted with; the QOS cap applies to submissions from then on. To bound
-   an existing job, set its limit directly with
+   all of them at once, enable :ref:`reapply-max-wall`. To bound one, set its
+   limit directly with
    ``scontrol update JobId=<id> TimeLimit=<time>``. With ``[auth] mode =
    "required"``, only an operator or administrator can lengthen a limit this way,
    so an owner cannot run past the cap the QOS gave their job at submit. Under the
    default ``permissive`` mode, a request with no credential is trusted as before
    and can lengthen it.
+
+.. _reapply-max-wall:
+
+Re-applying ``maxwall`` to jobs already submitted
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default a job keeps the limit it was submitted with, so lowering a ``maxwall``,
+or adding one to a QOS that already has jobs queued or running, does not reach
+those jobs. Set ``reapply_max_wall = true`` under ``[scheduler]`` to change that.
+Every 10 seconds the controller checks each pending and running job and, when the
+smallest ``maxwall`` now governing it is shorter than the limit it has, lowers the
+job's time limit to that value. ``squeue`` and ``scontrol show job`` report the
+new limit.
+
+For a job submitted to several partitions (``-p gpu,cpu``), a partition QOS
+``maxwall`` counts only for the partition the job is running in. While the job is
+still pending, the smallest across all the partitions it may start in applies, as at
+submit. If the partitions a job named are deleted (the one it is running in, or
+every one it may start in while pending), no partition QOS ``maxwall`` applies to
+it any more, and no other partition's takes its place; its QOS and association
+``maxwall`` still do.
+
+A lowered limit for a job still waiting for nodes is also kept under the ``MaxTime``
+of the partitions it may start in (the largest, when it named several), so it stays
+schedulable. A running job has already started, so a partition ``MaxTime`` never
+shortens it; only a ``maxwall`` does. For example, a job inherits a 4-hour ``maxwall`` and has run for
+45 minutes when an administrator lowers its partition's ``MaxTime`` to 30 minutes:
+the running job keeps its 4-hour limit, while a pending job in that partition that
+inherited the same ``maxwall`` is lowered to 30 minutes.
+
+A job past its new limit ends ``TIMEOUT`` through the usual time-limit path:
+SIGTERM, then SIGKILL after ``timeout_kill_wait_secs``. A running job that has
+already outlived the cap is stopped on the next pass.
+
+Only a limit that nobody chose is changed:
+
+* a job submitted without ``-t``, whose limit a ``maxwall`` supplied at submit;
+* a job with no limit at all, such as one submitted before the cap existed.
+  ``-t UNLIMITED`` is stored the same way as no ``-t``, so it counts here.
+
+A limit the submitter requested with ``-t``, or that an operator set with
+``scontrol update JobId=<id> TimeLimit=<time>``, is left alone. The check never
+lengthens a limit: raising a ``maxwall`` leaves a shorter limit in place.
+
+The first bullet covers jobs submitted after upgrading to a release with this
+switch. A job submitted earlier without ``-t`` has no record of where its limit
+came from, so a ``maxwall`` limit it inherited is left alone; bound such a job with
+``scontrol update``.
+
+The switch takes effect on ``scontrol reconfigure``, with no restart. It is off by
+default because turning it on can end live work at once. While it is on, both the
+lowered limit and a limit set with ``scontrol update`` go through the replicated
+log, so a new leader keeps them after a change of leader. A controller older than
+this feature cannot replay a log that contains either, so upgrade every controller
+before turning the switch on.
+
+A limit set with ``scontrol update`` while the switch was off is held only by the
+controller that accepted it, until the job's limit next changes through the log;
+every controller then takes the limit the leader wrote. Until that happens, a new
+leader still sees the job's earlier limit and lowers it if a ``maxwall`` supplied
+that limit, so an operator should set such a limit again after turning the switch
+on. A job's QOS,
+account or partition changed with ``scontrol update`` is likewise held only by the
+leader, so after a change of leader the caps of the earlier values apply.
 
 .. _limits-unreadable:
 

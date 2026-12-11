@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::admission::AdmissionToken;
-use crate::job::{JobId, JobSpec, JobState, PendingReason};
+use crate::job::{JobId, JobSpec, JobState, PendingReason, RunPlacement};
 use crate::k0s::{K0sPhase, K0sRole};
 use crate::node::{NodeSource, NodeState};
 use crate::partition::Partition;
@@ -201,6 +201,28 @@ pub enum WalOperation {
     JobExcludeUpdate {
         job_id: JobId,
         exclude: Option<String>,
+    },
+    /// Lower a pending or running job's time limit to the `MaxWall` now governing
+    /// it. Applied as the leader chose while the job's `time_limit_writes` still
+    /// equals `writes_seen`, since a replica's unlogged limit may differ from the
+    /// leader's; after a later logged write, only to a limit that came from a
+    /// `MaxWall` (or is unset) and only when it shortens it. Skipped once the job's
+    /// placement differs from `computed_for`: the limit was computed for that one.
+    JobTimeLimitChange {
+        job_id: JobId,
+        time_limit_secs: i64,
+        writes_seen: u64,
+        computed_for: RunPlacement,
+    },
+    /// Set a job's time limit to one chosen with `scontrol update`, which no `MaxWall`
+    /// replaces later. Applied as the leader allowed it while `time_limit_writes`
+    /// still equals `writes_seen`; after a later logged write, a raise without
+    /// `may_lengthen` is refused, so an update cannot overtake a shorter limit.
+    JobTimeLimitSet {
+        job_id: JobId,
+        time_limit_secs: i64,
+        may_lengthen: bool,
+        writes_seen: u64,
     },
     /// Back off a job that failed dispatch before ever leaving Pending, where
     /// `JobStateChange`'s transition-gated backoff can't apply. NoOp on replay
@@ -789,6 +811,8 @@ impl WalOperation {
             | Self::JobStepCreate { .. }
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
+            | Self::JobTimeLimitChange { .. }
+            | Self::JobTimeLimitSet { .. }
             | Self::JobDispatchBackoff { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
@@ -844,6 +868,8 @@ impl WalOperation {
             | Self::JobStepCreate { .. }
             | Self::JobPriorityChange { .. }
             | Self::JobExcludeUpdate { .. }
+            | Self::JobTimeLimitChange { .. }
+            | Self::JobTimeLimitSet { .. }
             | Self::JobDispatchBackoff { .. }
             | Self::JobLaunchFailureDetail { .. }
             | Self::NodeRegister { .. }
@@ -935,6 +961,68 @@ mod job_state_change_wal_tests {
         assert!(matches!(
             back,
             WalOperation::JobExcludeUpdate { job_id: 7, exclude: Some(ref e) } if e == "n[1-2]"
+        ));
+    }
+
+    #[test]
+    fn job_time_limit_change_has_a_frozen_wire_form() {
+        let op = WalOperation::JobTimeLimitChange {
+            job_id: 7,
+            time_limit_secs: 3600,
+            writes_seen: 2,
+            computed_for: RunPlacement::Placed {
+                partition: Some("gpu".into()),
+            },
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            json,
+            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600,"writes_seen":2,"computed_for":{"Placed":{"partition":"gpu"}}}}"#
+        );
+        let back: WalOperation = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            WalOperation::JobTimeLimitChange {
+                job_id: 7,
+                time_limit_secs: 3600,
+                writes_seen: 2,
+                computed_for: RunPlacement::Placed { partition: Some(ref p) },
+            } if p == "gpu"
+        ));
+        let waiting = WalOperation::JobTimeLimitChange {
+            job_id: 7,
+            time_limit_secs: 3600,
+            writes_seen: 2,
+            computed_for: RunPlacement::Waiting,
+        };
+        assert_eq!(
+            serde_json::to_string(&waiting).unwrap(),
+            r#"{"JobTimeLimitChange":{"job_id":7,"time_limit_secs":3600,"writes_seen":2,"computed_for":"Waiting"}}"#
+        );
+    }
+
+    #[test]
+    fn job_time_limit_set_has_a_frozen_wire_form() {
+        let op = WalOperation::JobTimeLimitSet {
+            job_id: 7,
+            time_limit_secs: 3600,
+            may_lengthen: false,
+            writes_seen: 2,
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(
+            json,
+            r#"{"JobTimeLimitSet":{"job_id":7,"time_limit_secs":3600,"may_lengthen":false,"writes_seen":2}}"#
+        );
+        let back: WalOperation = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            WalOperation::JobTimeLimitSet {
+                job_id: 7,
+                time_limit_secs: 3600,
+                may_lengthen: false,
+                writes_seen: 2
+            }
         ));
     }
 
