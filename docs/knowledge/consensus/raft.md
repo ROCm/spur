@@ -89,7 +89,14 @@ non-leader gets a not-leader status instead of being bounced again.
   or a hostname change shifts the derived id, startup fails ("differs from
   persisted id") rather than orphaning committed state. Restore the identity or
   wipe the raft state dir.
-- `raft.initialize()` runs only on first boot (no vote, log, or snapshot yet).
+- `raft.initialize()` runs only on first boot (no vote, log, or snapshot yet),
+  only on the first `controller.peers` entry (node id 1), and only when
+  `probe_peers` finds no cluster. Every other empty node waits for a leader,
+  so a replica added to a running cluster cannot bootstrap a second one. A
+  peer that answers `ClusterProbe` with `UNIMPLEMENTED` predates the probe and
+  initializes an empty store itself, so the empty node must not initialize
+  next to it. Keep this rule across versions. Limit: when node 1 loses its
+  volume and no peer answers the probe, node 1 initializes again.
 
 ## Breaking-change sensitivity
 

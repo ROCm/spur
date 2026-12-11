@@ -815,6 +815,10 @@ mock_controller_impl! {
         exec_in_job(proto::ExecInJobRequest) -> proto::ExecInJobResponse;
         cluster_up(proto::ClusterUpRequest) -> proto::ClusterUpResponse;
         cluster_down(proto::ClusterDownRequest) -> proto::ClusterDownResponse;
+        raft_add_learner(proto::RaftAddLearnerRequest) -> ();
+        raft_promote_voter(proto::RaftPromoteVoterRequest) -> ();
+        raft_remove_voter(proto::RaftRemoveVoterRequest) -> ();
+        raft_membership(proto::RaftMembershipRequest) -> proto::RaftMembershipResponse;
     }
 }
 
