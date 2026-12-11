@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::TopologyTree;
 
@@ -73,6 +73,8 @@ pub struct NamedTopology {
 pub struct TopologySet {
     entries: Vec<NamedTopology>,
     default: usize,
+    /// Partition name -> index of the topology it selects.
+    by_partition: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,7 +95,11 @@ impl TopologySet {
             return Err(TopologySetError::DuplicateName(duplicate.name.clone()));
         }
         let default = entries.iter().position(|e| e.cluster_default).unwrap_or(0);
-        Ok(Self { entries, default })
+        Ok(Self {
+            entries,
+            default,
+            by_partition: HashMap::new(),
+        })
     }
 
     pub fn single(name: &str, topology: Topology) -> Self {
@@ -105,6 +111,7 @@ impl TopologySet {
                 enforced: false,
             }],
             default: 0,
+            by_partition: HashMap::new(),
         }
     }
 
@@ -116,10 +123,39 @@ impl TopologySet {
         &self.entries[self.default]
     }
 
+    pub fn get(&self, name: &str) -> Option<&NamedTopology> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &NamedTopology> {
+        self.entries.iter()
+    }
+
+    /// Point each `(partition, topology)` at its named topology. Returns the
+    /// topology names this set lacks; those partitions keep the default.
+    pub fn assign_partitions<'a>(
+        &mut self,
+        selections: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Vec<String> {
+        let mut unknown = Vec::new();
+        for (partition, topology) in selections {
+            match self.entries.iter().position(|e| e.name == topology) {
+                Some(index) => {
+                    self.by_partition.insert(partition.to_string(), index);
+                }
+                None => unknown.push(topology.to_string()),
+            }
+        }
+        unknown
+    }
+
     /// The topology placement uses in `partition`; `None` is a placement not
-    /// scoped to one partition. Every partition resolves to the cluster default.
-    pub fn for_partition(&self, _partition: Option<&str>) -> &NamedTopology {
-        self.cluster_default()
+    /// scoped to one partition and gets the cluster default, as does a
+    /// partition that selects none.
+    pub fn for_partition(&self, partition: Option<&str>) -> &NamedTopology {
+        partition
+            .and_then(|name| self.by_partition.get(name))
+            .map_or_else(|| self.cluster_default(), |&index| &self.entries[index])
     }
 }
 
@@ -276,6 +312,24 @@ mod tests {
     fn unflagged_set_defaults_to_first_entry() {
         let set = TopologySet::new(vec![named("a", false), named("b", false)]).expect("valid set");
         assert_eq!(set.cluster_default().name, "a");
+    }
+
+    #[test]
+    fn partitions_resolve_to_their_topology_or_the_default() {
+        let mut set =
+            TopologySet::new(vec![named("a", false), named("b", true), named("c", false)])
+                .expect("valid set");
+        let unknown = set.assign_partitions([("gpu", "c"), ("cpu", "a"), ("old", "gone")]);
+        assert_eq!(unknown, ["gone"]);
+        assert_eq!(set.for_partition(Some("gpu")).name, "c");
+        assert_eq!(set.for_partition(Some("cpu")).name, "a");
+        assert_eq!(set.for_partition(Some("old")).name, "b");
+        assert_eq!(set.for_partition(Some("unlisted")).name, "b");
+        assert_eq!(set.for_partition(None).name, "b");
+        assert_eq!(set.get("c").map(|t| t.name.as_str()), Some("c"));
+        assert!(set.get("gone").is_none());
+        let names: Vec<_> = set.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
     }
 
     #[test]

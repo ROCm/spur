@@ -203,6 +203,7 @@ async fn the_job_qos_alone_would_have_let_the_third_job_run() {
         None,
         PartitionLimitsUpdate::default(),
         Some(None),
+        None,
     )
     .unwrap();
     run_on(&cm, gpu_job("alice", "acct-a", "qa"), "n1");
@@ -931,6 +932,7 @@ fn a_cleared_partition_qos_survives_the_log() {
             grace_time: None,
             resource_limits: None,
             qos: qos.clone(),
+            topology: None,
         };
         let json = serde_json::to_string(&op).unwrap();
         match serde_json::from_str(&json).unwrap() {

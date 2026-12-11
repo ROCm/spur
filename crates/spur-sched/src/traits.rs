@@ -57,6 +57,26 @@ impl<'a> ClusterState<'a> {
         self.topologies.for_partition(partition).topology.locality()
     }
 
+    /// Distinct node localities `job` may be placed under: one per candidate
+    /// partition, or the cluster default when no partition matches.
+    pub fn localities_for_job(&self, job: &Job) -> Vec<&'a TopologyTree> {
+        let candidates = crate::partition_cap::candidate_partitions(job, self.partitions);
+        let names: Vec<Option<&str>> = if candidates.is_empty() {
+            vec![None]
+        } else {
+            candidates.iter().map(|p| Some(p.name.as_str())).collect()
+        };
+        let mut localities: Vec<&'a TopologyTree> = Vec::new();
+        for name in names {
+            if let Some(tree) = self.locality_for(name) {
+                if !localities.iter().any(|seen| std::ptr::eq(*seen, tree)) {
+                    localities.push(tree);
+                }
+            }
+        }
+        localities
+    }
+
     /// Whether `job` may use `node`; reservation rules already shaped who owns its handoff.
     pub fn handoff_allows(&self, job: &Job, node: &str) -> bool {
         self.preemption_handoffs
