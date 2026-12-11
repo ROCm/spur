@@ -1008,6 +1008,7 @@ mod tests {
         requeue_job(pb::RequeueJobRequest) -> pb::RequeueJobResponse;
         get_node(pb::GetNodeRequest) -> pb::NodeInfo;
         get_fabric_topology(()) -> pb::GetFabricTopologyResponse;
+        get_topologies(()) -> pb::GetTopologiesResponse;
         validate_block_file(pb::ValidateBlockFileRequest) -> pb::GetFabricTopologyResponse;
         update_node(pb::UpdateNodeRequest) -> ();
         drain_node(pb::DrainNodeRequest) -> pb::DrainNodeResponse;

@@ -13,6 +13,16 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+``scontrol show topology`` output
+---------------------------------
+
+``scontrol show topology`` now prints the network topology in Slurm's format
+(``SwitchName=`` and ``BlockName=`` records), so tools written for Slurm can
+parse it. It used to print the GPU fabric membership view, which is still
+available from ``scontrol topology show`` and ``spur control topology show``;
+update scripts that read the old output to use those commands. The new output
+needs an upgraded controller.
+
 Partition topologies
 --------------------
 

@@ -791,6 +791,7 @@ mock_controller_impl! {
         deregister_agent(proto::DeregisterAgentRequest) -> ();
         get_partitions(proto::GetPartitionsRequest) -> proto::GetPartitionsResponse;
         get_fabric_topology(()) -> proto::GetFabricTopologyResponse;
+        get_topologies(()) -> proto::GetTopologiesResponse;
         create_partition(proto::CreatePartitionRequest) -> ();
         update_partition(proto::UpdatePartitionRequest) -> ();
         reconfigure(()) -> ();

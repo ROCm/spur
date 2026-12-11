@@ -27117,6 +27117,7 @@ mod tests {
             get_nodes(spur_proto::proto::GetNodesRequest) -> spur_proto::proto::GetNodesResponse;
             get_node(spur_proto::proto::GetNodeRequest) -> spur_proto::proto::NodeInfo;
         get_fabric_topology(()) -> spur_proto::proto::GetFabricTopologyResponse;
+        get_topologies(()) -> spur_proto::proto::GetTopologiesResponse;
         validate_block_file(spur_proto::proto::ValidateBlockFileRequest) -> spur_proto::proto::GetFabricTopologyResponse;
             update_node(spur_proto::proto::UpdateNodeRequest) -> ();
             deregister_node(spur_proto::proto::DeregisterNodeRequest) -> spur_proto::proto::DeregisterNodeResponse;

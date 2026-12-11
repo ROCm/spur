@@ -144,3 +144,23 @@ def test_each_partition_uses_its_own_topology(unstarted_cluster):
     wait_job_state(c, job, "R", timeout=60)
     assert _allocated(c, job) in ({names[0], names[2]}, {names[1], names[3]})
     _cancel(c, job)
+
+
+def test_show_topology_prints_slurm_records(unstarted_cluster):
+    """E6: scontrol show topology uses Slurm's format; the fabric view moved."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _tree_yaml(names))
+    c.start({"topology": {"file": path}})
+
+    out = c.scontrol("show", "topology")
+    lines = out.strip().splitlines()
+    assert any(line.startswith("SwitchName=leaf0 Level=0 LinkSpeed=1 Nodes=") for line in lines), out
+    spine = [line for line in lines if line.startswith("SwitchName=spine ")]
+    assert spine and "Level=1" in spine[0] and "Switches=leaf[0-1]" in spine[0], out
+
+    out = c.scontrol("show", "topology", f"node={names[3]}")
+    assert "SwitchName=leaf0" not in out and "SwitchName=leaf1" in out, out
+
+    code, out = c.cli_with_exit(["scontrol", "topology", "show"])
+    assert code == 0, out
