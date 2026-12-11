@@ -1721,7 +1721,8 @@ two minutes, and ``2-0:0:90`` is two days and two minutes.
      - string
      - ``""``
      - Hostlist pattern of member nodes, e.g. ``"gpu[001-008]"`` or
-       ``"mi300,mi300-2"``.
+       ``"mi300,mi300-2"``. Topology hostlist functions such as ``block{b0}``
+       resolve when the configuration loads; see :doc:`topology`.
    * - ``selector``
      - table<string, string>
      - ``{}``

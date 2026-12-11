@@ -291,3 +291,38 @@ def test_exclusive_topo_keeps_its_base_block(unstarted_cluster):
         (node,) = _allocated(c, job)
         assert _block_of(names, node) != _block_of(names, held), (node, held)
     _cancel(c, holder, *other)
+
+
+def test_hostlist_functions_name_topology_units(unstarted_cluster):
+    """E8: block{}/blockwith{} in partitions, --nodelist, --exclude and sinfo."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _block_yaml(names, sizes="[2]"))
+    partition = {"state": "UP", "max_time": "24:00:00", "default_time": "10:00"}
+    c.start({
+        "topology": {"file": path},
+        "partitions": [
+            {"name": "default", "default": True, "nodes": ",".join(names), **partition},
+            {"name": "rack1", "nodes": "block{b1}", **partition},
+        ],
+    })
+    show = _partition(c, "rack1")
+    nodes = re.search(r"\bNodes=([^\s]+)", show).group(1)
+    assert set(c.scontrol("show", "hostnames", nodes).split()) == set(names[2:4]), show
+
+    sinfo = c.cli(["sinfo", "-h", "-N", "-o", "%N", "-n", f"blockwith{{{names[0]}}}"])
+    assert set(sinfo.split()) == set(names[:2]), sinfo
+
+    pinned = _submit(c, "-N", "2", "--exclusive", "-w", f"blockwith{{{names[3]}}}")
+    wait_job_state(c, pinned, "R", timeout=60)
+    assert _allocated(c, pinned) == set(names[2:4])
+
+    spared = _submit(c, "-N", "1", "-x", "block{b0}")
+    wait_job_state(c, spared, "PD", timeout=30)
+    _cancel(c, pinned)
+    wait_job_state(c, spared, "R", timeout=60)
+    assert _allocated(c, spared) <= set(names[2:4])
+    _cancel(c, spared)
+
+    code, out = c.cli_with_exit(["sbatch", "-w", "block{nope}", "--wrap", "true"])
+    assert code != 0 and "no unit" in out, out

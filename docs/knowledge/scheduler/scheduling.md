@@ -79,6 +79,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   `TopologyConfig::build_set` replaces it every pass with `BlockTopology::with_fabric`, which reads
   `TopologyTree::from_fabric`. Anything that changes `from_fabric` membership (including widening
   `fabric::takes_part`) changes which nodes enforced discovered blocks can use.
+- Topology hostlist functions (`resolve_hostlist_functions`) are resolved where a list enters the
+  controller (submit, exclude update, partition create/update, `resolve_partition_functions` at
+  config load, `GetNodes`), so the Raft log and `NodePlacement` only ever see concrete names.
 - `--exclusive=topo` (`JobSpec::exclusive_topo`, also set at submit from a partition's
   `exclusive_topo`, and implying `exclusive`) uses only fully free base blocks
   (`BlockOptions::whole_blocks`). `reserve_plan` reserves the rest of its blocks for the pass via
