@@ -120,6 +120,9 @@ enum KindSpec {
         sizes: Option<Vec<usize>>,
         blocks: Vec<BlockSpec>,
     },
+    DiscoveredBlocks {
+        sizes: Option<Vec<usize>>,
+    },
     Flat,
 }
 
@@ -189,7 +192,12 @@ struct RawSwitch {
 struct RawBlock {
     #[serde(default)]
     block_sizes: Option<Vec<usize>>,
-    blocks: Vec<RawBlockEntry>,
+    #[serde(default)]
+    blocks: Option<Vec<RawBlockEntry>>,
+    /// Spur extension: `discovered` takes the blocks from observed fabric
+    /// membership instead of a `blocks` list.
+    #[serde(default)]
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -255,16 +263,29 @@ impl RawTopology {
                     })
                     .collect(),
             ),
-            (None, Some(block), false) => KindSpec::Block {
-                sizes: block.block_sizes,
-                blocks: block
-                    .blocks
-                    .into_iter()
-                    .map(|b| BlockSpec {
-                        name: b.block,
-                        nodes: b.nodes.into_expression(),
-                    })
-                    .collect(),
+            (None, Some(block), false) => match (block.source.as_deref(), block.blocks) {
+                (Some("discovered"), None) => KindSpec::DiscoveredBlocks {
+                    sizes: block.block_sizes,
+                },
+                (Some("discovered"), Some(_)) => {
+                    return Err(context("a discovered block topology cannot list blocks"));
+                }
+                (Some(other), _) => {
+                    return Err(context(&format!(
+                        "unknown block source {other:?}; only \"discovered\" is supported"
+                    )));
+                }
+                (None, blocks) => KindSpec::Block {
+                    sizes: block.block_sizes,
+                    blocks: blocks
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|b| BlockSpec {
+                            name: b.block,
+                            nodes: b.nodes.into_expression(),
+                        })
+                        .collect(),
+                },
             },
             (None, None, true) => KindSpec::Flat,
             (None, None, false) => {
@@ -458,6 +479,9 @@ fn build(
                 build_blocks(sizes.as_deref(), blocks, &mut budget, &mut digest)
                     .map_err(context)?,
             ),
+            KindSpec::DiscoveredBlocks { sizes } => {
+                Topology::Block(discovered_blocks(sizes.as_deref(), &mut digest).map_err(context)?)
+            }
             KindSpec::Flat => {
                 digest.update(b"flat\0");
                 Topology::Flat
@@ -702,7 +726,23 @@ fn build_blocks(
         tree: TopologyTree::from_declared(declared),
         block_sizes,
         order,
+        discovered: None,
     })
+}
+
+fn discovered_blocks(
+    sizes: Option<&[usize]>,
+    digest: &mut Sha256,
+) -> Result<BlockTopology, String> {
+    digest.update(b"discovered\0");
+    if let Some(sizes) = sizes {
+        check_block_sizes(sizes)?;
+        for size in sizes {
+            digest.update(size.to_le_bytes());
+        }
+    }
+    digest.update([0]);
+    Ok(BlockTopology::discovered(sizes.map(<[usize]>::to_vec)))
 }
 
 fn check_block_sizes(sizes: &[usize]) -> Result<(), String> {
@@ -725,7 +765,7 @@ fn check_block_sizes(sizes: &[usize]) -> Result<(), String> {
 
 /// Without `BlockSizes` the smallest block is the base size and every
 /// power-of-two aggregation up to the whole topology is a level.
-fn default_block_sizes(base: usize, total: usize) -> Vec<usize> {
+pub(super) fn default_block_sizes(base: usize, total: usize) -> Vec<usize> {
     let base = base.max(1);
     let mut sizes = vec![base];
     let mut size = base;
@@ -1120,5 +1160,50 @@ mod tests {
             DEFAULT_TOPOLOGY
         );
         assert!(TopologyFile::read(dir.path()).is_err());
+    }
+
+    #[test]
+    fn discovered_and_explicit_blocks_exclusive() {
+        let file = TopologyFile::parse_yaml(
+            "- topology: fabric\n  block:\n    source: discovered\n    block_sizes: [2, 4]\n",
+        )
+        .unwrap();
+        let blocks = blocks_of(&file, "fabric");
+        assert!(blocks.order.is_empty());
+        assert_eq!(
+            blocks.discovered,
+            Some(super::super::DiscoveredBlocks {
+                block_sizes: Some(vec![2, 4])
+            })
+        );
+
+        let both = "- topology: fabric\n  block:\n    source: discovered\n    blocks:\n      - block: b0\n        nodes: n[0-1]\n";
+        let error = TopologyFile::parse_yaml(both).unwrap_err().to_string();
+        assert!(error.contains("cannot list blocks"), "{error}");
+
+        let unknown = "- topology: fabric\n  block:\n    source: lldp\n";
+        let error = TopologyFile::parse_yaml(unknown).unwrap_err().to_string();
+        assert!(error.contains("unknown block source"), "{error}");
+
+        let sizes =
+            "- topology: fabric\n  block:\n    source: discovered\n    block_sizes: [2, 3]\n";
+        let error = TopologyFile::parse_yaml(sizes).unwrap_err().to_string();
+        assert!(error.contains("power-of-two"), "{error}");
+
+        let neither = "- topology: fabric\n  block: {}\n";
+        let error = TopologyFile::parse_yaml(neither).unwrap_err().to_string();
+        assert!(error.contains("at least one block"), "{error}");
+    }
+
+    #[test]
+    fn discovered_block_sizes_change_the_revision() {
+        let revision = |sizes: &str| {
+            TopologyFile::parse_yaml(&format!(
+                "- topology: fabric\n  block:\n    source: discovered\n{sizes}"
+            ))
+            .unwrap()
+            .revision
+        };
+        assert_ne!(revision(""), revision("    block_sizes: [2]\n"));
     }
 }

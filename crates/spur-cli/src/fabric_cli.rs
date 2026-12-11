@@ -232,10 +232,14 @@ fn format_slurm_validation(file: &TopologyFile, known: &BTreeSet<String>) -> Str
             ),
             Topology::Flat => ("flat", 0, Vec::new()),
         };
+        let source = match &topology.topology {
+            Topology::Block(block) if block.discovered.is_some() => " Source=discovered",
+            _ => "",
+        };
         let mut unknown: Vec<&String> = nodes.into_iter().filter(|n| !known.contains(*n)).collect();
         unknown.sort();
         out.push_str(&format!(
-            "TopologyName={} Type={kind} Default={} Units={units}\n",
+            "TopologyName={} Type={kind}{source} Default={} Units={units}\n",
             topology.name,
             if topology.cluster_default {
                 "yes"
@@ -404,7 +408,8 @@ mod tests {
     fn slurm_validation_lists_topologies_and_unknown_nodes() {
         let file = TopologyFile::parse_yaml(
             "- topology: ib\n  cluster_default: true\n  tree:\n    switches:\n      - switch: leaf\n        nodes: n[1-3]\n\
-             - topology: flat\n  flat:\n    alpha_step_rank: true\n",
+             - topology: flat\n  flat:\n    alpha_step_rank: true\n\
+             - topology: fabric\n  block:\n    source: discovered\n",
         )
         .unwrap();
         let known = BTreeSet::from(["n1".to_string()]);
@@ -419,6 +424,10 @@ mod tests {
         );
         assert!(
             out.contains("TopologyName=flat Type=flat Default=no Units=0\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("TopologyName=fabric Type=block Source=discovered Default=no Units=0\n"),
             "{out}"
         );
         assert!(
