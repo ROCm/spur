@@ -1646,6 +1646,7 @@ async fn run_completion_hooks_and_report(
                 gpu_devices: c.gpu_devices.clone(),
                 cpus: c.cpus,
                 memory_mb: c.memory_mb,
+                device_env: Default::default(),
             };
             if let Err(e) = spur_core::hooks::run_hook_bounded(
                 epilog_script,
@@ -8424,6 +8425,7 @@ impl SlurmAgent for AgentService {
                 gpu_devices: devices.gpus().to_vec(),
                 cpus,
                 memory_mb,
+                device_env: spur_core::hooks::device_identity_env(&host_device_plan.env),
             };
             if let Err(e) = cleanup.run_prolog(prolog.clone(), ctx, &alloc_result).await {
                 // No completion report and no self-drain: the controller owns
@@ -9573,6 +9575,10 @@ impl SlurmAgent for AgentService {
                 gpu_devices: devices.gpus().to_vec(),
                 cpus,
                 memory_mb,
+                device_env: host_device_plan
+                    .as_ref()
+                    .map(|plan| spur_core::hooks::device_identity_env(&plan.env))
+                    .unwrap_or_default(),
             };
             if let Err(e) = cleanup.run_prolog(prolog.clone(), ctx, &alloc_result).await {
                 error!(job_id = req.job_id, error = %e, "prolog hook failed before srun allocation");
@@ -10576,6 +10582,7 @@ impl SlurmAgent for AgentService {
                     gpu_devices: gpu_devices.clone(),
                     cpus,
                     memory_mb,
+                    device_env: Default::default(),
                 };
                 match crate::task_hook::run_task_prolog(
                     task_prolog,
@@ -10892,6 +10899,7 @@ impl SlurmAgent for AgentService {
                     gpu_devices: gpu_devices.clone(),
                     cpus,
                     memory_mb,
+                    device_env: Default::default(),
                 };
                 if let Err(e) = crate::task_hook::run_task_epilog(
                     task_epilog,
@@ -19362,6 +19370,115 @@ mod tests {
         );
     }
 
+    /// One discovered AI NIC at 0000:05:00.0, as `amd_nic` reports it.
+    fn cdi_nic_registry() -> DeviceRegistry {
+        use spur_devices::cdi::cache::CdiCache;
+        let spec: spur_devices::cdi::spec::CdiSpec = serde_json::from_value(serde_json::json!({
+            "cdiVersion": "0.6.0",
+            "kind": "amd.com/nic",
+            "devices": [{
+                "name": "0",
+                "annotations": {
+                    "spur.amd.com/auto-detected": "true",
+                    "spur.amd.com/device-type": "pollara400",
+                    "spur.amd.com/pci-bdf": "0000:05:00.0",
+                    "spur.amd.com/stable-id": "327680",
+                    "spur.amd.com/rdma-device": "ionic_0"
+                },
+                "containerEdits": {"deviceNodes": [{"path": "/dev/infiniband/uverbs0"}]}
+            }]
+        }))
+        .unwrap();
+        let mut cache = CdiCache::new();
+        cache.add_specs(&[spec]);
+        let mut registry = DeviceRegistry::new();
+        registry.populate(&cache, &spur_devices::GresCache::default());
+        registry
+    }
+
+    /// An agent with [`cdi_nic_registry`] whose node prolog records
+    /// `$PCIDEVICE_AMD_COM_NIC` in the returned file, then exits `exit_code`.
+    fn nic_prolog_agent(
+        exit_code: i32,
+    ) -> (
+        AgentService,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        tempfile::TempPath,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("prolog-env");
+        let prolog = hook_script(&format!(
+            "printf '%s' \"$PCIDEVICE_AMD_COM_NIC\" > {}\nexit {exit_code}",
+            seen.display()
+        ));
+        let registry = cdi_nic_registry();
+        let reporter = test_reporter_with_resources(ResourceSet {
+            cpus: 4,
+            memory_mb: 8192,
+            devices: crate::reporter::devices_from_registry(&registry, None),
+            ..Default::default()
+        });
+        let svc = AgentService::new(
+            reporter,
+            HooksConfig {
+                prolog: Some(prolog.to_str().unwrap().to_string()),
+                ..Default::default()
+            },
+            Arc::new(Mutex::new(registry)),
+            spur_core::config::MemlockLimit::Unlimited,
+        );
+        (svc, dir, seen, prolog)
+    }
+
+    #[tokio::test]
+    async fn the_srun_node_prolog_sees_the_pci_addresses_of_the_jobs_nics() {
+        let (svc, _dir, seen, _prolog) = nic_prolog_agent(0);
+        let (_, allocated) = nic_dispatch(327680);
+
+        svc.register_job_allocation(Request::new(RegisterJobAllocationRequest {
+            job_id: 9,
+            cpus: 1,
+            run_attempt: 1,
+            allocated: Some(allocated),
+            ..Default::default()
+        }))
+        .await
+        .expect("register allocation");
+
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "0000:05:00.0");
+    }
+
+    #[tokio::test]
+    async fn the_batch_node_prolog_sees_the_pci_addresses_of_the_jobs_nics() {
+        // The prolog fails after recording, so the launch stops there.
+        let (svc, _dir, seen, _prolog) = nic_prolog_agent(1);
+        let (spec, allocated) = nic_dispatch(327680);
+
+        let resp = svc
+            .launch_job(Request::new(LaunchJobRequest {
+                job_id: 10,
+                spec: Some(JobSpec {
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    num_tasks: 1,
+                    num_nodes: 1,
+                    work_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                    ..spec
+                }),
+                allocated: Some(allocated),
+                ..Default::default()
+            }))
+            .await
+            .expect("a prolog failure is a launch outcome")
+            .into_inner();
+
+        assert_eq!(
+            resp.failure_kind,
+            LaunchFailureKind::LaunchFailureProlog as i32
+        );
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "0000:05:00.0");
+    }
+
     #[tokio::test]
     async fn a_failed_prolog_fails_the_srun_allocation() {
         // A prolog gates node access: if it fails, the srun allocation must not
@@ -19896,6 +20013,7 @@ mod tests {
                 gpu_devices: Vec::new(),
                 cpus: 1,
                 memory_mb: 0,
+                device_env: Default::default(),
             },
             phase,
         }

@@ -577,6 +577,7 @@ async fn process_assignment_inner(
             gpu_devices: Vec::new(),
             cpus: crate::cluster::hook_cpus(&spec, &per_node_allocs),
             memory_mb: crate::cluster::hook_memory_mb(&spec, &per_node_allocs),
+            device_env: Default::default(),
         };
         if let Err(e) = spur_core::hooks::run_hook(&prolog_ctld, &ctx).await {
             error!(

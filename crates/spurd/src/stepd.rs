@@ -2903,6 +2903,7 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
         gpu_devices: launch_spec.resources.devices.gpus().to_vec(),
         cpus: launch_spec.cpus,
         memory_mb: launch_spec.memory_mb,
+        device_env: Default::default(),
     };
     // TaskEpilog runs as the job user inside the step cgroup on teardown; captured
     // now because `launch_spec` is consumed by the launch below.
@@ -2918,6 +2919,7 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
         gpu_devices: launch_spec.resources.devices.gpus().to_vec(),
         cpus: launch_spec.cpus,
         memory_mb: launch_spec.memory_mb,
+        device_env: Default::default(),
     };
     // Hold the workload until spurd has finished its own launch bookkeeping, so
     // an srun on the script's first line cannot outrun the job's start. Only the
