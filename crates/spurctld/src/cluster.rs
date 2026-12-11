@@ -5782,55 +5782,44 @@ impl ClusterManager {
             })?;
         }
 
-        self.apply_unlogged_job_fields(
-            job_id,
-            time_limit,
-            partition,
-            comment,
-            account,
-            qos,
-            may_raise_time_limit,
-        )?;
+        // Replicated like the priority above: a field written only into this
+        // controller's memory is lost when another controller becomes leader.
+        if time_limit.is_some()
+            || partition.is_some()
+            || comment.is_some()
+            || account.is_some()
+            || qos.is_some()
+        {
+            let op = WalOperation::JobSpecUpdate {
+                job_id,
+                time_limit_secs: time_limit.map(|tl| tl.num_seconds()),
+                partition,
+                comment,
+                account,
+                qos,
+                may_raise_time_limit,
+            };
+            let resp = if self.all_members_support(crate::raft::CAP_JOB_SPEC_UPDATE) {
+                self.propose(op)?
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    warn!(
+                        "a Raft member does not support replicated job updates; applying \
+                         scontrol update on this controller only until all members are \
+                         upgraded (ROCm/spur#1056)"
+                    )
+                });
+                self.apply_operation(&op)
+            };
+            // The raise rule is checked again by the apply, in log order: the check at the
+            // top ran before the proposals above, and an operator may have shortened the
+            // limit since.
+            if resp.spec_update_refused {
+                return Err(time_limit_raise_refused(job_id).into());
+            }
+        }
         info!(job_id, "job updated");
-        Ok(())
-    }
-
-    /// Writes the fields that are not replicated. The raise rule is checked again under the
-    /// write lock: the check at the top of `update_job` ran before the proposals above, and
-    /// an admin may have shortened the limit since.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_unlogged_job_fields(
-        &self,
-        job_id: JobId,
-        time_limit: Option<chrono::Duration>,
-        partition: Option<String>,
-        comment: Option<String>,
-        account: Option<String>,
-        qos: Option<String>,
-        may_raise_time_limit: bool,
-    ) -> anyhow::Result<()> {
-        let mut jobs = self.jobs.write();
-        let Some(job) = jobs.get_mut(&job_id) else {
-            return Ok(());
-        };
-        if !may_raise_time_limit && raises_time_limit(job.spec.time_limit, time_limit) {
-            return Err(time_limit_raise_refused(job_id).into());
-        }
-        if let Some(tl) = time_limit {
-            job.spec.time_limit = Some(tl);
-        }
-        if let Some(part) = partition {
-            job.spec.partition = Some(part);
-        }
-        if let Some(c) = comment {
-            job.spec.comment = Some(c);
-        }
-        if let Some(a) = account {
-            job.spec.account = Some(a);
-        }
-        if let Some(q) = qos {
-            job.spec.qos = Some(q);
-        }
         Ok(())
     }
 
@@ -9319,6 +9308,16 @@ impl ClusterManager {
         // job leaving the running set frees its licenses automatically.
     }
 
+    /// Whether every other Raft member can apply the log-entry kind named by `cap`.
+    fn all_members_support(&self, cap: &str) -> bool {
+        let Some(raft) = self.raft.read().clone() else {
+            return false;
+        };
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(crate::raft::all_members_support(&raft, cap))
+        })
+    }
+
     #[allow(clippy::result_large_err)]
     fn propose(&self, mut op: WalOperation) -> anyhow::Result<ClientResponse> {
         // Stamped at the one chokepoint into the log rather than at each call
@@ -10910,6 +10909,39 @@ impl ClusterManager {
                     if job.state == JobState::Pending && !job.holds_a_placement() {
                         job.spec.exclude = exclude.clone();
                         response.exclude_applied = true;
+                    }
+                }
+            }
+            WalOperation::JobSpecUpdate {
+                job_id,
+                time_limit_secs,
+                partition,
+                comment,
+                account,
+                qos,
+                may_raise_time_limit,
+            } => {
+                if let Some(job) = jobs.get_mut(job_id) {
+                    let time_limit = time_limit_secs.map(chrono::Duration::seconds);
+                    if !*may_raise_time_limit && raises_time_limit(job.spec.time_limit, time_limit)
+                    {
+                        response.spec_update_refused = true;
+                        return response;
+                    }
+                    if time_limit.is_some() {
+                        job.spec.time_limit = time_limit;
+                    }
+                    if let Some(p) = partition {
+                        job.spec.partition = Some(p.clone());
+                    }
+                    if let Some(c) = comment {
+                        job.spec.comment = Some(c.clone());
+                    }
+                    if let Some(a) = account {
+                        job.spec.account = Some(a.clone());
+                    }
+                    if let Some(q) = qos {
+                        job.spec.qos = Some(q.clone());
                     }
                 }
             }
@@ -40940,15 +40972,22 @@ state = "UP"
         )
         .unwrap();
 
-        let err = cm
-            .apply_unlogged_job_fields(id, Some(minutes(30)), None, None, None, None, false)
-            .expect_err("the write must see the admin's shorter limit");
+        // The entry is applied in log order after the admin's, so it must see the shorter
+        // limit and leave every field of the update unapplied.
+        let resp = cm.apply_operation(&WalOperation::JobSpecUpdate {
+            job_id: id,
+            time_limit_secs: Some(minutes(30).num_seconds()),
+            partition: None,
+            comment: Some("note".into()),
+            account: None,
+            qos: None,
+            may_raise_time_limit: false,
+        });
 
-        assert!(matches!(
-            err.downcast_ref::<JobUpdateRefusal>(),
-            Some(JobUpdateRefusal::PermissionDenied(_))
-        ));
-        assert_eq!(cm.get_job(id).unwrap().spec.time_limit, Some(minutes(10)));
+        assert!(resp.spec_update_refused);
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(minutes(10)));
+        assert_eq!(job.spec.comment, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -40970,16 +41009,16 @@ state = "UP"
         )
         .unwrap();
 
-        cm.apply_unlogged_job_fields(
-            id,
-            Some(minutes(30)),
-            None,
-            Some("note".into()),
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let resp = cm.apply_operation(&WalOperation::JobSpecUpdate {
+            job_id: id,
+            time_limit_secs: Some(minutes(30).num_seconds()),
+            partition: None,
+            comment: Some("note".into()),
+            account: None,
+            qos: None,
+            may_raise_time_limit: false,
+        });
+        assert!(!resp.spec_update_refused);
 
         let job = cm.get_job(id).unwrap();
         assert_eq!(job.spec.time_limit, Some(minutes(30)));
@@ -41149,6 +41188,27 @@ state = "UP"
             err.downcast_ref::<JobUpdateRefusal>(),
             Some(JobUpdateRefusal::FailedPrecondition(_))
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_time_limit_update_is_applied_by_the_log_entry_alone() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let id = submit_and_wait(&cm, basic_spec("extend"));
+
+        // A follower or a replay sees only the entry; it must reach the same limit.
+        cm.apply_operation(&WalOperation::JobSpecUpdate {
+            job_id: id,
+            time_limit_secs: Some(3 * 86400),
+            partition: None,
+            comment: Some("kept".into()),
+            account: None,
+            qos: None,
+            may_raise_time_limit: true,
+        });
+        let job = cm.get_job(id).unwrap();
+        assert_eq!(job.spec.time_limit, Some(chrono::Duration::days(3)));
+        assert_eq!(job.spec.comment.as_deref(), Some("kept"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
