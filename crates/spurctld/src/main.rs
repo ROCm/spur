@@ -330,6 +330,23 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    if config.probes.enabled {
+        let listener = tokio::net::TcpListener::bind(config.probes.listen_addr)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot bind probes.listen_addr {}: {e}",
+                    config.probes.listen_addr
+                )
+            })?;
+        let probe_raft = raft_handle.clone();
+        tokio::spawn(async move {
+            if let Err(e) = metrics_server::serve_probes(listener, probe_raft).await {
+                tracing::error!(error = %e, "probe server failed");
+            }
+        });
+    }
+
     // The controller presents this key as its credential to agents (spurd authenticates callers).
     // Only the configured key: the admission fallback is a well-known constant, and presenting a
     // token signed with it makes every agent that has no key reject the call.
@@ -472,6 +489,7 @@ fn default_config() -> spur_core::config::SlurmConfig {
         accounting: Default::default(),
         scheduler: Default::default(),
         auth: Default::default(),
+        probes: Default::default(),
         partitions: vec![spur_core::config::PartitionConfig {
             name: "default".into(),
             default: true,

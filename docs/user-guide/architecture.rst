@@ -100,9 +100,16 @@ Ports
    * - ``6821``
      - ``spurctld``
      - Raft replication (controller-to-controller)
+   * - ``6822``
+     - ``spurctld``
+     - OpenMetrics export. Binds loopback by default
+   * - ``6823``
+     - ``spurctld``
+     - Liveness and readiness probes (``/livez``, ``/readyz``), no credential
 
-These are the defaults; all four are configurable in ``spur.conf`` (``listen_addr``,
-``agent_port``, ``rest_addr``, ``raft_listen_addr``). See
+These are the defaults; all six are configurable in ``spur.conf`` (``listen_addr``,
+``agent_port``, ``rest_addr``, ``raft_listen_addr``, ``metrics.listen_addr``,
+``probes.listen_addr``). See
 :doc:`/admin-guide/configuration`.
 
 Concepts

@@ -90,6 +90,10 @@ pub struct SlurmConfig {
     #[serde(default)]
     pub metrics: MetricsConfig,
 
+    /// Liveness and readiness HTTP (spurctld, default port 6823).
+    #[serde(default)]
+    pub probes: ProbesConfig,
+
     /// REST API (Slurm-compatible HTTP, default port 6820).
     #[serde(default)]
     pub rest_api: RestApiConfig,
@@ -239,6 +243,35 @@ impl MetricsConfig {
             MetricsBind::All => addr,
             MetricsBind::Loopback => std::net::SocketAddr::from(([127, 0, 0, 1], addr.port())),
         })
+    }
+}
+
+/// Liveness and readiness settings for spurctld.
+///
+/// Deliberately separate from [`MetricsConfig`]: metrics default to loopback and
+/// can be turned off, while an orchestrator must always be able to ask whether
+/// this controller still works. The two endpoints answer with a status code and
+/// one word, so they carry nothing worth hiding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbesConfig {
+    /// When false, spurctld does not start the probe HTTP server.
+    #[serde(default = "default_true_fn")]
+    pub enabled: bool,
+    /// Probe HTTP listen address. Bound as given.
+    #[serde(default = "default_probes_listen_addr")]
+    pub listen_addr: std::net::SocketAddr,
+}
+
+fn default_probes_listen_addr() -> std::net::SocketAddr {
+    std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 6823))
+}
+
+impl Default for ProbesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_addr: default_probes_listen_addr(),
+        }
     }
 }
 
@@ -4794,6 +4827,33 @@ grp_wall_window_days = {days}
             config.metrics.effective_listen_addr().unwrap(),
             "127.0.0.1:6822".parse().unwrap()
         );
+    }
+
+    /// Probes must not inherit the metrics bind policy. Metrics default to
+    /// loopback on purpose, and a probe that cannot reach the container makes
+    /// every replica permanently unready.
+    #[test]
+    fn probes_default_to_all_interfaces_whatever_metrics_does() {
+        let config = SlurmConfig::load_from_str(r#"cluster_name = "x""#).unwrap();
+        assert_eq!(config.metrics.bind, MetricsBind::Loopback);
+        assert_eq!(config.probes, ProbesConfig::default());
+        assert!(config.probes.enabled);
+        assert!(!config.probes.listen_addr.ip().is_loopback());
+        assert_eq!(config.probes.listen_addr.port(), 6823);
+
+        let partial =
+            SlurmConfig::load_from_str("cluster_name = \"x\"\n[probes]\nenabled = false\n")
+                .unwrap();
+        assert!(!partial.probes.enabled);
+        assert_eq!(partial.probes.listen_addr, "[::]:6823".parse().unwrap());
+    }
+
+    #[test]
+    fn a_probe_address_typo_fails_at_config_load() {
+        let err = SlurmConfig::load_from_str(
+            "cluster_name = \"x\"\n[probes]\nlisten_addr = \"[::]:68233\"\n",
+        );
+        assert!(err.is_err());
     }
 
     #[test]

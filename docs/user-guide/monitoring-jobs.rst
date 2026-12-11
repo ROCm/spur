@@ -1339,6 +1339,47 @@ Endpoints
        ``metrics.high_cardinality = true``; returns ``404`` otherwise.
        See :doc:`/admin-guide/karma-scoring`.
 
+Probe endpoints — ``/livez`` and ``/readyz``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These two routes are not on the metrics port. They listen on their own port,
+``6823``, set by ``probes.listen_addr``, and they bind every interface.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Endpoint
+     - Answer
+   * - ``/livez``
+     - ``200`` while the Raft core runs, ``503`` when it has stopped.
+   * - ``/readyz``
+     - ``200`` when the Raft core runs AND this node knows a leader, and, on the
+       leader, a quorum acknowledged it recently. ``503`` otherwise.
+
+Use these to decide whether a controller is working. A TCP check on the gRPC
+port cannot: the Raft core is a task of its own, and when it stops the listener
+still accepts connections, so a controller that can replicate nothing answers
+the port normally.
+
+``/livez`` reports whether the Raft core runs. When the core stops, spurctld
+also exits, see :ref:`the native-host deployment guide <spurctld-fatal-raft-error>`.
+
+``/readyz`` adds a known leader, so a replica that cannot answer a read leaves
+the load balancer. On the leader it also reads when a quorum last acknowledged
+it, and answers ``503`` when that is older than the Raft election timeout
+(1.5 s). A leader that lost its followers keeps its leader role and cannot
+commit a write, so it must also leave the load balancer. The check reads local
+Raft state only: it sends nothing to the peers. Both routes are
+unauthenticated and carry no cluster data, which is what a kubelet probe needs.
+
+.. important::
+
+   Configure the probe against port ``6823`` and not the metrics port. Metrics
+   bind to loopback by default and ``metrics.enabled`` can turn them off, so a
+   probe on that port answers nothing and every replica stays unready for good.
+   ``[probes]`` is separate for exactly this reason.
+
 Job metrics — ``/metrics/jobs``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

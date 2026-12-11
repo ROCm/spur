@@ -19,7 +19,7 @@ use spur_metrics::{
 use tracing::info;
 
 use crate::cluster::ClusterManager;
-use crate::raft::RaftHandle;
+use crate::raft::{RaftHandle, QUORUM_ACK_MAX_AGE};
 use crate::rpc_stats::RpcStatsCollector;
 use crate::sched_stats::SchedStatsCollector;
 
@@ -63,6 +63,61 @@ pub async fn serve(
     info!(%bound, "metrics HTTP server listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Serve the probes on `listener` until it closes. The caller binds it, so a
+/// port that cannot be bound stops startup instead of leaving the node unprobed.
+///
+/// A listener of its own, because an orchestrator must reach `/readyz` whatever
+/// the metrics settings say. `[metrics]` defaults to loopback and can be turned
+/// off; either one would make every replica fail its probe for good.
+pub async fn serve_probes(
+    listener: tokio::net::TcpListener,
+    raft: Arc<RaftHandle>,
+) -> anyhow::Result<()> {
+    let bound = listener.local_addr()?;
+    info!(%bound, "probe HTTP server listening");
+    axum::serve(listener, probe_router(raft)).await?;
+    Ok(())
+}
+
+fn probe_router(raft: Arc<RaftHandle>) -> Router {
+    Router::new()
+        .route("/livez", get(livez))
+        .route("/readyz", get(readyz))
+        .with_state(raft)
+}
+
+/// Liveness: is this process still a working Raft node?
+///
+/// A TCP probe on the gRPC port cannot answer that: the listener accepts
+/// connections whatever Raft is doing.
+async fn livez(State(raft): State<Arc<RaftHandle>>) -> Response {
+    if raft.is_core_running() {
+        (StatusCode::OK, "ok\n").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "raft core stopped\n").into_response()
+    }
+}
+
+/// Readiness: may this replica take traffic?
+///
+/// Adds a known leader to the liveness check. A replica that has not yet found
+/// one cannot serve a read that means anything, and it must stay out of the
+/// Service until it has.
+async fn readyz(State(raft): State<Arc<RaftHandle>>) -> Response {
+    if !raft.is_core_running() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "raft core stopped\n").into_response();
+    }
+    let Some(leader) = raft.current_leader() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no leader elected\n").into_response();
+    };
+    // openraft keeps a leader that lost its quorum in the Leader state, so
+    // current_leader() still names it; only the quorum-ack age shows it cannot commit.
+    if leader == raft.node_id && !raft.leads_with_recent_quorum(QUORUM_ACK_MAX_AGE) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "leader has no quorum\n").into_response();
+    }
+    (StatusCode::OK, "ok\n").into_response()
 }
 
 async fn metrics_jobs(State(state): State<Arc<MetricsState>>) -> Response {
@@ -218,6 +273,7 @@ mod tests {
             isolation: Default::default(),
             licenses: HashMap::new(),
             update: Default::default(),
+            probes: Default::default(),
             metrics: Default::default(),
             rest_api: Default::default(),
             hooks: Default::default(),
@@ -533,5 +589,110 @@ mod tests {
                 type_names.push(name);
             }
         }
+    }
+
+    async fn status(app: &Router, path: &str) -> StatusCode {
+        app.clone()
+            .oneshot(axum::http::Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// The probes must answer from Raft state. A running core with a leader is
+    /// both live and ready; a follower whose core is running is ready too,
+    /// because a follower serves reads and forwards writes.
+    #[tokio::test]
+    async fn livez_and_readyz_report_a_running_core() {
+        let dir = TempDir::new().unwrap();
+        let (leader, follower) = two_node_raft(&dir).await;
+
+        for handle in [&leader, &follower] {
+            assert!(handle.is_core_running(), "core must be running");
+            // current_leader is a cached value that a follower can briefly report
+            // as None between terms, and a new leader has no quorum ack until its
+            // first heartbeat round. Wait for the settled view rather than race it.
+            handle
+                .raft
+                .wait(Some(Duration::from_secs(10)))
+                .metrics(
+                    |m| match m.current_leader {
+                        Some(leader) if leader == m.id => m.millis_since_quorum_ack.is_some(),
+                        Some(_) => true,
+                        None => false,
+                    },
+                    "leader known to this node",
+                )
+                .await
+                .expect("both nodes must settle on a leader");
+            let app = probe_router(handle.clone());
+
+            assert_eq!(status(&app, "/livez").await, StatusCode::OK);
+            assert_eq!(status(&app, "/readyz").await, StatusCode::OK);
+        }
+    }
+
+    /// The whole point of the endpoint: a node with no leader is NOT ready, so
+    /// the Service stops sending it reads it cannot answer. A TCP probe on the
+    /// gRPC port reported such a node healthy.
+    #[tokio::test]
+    async fn readyz_refuses_while_no_leader_is_known() {
+        let dir = TempDir::new().unwrap();
+        // Two voters, only one started: no quorum, so no leader is ever elected.
+        let peers = vec!["[::1]:1".to_string(), "[::1]:2".to_string()];
+        let cm = Arc::new(ClusterManager::new(test_config(), dir.path()).unwrap());
+        let handle = Arc::new(
+            crate::raft::start_raft(1, &peers, dir.path(), cm)
+                .await
+                .unwrap(),
+        );
+        assert!(
+            handle.current_leader().is_none(),
+            "no leader without quorum"
+        );
+        let app = probe_router(handle);
+
+        assert_eq!(status(&app, "/livez").await, StatusCode::OK);
+        assert_eq!(
+            status(&app, "/readyz").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// openraft keeps a leader that lost its followers in the Leader state, so
+    /// `current_leader()` still names it. It cannot commit a write, so it must
+    /// not stay in the Service.
+    #[tokio::test]
+    async fn readyz_refuses_a_leader_that_lost_its_quorum() {
+        let dir = TempDir::new().unwrap();
+        let (leader, follower) = two_node_raft(&dir).await;
+        let app = probe_router(leader.clone());
+        leader
+            .raft
+            .wait(Some(Duration::from_secs(10)))
+            .metrics(
+                |m| m.millis_since_quorum_ack.is_some(),
+                "follower acknowledged the leader",
+            )
+            .await
+            .unwrap();
+        assert_eq!(status(&app, "/readyz").await, StatusCode::OK);
+
+        follower.raft.shutdown().await.unwrap();
+        let max_age_ms = QUORUM_ACK_MAX_AGE.as_millis() as u64;
+        leader
+            .raft
+            .wait(Some(Duration::from_secs(10)))
+            .metrics(
+                |m| m.millis_since_quorum_ack.is_some_and(|ms| ms > max_age_ms),
+                "quorum ack older than the limit",
+            )
+            .await
+            .unwrap();
+        assert_eq!(leader.current_leader(), Some(leader.node_id));
+        assert_eq!(
+            status(&app, "/readyz").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
