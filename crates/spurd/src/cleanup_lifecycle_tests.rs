@@ -101,6 +101,10 @@ cleanup_controller_impl! {
         cluster_remove_nodes(spur_proto::proto::ClusterRemoveNodesRequest) -> spur_proto::proto::ClusterRemoveNodesResponse;
         get_fabric_topology(()) -> spur_proto::proto::GetFabricTopologyResponse;
         validate_block_file(spur_proto::proto::ValidateBlockFileRequest) -> spur_proto::proto::GetFabricTopologyResponse;
+        self_label_node(spur_proto::proto::SelfLabelNodeRequest) -> ();
+        self_undrain_node(spur_proto::proto::SelfUndrainNodeRequest) -> ();
+        recover_node(spur_proto::proto::RecoverNodeRequest) -> ();
+        abort_recovery(spur_proto::proto::AbortRecoveryRequest) -> ();
 
 }
 

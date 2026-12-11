@@ -26,6 +26,8 @@ Configuring and operating a Spur cluster.
   citizenship karma score in Prometheus.
 - :doc:`tres-billing-weights` — configurable TRES billing weights for fairshare,
   so GPU-heavy clusters bill GPU-seconds at a higher rate than CPU-seconds.
+- :doc:`node-health-checks` — automatic node health checking and auto-recovery.
+  Health checks detect unhealthy nodes; the recovery hook remediates them.
 
 Partitions are defined in ``spur.conf`` (see :doc:`/deployment/partitioning`).
 ``scontrol create/update/delete partition`` change them at runtime until the

@@ -815,6 +815,10 @@ mock_controller_impl! {
         exec_in_job(proto::ExecInJobRequest) -> proto::ExecInJobResponse;
         cluster_up(proto::ClusterUpRequest) -> proto::ClusterUpResponse;
         cluster_down(proto::ClusterDownRequest) -> proto::ClusterDownResponse;
+        self_label_node(proto::SelfLabelNodeRequest) -> ();
+        self_undrain_node(proto::SelfUndrainNodeRequest) -> ();
+        recover_node(proto::RecoverNodeRequest) -> ();
+        abort_recovery(proto::AbortRecoveryRequest) -> ();
     }
 }
 

@@ -230,6 +230,7 @@ mod tests {
             health: Default::default(),
             spurd: Default::default(),
             salloc: Default::default(),
+            recovery: Default::default(),
         }
     }
 
