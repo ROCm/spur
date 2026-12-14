@@ -1100,12 +1100,33 @@ pub(crate) fn entry_script_path(name: &str) -> String {
 
 /// The image is the user's, so a link at resolv.conf is replaced, not written through.
 fn write_resolv_conf(rootfs: &Path, content: &str) -> std::io::Result<()> {
+    write_etc_file(rootfs, "resolv.conf", content.as_bytes())
+}
+
+/// Copy the host's `/etc/<name>` into the rootfs, if the host has one.
+fn copy_host_etc_file(rootfs: &Path, name: &str) {
+    let file = format!("/etc/{name}");
+    let content = match std::fs::read(&file) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            warn!(file, error = %e, "failed to read DNS file");
+            return;
+        }
+    };
+    write_etc_file(rootfs, name, &content).unwrap_or_else(|e| {
+        warn!(file, error = %e, "failed to write DNS file");
+    });
+}
+
+/// Write `etc/<name>` in the rootfs, replacing (never following) whatever the image has there.
+fn write_etc_file(rootfs: &Path, name: &str, content: &[u8]) -> std::io::Result<()> {
     let root = crate::scratch::ScratchDir::open(rootfs)?;
     let etc = crate::scratch::open_dir_in_root(&root, Path::new("etc"), 0o755)?;
     crate::scratch::write_scratch(
         &etc,
-        "resolv.conf",
-        content.as_bytes(),
+        name,
+        content,
         crate::scratch::ScratchOwner::Daemon,
         0o644,
     )?;
@@ -1164,15 +1185,20 @@ pub fn mount_dns(rootfs: &Path, user_mounts: &[BindMount]) -> anyhow::Result<()>
             .unwrap_or_else(|e| warn!(error = %e, "failed to write container resolv.conf"));
     }
 
-    for file in &["/etc/hosts", "/etc/nsswitch.conf"] {
-        if !user_mounted(file) {
-            let source = Path::new(file);
-            if source.is_file() {
-                bind_mount(rootfs, source, file, false).unwrap_or_else(|e| {
-                    warn!(file, error = %e, "failed to mount DNS file");
-                });
-            }
+    if !user_mounted("/etc/hosts") {
+        let source = Path::new("/etc/hosts");
+        if source.is_file() {
+            bind_mount(rootfs, source, "/etc/hosts", false).unwrap_or_else(|e| {
+                warn!(file = "/etc/hosts", error = %e, "failed to mount DNS file");
+            });
         }
+    }
+
+    // A copy, not a bind mount: package scripts replace nsswitch.conf (libnss-systemd's
+    // postinst runs `sed -i`, which renames over it), and a rename onto a mount point
+    // fails with EBUSY, aborting the install. The file rarely changes while a job runs.
+    if !user_mounted("/etc/nsswitch.conf") {
+        copy_host_etc_file(rootfs, "nsswitch.conf");
     }
 
     Ok(())
@@ -2912,6 +2938,47 @@ mod tests {
             contents.contains("nameserver"),
             "container resolv.conf has no nameservers at all: {contents}"
         );
+    }
+
+    #[test]
+    fn mount_dns_copies_nsswitch_so_package_scripts_can_replace_it() {
+        let Ok(host) = std::fs::read("/etc/nsswitch.conf") else {
+            return; // nothing to copy on this host
+        };
+        let rootfs = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(rootfs.path().join("etc")).unwrap();
+        // An image's link is replaced, never followed.
+        let decoy = elsewhere.path().join("nsswitch.conf");
+        std::fs::write(&decoy, "decoy\n").unwrap();
+        std::os::unix::fs::symlink(&decoy, rootfs.path().join("etc/nsswitch.conf")).unwrap();
+
+        mount_dns(rootfs.path(), &[]).unwrap();
+
+        let copy = rootfs.path().join("etc/nsswitch.conf");
+        assert!(std::fs::symlink_metadata(&copy).unwrap().is_file());
+        assert_eq!(std::fs::read(&copy).unwrap(), host);
+        // A regular file, not a mount point: it can be renamed over.
+        std::fs::rename(&copy, rootfs.path().join("etc/nsswitch.conf.old")).unwrap();
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "decoy\n");
+    }
+
+    #[test]
+    fn mount_dns_leaves_a_user_mounted_nsswitch_alone() {
+        let rootfs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(rootfs.path().join("etc")).unwrap();
+        let sentinel = "hosts: files\n";
+        std::fs::write(rootfs.path().join("etc/nsswitch.conf"), sentinel).unwrap();
+        let user_mounts = vec![BindMount {
+            source: MountFrom::Host("/dev/null".into()),
+            target: "/etc/nsswitch.conf".into(),
+            readonly: false,
+        }];
+
+        mount_dns(rootfs.path(), &user_mounts).unwrap();
+
+        let after = std::fs::read_to_string(rootfs.path().join("etc/nsswitch.conf")).unwrap();
+        assert_eq!(after, sentinel);
     }
 
     #[test]
