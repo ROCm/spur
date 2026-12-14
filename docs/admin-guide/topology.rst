@@ -1,0 +1,137 @@
+Network topology
+================
+
+Spur reads Slurm's network topology files so jobs can be placed on nodes that
+are close on the network. One controller-side file defines one or more named
+topologies; each is a switch tree, a set of node blocks, or flat (no
+locality).
+
+Agents never read this file. Each controller in a high-availability set loads
+its own copy at startup and on ``scontrol reconfigure``, like the rest of
+``spur.conf``: install the same file on every controller.
+
+Configuring the file
+--------------------
+
+Point ``[topology] file`` at a Slurm ``topology.yaml`` or ``topology.conf``:
+
+.. code-block:: toml
+
+   [topology]
+   file = "/etc/spur/topology.yaml"
+
+The path must be absolute. Files ending in ``.yaml`` or ``.yml`` use the
+``topology.yaml`` schema; any other name is read as ``topology.conf``. The file
+replaces the legacy ``plugin``, ``switches`` and ``block_size`` keys, so setting
+both is a configuration error. ``[topology.external] block_file`` (see
+:doc:`fabric-observation`) is a separate feature and may be set alongside it.
+
+topology.yaml
+~~~~~~~~~~~~~
+
+The schema is Slurm's `topology.yaml(5)
+<https://slurm.schedmd.com/topology.yaml.html>`__. Spur supports the ``tree``,
+``block`` and ``flat`` topology types:
+
+.. code-block:: yaml
+
+   - topology: ib
+     cluster_default: true
+     tree:
+       switches:
+         - switch: spine
+           children: leaf[0-1]
+         - switch: leaf0
+           nodes: gpu[001-016]
+         - switch: leaf1
+           nodes: gpu[017-032]
+
+   - topology: rack
+     block:
+       block_sizes: [8, 16, 32]
+       blocks:
+         - block: b0
+           nodes: gpu[001-008]
+         - block: b1
+           nodes: gpu[009-016]
+         - block: b2
+           nodes: gpu[017-024]
+         - block: b3
+           nodes: gpu[025-032]
+
+   - topology: none
+     flat: true
+
+The first topology with ``cluster_default: true`` is the cluster default; with
+none marked, the first topology is. Node and switch lists accept Slurm hostlist
+expressions or YAML lists.
+
+topology.conf
+~~~~~~~~~~~~~
+
+A ``topology.conf`` holds one topology, named ``default``, as Slurm names it:
+
+.. code-block:: text
+
+   SwitchName=leaf0 Nodes=gpu[001-016] LinkSpeed=900
+   SwitchName=leaf1 Nodes=gpu[017-032] LinkSpeed=900
+   SwitchName=spine Switches=leaf[0-1]
+
+or blocks:
+
+.. code-block:: text
+
+   BlockName=b0 Nodes=gpu[001-008]
+   BlockName=b1 Nodes=gpu[009-016]
+   BlockSizes=8,16
+
+Field names are case insensitive, ``#`` starts a comment and a trailing
+backslash continues a line. A file cannot mix switches and blocks.
+
+Rules
+~~~~~
+
+- Topology, switch and block names are unique and use letters, digits, ``_``,
+  ``.`` and ``-``. Switch names are at most 64 bytes.
+- A node belongs to at most one leaf switch or block per topology.
+- Every child switch must be defined, and the switch hierarchy cannot have a
+  cycle. A switch listed under several parents (redundant uplinks) keeps the
+  first parent declared.
+- The first ``block_sizes`` entry is the base block size. Each later entry is
+  the previous one multiplied by a power of two, and every block has at least
+  the base size in nodes. Without ``block_sizes``, the smallest block is the
+  base size and every doubling up to the node count of the topology is a level.
+- ``LinkSpeed`` is accepted and ignored, as in Slurm. ``enable_one_node_select``
+  and ``alpha_step_rank`` are accepted with a warning and have no effect.
+  ``ring`` and ``torus3d`` topologies are rejected.
+- Files are limited to 1 MiB, 65,536 node and switch names per topology, and
+  262,144 names in total.
+
+Validating and reloading
+------------------------
+
+Check a candidate before installing it:
+
+.. code-block:: console
+
+   $ scontrol topology validate --format slurm /etc/spur/topology.yaml.new
+   TopologyName=ib Type=tree Default=yes Units=3
+     UnknownNodes=gpu[031-032]
+   Valid: revision 5f0c2d1e9a7b. Validation does not install this file.
+
+Parse errors name the line or topology at fault. Node names the controller has
+not registered are listed but do not fail validation, since nodes may register
+later. The revision is a digest of the parsed content; comments and whitespace
+do not change it.
+
+``scontrol reconfigure`` parses the file before applying anything. An invalid
+file fails the reconfigure and the running topology stays in place. The
+controller logs the loaded revision and any warnings.
+
+Legacy topology configuration
+-----------------------------
+
+Without ``[topology] file``, the ``plugin``, ``switches`` and ``block_size``
+keys described in :doc:`configuration` build a single topology named
+``default``. Its locality is only a hint that jobs opt into with
+``--topology tree|block``, exactly as before.
