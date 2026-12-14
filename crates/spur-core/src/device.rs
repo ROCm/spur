@@ -109,6 +109,14 @@ impl Device {
     pub fn is_gpu(&self) -> bool {
         self.gres_name == GPU_GRES
     }
+
+    pub fn numa(&self) -> Option<u32> {
+        self.numa_node.or_else(|| self.topology.as_ref()?.numa_node)
+    }
+
+    pub fn pci_root(&self) -> Option<&str> {
+        self.topology.as_ref()?.pci_root.as_deref()
+    }
 }
 
 /// The deprecated GPU-only inventory entry, still written next to `devices`

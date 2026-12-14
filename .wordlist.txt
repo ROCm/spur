@@ -115,6 +115,7 @@ GiB
 gid
 glibc
 goroutine
+GPUDirect
 GPURawUsage
 GPU's
 GPUs

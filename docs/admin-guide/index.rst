@@ -10,7 +10,7 @@ Configuring and operating a Spur cluster.
   topologies for placing jobs on nearby nodes.
 - :doc:`fabric-observation` — read-only GPU fabric membership discovery and inspection.
 - :doc:`ai-nics` — scheduling AMD Pollara AI NICs per job: discovery, requests,
-  and the job's RDMA environment.
+  pairing with the job's GPUs, and the job's RDMA environment.
 - :doc:`accounting` — managing accounts, users, QOS, associations, and resource
   limits. Requires a PostgreSQL-backed accounting database.
 - :doc:`partition-resource-limits` — per-partition caps on the CPUs, memory,

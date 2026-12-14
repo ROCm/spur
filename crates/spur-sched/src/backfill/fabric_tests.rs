@@ -1206,3 +1206,94 @@ fn property_job_listed_before_its_owner_stays_off_the_node() {
         .iter()
         .all(|i| i.job_id != Some(2)));
 }
+
+#[test]
+fn nics_follow_the_gpus_a_gpu_property_job_finally_gets() {
+    let mut nodes = property_nodes(1);
+    let root = |i: usize| format!("pci0000:{:02x}", i * 0x10);
+    let numa = |i: usize| (i / 4) as u32;
+    let template = nodes[0].total_resources.devices[1].clone();
+    let mut devices = Vec::new();
+    for i in 0..8 {
+        let mut gpu = template.clone();
+        gpu.stable_id = 0x1000 + i as u64;
+        gpu.index = i as u32;
+        let t = gpu.topology.as_mut().unwrap();
+        t.pci_root = Some(root(i));
+        t.numa_node = Some(numa(i));
+        t.pci_bdf = Some(format!("0000:{:02x}:00.0", i + 1));
+        t.fabric = None;
+        devices.push(gpu);
+    }
+    for i in 0..8 {
+        let mut nic = Device::new("nic", "pollara400", 0x2000 + i as u64, i as u32);
+        nic.numa_node = Some(numa(i));
+        nic.topology = Some(DeviceTopology {
+            pci_root: Some(root(i)),
+            numa_node: Some(numa(i)),
+            ..Default::default()
+        });
+        devices.push(nic);
+    }
+    nodes[0].total_resources.devices = devices;
+    // Held until +60 s, when the 7-GPU job is planned, so only GPU 7 is free
+    // for the whole window of the 120 s job.
+    nodes[0].alloc_resources = ResourceAllocations {
+        cpus: 1,
+        devices: [(
+            "gpu".into(),
+            vec![
+                AllocatedDevice::injectable(0x1004),
+                AllocatedDevice::injectable(0x1005),
+            ],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    nodes[0].state = NodeState::Mixed;
+    let higher = job(1, 1, 7);
+    let mut paired = job(2, 1, 1);
+    paired.spec.constraint = Some("gpu.type=test".into());
+    paired.spec.gres = vec!["nic:1".into()];
+    paired.spec.time_limit = Some(Duration::seconds(120));
+
+    let (_, assignments) = property_run(&nodes, &[higher, paired]);
+
+    let alloc = &assignments
+        .iter()
+        .find(|a| a.job_id == 2)
+        .expect("the GPU-property job backfills now")
+        .per_node_alloc["n0"];
+    let numa_of = |ids: Vec<u64>, base: u64| -> Vec<u32> {
+        ids.iter().map(|id| numa((id - base) as usize)).collect()
+    };
+    assert_eq!(
+        numa_of(alloc.device_ids("nic"), 0x2000),
+        numa_of(alloc.device_ids("gpu"), 0x1000),
+        "NICs should sit beside the GPUs the job gets"
+    );
+}
+
+#[test]
+fn an_exclusive_gpu_property_job_keeps_every_nic() {
+    let mut nodes = property_nodes(1);
+    let nics = [0x2000_u64, 0x2001];
+    for (index, id) in nics.iter().enumerate() {
+        nodes[0]
+            .total_resources
+            .devices
+            .push(Device::new("nic", "pollara400", *id, index as u32));
+    }
+    let mut exclusive = job(1, 1, 1);
+    exclusive.spec.exclusive = true;
+    exclusive.spec.constraint = Some("gpu.type=test".into());
+
+    let (_, assignments) = property_run(&nodes, &[exclusive]);
+
+    let alloc = &assignments
+        .iter()
+        .find(|a| a.job_id == 1)
+        .expect("the exclusive GPU-property job starts")
+        .per_node_alloc["n0"];
+    assert_eq!(alloc.device_ids("nic"), nics.to_vec());
+}
