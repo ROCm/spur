@@ -391,7 +391,9 @@ pub fn resolve_sbatch_args(
 
     let mut directive_argv = vec!["sbatch".to_string()];
     directive_argv.extend(directives.iter().cloned());
-    let dir = SbatchArgs::try_parse_from(&directive_argv)?;
+    let dir_matches = SbatchArgs::command().try_get_matches_from(&directive_argv)?;
+    refuse_client_side_directives(&dir_matches)?;
+    let dir = SbatchArgs::from_arg_matches(&dir_matches)?;
 
     let mut resolved = merge_resolved(&cli_matches, cli, dir);
     resolve_sbatch_env(&cli_matches, &mut resolved)?;
@@ -412,6 +414,37 @@ pub fn resolve_sbatch_args(
 /// Wrap an anyhow error from a Slurm option-source/conflict check as a clap
 /// error so it exits through the same path as `resolve_sbatch_args`'s other
 /// failures (usage error to stderr, exit code 2).
+/// Options that steer the `sbatch` client itself rather than describe the job, so a
+/// script must not set them: `--controller` picks where the caller's credential is sent,
+/// and a script path or `--wrap` would replace the body being submitted. A script can
+/// come from anywhere (`curl ... | sbatch`), so these come only from the command line or
+/// the environment. Slurm has no such directives either.
+const CLIENT_SIDE_OPTIONS: &[(&str, &str)] = &[
+    ("controller", "--controller"),
+    ("script", "a script path"),
+    ("wrap", "--wrap"),
+];
+
+fn refuse_client_side_directives(directive_matches: &ArgMatches) -> clap::error::Result<()> {
+    for (id, shown) in CLIENT_SIDE_OPTIONS {
+        if directive_matches.value_source(id) == Some(ValueSource::CommandLine) {
+            let elsewhere = if *id == "controller" {
+                " or in SPUR_CONTROLLER_ADDR"
+            } else {
+                ""
+            };
+            return Err(clap_err(
+                clap::error::ErrorKind::ArgumentConflict,
+                anyhow::anyhow!(
+                    "sbatch: {shown} cannot be set in an #SBATCH line; \
+                     give it on the command line{elsewhere}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
     clap::Error::raw(kind, format!("{e}\n"))
 }
@@ -913,9 +946,10 @@ fn directive_script(
     if let Some(path) = candidate_script_path(cli_args) {
         return Ok((std::fs::read_to_string(path).ok(), None));
     }
+    // `--mpi=list` prints and exits without a script, so stdin must stay unread.
     let piped = !stdin_is_terminal
         && SbatchArgs::try_parse_from(cli_args)
-            .is_ok_and(|pre| pre.wrap.is_none() && pre.script.is_none());
+            .is_ok_and(|pre| pre.wrap.is_none() && pre.script.is_none() && pre.mpi != "list");
     if !piped {
         return Ok((None, None));
     }
@@ -2391,6 +2425,39 @@ echo "hello world"
             directive_script(&wrap, false, unread).unwrap(),
             (None, None)
         );
+        let mpi_list = vec!["sbatch".into(), "--mpi=list".into()];
+        assert_eq!(
+            directive_script(&mpi_list, false, unread).unwrap(),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn directives_cannot_steer_the_client() {
+        let cli = vec!["sbatch".to_string()];
+        for directive in [
+            vec!["--controller=http://elsewhere:6817"],
+            vec!["--controller", "http://elsewhere:6817"],
+            vec!["other.sh"],
+            vec!["--wrap", "hostname"],
+        ] {
+            let directive: Vec<String> = directive.iter().map(|s| s.to_string()).collect();
+            let err = resolve_sbatch_args(&directive, &cli)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("cannot be set in an #SBATCH line"),
+                "{directive:?}: {err}"
+            );
+        }
+        // The command line still may.
+        let cli: Vec<String> = ["sbatch", "--controller", "http://ctl:6817", "job.sh"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let args = resolve_sbatch_args(&["--cpus-per-task=2".into()], &cli).unwrap();
+        assert_eq!(args.controller, "http://ctl:6817");
+        assert_eq!(args.script.as_deref(), Some("job.sh"));
     }
 
     #[test]

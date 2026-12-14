@@ -13,6 +13,9 @@ Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`.
 - Native dispatch rewrites argv so each subcommand sees its own name as
   `args[0]` (each calls `try_parse_from(args)`), and sets `SPUR_ARGV0_OVERRIDE`.
   `spur show ...` injects the implicit `show` so it maps to `scontrol show`.
+- `#SBATCH` lines may not set `--controller`, `--wrap` or a script path
+  (`refuse_client_side_directives`): they pick where the caller's credential goes and what
+  body is submitted, and a script can come from anywhere (`curl ... | sbatch`).
 - `load_controller_addr_from_config()` runs once in `main()` and exports
   `SPUR_CONTROLLER_ADDR`, so subcommands only see the config-file address
   through clap's `env` attribute. Priority: `--controller` > env >
