@@ -85,21 +85,16 @@ pub fn parse_image_ref(image: &str) -> ImageRef {
         (image, "latest")
     };
 
-    let (registry, repository) =
-        if name.contains('.') || name.contains(':') || name.contains("localhost") {
-            // Has a dot or colon → explicit registry
-            if let Some((reg, repo)) = name.split_once('/') {
-                (reg.to_string(), repo.to_string())
-            } else {
-                ("docker.io".to_string(), format!("library/{}", name))
-            }
-        } else if name.contains('/') {
-            // user/repo format → Docker Hub
-            ("docker.io".to_string(), name.to_string())
-        } else {
-            // bare name → Docker Hub official library
-            ("docker.io".to_string(), format!("library/{}", name))
-        };
+    // Docker's rule: only the first component can name a registry, and only when it looks
+    // like a host (has a dot or a port, or is `localhost`). `rocm/dev-ubuntu-24.04` is a
+    // Docker Hub repository even though it contains a dot.
+    let (registry, repository) = match name.split_once('/') {
+        Some((first, rest)) if first.contains(['.', ':']) || first == "localhost" => {
+            (first.to_string(), rest.to_string())
+        }
+        Some(_) => ("docker.io".to_string(), name.to_string()),
+        None => ("docker.io".to_string(), format!("library/{}", name)),
+    };
 
     ImageRef {
         registry,
@@ -1224,6 +1219,29 @@ mod tests {
         assert_eq!(r.registry, "localhost:5000");
         assert_eq!(r.repository, "myimage");
         assert_eq!(r.tag, "dev");
+    }
+
+    #[test]
+    fn parse_docker_hub_repo_with_dots_in_its_name() {
+        for (image, repository, tag) in [
+            ("rocm/dev-ubuntu-24.04:7.1", "rocm/dev-ubuntu-24.04", "7.1"),
+            ("org/team.repo", "org/team.repo", "latest"),
+            ("org/sub/repo.v2:1.0", "org/sub/repo.v2", "1.0"),
+        ] {
+            let r = parse_image_ref(image);
+            assert_eq!(r.registry, "docker.io", "{image}");
+            assert_eq!(r.repository, repository, "{image}");
+            assert_eq!(r.tag, tag, "{image}");
+        }
+        assert_eq!(
+            image_file_stem("rocm/dev-ubuntu-24.04:7.1"),
+            "docker.io+rocm+dev-ubuntu-24.04+7.1"
+        );
+        let local = parse_image_ref("localhost/img:dev");
+        assert_eq!(
+            (local.registry.as_str(), local.repository.as_str()),
+            ("localhost", "img")
+        );
     }
 
     #[test]
