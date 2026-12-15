@@ -216,8 +216,8 @@ are removed once, each time ``spurd`` starts, before it accepts work:
   spools the controller does not show`` is logged. Give that user the Operator role (for example through ``operator_groups``)
   to let cleanup proceed; ``allow_uid_zero_administrator = true`` also works but
   makes root on every node a cluster Administrator.
-* Run one ``spurd`` per host. The spool and cgroup roots are fixed, so a second
-  agent from another cluster on the same host could remove the first agent's
+* Do not run agents of different clusters on one host. The spool and cgroup
+  roots are fixed, so a second cluster's agent could remove the first agent's
   leftover directories.
 
 Log messages, at info or warn level unless noted:

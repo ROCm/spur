@@ -346,8 +346,9 @@ be unsafe — and is mutually exclusive with ``spur_skip_busy_agents`` and
 ``spur_force_upgrade_busy_agents``.
 
 The trade-off runs the opposite way from the drained modes. Because nothing stops the
-scheduler, a **new** job can be dispatched onto the node during the few seconds ``spurd`` is
-down and may fail to launch. Already-running supervised work is unaffected.
+scheduler, a **new** job can be dispatched onto the node while ``spurd`` is down or still
+running its startup cleanup (up to about a minute, see :doc:`native-host`) and may fail to
+launch. Already-running supervised work is unaffected.
 
 Two further consequences of not draining:
 

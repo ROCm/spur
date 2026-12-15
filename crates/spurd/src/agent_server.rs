@@ -22780,9 +22780,8 @@ mod tests {
             }
         });
 
-        // Nudges rather than waits: the teardown body has no pending await of its own once
-        // it holds the id, so if it were not parked on the id it would finish in these.
-        for _ in 0..16 {
+        // Teardown's file removal awaits a blocking task, so only the queue proves it is parked.
+        while !svc.lifecycle.has_waiter(&job_id) {
             tokio::task::yield_now().await;
         }
         assert!(
