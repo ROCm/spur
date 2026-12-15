@@ -530,7 +530,7 @@ Container names and leftover container root filesystems
      ``merged`` layer, which is how a running container appears from the
      host; a process that only holds a file open there is not listed.
   3. Only when the first block printed nothing, run the second in the same
-     shell. It unmounts everything at or below the directory, deepest first,
+     shell. It detaches every mount at or below the directory, deepest first,
      and removes the directory only when no mount is left.
 
   .. code-block:: bash
