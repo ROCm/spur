@@ -3651,15 +3651,19 @@ fn settle_prolog_failures(
     if !cluster.config().controller.hold_on_prolog_fail {
         return false;
     }
-    if spec.interactive || spec.srun_job {
-        if let Err(e) = cluster.cancel_job_as_system(job_id) {
-            error!(job_id, error = %e, "failed to cancel client-attached job after prolog failure");
+    match spec.launch_kind().on_prolog_failure() {
+        PrologFailure::Cancel => {
+            if let Err(e) = cluster.cancel_job_as_system(job_id) {
+                error!(job_id, error = %e, "failed to cancel client-attached job after prolog failure");
+            }
         }
-        return true;
-    }
-    let reason = launch_failure_held_reason(detail);
-    if let Err(e) = cluster.hold_job_for_launch_failure(job_id, Some(&reason), run_attempt) {
-        error!(job_id, error = %e, "failed to hold job after prolog failure");
+        PrologFailure::Retry => {
+            let reason = launch_failure_held_reason(detail);
+            if let Err(e) = cluster.hold_job_for_launch_failure(job_id, Some(&reason), run_attempt)
+            {
+                error!(job_id, error = %e, "failed to hold job after prolog failure");
+            }
+        }
     }
     true
 }
