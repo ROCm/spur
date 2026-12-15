@@ -515,23 +515,28 @@ Container names and leftover container root filesystems
 
   1. Confirm with the controller that the job has ended.
   2. Stop ``spurd``. This does not stop the job: a ``spurstepd`` can survive
-     it. Run the commands below as root with the directory's path. Go on only
-     when the loop prints nothing: it lists every process whose root or
-     working directory is the directory or its ``merged`` layer, which is how
-     a running container appears from the host.
-  3. The last command unmounts everything at or below the directory, deepest
-     first, and removes the directory only when no mount is left.
+     it. As root, run the first block with the directory's path. It lists
+     processes whose root or working directory is in the directory or its
+     ``merged`` layer, which is how a running container appears from the
+     host; a process that only holds a file open there is not listed.
+  3. Only when the first block printed nothing, run the second in the same
+     shell. It unmounts everything at or below the directory, deepest first,
+     and removes the directory only when no mount is left.
 
   .. code-block:: bash
 
-     dir=$(realpath "<dir>")
-     ids=$(stat -c %d:%i "$dir" "$dir/merged" 2>/dev/null)
+     dir=$(realpath -e "<dir>") && [ "$dir" != / ] || unset dir
+     ids=$(stat -c %d:%i "${dir:?}" "$dir/merged" 2>/dev/null)
      for p in /proc/[0-9]*; do
        stat -Lc %d:%i "$p/root" "$p/cwd" 2>/dev/null | grep -qxF "$ids" && echo "$p"
+       case "$(readlink "$p/cwd" 2>/dev/null)" in "$dir"/*) echo "$p" ;; esac
      done
-     mounts() { findmnt -rn -o TARGET | awk -v d="$dir" '$0 == d || index($0, d "/") == 1'; }
+
+  .. code-block:: bash
+
+     mounts() { findmnt -nlo TARGET | d="${dir:?}" awk '$0 == ENVIRON["d"] || index($0, ENVIRON["d"] "/") == 1'; }
      mounts | sort -r | xargs -r -d '\n' -n1 umount && [ -z "$(mounts)" ] \
-       && rm -rf --one-file-system "$dir"
+       && rm -rf --one-file-system "${dir:?}"
 
   The container directory is described in :doc:`native-host`.
 

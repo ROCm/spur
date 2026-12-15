@@ -290,9 +290,9 @@ or ``container rootfs``):
   Each retained path is also logged at debug level.
 * ``retained container rootfs: no spur:automatic record`` for a named or older
   directory, and ``... its spur:automatic record is unreadable`` when the record
-  cannot be checked; ``could not prune automatic rootfs markers``,
-  ``failed to remove automatic rootfs marker`` and ``skipped unsafe or
-  unreadable container trash`` for problems with those directories.
+  cannot be checked; ``could not prune automatic rootfs markers`` and
+  ``skipped unsafe or unreadable container trash`` for problems with those
+  directories.
 * ``queued orphan container rootfs for background deletion`` when a rootfs moves
   to the trash; ``kept container rootfs: <reason>`` when it cannot, and
   ``retained container rootfs: a process holds the directory under its mount``

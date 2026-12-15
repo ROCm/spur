@@ -423,7 +423,8 @@ pub fn validate_container_name(name: Option<&str>) -> anyhow::Result<()> {
 pub(crate) fn unmark_automatic(cdir: &Path, base: impl AsRef<std::ffi::OsStr>) {
     let base = base.as_ref();
     if let Err(error) = crate::spool_fs::unmark_automatic_rootfs(cdir, base) {
-        warn!(root = %cdir.display(), name = ?base, %error, "failed to remove automatic rootfs marker");
+        // Runs at every job end; startup reports an unusable marker directory and prunes leftovers.
+        debug!(root = %cdir.display(), name = ?base, %error, "failed to remove automatic rootfs marker");
     }
 }
 
