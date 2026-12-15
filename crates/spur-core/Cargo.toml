@@ -33,5 +33,10 @@ tempfile = { workspace = true }
 serial_test = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[features]
+# The launch contract table, for other crates' conformance tests: enable it only from
+# [dev-dependencies], so production code cannot decide from the table it is checked against.
+launch-contract = []
+
 [lints]
 workspace = true
