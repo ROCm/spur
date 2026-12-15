@@ -4534,8 +4534,6 @@ fn finalize_timed_out_without_nodes(cluster: &ClusterManager, expired: &spur_cor
 /// the way a time limit stops a job: it moves to COMPLETING and gets the
 /// graceful cancel, then ends TIMEOUT. Disabled when `inactive_limit_secs == 0`.
 async fn enforce_inactive_limits(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
-    use spur_core::job::{JobId, JobState};
-
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
 
     // The keepalive map is not tied to a leadership term, so it is reset on a
@@ -4564,36 +4562,45 @@ async fn enforce_inactive_limits(cluster: Arc<ClusterManager>, raft: Arc<RaftHan
 
         let limit_secs = cluster.config().scheduler.inactive_limit_secs;
         let now = Utc::now();
-
-        let running: Vec<_> = cluster
-            .get_jobs(&JobFilter {
-                states: &[JobState::Running],
-                ..Default::default()
-            })
-            .into_iter()
-            .filter(|j| j.spec.interactive || j.spec.srun_job)
-            .collect();
-        let ids: Vec<JobId> = running.iter().map(|j| j.job_id).collect();
-        let keepalive_capable: HashSet<JobId> = running
-            .iter()
-            .filter(|j| j.spec.client_keepalive)
-            .map(|j| j.job_id)
-            .collect();
-
-        // Prunes the keepalive map every tick; returns candidates only when
-        // the limit is enabled and the client is keepalive-capable.
-        let stale = cluster.interactive_reap_candidates(&ids, &keepalive_capable, now, limit_secs);
-
-        let by_id: HashMap<JobId, &spur_core::job::Job> =
-            running.iter().map(|j| (j.job_id, j)).collect();
-
-        for job_id in stale {
-            let Some(job) = by_id.get(&job_id) else {
-                continue;
-            };
-            reap_inactive_job(&cluster, job, limit_secs, now).await;
+        for job in inactive_jobs_to_reap(&cluster, now, limit_secs) {
+            reap_inactive_job(&cluster, &job, limit_secs, now).await;
         }
     }
+}
+
+/// The running jobs whose attached client has been quiet past `limit_secs`.
+fn inactive_jobs_to_reap(
+    cluster: &ClusterManager,
+    now: DateTime<Utc>,
+    limit_secs: u32,
+) -> Vec<spur_core::job::Job> {
+    use spur_core::job::{JobId, JobState};
+
+    let running: Vec<_> = cluster
+        .get_jobs(&JobFilter {
+            states: &[JobState::Running],
+            ..Default::default()
+        })
+        .into_iter()
+        .filter(|j| j.spec.launch_kind().client_attached())
+        .collect();
+    let ids: Vec<JobId> = running.iter().map(|j| j.job_id).collect();
+    let keepalive_capable: HashSet<JobId> = running
+        .iter()
+        .filter(|j| j.spec.client_keepalive)
+        .map(|j| j.job_id)
+        .collect();
+
+    // Prunes the keepalive map every tick; returns candidates only when
+    // the limit is enabled and the client is keepalive-capable.
+    let stale = cluster.interactive_reap_candidates(&ids, &keepalive_capable, now, limit_secs);
+
+    let mut by_id: HashMap<JobId, spur_core::job::Job> =
+        running.into_iter().map(|j| (j.job_id, j)).collect();
+    stale
+        .into_iter()
+        .filter_map(|job_id| by_id.remove(&job_id))
+        .collect()
 }
 
 /// Stop one idle allocation: it leaves Running at once, so it is not a

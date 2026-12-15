@@ -108,6 +108,15 @@ impl LaunchKind {
             Self::Batch | Self::Allocation(AllocationOrigin::Salloc) | Self::Workload => false,
         }
     }
+
+    /// Whether submit accepts a Kubernetes cluster request, whose lifecycle starts the work by
+    /// releasing a held launch: an srun allocation has none.
+    pub fn accepts_cluster_request(self) -> bool {
+        match self {
+            Self::Allocation(AllocationOrigin::Srun { .. }) => false,
+            Self::Batch | Self::Allocation(AllocationOrigin::Salloc) | Self::Workload => true,
+        }
+    }
 }
 
 /// The spec fields a [`LaunchKind`] is read from, taken from either form of the spec.
@@ -359,6 +368,15 @@ mod tests {
                 assert!(!kind.registers_allocation(all_native), "{kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn only_an_srun_allocation_refuses_a_cluster_request() {
+        let refusing: Vec<_> = LaunchKind::ALL
+            .into_iter()
+            .filter(|kind| !kind.accepts_cluster_request())
+            .collect();
+        assert_eq!(refusing, [SRUN, SRUN_PTY]);
     }
 
     #[test]
