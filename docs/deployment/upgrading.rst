@@ -346,8 +346,9 @@ be unsafe — and is mutually exclusive with ``spur_skip_busy_agents`` and
 ``spur_force_upgrade_busy_agents``.
 
 The trade-off runs the opposite way from the drained modes. Because nothing stops the
-scheduler, a **new** job can be dispatched onto the node during the few seconds ``spurd`` is
-down and may fail to launch. Already-running supervised work is unaffected.
+scheduler, a **new** job can be dispatched onto the node while ``spurd`` is down or still
+running its startup cleanup (up to about a minute, see :doc:`native-host`) and may fail to
+launch. Already-running supervised work is unaffected.
 
 Two further consequences of not draining:
 
@@ -423,7 +424,17 @@ Follow this order for any cluster upgrade:
 1. **Rebuild all binaries together** from the same source tree — they share a Raft
    WAL schema and must stay version-matched.
 2. **Upgrade controllers before agents.** Both playbooks do this automatically, one
-   controller at a time to preserve quorum.
+   controller at a time to preserve quorum. A controller older than the agent
+   never reports authoritative job state, so agents remove no leftover job
+   spools or container rootfs until every controller is upgraded (see
+   :doc:`native-host`). Completion and startup cleanup now refuse a spool root
+   that is not owned by the ``spurd`` user or is writable by group or others,
+   and job spools then pile up. Before upgrading, check ``/var/spool/spur`` (and
+   ``/tmp/spur`` for non-root agents) and make it owned by the user ``spurd``
+   runs as and not writable by others, for example
+   ``chown root /var/spool/spur && chmod 755 /var/spool/spur`` for a root
+   agent. Container leftovers are covered in
+   :ref:`container-rootfs-upgrade-notes`.
 3. **Drain agents before swapping binaries.** The rolling playbook drains automatically; a
    running job blocks the swap unless you force it. The exception is
    ``spur_in_place_upgrade=true``, which deliberately never drains and relies on
@@ -484,6 +495,50 @@ Behavior Changes Between Releases
 
 Some releases change how an existing ``spur.conf`` behaves without that file being
 edited. Review these before rolling binaries out.
+
+.. _container-rootfs-upgrade-notes:
+
+Container names and leftover container root filesystems
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- ``--container-name`` no longer accepts ``job_<id>`` or ``step_<id>_<step>``,
+  nor a name that begins with ``.`` (for example ``.training``).
+  An existing named container with such a name stays on disk, but it can no
+  longer be launched by name; rename its directory under the container
+  directory and launch with the new name. Rename a ``job_<id>`` directory
+  before a job with that id can run on the node: an unnamed launch of that job
+  builds in that directory and removes it afterwards.
+- Startup cleanup removes only unnamed root filesystems that the new ``spurd``
+  recorded in ``spur:automatic``. Directories left by a crash before the upgrade
+  are kept. Nothing on disk tells an old unnamed ``job_<id>`` from an old named
+  container of that name, so check with the job's owner first. To reclaim one:
+
+  1. Confirm with the controller that the job has ended.
+  2. Stop ``spurd``. This does not stop the job: a ``spurstepd`` can survive
+     it. As root, run the first block with the directory's path. It lists
+     processes whose root or working directory is in the directory or its
+     ``merged`` layer, which is how a running container appears from the
+     host; a process that only holds a file open there is not listed.
+  3. Only when the first block printed nothing, run the second in the same
+     shell. It detaches every mount at or below the directory, deepest first,
+     and removes the directory only when no mount is left.
+
+  .. code-block:: bash
+
+     dir=$(realpath -e "<dir>") && [ "$dir" != / ] || unset dir
+     ids=$(stat -c %d:%i "${dir:?}" "$dir/merged" 2>/dev/null)
+     for p in /proc/[0-9]*; do
+       stat -Lc %d:%i "$p/root" "$p/cwd" 2>/dev/null | grep -qxF "$ids" && echo "$p"
+       case "$(readlink "$p/cwd" 2>/dev/null)" in "$dir"/*) echo "$p" ;; esac
+     done
+
+  .. code-block:: bash
+
+     mounts() { findmnt -nlo TARGET | d="${dir:?}" awk '$0 == ENVIRON["d"] || index($0, ENVIRON["d"] "/") == 1'; }
+     mounts | sort -r | xargs -r -d '\n' -n1 umount && [ -z "$(mounts)" ] \
+       && rm -rf --one-file-system "${dir:?}"
+
+  The container directory is described in :doc:`native-host`.
 
 .. _gpu-cores-upgrade-notes:
 
