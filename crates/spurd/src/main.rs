@@ -665,6 +665,10 @@ async fn main() -> anyhow::Result<()> {
         .with_fences(startup.fences),
     );
 
+    // Listen before registering: a SIGTERM during the rest of startup would otherwise end
+    // a node the controller already lists, skipping the deregistration below.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     // Register with controller
     reporter.register().await?;
 
@@ -1018,8 +1022,6 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     tokio::select! {
         result = server_task => { result??; }

@@ -13,7 +13,9 @@ import time
 
 import pytest
 
-from cluster import parse_job_id, job_state, wait_node_gone, wait_node_state
+from cluster import (
+    parse_job_id, job_state, wait_node_gone, wait_node_state, wait_until,
+)
 
 
 def _wait_job_terminal(cluster, job_id, timeout=120):
@@ -168,6 +170,39 @@ class TestAgentSelfDeregistration:
 
         cluster.restart_agent(1)
         wait_node_state(cluster, node1, ["idle"], timeout=90)
+
+    def test_agent_sigterm_during_startup_marks_node_down(self, multi_node_cluster):
+        cluster = multi_node_cluster
+        node1 = cluster.node_names[1]
+        node = cluster.nodes[1]
+
+        # spurd's k0s probes run after it registers and before it serves, so a slow
+        # systemctl (under its 10s probe bound) holds a registered agent in startup.
+        real_systemctl = node.exec("command -v systemctl").strip()
+        shim = cluster.write_file(
+            "slow-systemctl/systemctl",
+            f'#!/bin/sh\nsleep 8\nexec {real_systemctl} "$@"\n',
+            all_nodes=True,
+        )
+        path = node.exec('printf %s "$PATH"').strip()
+        cluster.agent_env = {"PATH": f"{shim.rsplit('/', 1)[0]}:{path}"}
+
+        # SIGKILL keeps the node idle: a deregistered node returns only on a later
+        # health tick, after the new agent has finished starting.
+        _kill_agent(cluster, 1)
+        cluster.restart_agent(1)
+        wait_until(
+            lambda: "registered with controller" in cluster.spurd_log(1),
+            timeout_s=60, interval_s=1, desc="restarted agent registration",
+        )
+        assert "agent gRPC server listening" not in cluster.spurd_log(1), (
+            "spurd finished starting before the SIGTERM:\n" + cluster.spurd_log(1)
+        )
+        _sigterm_agent(cluster, 1)
+
+        wait_node_state(cluster, node1, ["down"], timeout=60)
+        reasons = cluster.cli(["sinfo", "-R"])
+        assert "agent shutdown" in reasons and node1 in reasons, reasons
 
 
 class TestDownNodeFailsJobs:
