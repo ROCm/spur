@@ -62,8 +62,10 @@ Configuration
    high_cardinality = true   # default false; enables /metrics/jobs-users-accts
 
 No other configuration is required. The counters are accumulated in memory on
-the Raft leader. On leader failover or restart, counters reset to zero;
-Prometheus ``increase()`` handles resets transparently.
+the Raft leader. On leader failover or restart (a new Raft term), counters
+reset to zero and the leader logs ``karma counters reset for new leadership
+term``. A brief failure to confirm leadership within the same term does not
+reset them. Prometheus ``increase()`` handles resets transparently.
 
 .. note::
 

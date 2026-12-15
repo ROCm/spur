@@ -100,6 +100,12 @@ fn wake_is_progress(confirmed_leader: bool, believes_leader: bool) -> bool {
     confirmed_leader || !believes_leader
 }
 
+/// A node leads a term at most once, so only a new term means another leader may
+/// have counted in between; a failed confirmation within the same term must not reset.
+fn karma_reset_due(counted_term: Option<u64>, live_term: u64) -> bool {
+    counted_term != Some(live_term)
+}
+
 /// Last time the scheduler loop made progress: a wake that was not blocked on
 /// leadership, or an assignment it moved past.
 #[derive(Clone)]
@@ -257,7 +263,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
     // victim goes first and the dearer one follows a second later anyway. Remember
     // which reclaimer has capacity in flight and leave it alone until it lands.
     let mut reclaim_in_flight: HashMap<spur_core::job::JobId, ReclaimInFlight> = HashMap::new();
-    let mut was_leader = false;
+    let mut karma_term: Option<u64> = None;
 
     loop {
         // Event-driven wake: sleep until EITHER a job is submitted OR the periodic tick fires.
@@ -277,14 +283,15 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             // A former leader must not keep serving planned-reservation info
             // from before it lost leadership.
             relinquish_leadership(&cluster, &mut scheduler);
-            was_leader = false;
             continue;
         }
 
-        if !was_leader {
+        let term = raft.current_term();
+        if karma_reset_due(karma_term, term) {
             // Lossy: a concurrent record_submitted may be wiped. increase() absorbs the reset.
             cluster.reset_karma_stats();
-            was_leader = true;
+            info!(term, "karma counters reset for new leadership term");
+            karma_term = Some(term);
         }
 
         // Finalize never-satisfiable deps before pending_jobs() so they drop
@@ -5512,6 +5519,19 @@ pub(crate) mod tests {
         assert!(
             !wake_is_progress(false, true),
             "a leader that cannot confirm itself schedules nothing"
+        );
+    }
+
+    #[test]
+    fn karma_resets_only_on_a_new_term() {
+        assert!(karma_reset_due(None, 3685), "first confirmed leadership");
+        assert!(
+            !karma_reset_due(Some(3685), 3685),
+            "a failed confirmation within the same term keeps the counters"
+        );
+        assert!(
+            karma_reset_due(Some(3685), 3687),
+            "re-elected in a later term"
         );
     }
 
