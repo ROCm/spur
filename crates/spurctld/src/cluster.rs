@@ -25606,19 +25606,18 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
 
-        // Each allocation kind must be rejected (the check runs before the state
-        // match, so a Pending allocation is enough to exercise it). srun/salloc/--pty
-        // have no batch script to re-run.
+        // Each of the three non-batch markers must be rejected (the check runs
+        // before the state match, so a Pending allocation is enough to exercise
+        // it). srun/salloc/--pty have no batch script to re-run.
         for (name, apply) in [
             (
                 "srun",
                 (|s: &mut JobSpec| s.srun_job = true) as fn(&mut JobSpec),
             ),
             ("interactive", |s: &mut JobSpec| s.interactive = true),
-            ("srun-pty", |s: &mut JobSpec| {
-                s.srun_job = true;
-                s.pty = true;
-            }),
+            // SubmitJob refuses a pty without srun_job, but an older controller may
+            // have stored one.
+            ("pty", |s: &mut JobSpec| s.pty = true),
         ] {
             let mut spec = basic_spec(name);
             apply(&mut spec);
@@ -50082,17 +50081,30 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 4, 8000);
-        let mut spec = basic_spec("salloc");
-        spec.interactive = true;
-        let id = submit_and_wait(&cm, spec);
-        start_pty_job(&cm, id, &["n1"], 1);
-        add_shell_step(&cm, id, 0, &["n1"]);
+        // SubmitJob refuses a salloc spec that also carries srun --pty's flags, but an
+        // older controller may have stored one.
+        for srun_pty_flags in [false, true] {
+            let mut spec = basic_spec("salloc");
+            spec.interactive = true;
+            spec.srun_job = srun_pty_flags;
+            spec.pty = srun_pty_flags;
+            let id = submit_and_wait(&cm, spec);
+            start_pty_job(&cm, id, &["n1"], 1);
+            add_shell_step(&cm, id, 0, &["n1"]);
 
-        assert!(matches!(
-            finish_pty(&cm, session_exit(id, 0, "n1")),
-            PtyExitOutcome::Ignored
-        ));
-        assert_eq!(cm.get_job(id).unwrap().state, JobState::Running);
+            assert!(
+                matches!(
+                    finish_pty(&cm, session_exit(id, 0, "n1")),
+                    PtyExitOutcome::Ignored
+                ),
+                "srun_pty_flags={srun_pty_flags}"
+            );
+            assert_eq!(
+                cm.get_job(id).unwrap().state,
+                JobState::Running,
+                "srun_pty_flags={srun_pty_flags}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

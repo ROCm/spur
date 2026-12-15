@@ -8933,7 +8933,7 @@ mod tests {
             .await
             .expect_err("a pty belongs only to a standalone srun");
         assert_eq!(status.code(), Code::InvalidArgument);
-        assert_eq!(status.message(), "pty requires srun_job");
+        assert_eq!(status.message(), "pty is only valid on an srun job");
         assert!(service.cluster.get_job(1).is_none());
     }
 

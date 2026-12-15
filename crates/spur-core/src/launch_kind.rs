@@ -43,7 +43,7 @@ pub enum PrologFailure {
 pub enum LaunchContradiction {
     #[error("interactive and srun_job cannot both be set")]
     InteractiveWithSrun,
-    #[error("pty requires srun_job")]
+    #[error("pty is only valid on an srun job")]
     PtyWithoutSrun,
 }
 
