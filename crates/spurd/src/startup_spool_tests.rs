@@ -7,7 +7,7 @@ use crate::startup_spool::{
     delete_pending_rootfs, ActivityPaths, CleanupSummary, STARTUP_CLEANUP_BUDGET,
 };
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
 fn no_stop() -> Arc<std::sync::atomic::AtomicBool> {
     Arc::new(std::sync::atomic::AtomicBool::new(false))
@@ -1629,8 +1629,13 @@ async fn unusable_markers_keep_marked_rootfs_but_still_drain_the_trash() {
     let trash = fixture.containers().join(TRASH_NAME);
     fs::create_dir(&trash).unwrap();
     fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
-    let leftover = trash.join("job_9.7.0");
-    fs::create_dir_all(leftover.join("usr")).unwrap();
+    let staged = trash.join("staged");
+    fs::create_dir_all(staged.join("usr")).unwrap();
+    let leftover = trash.join(format!(
+        "job_9.7.0.{}",
+        fs::metadata(&staged).unwrap().ino()
+    ));
+    fs::rename(&staged, &leftover).unwrap();
     let markers = fixture
         .containers()
         .join(crate::spool_fs::AUTOMATIC_MARKERS);
@@ -1859,7 +1864,9 @@ async fn trash_left_by_an_interrupted_run_is_deleted_without_the_controller() {
     let trash = fixture.containers().join(TRASH_NAME);
     fs::create_dir(&trash).unwrap();
     fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::rename(fixture.containers().join("job_1"), trash.join("job_1.7.0")).unwrap();
+    let moved = fixture.containers().join("job_1");
+    let inode = fs::metadata(&moved).unwrap().ino();
+    fs::rename(moved, trash.join(format!("job_1.7.0.{inode}"))).unwrap();
     fixture.rootfs("job_2");
     fixture.run_and_drain().await;
     assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
@@ -1922,7 +1929,16 @@ async fn a_trash_entry_replaced_before_deletion_is_kept() {
     fs::rename(&trashed, &saved).unwrap();
     fs::create_dir(&trashed).unwrap();
     fs::write(trashed.join("other"), "not ours").unwrap();
-    delete_pending_rootfs(summary.pending_rootfs, no_stop()).await;
-    assert!(trashed.join("other").is_file());
+    drop(summary);
+    // The second run stands in for the next agent start.
+    for _ in 0..2 {
+        let mut handle = RootfsCleanup {
+            container_root: Some(fixture.containers()),
+        }
+        .spawn();
+        let task = std::mem::replace(&mut handle.task, tokio::spawn(async {}));
+        task.await.unwrap();
+        assert!(trashed.join("other").is_file());
+    }
     assert!(saved.join("usr/lib/python3/site.py").is_file());
 }

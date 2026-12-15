@@ -511,19 +511,34 @@ edited. Review these before rolling binaries out.
 Container names and leftover container root filesystems
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- ``--container-name`` no longer accepts ``job_<id>`` or ``step_<id>_<step>``.
-  An existing named container with such a name stays on disk and ``spur image
-  export`` still works on it, but it can no longer be launched by name; rename
-  its directory under the container directory and launch with the new name.
+- ``--container-name`` no longer accepts ``job_<id>`` or ``step_<id>_<step>``,
+  nor a name that is empty or begins with ``.`` (for example ``.training``).
+  An existing named container with such a name stays on disk, but it can no
+  longer be launched by name; rename its directory under the container
+  directory and launch with the new name. Rename a ``job_<id>`` directory
+  before a job with that id can run on the node: an unnamed launch of that job
+  builds in that directory and removes it afterwards.
 - Startup cleanup removes only unnamed root filesystems that the new ``spurd``
   recorded in ``spur:automatic``. Directories left by a crash before the upgrade
   are kept. Nothing on disk tells an old unnamed ``job_<id>`` from an old named
   container of that name, so check with the job's owner first. To reclaim one,
-  confirm its job has ended (after an in-place upgrade a surviving
-  ``spurstepd`` may still use it), stop ``spurd``, unmount every mount at or
-  below it (``findmnt -rn -o TARGET | grep '^<dir>'``, deepest first), then
-  remove it with ``rm -rf --one-file-system <dir>``. The container directory
-  is described in :doc:`native-host`.
+  with ``<dir>`` its absolute path and no trailing slash:
+
+  1. Confirm with the controller that the job has ended.
+  2. Stop ``spurd``. This does not stop the job: a ``spurstepd`` can survive
+     it. Go on only when no process uses the directory, that is when the
+     first command below prints nothing.
+  3. Unmount the directory and everything below it, deepest first, then
+     remove it.
+
+  .. code-block:: bash
+
+     ls -l /proc/[0-9]*/root /proc/[0-9]*/cwd 2>/dev/null | grep -F -- "-> <dir>"
+     findmnt -rn -o TARGET | awk -v d="<dir>" '$0 == d || index($0, d "/") == 1' \
+       | sort -r | xargs -r -n1 umount
+     rm -rf --one-file-system "<dir>"
+
+  The container directory is described in :doc:`native-host`.
 
 .. _gpu-cores-upgrade-notes:
 

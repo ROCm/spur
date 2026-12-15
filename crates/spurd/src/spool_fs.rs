@@ -601,15 +601,16 @@ impl SpoolRoot {
     pub(crate) fn move_to(&self, spool: &JobSpool, trash: &SpoolRoot) -> io::Result<JobSpool> {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         require_identity(&self.directory, &spool.name, &spool.metadata)?;
-        // The counter restarts with the agent, so the time of the move keeps names unique across runs.
+        // Time and counter keep names unique across runs; the inode ties the name to the approved tree.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let mut name = spool.name.clone();
         name.push(format!(
-            ".{now}.{}",
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ".{now}.{}.{}",
+            SEQUENCE.fetch_add(1, Ordering::Relaxed),
+            spool.metadata.ino()
         ));
         renameat2(
             &self.directory,
@@ -627,7 +628,7 @@ impl SpoolRoot {
                 RenameFlags::RENAME_NOREPLACE,
             ) {
                 tracing::error!(job_id = spool.job_id, entry = ?name, root = %trash.path.display(), %error,
-                    "a changed entry could not be moved back out of the trash; the trash cleanup deletes it");
+                    "a changed entry could not be moved back out of the trash; it stays there until removed by hand");
             }
             return Err(io::Error::other(Kept(CHANGED)));
         }
@@ -665,6 +666,12 @@ impl SpoolRoot {
                     continue;
                 }
             };
+            let approved = name.to_str().and_then(|name| name.rsplit('.').next());
+            if approved != Some(metadata.ino().to_string().as_str()) {
+                tracing::warn!(root = %trash.path.display(), entry = ?name,
+                    "kept container trash entry: it is not the directory moved there");
+                continue;
+            }
             leftovers.push(JobSpool {
                 job_id,
                 kind: SpoolKind::Rootfs,

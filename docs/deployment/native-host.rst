@@ -248,13 +248,16 @@ and not writable by group or others.
   ``merged``, or a mount on the directory itself) is unmounted first, without a
   lazy detach. If one stays mounted the directory is kept, possibly with other
   layers already unmounted, and ``kept container rootfs: a mount beneath it
-  could not be unmounted`` is logged; the next start tries again.
+  could not be unmounted`` is logged; the next start tries again. Do not mount
+  anything of your own beneath an unnamed rootfs: startup detaches every idle
+  mount there.
 * The pass then moves the directory, still under its job's lock, into
   ``spur:trash`` inside the container directory, so its job's path is free
   before the agent accepts work. The trash must be owned by the ``spurd`` user
   and accessible only to it; ``spurd`` creates it that way. If the move fails
-  the directory, now unmounted, is normally kept for the next start; if even
-  moving it back fails it stays in the trash and is deleted later.
+  the directory, now unmounted, is normally kept for the next start. A trash
+  entry that is not the directory ``spurd`` moved there is never deleted; it
+  logs ``kept container trash entry`` on each start until removed by hand.
 * The trash is emptied in the background after ``spurd`` starts serving, one
   directory at a time, with no time limit, so a large image does not delay
   startup; until then it holds the disk space. Stopping ``spurd`` halts the
