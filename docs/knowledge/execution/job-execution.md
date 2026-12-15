@@ -446,12 +446,14 @@ base are unmounted deepest-first without `MNT_DETACH`, for up to four rounds;
 any that remain keep it. The entry is then reopened: its identity may change
 only when a mount on the entry itself was removed, and the uncovered directory
 is checked against held inodes. Still in the startup worker, under the job's
-lifecycle lock, the entry is renamed (`RENAME_NOREPLACE`, a wall-clock suffix)
+lifecycle lock, the entry is renamed (`RENAME_NOREPLACE`, a wall-clock and inode suffix)
 into `spur:trash` in the container dir (opened beneath the root, owner-only:
 spool-root checks plus no group/other access), so a relaunch never finds the
 old tree at its path; a rename that fails, or whose moved entry no longer
 matches, keeps it in place for the next start (unless moving it back fails too,
-which is logged and leaves it in the trash). The trash is emptied after the
+which is logged and leaves it in the trash). The trash scan skips any entry
+whose inode differs from the one in its name, so only moved trees are deleted.
+The trash is emptied after the
 agent serves, one entry at a time, without the lock, with no time budget and a
 stop flag set when the agent exits by any path. Entries left by an
 interrupted run are found by discovery and deleted without asking the

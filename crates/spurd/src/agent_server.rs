@@ -8132,6 +8132,9 @@ impl SlurmAgent for AgentService {
         let user_mounts = if spec.container_image.is_empty() {
             Vec::new()
         } else {
+            let name = (!spec.container_name.is_empty()).then_some(spec.container_name.as_str());
+            crate::container::validate_container_name(name)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
             container_mounts(&spec.container_mounts)?
         };
         if let Some(cred) = &verified_cred {
@@ -8395,8 +8398,6 @@ impl SlurmAgent for AgentService {
                 spec.container_auth_socket,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            crate::container::validate_container_name(cfg.name.as_deref())
-                .map_err(|e| Status::failed_precondition(e.to_string()))?;
 
             let image_path = crate::container::resolve_image(
                 &spec.container_image,
