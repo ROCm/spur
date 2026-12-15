@@ -38,6 +38,15 @@ pub enum PrologFailure {
     Retry,
 }
 
+/// Launch flags that cannot appear together in a submitted spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LaunchContradiction {
+    #[error("interactive and srun_job cannot both be set")]
+    InteractiveWithSrun,
+    #[error("pty is only valid on an srun job")]
+    PtyWithoutSrun,
+}
+
 impl LaunchKind {
     pub const ALL: [Self; 5] = [
         Self::Batch,
@@ -129,6 +138,18 @@ impl LaunchFlags {
     /// fallback dispatch clears `srun_job`, so this reads `pty` alone.
     pub fn holds_for_interactive_session(self) -> bool {
         self.pty
+    }
+
+    /// Why a submitted spec's flags contradict each other. Never check a dispatched spec with
+    /// it: srun's fallback dispatch sends `pty` without `srun_job`.
+    pub fn contradiction(self) -> Option<LaunchContradiction> {
+        if self.interactive && self.srun_job {
+            Some(LaunchContradiction::InteractiveWithSrun)
+        } else if self.pty && !self.srun_job {
+            Some(LaunchContradiction::PtyWithoutSrun)
+        } else {
+            None
+        }
     }
 }
 
@@ -347,5 +368,25 @@ mod tests {
         assert!(LaunchFlags::from(&spec(false, true, true, true)).holds_for_interactive_session());
         assert!(!LaunchFlags::from(&proto_spec(false, false, false, true))
             .holds_for_interactive_session());
+    }
+
+    #[test]
+    fn salloc_and_srun_together_contradict_each_other() {
+        for pty in [false, true] {
+            assert_eq!(
+                LaunchFlags::from(&proto_spec(true, true, pty, true)).contradiction(),
+                Some(LaunchContradiction::InteractiveWithSrun)
+            );
+        }
+    }
+
+    #[test]
+    fn a_pty_without_srun_is_a_contradiction() {
+        for interactive in [false, true] {
+            assert_eq!(
+                LaunchFlags::from(&proto_spec(interactive, false, true, true)).contradiction(),
+                Some(LaunchContradiction::PtyWithoutSrun)
+            );
+        }
     }
 }

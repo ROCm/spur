@@ -1455,6 +1455,16 @@ mod tests {
     // --- core_job_spec_to_proto ---
 
     #[test]
+    fn a_spurjob_submission_sends_consistent_launch_flags() {
+        let job = make_spurjob(None, None);
+        let proto = core_job_spec_to_proto(&crate::crd::to_core_job_spec(&job.spec, "alice"));
+        assert_eq!(
+            spur_core::launch_kind::LaunchFlags::from(&proto).contradiction(),
+            None
+        );
+    }
+
+    #[test]
     fn test_core_job_spec_to_proto_basic() {
         let spec = spur_core::job::JobSpec {
             name: "test-job".into(),

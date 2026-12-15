@@ -12256,7 +12256,6 @@ pub(crate) mod tests {
 
             let mut spec = batch_spec("pure-interactive", 1);
             spec.srun_job = true;
-            spec.interactive = true;
             let job_id = submit_and_wait(&cm, spec);
 
             let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
@@ -12271,6 +12270,33 @@ pub(crate) mod tests {
                 job.srun_step_dispatch,
                 "the pure interactive path must record itself as step-dispatch, \
                  not the batch-script fallback"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn process_assignment_registers_a_stored_salloc_srun_spec_as_an_srun_allocation() {
+            use spur_core::job::JobState;
+
+            let dir = TempDir::new().unwrap();
+            let cm = test_cluster(&dir).await;
+            let (addr, _) = spawn_mock_agent().await;
+            register_node_at(&cm, "n1", addr);
+
+            // SubmitJob refuses interactive with srun_job, but an older controller may
+            // have stored such a spec.
+            let mut spec = batch_spec("stored-salloc-srun", 1);
+            spec.srun_job = true;
+            spec.interactive = true;
+            let job_id = submit_and_wait(&cm, spec);
+
+            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+
+            assert!(started, "a stored salloc+srun spec must still start");
+            let job = cm.get_job(job_id).unwrap();
+            assert_eq!(job.state, JobState::Running);
+            assert!(
+                job.srun_step_dispatch,
+                "a stored salloc+srun spec is registered as an srun allocation, not launched"
             );
         }
 
