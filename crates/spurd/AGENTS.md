@@ -25,6 +25,11 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
 
 - `LaunchJob` validates the whole request before recording the credential or fencing anything;
   see `docs/knowledge/execution/job-execution.md` ("Dispatch and admission").
+- `launch_job` decides whether a launch only holds its node for an interactive session (the
+  `STEP_EXTERN` placeholder, pty I/O, no task hooks) with
+  `LaunchFlags::holds_for_interactive_session()`, never with the launch kind: the spec an agent
+  is dispatched can classify differently from the stored one
+  ([spur-core](../spur-core/AGENTS.md#launch-kind)).
 - `JobLifecycle` serializes setup/teardown per job ID. Without it a re-dispatch races the
   previous run's cgroup/spool cleanup, since those paths are reused.
 - Cancel teardown and its controller report run together in a detached task, so
