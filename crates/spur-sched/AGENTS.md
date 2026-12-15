@@ -3,7 +3,8 @@
 Algorithm, node matching, timeline, priority, GPU placement, agent-side ledger invariants, het jobs and
 preemption trial bounds are described in
 [docs/knowledge/scheduler/scheduling.md](../../docs/knowledge/scheduler/scheduling.md). This file
-holds only crate-local constraints not stated there.
+holds only crate-local constraints not stated there. Kind-dependent decisions follow the
+launch-kind rule in `docs/knowledge/execution/job-execution.md` ("Launch kind").
 
 `NodeAllocation` (`cons_tres.rs`) is not used by the controller's planning pass: it is the
 per-node ledger on each agent (spurd). Changes to it are agent-side behavior changes.

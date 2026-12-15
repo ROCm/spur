@@ -7,6 +7,8 @@ and one gRPC path. The `--version` split and Slurm behavioral differences
 live in `docs/knowledge/common/slurm-compatibility.md`; the symlink mapping is
 in `docs/user-guide/slurm-compatibility.rst`.
 Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`.
+Kind-dependent decisions follow the launch-kind rule in
+`docs/knowledge/execution/job-execution.md` ("Launch kind").
 
 ## Invariants
 

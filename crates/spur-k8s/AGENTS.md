@@ -3,7 +3,8 @@
 K8s nodes appear to `spurctld` as compute nodes without running `spurd`: the
 operator's virtual agent (`agent.rs`, `SlurmAgent`) turns `LaunchJob`/`CancelJob`
 into Pod create/delete. See `docs/knowledge/deployment/operations.md` (K8s
-operator deployment) for the user-facing picture.
+operator deployment) for the user-facing picture. Kind-dependent decisions follow the
+launch-kind rule in `docs/knowledge/execution/job-execution.md` ("Launch kind").
 
 ## Invariants
 

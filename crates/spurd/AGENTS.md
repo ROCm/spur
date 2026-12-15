@@ -2,7 +2,9 @@
 
 Job execution, stepd supervision, containers, and k0s are described cross-crate in
 `docs/knowledge/execution/job-execution.md` and `docs/knowledge/execution/containers-k0s.md`;
-agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-local constraints.
+agent auth in `docs/knowledge/security/auth-model.md`. Kind-dependent decisions follow the
+launch-kind rule in `docs/knowledge/execution/job-execution.md` ("Launch kind"). This file covers
+spurd-local constraints.
 
 ## Coupling
 
