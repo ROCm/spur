@@ -512,7 +512,7 @@ Container names and leftover container root filesystems
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - ``--container-name`` no longer accepts ``job_<id>`` or ``step_<id>_<step>``,
-  nor a name that is empty or begins with ``.`` (for example ``.training``).
+  nor a name that begins with ``.`` (for example ``.training``).
   An existing named container with such a name stays on disk, but it can no
   longer be launched by name; rename its directory under the container
   directory and launch with the new name. Rename a ``job_<id>`` directory
@@ -521,22 +521,27 @@ Container names and leftover container root filesystems
 - Startup cleanup removes only unnamed root filesystems that the new ``spurd``
   recorded in ``spur:automatic``. Directories left by a crash before the upgrade
   are kept. Nothing on disk tells an old unnamed ``job_<id>`` from an old named
-  container of that name, so check with the job's owner first. To reclaim one,
-  with ``<dir>`` its absolute path and no trailing slash:
+  container of that name, so check with the job's owner first. To reclaim one:
 
   1. Confirm with the controller that the job has ended.
   2. Stop ``spurd``. This does not stop the job: a ``spurstepd`` can survive
-     it. Go on only when no process uses the directory, that is when the
-     first command below prints nothing.
-  3. Unmount the directory and everything below it, deepest first, then
-     remove it.
+     it. Run the commands below as root with the directory's path. Go on only
+     when the loop prints nothing: it lists every process whose root or
+     working directory is the directory or its ``merged`` layer, which is how
+     a running container appears from the host.
+  3. The last command unmounts everything at or below the directory, deepest
+     first, and removes the directory only when no mount is left.
 
   .. code-block:: bash
 
-     ls -l /proc/[0-9]*/root /proc/[0-9]*/cwd 2>/dev/null | grep -F -- "-> <dir>"
-     findmnt -rn -o TARGET | awk -v d="<dir>" '$0 == d || index($0, d "/") == 1' \
-       | sort -r | xargs -r -n1 umount
-     rm -rf --one-file-system "<dir>"
+     dir=$(realpath "<dir>")
+     ids=$(stat -c %d:%i "$dir" "$dir/merged" 2>/dev/null)
+     for p in /proc/[0-9]*; do
+       stat -Lc %d:%i "$p/root" "$p/cwd" 2>/dev/null | grep -qxF "$ids" && echo "$p"
+     done
+     mounts() { findmnt -rn -o TARGET | awk -v d="$dir" '$0 == d || index($0, d "/") == 1'; }
+     mounts | sort -r | xargs -r -d '\n' -n1 umount && [ -z "$(mounts)" ] \
+       && rm -rf --one-file-system "$dir"
 
   The container directory is described in :doc:`native-host`.
 

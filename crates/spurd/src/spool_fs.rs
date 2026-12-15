@@ -669,7 +669,7 @@ impl SpoolRoot {
             let approved = name.to_str().and_then(|name| name.rsplit('.').next());
             if approved != Some(metadata.ino().to_string().as_str()) {
                 tracing::warn!(root = %trash.path.display(), entry = ?name,
-                    "kept container trash entry: it is not the directory moved there");
+                    "kept container trash entry: it is not the directory moved there; remove it by hand");
                 continue;
             }
             leftovers.push(JobSpool {
