@@ -66,6 +66,8 @@ jobs:
           persist-credentials: false
       - name: Check knowledge base sync
         run: scripts/check-knowledge-sync.sh
+      - name: Check for direct reads of job-kind flags
+        run: scripts/check-launch-kind.sh
 
 
   fmt:
