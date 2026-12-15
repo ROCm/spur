@@ -34,7 +34,7 @@ Shared types for every other crate. General WAL schema rules are in root
 ## Launch kind
 
 - `LaunchFlags` reads a `LaunchKind` from both the core and the proto `JobSpec`, because the controller holds the stored spec while an agent sees only the spec it was dispatched. Both `From` impls must read every flag that changes how a job launches, so equivalent specs get the same kind; `a_proto_spec_classifies_like_the_spec_it_is_stored_as` checks this for every combination of the flags they read. A dispatched spec is not always equivalent to the stored one: srun's fallback dispatch clears `srun_job`, so the spec it sends classifies as `Batch`.
-- `SubmitJob` rejects a spec with contradictory launch flags (`LaunchFlags::contradiction()`). It applies to submitted specs only, since srun's fallback dispatch sends `pty` without `srun_job`. A controller without the check (an older release, including an older leader mid-upgrade) can still store such specs, so `kind()` must keep classifying every combination; it lets srun win over salloc for a spec with both, as dispatch and completion have always treated one.
+- `SubmitJob` rejects a spec with contradictory launch flags (`LaunchFlags::contradiction()`). It applies to submitted specs only, since srun's fallback dispatch sends `pty` without `srun_job`. A controller without the check (an older release, including an older leader mid-upgrade) can still store such specs, so `kind()` must keep classifying every combination; it lets srun win over salloc for a spec with both, as dispatch and completion have always treated one. Every decision then follows that kind, with no special case for such a spec; spurctld tests pin its answers.
 
 ## Node state pitfalls
 

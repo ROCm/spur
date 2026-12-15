@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
 
 use crate::burst_buffer::BbStageState;
-use crate::launch_kind::LaunchKind;
+use crate::launch_kind::{AllocationOrigin, LaunchKind};
 use crate::resource::ResourceAllocations;
 
 /// Unique job identifier assigned by the controller.
@@ -1303,6 +1303,15 @@ pub struct Job {
     pub last_sched_eval: Option<DateTime<Utc>>,
 }
 
+/// Why a job's client may not end its run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientEndRefusal {
+    /// Only an srun allocation is ended by its client.
+    NotSrun,
+    /// srun's fallback dispatch ran the command as a batch script, whose exit ends the run.
+    NotDispatchedAsAllocation,
+}
+
 impl Job {
     pub fn new(job_id: JobId, spec: JobSpec) -> Self {
         let priority = if spec.hold {
@@ -1637,12 +1646,6 @@ impl Job {
         self.retained_nodes.clear();
     }
 
-    /// A standalone `srun --pty` allocation, whose shell is its workload. A salloc
-    /// parent (interactive) or a batch parent keeps its own lifecycle instead.
-    pub fn is_standalone_pty(&self) -> bool {
-        self.spec.srun_job && self.spec.pty && !self.spec.interactive && self.srun_step_dispatch
-    }
-
     /// A cancel-mode preemption victim still releasing its nodes to `preempted_by`.
     pub fn is_draining_cancel_victim(&self) -> bool {
         self.state == JobState::Completing && self.preempt_mode.as_deref() == Some("Cancel")
@@ -1770,6 +1773,47 @@ impl Job {
                 array_task_id: self.spec.array_task_id,
             },
         )
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+impl Job {
+    /// Whether the job's client ends this run, as srun does once its steps are done.
+    pub fn client_ends_run(&self) -> Result<(), ClientEndRefusal> {
+        match self.spec.launch_kind() {
+            LaunchKind::Allocation(AllocationOrigin::Srun { .. }) if self.srun_step_dispatch => {
+                Ok(())
+            }
+            LaunchKind::Allocation(AllocationOrigin::Srun { .. }) => {
+                Err(ClientEndRefusal::NotDispatchedAsAllocation)
+            }
+            LaunchKind::Batch
+            | LaunchKind::Allocation(AllocationOrigin::Salloc)
+            | LaunchKind::Workload => Err(ClientEndRefusal::NotSrun),
+        }
+    }
+
+    /// A standalone `srun --pty` allocation, whose shell is its workload. A salloc
+    /// parent (interactive) or a batch parent keeps its own lifecycle instead.
+    pub fn is_standalone_pty(&self) -> bool {
+        match self.spec.launch_kind() {
+            LaunchKind::Allocation(AllocationOrigin::Srun { pty: true }) => self.srun_step_dispatch,
+            LaunchKind::Allocation(AllocationOrigin::Srun { pty: false })
+            | LaunchKind::Allocation(AllocationOrigin::Salloc)
+            | LaunchKind::Batch
+            | LaunchKind::Workload => false,
+        }
+    }
+
+    /// Whether the run's nodes run the job's own script rather than hold the nodes for a
+    /// client: salloc holds them with a placeholder, and an srun run dispatched as an
+    /// allocation runs only steps. srun's fallback dispatch runs the command as the script.
+    pub fn runs_own_script(&self) -> bool {
+        match self.spec.launch_kind() {
+            LaunchKind::Batch | LaunchKind::Workload => true,
+            LaunchKind::Allocation(AllocationOrigin::Salloc) => false,
+            LaunchKind::Allocation(AllocationOrigin::Srun { .. }) => !self.srun_step_dispatch,
+        }
     }
 }
 
@@ -2162,6 +2206,61 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    const SALLOC: LaunchKind = LaunchKind::Allocation(AllocationOrigin::Salloc);
+    const SRUN: LaunchKind = LaunchKind::Allocation(AllocationOrigin::Srun { pty: false });
+    const SRUN_PTY: LaunchKind = LaunchKind::Allocation(AllocationOrigin::Srun { pty: true });
+
+    fn run_of(kind: LaunchKind, dispatched_as_allocation: bool) -> Job {
+        let mut spec = JobSpec {
+            script: Some("#!/bin/bash\ntrue\n".into()),
+            ..Default::default()
+        };
+        match kind {
+            LaunchKind::Batch => {}
+            LaunchKind::Allocation(AllocationOrigin::Salloc) => spec.interactive = true,
+            LaunchKind::Allocation(AllocationOrigin::Srun { pty }) => {
+                spec.srun_job = true;
+                spec.pty = pty;
+            }
+            LaunchKind::Workload => spec.script = None,
+        }
+        assert_eq!(spec.launch_kind(), kind);
+        let mut job = Job::new(1, spec);
+        job.srun_step_dispatch = dispatched_as_allocation;
+        job
+    }
+
+    #[test]
+    fn only_an_srun_run_dispatched_as_an_allocation_is_ended_by_its_client() {
+        assert_eq!(run_of(SRUN, true).client_ends_run(), Ok(()));
+        assert_eq!(run_of(SRUN_PTY, true).client_ends_run(), Ok(()));
+        assert_eq!(
+            run_of(SRUN, false).client_ends_run(),
+            Err(ClientEndRefusal::NotDispatchedAsAllocation),
+            "srun's fallback dispatch ends with its batch script"
+        );
+        for kind in [LaunchKind::Batch, SALLOC, LaunchKind::Workload] {
+            assert_eq!(
+                run_of(kind, false).client_ends_run(),
+                Err(ClientEndRefusal::NotSrun),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn salloc_and_an_srun_run_dispatched_as_an_allocation_run_no_script_of_their_own() {
+        assert!(run_of(LaunchKind::Batch, false).runs_own_script());
+        assert!(run_of(LaunchKind::Workload, false).runs_own_script());
+        assert!(
+            run_of(SRUN, false).runs_own_script(),
+            "srun's fallback dispatch runs the command as the script"
+        );
+        assert!(!run_of(SRUN, true).runs_own_script());
+        assert!(!run_of(SRUN_PTY, true).runs_own_script());
+        assert!(!run_of(SALLOC, false).runs_own_script());
     }
 
     #[test]
