@@ -111,7 +111,7 @@ fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Re
 
 /// A job that may not run again ends when preempted; a requeue would re-pend it. A cluster job is
 /// never suspended either: its cluster runs outside the job, so a suspend would stop nothing.
-fn preemption_mode_for(spec: &JobSpec, mode: PreemptMode) -> PreemptMode {
+pub(crate) fn preemption_mode_for(spec: &JobSpec, mode: PreemptMode) -> PreemptMode {
     match mode {
         PreemptMode::Requeue if !spec.may_run_again_after_start() => PreemptMode::Cancel,
         PreemptMode::Suspend if spec.k8s.is_some() => PreemptMode::Cancel,

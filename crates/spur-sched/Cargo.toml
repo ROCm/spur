@@ -10,5 +10,8 @@ spur-core = { path = "../spur-core" }
 tracing = { workspace = true }
 chrono = { workspace = true }
 
+[dev-dependencies]
+spur-core = { path = "../spur-core", features = ["launch-contract"] }
+
 [lints]
 workspace = true

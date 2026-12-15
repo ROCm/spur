@@ -43,6 +43,7 @@ nix = { workspace = true }
 percent-encoding = { workspace = true }
 
 [dev-dependencies]
+spur-core = { path = "../spur-core", features = ["launch-contract"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }

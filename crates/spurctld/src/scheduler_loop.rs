@@ -8170,6 +8170,8 @@ pub(crate) mod tests {
         use tonic::transport::server::TcpIncoming;
         use tonic::transport::Server;
 
+        mod launch_contract;
+
         /// Minimal SlurmAgent: counts cancel_job calls, so tests can assert the
         /// controller actually tried to stop the job on nodes that did launch
         /// it. `reject_launch_as` makes launch_job fail with a given

@@ -7703,6 +7703,51 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A `ControllerService` over a caller-built `ClusterManager`, as the single-node leader, e.g.
+    /// one given a config path so the test can `reconfigure` it.
+    pub(crate) async fn test_service_over(
+        dir: &tempfile::TempDir,
+        cluster: Arc<crate::cluster::ClusterManager>,
+    ) -> ControllerService {
+        test_service_with_applier(dir, cluster.clone(), cluster).await
+    }
+
+    pub(crate) async fn test_service_with_applier(
+        dir: &tempfile::TempDir,
+        cluster: Arc<crate::cluster::ClusterManager>,
+        applier: Arc<dyn crate::raft::StateMachineApply>,
+    ) -> ControllerService {
+        let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), applier)
+            .await
+            .unwrap();
+        handle
+            .raft
+            .wait(Some(std::time::Duration::from_secs(5)))
+            .metrics(|m| m.current_leader == Some(1), "leader elected")
+            .await
+            .unwrap();
+        cluster.set_raft(handle.raft.clone());
+        let raft = Arc::new(handle);
+        // Derived the way `serve` derives them, so a test cannot assert about a
+        // key/mode pairing that the config it was built from would never produce.
+        let jwt_key = resolve_startup_jwt_key(&cluster.config()).expect("resolve signing key");
+        let node_identity_key_configured = cluster.config().auth.has_jwt_key();
+        ControllerService {
+            cluster,
+            raft: raft.clone(),
+            leader_proxy: LeaderProxy::new(raft, BTreeMap::new()),
+            client_addrs: BTreeMap::new(),
+            rpc_stats: Arc::new(RpcStatsCollector::new()),
+            sched_stats: Arc::new(SchedStatsCollector::new("backfill")),
+            control_plane_replicas: 1,
+            jwt_key,
+            node_identity_key_configured,
+            incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
+            auth_audience: String::new(),
+            auth_epoch: 0,
+        }
+    }
+
     /// A `RestState` backed by the same leaderless service, for REST handler tests.
     pub(crate) async fn no_leader_rest_state(
         cluster: Arc<crate::cluster::ClusterManager>,
@@ -10668,49 +10713,6 @@ mod tests {
             ClusterManager::new_with_config_path(config, dir.path(), config_path).unwrap(),
         );
         test_service_over(dir, cluster).await
-    }
-
-    async fn test_service_over(
-        dir: &tempfile::TempDir,
-        cluster: Arc<crate::cluster::ClusterManager>,
-    ) -> ControllerService {
-        test_service_with_applier(dir, cluster.clone(), cluster).await
-    }
-
-    async fn test_service_with_applier(
-        dir: &tempfile::TempDir,
-        cluster: Arc<crate::cluster::ClusterManager>,
-        applier: Arc<dyn crate::raft::StateMachineApply>,
-    ) -> ControllerService {
-        let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), applier)
-            .await
-            .unwrap();
-        handle
-            .raft
-            .wait(Some(std::time::Duration::from_secs(5)))
-            .metrics(|m| m.current_leader == Some(1), "leader elected")
-            .await
-            .unwrap();
-        cluster.set_raft(handle.raft.clone());
-        let raft = std::sync::Arc::new(handle);
-        // Derived the way `serve` derives them, so a test cannot assert about a
-        // key/mode pairing that the config it was built from would never produce.
-        let jwt_key = resolve_startup_jwt_key(&cluster.config()).expect("resolve signing key");
-        let node_identity_key_configured = cluster.config().auth.has_jwt_key();
-        ControllerService {
-            cluster,
-            raft: raft.clone(),
-            leader_proxy: LeaderProxy::new(raft, BTreeMap::new()),
-            client_addrs: BTreeMap::new(),
-            rpc_stats: std::sync::Arc::new(RpcStatsCollector::new()),
-            sched_stats: std::sync::Arc::new(SchedStatsCollector::new("backfill")),
-            control_plane_replicas: 1,
-            jwt_key,
-            node_identity_key_configured,
-            incomplete_stepd_recoveries: Arc::new(Mutex::new(HashMap::new())),
-            auth_audience: String::new(),
-            auth_epoch: 0,
-        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

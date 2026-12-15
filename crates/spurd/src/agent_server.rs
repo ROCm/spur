@@ -15908,6 +15908,54 @@ mod tests {
         assert_eq!(launch_step_id(false), spur_core::step::STEP_BATCH);
     }
 
+    #[test]
+    fn the_agent_meets_the_launch_contract() {
+        use spur_core::launch_contract::{BehaviorId, Column, Layer};
+
+        for column in Column::all() {
+            let launched = column.reference_proto_spec();
+            for behavior in BehaviorId::ALL {
+                let observed = match behavior {
+                    BehaviorId::HoldsForInteractiveSession => Some(
+                        launch_step_id(launch_holds_for_session(&launched))
+                            == spur_core::step::STEP_EXTERN,
+                    ),
+                    BehaviorId::NeedsNativeNodes
+                    | BehaviorId::ClientAttached
+                    | BehaviorId::RequeueAllowed
+                    | BehaviorId::CancelledOnPrologFailure
+                    | BehaviorId::NeedsCommand
+                    | BehaviorId::RegistersAllocation
+                    | BehaviorId::ClientEndsRun
+                    | BehaviorId::PtyExitEndsRun
+                    | BehaviorId::EndsCopyByCopy
+                    | BehaviorId::AcceptsClusterRequest
+                    | BehaviorId::RunsAgainAfterStart
+                    | BehaviorId::Suspendable
+                    | BehaviorId::PreemptionSuspends
+                    | BehaviorId::StartReleasedAtDispatch
+                    | BehaviorId::ClusterEnvironment
+                    | BehaviorId::ClusterStartGate
+                    | BehaviorId::BatchHostByDefault
+                    | BehaviorId::OneTaskPerNode => None,
+                };
+                assert_eq!(
+                    observed.is_some(),
+                    behavior.owner() == Layer::Agent,
+                    "{behavior:?} is checked here exactly when the agent owns it"
+                );
+                if let Some(observed) = observed {
+                    let expected = behavior.expected(column);
+                    assert_eq!(
+                        observed, expected.value,
+                        "{behavior:?} for {column:?}: {}",
+                        expected.reason
+                    );
+                }
+            }
+        }
+    }
+
     // A supervised job has no tracked pid, so exec and attach enter through the
     // process at the root of its cgroup rather than being refused.
     #[test]
