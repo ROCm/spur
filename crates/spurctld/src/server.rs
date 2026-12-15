@@ -2177,10 +2177,11 @@ impl SlurmController for ControllerService {
             .spec
             .ok_or_else(|| Status::invalid_argument("missing job spec"))?;
 
-        if let Some(reason) = spur_core::launch_kind::LaunchFlags::from(&spec).contradiction() {
+        let flags = spur_core::launch_kind::LaunchFlags::from(&spec);
+        if let Some(reason) = flags.contradiction() {
             return Err(Status::invalid_argument(reason.to_string()));
         }
-        if !spec.srun_job && !spec.interactive && spec.script.is_empty() && spec.argv.is_empty() {
+        if flags.kind().needs_command() && spec.argv.is_empty() {
             return Err(Status::invalid_argument("job script or argv is required"));
         }
 
@@ -2511,7 +2512,7 @@ impl SlurmController for ControllerService {
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
         // Only interactive allocations are reaped, so only they need tracking.
-        if !(job.spec.interactive || job.spec.srun_job) {
+        if !job.spec.launch_kind().client_attached() {
             return Ok(Response::new(JobKeepaliveResponse {}));
         }
 

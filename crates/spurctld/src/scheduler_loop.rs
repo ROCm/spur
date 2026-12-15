@@ -4571,7 +4571,7 @@ async fn enforce_inactive_limits(cluster: Arc<ClusterManager>, raft: Arc<RaftHan
                 ..Default::default()
             })
             .into_iter()
-            .filter(|j| j.spec.interactive || j.spec.srun_job)
+            .filter(|j| j.spec.launch_kind().client_attached())
             .collect();
         let ids: Vec<JobId> = running.iter().map(|j| j.job_id).collect();
         let keepalive_capable: HashSet<JobId> = running
