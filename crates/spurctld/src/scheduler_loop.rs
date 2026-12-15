@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
-use spur_core::launch_kind::PrologFailure;
+use spur_core::launch_kind::{AllocationOrigin, LaunchKind, PrologFailure};
 use spur_core::node::{Node, NodeSource};
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
 use spur_core::task_launch::batch_dispatched_multi_node_pmix;
@@ -534,14 +534,16 @@ async fn process_assignment_inner(
     let dispatch_nodes = all_nodes.clone();
     let allocated_nodelist = all_nodes.join(",");
 
-    let srun_step_dispatch = spec.srun_job
-        && dispatch_nodes.iter().all(|name| {
-            cluster
-                .get_node(name)
-                .is_some_and(|n| n.source == NodeSource::NativeHost)
-        });
+    let kind = spec.launch_kind();
+    let is_srun = matches!(kind, LaunchKind::Allocation(AllocationOrigin::Srun { .. }));
+    let all_native = dispatch_nodes.iter().all(|name| {
+        cluster
+            .get_node(name)
+            .is_some_and(|n| n.source == NodeSource::NativeHost)
+    });
+    let srun_step_dispatch = kind.registers_allocation(all_native);
 
-    if spec.srun_job && !srun_step_dispatch && spec.script.as_deref().unwrap_or("").is_empty() {
+    if is_srun && !srun_step_dispatch && spec.script.as_deref().unwrap_or("").is_empty() {
         warn!(
             job_id,
             "srun batch fallback requires a script in the job spec"
@@ -673,7 +675,7 @@ async fn process_assignment_inner(
 
     *actual_attempt = Some(run_attempt);
 
-    if spec.srun_job && srun_step_dispatch {
+    if srun_step_dispatch {
         match register_allocation_on_nodes(
             cluster.clone(),
             job_id,
@@ -738,7 +740,7 @@ async fn process_assignment_inner(
     // times on this node (real srun semantics). False for a genuine sbatch
     // batch script, which runs exactly once per node regardless of
     // tasks_per_node, matching Slurm.
-    let (dispatch_spec, task_fanout) = if !spec.srun_job {
+    let (dispatch_spec, task_fanout) = if !is_srun {
         (Some(spec.clone()), false)
     } else if !srun_step_dispatch {
         let mut batch_spec = spec.clone();
