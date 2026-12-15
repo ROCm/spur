@@ -1378,6 +1378,33 @@ fn fixture_complete_namespace_view(
 }
 
 #[tokio::test]
+async fn a_chrooted_task_in_the_agents_namespace_does_not_stop_cleanup() {
+    for (namespace, deleted) in [("mnt:[1]", 1), ("mnt:[100]", 0)] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[1]);
+        let jail = fixture.directory.path().join("jail");
+        fs::create_dir(&jail).unwrap();
+        let proc_root = fixture.paths().proc_root;
+        fs::create_dir_all(proc_root.join("self/ns")).unwrap();
+        symlink("mnt:[1]", proc_root.join("self/ns/mnt")).unwrap();
+        fs::write(
+            proc_root.join("self/mountinfo"),
+            fixture_namespace_root_mount(),
+        )
+        .unwrap();
+        let process = fixture.process(100, &["daemon"], b"");
+        fs::create_dir(process.join("ns")).unwrap();
+        symlink(namespace, process.join("ns/mnt")).unwrap();
+        fs::remove_file(process.join("root")).unwrap();
+        symlink(jail, process.join("root")).unwrap();
+        fs::write(process.join("mountinfo"), "").unwrap();
+
+        assert_eq!(fixture.run().await.deleted, deleted, "{namespace}");
+    }
+}
+
+#[tokio::test]
 async fn spool_cleanup_requires_a_complete_view_of_each_foreign_namespace() {
     for full_view in [false, true] {
         let controller = ControllerFixture::new(true);

@@ -607,7 +607,10 @@ fn inspect_processes(
                                 Entry::Occupied(entry) => &*entry.into_mut(),
                                 Entry::Vacant(entry) => {
                                     let table = MountTable::read(&task.join("mountinfo"))?;
-                                    if table.mounts.is_empty() {
+                                    // A chroot in our own namespace lists no mounts; the host table covers it.
+                                    if table.mounts.is_empty()
+                                        && Some(namespace) != own_namespace.as_ref()
+                                    {
                                         return Err(io::Error::other("empty mount table"));
                                     }
                                     &*entry.insert(MountView {
