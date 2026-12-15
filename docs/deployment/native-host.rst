@@ -263,8 +263,9 @@ and not writable by group or others.
   startup; until then it holds the disk space. Stopping ``spurd`` halts the
   deletion, and every start deletes whatever is left in the trash without
   asking the controller, even when the pass itself is skipped. A trash entry
-  that holds a mount, a symlinked entry, or a tree deeper than 256 levels logs
-  ``kept container rootfs: <reason>`` on each start and must be removed by hand.
+  that holds a mount or a tree deeper than 256 levels logs ``kept container
+  rootfs: <reason>``, and one that is not a plain directory logs ``skipped
+  unexpected container trash entry``, on each start; remove these by hand.
 
 Log messages, at info or warn level unless noted (``<kind>`` is ``job spool``
 or ``container rootfs``):

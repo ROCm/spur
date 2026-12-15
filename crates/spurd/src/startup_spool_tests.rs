@@ -1887,8 +1887,12 @@ async fn an_unsafe_trash_is_never_used_and_its_rootfs_is_kept() {
     ] {
         let fixture = SpoolFixture::new(&controller, &[]);
         let outside = fixture.directory.path().join("outside");
-        fs::create_dir_all(outside.join("job_9.1.0")).unwrap();
-        fs::write(outside.join("job_9.1.0/sentinel"), "keep").unwrap();
+        fs::create_dir_all(outside.join("staged")).unwrap();
+        let inode = fs::metadata(outside.join("staged")).unwrap().ino();
+        // Named as a moved tree, so only the unsafe trash keeps it.
+        let leftover = format!("job_9.1.0.{inode}");
+        fs::rename(outside.join("staged"), outside.join(&leftover)).unwrap();
+        fs::write(outside.join(&leftover).join("sentinel"), "keep").unwrap();
         let trash = fixture.containers().join(TRASH_NAME);
         fs::create_dir_all(fixture.containers()).unwrap();
         if mode == 0 {
@@ -1908,9 +1912,9 @@ async fn an_unsafe_trash_is_never_used_and_its_rootfs_is_kept() {
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(names, ["job_9.1.0"], "{unsafe_trash}");
+        assert_eq!(names, [leftover.as_str()], "{unsafe_trash}");
         assert_eq!(
-            fs::read_to_string(trash.join("job_9.1.0/sentinel")).unwrap(),
+            fs::read_to_string(trash.join(&leftover).join("sentinel")).unwrap(),
             "keep",
             "{unsafe_trash}"
         );
