@@ -180,6 +180,13 @@ impl JobSpec {
     pub fn launch_kind(&self) -> LaunchKind {
         LaunchFlags::from(self).kind()
     }
+
+    /// Whether `RequeueJob` may send the job's run back to the queue. A launch that only holds its
+    /// node for an interactive session has no script to run again, whatever its kind.
+    pub fn requeue_allowed(&self) -> bool {
+        let flags = LaunchFlags::from(self);
+        flags.kind().requeue_allowed() && !flags.holds_for_interactive_session()
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +328,16 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_launch_held_for_an_interactive_session_cannot_be_requeued() {
+        assert!(spec(false, false, false, true).requeue_allowed());
+        assert!(spec(false, false, false, false).requeue_allowed());
+        // An older controller may have stored a pty spec without srun_job, a batch job by kind.
+        assert!(!spec(false, false, true, true).requeue_allowed());
+        assert!(!spec(false, true, true, true).requeue_allowed());
+        assert!(!spec(true, false, false, true).requeue_allowed());
     }
 
     #[test]
