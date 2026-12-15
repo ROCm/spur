@@ -128,7 +128,9 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   as PID 1 its unhandled signals are dropped by the kernel.
 - `heartbeat_loop` is spawned before stepd completion replay so a slow replay never looks like
   a dead node.
-- On SIGTERM with held stepds, spurd does not deregister, so the controller does not fence
+- spurd listens for SIGTERM from before `reporter.register()` but acts on it only after startup
+  has adopted its stepds (`adopt_stepds`), so a SIGTERM during startup still deregisters, once
+  startup finishes. With held stepds it does not deregister, so the controller does not fence
   running jobs.
 - `RLIMIT_MEMLOCK` is raised at startup (BPF on kernels < 5.11) before anything inherits it.
 - A missing config at the default path is fine; a missing explicit `--config` is an error.
