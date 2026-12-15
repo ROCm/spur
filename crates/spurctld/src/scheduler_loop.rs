@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
+use spur_core::launch_kind::PrologFailure;
 use spur_core::node::{Node, NodeSource};
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
 use spur_core::task_launch::batch_dispatched_multi_node_pmix;
@@ -576,8 +577,8 @@ async fn process_assignment_inner(
     // Run PrologSlurmctld before any node is touched. In Slurm it gates node
     // access: a failure must abort admission before allocations are registered,
     // the node prolog (prolog_slurmd) runs, or anything launches. The job is
-    // still Pending here, so a failure just requeues it (batch) or cancels it
-    // (interactive) — nothing on any node to tear down.
+    // still Pending here, so a failure just requeues it or, for an allocation,
+    // cancels it — nothing on any node to tear down.
     if let Some(prolog_ctld) = cluster.config().hooks.prolog_slurmctld.clone() {
         let ctx = spur_core::hooks::HookContext {
             job_id: assignment.job_id,
@@ -597,12 +598,17 @@ async fn process_assignment_inner(
                 error = %e,
                 "PrologSlurmctld failed"
             );
-            if job.spec.interactive {
-                if let Err(ce) = cluster.cancel_job_as_system(assignment.job_id) {
-                    error!(job_id = assignment.job_id, error = %ce, "failed to cancel job after PrologSlurmctld failure");
+            match job.spec.launch_kind().on_prolog_failure() {
+                PrologFailure::Cancel => {
+                    if let Err(ce) = cluster.cancel_job_as_system(assignment.job_id) {
+                        error!(job_id = assignment.job_id, error = %ce, "failed to cancel job after PrologSlurmctld failure");
+                    }
                 }
-            } else if let Err(re) = cluster.requeue_job(assignment.job_id) {
-                error!(job_id = assignment.job_id, error = %re, "failed to requeue job after PrologSlurmctld failure");
+                PrologFailure::Retry => {
+                    if let Err(re) = cluster.requeue_job(assignment.job_id) {
+                        error!(job_id = assignment.job_id, error = %re, "failed to requeue job after PrologSlurmctld failure");
+                    }
+                }
             }
             return false;
         }
