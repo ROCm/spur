@@ -3,6 +3,8 @@
 Raft, snapshot, forwarding (`PassthroughCodec`), and WAL recovery details live in
 `docs/knowledge/consensus/raft.md`. Auth tiers are in `docs/knowledge/security/auth-model.md`.
 Accounting migrations, bring-up, and outage semantics are in `docs/knowledge/accounting/accounting.md`.
+Kind-dependent decisions follow the launch-kind rule in `docs/knowledge/execution/job-execution.md`
+("Launch kind").
 
 ## Invariants
 
