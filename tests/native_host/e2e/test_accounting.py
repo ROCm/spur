@@ -1521,7 +1521,11 @@ class TestSacctmgrQosAuthorization:
         out = c.cli_allow_fail(["sacctmgr", "modify", "account", "name=opentop", "set", "qos-=openonly"])
         assert "every QOS" in out, f"emptying the top list must be refused: {out!r}"
         out = c.cli_allow_fail(["sacctmgr", "delete", "qos", "name=openonly"])
-        assert "every QOS" in out, f"deleting the top list's only QOS must be refused: {out!r}"
+        assert "A=opentop" in out, f"deleting the top list's only QOS must be refused: {out!r}"
+        c.sacctmgr(["add", "qos", "name=openleaf"])
+        c.sacctmgr(["modify", "account", "name=openchild", "set", "qos=openleaf"])
+        out = c.cli_allow_fail(["sacctmgr", "delete", "qos", "name=openleaf"])
+        assert "A=openchild" in out, f"deleting a list's only QOS under a parent list must be refused: {out!r}"
         out = c.cli_allow_fail(["sacctmgr", "-i", "delete", "account", "name=opentop"])
         assert "sub-accounts" in out, f"deleting a parent must be refused: {out!r}"
         out = c.cli_allow_fail(["sacctmgr", "add", "account", "name=openstray", "parent=opentpo"])

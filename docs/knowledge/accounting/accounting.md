@@ -74,9 +74,9 @@ stores an edit, not the evaluated list: NULL inherits, `a,b` replaces
 the `parent_account` chain, and `effective_user` applies the user's edit last.
 The top of the tree is "every QOS" (`EffectiveQos::unrestricted`), so a removal
 with no list above starts from every existing QOS name (`list_qos_names`) and
-an add there leaves access open. An exact list left empty by `-` or by QOS
-deletion inherits again. `default_qos` is the user's own (an empty string
-counts as unset), else the nearest account's. A stored cell that does not
+an add there leaves access open. An exact list left empty by `-` inherits
+again. `default_qos` is the user's own (an empty string counts as unset), else
+the nearest account's. A stored cell that does not
 parse (legacy `+`/`-` names mixed with plain ones) reads as the exact names
 stored (`parse_level`); `strip_name` leaves it untouched and `apply_write`
 refuses a `qos+=`/`qos-=` on it. A legacy cell of only `+`/`-` names parses,
@@ -92,29 +92,42 @@ Every write that changes QOS grants takes one transaction-scoped advisory lock,
 `lock_qos_grants` (`SCHEMA_LOCK_CLASS`, `QOS_GRANTS_LOCK_OBJ`): account and
 user writes that restate `qos`, `defaultqos` or `parent`, `delete qos`,
 `delete account`, and `db::migrate`, which takes it after the schema lock;
-nothing takes the two in the other order. Under it, `stage_qos_write` (`grpc.rs`) checks the named QOS
-exist and applies a `qos+=`/`qos-=` to the stored edit. `QosWrite::names_to_check`
-exempts a removal of a name the stored edit still lists, so an entry naming a
-deleted QOS can be removed; nothing strips such entries automatically, since
-that could empty an exact list and open it to every QOS. After the write,
-`check_qos_grants` re-evaluates the tree in the same transaction and refuses:
+nothing takes the two in the other order. Under it, `stage_qos_write`
+(`grpc.rs`) checks the named QOS exist and applies a `qos+=`/`qos-=` to the
+stored edit. `QosWrite::names_to_check` exempts a removal of a name the stored
+edit still lists, so an entry naming a deleted QOS can be removed; nothing
+strips such entries automatically, since that could empty an exact list and
+widen it. After the write, `check_qos_grants` re-evaluates the tree in the
+same transaction and refuses:
 
 - a parent that does not exist or is a sub-account of the account
   (`parent_problem`). `root` with no such account means top of the tree
   (`IMPLICIT_ROOT`);
 - a `qos-=` that emptied an exact list when nothing above sets one
-  (`emptied_exact_list`), since inheriting would allow every QOS;
+  (`emptied_exact_list`, `QosTree::is_limited`), since inheriting would
+  allow every QOS;
 - a default off the evaluated list for the account or a user directly in it
   (`defaults_without_access`). Like released Slurm (through 25.11),
   sub-accounts are not re-checked.
 
 `delete qos` runs `strip_qos_references`, which drops the name from every edit,
 clears defaults naming it, and returns each exact list it emptied
-(`EmptiedList`); the delete is refused if any of them is then unlimited.
-Slurm strips only the lists; clearing defaults is Spur's, so the nearest
-account default applies instead. `db::migrate` clears defaults naming a QOS
-missing from `qos` on every start, for rows an older controller's `delete qos`
-left behind.
+(`EmptiedList`). The delete is refused if there is any: an emptied list
+inherits, which would widen an account or user the admin never named. Slurm
+strips only the lists and lets an emptied one inherit; clearing defaults is
+Spur's, so the nearest account default applies instead. Refusals that name
+accounts or users go through `listed`, which stops at `MAX_LISTED`: a status
+message travels in an HTTP/2 header block, and an oversized one reaches the
+client as a protocol error instead.
+
+`db::migrate` clears defaults naming a QOS missing from `qos` on every start,
+for rows an older controller's `delete qos` left behind. It also runs
+`pin_default_only_qos_scope` once, gated by `schema_migrations`: an older
+controller limited a user with a default and no list on the user or their
+direct account to that default, so the migration stores the default as the
+user's list. Keep it one-shot; rerunning would restore a list an admin
+cleared.
+
 `delete account` is refused while `child_accounts` or `account_users` is
 non-empty; the `users` foreign key would reject it anyway, with an opaque error.
 

@@ -549,10 +549,12 @@ Delete a QOS
    sacctmgr delete qos name=highprio
 
 As in Slurm, deleting a QOS also removes it from every account and user
-``qos`` list. A list set with ``qos=`` whose only name was the deleted QOS
-inherits again. When nothing above that account or user sets a list,
-inheriting would allow every QOS, so the delete is refused and names them;
-give them another ``qos=`` list first.
+``qos`` list. In Slurm, a list set with ``qos=`` whose only name was the
+deleted QOS then inherits, which widens that account or user to the list
+above it, or to every QOS when nothing above sets one. Spur refuses the delete
+instead and names them, or the first of them and how many more when there are
+many. Give them another ``qos=`` list first, or clear it with ``qos=`` if
+they should inherit.
 
 Spur also clears every ``defaultqos`` that names the deleted QOS, so an
 account or user whose default it was falls back to the nearest account default

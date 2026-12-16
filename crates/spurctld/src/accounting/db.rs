@@ -23,7 +23,7 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
         .bind(SCHEMA_LOCK_OBJ)
         .execute(&mut *tx)
         .await?;
-    // `SCHEMA` clears defaults naming a deleted QOS, racing live grant writes.
+    // `SCHEMA` rewrites QOS defaults and lists, as live grant writes do.
     lock_qos_grants(&mut tx).await?;
     sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
     sqlx::raw_sql(super::preemption::SCHEMA)
@@ -342,6 +342,24 @@ BEGIN
     ) THEN
         UPDATE qos SET preempt_mode = '' WHERE preempt_mode = 'off';
         INSERT INTO schema_migrations (id) VALUES ('qos_preempt_off_defaults_to_unset');
+    END IF;
+END $$;
+
+-- An older controller limited a user with a default QOS and no list (NULL or
+-- '') on the user or their direct account to that default. Keep the limit as
+-- a list, once: rerunning would restore a list an admin has cleared since.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM schema_migrations WHERE id = 'pin_default_only_qos_scope'
+    ) THEN
+        UPDATE associations a SET allowed_qos = a.default_qos
+        FROM accounts acct
+        WHERE acct.name = a.account
+            AND (a.partition_name IS NULL OR a.partition_name = '')
+            AND COALESCE(a.allowed_qos, acct.allowed_qos, '') = ''
+            AND a.default_qos IN (SELECT name FROM qos);
+        INSERT INTO schema_migrations (id) VALUES ('pin_default_only_qos_scope');
     END IF;
 END $$;
 "#;
@@ -1950,17 +1968,11 @@ pub async fn user_allowed_qos(
     user: &str,
     account: &str,
 ) -> anyhow::Result<Option<String>> {
-    let row = sqlx::query(
-        "SELECT allowed_qos FROM associations \
-         WHERE user_name = $1 AND account = $2 \
-             AND (partition_name IS NULL OR partition_name = '') \
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(user)
-    .bind(account)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(row.and_then(|row| row.get("allowed_qos")))
+    Ok(association_qos_cells(conn, account, Some(user))
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|(_, allowed_qos, _)| allowed_qos))
 }
 
 /// List all accounts.
@@ -2483,7 +2495,7 @@ pub async fn delete_qos(conn: &mut PgConnection, name: &str) -> anyhow::Result<(
 }
 
 /// An account (`user` is `None`) or association whose `qos=` list held only
-/// the deleted QOS, so it now inherits.
+/// the deleted QOS, so stripping it leaves the level inheriting.
 #[derive(Debug, PartialEq, Eq)]
 pub struct EmptiedList {
     pub account: String,
@@ -2499,10 +2511,11 @@ pub async fn strip_qos_references(
     name: &str,
 ) -> anyhow::Result<Vec<EmptiedList>> {
     let mut emptied = Vec::new();
-    let accounts: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, allowed_qos FROM accounts WHERE allowed_qos IS NOT NULL")
-            .fetch_all(&mut *conn)
-            .await?;
+    let accounts: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, allowed_qos FROM accounts WHERE allowed_qos IS NOT NULL ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     for (account, raw) in accounts {
         let Some(stripped) = stripped_edit(&raw, name) else {
             continue;
@@ -2522,7 +2535,7 @@ pub async fn strip_qos_references(
 
     let associations: Vec<(i32, String, String, String)> = sqlx::query_as(
         "SELECT id, user_name, account, allowed_qos FROM associations \
-         WHERE allowed_qos IS NOT NULL",
+         WHERE allowed_qos IS NOT NULL ORDER BY account, user_name",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -5128,6 +5141,150 @@ mod job_history_tests {
                 "run {run}: the user falls back to the account default"
             );
         }
+
+        cleanup().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL and PostgreSQL"]
+    async fn migrate_pins_a_default_only_qos_scope_once() -> anyhow::Result<()> {
+        let pool = test_pool().await?;
+        let pid = std::process::id();
+        let live = format!("spur_pin_live_{pid}");
+        let other = format!("spur_pin_other_{pid}");
+        let plain = format!("spur_pin_plain_{pid}");
+        let listed = format!("spur_pin_listed_{pid}");
+        let user = |role: &str| format!("spur_pin_{role}_{pid}");
+        let users = [
+            "scoped",
+            "blank_list",
+            "own_list",
+            "account_list",
+            "partitioned",
+            "no_default",
+            "stale",
+        ]
+        .map(user);
+        let cleanup = || async {
+            sqlx::query("DELETE FROM associations WHERE user_name = ANY($1)")
+                .bind(&users)
+                .execute(&pool)
+                .await?;
+            sqlx::query("DELETE FROM users WHERE name = ANY($1)")
+                .bind(&users)
+                .execute(&pool)
+                .await?;
+            sqlx::query("DELETE FROM accounts WHERE name = ANY($1)")
+                .bind([&plain, &listed])
+                .execute(&pool)
+                .await?;
+            sqlx::query("DELETE FROM qos WHERE name = ANY($1)")
+                .bind([&live, &other])
+                .execute(&pool)
+                .await?;
+            anyhow::Ok(())
+        };
+        cleanup().await?;
+
+        for qos in [&live, &other] {
+            upsert_qos(&mut *pool.acquire().await?, qos, QosUpdate::default()).await?;
+        }
+        for (account, allowed_qos) in [(&plain, None), (&listed, Some(other.as_str()))] {
+            upsert_account(
+                &mut *pool.acquire().await?,
+                account,
+                AccountUpdate {
+                    description: Some("d"),
+                    allowed_qos: Some(allowed_qos),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        for (role, account, default_qos, allowed_qos) in [
+            ("scoped", &plain, Some(live.as_str()), None),
+            ("blank_list", &plain, Some(live.as_str()), None),
+            (
+                "own_list",
+                &plain,
+                Some(live.as_str()),
+                Some(other.as_str()),
+            ),
+            ("account_list", &listed, Some(live.as_str()), None),
+            ("partitioned", &plain, Some(live.as_str()), None),
+            ("no_default", &plain, None, None),
+            ("stale", &plain, Some("spur_pin_deleted"), None),
+        ] {
+            add_user(
+                &mut *pool.acquire().await?,
+                &user(role),
+                account,
+                UserUpdate {
+                    admin_level: Some("none"),
+                    is_default: Some(true),
+                    default_qos: Some(default_qos),
+                    allowed_qos: Some(allowed_qos),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        // Rows only an older controller left: a list stored as '', which it
+        // read as no list, and a per-partition row, which it never consulted.
+        sqlx::query("UPDATE associations SET allowed_qos = '' WHERE user_name = $1")
+            .bind(user("blank_list"))
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE associations SET partition_name = 'gpu' WHERE user_name = $1")
+            .bind(user("partitioned"))
+            .execute(&pool)
+            .await?;
+        let lists = || async {
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT user_name, allowed_qos FROM associations WHERE user_name = ANY($1)",
+            )
+            .bind(&users)
+            .fetch_all(&pool)
+            .await?;
+            anyhow::Ok(rows.into_iter().collect::<HashMap<_, _>>())
+        };
+
+        // Undo the one-time marker so these read as pre-upgrade rows.
+        sqlx::query("DELETE FROM schema_migrations WHERE id = 'pin_default_only_qos_scope'")
+            .execute(&pool)
+            .await?;
+        migrate(&pool).await?;
+        assert_eq!(
+            lists().await?,
+            HashMap::from([
+                (user("scoped"), Some(live.clone())),
+                (user("blank_list"), Some(live.clone())),
+                (user("own_list"), Some(other.clone())),
+                (user("account_list"), None),
+                (user("partitioned"), None),
+                (user("no_default"), None),
+                (user("stale"), None),
+            ]),
+            "only a default that limited its user becomes a list; a list, no default, \
+             or a default naming a deleted QOS limited nothing"
+        );
+
+        add_user(
+            &mut *pool.acquire().await?,
+            &user("scoped"),
+            &plain,
+            UserUpdate {
+                allowed_qos: Some(None),
+                ..Default::default()
+            },
+        )
+        .await?;
+        migrate(&pool).await?;
+        assert_eq!(
+            lists().await?[&user("scoped")],
+            None,
+            "a list cleared after the upgrade stays cleared"
+        );
 
         cleanup().await
     }

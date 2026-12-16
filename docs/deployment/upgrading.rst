@@ -96,15 +96,32 @@ Default QOS admission changes
   the parent's list leaves out. Rows of ``sacctmgr show assoc`` for accounts
   with a parent are affected. To keep a sub-account's current access, give it
   its own ``qos=`` list naming the QOS it needs before upgrading.
-- **A default QOS alone no longer limits the user.** Before, an association
-  with ``defaultqos=`` and no ``qos=`` list anywhere above it could only use
-  that one QOS. Now it may name any QOS, and the default only applies to a job
-  that names none. Rows with an empty ``QOS`` column and a ``Def QOS`` set on
-  the user itself are affected. A ``Def QOS`` that comes from the account
-  (compare with ``sacctmgr show account format=Account,DefQOS``) never limited
-  the user, so leave those rows alone. To keep the old limit, set ``qos=`` to
-  the default on each affected one before upgrading, for example
-  ``sacctmgr modify user name=alice account=physics set qos=normal``.
+- **A default QOS alone no longer limits the user.** Before, a user with
+  ``defaultqos=`` and no ``qos=`` list on the user or their direct account
+  could only use that one QOS. Now only a ``qos=`` list limits, and the
+  default applies to a job that names no QOS. So that upgrading does not
+  widen access, the first upgraded controller to start sets ``qos=`` to the
+  default on each user who was limited this way, once. Rows with an empty
+  ``QOS`` column and a ``Def QOS`` set on the user itself, naming a QOS that
+  still exists, are affected, and show that QOS in both columns afterwards. A
+  ``Def QOS`` that comes from the account (compare with
+  ``sacctmgr show account format=Account,DefQOS``) never limited the user, so
+  those rows are left alone. From then on the list behaves like any other:
+
+  - To let the user name any QOS their account allows, clear it, for example
+    ``sacctmgr modify user name=alice account=physics set qos=``.
+  - To move the user to another QOS, change both at once
+    (``set qos=burst defaultqos=burst``). Changing only the default is
+    refused, since the new default would be off the list.
+  - ``add user`` stores the list it is given, so a script that adds the user
+    again with ``defaultqos=`` and no ``qos=`` clears the list. Add ``qos=``
+    to such scripts to keep the limit.
+  - The QOS cannot be deleted while it is the only name on such a list (see
+    below).
+
+  A user given a default and no list through an older controller after that
+  first start is not converted, so upgrade every controller before adding
+  more.
 - **A default QOS that is not on the allow-list is now skipped.** Before, a
   job that named no QOS ran under the association's default even when the
   default was missing from the ``qos=`` list, and a job could name that
@@ -122,11 +139,13 @@ Default QOS admission changes
   no QOS under an association with a ``qos=`` list but no usable default ran
   with no QOS. Now it is refused unless the list has exactly one QOS. Give
   those associations a ``defaultqos`` from their list.
-- **Deleting a QOS removes it from lists and defaults.** A list set with
-  ``qos=`` whose only name was the deleted QOS then inherits again. When
-  nothing above it sets a list, that would allow every QOS, so the delete is
-  refused until the list is replaced. The same holds for ``qos-=`` of a
-  list's last name.
+- **Deleting a QOS removes it from lists and defaults.** The delete is
+  refused, naming the accounts and users, while the QOS is the only name on a
+  list set with ``qos=``. Emptying that list would make it inherit, widening
+  the account or user to the list above it, or to every QOS when nothing
+  above sets one. Replace or clear those lists first. When many are
+  affected, the message names the first of them and counts the rest. ``qos-=``
+  of a list's last name is refused only when nothing above sets a list.
 - **Defaults naming a deleted QOS are cleared at startup.** Before, deleting
   a QOS left the account and user defaults that named it, and a job that named
   no QOS skipped such a user default for the account's. Each controller now
@@ -145,8 +164,9 @@ Default QOS admission changes
   database error, is now refused with a message naming them.
 
 **Rollback.** An older controller restores the old submit rules. Associations
-you gave an explicit ``qos=`` list keep it. Lists and defaults trimmed by a
-QOS deletion, and defaults cleared at startup, stay trimmed.
+you gave an explicit ``qos=`` list keep it, and so do the users the upgrade
+gave one, who stay limited to their default as before. Lists and defaults
+trimmed by a QOS deletion, and defaults cleared at startup, stay trimmed.
 
 Kubernetes cluster jobs
 -----------------------

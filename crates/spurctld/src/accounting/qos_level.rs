@@ -212,8 +212,8 @@ pub(crate) fn strip_name(raw: Option<&str>, name: &str) -> Option<String> {
     encode(&level)
 }
 
-/// Whether a removal turned an exact list into "inherit". Under a parent with
-/// no list that grants every QOS, so callers refuse it there.
+/// Whether a removal turned an exact list into "inherit", which widens it to
+/// the list above, or to every QOS when nothing above sets one.
 pub(crate) fn emptied_exact_list(before: Option<&str>, after: Option<&str>) -> bool {
     after.is_none() && matches!(parse_level(before), QosLevel::Exact(names) if !names.is_empty())
 }

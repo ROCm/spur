@@ -172,6 +172,19 @@ fn association_label(account: &str, user: Option<&str>) -> String {
     }
 }
 
+/// How many names a refusal lists before counting the rest. A status message
+/// travels in an HTTP/2 header block, and clients reject an oversized one.
+const MAX_LISTED: usize = 20;
+
+fn listed(names: &[String], separator: &str) -> String {
+    let (shown, rest) = names.split_at(names.len().min(MAX_LISTED));
+    let shown = shown.join(separator);
+    if rest.is_empty() {
+        return shown;
+    }
+    format!("{shown}{separator}and {} more", rest.len())
+}
+
 /// A QOS edit applied to what its level stores now.
 #[derive(Default)]
 struct StagedQos {
@@ -254,21 +267,11 @@ impl QosTree {
         }
     }
 
-    /// Labels of the given associations that no list limits any more.
-    fn unlimited<'a>(
-        &self,
-        levels: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
-    ) -> Vec<String> {
-        levels
-            .into_iter()
-            .filter(|(account, _)| {
-                !self
-                    .effects
-                    .get(*account)
-                    .is_some_and(|effect| effect.qos.limited)
-            })
-            .map(|(account, user)| association_label(account, user))
-            .collect()
+    /// Whether some list, its own or inherited, limits `account`.
+    fn is_limited(&self, account: &str) -> bool {
+        self.effects
+            .get(account)
+            .is_some_and(|effect| effect.qos.limited)
     }
 
     /// Refuse a write that leaves `account` and its users, or just `user`
@@ -313,7 +316,7 @@ impl QosTree {
         Err(Status::invalid_argument(format!(
             "these associations would not have access to their default QOS: {}. \
              Add it to their qos list or change the default",
-            rows.join("; ")
+            listed(&rows, "; ")
         )))
     }
 }
@@ -330,17 +333,13 @@ async fn check_qos_grants(
     if parent_changed {
         tree.refuse_broken_parent(grantee.account())?;
     }
-    if staged.emptied {
-        if let Some(label) = tree
-            .unlimited([(grantee.account(), grantee.user())])
-            .first()
-        {
-            return Err(Status::invalid_argument(format!(
-                "qos-= would remove the last QOS from the qos= list of {label}, and nothing \
-                 above it sets a list, so it could use every QOS. Set qos= to the QOS it \
-                 may use instead"
-            )));
-        }
+    if staged.emptied && !tree.is_limited(grantee.account()) {
+        return Err(Status::invalid_argument(format!(
+            "qos-= would remove the last QOS from the qos= list of {}, and nothing \
+             above it sets a list, so it could use every QOS. Set qos= to the QOS it \
+             may use instead",
+            association_label(grantee.account(), grantee.user())
+        )));
     }
     tree.refuse_denied_defaults(conn, grantee).await
 }
@@ -1077,7 +1076,7 @@ impl SlurmAccounting for AccountingService {
                 "account '{}' still has sub-accounts: {}. Delete them or move them under \
                  another parent first",
                 req.name,
-                children.join(", ")
+                listed(&children, ", ")
             )));
         }
         let users = db::account_users(&mut tx, &req.name)
@@ -1088,7 +1087,7 @@ impl SlurmAccounting for AccountingService {
                 "account '{}' still has users: {}. Remove them with \
                  'sacctmgr delete user name=<user> account={}' first",
                 req.name,
-                users.join(", "),
+                listed(&users, ", "),
                 req.name
             )));
         }
@@ -1729,22 +1728,20 @@ impl SlurmAccounting for AccountingService {
         let emptied = db::strip_qos_references(&mut tx, &req.name)
             .await
             .map_err(internal)?;
+        // An emptied list inherits, which widens access without the admin
+        // having touched that account or user.
         if !emptied.is_empty() {
-            let tree = QosTree::load(&mut tx).await?;
-            let open = tree.unlimited(
-                emptied
-                    .iter()
-                    .map(|level| (level.account.as_str(), level.user.as_deref())),
-            );
-            if !open.is_empty() {
-                return Err(Status::failed_precondition(format!(
-                    "QOS '{}' is the only QOS on the qos= list of {}, and nothing above them \
-                     sets a list, so deleting it would let them use every QOS. Give them \
-                     another qos= list first",
-                    req.name,
-                    open.join("; ")
-                )));
-            }
+            let levels: Vec<String> = emptied
+                .iter()
+                .map(|level| association_label(&level.account, level.user.as_deref()))
+                .collect();
+            return Err(Status::failed_precondition(format!(
+                "QOS '{}' is the only QOS on the qos= list of {}. Deleting it would leave \
+                 them the list they inherit, or every QOS when nothing above sets one. \
+                 Change their qos= first",
+                req.name,
+                listed(&levels, "; ")
+            )));
         }
         write_txn_in_band(
             &mut tx,
@@ -2086,6 +2083,22 @@ fn history_job_info(r: &db::JobRecord, show_actors: bool) -> JobInfo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn listed_counts_the_names_past_the_cap() {
+        let names: Vec<String> = (0..MAX_LISTED + 2).map(|i| format!("u{i}")).collect();
+
+        assert_eq!(listed(&names[..2], ", "), "u0, u1");
+        assert_eq!(
+            listed(&names[..MAX_LISTED], ", "),
+            names[..MAX_LISTED].join(", ")
+        );
+        let capped = listed(&names, "; ");
+        assert!(
+            capped.ends_with(&format!("u{}; and 2 more", MAX_LISTED - 1)),
+            "{capped}"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -3405,7 +3418,7 @@ mod tests {
                 name: qos_a.clone(),
             }))
             .await
-            .expect_err("deleting the last QOS of the top list would open it");
+            .expect_err("deleting the only QOS of the top list must be refused");
         assert_eq!(deleting.code(), tonic::Code::FailedPrecondition);
         let still_there: Vec<String> = db::list_accounts(&pool)
             .await
@@ -3418,6 +3431,26 @@ mod tests {
             still_there,
             vec![qos_a.clone()],
             "a refused write rolls back"
+        );
+
+        service
+            .create_account(account(&mid, None, Some(&qos_b)))
+            .await
+            .expect("give mid its own list");
+        let widening = service
+            .delete_qos(Request::new(DeleteQosRequest {
+                name: qos_b.clone(),
+            }))
+            .await
+            .expect_err("emptying a list under a limited parent would widen it to the parent's");
+        assert_eq!(
+            widening.code(),
+            tonic::Code::FailedPrecondition,
+            "{widening:?}"
+        );
+        assert!(
+            widening.message().contains(&format!("A={mid}")),
+            "{widening:?}"
         );
 
         service
@@ -3447,8 +3480,8 @@ mod tests {
         assert!(
             opening_user
                 .message()
-                .contains(&format!("A={open} U={user}")),
-            "{opening_user:?}"
+                .contains(&format!("A={mid}; A={open} U={user}")),
+            "every emptied list is named: {opening_user:?}"
         );
 
         service
