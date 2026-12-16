@@ -525,24 +525,7 @@ async fn add(entity: &str, params: &[String], addr: &str) -> Result<()> {
                 .await
                 .context("CreateAccount RPC failed")?;
 
-            println!(
-                " Adding Account(s)\n  Name       = {}\n  Descr      = {}\n  Org        = {}\n  Parent     = {}\n  Fairshare  = {}",
-                req.name,
-                req.description.unwrap_or_default(),
-                req.organization.unwrap_or_default(),
-                req.parent_account
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or("root"),
-                req.fairshare_weight.unwrap_or_default()
-            );
-            if let Some(q) = req.default_qos.as_deref().filter(|q| !q.is_empty()) {
-                println!("  DefQOS     = {q}");
-            }
-            if let Some(q) = req.allowed_qos.as_deref().filter(|q| !q.is_empty()) {
-                println!("  QOS        = {q}");
-            }
-            println!(" Account added.");
+            println!("{}", added_account_summary(&req));
             Ok(())
         }
         "user" => {
@@ -825,6 +808,40 @@ fn push_qos_ops(parts: &mut Vec<String>, list: &str, op: char) -> Result<()> {
         parts.push(format!("{op}{name}"));
     }
     Ok(())
+}
+
+/// What `add account` prints. `Parent` is listed only when `parent=` was
+/// given: leaving it out keeps an existing account's parent, so naming one
+/// could contradict what is stored.
+fn added_account_summary(req: &CreateAccountRequest) -> String {
+    let mut lines = vec![
+        " Adding Account(s)".to_owned(),
+        format!("  Name       = {}", req.name),
+        format!(
+            "  Descr      = {}",
+            req.description.as_deref().unwrap_or_default()
+        ),
+        format!(
+            "  Org        = {}",
+            req.organization.as_deref().unwrap_or_default()
+        ),
+    ];
+    if let Some(parent) = req.parent_account.as_deref() {
+        let parent = if parent.is_empty() { "root" } else { parent };
+        lines.push(format!("  Parent     = {parent}"));
+    }
+    lines.push(format!(
+        "  Fairshare  = {}",
+        req.fairshare_weight.unwrap_or_default()
+    ));
+    if let Some(qos) = req.default_qos.as_deref().filter(|q| !q.is_empty()) {
+        lines.push(format!("  DefQOS     = {qos}"));
+    }
+    if let Some(qos) = req.allowed_qos.as_deref().filter(|q| !q.is_empty()) {
+        lines.push(format!("  QOS        = {qos}"));
+    }
+    lines.push(" Account added.".to_owned());
+    lines.join("\n")
 }
 
 /// Build the `CreateAccountRequest` for `add account`. Every field gets its
@@ -2935,6 +2952,22 @@ mod tests {
         let p = parse_params(&["name=physics".into(), "parent=science".into()]);
         let req = build_add_account_request(&p).unwrap();
         assert_eq!(req.parent_account.as_deref(), Some("science"));
+    }
+
+    #[test]
+    fn added_account_summary_names_a_parent_only_when_given() {
+        let summary = |params: &[&str]| {
+            let params: Vec<String> = params.iter().map(|p| (*p).to_owned()).collect();
+            added_account_summary(&build_add_account_request(&parse_params(&params)).unwrap())
+        };
+        assert_eq!(
+            summary(&["name=physics", "description=Physics"]),
+            " Adding Account(s)\n  Name       = physics\n  Descr      = Physics\n  \
+             Org        = \n  Fairshare  = 1\n Account added."
+        );
+        assert!(summary(&["name=physics", "parent=science"])
+            .contains("  Org        = \n  Parent     = science\n  Fairshare  = 1\n"));
+        assert!(summary(&["name=physics", "parent="]).contains("\n  Parent     = root\n"));
     }
 
     #[test]
