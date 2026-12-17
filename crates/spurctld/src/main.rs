@@ -196,6 +196,31 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let raft_handle = Arc::new(handle);
+
+    // The health listener must be up before the wait below: the liveness
+    // probe has to answer while the node waits, or an orchestrator kills the
+    // node before an administrator can add it.
+    if config.probes.enabled {
+        let listener = tokio::net::TcpListener::bind(config.probes.listen_addr)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot bind probes.listen_addr {}: {e}",
+                    config.probes.listen_addr
+                )
+            })?;
+        let probe_raft = raft_handle.clone();
+        tokio::spawn(async move {
+            if let Err(e) = metrics_server::serve_probes(listener, probe_raft).await {
+                tracing::error!(error = %e, "probe server failed");
+            }
+        });
+    }
+
+    // The wait must come after the Raft server is up: a node outside the
+    // membership can only be added by a leader that can reach it.
+    raft_handle.wait_until_member().await;
+
     cluster.set_raft(raft_handle.raft.clone());
     cluster.set_boot_epoch(raft_handle.boot_epoch);
     crate::native_keys::install(
@@ -472,6 +497,7 @@ fn default_config() -> spur_core::config::SlurmConfig {
         accounting: Default::default(),
         scheduler: Default::default(),
         auth: Default::default(),
+        probes: Default::default(),
         partitions: vec![spur_core::config::PartitionConfig {
             name: "default".into(),
             default: true,
