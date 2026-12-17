@@ -107,6 +107,27 @@ the same scope, in a single ``Reload:`` line above the table:
 The restart-only set mirrors Slurm, where ports, ``StateSaveLocation``, ``AuthType``,
 and the plugin set also require a daemon restart.
 
+Each section also records whether a change is still in force after a Raft leader
+change, in a **Survives leader change** column — or in a single
+``Survives leader change:`` line where every field in the section shares the answer:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Survives leader change
+     - Meaning
+   * - Yes
+     - Once the change is in effect, a leader change does not undo it. The value
+       either replicates through the write-ahead log, or is held by ``spurd`` or
+       the CLI rather than by a controller.
+   * - No
+     - Each controller holds its own copy, taken from the file when it started or
+       when it last handled ``reconfigure`` as leader. A controller that becomes
+       leader with an older copy runs on the old value until it is restarted or
+       ``scontrol reconfigure`` is run again. Fields that are not implemented are
+       also marked ``No``.
+
 **Leader-only, in an HA cluster.** ``reconfigure`` is handled by the Raft leader and
 swaps only that controller's in-memory config; no Raft log entry carries the new
 file, so followers keep the config they loaded at startup until they restart (in
@@ -145,17 +166,19 @@ Top-level keys
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 18 14 14 36
+   :widths: 18 18 14 14 12 36
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``cluster_name``
      - string
      - **(required)**
      - Live
+     - No
      - Cluster name. An empty value fails to load with ``missing required field:
        cluster_name``. Reported by ``scontrol show config``, which reads it from
        the live controller rather than the login node's local config. Changing it
@@ -164,6 +187,7 @@ Top-level keys
      - table<string, integer>
      - ``{}``
      - Live
+     - No
      - Cluster-wide license pool, e.g. ``{ fluent = 20, comsol = 5 }``. Jobs
        consume licenses via ``--licenses``. Availability is derived as total minus
        in-use, so changing a total cannot strand a running job's holding.
@@ -179,27 +203,31 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 12 18 14 32
+   :widths: 24 12 18 14 12 32
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``listen_addr``
      - string
      - ``"[::]:6817"``
      - Restart
+     - No
      - gRPC listen address serving ``SlurmController`` and ``SlurmAccounting``.
    * - ``rest_addr``
      - string
      - ``"[::]:6820"``
      - Restart
+     - No
      - REST API listen address.
    * - ``hosts``
      - [string]
      - ``["localhost"]``
      - Client
+     - Yes
      - Controller hostname(s); the first is primary. The CLI builds failover
        endpoints from these hosts plus the port of ``listen_addr``. Read by the
        CLI on each invocation, not by ``spurctld``.
@@ -207,6 +235,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - string
      - ``"/var/spool/spur"``
      - Restart
+     - No
      - Ignored by ``spurctld``, which always uses its ``--state-dir`` flag
        (itself defaulting to ``/var/spool/spur``). A root ``spurd`` keeps job spool
        folders in ``/var/spool/spur``, so it must stay root-owned; see
@@ -220,6 +249,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``999999999``
      - Not implemented
+     - No
      - Intended as the job-ID wrap point. No code consumes it. Job IDs are 32-bit
        unsigned and stored as 64-bit in the accounting database, so ids above
        ``i32::MAX`` are recorded correctly; the counter still wraps to zero past
@@ -228,11 +258,13 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``1``
      - Restart
+     - No
      - Job ID assigned to the first submitted job.
    * - ``peers``
      - [string]
      - ``[]``
      - Restart
+     - No
      - Raft HA peers as ``"host:port"``. Empty means single-node. The list must be
        identically ordered on every controller — node IDs derive from position.
        Example: ``["node1:6821", "node2:6821", "node3:6821"]``.
@@ -240,6 +272,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - none
      - Restart
+     - No
      - This controller's Raft ID. Normally unset (single-node always uses ``1``).
        When set it must fall in ``1..=peers.len()`` and equal this host's position
        in ``peers``.
@@ -247,11 +280,13 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - string
      - ``"[::]:6821"``
      - Restart
+     - No
      - Internal Raft gRPC listen address, separate from the client API.
    * - ``heartbeat_timeout_secs``
      - integer
      - none
      - Restart
+     - No
      - Seconds without a heartbeat before the leader flags a node not-responding
        (no new work, running jobs untouched) and checks on it. Unset by default;
        the controller applies a 90-second fallback when absent. A ``spurd`` node
@@ -270,6 +305,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``30``
      - Restart
+     - No
      - Seconds between node-health passes. After winning a Raft election the
        controller withholds DOWN marking for ``max(heartbeat_timeout_secs,
        health_tick_secs)`` so heartbeats can refresh. No node is flagged
@@ -279,6 +315,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - float
      - ``0.5``
      - Restart
+     - No
      - Largest fraction of watched nodes that may be suspect in one health
        pass: nodes that fail their liveness probe, operator-managed nodes past
        the heartbeat timeout, and, when either of those is present, nodes that
@@ -295,6 +332,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``5``
      - Live
+     - No
      - Maximum automatic requeues (excluding preemption) before a job is held with
        ``JobHoldMaxRequeue``. A held job's resources are released at once; a
        node that still runs its process is told to stop it on the node's next
@@ -305,12 +343,14 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``300``
      - Live
+     - No
      - Upper bound on the exponential backoff applied before retrying a failed
        job launch.
    * - ``hold_on_prolog_fail``
      - bool
      - ``true``
      - Live
+     - No
      - Hold a batch job whose compute-node ``prolog`` fails instead of retrying
        it on another node, with or without ``--requeue``. Slurm's equivalent is
        the inverse, ``SchedulerParameters=nohold_on_prolog_fail``. See
@@ -319,6 +359,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``3600``
      - Live
+     - No
      - How long a completed job stays in controller memory before eviction.
        Accounting rows in PostgreSQL are unaffected. With accounting enabled, a
        job whose preemption counts are not yet exported can stay up to 24 hours
@@ -327,12 +368,14 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``30``
      - Live
+     - No
      - How long a node is skipped for dispatch after rejecting a launch or
        failing to be reached.
    * - ``agent_connect_timeout_secs``
      - integer
      - ``5``
      - Live
+     - No
      - Budget for establishing a controller-to-agent connection. Range 0-600.
        ``0`` falls back to the operating system's TCP timeout, which is
        typically around two minutes and is not configurable from here.
@@ -340,6 +383,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``10``
      - Live
+     - No
      - HTTP/2 ping interval on an open agent connection. Range 0-600. ``0``
        disables keepalive entirely. Pings are sent while a request is in flight, so
        this is what detects a node that accepted the connection and then went
@@ -351,6 +395,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``10``
      - Live
+     - No
      - How long to wait for a ping response before dropping the connection.
        Range 1-600 whenever keepalive is on; ``0`` is rejected because it
        marks every ping overdue the moment it is sent. Ignored entirely when
@@ -359,6 +404,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``300``
      - Live
+     - No
      - Ceiling on a single launch, allocation-register, or multi-node PMIx
        prepare RPC to an agent. The agent runs the node prolog and any
        container image unpack before it answers, and the node epilog too when
@@ -381,6 +427,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - integer
      - ``10``
      - Restart
+     - No
      - How long ``spurctld`` waits, after ``SIGTERM`` or ``SIGINT``, for
        in-flight RPCs to drain before forcing shutdown. An ``srun`` step holds
        its RPC open for the step's whole runtime, so this bounds how long a
@@ -405,6 +452,7 @@ For what ``spurctld`` does on an unrecoverable Raft error, see
      - string
      - ``"auto"``
      - Live
+     - No
      - Where a batch script runs when its job does not say: ``"auto"`` (on the
        first allocated node when the script itself calls ``srun``, ``mpirun``, or
        ``mpiexec``, otherwise on every node), ``"batch-host"`` (on the first
@@ -426,7 +474,7 @@ inverse direction of ``[controller] agent_connect_timeout_secs`` /
 ``agent_keepalive_interval_secs`` / ``agent_keepalive_timeout_secs`` above, which
 bound the controller's connections to agents instead.
 
-**Reload: Agent restart.**
+**Reload: Agent restart.** **Survives leader change: Yes.**
 
 .. list-table::
    :header-rows: 1
@@ -494,17 +542,19 @@ in-process inside ``spurctld`` (served on port 6817) — there is no separate
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 10 20 14 32
+   :widths: 24 10 20 14 12 32
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``database_url``
      - string
      - ``""``
      - Restart
+     - No
      - PostgreSQL connection string. A non-empty value enables accounting; empty
        disables it entirely. Example: ``"postgresql://spur:spur@localhost/spur"``.
        The controller connects in the background and retries with backoff, so an
@@ -513,12 +563,14 @@ in-process inside ``spurctld`` (served on port 6817) — there is no separate
      - integer
      - ``300``
      - Restart
+     - No
      - How often (seconds) to refresh fairshare and QOS caches from the database.
        The interval is baked into the refresh loops when they are spawned.
    * - ``grp_wall_window_days``
      - integer
      - ``14``
      - Restart
+     - No
      - Trailing window over which a QOS's wall-clock consumption is measured for
        the ``grpwall`` limit. Must be between ``1`` and ``3650``; a zero window
        would measure nothing and silently stop every ``grpwall`` budget applying,
@@ -529,6 +581,7 @@ in-process inside ``spurctld`` (served on port 6817) — there is no separate
      - string
      - ``""``
      - Live
+     - No
      - Cluster-wide fallback QOS, applied at submit when a job resolves to no QOS
        (the analog of Slurm's ``normal``). Must name an existing QOS; empty means
        no fallback.
@@ -536,12 +589,14 @@ in-process inside ``spurctld`` (served on port 6817) — there is no separate
      - bool
      - ``false``
      - Live
+     - No
      - Reject at submit any job that still has no QOS after the resolution chain.
        Mirrors Slurm's ``AccountingStorageEnforce=qos``.
    * - ``require_association``
      - bool
      - ``false``
      - Live
+     - No
      - Reject at submit any job whose user resolves to no account: no
        ``--account`` given and no default account on file. Unconditional, like
        ``require_qos``. Mirrors Slurm's ``AccountingStorageEnforce=associations``.
@@ -549,6 +604,7 @@ in-process inside ``spurctld`` (served on port 6817) — there is no separate
      - integer
      - unset
      - Restart
+     - No
      - Delete admin audit-log (``txn``) rows older than this many days. Unset (the
        default) or ``0`` disables purging (rows kept forever, matching Slurm's
        default purge-off behavior); a positive value enables it. See :doc:`accounting`.
@@ -564,17 +620,19 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 10 16 14 32
+   :widths: 28 10 16 14 12 32
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``plugin``
      - string
      - ``"backfill"``
      - Restart
+     - No
      - Scheduler plugin name. Backfill is the only implemented scheduler; this
        value is a display label reported by ``sdiag`` and does not select an
        algorithm.
@@ -582,6 +640,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``1``
      - Restart
+     - No
      - How often (seconds) the scheduler runs. The loop cadence and the
        interval term of the requeue hold (``2 x interval_secs + 3``) are fixed at
        startup; the launch-backoff base does re-read this value live.
@@ -589,16 +648,19 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``10000``
      - Restart
+     - No
      - Maximum number of jobs evaluated per scheduling cycle.
    * - ``fairshare_halflife_days``
      - integer
      - ``14``
      - Restart
+     - No
      - Fairshare usage decay half-life, in days.
    * - ``def_cpu_per_gpu``
      - integer
      - unset
      - Live
+     - No
      - Cluster-wide default CPUs per allocated GPU for a GPU job that sets neither
        ``-c`` nor ``--cpus-per-gpu`` and whose partition sets no
        ``def_cpu_per_gpu``. Must be greater than ``0``.
@@ -606,6 +668,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``0``
      - Live
+     - No
      - Cluster-wide fallback wall-time (minutes) for a job that sets no ``-t`` and
        lands on a partition with no ``DefaultTime``. ``0`` disables the fallback,
        leaving such jobs unbounded. Set > 0 to bound otherwise-unlimited jobs.
@@ -622,6 +685,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - string
      - ``NO``
      - Live
+     - No
      - Whether partition limits are enforced at submit: wall time,
        ``max_mem_per_node``, and requests a partition's per-node resource cap
        could never hold (see :doc:`partition-resource-limits`). ``NO`` admits
@@ -634,6 +698,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``300``
      - Live
+     - No
      - Maximum seconds a job may sit in COMPLETING before it is force-finished.
        Nodes that have not confirmed completion are drained before their
        resources are released. If that drain cannot be committed, the job
@@ -651,6 +716,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``5``
      - Live
+     - No
      - Seconds between SIGTERM and SIGKILL when Spur stops a job for any reason
        other than a time or inactivity limit: ``scancel``, ``scontrol requeue``,
        preemption, idle-fill reclaim, reservation end, stopping the other nodes
@@ -676,6 +742,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``30``
      - Live
+     - No
      - The same wait for a job stopped by its time limit or the inactivity limit
        (``inactive_limit_secs``), the stops that end ``TIMEOUT``. A
        time-limited batch job moves to COMPLETING straight away and spends this
@@ -690,6 +757,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``1000``
      - Live
+     - No
      - Highest base priority a non-admin may request, at submit (``--priority``)
        or via ``scontrol update``. Requests above this are clamped down, not
        rejected; at submit the clamp is returned to the caller as a warning, while
@@ -705,6 +773,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``300``
      - Live
+     - No
      - Reap an interactive allocation (``salloc``, or a standalone ``srun`` with
        or without ``--pty``) whose client has sent no keepalive for this many
        seconds, freeing the nodes. The reaper sends SIGTERM, then SIGKILLs after
@@ -719,12 +788,14 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``0``
      - Live
+     - No
      - Grace minutes after a reservation ends before its still-running jobs are
        cancelled.
    * - ``preempt_type``
      - string
      - ``"none"``
      - Live
+     - No
      - Selects the preemption engine. ``"none"`` (the default; ``"off"`` is
        accepted as a synonym) disables preemption entirely.
        ``"qos_priority"`` is the only value that enables it: a pending job may
@@ -738,6 +809,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``0``
      - Live
+     - No
      - Cluster-wide minimum number of seconds a job must have been running before
        it becomes eligible for preemption. ``0`` (default) means a job is
        immediately eligible. Can be overridden per-partition (``preempt_exempt_time``
@@ -749,6 +821,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - list of strings
      - ``["least_work", "fewest_jobs", "hash"]``
      - Live
+     - No
      - Order among preemption victims of equal QOS priority, as keys in precedence
        order: ``"least_work"`` (lose the least work per node freed: run time,
        less time suspended, times nodes), ``"fewest_jobs"`` (evict the fewest jobs
@@ -760,6 +833,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - boolean
      - ``false``
      - Live
+     - No
      - Let a job that has exceeded its QOS group node quota run anyway, on nodes
        no job with a quota claim wants. Such a run is *borrowed*: it consumes no
        quota, and it is reclaimed when a job that does hold a claim needs the
@@ -769,6 +843,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - integer
      - ``60``
      - Live
+     - No
      - Minimum number of seconds a borrowed job runs before it may be reclaimed,
        and the only guard standing between a borrowed job and reclaim. The window
        doubles on each successive eviction of the same job, capped at one hour, so
@@ -779,6 +854,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - float
      - ``0.0``
      - Live
+     - No
      - Ceiling on how many nodes one QOS may hold on loan at once, as a multiple
        of that QOS's own group node cap: ``2.0`` lets a QOS capped at 4 nodes
        borrow 8 more. ``0.0`` means no ceiling from this dimension. Bounds a
@@ -788,6 +864,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - float
      - ``0.0``
      - Live
+     - No
      - Ceiling on how many nodes one QOS may hold on loan at once, as a fraction
        of the cluster's registered nodes: ``0.25`` on a 100-node cluster allows 25.
        ``0.0`` means no ceiling from this dimension. Needed alongside the factor
@@ -1046,22 +1123,25 @@ against a built-in key when no ``jwt_key`` is set (see the warning below).
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 10 16 14 42
+   :widths: 18 10 16 14 12 42
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``plugin``
      - string
      - ``"jwt"``
      - Restart
+     - No
      - Set to ``"none"``.
    * - ``mode``
      - string
      - ``"permissive"``
      - Restart
+     - No
      - Use ``"disabled"``. ``"required"`` is refused at startup, because no
        credential exists to require.
 
@@ -1107,27 +1187,31 @@ Fields
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 10 16 14 42
+   :widths: 18 10 16 14 12 42
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``plugin``
      - string
      - ``"jwt"``
      - Restart
+     - No
      - Already the default; set explicitly for clarity.
    * - ``mode``
      - string
      - ``"permissive"``
      - Restart
+     - No
      - ``"required"`` to enforce, ``"permissive"`` while rolling tokens out.
    * - ``jwt_key``
      - string
      - none
      - Restart
+     - No
      - The signing secret, inline. Used literally: a path written here is the
        secret itself, not a file to read. Required only when
        ``mode = "required"``.
@@ -1135,6 +1219,7 @@ Fields
      - string
      - none
      - Restart
+     - No
      - Path to a regular file whose contents are the secret, to keep it out of
        ``spur.conf``. One trailing line ending is ignored. Alternative to
        ``jwt_key``; same ``mode = "required"`` rule.
@@ -1305,22 +1390,25 @@ Step 4 — configure the cluster
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 10 16 14 42
+   :widths: 18 10 16 14 12 42
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``plugin``
      - string
      - ``"jwt"``
      - Restart
+     - No
      - Set to ``"spur"``.
    * - ``mode``
      - string
      - ``"permissive"``
      - Restart
+     - No
      - ``"required"`` to enforce. ``jwt_key`` is **not** needed for this plugin,
        in any mode.
 
@@ -1386,27 +1474,32 @@ caller matching none is a User.
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 10 14 50
+   :widths: 26 10 14 12 50
 
    * - Field
      - Type
      - Reload
+     - Survives leader change
      - Grants
    * - ``cluster_admins``
      - list of strings
      - Restart
+     - No
      - Administrator to these usernames, whatever accounting says.
    * - ``admin_groups``
      - list of strings
      - Restart
+     - No
      - Administrator to members of these groups. Matched case-insensitively.
    * - ``operator_groups``
      - list of strings
      - Restart
+     - No
      - Operator to members of these groups. Matched case-insensitively.
    * - ``allow_uid_zero_administrator``
      - bool
      - Restart
+     - No
      - Administrator to a caller the native mint verified as UID 0. Applies to
        ``plugin = "spur"`` only, and is off by default: root on a login node is
        not automatically root on the cluster.
@@ -1459,17 +1552,19 @@ Slurm's ``PrivateData`` and narrows what a User sees.
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 10 10 10 52
+   :widths: 18 10 10 10 12 52
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``private_data``
      - list of strings
      - ``[]``
      - Live
+     - No
      - Categories to hide from Users. Must be a TOML list:
        ``private_data = "jobs,usage"`` is a parse error.
 
@@ -1649,17 +1744,19 @@ caller is. It is read by ``spurd``, so it applies whichever plugin is selected.
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 10 16 14 42
+   :widths: 18 10 16 14 12 42
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``allow_root_jobs``
      - bool
      - ``false``
      - Agent restart
+     - Yes
      - Permit jobs to execute as UID 0.
 
 The UID arrives as part of the job spec, so enable this only on a cluster where
@@ -1675,6 +1772,8 @@ is the union of the ``nodes`` hostlist pattern and the ``selector`` label match.
 replicates to follower controllers, because ``reconfigure`` applies them through the
 write-ahead log rather than the in-memory config swap. A partition still running
 jobs is skipped rather than deleted (see :ref:`reload-scope`).
+
+**Survives leader change: Yes.**
 
 Time values for ``max_time`` and ``default_time`` accept ``minutes``,
 ``minutes:seconds``, ``hours:minutes:seconds``, ``days-hours``,
@@ -1908,28 +2007,32 @@ matches, and the first matching entry wins.
 
 .. list-table::
    :header-rows: 1
-   :widths: 20 16 12 16 36
+   :widths: 20 16 12 16 12 36
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``names``
      - string
      - ``""``
      - Live
+     - No
      - Hostlist pattern, e.g. ``"gpu[001-008]"``, or the literal ``ALL``. Optional
        when ``selector`` is used.
    * - ``selector``
      - table<string, string>
      - ``{}``
      - Live
+     - No
      - Apply this entry to nodes matching **all** key=value pairs.
    * - ``cpus``
      - integer
      - ``0``
      - Live; Restart on an entry that sets ``restricted_cores_per_gpu``
+     - No
      - Cap on schedulable CPUs. The agent autodetects the host; a configured value
        below the detected count wins, a value above it is ignored (config cannot
        invent hardware). ``0`` means unset (use detected). Set this to the core
@@ -1939,6 +2042,7 @@ matches, and the first matching entry wins.
      - integer
      - ``0``
      - Live
+     - No
      - Cap on schedulable memory in MB. Applied like ``cpus``: a value below
        detected wins, above is ignored. ``0`` means unset. Equivalent of Slurm's
        ``RealMemory=``. See also ``reserved_memory_mb``.
@@ -1946,6 +2050,7 @@ matches, and the first matching entry wins.
      - integer
      - ``0``
      - Live; Restart on an entry that sets spec cores or ``restricted_cores_per_gpu``
+     - No
      - Memory in MB held back from the detected total for the OS and runtime
        (e.g. ROCm), so jobs cannot be packed into headroom the host needs. Applied
        together with ``memory_mb``; the smaller resulting value wins. Must be less
@@ -1957,6 +2062,7 @@ matches, and the first matching entry wins.
      - integer
      - ``0``
      - Restart
+     - No
      - Number of physical cores reserved for node services (e.g. a WEKA client)
        and excluded from jobs — Slurm's ``CoreSpecCount``. Reserves whole cores
        (every hyperthread), picked as Slurm does: the highest core index within a
@@ -1967,6 +2073,7 @@ matches, and the first matching entry wins.
      - string
      - ``""``
      - Restart
+     - No
      - Specific OS CPU IDs reserved for node services, e.g. ``"127,255"`` —
        Slurm's ``CpuSpecList`` (OS CPU IDs, not abstract indices). Every listed
        CPU must be online, and the list is widened to whole cores, so a CPU's
@@ -1976,6 +2083,7 @@ matches, and the first matching entry wins.
      - bool
      - ``true``
      - Restart
+     - No
      - Keep ``spurd``'s threads off the spec cores, so the daemon does not
        contend with the service that owns them. ``spurstepd`` supervisors inherit
        the mask in effect when they start; running supervisors are not re-pinned
@@ -1987,6 +2095,7 @@ matches, and the first matching entry wins.
      - integer
      - ``0``
      - Restart
+     - No
      - Cores reserved next to each GPU for jobs that hold that GPU — Slurm's
        ``RestrictedCoresPerGPU``. Each GPU, in stable-id order, takes the
        lowest cores of its affinity that are not spec cores or another GPU's:
@@ -2014,24 +2123,28 @@ matches, and the first matching entry wins.
      - [string]
      - ``[]``
      - Not implemented
+     - No
      - Generic resources. Reported by the agent at registration; declare local
        GRES pools under ``[devices]`` on the node instead.
    * - ``features``
      - [string]
      - ``[]``
      - Live
+     - No
      - Node features/tags for ``--constraint`` matching. A node matching no entry
        has its features cleared.
    * - ``address``
      - string
      - none
      - Live
+     - No
      - Fallback address used until the agent registers one. It never overrides an
        address an agent has already reported.
    * - ``weight``
      - integer
      - ``1``
      - Live
+     - No
      - Scheduling weight; higher is preferred. Reset to ``1`` for a node matching
        no entry.
 
@@ -2157,17 +2270,19 @@ WireGuard mesh networking and the agent port.
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 10 18 16 32
+   :widths: 24 10 18 16 12 32
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``wg_enabled``
      - bool
      - ``false``
      - Restart
+     - No
      - Enable WireGuard mesh networking. For a managed k0s cluster using Calico,
        selects ``bird`` native routing when enabled or ``vxlan`` when disabled;
        it does not change kuberouter's CNI configuration.
@@ -2175,12 +2290,14 @@ WireGuard mesh networking and the agent port.
      - string
      - ``"10.44.0.0/16"``
      - Restart
+     - No
      - CIDR for WireGuard address allocation. Validated as an IPv4 CIDR when
        ``[cluster]`` is enabled.
    * - ``wg_interface``
      - string
      - ``"spur0"``
      - Restart, Agent restart
+     - No
      - WireGuard mesh interface name. ``spurd`` uses it to detect its mesh
        address, report its mesh public key, and apply pushed mesh membership
        to the live interface. The ``SPUR_WG_INTERFACE`` environment variable
@@ -2191,11 +2308,13 @@ WireGuard mesh networking and the agent port.
      - integer
      - ``51820``
      - Not implemented
+     - No
      - Intended as the WireGuard listen port. No code reads it.
    * - ``agent_port``
      - integer
      - ``6818``
      - Not implemented
+     - No
      - Each agent advertises its own port at registration, and the controller
        falls back to ``6818`` when it does not. Set the agent's port through its
        ``--listen`` address instead.
@@ -2203,6 +2322,7 @@ WireGuard mesh networking and the agent port.
      - bool
      - ``false``
      - Live
+     - No
      - Reject a node registration whose advertised address is a loopback
        address, which would otherwise make the node unreachable from the
        controller.
@@ -2212,16 +2332,18 @@ WireGuard mesh networking and the agent port.
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 12 12 18 40
+   :widths: 18 12 12 12 18 40
 
    * - Field
      - Type
      - Reload
+     - Survives leader change
      - Default
      - Description
    * - ``level``
      - string
      - Not implemented
+     - No
      - ``"info"``
      - Intended log level. Use the ``--log-level`` flag or the ``RUST_LOG``
        environment variable instead. ``spurd`` logs the command line of a job
@@ -2230,11 +2352,13 @@ WireGuard mesh networking and the agent port.
    * - ``format``
      - string
      - Not implemented
+     - No
      - ``"text"``
      - Intended log format. Output format is not configurable.
    * - ``file``
      - string
      - Not implemented
+     - No
      - none
      - Intended log file path. Logging to a file is not implemented; daemons log
        to stderr, so redirect via the service manager (for example systemd's
@@ -2242,6 +2366,7 @@ WireGuard mesh networking and the agent port.
    * - ``audit_rpcs``
      - bool
      - Restart
+     - No
      - ``false``
      - Log every authenticated controller RPC, reads included, on the
        ``audit_rpc`` tracing target with the method, authenticated user, peer
@@ -2279,7 +2404,7 @@ WireGuard mesh networking and the agent port.
 
 POSIX ``RLIMIT_*`` values ``spurd`` applies to job steps at launch.
 
-**Reload: Agent restart.**
+**Reload: Agent restart.** **Survives leader change: Yes.**
 
 .. list-table::
    :header-rows: 1
@@ -2311,7 +2436,7 @@ How ``salloc`` (``spur alloc``) behaves once its allocation is granted. ``salloc
 reads this from ``spur.conf`` on the host it runs on, so set it on every login
 node.
 
-**Reload: none.** Each ``salloc`` invocation reads the file.
+**Reload: none.** Each ``salloc`` invocation reads the file. **Survives leader change: Yes.**
 
 .. list-table::
    :header-rows: 1
@@ -2344,48 +2469,56 @@ are reloadable.
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 10 18 16 30
+   :widths: 26 10 18 16 12 30
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``plugin_dir``
      - string
      - ``"/usr/lib/spur"``
      - Agent restart
+     - Yes
      - Directory searched for the PMIx plugin when ``pmix_plugin`` is unset.
    * - ``pmix_plugin``
      - string
      - ``""``
      - Agent restart
+     - Yes
      - Explicit path to the PMIx plugin. When empty, the plugin resolves to
        ``<plugin_dir>/spur_mpi_pmix.so``.
    * - ``pmix_min_version``
      - string
      - ``"4.1.0"``
      - Agent restart
+     - Yes
      - Minimum PMIx library version accepted when loading the plugin.
    * - ``pmix_tmpdir``
      - string
      - ``"/tmp/spur-pmix"``
      - Live
+     - No
      - Base directory for per-step PMIx scratch (namespace and rank state).
    * - ``modex_connect_timeout_secs``
      - integer
      - ``5``
      - Live
+     - No
      - Timeout for a step's initial connection to the PMIx modex.
    * - ``modex_fence_timeout_secs``
      - integer
      - ``120``
      - Live
+     - No
      - Timeout for a collective fence across the step's ranks.
    * - ``modex_verify_timeout_secs``
      - integer
      - ``30``
      - Live
+     - No
      - Timeout for post-fence modex verification.
 
 .. note::
@@ -2405,7 +2538,7 @@ are reloadable.
 Startup update checks and optional auto-download.
 
 **Reload: Restart** for every field below — the controller configures its update
-checker once at startup.
+checker once at startup. **Survives leader change: No.**
 
 .. note::
 
@@ -2448,19 +2581,22 @@ checker once at startup.
 
 Controls which nodes may register with the controller.
 
-**Reload: Live.**
+**Reload: Live.** Whether a change survives a leader change differs per field; see
+the column below.
 
 .. list-table::
    :header-rows: 1
-   :widths: 16 12 16 56
+   :widths: 16 12 16 12 56
 
    * - Field
      - Type
      - Default
+     - Survives leader change
      - Description
    * - ``mode``
      - string
      - ``"open"``
+     - No
      - Node admission mode. ``open`` requires no join token; ``token`` requires a
        registering ``spurd`` to present a valid admission token. Job completion
        reports are not node-authenticated: in either mode, any caller that
@@ -2474,6 +2610,7 @@ Controls which nodes may register with the controller.
    * - ``node_names``
      - string[]
      - unset
+     - Yes
      - Optional list of the nodes allowed in the cluster, expressed as node
        names or Slurm hostlist expressions. Applies in both admission modes.
        Unset (and no list saved) means no name filter: any node that passes
@@ -2599,6 +2736,8 @@ re-discovers the live device inventory and re-registers with the controller
 when the schedulable inventory changed, so ``scontrol show node`` GRES
 converges to hardware changes without an agent restart — see
 `Node inventory convergence`_ below.
+
+**Survives leader change: Yes.**
 
 .. list-table::
    :header-rows: 1
@@ -2786,6 +2925,8 @@ Job isolation layers.
    security control. The table below records the intended meaning of each field
    and how the corresponding behaviour is actually selected today.
 
+   **Survives leader change: No.**
+
 .. list-table::
    :header-rows: 1
    :widths: 18 12 14 56
@@ -2856,23 +2997,26 @@ statistics.
 
 .. list-table::
    :header-rows: 1
-   :widths: 20 8 10 14 48
+   :widths: 20 8 10 14 12 48
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``enabled``
      - bool
      - ``true``
      - Agent restart
+     - Yes
      - Master switch. When ``false``, no cgroup is created and no limit is
        applied.
    * - ``required``
      - bool
      - ``false``
      - Agent restart
+     - Yes
      - Refuse the work when a requested constraint cannot be applied, instead of
        warning and running it unconstrained. This gates a batch launch, the
        registration of an interactive allocation (``salloc``, standalone
@@ -2882,6 +3026,7 @@ statistics.
      - bool
      - ``true``
      - Agent restart
+     - Yes
      - Pin the job to its allocated cores via ``cpuset.cpus``. With
        ``cpu_quota`` off this is the only CPU bound, so a job whose allocation
        yields no cores runs CPU-unconstrained and ``spurd`` logs a warning.
@@ -2889,6 +3034,7 @@ statistics.
      - bool
      - ``false``
      - Agent restart
+     - Yes
      - Additionally cap CPU time with a CFS quota (``cpu.max``). Off because the
        cpuset already bounds whole-core allocations; enabling it adds a hard
        throttle on top.
@@ -2896,12 +3042,14 @@ statistics.
      - bool
      - ``true``
      - Agent restart
+     - Yes
      - Cap memory via ``memory.max`` and ``memory.high``. Costs some per-node job
        throughput — see the note below.
    * - ``allowed_ram_percent``
      - int
      - ``100``
      - Agent restart
+     - Yes
      - Hard ceiling (``memory.max``) as a percentage of the allocated memory.
        ``memory.high`` stays at 100% of the allocation, so the default makes the
        two equal and a value above 100 opens a soft-throttle band. Must be at
@@ -2911,6 +3059,7 @@ statistics.
      - bool
      - ``false``
      - Agent restart
+     - Yes
      - Bound swap via ``memory.swap.max``. Off by default, as in Slurm: while
        off, ``memory.max`` bounds resident memory only and a job that outgrows
        ``--mem`` swaps instead of being killed. Turning it on with
@@ -2919,6 +3068,7 @@ statistics.
      - int
      - ``0``
      - Agent restart
+     - Yes
      - Swap allowance as a percentage of the allocated memory. ``0`` means no
        swap. Not capped at 100 — a swap-rich node may grant more swap than RAM,
        and Slurm places no upper bound on ``AllowedSwapSpace`` either.
@@ -2926,12 +3076,14 @@ statistics.
      - int
      - ``30``
      - Agent restart
+     - Yes
      - Floor for the memory ceilings, in MiB. Guards against a tiny ``--mem``
        creating a cgroup so small the job dies during its own startup.
    * - ``cleanup_timeout_secs``
      - integer
      - ``60``
      - Agent restart (new jobs)
+     - Yes
      - Seconds to wait for job cgroup cleanup before requesting a node drain.
        ``0`` requests a drain immediately if cleanup is incomplete. Cleanup
        continues after the deadline; it does not authorize resource reuse.
@@ -2948,12 +3100,14 @@ statistics.
      - bool
      - ``true``
      - Agent restart
+     - Yes
      - On OOM, kill every process in the job (``memory.oom.group``) instead of
        letting the kernel pick one.
    * - ``constrain_devices``
      - bool
      - ``true``
      - Agent restart
+     - Yes
      - Restrict the job to the device nodes its allocation granted, using a
        cgroup-v2 BPF device filter. Default-deny: a job allocated no GPUs can open
        only the nodes listed under :ref:`device-filter-implicit-allow` below, and
@@ -2965,6 +3119,7 @@ statistics.
      - bool
      - ``true``
      - Agent restart
+     - Yes
      - On a node that hands out RDMA devices per job (AI NICs, or a
        ``[[devices.gres]]`` entry with files under ``/dev/infiniband/``), a job
        can open those RDMA devices only if they are allocated to it; other
@@ -2977,6 +3132,7 @@ statistics.
      - [string]
      - ``[]``
      - Agent restart
+     - Yes
      - Additional device node paths **every** job on this node may open, on top of
        its allocation and the implicit set below. The escape hatch for a site
        device the defaults miss, short of turning the filter off. A path that is
@@ -3179,32 +3335,37 @@ OpenMetrics HTTP export from ``spurctld``.
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 10 18 14 36
+   :widths: 22 10 18 14 12 36
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``enabled``
      - bool
      - ``true``
      - Restart
+     - No
      - Start the metrics HTTP server.
    * - ``listen_addr``
      - string
      - ``"[::]:6822"``
      - Restart
+     - No
      - Metrics HTTP listen address; the port is used when ``bind = "loopback"``.
    * - ``bind``
      - string
      - ``"loopback"``
      - Restart
+     - No
      - ``loopback`` binds ``127.0.0.1:<port>``; ``all`` uses ``listen_addr`` as-is.
    * - ``high_cardinality``
      - bool
      - ``false``
      - Live
+     - No
      - Serve the per-job/user/account metrics route. While ``false`` that route
        returns 404. High cardinality on a busy cluster; enable deliberately.
 
@@ -3213,17 +3374,19 @@ OpenMetrics HTTP export from ``spurctld``.
 
 .. list-table::
    :header-rows: 1
-   :widths: 16 10 14 14 46
+   :widths: 16 10 14 14 12 46
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``enabled``
      - bool
      - ``false``
      - Restart
+     - No
      - Start the Slurm-compatible REST server (default port 6820). Off by
        default. REST uses the same ``[auth]`` plugin and mode as gRPC: list and
        cancel require a Bearer credential when ``mode = required``, and submit
@@ -3235,6 +3398,7 @@ OpenMetrics HTTP export from ``spurctld``.
      - bool
      - ``false``
      - Restart
+     - No
      - Permit REST on a non-loopback ``controller.rest_addr`` when
        ``[auth] plugin = "spur"`` and ``mode = "required"``. Without this,
        ``spurctld`` refuses to start. Set it only behind a trusted gateway.
@@ -3266,52 +3430,63 @@ submitting host on each invocation.
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 24 32 22
+   :widths: 22 24 32 22 12
 
    * - Spur field
      - Slurm equivalent
      - Runs on
      - Reload
+     - Survives leader change
    * - ``prolog``
      - ``Prolog``
      - compute node, before job launch — once per job on each allocated node, for every submission method (``sbatch``, ``salloc``, and standalone ``srun``)
      - Agent restart
+     - Yes
    * - ``epilog``
      - ``Epilog``
      - compute node, at job termination — and when a launch fails after the ``prolog`` ran but before the job's supervisor started, before the failure is reported
      - Agent restart
+     - Yes
    * - ``prolog_slurmctld``
      - ``PrologSlurmctld``
      - controller, at allocation
      - Live
+     - No
    * - ``epilog_slurmctld``
      - ``EpilogSlurmctld``
      - controller, at termination
      - Live
+     - No
    * - ``task_prolog``
      - ``TaskProlog``
      - compute node, before each step — as the job user in the step cgroup; supports ``export``/``unset``/``print``
      - Agent restart
+     - Yes
    * - ``task_epilog``
      - ``TaskEpilog``
      - compute node, after each step — as the job user in the step cgroup
      - Agent restart
+     - Yes
    * - ``srun_prolog``
      - ``SrunProlog``
      - srun node, before step dispatch
      - Client
+     - Yes
    * - ``srun_epilog``
      - ``SrunEpilog``
      - srun node, after step completion
      - Client
+     - Yes
    * - ``job_submit``
      - ``JobSubmitPlugin``
      - controller, at submit
      - Live
+     - No
    * - ``job_submit_lua``
      - ``job_submit.lua``
      - controller, at submit
      - Live
+     - No
 
 .. note::
 
@@ -3356,19 +3531,21 @@ Epilog timeout
 
 .. list-table::
    :header-rows: 1
-   :widths: 20 16 10 10 14 30
+   :widths: 20 16 10 10 14 12 30
 
    * - Field
      - Slurm equivalent
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``epilog_timeout_secs``
      - ``PrologEpilogTimeout``
      - integer
      - ``120``
      - Agent restart (new jobs)
+     - Yes
      - Seconds the compute-node ``epilog`` may run, from 1 to 86400. At the
        limit its whole process group gets ``SIGTERM``, and whatever remains of
        the group 5 seconds later gets ``SIGKILL``. A timed-out epilog counts
@@ -3446,7 +3623,7 @@ cancel, the node is drained with the second reason.
 
 Job-event notification transports.
 
-**Reload: Live** for every field below.
+**Reload: Live** for every field below. **Survives leader change: No.**
 
 .. list-table::
    :header-rows: 1
@@ -3476,17 +3653,19 @@ Idle-node suspend and resume.
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 10 14 14 36
+   :widths: 26 10 14 14 12 36
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``suspend_timeout_secs``
      - integer
      - none
      - Restart
+     - No
      - Idle seconds before a node is suspended. Unset disables power management
        entirely. Read once when the power-management loop starts, so
        ``reconfigure`` can neither enable, disable, nor retime it.
@@ -3494,12 +3673,14 @@ Idle-node suspend and resume.
      - string
      - none
      - Live
+     - No
      - Suspend command; ``{node}`` is replaced with the node name, e.g.
        ``"systemctl suspend"``.
    * - ``resume_command``
      - string
      - none
      - Live
+     - No
      - Resume command; ``{node}`` is replaced, e.g. ``"ipmitool chassis power on"``.
 
 .. note::
@@ -3526,6 +3707,8 @@ lets Spur **own** and provision a k0s cluster.
    ``POD_NAMESPACE`` environment variable, and its credentials from the ambient
    kubeconfig or in-cluster service account. Configure the operator through its
    deployment manifest, not here.
+
+   **Survives leader change: No.**
 
 .. list-table::
    :header-rows: 1
@@ -3564,17 +3747,19 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 10 20 16 28
+   :widths: 26 10 20 16 12 28
 
    * - Field
      - Type
      - Default
      - Reload
+     - Survives leader change
      - Description
    * - ``enabled``
      - bool
      - ``false``
      - Restart
+     - No
      - Enable the Spur-managed k0s cluster. Requires restarting the controller
        **and** every agent. A controller started with it off refuses
        ``spur k8s up`` and ``add-nodes``, and ``down`` while any node holds a
@@ -3584,23 +3769,27 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - string
      - ``"k0s"``
      - Not implemented
+     - No
      - Intended to select a Kubernetes distribution. Validated as ``"k0s"`` on
        load but otherwise unused; k0s is always the distribution.
    * - ``pod_cidr``
      - string
      - ``"10.42.0.0/16"``
      - Restart
+     - No
      - Pod network CIDR passed to k0s for either CNI. Prefix must be ``<= /24``
        (per-node /24 carving).
    * - ``service_cidr``
      - string
      - ``"10.43.0.0/16"``
      - Restart
+     - No
      - Service network CIDR passed to k0s for either CNI.
    * - ``cni``
      - string
      - ``"kuberouter"``
      - Restart
+     - No
      - CNI mode: ``"kuberouter"`` (k0s default interface selection) or ``"calico"``
        (``bird`` native routing over the mesh when WireGuard is enabled, otherwise
        ``vxlan``; pins kubelet ``--node-ip`` to the advertised address).
@@ -3608,21 +3797,25 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - integer
      - ``1450``
      - Restart
+     - No
      - Calico MTU, leaving headroom for WireGuard overhead. Ignored by ``kuberouter``.
    * - ``control_plane_node``
      - string
      - none
      - Restart
+     - No
      - Hostname running the k0s control plane; empty picks one from inventory.
    * - ``control_plane_replicas``
      - integer
      - ``1``
      - Restart
+     - No
      - Number of control-plane members to provision.
    * - ``k8s_provisioning_timeout_secs``
      - integer
      - ``600``
      - Restart
+     - No
      - How long a node may stay in provisioning before it is marked Degraded.
        For a cluster job, also how long the job waits for every node to join
        before it ends ``FAILED``. Capped at ``21480`` (6 hours minus the agent
@@ -3632,6 +3825,7 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - bool
      - ``true``
      - Live
+     - No
      - Stop a spurd-installed k0s worker left running on a node outside a scoped
        cluster with no role. ``false`` keeps drift report-only. See
        :ref:`k0s-membership-drift`.
@@ -3647,6 +3841,7 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - bool
      - ``false``
      - Live
+     - No
      - Allow the controller to hand out a cluster-admin kubeconfig. Without
        verified identities it also lets the owner of a cluster job fetch that
        job's kubeconfig. Reloadable, so it can be turned off without a restart.
@@ -3654,22 +3849,26 @@ own startup. Only ``allow_admin_kubeconfig`` is reloadable.
      - string
      - pinned
      - Agent restart
+     - Yes
      - k0s release the agent installs.
    * - ``k0s_binary``
      - string
      - built-in path
      - Agent restart
+     - Yes
      - Path to the ``k0s`` binary on the node.
    * - ``storage_provisioner``
      - string
      - ``"local-path"``
      - Agent restart
+     - Yes
      - ``"local-path"`` ships a default node-local StorageClass; ``"none"`` disables
        it. Other values are rejected.
    * - ``local_path_dir``
      - string
      - ``/var/lib/local-path-provisioner``
      - Agent restart
+     - Yes
      - On-node directory for local-path PVs. Must be absolute and free of quotes,
        backslashes, whitespace, and control characters.
 
@@ -3680,13 +3879,14 @@ and for running a cluster as a job.
 ----------------------------------------------------
 
 ``[federation]``
-   **Reload: Live.** Peer clusters for cross-cluster job routing. Each
+   **Reload: Live.** **Survives leader change: No.** Peer clusters for cross-cluster job routing. Each
    ``[[federation.clusters]]`` entry has ``name`` (string) and ``address``
    (string, e.g. ``"http://peer-ctrl:6817"``). Defaults to no peers.
 
 ``[topology]``
    **Reload: Live** on the controller; agents read the ``external.block_file``
-   path at startup and re-read the file's contents during inventory refresh. Optional block/tree configuration for locality-aware scheduling.
+   path at startup and re-read the file's contents during inventory refresh.
+   **Survives leader change: No.** Optional block/tree configuration for locality-aware scheduling.
    ``plugin`` (string, default ``"none"``) selects the model: ``"tree"`` for a
    switch hierarchy, ``"block"`` for flat groups, or ``"none"`` to disable.
    In tree mode, each ``[[topology.switches]]`` entry has ``name`` (string),
@@ -3709,7 +3909,7 @@ and for running a cluster as a job.
    :doc:`topology`.
 
 ``[burst_buffer]``
-   **Reload: Live.** Burst-buffer capacity. ``total_gb`` (integer, default ``0``)
+   **Reload: Live.** **Survives leader change: No.** Burst-buffer capacity. ``total_gb`` (integer, default ``0``)
    sets total capacity
    in GiB; jobs reserve via ``--bb capacity=NNN``. ``0`` disables burst buffers, and
    requesting jobs stay pending with ``BurstBufferResources``.
