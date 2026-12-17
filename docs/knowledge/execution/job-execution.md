@@ -28,10 +28,17 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
   decides from the sources the controller can re-read for the owner. An owner none of
   them permits has the job held with the reason and cancelled by the system; a source
   that cannot be read yet (accounting cache cold, group lookup failed) backs the job
-  off and never cancels it. A node without `CAP_K8S_JOB_CLUSTER` (too old, or `spurd` not
-  running as root) defers the job the same way (`defer_job_without_spending_requeues`): the
-  job stays pending with the reason naming the nodes and never spends `max_batch_requeue`,
-  so it starts by itself once the agents are fixed.
+  off and never cancels it. `start_assignments` looks the owners' groups up once per
+  pass, all at once, before the first assignment (`resolve_owner_groups`), so a slow
+  group source costs one `OWNER_GROUP_LOOKUP_TIMEOUT` per pass. Owners whose grant
+  stands without evidence (`grant_stands_without_evidence`) are not looked up. An owner
+  with no answer, or an answer older than `OWNER_GROUPS_MAX_AGE`, counts as unreadable
+  and the job waits. Leadership is re-confirmed after any lookup that was waited on, and
+  a pass that lost it starts nothing. A node without `CAP_K8S_JOB_CLUSTER` (too old, or
+  `spurd` not running as root) defers the job the same way
+  (`defer_job_without_spending_requeues`): the job stays pending with the reason naming
+  the nodes and never spends `max_batch_requeue`, so it starts by itself once the agents
+  are fixed.
 
 ## 2. Agent-side launch
 
