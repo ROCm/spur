@@ -381,7 +381,8 @@ Topology Locality and Block Containment
 
 When the administrator enables block topology, automatically discovered vPods
 or administrator-declared node groups supply the existing topology model.
-``--topology block`` and ``--topology tree`` use the configured model to prefer
+``--topology block`` and ``--topology tree`` use the topology of the partition
+the job runs in (see :doc:`/admin-guide/topology`) to prefer
 nearby nodes among candidates available by the earliest sufficient start time.
 Locality does not delay a job to wait for nearby nodes when enough candidates
 are already available. These options permit allocations across blocks when

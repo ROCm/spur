@@ -150,11 +150,25 @@ or at runtime:
    $ scontrol show partition gpu | grep Topology
       Topology=rack
 
+The partition's topology only affects jobs that ask for locality with
+``--topology tree`` or ``--topology block``; other jobs in the partition are
+placed as before. For those jobs, ``tree`` or ``block`` only turns locality on;
+the partition's topology decides the model.
+
 A partition can only name a topology that the running configuration defines.
 ``scontrol create`` and ``scontrol update`` reject an unknown name, and
-``scontrol reconfigure`` is refused while a partition it keeps still names a
-topology the new file drops. A job submitted to several partitions is placed
-with the topology of whichever partition it runs in.
+``scontrol reconfigure`` is refused while a partition it keeps, including one
+it cannot remove because jobs still run there, names a topology the new file
+drops. A job submitted to several partitions is placed with the topology of
+whichever partition it runs in.
+
+The partition's topology name is stored in the Raft log, but the topology file
+is not: like the rest of ``spur.conf``, ``reconfigure`` loads it only on the
+leader. A controller that does not define a partition's topology, such as a
+follower that has not restarted since the file changed, does not place that
+partition's jobs elsewhere. They wait, with a pending reason naming the
+partition and the topology, and the controller logs a warning. Deploy the same
+file to every controller and restart followers before relying on failover.
 
 Legacy topology configuration
 -----------------------------
