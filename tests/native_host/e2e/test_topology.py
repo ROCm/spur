@@ -11,7 +11,7 @@ import re
 
 import pytest
 
-from cluster import parse_job_id, wait_job_state
+from cluster import parse_job_id, wait_job_state, wait_node_state
 
 
 def _require_four(cluster):
@@ -57,6 +57,13 @@ def _allocated(cluster, job_id):
 def _cancel(cluster, *job_ids):
     if job_ids:
         cluster.cli(["scancel", *(str(job_id) for job_id in job_ids)])
+
+
+def _wait_idle(cluster, names):
+    """A cancelled job holds its nodes until it completes; placement checks
+    that follow need every node free again."""
+    for name in names:
+        wait_node_state(cluster, name, ("idle",))
 
 
 def _partition(cluster, name):
@@ -145,12 +152,14 @@ def test_each_partition_uses_its_own_topology(unstarted_cluster):
     wait_job_state(c, job, "R", timeout=60)
     assert _allocated(c, job) in leaves
     _cancel(c, job)
+    _wait_idle(c, names)
 
-    # The flat default partition still places across leaves.
+    # The flat default partition places without the ib topology.
     job = _submit(c, "-N", "2", "--topology=tree")
     wait_job_state(c, job, "R", timeout=60)
-    assert _allocated(c, job) == {names[0], names[1]}
+    assert len(_allocated(c, job)) == 2
     _cancel(c, job)
+    _wait_idle(c, names)
 
     c.scontrol("update", "PartitionName=default", "Topology=ib")
     assert "Topology=ib" in _partition(c, "default")

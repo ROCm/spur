@@ -164,10 +164,11 @@ whichever partition it runs in.
 
 The partition's topology name is stored in the Raft log, but the topology file
 is not: like the rest of ``spur.conf``, ``reconfigure`` loads it only on the
-leader. A controller that does not define a partition's topology, such as a
-follower that has not restarted since the file changed, does not place that
-partition's jobs elsewhere. They wait, with a pending reason naming the
-partition and the topology, and the controller logs a warning. Deploy the same
+leader. A leader that does not define a partition's topology, such as a
+follower that took over without restarting since the file changed, does not
+place that partition's locality jobs with another topology. They wait, with a
+pending reason naming the partition and the topology, and the leader logs a
+warning; other jobs in the partition are placed as before. Deploy the same
 file to every controller and restart followers before relying on failover.
 
 Legacy topology configuration

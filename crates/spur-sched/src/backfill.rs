@@ -1543,9 +1543,21 @@ impl BackfillScheduler {
         if let Some((plan, partition)) = best {
             return Ok((plan, Some(partition.name.clone())));
         }
+        // A partition whose topology is unknown explains less than another
+        // candidate's own reason, so it is reported only when nothing else is.
         let reported = errors
             .iter()
-            .find(|(kind, _)| *kind != UnplacedKind::PartitionCapNeverFits)
+            .find(|(kind, _)| {
+                !matches!(
+                    kind,
+                    UnplacedKind::PartitionCapNeverFits | UnplacedKind::TopologyUnknown
+                )
+            })
+            .or_else(|| {
+                errors
+                    .iter()
+                    .find(|(kind, _)| *kind != UnplacedKind::PartitionCapNeverFits)
+            })
             .or(errors.first())
             .copied();
         Err(reported.unwrap_or((UnplacedKind::NoSuitableNodes, 0)))
@@ -1659,7 +1671,7 @@ impl BackfillScheduler {
         now: chrono::DateTime<Utc>,
         scope: Option<PartitionScope<'_>>,
     ) -> PlanResult {
-        if let Some(scope) = scope {
+        if let Some(scope) = scope.filter(|_| cluster.topology_shapes(job)) {
             if let PartitionTopology::Unknown(_) = cluster.topology_for(Some(&scope.partition.name))
             {
                 return Err((UnplacedKind::TopologyUnknown, 0));
@@ -4122,6 +4134,7 @@ mod tests {
             partition("ib", Some("fabric"), true),
             partition("plain", None, false),
             partition("stale", Some("gone"), false),
+            partition("empty", None, false),
         ];
         let tree = TopologyTree::from_switches(&[
             SwitchConfig {
@@ -4187,12 +4200,20 @@ mod tests {
         assert_eq!(placed("ib", None).0, ["node001", "node002"]);
         assert_eq!(placed("ib,plain", None).0, ["node001", "node002"]);
 
+        // An unknown topology holds back only jobs it would shape.
+        assert_eq!(placed("stale", None).0, ["node001", "node002"]);
         let mut sched = BackfillScheduler::new(1);
         assert!(sched
-            .schedule(&[job(Some("stale"), None)], &cluster)
+            .schedule(&[job(Some("stale"), tree)], &cluster)
             .is_empty());
         assert_eq!(sched.topology_unknown_jobs(), [1]);
         assert_eq!(placed("stale,plain", tree).1, Some("plain".into()));
+        // Another candidate's own reason wins over the unknown topology.
+        let mut sched = BackfillScheduler::new(1);
+        assert!(sched
+            .schedule(&[job(Some("stale,empty"), tree)], &cluster)
+            .is_empty());
+        assert!(sched.topology_unknown_jobs().is_empty());
 
         // A job without a partition resolves through the default partition,
         // and two partitions sharing a topology count it once.

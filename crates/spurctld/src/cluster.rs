@@ -1453,25 +1453,41 @@ impl ClusterManager {
         self.config.read().clone()
     }
 
-    /// Warn once per partition naming a topology this controller has not
-    /// loaded; such a partition's jobs wait. Runs on every replica, since a
-    /// follower's config can lag the leader's until it restarts.
-    pub fn warn_unknown_partition_topologies(&self) {
+    /// Partition -> topology for each partition naming a topology this
+    /// controller has not loaded. Returns owned names and holds no guard:
+    /// Raft apply takes `jobs` before `partitions`, so callers that go on to
+    /// take `jobs` must not still hold `partitions`.
+    fn unknown_partition_topologies(&self) -> HashMap<String, String> {
         let config = self.config();
         let partitions = self.partitions.read();
-        let unknown: HashSet<(String, String)> = config
+        config
             .unknown_partition_topologies(&partitions)
             .into_iter()
             .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect()
+    }
+
+    /// Warn once per partition naming a topology this controller has not
+    /// loaded, until it resolves again. Called from the leader's scheduling
+    /// pass, the only place such a partition's jobs are held back, with the
+    /// config and partitions that pass schedules against.
+    pub fn warn_unknown_partition_topologies(
+        &self,
+        config: &SlurmConfig,
+        partitions: &[Partition],
+    ) {
+        let unknown: HashSet<(String, String)> = config
+            .unknown_partition_topologies(partitions)
+            .into_iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
             .collect();
-        drop(partitions);
         let mut warned = self.unknown_topology_warned.lock();
         for (partition, topology) in unknown.difference(&warned) {
             warn!(
                 partition,
                 topology,
-                "partition names a topology this controller has not loaded; its jobs wait until \
-                 [topology] file defines it"
+                "partition names a topology this controller has not loaded; its jobs that ask \
+                 for locality wait until [topology] file defines it"
             );
         }
         *warned = unknown;
@@ -7570,7 +7586,7 @@ impl ClusterManager {
         partition
             .validate_resource_limits()
             .map_err(PartitionError::invalid)?;
-        let _topology_checked = self.check_partition_topology(partition.topology.as_deref())?;
+        self.check_partition_topology(partition.topology.as_deref())?;
         if self
             .partitions
             .read()
@@ -7628,8 +7644,7 @@ impl ClusterManager {
                 name
             )));
         }
-        let _topology_checked =
-            self.check_partition_topology(topology.as_ref().and_then(Option::as_deref))?;
+        self.check_partition_topology(topology.as_ref().and_then(Option::as_deref))?;
         limits.validate().map_err(PartitionError::invalid)?;
         let resource_limits = (limits != PartitionLimitsUpdate::default()).then_some(limits);
 
@@ -7761,20 +7776,16 @@ impl ClusterManager {
     }
 
     /// A partition may only select a topology the running configuration defines.
-    /// The returned guard holds off a reconfigure until the caller has
-    /// proposed, so it cannot swap in a file without that topology between the
-    /// check and the write.
-    fn check_partition_topology(
-        &self,
-        topology: Option<&str>,
-    ) -> Result<Option<parking_lot::MutexGuard<'_, ()>>, PartitionError> {
+    /// A reconfigure that drops it concurrently is not locked out: it would
+    /// park the async caller's runtime worker for the whole reload. That race
+    /// leaves the partition naming an unknown topology, which fails closed.
+    fn check_partition_topology(&self, topology: Option<&str>) -> Result<(), PartitionError> {
         let Some(topology) = topology else {
-            return Ok(None);
+            return Ok(());
         };
-        let guard = self.reconfigure_lock.lock();
         let names = self.config().topology_names();
         if names.iter().any(|name| name == topology) {
-            return Ok(Some(guard));
+            return Ok(());
         }
         Err(PartitionError::invalid(format!(
             "unknown topology '{topology}'; defined: {}",
@@ -8707,12 +8718,10 @@ impl ClusterManager {
 
     /// Name the partitions whose unknown topology keeps these jobs waiting.
     pub fn annotate_topology_unknown_pending(&self, ids: &[JobId]) {
-        let config = self.config();
-        let partitions = self.partitions.read();
-        let unknown: HashMap<&str, &str> = config
-            .unknown_partition_topologies(&partitions)
-            .into_iter()
-            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let unknown = self.unknown_partition_topologies();
         let mut jobs = self.jobs.write();
         for id in ids {
             let Some(job) = jobs.get_mut(id) else {
@@ -8720,6 +8729,7 @@ impl ClusterManager {
             };
             if job.state != JobState::Pending
                 || job.pending_reason.is_scheduling_hold()
+                || job.pending_reason == PendingReason::DeadLine
                 || job.reason_explains_begin_hold(Utc::now())
             {
                 continue;
@@ -11537,7 +11547,6 @@ impl ClusterManager {
                 // table (nodes/selector match), so a create can immediately
                 // change which partitions already-registered nodes belong to.
                 self.reconcile_partitions(&mut nodes);
-                self.warn_unknown_partition_topologies();
             }
             WalOperation::PartitionUpdate {
                 name,
@@ -11650,7 +11659,6 @@ impl ClusterManager {
                 }
                 // Node/selector may have changed which nodes this partition covers.
                 self.reconcile_partitions(&mut nodes);
-                self.warn_unknown_partition_topologies();
             }
             WalOperation::PartitionDelete { name } => {
                 // Re-checked here because a ReservationCreate can commit between
@@ -12432,9 +12440,6 @@ impl StateMachineApply for ClusterManager {
             nodes = nodes.len(),
             "restored cluster state from Raft snapshot"
         );
-        drop(nodes);
-        drop(jobs);
-        self.warn_unknown_partition_topologies();
         Ok(())
     }
 }
@@ -16476,7 +16481,7 @@ switches = "leaf0"
     async fn a_partition_naming_an_unloaded_topology_says_why_its_jobs_wait() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
-        // As a follower replays a selection its own config cannot resolve.
+        // A replayed selection this controller's own config cannot resolve.
         cm.apply_operation(&WalOperation::PartitionCreate {
             partition: Partition {
                 name: "racked".into(),
@@ -16492,8 +16497,10 @@ switches = "leaf0"
             [("racked", "racks")]
         );
 
+        cm.annotate_topology_unknown_pending(&[]);
         let mut spec = basic_spec("waits");
         spec.partition = Some("racked".into());
+        spec.topology = Some("tree".into());
         let job_id = submit_and_wait(&cm, spec);
         cm.annotate_topology_unknown_pending(&[job_id]);
         let job = cm.get_job(job_id).unwrap();
@@ -16504,6 +16511,18 @@ switches = "leaf0"
                 "TopologyUnknown: partition racked names topology racks, which this controller \
                  has not loaded"
             )
+        );
+
+        // A missed deadline is the more useful reason and is kept.
+        cm.jobs
+            .write()
+            .get_mut(&job_id)
+            .unwrap()
+            .set_pending_reason(PendingReason::DeadLine);
+        cm.annotate_topology_unknown_pending(&[job_id]);
+        assert_eq!(
+            cm.get_job(job_id).unwrap().pending_reason,
+            PendingReason::DeadLine
         );
     }
 

@@ -966,10 +966,11 @@ impl PassView {
             .as_ref()
             .map(|config| config.build_set(&cluster.get_nodes(), &view))
             .unwrap_or_default();
-        cluster.warn_unknown_partition_topologies();
+        let partitions = cluster.get_partitions();
+        cluster.warn_unknown_partition_topologies(&config, &partitions);
         Self {
             nodes,
-            partitions: cluster.get_partitions(),
+            partitions,
             reservations,
             handoffs,
             busy_until: running_jobs_busy_until(cluster),

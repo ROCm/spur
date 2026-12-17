@@ -106,18 +106,26 @@ impl<'a> ClusterState<'a> {
         localities
     }
 
+    /// Whether `job` is placed by the topology of the partitions it may run
+    /// in. Only jobs that ask for locality are.
+    pub fn topology_shapes(&self, job: &Job) -> bool {
+        wants_locality(job.spec.topology.as_deref())
+    }
+
     /// Whether topology makes `job`'s placement differ between its candidate
-    /// partitions, so each must be planned on its own. A topology only shapes
-    /// jobs that ask for locality; an unknown one keeps its partition out.
+    /// partitions, so each must be planned on its own: a partition selects a
+    /// topology other than the cluster default, or one this controller has
+    /// not loaded, and that topology shapes the job.
     pub fn topology_splits_partitions(&self, job: &Job, candidates: &[&Partition]) -> bool {
+        if !self.topology_shapes(job) {
+            return false;
+        }
         let default = self.topologies.cluster_default();
         candidates
             .iter()
             .any(|p| match self.topology_for(Some(&p.name)) {
                 PartitionTopology::Unknown(_) => true,
-                PartitionTopology::Known(named) => {
-                    !std::ptr::eq(named, default) && wants_locality(job.spec.topology.as_deref())
-                }
+                PartitionTopology::Known(named) => !std::ptr::eq(named, default),
             })
     }
 

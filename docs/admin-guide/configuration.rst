@@ -113,9 +113,9 @@ file, so followers keep the config they loaded at startup until they restart (in
 Kubernetes they re-read the same Secret). ``[[partitions]]`` and the optional
 ``admission.node_names`` list are exceptions: once saved, their changes replicate
 through the write-ahead log. A partition's ``topology`` name replicates with it,
-but ``[topology] file`` does not, so a follower that lacks the named topology
-keeps that partition's jobs pending until it restarts with the same file (see
-:doc:`topology`). A follower still re-derives node features, weight, and
+but ``[topology] file`` does not, so a follower that becomes leader without the
+named topology keeps that partition's locality jobs pending until it restarts
+with the same file (see :doc:`topology`). A follower still re-derives node features, weight, and
 resource caps (``cpus`` / ``memory_mb`` / ``reserved_memory_mb``) from its own
 pre-reconfigure ``[[nodes]]`` blocks.
 Allocation-derived node states also reflect each controller's resource caps. In
