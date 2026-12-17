@@ -43,6 +43,18 @@ RDMA device. These names match the AMD network device plugin for Kubernetes:
      - ``vnic:pollara400``
      - SR-IOV virtual function.
 
+A physical function with virtual functions enabled (``sriov_numvfs`` above 0
+in sysfs) is not scheduled; its virtual functions are. One card is therefore
+never handed out as both ``nic`` and ``vnic``, so one job cannot hold a card
+while another holds a slice of it. This is the same rule as the AMD network
+device plugin, and it applies whatever driver the virtual functions use: a host
+that passes them to virtual machines does not schedule the physical function
+either. ``spurd`` logs the change at ``info``. It is read on every inventory
+refresh, so enabling virtual functions while ``spurd`` runs takes effect on the
+next one, and a job that already holds the physical function keeps it until it
+ends. To schedule the physical function anyway, list it in an on-disk CDI spec
+of kind ``amd.com/nic``.
+
 Every RDMA-enabled ``ionic`` function is claimed this way, whether it sits on a
 Pollara card or on another Pensando card such as a storage NIC, and is typed
 ``pollara400``. ``spurd`` logs the NICs it claims at ``info`` when the set

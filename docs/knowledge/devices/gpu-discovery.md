@@ -38,6 +38,10 @@ This page covers the cross-crate contracts behind it.
   `amd.com/nic` (physical functions) and `amd.com/vnic` (virtual functions)
   beside the GPU spec, plus a `NicScan` of every function's outcome. A function
   is claimed only if its `uverbs` node exists on the host, not just in sysfs.
+  A physical function with `sriov_numvfs > 0` is skipped (`Skipped::SriovPf`),
+  the device plugin's rule, so a card is offered as its PF or its VFs, never
+  both. A job holding the PF when that changes keeps it reported until it ends
+  (`ReportLost` at runtime, the startup baseline on restart).
   Each NIC carries the `spur.amd.com/topology` annotation (PCI address, NUMA
   node, `pci_root`) like a GPU, so `Device.topology` is set for discovered NICs;
   NICs from an on-disk spec without that annotation have none.
