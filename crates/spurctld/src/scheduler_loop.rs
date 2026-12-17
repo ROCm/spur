@@ -967,9 +967,11 @@ impl PassView {
             .as_ref()
             .map(|config| config.build_set(&cluster.get_nodes(), &view))
             .unwrap_or_default();
+        let partitions = cluster.get_partitions();
+        cluster.warn_unknown_partition_topologies(&config, &partitions);
         Self {
             nodes,
-            partitions: cluster.get_partitions(),
+            partitions,
             reservations,
             handoffs,
             busy_until: running_jobs_busy_until(cluster),
@@ -1065,6 +1067,7 @@ pub(crate) fn report_unscheduled(
     cluster.update_pending_reasons(&unplaced, state);
     cluster.annotate_partition_cap_pending(&unplaced, scheduler.partition_cap_blocks());
     cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
+    cluster.annotate_topology_unknown_pending(&scheduler.topology_unknown_jobs());
 }
 
 /// A pass's `assignments` for `pending`, whose `borrowers` are its idle-fill candidates.
@@ -8941,6 +8944,7 @@ pub(crate) mod tests {
                     def_mem_per_cpu: None,
                     def_mem_per_gpu: None,
                     def_cpu_per_gpu: None,
+                    topology: None,
                 }],
                 nodes: Vec::new(),
                 network: Default::default(),
@@ -11467,7 +11471,7 @@ pub(crate) mod tests {
             };
             cm.update_partition(
                 "p", None, None, None, None, None, None, None, false, None, None, None, None, None,
-                None, None, None, None, None, raise, None,
+                None, None, None, None, None, raise, None, None,
             )
             .unwrap();
             assert!(process_assignment(cm.clone(), planned, false).await);

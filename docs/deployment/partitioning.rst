@@ -123,6 +123,15 @@ neither ``-c`` nor ``--cpus-per-gpu``. Set or change it at runtime with
    scontrol update PartitionName=gpu DefCpuPerGPU=4
    scontrol update PartitionName=gpu DefCpuPerGPU=0   # clears it
 
+A partition can select a named topology from ``[topology] file`` for jobs that
+ask for locality (see :doc:`/admin-guide/topology`); an empty value returns it
+to the cluster default:
+
+.. code-block:: bash
+
+   scontrol update PartitionName=gpu Topology=rack
+   scontrol update PartitionName=gpu Topology=        # back to the default
+
 Runtime changes are written to the controller's Raft log, so they replicate to
 follower controllers and survive a restart. A partition deleted at runtime stays
 deleted after a restart even if ``spur.conf`` still defines it. A restart does
@@ -134,8 +143,8 @@ of the file. Use ``scontrol reconfigure`` to apply file edits.
 
 ``spur.conf`` is not rewritten. The next ``scontrol reconfigure`` makes the file
 authoritative again: it overwrites runtime edits to partitions the file defines
-(except a runtime ``PreemptExemptTime`` or ``GraceTime`` the file leaves
-unset), recreates file
+(except a runtime ``PreemptExemptTime``, ``GraceTime``, ``QOS`` or
+``Topology`` the file leaves unset), recreates file
 partitions deleted at runtime, and deletes runtime-created partitions the file
 does not define unless they still have active jobs. Reservations bound to a
 partition it deletes are deleted with it, unless one is used by a running job,

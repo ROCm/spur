@@ -78,6 +78,8 @@ Accounting migrations, bring-up, and outage semantics are in `docs/knowledge/acc
 - `CompleteJobStep` from a client is cancel-or-PTY only: `cancelled: false` for a non-PTY step is `InvalidArgument`, so a client never overwrites a running step's result.
 - Stepd recovery: `claim_stepd_recovery_fence()` serializes concurrent reporters so two past-grace reports cannot both fence (requeue) the same run.
 - Multi-node PMIx `ReleasePmix` rollback is best-effort with its own short timeout (`RELEASE_RPC_TIMEOUT`), independent of the prepare/launch deadlines.
+- Lock order: Raft apply (`apply_job_operation`) takes `jobs`, then `nodes`, then `partitions`. Code that reads `partitions` and then takes `jobs` must copy what it needs and drop the guard first (`ClusterManager::unknown_partition_topologies`), or it deadlocks against apply.
+- `reconfigure_lock` is held for a whole reload, across one Raft propose per partition, on the blocking pool. Async RPC handlers must not wait on it (a waiter parks a runtime worker the reload's proposes need); `create_partition`/`update_partition` check topology names without it and rely on unknown names failing closed.
 
 ## Testing
 

@@ -11,7 +11,7 @@ use spur_core::partition_limits::MemoryAdjustment;
 use spur_core::reservation::Reservation;
 use spur_core::resource::ResourceAllocations;
 use spur_core::script_placement::ScriptPlacement;
-use spur_core::topology::{TopologySet, TopologyTree};
+use spur_core::topology::{wants_locality, NamedTopology, TopologySet, TopologyTree};
 
 use crate::partition_cap::PartitionNodeUsage;
 
@@ -30,13 +30,23 @@ pub struct Assignment {
     pub memory_adjustment: Option<MemoryAdjustment>,
 }
 
+/// The topology placement uses in a partition.
+#[derive(Debug, Clone, Copy)]
+pub enum PartitionTopology<'a> {
+    /// The partition's own topology, or the cluster default when it names none.
+    Known(&'a NamedTopology),
+    /// The partition names a topology this controller has not loaded. Its jobs
+    /// wait rather than being placed under another topology.
+    Unknown(&'a str),
+}
+
 /// Cluster state visible to the scheduler.
 pub struct ClusterState<'a> {
     pub nodes: &'a [Node],
     pub partitions: &'a [Partition],
     pub reservations: &'a [Reservation],
-    /// Named topologies, as in Slurm's topology.yaml; placement reads node
-    /// locality through [`ClusterState::locality_for`].
+    /// Named topologies, as in Slurm's topology.yaml; a partition selects one
+    /// through [`ClusterState::topology_for`].
     pub topologies: &'a TopologySet,
     pub fabric: Option<&'a FabricSchedulingContext>,
     /// Node name -> real time its last currently-running job is expected to
@@ -52,9 +62,71 @@ pub struct ClusterState<'a> {
 }
 
 impl<'a> ClusterState<'a> {
-    /// Node locality of the topology placement uses in `partition`; returns `None` when that topology is flat.
+    /// The topology placement uses in `partition`. `None` is a placement not
+    /// scoped to one partition and gets the cluster default.
+    pub fn topology_for(&self, partition: Option<&str>) -> PartitionTopology<'a> {
+        let selected = partition
+            .and_then(|name| self.partitions.iter().find(|p| p.name == name))
+            .and_then(|p| p.topology.as_deref());
+        match selected {
+            None => PartitionTopology::Known(self.topologies.cluster_default()),
+            Some(name) => self
+                .topologies
+                .get(name)
+                .map_or(PartitionTopology::Unknown(name), PartitionTopology::Known),
+        }
+    }
+
+    /// Node locality of the topology placement uses in `partition`; `None`
+    /// when that topology is flat or unknown.
     pub fn locality_for(&self, partition: Option<&str>) -> Option<&'a TopologyTree> {
-        self.topologies.for_partition(partition).topology.locality()
+        match self.topology_for(partition) {
+            PartitionTopology::Known(named) => named.topology.locality(),
+            PartitionTopology::Unknown(_) => None,
+        }
+    }
+
+    /// Distinct node localities `job` may be placed under: one per candidate
+    /// partition, or the cluster default when no partition matches.
+    pub fn localities_for_job(&self, job: &Job) -> Vec<&'a TopologyTree> {
+        let candidates = crate::partition_cap::candidate_partitions(job, self.partitions);
+        let names: Vec<Option<&str>> = if candidates.is_empty() {
+            vec![None]
+        } else {
+            candidates.iter().map(|p| Some(p.name.as_str())).collect()
+        };
+        let mut localities: Vec<&'a TopologyTree> = Vec::new();
+        for name in names {
+            if let Some(tree) = self.locality_for(name) {
+                if !localities.iter().any(|seen| std::ptr::eq(*seen, tree)) {
+                    localities.push(tree);
+                }
+            }
+        }
+        localities
+    }
+
+    /// Whether `job` is placed by the topology of the partitions it may run
+    /// in. Only jobs that ask for locality are.
+    pub fn topology_shapes(&self, job: &Job) -> bool {
+        wants_locality(job.spec.topology.as_deref())
+    }
+
+    /// Whether topology makes `job`'s placement differ between its candidate
+    /// partitions, so each must be planned on its own: a partition selects a
+    /// topology other than the cluster default, or one this controller has
+    /// not loaded, and that topology shapes the job.
+    pub fn topology_splits_partitions(&self, job: &Job, candidates: &[&Partition]) -> bool {
+        if !self.topology_shapes(job) {
+            return false;
+        }
+        let default = self.topologies.cluster_default();
+        candidates
+            .iter()
+            .any(|p| match self.topology_for(Some(&p.name)) {
+                PartitionTopology::Unknown(_) => true,
+                PartitionTopology::Known(named) => !std::ptr::eq(named, default),
+            })
     }
 
     /// Whether `job` may use `node`; reservation rules already shaped who owns its handoff.
@@ -170,6 +242,63 @@ mod tests {
             script_placement_default: ScriptPlacement::default(),
         };
         check(&state)
+    }
+
+    #[test]
+    fn partitions_resolve_to_their_topology_the_default_or_unknown() {
+        let tree = TopologyTree::from_switches(&[SwitchConfig {
+            name: "leaf".into(),
+            nodes: Some("n[0-1]".into()),
+            switches: None,
+        }]);
+        let topologies = TopologySet::new(vec![
+            spur_core::topology::NamedTopology {
+                name: "flat".into(),
+                cluster_default: true,
+                topology: Topology::Flat,
+                enforced: true,
+            },
+            spur_core::topology::NamedTopology {
+                name: "rack".into(),
+                cluster_default: false,
+                topology: Topology::Tree(tree),
+                enforced: true,
+            },
+        ])
+        .expect("valid set");
+        let partition = |name: &str, topology: Option<&str>| Partition {
+            name: name.into(),
+            topology: topology.map(str::to_string),
+            ..Default::default()
+        };
+        let partitions = [
+            partition("gpu", Some("rack")),
+            partition("cpu", None),
+            partition("old", Some("gone")),
+        ];
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &[],
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        let name = |partition: Option<&str>| match state.topology_for(partition) {
+            PartitionTopology::Known(named) => named.name.clone(),
+            PartitionTopology::Unknown(name) => format!("unknown:{name}"),
+        };
+        assert_eq!(name(Some("gpu")), "rack");
+        assert_eq!(name(Some("cpu")), "flat");
+        assert_eq!(name(Some("unlisted")), "flat");
+        assert_eq!(name(None), "flat");
+        assert_eq!(name(Some("old")), "unknown:gone");
+        assert!(state.locality_for(Some("gpu")).is_some());
+        assert!(state.locality_for(Some("old")).is_none());
     }
 
     #[test]

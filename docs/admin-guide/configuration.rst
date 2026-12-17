@@ -112,7 +112,10 @@ swaps only that controller's in-memory config; no Raft log entry carries the new
 file, so followers keep the config they loaded at startup until they restart (in
 Kubernetes they re-read the same Secret). ``[[partitions]]`` and the optional
 ``admission.node_names`` list are exceptions: once saved, their changes replicate
-through the write-ahead log. A follower still re-derives node features, weight, and
+through the write-ahead log. A partition's ``topology`` name replicates with it,
+but ``[topology] file`` does not, so a follower that becomes leader without the
+named topology keeps that partition's locality jobs pending until it restarts
+with the same file (see :doc:`topology`). A follower still re-derives node features, weight, and
 resource caps (``cpus`` / ``memory_mb`` / ``reserved_memory_mb``) from its own
 pre-reconfigure ``[[nodes]]`` blocks.
 Allocation-derived node states also reflect each controller's resource caps. In
@@ -1756,6 +1759,15 @@ two minutes, and ``2-0:0:90`` is two days and two minutes.
        with ``scontrol update PartitionName=<name> QOS=<qos>``; ``QOS=`` clears it.
        ``scontrol reconfigure`` leaves a runtime QOS in place when this key is
        absent; ``qos = ""`` clears it.
+   * - ``topology``
+     - string or null
+     - ``null`` (cluster default)
+     - Named topology placement uses in this partition (Slurm ``Topology=``).
+       Must name a topology from ``[topology] file``, or ``default`` without
+       one. See :doc:`topology`. Set at runtime with ``scontrol update
+       PartitionName=<name> Topology=<name>``; ``Topology=`` restores the cluster
+       default. ``scontrol reconfigure`` leaves a runtime value in place when
+       this key is absent; ``topology = ""`` clears it.
    * - ``priority_tier``
      - integer
      - ``0``

@@ -116,10 +116,12 @@ impl TopologySet {
         &self.entries[self.default]
     }
 
-    /// The topology placement uses in `partition`; `None` is a placement not
-    /// scoped to one partition. Every partition resolves to the cluster default.
-    pub fn for_partition(&self, _partition: Option<&str>) -> &NamedTopology {
-        self.cluster_default()
+    pub fn get(&self, name: &str) -> Option<&NamedTopology> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &NamedTopology> {
+        self.entries.iter()
     }
 }
 
@@ -279,11 +281,12 @@ mod tests {
     }
 
     #[test]
-    fn every_partition_gets_the_cluster_default() {
+    fn topologies_are_found_by_name() {
         let set = TopologySet::new(vec![named("a", false), named("b", true)]).expect("valid set");
-        for partition in [Some("gpu"), Some("cpu"), None] {
-            assert_eq!(set.for_partition(partition).name, "b", "{partition:?}");
-        }
+        assert_eq!(set.get("a").map(|t| t.name.as_str()), Some("a"));
+        assert!(set.get("gone").is_none());
+        let names: Vec<_> = set.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]
