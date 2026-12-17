@@ -173,35 +173,56 @@ Clearing queue pairs between jobs
 ---------------------------------
 
 Queue pairs a job leaves on a NIC are not cleared when the NIC goes to the next
-job. The AMD network device plugin clears them on Kubernetes; on Spur, the node
-prolog does. ``examples/hooks/gpu-node/nic-prolog.sh`` does what the plugin
-does: it maps each of the job's NICs to its LIF with
+job. The AMD network device plugin clears them on Kubernetes; on Spur, a node
+prolog can.
+
+The node prolog and epilog get ``PCIDEVICE_AMD_COM_NIC`` and
+``PCIDEVICE_AMD_COM_VNIC`` with the PCI addresses of the job's NICs on the
+node, as the job does. A hook never sees these variables from ``spurd``'s own
+environment, so a job holding no NICs of a kind has none for it. Only NICs
+discovered with a PCI address are listed, so a file-backed GRES NIC (below) is
+not.
+
+``examples/hooks/gpu-node/nic-prolog.sh`` is a reference for such a step, not
+something Spur runs: the ``gpu-node`` ``prolog.sh`` does not call it. It does
+what the device plugin does: it maps each of the job's NICs to its LIF with
 ``nicctl show card device -j`` and runs
-``nicctl clear rdma internal queue-pair --lif <uuid>`` for each, in parallel.
-The ``gpu-node`` example ``prolog.sh`` runs it after its health checks.
+``nicctl clear rdma internal queue-pair --lif <id>`` for each. To use it,
+install it with the other hooks, adapt it to the platform, validate it on one
+node, and call it from the node prolog, for example after ``prolog-main.sh`` in
+the ``gpu-node`` ``prolog.sh``:
 
-The node prolog gets ``PCIDEVICE_AMD_COM_NIC`` and ``PCIDEVICE_AMD_COM_VNIC``
-with the PCI addresses of the job's NICs on the node, as the job does. Do not
-rely on them in the epilog: it gets them only when it undoes a launch that
-failed after the prolog. Only NICs discovered with a PCI address are listed, so
-a file-backed GRES NIC (below) is not.
+.. code-block:: bash
 
-The example:
+   "${HOOKS}/nic-prolog.sh"
 
-* Clears nothing and lets the job start on a virtual machine or a host without
-  ``nicctl``, as the device plugin does: ``nicctl`` manages the card through its
-  physical function, which a virtual machine does not see.
-* Refuses the job (prolog exit 1) when ``nicctl`` fails, a NIC has no LIF in
-  ``nicctl``, or a clear does not report success. It checks every NIC before
-  clearing any. The node is drained, and by default a batch job is held until
-  ``scontrol release`` while ``salloc`` and standalone ``srun`` jobs are
-  cancelled (see :ref:`prolog-failure`). A failed clear is a fault of that node,
-  so consider ``[controller] hold_on_prolog_fail = false`` to retry the job
-  elsewhere. Set ``SPUR_NIC_QP_CLEAR_REQUIRED=0`` in ``common-env.sh`` to log
-  the failure and start the job anyway, or ``SPUR_NIC_QP_CLEAR=0`` to skip the
-  step.
-* Needs ``python3`` to read the ``nicctl`` output, and runs as root like every
-  node prolog.
+Once provisioned, the example:
+
+* Clears nothing and lets the job start on a virtual machine, as the device
+  plugin does: ``nicctl`` manages the card through its physical function, which
+  a virtual machine does not see.
+* Refuses the job (prolog exit 1) when ``nicctl``, ``python3`` or ``flock`` is
+  missing on bare metal, ``nicctl`` fails, a NIC has no LIF or several in
+  ``nicctl``, a LIF id starts with ``-``, or a clear does not report success. It
+  checks every NIC before clearing any.
+* Clears one LIF at a time under the node-wide lock ``SPUR_NIC_LOCK``, so
+  overlapping prologs never run ``nicctl`` at once. It waits up to
+  ``SPUR_HOOK_NIC_TIMEOUT`` for the lock and for each ``nicctl`` call.
+
+A refusal drains the node, and by default a batch job is held until
+``scontrol release`` while ``salloc`` and standalone ``srun`` jobs are cancelled
+(see :ref:`prolog-failure`). If failures are confined to one node, such as one
+card in a bad state, ``[controller] hold_on_prolog_fail = false`` retries the
+job elsewhere. Keep the hold on when the cause could repeat on every node, such
+as a ``nicctl`` or firmware version that lists no LIF for virtual functions.
+Set ``SPUR_NIC_QP_CLEAR_REQUIRED=0`` in ``common-env.sh`` to log a failure and
+start the job anyway.
+
+Spur can give one job a card's physical function (``nic``) and another job one
+of its virtual functions (``vnic``); the device plugin does not offer a physical
+function that has virtual functions. Whether clearing a physical function's
+queue pairs affects a virtual function in use by another job has not been
+verified, so avoid handing out both kinds of one card at the same time.
 
 Configuring NICs by hand
 ------------------------

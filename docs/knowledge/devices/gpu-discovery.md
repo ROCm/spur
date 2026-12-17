@@ -148,11 +148,16 @@ User-visible semantics are in `docs/user-guide/interactive.rst`.
   `opencl_env` flag) and `SPUR_JOB_GPUS` (`apply_spur_job_device_env`) to the
   positional `device_id` list. Only `DeviceClass::Gpu` entries (gres `gpu`) carry
   visibility vars, so a NIC of vendor `amd` never sets `ROCR_VISIBLE_DEVICES`.
-- The node prolog gets the plan's `PCIDEVICE_*` entries through
-  `spur_core::hooks::device_identity_env` (`HookContext.device_env`), filled at
-  both prolog sites in `agent_server.rs` (batch launch and srun allocation).
-  `examples/hooks/gpu-node/nic-prolog.sh` reads them to clear NIC queue pairs, so
-  renaming the keys `apply_nic_env` writes breaks that contract.
+- The node prolog and epilog get the plan's `PCIDEVICE_*` entries through
+  `HookContext.device_env`, filled from `spur_devices::inject::device_identity_env`
+  at both prolog sites in `agent_server.rs` (batch launch and srun allocation) and
+  by `node_epilog_context` in `stepd.rs`. `HookContext::environment()` filters
+  `device_env` by `PCIDEVICE_ENV_PREFIX` again and lets the `SPUR_*` variables
+  win, because the field is public and read back from launch records.
+  `apply_hook_env` removes any `PCIDEVICE_*` a node hook would inherit from
+  spurd's own environment. `examples/hooks/gpu-node/nic-prolog.sh` reads these
+  keys to clear NIC queue pairs, so renaming the ones `apply_nic_env` writes
+  breaks that contract.
 - `apply_gpu_bind_env` (`spur-core/src/task_launch.rs`) runs only when
   `SPUR_GPU_BIND`/`SLURM_GPU_BIND` is set. It writes the allocated list (or the
   `map_gpu`/`mask_gpu` override) to `SPUR_JOB_GPUS`, `ROCR_VISIBLE_DEVICES`,

@@ -2,26 +2,20 @@
 # Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Clear the RDMA queue pairs of each AMD AI NIC the job holds on this node, so
-# queue pairs a previous job left behind are not associated with this one.
-# Same steps as the AMD network device plugin: map each NIC's PCI address to
-# its LIF with `nicctl show card device -j`, then run
-# `nicctl clear rdma internal queue-pair --lif <uuid>` per LIF.
-#
-# Spur passes the job's NIC PCI addresses as PCIDEVICE_AMD_COM_NIC and
-# PCIDEVICE_AMD_COM_VNIC. Tunables (SPUR_NIC_QP_CLEAR, SPUR_NIC_QP_CLEAR_REQUIRED,
-# SPUR_HOOK_NIC_TIMEOUT) are in common-env.sh.
+# Reference node-prolog step that clears the RDMA queue pairs of the job's AMD AI NICs
+# with nicctl. Not run by prolog.sh: provision it on purpose and adapt it to the platform.
 
 # shellcheck source=/dev/null
 source "${SPUR_HOOKS:-/opt/spur/hooks}/common-env.sh"
 
 # Defaults again here: a site may keep a common-env.sh from before these existed.
-: "${SPUR_NIC_QP_CLEAR:=1}" "${SPUR_NIC_QP_CLEAR_REQUIRED:=1}" "${SPUR_HOOK_NIC_TIMEOUT:=20}"
+: "${SPUR_NIC_QP_CLEAR_REQUIRED:=1}" "${SPUR_HOOK_NIC_TIMEOUT:=20}" "${SPUR_NIC_LOCK:=/run/lock/spur-nic-qp.lock}"
 LOGFILE="${SPUR_PROLOG_LOG:-/var/log/spur/prolog.log}"
 NICCTL="${SPUR_NICCTL:-nicctl}"
 
+# Logging is best-effort: a full or read-only log must not decide the job's fate.
 log() {
-    printf '[%s] nic-prolog JobID=%s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${SPUR_JOB_ID:-?}" "$*" >>"$LOGFILE"
+    { printf '[%s] nic-prolog JobID=%s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${SPUR_JOB_ID:-?}" "$*" >>"$LOGFILE"; } 2>/dev/null || true
 }
 
 fail() {
@@ -31,8 +25,7 @@ fail() {
     exit 1
 }
 
-mkdir -p "$(dirname "$LOGFILE")"
-[[ "$SPUR_NIC_QP_CLEAR" == 0 ]] && exit 0
+mkdir -p "$(dirname "$LOGFILE")" 2>/dev/null || true
 
 bdfs=()
 for list in "${PCIDEVICE_AMD_COM_NIC:-}" "${PCIDEVICE_AMD_COM_VNIC:-}"; do
@@ -50,14 +43,16 @@ if grep -qw hypervisor "${SPUR_PROC_ROOT}/cpuinfo" 2>/dev/null; then
     log "skipped on a virtual machine: ${bdfs[*]}"
     exit 0
 fi
-command -v "$NICCTL" >/dev/null 2>&1 || {
-    log "skipped, $NICCTL not installed: ${bdfs[*]}"
-    exit 0
-}
-command -v python3 >/dev/null 2>&1 || fail "python3 is needed to read nicctl output"
+for tool in "$NICCTL" python3 flock; do
+    command -v "$tool" >/dev/null 2>&1 || fail "$tool not found; cannot clear queue pairs of ${bdfs[*]}"
+done
 for bdf in "${bdfs[@]}"; do
     [[ "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || fail "malformed NIC PCI address '$bdf'"
 done
+
+# One node-wide lock, so overlapping prologs never run nicctl at the same time.
+{ exec 9>>"$SPUR_NIC_LOCK"; } 2>/dev/null || fail "cannot open lock $SPUR_NIC_LOCK"
+flock -w "$SPUR_HOOK_NIC_TIMEOUT" 9 || fail "timed out after ${SPUR_HOOK_NIC_TIMEOUT}s waiting for $SPUR_NIC_LOCK"
 
 # Only stdout is JSON; stderr is kept for the error message.
 errfile=$(mktemp)
@@ -65,7 +60,8 @@ trap 'rm -f "$errfile"' EXIT
 cards=$(run_to "$SPUR_HOOK_NIC_TIMEOUT" "$NICCTL" show card device -j 2>"$errfile") ||
     fail "nicctl show card device failed: $(head -c 300 "$errfile")"
 
-# One "<bdf> <lif-uuid>" line per requested address, "<bdf> -" when nicctl has no LIF for it.
+# One "<bdf> <lif>" line per requested address; the LIF is "-" when nicctl has
+# none for it and "!" when it has several.
 mapping=$(python3 -c '
 import json, re, sys
 def norm(bdf):
@@ -76,18 +72,19 @@ for nic in json.load(sys.stdin).get("nic") or []:
     for lif in nic.get("lif") or []:
         bdf = norm(lif.get("ethernet_controller_bdf") or "")
         if bdf:
-            lifs[bdf] = lif.get("id") or ""
+            lifs.setdefault(bdf, []).append(lif.get("id") or "")
 for bdf in sys.argv[1:]:
-    print(bdf, lifs.get(bdf) or "-")
+    ids = lifs.get(bdf, [])
+    print(bdf, ids[0] if len(ids) == 1 and ids[0] else ("!" if len(ids) > 1 else "-"))
 ' "${bdfs[@]}" <<<"$cards") || fail "cannot parse nicctl show card device output"
 
 # Every NIC is checked before any is cleared, so a refusal leaves all of them as found.
 targets=()
 while read -r bdf lif; do
     [[ "$lif" == - ]] && fail "nicctl reports no LIF for NIC $bdf"
-    # The LIF id comes from nicctl output and is passed to nicctl as one argument;
-    # accept only a UUID so nothing else can reach the command line.
-    [[ "$lif" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || fail "unexpected LIF id '$lif' for $bdf"
+    [[ "$lif" == ! ]] && fail "nicctl reports more than one LIF for NIC $bdf"
+    # The id goes to nicctl as one argument; a leading dash would read as an option.
+    [[ "$lif" =~ ^[0-9A-Za-z][0-9A-Za-z_.:-]*$ ]] || fail "unexpected LIF id '$lif' for $bdf"
     targets+=("$bdf $lif")
 done <<<"$mapping"
 
@@ -101,16 +98,10 @@ clear_lif() {
     log "cleared queue pairs of $bdf (lif $lif)"
 }
 
-pids=()
+failed=0
 for target in "${targets[@]}"; do
     read -r bdf lif <<<"$target"
-    clear_lif "$bdf" "$lif" &
-    pids+=($!)
-done
-
-failed=0
-for pid in "${pids[@]}"; do
-    wait "$pid" || failed=1
+    clear_lif "$bdf" "$lif" || failed=1
 done
 ((failed)) && fail "queue-pair clear failed for at least one NIC (see $LOGFILE)"
 exit 0
