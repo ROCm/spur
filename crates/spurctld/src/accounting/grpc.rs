@@ -580,12 +580,12 @@ impl SlurmAccounting for AccountingService {
             })
             .unwrap_or((0, 1, 0));
 
-        let mut conn = pool
+        let mut connection = pool
             .acquire()
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         db::record_job_start(
-            &mut conn,
+            &mut connection,
             &db::JobStartRecord {
                 job_id: req.job_id,
                 name: req.name,
