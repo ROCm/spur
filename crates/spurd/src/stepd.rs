@@ -2839,6 +2839,30 @@ pub async fn run_process(args: &[String]) -> anyhow::Result<i32> {
     supervise_process(args, Path::new(crate::executor::CGROUP_ROOT)).await
 }
 
+/// The node epilog's context, with the same NIC addresses the node prolog got.
+fn node_epilog_context(
+    job_id: u32,
+    launch_spec: &StepdLaunchSpec,
+) -> spur_core::hooks::HookContext {
+    spur_core::hooks::HookContext {
+        job_id,
+        work_dir: launch_spec.work_dir.clone(),
+        uid: launch_spec.uid,
+        gid: launch_spec.gid,
+        partition: launch_spec.partition.clone(),
+        nodelist: launch_spec.nodelist.clone(),
+        script_context: "epilog_slurmd".into(),
+        gpu_devices: launch_spec.resources.devices.gpus().to_vec(),
+        cpus: launch_spec.cpus,
+        memory_mb: launch_spec.memory_mb,
+        device_env: launch_spec
+            .host_device_plan
+            .as_ref()
+            .map(|plan| spur_core::hooks::device_identity_env(&plan.env))
+            .unwrap_or_default(),
+    }
+}
+
 /// `cgroup_root` is where the job's cgroup tree is looked up when this supervisor
 /// holds none of its own.
 async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Result<i32> {
@@ -2916,19 +2940,7 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
     let (fail_uid, fail_gid) = (launch_spec.uid, launch_spec.gid);
     let hooks = launch_spec.hooks.clone();
     let spank = load_runtime_spank(&launch_spec.plugstack_path);
-    let hook_context = spur_core::hooks::HookContext {
-        job_id,
-        work_dir: launch_spec.work_dir.clone(),
-        uid: launch_spec.uid,
-        gid: launch_spec.gid,
-        partition: launch_spec.partition.clone(),
-        nodelist: launch_spec.nodelist.clone(),
-        script_context: "epilog_slurmd".into(),
-        gpu_devices: launch_spec.resources.devices.gpus().to_vec(),
-        cpus: launch_spec.cpus,
-        memory_mb: launch_spec.memory_mb,
-        device_env: Default::default(),
-    };
+    let hook_context = node_epilog_context(job_id, &launch_spec);
     // TaskEpilog runs as the job user inside the step cgroup on teardown; captured
     // now because `launch_spec` is consumed by the launch below.
     let task_epilog_script = hooks.task_epilog.clone();
@@ -5679,6 +5691,26 @@ mod tests {
         assert_eq!(pmix.config.plugin_dir, "/opt/spur/lib");
         assert_eq!(pmix.user_script_path, "/tmp/.spur_user_42.sh");
         assert_eq!(pmix.wrapper_path, "/var/spool/spur/job42/wrapper_0_3.sh");
+    }
+
+    #[test]
+    fn the_node_epilog_sees_the_pci_addresses_of_the_jobs_nics() {
+        let mut spec = launch_spec();
+        spec.host_device_plan = Some(spur_devices::inject::HostInjectionPlan {
+            env: HashMap::from([
+                ("PCIDEVICE_AMD_COM_VNIC".into(), "0000:05:00.1".into()),
+                ("NCCL_IB_HCA".into(), "=ionic_2".into()),
+                ("ROCR_VISIBLE_DEVICES".into(), "0".into()),
+            ]),
+            ..Default::default()
+        });
+        let ctx = node_epilog_context(7, &spec);
+        assert_eq!(ctx.script_context, "epilog_slurmd");
+        let env = ctx.environment();
+        assert_eq!(env["PCIDEVICE_AMD_COM_VNIC"], "0000:05:00.1");
+        assert!(!env.contains_key("NCCL_IB_HCA"));
+        assert!(!env.contains_key("ROCR_VISIBLE_DEVICES"));
+        assert!(node_epilog_context(7, &launch_spec()).device_env.is_empty());
     }
 
     #[test]

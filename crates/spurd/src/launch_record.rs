@@ -166,6 +166,25 @@ mod tests {
     }
 
     #[test]
+    fn a_records_nic_addresses_read_back_for_the_epilog() {
+        let state = tempfile::tempdir().unwrap();
+        let records = LaunchRecords::new(state.path());
+        let mut prolog = record(5, LaunchPhase::Prolog { hook: None });
+        prolog.prolog_ctx.device_env = [(
+            "PCIDEVICE_AMD_COM_VNIC".to_string(),
+            "0000:05:00.1".to_string(),
+        )]
+        .into();
+        records.write(&prolog).unwrap();
+        let loaded = records.load().unwrap();
+        assert_eq!(loaded, vec![prolog]);
+        assert_eq!(
+            loaded[0].prolog_ctx.environment()["PCIDEVICE_AMD_COM_VNIC"],
+            "0000:05:00.1"
+        );
+    }
+
+    #[test]
     fn removing_a_record_tolerates_one_already_gone() {
         let state = tempfile::tempdir().unwrap();
         let records = LaunchRecords::new(state.path());
