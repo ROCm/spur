@@ -5158,6 +5158,38 @@ mod tests {
     }
 
     #[test]
+    fn startup_keeps_an_adopted_jobs_nic_that_discovery_no_longer_reports() {
+        let baseline = with_devices(vec![
+            Device::new("nic", "pollara400", 0x050000, 0),
+            Device::new("vnic", "pollara400", 0x050100, 0),
+        ]);
+        let fresh = with_devices(vec![Device::new("vnic", "pollara400", 0x050100, 0)]);
+        let reports_pf = |out: &StartupInventory| {
+            out.reported
+                .devices
+                .iter()
+                .any(|d| d.gres_name == "nic" && d.stable_id == 0x050000)
+        };
+        let held = spur_devices::DeviceSelection::new().with("nic", vec![0x050000]);
+        let adopted = startup_inventory_with(
+            &fresh,
+            Some(&baseline),
+            &HashSet::new(),
+            &held,
+            &Fences::default(),
+        );
+        assert!(reports_pf(&adopted));
+        let unheld = startup_inventory_with(
+            &fresh,
+            Some(&baseline),
+            &HashSet::new(),
+            &Default::default(),
+            &Fences::default(),
+        );
+        assert!(!reports_pf(&unheld));
+    }
+
+    #[test]
     fn the_baseline_round_trips_through_its_file() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_baseline(dir.path()).is_none());

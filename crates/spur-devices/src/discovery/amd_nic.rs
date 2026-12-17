@@ -33,8 +33,15 @@ fn kind_of(device: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skipped {
     NoRdmaDevice,
-    NoUverbs { rdma_device: String },
+    NoUverbs {
+        rdma_device: String,
+    },
     UnsupportedAddress,
+    /// A physical function with SR-IOV virtual functions enabled; its VFs are
+    /// scheduled instead, so one card is never handed out as both.
+    SriovPf {
+        vfs: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +86,7 @@ pub enum NicEvent {
     EthernetOnly(String),
     NoUverbs { bdf: String, rdma_device: String },
     UnsupportedAddress(String),
+    PfHasVfs { bdf: String, vfs: u32 },
 }
 
 /// What was last said about the node's NICs. Discovery reruns every refresh,
@@ -152,6 +160,10 @@ fn skip_event(bdf: &str, why: &Skipped, no_rdma_on_node: bool) -> Option<NicEven
             rdma_device: rdma_device.clone(),
         }),
         Skipped::UnsupportedAddress => Some(NicEvent::UnsupportedAddress(bdf.to_owned())),
+        Skipped::SriovPf { vfs } => Some(NicEvent::PfHasVfs {
+            bdf: bdf.to_owned(),
+            vfs: *vfs,
+        }),
     }
 }
 
@@ -177,6 +189,12 @@ fn log_event(event: &NicEvent) {
         NicEvent::UnsupportedAddress(bdf) => {
             warn!(%bdf, "AI NIC's PCI address cannot be encoded as a device id; not scheduling it")
         }
+        NicEvent::PfHasVfs { bdf, vfs } => info!(
+            %bdf,
+            vfs,
+            "AI NIC physical function has virtual functions enabled; scheduling \
+             its virtual functions, not the physical function"
+        ),
     }
 }
 
@@ -212,7 +230,7 @@ pub(super) fn discover_nic_cdi_from_root(root: &Path) -> NicDiscovery {
         let Some(bdf) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
         };
-        let outcome = match discover_nic(root, &path, &bdf, &rdma, &uverbs) {
+        let outcome = match discover_nic(root, &path, kind, &bdf, &rdma, &uverbs) {
             Ok(nic) => {
                 by_kind.entry(kind).or_default().push(nic);
                 NicOutcome::Claimed
@@ -249,10 +267,18 @@ fn pollara_kind(function: &Path) -> Option<&'static str> {
 fn discover_nic(
     root: &Path,
     function: &Path,
+    kind: &str,
     bdf: &str,
     rdma: &HashMap<String, String>,
     uverbs: &HashMap<String, String>,
 ) -> Result<DiscoveredNic, Skipped> {
+    // As the AMD network device plugin does, a PF that has VFs enabled is left
+    // out whatever driver the VFs use, so a card is offered as its PF or its VFs.
+    if kind == "amd.com/nic" {
+        if let Some(vfs) = enabled_vfs(function) {
+            return Err(Skipped::SriovPf { vfs });
+        }
+    }
     let rdma_device = rdma.get(bdf).cloned().ok_or(Skipped::NoRdmaDevice)?;
     let uverbs = uverbs
         .get(&rdma_device)
@@ -270,6 +296,14 @@ fn discover_nic(
         rdma_device,
         bdf: bdf.to_owned(),
     })
+}
+
+/// The function's enabled SR-IOV virtual functions, when there are any.
+fn enabled_vfs(function: &Path) -> Option<u32> {
+    read_sysfs_string(&function.join("sriov_numvfs"))?
+        .parse()
+        .ok()
+        .filter(|&vfs| vfs > 0)
 }
 
 /// The RDMA device of each PCI function. `ionic_rdma` may bind an auxiliary
@@ -418,6 +452,8 @@ mod tests {
         numa_node: &'a str,
         /// Empty places the function outside any PCI host bridge.
         host_bridge: &'a str,
+        /// `sriov_numvfs` of an SR-IOV capable function; `None` writes no SR-IOV files.
+        sriov_numvfs: Option<&'a str>,
     }
 
     impl<'a> PciFunction<'a> {
@@ -432,6 +468,7 @@ mod tests {
                 netdev: Some(netdev),
                 numa_node: "0",
                 host_bridge: "pci0000:00",
+                sriov_numvfs: None,
             }
         }
 
@@ -460,6 +497,10 @@ mod tests {
             }
             if let Some(netdev) = self.netdev {
                 fs::create_dir_all(real.join("net").join(netdev)).unwrap();
+            }
+            if let Some(numvfs) = self.sriov_numvfs {
+                fs::write(real.join("sriov_totalvfs"), "8\n").unwrap();
+                fs::write(real.join("sriov_numvfs"), format!("{numvfs}\n")).unwrap();
             }
             let bus = sys.join("bus/pci/devices");
             fs::create_dir_all(&bus).unwrap();
@@ -904,5 +945,100 @@ mod tests {
         let nic = &topology["0000:05:00.0"];
         assert_eq!(nic.pci_root, None);
         assert_eq!(nic.numa_node, Some(1));
+    }
+
+    /// A PF with `numvfs` virtual functions enabled, and one of them.
+    fn sriov_card(numvfs: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        PciFunction {
+            sriov_numvfs: Some(numvfs),
+            ..PciFunction::pollara(A, "ionic_0", "enp5s0")
+        }
+        .write(root);
+        PciFunction {
+            device: "0x1003",
+            ..PciFunction::pollara("0000:05:00.1", "ionic_2", "enp5s0v0")
+        }
+        .write(root);
+        uverbs(root, "uverbs0", "ionic_0");
+        uverbs(root, "uverbs2", "ionic_2");
+        dir
+    }
+
+    fn vf(bdf: &str, outcome: NicOutcome) -> NicFunction {
+        NicFunction {
+            kind: "amd.com/vnic",
+            ..f(bdf, outcome)
+        }
+    }
+
+    #[test]
+    fn a_physical_function_with_virtual_functions_enabled_is_not_claimed() {
+        let card = sriov_card("4");
+        let found = discover_nic_cdi_from_root(card.path());
+        let kinds: Vec<(&str, usize)> = found
+            .specs
+            .iter()
+            .map(|s| (s.kind.as_str(), s.devices.len()))
+            .collect();
+        assert_eq!(kinds, vec![("amd.com/vnic", 1)]);
+        assert_eq!(
+            found.scan,
+            scan(vec![
+                f(A, NicOutcome::Skipped(Skipped::SriovPf { vfs: 4 })),
+                vf("0000:05:00.1", NicOutcome::Claimed),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_physical_function_with_no_virtual_functions_enabled_is_claimed() {
+        let card = sriov_card("0");
+        let found = discover_nic_cdi_from_root(card.path());
+        assert_eq!(
+            found.scan,
+            scan(vec![
+                f(A, NicOutcome::Claimed),
+                vf("0000:05:00.1", NicOutcome::Claimed),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_physical_function_with_virtual_functions_does_not_register_as_a_nic() {
+        let card = sriov_card("2");
+        let specs = discover_nic_cdi_from_root(card.path()).specs;
+        let mut registry = DeviceRegistry::new();
+        registry.populate(
+            &CdiCache::load_with(&[], Some(&specs)),
+            &GresCache::default(),
+        );
+        assert!(!registry.has_injectable("nic"));
+        assert!(registry.has_injectable("vnic"));
+    }
+
+    #[test]
+    fn a_physical_function_gaining_and_losing_virtual_functions_is_reported_each_time() {
+        let mut log = NicLog::default();
+        let split = scan(vec![
+            f(A, NicOutcome::Skipped(Skipped::SriovPf { vfs: 4 })),
+            vf("0000:05:00.1", NicOutcome::Claimed),
+        ]);
+        assert_eq!(
+            log.observe(&split),
+            [
+                NicEvent::Claimed(vec!["0000:05:00.1".into()]),
+                NicEvent::PfHasVfs {
+                    bdf: A.into(),
+                    vfs: 4
+                },
+            ]
+        );
+        assert!(log.observe(&split).is_empty());
+        assert_eq!(
+            log.observe(&scan(vec![f(A, NicOutcome::Claimed)])),
+            [NicEvent::Claimed(vec![A.into()])]
+        );
     }
 }
