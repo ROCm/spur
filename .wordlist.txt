@@ -17,6 +17,7 @@ backfill
 backfilled
 backfilling
 backoff
+balancer
 BDF
 BGP
 billable
@@ -210,6 +211,7 @@ OOM
 OpenMetrics
 OpenPMIx
 openraft
+orchestrator
 ORTE
 overridable
 oversubscription
