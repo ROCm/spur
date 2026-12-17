@@ -20,6 +20,7 @@ mod metrics_proto;
 mod metrics_server;
 mod native_keys;
 mod node_liveness;
+mod owner_group_lookup;
 mod pmix_dispatch;
 mod raft;
 mod raft_server;
@@ -76,8 +77,28 @@ struct Args {
     allow_partial_wal_recovery: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Before any runtime, config or logging: the owner group lookup child runs this binary.
+    match owner_group_lookup::run_helper(std::env::args_os().skip(1), |user| {
+        k8s_submit::lookup_owner_groups(user)
+    }) {
+        Some(Ok(answer)) => {
+            println!("{answer}");
+            return Ok(());
+        }
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            std::process::exit(owner_group_lookup::HELPER_FAILURE_EXIT);
+        }
+        None => {}
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     if std::env::args_os()
         .skip(1)
         .any(|a| a == "-V" || a == "--version")
