@@ -26,7 +26,7 @@ struct UserCounters {
 
 /// Leader-side per-user karma counters.
 ///
-/// Reset on every follower→leader transition so that a re-elected leader does
+/// Reset when this node first leads a new Raft term so that a re-elected leader does
 /// not resume exporting stale values that Prometheus would interpret as new work.
 #[derive(Debug, Default)]
 pub struct KarmaStatsCollector {
