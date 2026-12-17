@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -31,13 +32,20 @@ pub struct HookContext {
     pub gpu_devices: Vec<u64>,
     pub cpus: u32,
     pub memory_mb: u64,
+    /// Device identity variables from the job's injection plan; see
+    /// [`device_identity_env`].
+    #[serde(default)]
+    pub device_env: BTreeMap<String, String>,
 }
+
+pub use spur_devices::inject::device_identity_env;
+use spur_devices::inject::PCIDEVICE_ENV_PREFIX;
 
 impl HookContext {
     /// The Slurm/SPUR context variables shared by every hook — node prolog/epilog
     /// and task hooks. Returned as a map so a task hook can layer it over the
     /// task environment before exec.
-    pub fn environment(&self) -> std::collections::HashMap<String, String> {
+    pub fn environment(&self) -> HashMap<String, String> {
         let username = resolve_username(self.uid);
         let gpu_list: String = self
             .gpu_devices
@@ -57,7 +65,34 @@ impl HookContext {
         env.set("SPUR_JOB_GPUS", &gpu_list);
         env.set("SPUR_JOB_MEMORY_MB", self.memory_mb);
         env.set("SPUR_SCRIPT_CONTEXT", &self.script_context);
-        env.into_map()
+        // Filtered here, not only by callers: `device_env` is public and read back
+        // from launch records, and must never override or add other variables.
+        let mut hook_env: HashMap<String, String> = self
+            .device_env
+            .iter()
+            .filter(|(key, _)| key.starts_with(PCIDEVICE_ENV_PREFIX))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        hook_env.extend(env.into_map());
+        hook_env
+    }
+}
+
+/// Set `ctx`'s variables on a hook command. Node hooks inherit spurd's own
+/// environment, so any `PCIDEVICE_*` in it (`inherited` keys) is removed first:
+/// in a hook, those variables name only the job's NICs.
+fn apply_hook_env(
+    cmd: &mut Command,
+    ctx: &HookContext,
+    inherited: impl IntoIterator<Item = String>,
+) {
+    for key in inherited {
+        if key.starts_with(PCIDEVICE_ENV_PREFIX) {
+            cmd.env_remove(key);
+        }
+    }
+    for (k, v) in ctx.environment() {
+        cmd.env(k, v);
     }
 }
 
@@ -151,9 +186,11 @@ async fn run_hook_with(
     // secure_hook_command validates + execs the fd; hold it alive until spawn.
     let mut secure = secure_hook_command(script_path)?;
     let cmd = secure.command_mut();
-    for (k, v) in ctx.environment() {
-        cmd.env(k, v);
-    }
+    apply_hook_env(
+        cmd,
+        ctx,
+        std::env::vars_os().filter_map(|(key, _)| key.into_string().ok()),
+    );
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
     if let Some(bound) = bound.as_ref() {
         cmd.process_group(0)
@@ -933,6 +970,7 @@ mod tests {
             gpu_devices: vec![0, 1],
             cpus: 8,
             memory_mb: 16384,
+            device_env: Default::default(),
         }
     }
 
@@ -946,6 +984,95 @@ mod tests {
             ctx.environment().get("SPUR_JOB_GPUS").map(String::as_str),
             Some("327680,393216")
         );
+    }
+
+    #[test]
+    fn hooks_see_the_pci_addresses_of_the_jobs_nics() {
+        let plan_env: std::collections::HashMap<String, String> = [
+            ("PCIDEVICE_AMD_COM_NIC", "0000:05:00.0,0000:85:00.0"),
+            ("PCIDEVICE_AMD_COM_VNIC", "0000:05:00.1"),
+            ("NCCL_IB_HCA", "=ionic_0,ionic_1"),
+            ("ROCR_VISIBLE_DEVICES", "0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let ctx = HookContext {
+            device_env: spur_devices::inject::device_identity_env(&plan_env),
+            ..test_ctx()
+        };
+        let env = ctx.environment();
+        assert_eq!(env["PCIDEVICE_AMD_COM_NIC"], "0000:05:00.0,0000:85:00.0");
+        assert_eq!(env["PCIDEVICE_AMD_COM_VNIC"], "0000:05:00.1");
+        assert!(!env.contains_key("NCCL_IB_HCA"));
+        assert!(!env.contains_key("ROCR_VISIBLE_DEVICES"));
+    }
+
+    #[test]
+    fn device_env_cannot_override_or_add_other_hook_variables() {
+        let ctx = HookContext {
+            device_env: [
+                ("SPUR_JOB_GPUS", "9"),
+                ("NCCL_IB_HCA", "=ionic_0"),
+                ("PCIDEVICE_AMD_COM_NIC", "0000:05:00.0"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            ..test_ctx()
+        };
+        let env = ctx.environment();
+        assert_eq!(env["SPUR_JOB_GPUS"], "0,1");
+        assert!(!env.contains_key("NCCL_IB_HCA"));
+        assert_eq!(env["PCIDEVICE_AMD_COM_NIC"], "0000:05:00.0");
+    }
+
+    #[test]
+    fn an_inherited_pcidevice_list_does_not_reach_the_hook() {
+        let inherited =
+            ["PCIDEVICE_AMD_COM_NIC", "PCIDEVICE_AMD_COM_VNIC", "HOME"].map(String::from);
+        let ctx = HookContext {
+            device_env: [(
+                "PCIDEVICE_AMD_COM_VNIC".to_string(),
+                "0000:05:00.1".to_string(),
+            )]
+            .into(),
+            ..test_ctx()
+        };
+        let mut cmd = Command::new("true");
+        apply_hook_env(&mut cmd, &ctx, inherited);
+        let envs: HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs["PCIDEVICE_AMD_COM_NIC"], None,
+            "spurd's own list is removed"
+        );
+        assert_eq!(
+            envs["PCIDEVICE_AMD_COM_VNIC"].as_deref(),
+            Some("0000:05:00.1")
+        );
+        assert!(
+            !envs.contains_key("HOME"),
+            "other inherited variables are left alone"
+        );
+    }
+
+    #[test]
+    fn a_hook_context_recorded_before_device_env_still_deserializes() {
+        let old = r#"{"job_id":7,"work_dir":"/tmp","uid":1000,"gid":1000,
+            "partition":"gpu","nodelist":"n1","script_context":"prolog_slurmd",
+            "gpu_devices":[327680],"cpus":4,"memory_mb":1024}"#;
+        let ctx: HookContext = serde_json::from_str(old).unwrap();
+        assert!(ctx.device_env.is_empty());
+        assert_eq!(ctx.gpu_devices, vec![327680]);
     }
 
     #[tokio::test]

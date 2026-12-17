@@ -137,6 +137,7 @@ mod tests {
                 gpu_devices: vec![7],
                 cpus: 1,
                 memory_mb: 64,
+                device_env: Default::default(),
             },
             phase,
         }
@@ -162,6 +163,25 @@ mod tests {
         );
         records.write(&epilog).unwrap();
         assert_eq!(records.load().unwrap(), vec![epilog]);
+    }
+
+    #[test]
+    fn a_records_nic_addresses_read_back_for_the_epilog() {
+        let state = tempfile::tempdir().unwrap();
+        let records = LaunchRecords::new(state.path());
+        let mut prolog = record(5, LaunchPhase::Prolog { hook: None });
+        prolog.prolog_ctx.device_env = [(
+            "PCIDEVICE_AMD_COM_VNIC".to_string(),
+            "0000:05:00.1".to_string(),
+        )]
+        .into();
+        records.write(&prolog).unwrap();
+        let loaded = records.load().unwrap();
+        assert_eq!(loaded, vec![prolog]);
+        assert_eq!(
+            loaded[0].prolog_ctx.environment()["PCIDEVICE_AMD_COM_VNIC"],
+            "0000:05:00.1"
+        );
     }
 
     #[test]

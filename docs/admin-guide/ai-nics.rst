@@ -167,7 +167,62 @@ Limits of RDMA gating:
   ``spurd`` runs is not picked up: restart ``spurd`` afterwards.
 * Gating compares paths under ``/dev/infiniband/``. A device node for the same
   RDMA device elsewhere is not withheld.
-* Gating does not reset the RDMA state of a NIC between jobs.
+* Gating does not reset the RDMA state of a NIC between jobs; see below.
+
+Clearing queue pairs between jobs
+---------------------------------
+
+Queue pairs a job leaves on a NIC are not cleared when the NIC goes to the next
+job. The AMD network device plugin clears them on Kubernetes; on Spur, a node
+prolog can.
+
+The node prolog and epilog get ``PCIDEVICE_AMD_COM_NIC`` and
+``PCIDEVICE_AMD_COM_VNIC`` with the PCI addresses of the job's NICs on the
+node, as the job does. A hook never sees these variables from ``spurd``'s own
+environment, so a job holding no NICs of a kind has none for it. Only NICs
+discovered with a PCI address are listed, so a file-backed GRES NIC (below) is
+not.
+
+``examples/hooks/gpu-node/nic-prolog.sh`` is a reference for such a step, not
+something Spur runs: the ``gpu-node`` ``prolog.sh`` does not call it. It does
+what the device plugin does: it maps each of the job's NICs to its LIF with
+``nicctl show card device -j`` and runs
+``nicctl clear rdma internal queue-pair --lif <id>`` for each. To use it,
+install it with the other hooks, adapt it to the platform, validate it on one
+node, and call it from the node prolog, for example after ``prolog-main.sh`` in
+the ``gpu-node`` ``prolog.sh``:
+
+.. code-block:: bash
+
+   "${HOOKS}/nic-prolog.sh"
+
+Once provisioned, the example:
+
+* Clears nothing and lets the job start on a virtual machine, as the device
+  plugin does: ``nicctl`` manages the card through its physical function, which
+  a virtual machine does not see.
+* Refuses the job (prolog exit 1) when ``nicctl``, ``python3`` or ``flock`` is
+  missing on bare metal, ``nicctl`` fails, a NIC has no LIF or several in
+  ``nicctl``, a LIF id starts with ``-``, or a clear does not report success. It
+  checks every NIC before clearing any.
+* Clears one LIF at a time under the node-wide lock ``SPUR_NIC_LOCK``, so
+  overlapping prolog runs never call ``nicctl`` at once. It waits up to
+  ``SPUR_HOOK_NIC_TIMEOUT`` for the lock and for each ``nicctl`` call.
+
+A refusal drains the node, and by default a batch job is held until
+``scontrol release`` while ``salloc`` and standalone ``srun`` jobs are cancelled
+(see :ref:`prolog-failure`). If failures are confined to one node, such as one
+card in a bad state, ``[controller] hold_on_prolog_fail = false`` retries the
+job elsewhere. Keep the hold on when the cause could repeat on every node, such
+as a ``nicctl`` or firmware version that lists no LIF for virtual functions.
+Set ``SPUR_NIC_QP_CLEAR_REQUIRED=0`` in ``common-env.sh`` to log a failure and
+start the job anyway.
+
+Spur can give one job a card's physical function (``nic``) and another job one
+of its virtual functions (``vnic``); the device plugin does not offer a physical
+function that has virtual functions. Whether clearing a physical function's
+queue pairs affects a virtual function in use by another job has not been
+verified, so avoid handing out both kinds of one card at the same time.
 
 Configuring NICs by hand
 ------------------------

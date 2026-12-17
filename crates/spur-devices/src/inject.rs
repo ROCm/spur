@@ -190,6 +190,18 @@ pub(crate) fn apply_spur_job_device_env(
     apply_nic_env(env, devices);
 }
 
+/// Prefix of the AMD network device plugin's per-kind NIC address variables.
+pub const PCIDEVICE_ENV_PREFIX: &str = "PCIDEVICE_";
+
+/// The entries of a job's device env that a node hook needs to act on the
+/// job's devices: `PCIDEVICE_*`, the PCI addresses of its NICs.
+pub fn device_identity_env(env: &HashMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(key, _)| key.starts_with(PCIDEVICE_ENV_PREFIX))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// NCCL/RCCL HCA selection, the AMD network device plugin's `PCIDEVICE_*`,
 /// and Spur's own positional list per NIC kind.
 fn apply_nic_env(env: &mut HashMap<String, String>, devices: &[&DeviceEntry]) {
@@ -214,7 +226,7 @@ fn apply_nic_env(env: &mut HashMap<String, String>, devices: &[&DeviceEntry]) {
     }
     for (kind, list) in bdfs {
         let name = kind.to_uppercase().replace(['.', '/', '-'], "_");
-        env.insert(format!("PCIDEVICE_{name}"), list.join(","));
+        env.insert(format!("{PCIDEVICE_ENV_PREFIX}{name}"), list.join(","));
     }
     if !hcas.is_empty() {
         // A leading "=" makes NCCL match names exactly instead of by prefix.
