@@ -206,7 +206,7 @@ Once provisioned, the example:
   ``nicctl``, a LIF id starts with ``-``, or a clear does not report success. It
   checks every NIC before clearing any.
 * Clears one LIF at a time under the node-wide lock ``SPUR_NIC_LOCK``, so
-  overlapping prologs never run ``nicctl`` at once. It waits up to
+  overlapping prolog runs never call ``nicctl`` at once. It waits up to
   ``SPUR_HOOK_NIC_TIMEOUT`` for the lock and for each ``nicctl`` call.
 
 A refusal drains the node, and by default a batch job is held until
