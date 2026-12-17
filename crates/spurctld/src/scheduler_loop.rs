@@ -961,26 +961,15 @@ impl PassView {
         let reservations = cluster.get_reservations();
         let handoffs = cluster.preemption_handoffs(in_quota, &nodes, &reservations);
         let view = cluster.fabric_view(Utc::now());
-        let mut topologies = config
+        let topologies = config
             .topology
             .as_ref()
             .map(|config| config.build_set(&cluster.get_nodes(), &view))
             .unwrap_or_default();
-        let partitions = cluster.get_partitions();
-        let unknown = topologies.assign_partitions(
-            partitions
-                .iter()
-                .filter_map(|p| Some((p.name.as_str(), p.topology.as_deref()?))),
-        );
-        if !unknown.is_empty() {
-            debug!(
-                ?unknown,
-                "partitions name undefined topologies; using the cluster default"
-            );
-        }
+        cluster.warn_unknown_partition_topologies();
         Self {
             nodes,
-            partitions,
+            partitions: cluster.get_partitions(),
             reservations,
             handoffs,
             busy_until: running_jobs_busy_until(cluster),
@@ -1076,6 +1065,7 @@ pub(crate) fn report_unscheduled(
     cluster.update_pending_reasons(&unplaced, state);
     cluster.annotate_partition_cap_pending(&unplaced, scheduler.partition_cap_blocks());
     cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
+    cluster.annotate_topology_unknown_pending(&scheduler.topology_unknown_jobs());
 }
 
 /// A pass's `assignments` for `pending`, whose `borrowers` are its idle-fill candidates.

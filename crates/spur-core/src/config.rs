@@ -2723,9 +2723,6 @@ impl SlurmConfig {
         self.scheduler.complete_wait_secs <= self.complete_wait_floor_secs()
     }
 
-    /// Controller-only topology checks. Not part of `validate()`: agents load
-    /// the same `spur.conf` and never use the switch hierarchy. Only tree mode
-    /// reads `switches`, so a leftover list under another plugin stays harmless.
     /// Names partitions may select: the loaded file's topologies, or the
     /// single `default` the legacy section (or its absence) builds.
     pub fn topology_names(&self) -> Vec<String> {
@@ -2754,6 +2751,23 @@ impl SlurmConfig {
         Ok(())
     }
 
+    /// `(partition, topology)` for each of `partitions` that names a topology
+    /// this configuration does not define.
+    pub fn unknown_partition_topologies<'p>(
+        &self,
+        partitions: &'p [crate::partition::Partition],
+    ) -> Vec<(&'p str, &'p str)> {
+        let names = self.topology_names();
+        partitions
+            .iter()
+            .filter_map(|p| Some((p.name.as_str(), p.topology.as_deref()?)))
+            .filter(|(_, topology)| !names.iter().any(|name| name == topology))
+            .collect()
+    }
+
+    /// Controller-only topology checks. Not part of `validate()`: agents load
+    /// the same `spur.conf` and never use the switch hierarchy. Only tree mode
+    /// reads `switches`, so a leftover list under another plugin stays harmless.
     pub fn check_topology(&self) -> Result<(), ConfigError> {
         let Some(topology) = &self.topology else {
             return Ok(());

@@ -600,7 +600,11 @@ impl PlacementRequest {
             .checked_add(partition_work)?
             .checked_add(seed_work)?
             .checked_add(device_work)?
-            .checked_add(n.checked_mul(64 * 64)?.checked_mul(localities.len())?)?
+            .checked_add(if localities.is_empty() {
+                0
+            } else {
+                n.checked_mul(64 * 64)?
+            })?
             .checked_add(n.checked_mul(matching_work)?)?
             .checked_mul(partitions.max(1))?;
         Some(Self {

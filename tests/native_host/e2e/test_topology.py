@@ -140,7 +140,23 @@ def test_each_partition_uses_its_own_topology(unstarted_cluster):
     code, out = c.cli_with_exit(["scontrol", "update", "PartitionName=default", "Topology=nope"])
     assert code != 0 and "unknown topology" in out, out
 
+    leaves = ({names[0], names[2]}, {names[1], names[3]})
     job = _submit(c, "-p", "ib", "-N", "2", "--topology=tree")
     wait_job_state(c, job, "R", timeout=60)
-    assert _allocated(c, job) in ({names[0], names[2]}, {names[1], names[3]})
+    assert _allocated(c, job) in leaves
     _cancel(c, job)
+
+    # The flat default partition still places across leaves.
+    job = _submit(c, "-N", "2", "--topology=tree")
+    wait_job_state(c, job, "R", timeout=60)
+    assert _allocated(c, job) == {names[0], names[1]}
+    _cancel(c, job)
+
+    c.scontrol("update", "PartitionName=default", "Topology=ib")
+    assert "Topology=ib" in _partition(c, "default")
+    job = _submit(c, "-N", "2", "--topology=tree")
+    wait_job_state(c, job, "R", timeout=60)
+    assert _allocated(c, job) in leaves
+    _cancel(c, job)
+    c.scontrol("update", "PartitionName=default", "Topology=")
+    assert "Topology=" not in _partition(c, "default")

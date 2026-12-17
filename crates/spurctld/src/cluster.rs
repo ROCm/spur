@@ -732,6 +732,9 @@ pub struct ClusterManager {
     startup_node_inventory: NodeInventory,
     node_names_unsaved_warned: std::sync::atomic::AtomicBool,
     node_names_mismatch_warned: std::sync::atomic::AtomicBool,
+    /// `(partition, topology)` pairs already warned about as unknown, so each
+    /// is logged once until it resolves again.
+    unknown_topology_warned: parking_lot::Mutex<HashSet<(String, String)>>,
     reconfigure_lock: parking_lot::Mutex<()>,
     partitions: RwLock<Vec<Partition>>,
     /// Names of partitions that were runtime-deleted. Used to suppress config-file
@@ -1387,6 +1390,7 @@ impl ClusterManager {
             startup_node_inventory,
             node_names_unsaved_warned: std::sync::atomic::AtomicBool::new(false),
             node_names_mismatch_warned: std::sync::atomic::AtomicBool::new(false),
+            unknown_topology_warned: parking_lot::Mutex::new(HashSet::new()),
             reconfigure_lock: parking_lot::Mutex::new(()),
             partitions: RwLock::new(partitions),
             deleted_partition_names: RwLock::new(HashSet::new()),
@@ -1447,6 +1451,30 @@ impl ClusterManager {
     /// from their point of view.
     pub fn config(&self) -> Arc<SlurmConfig> {
         self.config.read().clone()
+    }
+
+    /// Warn once per partition naming a topology this controller has not
+    /// loaded; such a partition's jobs wait. Runs on every replica, since a
+    /// follower's config can lag the leader's until it restarts.
+    pub fn warn_unknown_partition_topologies(&self) {
+        let config = self.config();
+        let partitions = self.partitions.read();
+        let unknown: HashSet<(String, String)> = config
+            .unknown_partition_topologies(&partitions)
+            .into_iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        drop(partitions);
+        let mut warned = self.unknown_topology_warned.lock();
+        for (partition, topology) in unknown.difference(&warned) {
+            warn!(
+                partition,
+                topology,
+                "partition names a topology this controller has not loaded; its jobs wait until \
+                 [topology] file defines it"
+            );
+        }
+        *warned = unknown;
     }
 
     /// Skip a node for new dispatch for the configured cooldown after it rejected a
@@ -7542,7 +7570,7 @@ impl ClusterManager {
         partition
             .validate_resource_limits()
             .map_err(PartitionError::invalid)?;
-        self.check_partition_topology(partition.topology.as_deref())?;
+        let _topology_checked = self.check_partition_topology(partition.topology.as_deref())?;
         if self
             .partitions
             .read()
@@ -7600,7 +7628,8 @@ impl ClusterManager {
                 name
             )));
         }
-        self.check_partition_topology(topology.as_ref().and_then(Option::as_deref))?;
+        let _topology_checked =
+            self.check_partition_topology(topology.as_ref().and_then(Option::as_deref))?;
         limits.validate().map_err(PartitionError::invalid)?;
         let resource_limits = (limits != PartitionLimitsUpdate::default()).then_some(limits);
 
@@ -7687,17 +7716,65 @@ impl ClusterManager {
                 );
             }
         }
+        let dropped = current
+            .iter()
+            .filter(|p| !new_config.partitions.iter().any(|c| c.name == p.name));
+        for partition in dropped {
+            let Some(topology) = partition.topology.as_ref().filter(|t| !names.contains(t)) else {
+                continue;
+            };
+            if self.partition_outlives_removal(&partition.name) {
+                anyhow::bail!(
+                    "reconfigure rejected: partition {} stays while it has running jobs or an in-use reservation, and uses topology {topology:?}, which the new configuration does not define",
+                    partition.name
+                );
+            }
+        }
         Ok(())
     }
 
+    /// Whether a partition the new configuration drops is still kept: a job
+    /// runs in it, or a reservation bound to it is in use.
+    fn partition_outlives_removal(&self, name: &str) -> bool {
+        if self.jobs_active_in_partition(name) {
+            return true;
+        }
+        let bound: Vec<String> = self
+            .reservations
+            .read()
+            .iter()
+            .filter(|r| r.partition.as_deref() == Some(name))
+            .map(|r| r.name.clone())
+            .collect();
+        bound
+            .iter()
+            .any(|reservation| self.reservation_in_use_by_running_job(reservation))
+    }
+
+    fn jobs_active_in_partition(&self, name: &str) -> bool {
+        self.jobs.read().values().any(|j| {
+            matches!(
+                j.state,
+                JobState::Running | JobState::Completing | JobState::Suspended
+            ) && j.spec.partition.as_deref() == Some(name)
+        })
+    }
+
     /// A partition may only select a topology the running configuration defines.
-    fn check_partition_topology(&self, topology: Option<&str>) -> Result<(), PartitionError> {
+    /// The returned guard holds off a reconfigure until the caller has
+    /// proposed, so it cannot swap in a file without that topology between the
+    /// check and the write.
+    fn check_partition_topology(
+        &self,
+        topology: Option<&str>,
+    ) -> Result<Option<parking_lot::MutexGuard<'_, ()>>, PartitionError> {
         let Some(topology) = topology else {
-            return Ok(());
+            return Ok(None);
         };
+        let guard = self.reconfigure_lock.lock();
         let names = self.config().topology_names();
         if names.iter().any(|name| name == topology) {
-            return Ok(());
+            return Ok(Some(guard));
         }
         Err(PartitionError::invalid(format!(
             "unknown topology '{topology}'; defined: {}",
@@ -7865,13 +7942,7 @@ impl ClusterManager {
         for name in current_names.difference(&conf_names) {
             // Skip if active jobs are running on the partition — callers should
             // drain first, matching Slurm's behaviour.
-            let in_use = self.jobs.read().values().any(|j| {
-                matches!(
-                    j.state,
-                    JobState::Running | JobState::Completing | JobState::Suspended
-                ) && j.spec.partition.as_deref() == Some(name.as_str())
-            });
-            if in_use {
+            if self.jobs_active_in_partition(name) {
                 warn!(
                     partition = %name,
                     "reconfigure: partition removed from conf but has active jobs; skipping deletion"
@@ -8631,6 +8702,45 @@ impl ClusterManager {
                     job.set_pending_reason_desc(PendingReason::Resources, description);
                 }
             }
+        }
+    }
+
+    /// Name the partitions whose unknown topology keeps these jobs waiting.
+    pub fn annotate_topology_unknown_pending(&self, ids: &[JobId]) {
+        let config = self.config();
+        let partitions = self.partitions.read();
+        let unknown: HashMap<&str, &str> = config
+            .unknown_partition_topologies(&partitions)
+            .into_iter()
+            .collect();
+        let mut jobs = self.jobs.write();
+        for id in ids {
+            let Some(job) = jobs.get_mut(id) else {
+                continue;
+            };
+            if job.state != JobState::Pending
+                || job.pending_reason.is_scheduling_hold()
+                || job.reason_explains_begin_hold(Utc::now())
+            {
+                continue;
+            }
+            let named: Vec<String> = requested_partition_names(job.spec.partition.as_deref())
+                .filter_map(|p| {
+                    unknown
+                        .get(p)
+                        .map(|t| format!("partition {p} names topology {t}"))
+                })
+                .collect();
+            if named.is_empty() {
+                continue;
+            }
+            job.set_pending_reason_desc(
+                PendingReason::Resources,
+                format!(
+                    "TopologyUnknown: {}, which this controller has not loaded",
+                    named.join("; ")
+                ),
+            );
         }
     }
 
@@ -11427,6 +11537,7 @@ impl ClusterManager {
                 // table (nodes/selector match), so a create can immediately
                 // change which partitions already-registered nodes belong to.
                 self.reconcile_partitions(&mut nodes);
+                self.warn_unknown_partition_topologies();
             }
             WalOperation::PartitionUpdate {
                 name,
@@ -11539,6 +11650,7 @@ impl ClusterManager {
                 }
                 // Node/selector may have changed which nodes this partition covers.
                 self.reconcile_partitions(&mut nodes);
+                self.warn_unknown_partition_topologies();
             }
             WalOperation::PartitionDelete { name } => {
                 // Re-checked here because a ReservationCreate can commit between
@@ -12320,6 +12432,9 @@ impl StateMachineApply for ClusterManager {
             nodes = nodes.len(),
             "restored cluster state from Raft snapshot"
         );
+        drop(nodes);
+        drop(jobs);
+        self.warn_unknown_partition_topologies();
         Ok(())
     }
 }
@@ -16251,6 +16366,145 @@ switches = "leaf0"
             "{error}"
         );
         assert_eq!(partition_topology(&cm, "gpu").as_deref(), Some("racks"));
+    }
+
+    fn set_partition_topology(cm: &ClusterManager, name: &str, topology: Option<Option<String>>) {
+        cm.update_partition(
+            name,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            PartitionLimitsUpdate::default(),
+            None,
+            topology,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_keeps_and_applies_partition_topologies() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &topology_path,
+            "- topology: ib\n  flat: true\n- topology: racks\n  flat: true\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"gpu\"\nnodes = \"ALL\"\n"
+        );
+        let (cm, conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+
+        set_partition_topology(&cm, "gpu", Some(Some("racks".into())));
+        cm.reconfigure().unwrap();
+        assert_eq!(
+            partition_topology(&cm, "gpu").as_deref(),
+            Some("racks"),
+            "a runtime selection the config leaves unset survives a reload"
+        );
+
+        std::fs::write(
+            &conf_path,
+            conf.replace("nodes = \"ALL\"\n", "nodes = \"ALL\"\ntopology = \"ib\"\n"),
+        )
+        .unwrap();
+        cm.reconfigure().unwrap();
+        assert_eq!(partition_topology(&cm, "gpu").as_deref(), Some("ib"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_checks_partitions_it_cannot_remove() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &topology_path,
+            "- topology: ib\n  flat: true\n- topology: racks\n  flat: true\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"default\"\nnodes = \"ALL\"\ndefault = true\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        register_node(&cm, "n1", 8, 16000);
+        cm.create_partition(Partition {
+            name: "tmp".into(),
+            nodes: "ALL".into(),
+            topology: Some("racks".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut spec = basic_spec("in-tmp");
+        spec.partition = Some("tmp".into());
+        let job_id = submit_and_wait(&cm, spec);
+        let alloc = scalar_alloc(1, 1000);
+        cm.start_job(
+            job_id,
+            vec!["n1".into()],
+            alloc.clone(),
+            per_node_for(&["n1"], alloc),
+        )
+        .unwrap();
+        settle(&cm, job_id, JobState::Running);
+
+        std::fs::write(&topology_path, "- topology: ib\n  flat: true\n").unwrap();
+        let error = cm.reconfigure().unwrap_err().to_string();
+        assert!(
+            error.contains("partition tmp stays") && error.contains("\"racks\""),
+            "{error}"
+        );
+        assert_eq!(partition_topology(&cm, "tmp").as_deref(), Some("racks"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partition_naming_an_unloaded_topology_says_why_its_jobs_wait() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        // As a follower replays a selection its own config cannot resolve.
+        cm.apply_operation(&WalOperation::PartitionCreate {
+            partition: Partition {
+                name: "racked".into(),
+                nodes: "ALL".into(),
+                topology: Some("racks".into()),
+                ..Default::default()
+            },
+        });
+        let config = cm.config();
+        let partitions = cm.get_partitions();
+        assert_eq!(
+            config.unknown_partition_topologies(&partitions),
+            [("racked", "racks")]
+        );
+
+        let mut spec = basic_spec("waits");
+        spec.partition = Some("racked".into());
+        let job_id = submit_and_wait(&cm, spec);
+        cm.annotate_topology_unknown_pending(&[job_id]);
+        let job = cm.get_job(job_id).unwrap();
+        assert_eq!(job.pending_reason, PendingReason::Resources);
+        assert_eq!(
+            job.pending_reason_desc.as_deref(),
+            Some(
+                "TopologyUnknown: partition racked names topology racks, which this controller \
+                 has not loaded"
+            )
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
