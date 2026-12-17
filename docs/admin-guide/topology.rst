@@ -256,6 +256,30 @@ topology prints ``No topology information available``. Without a topology
 file the legacy configuration is shown as the topology ``default``. GPU fabric
 membership is shown by ``scontrol topology show`` (see :doc:`fabric-observation`).
 
+Job environment and REST
+------------------------
+
+As in Slurm, every job and step gets the address of the node it runs on in the
+cluster default topology:
+
+- ``SLURM_TOPOLOGY_ADDR`` (and ``SPUR_TOPOLOGY_ADDR``): in a tree, the node's
+  switches level by level from the top, then the node, e.g.
+  ``spine.leaf0.gpu001``; a level with several switches above the node (redundant
+  uplinks) is a hostlist. In a block topology, ``b0.gpu001``. Otherwise the node
+  name.
+- ``SLURM_TOPOLOGY_ADDR_PATTERN``: what each part names, e.g.
+  ``switch.switch.node``, ``block.node`` or ``node``.
+
+``SLURM_JOB_SEGMENT_SIZE`` holds the segment size a batch job was placed with,
+from ``--segment`` or the partition's ``def_segment_size``, and is unset
+otherwise. A step started after its node's ``spurd`` restarted gets no topology
+address, rather than one inherited from another node.
+
+The REST job object reports ``required_switches``, ``wait_for_switch``
+(seconds), ``segment_size``, ``spread_segments``, ``consolidate_segments`` and
+``exclusive_topo``; the partition object reports ``topology``,
+``def_segment_size`` and ``exclusive_topo``. Unset values are ``null``.
+
 Hostlist functions
 ------------------
 

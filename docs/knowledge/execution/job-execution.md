@@ -236,6 +236,13 @@ startup and on a periodic retry loop; it does not re-run cleanup or hooks.
   `RunCommand` to each participating agent. Each spawns a separate `spurstepd`
   for the step, in a leaf of the batch job's cgroup, hosting its own PMIx
   server for the step's ranks.
+- `SLURM_TOPOLOGY_ADDR` is per node: the controller computes it at dispatch
+  (`ClusterManager::topology_addrs`) into `LaunchJobRequest` /
+  `RegisterJobAllocationRequest`, and the agent keeps it on `TrackedJob` for
+  `RunCommand`. A step's environment starts from the `srun` client's, which
+  holds another node's address, so `SpurEnv::set_topology_addr(None)` must drop
+  it when the agent has none (it is not in the stepd descriptor, so a restarted
+  agent has none).
 
 ### Script placement
 
