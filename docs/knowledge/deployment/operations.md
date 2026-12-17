@@ -87,6 +87,11 @@ they share the WAL schema.
   `spurctld` and `spurd` pods set `automountServiceAccountToken: false`.
 - Spur-managed k0s (`[cluster].enabled`) is covered in
   `docs/knowledge/execution/containers-k0s.md`.
+- The headless `spurctld` Service must keep `publishNotReadyAddresses: true`.
+  Without it a cold start deadlocks: `/readyz` waits for a leader, and the
+  election needs peer DNS, which a headless Service publishes only for ready
+  Pods. Clients must use `spurctld-client`, never the headless name, which
+  also returns unready replicas.
 
 ## Monitoring
 
@@ -100,3 +105,8 @@ Endpoints and metric names are listed in `docs/user-guide/monitoring-jobs.rst`.
   is set, checked before the leader check.
 - The listener binds loopback by default; a remote scraper needs
   `bind = "all"`.
+- `/livez` and `/readyz` are not on the metrics port. They have their own
+  listener (`[probes]`), because `[metrics]` binds loopback by default and can
+  be switched off. On the leader, `/readyz` reads `millis_since_quorum_ack`
+  from the Raft metrics and sends no RPC, so an unauthenticated caller cannot
+  drive Raft traffic through it.

@@ -9,6 +9,10 @@ service RaftInternal {
   rpc AppendEntries(RaftRequest) returns (RaftResponse);
   rpc Vote(RaftRequest) returns (RaftResponse);
   rpc InstallSnapshot(RaftRequest) returns (RaftResponse);
+  // Asks a peer whether it already belongs to a Raft cluster, so a node with an
+  // empty store does not bootstrap a second one. A peer without this RPC answers
+  // UNIMPLEMENTED.
+  rpc ClusterProbe(ClusterProbeRequest) returns (ClusterProbeResponse);
 }
 
 message RaftRequest {
@@ -17,4 +21,13 @@ message RaftRequest {
 
 message RaftResponse {
   bytes payload = 1;
+}
+
+message ClusterProbeRequest {}
+
+message ClusterProbeResponse {
+  // True when this node has a membership, that is, it is part of a cluster.
+  bool initialized = 1;
+  // The node ids of the effective membership, voters and learners.
+  repeated uint64 members = 2;
 }
