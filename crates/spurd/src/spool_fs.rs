@@ -9,7 +9,7 @@ use nix::unistd::{fchown, geteuid, unlinkat, UnlinkatFlags};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 // A rootfs moved here frees its job's path at once; `:` never occurs in a container name.
 pub(crate) const TRASH_NAME: &str = "spur:trash";
-// One empty file per rootfs Spur created; a directory without one is never cleaned at startup.
+// One file per rootfs Spur created, holding its inode; a directory without a match is never cleaned at startup.
 pub(crate) const AUTOMATIC_MARKERS: &str = "spur:automatic";
 
 fn automatic_markers(root: &File, create: bool) -> io::Result<Option<File>> {
@@ -46,20 +46,35 @@ fn automatic_markers(root: &File, create: bool) -> io::Result<Option<File>> {
     Ok(Some(markers))
 }
 
-/// Records `name` under the container root as a rootfs Spur created, before it is populated.
-pub(crate) fn mark_automatic_rootfs(root: &Path, name: &OsStr) -> io::Result<()> {
+fn write_marker(root: &File, name: &OsStr, inode: u64) -> io::Result<()> {
+    let markers = automatic_markers(root, true)?
+        .ok_or_else(|| io::Error::other("automatic rootfs markers vanished"))?;
+    let flags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    File::from(openat(&markers, name, flags, mode)?).write_all(inode.to_string().as_bytes())
+}
+
+/// Creates `name` under the container root and records it as Spur's own; `false` if it
+/// already existed, which leaves it and any record of it untouched.
+pub(crate) fn create_automatic_rootfs(root: &Path, name: &OsStr) -> io::Result<bool> {
     std::fs::create_dir_all(root)?;
     let root = open_directory(root)?;
-    let markers = automatic_markers(&root, true)?
-        .ok_or_else(|| io::Error::other("automatic rootfs markers vanished"))?;
-    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    drop(File::from(openat(
-        &markers,
-        name,
-        flags,
-        Mode::S_IRUSR | Mode::S_IWUSR,
-    )?));
-    Ok(())
+    match mkdirat(&root, name, Mode::S_IRWXU | Mode::S_IRWXG | Mode::S_IRWXO) {
+        Ok(()) => {}
+        Err(Errno::EEXIST) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let created = open_child(&root, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY)?;
+    write_marker(&root, name, created.metadata()?.ino())?;
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) fn mark_automatic_rootfs(root: &Path, name: &OsStr) -> io::Result<()> {
+    let root = open_directory(root)?;
+    let entry = open_child(&root, name, OFlag::O_RDONLY | OFlag::O_DIRECTORY)?;
+    write_marker(&root, name, entry.metadata()?.ino())
 }
 
 pub(crate) fn unmark_automatic_rootfs(root: &Path, name: &OsStr) -> io::Result<()> {
@@ -82,6 +97,7 @@ const READ_CHUNK: usize = 1024;
 const MAX_RESCANS: u8 = 2;
 const COMPLETION_BUDGET: Duration = Duration::from_secs(60);
 const MAX_UNMOUNT_ROUNDS: usize = 4;
+const MARKER_LIMIT: u64 = 32;
 
 /// Opens a root (spool, cgroup or session), following symlinks in its path; nothing beneath it is followed.
 pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
@@ -260,11 +276,17 @@ fn mount_points(path: &Path) -> io::Result<Vec<PathBuf>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    Ok(info
-        .lines()
-        .filter_map(|line| line.split_once(" - ")?.0.split(' ').nth(4))
-        .map(|point| PathBuf::from(unescape_mount_path(point)))
-        .collect())
+    // A line that cannot be read could hide a mount, so it fails the listing.
+    info.lines()
+        .map(|line| {
+            let point = line
+                .split_once(" - ")
+                .and_then(|(left, _)| left.split(' ').nth(4));
+            point
+                .map(|point| PathBuf::from(unescape_mount_path(point)))
+                .ok_or_else(|| io::Error::other("unparsable mountinfo line"))
+        })
+        .collect()
 }
 
 pub(crate) fn unescape_mount_path(point: &str) -> String {
@@ -304,6 +326,24 @@ pub(crate) fn canonical_rootfs_job_id(name: &OsStr) -> Option<u32> {
     canonical(job).filter(|id| *id > 0)
 }
 
+fn trash_name(original: &OsStr, nanos: u128, sequence: u64, inode: u64) -> OsString {
+    let mut name = original.to_owned();
+    name.push(format!(".{nanos}.{sequence}.{inode}"));
+    name
+}
+
+/// Job id and approved inode of a name `trash_name` wrote; anything else is not Spur's.
+fn parse_trash_name(name: &OsStr) -> Option<(u32, u64)> {
+    let mut fields = name.to_str()?.split('.');
+    let original = OsStr::new(fields.next()?);
+    let job_id = canonical_rootfs_job_id(original)?;
+    let nanos = fields.next()?.parse::<u128>().ok()?;
+    let sequence = fields.next()?.parse::<u64>().ok()?;
+    let inode = fields.next()?.parse::<u64>().ok()?;
+    let written = trash_name(original, nanos, sequence, inode);
+    (fields.next().is_none() && written == name).then_some((job_id, inode))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SpoolKind {
     /// `job<N>` under a spool root: the job script and step output.
@@ -332,13 +372,6 @@ pub(crate) struct SpoolRoot {
     pub(crate) path: PathBuf,
     real_path: PathBuf,
     directory: File,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Unmounted {
-    pub(crate) count: usize,
-    /// Whether a mount sat on the entry itself, so the directory underneath is a new identity.
-    pub(crate) base: bool,
 }
 
 #[derive(Clone)]
@@ -376,20 +409,23 @@ fn rootfs_roots(kind: SpoolKind, base: &File) -> io::Result<Vec<(u64, u64)>> {
 }
 
 impl SpoolRoot {
-    /// Whether Spur created this rootfs; legacy and named directories carry no marker.
+    /// Whether Spur created this very directory; legacy, named and replaced ones have no matching marker.
     pub(crate) fn is_automatic_rootfs(&self, spool: &JobSpool) -> io::Result<bool> {
         let Some(markers) = automatic_markers(&self.directory, false)? else {
             return Ok(false);
         };
-        match fstatat(
-            &markers,
-            spool.name.as_os_str(),
-            AtFlags::AT_SYMLINK_NOFOLLOW,
-        ) {
-            Ok(stat) => Ok(stat.st_mode & libc::S_IFMT == libc::S_IFREG),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(error) => Err(error.into()),
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let marker = match openat(&markers, spool.name.as_os_str(), flags, Mode::empty()) {
+            Ok(marker) => File::from(marker),
+            Err(Errno::ENOENT | Errno::ELOOP) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !marker.metadata()?.is_file() {
+            return Ok(false);
         }
+        let mut recorded = String::new();
+        marker.take(MARKER_LIMIT).read_to_string(&mut recorded)?;
+        Ok(recorded.parse() == Ok(spool.metadata.ino()))
     }
 
     /// Drops markers whose rootfs is gone, e.g. after a crash between removal and unmarking.
@@ -441,13 +477,10 @@ impl SpoolRoot {
         Ok(inode_identity(&self.directory.metadata()?))
     }
 
-    /// Unmounts every mount at or beneath the entry in the agent's namespace, deepest first;
-    /// any that remain keep it.
-    pub(crate) fn unmount_beneath(
-        &self,
-        spool: &JobSpool,
-        mountinfo: &Path,
-    ) -> io::Result<Unmounted> {
+    /// Unmounts every mount beneath the discovered entry, deepest first, and returns how many;
+    /// any that remain, or a mount on the entry itself, keep it.
+    pub(crate) fn unmount_beneath(&self, spool: &JobSpool, mountinfo: &Path) -> io::Result<usize> {
+        let entry = self.open_discovered(spool)?;
         let base = self.entry_path(spool);
         let beneath = |points: Vec<PathBuf>| -> Vec<PathBuf> {
             let mut points: Vec<_> = points
@@ -457,18 +490,21 @@ impl SpoolRoot {
             points.sort_by_key(|point| std::cmp::Reverse(point.as_os_str().len()));
             points
         };
-        let mut detached = Unmounted::default();
+        // Resolving from the checked directory keeps a swapped path from redirecting the unmount.
+        let through_entry = PathBuf::from(format!("/proc/self/fd/{}", entry.as_raw_fd()));
+        let mut detached = 0;
         for _ in 0..MAX_UNMOUNT_ROUNDS {
             let points = beneath(mount_points(mountinfo)?);
             if points.is_empty() {
                 return Ok(detached);
             }
             for point in points {
-                match umount2(&point, MntFlags::UMOUNT_NOFOLLOW) {
-                    Ok(()) => {
-                        detached.count += 1;
-                        detached.base |= point == base;
-                    }
+                let target = match point.strip_prefix(&base) {
+                    Ok(inner) if !inner.as_os_str().is_empty() => through_entry.join(inner),
+                    _ => return Err(io::Error::other(Kept(CHANGED))),
+                };
+                match umount2(&target, MntFlags::UMOUNT_NOFOLLOW) {
+                    Ok(()) => detached += 1,
                     Err(Errno::EINVAL | Errno::ENOENT) => {}
                     Err(error) => {
                         tracing::warn!(job_id = spool.job_id, mount = %point.display(), %error,
@@ -515,8 +551,7 @@ impl SpoolRoot {
                     continue;
                 }
             }
-            let opened = self
-                .open_entry(kind, &name)
+            let opened = open_child(&self.directory, &name, OFlag::O_RDONLY | OFlag::O_DIRECTORY)
                 .and_then(|directory| Ok((rootfs_roots(kind, &directory)?, directory.metadata()?)));
             match opened {
                 Ok((roots, metadata)) => candidates.push(JobSpool {
@@ -526,6 +561,10 @@ impl SpoolRoot {
                     metadata,
                     name,
                 }),
+                Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                    tracing::warn!(job_id, root = %self.path.display(),
+                        "kept {}: a mount sits on the directory itself", kind.label())
+                }
                 Err(error) => tracing::warn!(job_id, root = %self.path.display(), %error,
                     "skipped unsafe or unreadable {}", kind.label()),
             }
@@ -533,40 +572,26 @@ impl SpoolRoot {
         Ok(candidates)
     }
 
-    // A rootfs base may itself be a mount point; it is unmounted before anything is deleted.
-    fn open_entry(&self, kind: SpoolKind, name: &OsStr) -> io::Result<File> {
+    /// The entry by name, only if it is still the directory discovery saw with no mount on it.
+    fn open_discovered(&self, spool: &JobSpool) -> io::Result<File> {
         let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY;
-        match open_child(&self.directory, name, flags) {
-            Err(error)
-                if kind == SpoolKind::Rootfs && error.raw_os_error() == Some(libc::EXDEV) =>
-            {
-                // `open_child` already refused any name but a single component, so this stays beneath.
-                Ok(openat(
-                    &self.directory,
-                    name,
-                    flags | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
-                    Mode::empty(),
-                )?
-                .into())
+        let directory = match open_child(&self.directory, &spool.name, flags) {
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                return Err(io::Error::other(Kept(CHANGED)))
             }
-            result => result,
-        }
-    }
-
-    /// The entry after unmounting; only a mount removed from the entry itself may change its identity.
-    pub(crate) fn reopen(&self, spool: &JobSpool, unmounted: Unmounted) -> io::Result<JobSpool> {
-        let directory = open_child(
-            &self.directory,
-            &spool.name,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY,
-        )?;
-        let metadata = directory.metadata()?;
-        if !unmounted.base && !same_identity(&metadata, &spool.metadata) {
+            opened => opened?,
+        };
+        if !same_identity(&directory.metadata()?, &spool.metadata) {
             return Err(io::Error::other(Kept(CHANGED)));
         }
+        Ok(directory)
+    }
+
+    /// The entry after unmounting, with the roots its layers left behind.
+    pub(crate) fn reopen(&self, spool: &JobSpool) -> io::Result<JobSpool> {
+        let directory = self.open_discovered(spool)?;
         Ok(JobSpool {
             roots: rootfs_roots(spool.kind, &directory)?,
-            metadata,
             ..spool.clone()
         })
     }
@@ -606,12 +631,8 @@ impl SpoolRoot {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let mut name = spool.name.clone();
-        name.push(format!(
-            ".{now}.{}.{}",
-            SEQUENCE.fetch_add(1, Ordering::Relaxed),
-            spool.metadata.ino()
-        ));
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = trash_name(&spool.name, now, sequence, spool.metadata.ino());
         renameat2(
             &self.directory,
             spool.name.as_os_str(),
@@ -647,11 +668,11 @@ impl SpoolRoot {
         };
         let mut leftovers = Vec::new();
         for name in directory_names(&trash.directory)? {
-            let job_id = name
-                .to_str()
-                .and_then(|name| name.split_once('.'))
-                .and_then(|(original, _)| canonical_rootfs_job_id(OsStr::new(original)))
-                .unwrap_or(0);
+            let Some((job_id, approved)) = parse_trash_name(&name) else {
+                tracing::warn!(root = %trash.path.display(), entry = ?name,
+                    "kept container trash entry: its name is not one Spur writes; remove it by hand");
+                continue;
+            };
             let opened = open_child(
                 &trash.directory,
                 &name,
@@ -666,8 +687,7 @@ impl SpoolRoot {
                     continue;
                 }
             };
-            let approved = name.to_str().and_then(|name| name.rsplit('.').next());
-            if approved != Some(metadata.ino().to_string().as_str()) {
+            if approved != metadata.ino() {
                 tracing::warn!(root = %trash.path.display(), entry = ?name,
                     "kept container trash entry: it is not the directory moved there; remove it by hand");
                 continue;

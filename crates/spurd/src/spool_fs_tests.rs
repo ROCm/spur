@@ -639,3 +639,24 @@ fn a_stop_request_halts_deletion_and_keeps_the_rest() {
     assert_eq!(kept_reason(&error), Some("stopped for agent shutdown"));
     assert!(root.join("job1/output").is_file());
 }
+
+#[test]
+fn trash_names_round_trip_and_nothing_else_parses() {
+    let written = trash_name(OsStr::new("step_7_2"), 1_700_000_000_000_000_000, 3, 42);
+    assert_eq!(written, "step_7_2.1700000000000000000.3.42");
+    assert_eq!(parse_trash_name(&written), Some((7, 42)));
+    for name in [
+        "unknown.42",
+        "job_1.42",
+        "job_1.5.0",
+        "job_01.5.0.42",
+        "job_1.05.0.42",
+        "job_1.5.+0.42",
+        "job_1.5.0.42.",
+        "job_1.5.0.42.9",
+        "my-image.5.0.42",
+        "42",
+    ] {
+        assert_eq!(parse_trash_name(OsStr::new(name)), None, "{name}");
+    }
+}

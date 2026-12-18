@@ -289,7 +289,7 @@ def test_startup_moves_orphan_container_rootfs_to_trash_and_keeps_pending(host):
         host.root(f"{scrub(path)}; mkdir -p {path}/usr && echo 'image {job_id}' > {path}/usr/sentinel")
         host.cleanup_later(f"rm -rf --one-file-system {path}")
         if job_id != legacy:
-            host.root(f"touch {shlex.quote(markers)}/job_{job_id}")
+            host.root(f"stat -c %i {path} | tr -d '\\n' > {shlex.quote(markers)}/job_{job_id}")
         rootfs[job_id] = path
     log = host.restart()
     assert f"queued orphan container rootfs for background deletion job_id={ABSENT}" in log, log

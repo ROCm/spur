@@ -433,31 +433,38 @@ the only persistent queue, deleted without asking the controller again.
 Unnamed container rootfs dirs (`job_<id>`, `step_<id>_<step>`, step ids from
 0; `--container-name` refuses these forms) under `container::container_dir()`
 are candidates too, but only with a marker file in the daemon-private
-`spur:automatic` dir that `setup_rootfs` writes before populating the rootfs
-(legacy and named dirs have none). Markers go with the rootfs on teardown and
+`spur:automatic` dir holding the dir's inode. `setup_rootfs` writes it right
+after it creates the dir exclusively, before populating it, and again for the
+dir extraction gets after a failed overlay attempt removed the first; a dir
+that already existed is extracted into unmarked, with no overlay attempt, since
+overlay rollback removes the dir (legacy, named and replaced dirs have no
+matching marker). Markers go with the rootfs on teardown and
 startup prunes markers whose dir is gone. Candidates are keyed by the same job
 id and gated the same way; `/proc/<pid>/root` joins the inventory, and a rootfs
 counts as held when its base or overlay `merged` root inode is held (no full
 walk). Holders are classified with the same pinned per-namespace inventory as
 spools, so a pivoted container's root counts. A mount in the host
 or any scanned namespace whose source is the rootfs or a subtree of it (same
-device, `root` field under the rootfs path) keeps it. Mounts at or beneath the
-base are unmounted deepest-first without `MNT_DETACH`, for up to four rounds;
-any that remain keep it. The entry is then reopened: its identity may change
-only when a mount on the entry itself was removed, and the uncovered directory
-is checked against held inodes. Still in the startup worker, under the job's
+device, `root` field under the rootfs path) keeps it. The entry is opened and
+must still be the discovered inode with no mount on it; otherwise it is kept
+and nothing is unmounted. Mounts beneath the base are unmounted deepest-first
+through that descriptor (`/proc/self/fd/<fd>/<layer>`) without `MNT_DETACH`,
+for up to four rounds; any that remain keep it. The entry is then reopened
+under the same identity rule, and the dirs its layers hid are checked against
+held inodes. Still in the startup worker, under the job's
 lifecycle lock, the entry is renamed (`RENAME_NOREPLACE`, a wall-clock and inode suffix)
 into `spur:trash` in the container dir (opened beneath the root, owner-only:
 spool-root checks plus no group/other access), so a relaunch never finds the
 old tree at its path; a rename that fails, or whose moved entry no longer
 matches, keeps it in place for the next start (unless moving it back fails too,
 which is logged and leaves it in the trash). The trash scan skips any entry
-whose inode differs from the one in its name, so only moved trees are deleted.
+whose name is not exactly `<rootfs>.<nanos>.<seq>.<inode>` or whose inode
+differs from the one in its name. It does not look for holders again.
 The trash is emptied after the
 agent serves, one entry at a time, without the lock, with no time budget and a
 stop flag set when the agent exits by any path. Entries left by an
-interrupted run are found by discovery and deleted without asking the
-controller.
+interrupted run are found by the background worker's own trash scan and
+deleted without asking the controller.
 Binds are matched only on the container dir's filesystem, so a bind of an
 overlay layer's subtree is not detected.
 

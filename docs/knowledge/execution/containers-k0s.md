@@ -18,7 +18,7 @@ a controller-driven k0s layer whose k0s process is owned by systemd, not by
   extraction.
 - Named containers reuse an existing rootfs directory across jobs; names shaped
   like unnamed rootfs dirs (`job_<id>`, `step_<id>_<step>`) are rejected. Unnamed
-  ones are marked in `spur:automatic` and torn down after the job
+  ones are marked in `spur:automatic` when setup creates their dir and torn down after the job
   (`cleanup_rootfs`); marked crash leftovers are moved into `spur:trash` and
   removed by the startup orphan pass.
 - `mksquashfs` (import) and `unsquashfs` (extraction) both come from

@@ -230,11 +230,13 @@ and not writable by group or others.
 
 * Only unnamed rootfs directories that this version of ``spurd`` created are
   considered: ``job_<id>`` for a job and ``step_<id>_<step>`` for a step, each
-  recorded by an empty file in ``spur:automatic`` inside the container
-  directory. ``spurd`` creates that directory owned by itself with mode
-  ``0700``; if it has another owner or mode, launches still work but their
-  root filesystems are not recorded (``could not mark automatic rootfs`` is
-  logged) and startup keeps them. Named containers and
+  recorded by a file in ``spur:automatic`` inside the container directory that
+  holds the directory's inode number. A launch records a directory only when
+  it creates it; one that already existed, or that later replaced a recorded
+  one, has no matching record. ``spurd`` creates ``spur:automatic`` owned by
+  itself with mode ``0700``; if it has another owner or mode, launches still
+  work but their root filesystems are not recorded (``could not record
+  automatic rootfs`` is logged) and startup keeps them. Named containers and
   directories left by an older version carry no record and are never touched
   at startup. ``--container-name`` rejects the unnamed forms.
 * The controller confirmation and the job checks above apply. A process whose
@@ -243,26 +245,34 @@ and not writable by group or others.
   container running in it. A bind mount of
   the rootfs directory or anything under it on the same filesystem, in the
   agent's or a running process's mount namespace, keeps it. A bind of something
-  inside an overlay or tmpfs layer is not detected.
-* Every mount at or beneath the rootfs (overlay ``lower``, ``upper`` and
-  ``merged``, or a mount on the directory itself) is unmounted first, without a
-  lazy detach. If one stays mounted the directory is kept, possibly with other
-  layers already unmounted, and ``kept container rootfs: a mount beneath it
-  could not be unmounted`` is logged; the next start tries again. Do not mount
-  anything of your own beneath an unnamed rootfs: startup detaches every idle
-  mount there.
+  inside an overlay or tmpfs layer is not detected. Unlike a job spool, the
+  files inside a rootfs are not checked one by one: a descriptor held only
+  through a mount that was since lazily detached, or opened after the check,
+  does not keep it, and its holder finds the directory emptied.
+* Every mount beneath the rootfs (overlay ``lower``, ``upper`` and ``merged``)
+  is unmounted first, without a lazy detach, and only while the directory is
+  still the one found at the start of the pass. A directory that was replaced
+  since, or that has a mount on the directory itself, is kept with nothing
+  unmounted (``kept container rootfs: changed since discovery`` or ``a mount
+  sits on the directory itself``). If a mount beneath it stays mounted the
+  directory is kept, possibly with other layers already unmounted, and ``kept
+  container rootfs: a mount beneath it could not be unmounted`` is logged; the
+  next start tries again. Do not mount anything of your own beneath an unnamed
+  rootfs: startup detaches every idle mount there.
 * The pass then moves the directory, still under its job's lock, into
   ``spur:trash`` inside the container directory, so its job's path is free
   before the agent accepts work. The trash must be owned by the ``spurd`` user
   and accessible only to it; ``spurd`` creates it that way. If the move fails
   the directory, now unmounted, is normally kept for the next start. A trash
-  entry that is not the directory ``spurd`` moved there is never deleted; it
-  logs ``kept container trash entry`` on each start until removed by hand.
+  entry whose name is not one ``spurd`` writes, or whose inode differs from the
+  one in its name, is never deleted; it logs ``kept container trash entry`` on
+  each start until removed by hand.
 * The trash is emptied in the background after ``spurd`` starts serving, one
   directory at a time, with no time limit, so a large image does not delay
   startup; until then it holds the disk space. Stopping ``spurd`` halts the
   deletion, and every start deletes whatever is left in the trash without
-  asking the controller, even when the pass itself is skipped. A trash entry
+  asking the controller or checking for holders again, even when the pass
+  itself is skipped. A trash entry
   that holds a mount or a tree deeper than 256 levels logs ``kept container
   rootfs: <reason>``, and one that is not a plain directory logs ``skipped
   unexpected container trash entry``, on each start; remove these by hand.

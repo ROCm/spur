@@ -423,7 +423,7 @@ fn automatic_only(
     if kind != SpoolKind::Rootfs {
         return spools;
     }
-    // Past the deadline the agent may be serving; a launch marks before it creates the dir.
+    // Past the deadline the agent may be serving, and a relaunch could be recording the same name.
     let prune = if Instant::now() < deadline {
         root.prune_automatic_markers()
     } else {
@@ -615,21 +615,21 @@ fn move_to_trash(
     })
 }
 
-/// Unmounts a confirmed orphan rootfs and reopens it; `None` when a process holds the uncovered directory.
+/// Unmounts a confirmed orphan rootfs and reopens it; `None` when a process holds a directory a layer hid.
 fn unmount_rootfs(
     candidate: &Candidate,
     held: &HashSet<(u64, u64)>,
     mountinfo: &Path,
 ) -> io::Result<(usize, Option<JobSpool>)> {
-    let unmounted = candidate
+    let detached = candidate
         .root
         .unmount_beneath(&candidate.spool, mountinfo)?;
-    let spool = candidate.root.reopen(&candidate.spool, unmounted)?;
-    // The directory a mount hid is not among the identities discovered for the entry.
+    let spool = candidate.root.reopen(&candidate.spool)?;
+    // A directory a layer hid is not among the identities discovered for the entry.
     if spool.identities().any(|id| held.contains(&id)) {
-        return Ok((unmounted.count, None));
+        return Ok((detached, None));
     }
-    Ok((unmounted.count, Some(spool)))
+    Ok((detached, Some(spool)))
 }
 
 /// Deletes the container rootfs trees in the trash after the agent serves; no job lock is needed.
@@ -1490,8 +1490,8 @@ mod tests {
             layers.push(base);
         }
         let mounted_base = containers.join("job_3");
-        crate::spool_fs::mark_automatic_rootfs(&containers, std::ffi::OsStr::new("job_3")).unwrap();
         fs::create_dir_all(mounted_base.join("underneath")).unwrap();
+        crate::spool_fs::mark_automatic_rootfs(&containers, std::ffi::OsStr::new("job_3")).unwrap();
         nix::mount::mount(
             Some("tmpfs"),
             &mounted_base,
@@ -1516,7 +1516,8 @@ mod tests {
             vec![(containers.clone(), SpoolKind::Rootfs)],
             Instant::now() + STARTUP_CLEANUP_BUDGET,
         );
-        assert_eq!((candidates.len(), leftovers.len()), (3, 0));
+        // A mount on the base itself is not a layout Spur makes, so that entry is never a candidate.
+        assert_eq!((candidates.len(), leftovers.len()), (2, 0));
         // Mount teardown needs the kernel table; unrelated host processes are not fixtures.
         let inventory = Inventory {
             protected: HashSet::new(),
@@ -1524,17 +1525,14 @@ mod tests {
         };
         let deadline = Instant::now() + STARTUP_CLEANUP_BUDGET;
         let summary = clean_inactive(candidates, &paths, &inventory, deadline);
-        assert_eq!(summary.pending_rootfs.len(), 2);
+        assert_eq!(summary.pending_rootfs.len(), 1);
         assert_eq!(summary.retained, 1);
         let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
         assert!(!mounts.contains(layers[0].to_str().unwrap()));
         assert!(mounts.contains(layers[1].join("upper").to_str().unwrap()));
         delete_pending_rootfs(summary.pending_rootfs, Arc::new(AtomicBool::new(false))).await;
         assert!(!layers[0].exists());
-        assert!(
-            !mounted_base.exists(),
-            "a base that was itself a mount point is removed too"
-        );
+        assert!(mounted_base.join("on-the-mount").is_file());
         assert!(layers[1].join("upper/data").is_file());
     }
 }

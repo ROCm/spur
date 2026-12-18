@@ -517,7 +517,7 @@ Container names and leftover container root filesystems
   longer be launched by name; rename its directory under the container
   directory and launch with the new name. Rename a ``job_<id>`` directory
   before a job with that id can run on the node: an unnamed launch of that job
-  builds in that directory and removes it afterwards.
+  builds in that directory, and the job's teardown removes it.
 - Startup cleanup removes only unnamed root filesystems that the new ``spurd``
   recorded in ``spur:automatic``. Directories left by a crash before the upgrade
   are kept. Nothing on disk tells an old unnamed ``job_<id>`` from an old named
@@ -525,7 +525,8 @@ Container names and leftover container root filesystems
 
   1. Confirm with the controller that the job has ended.
   2. Stop ``spurd``. This does not stop the job: a ``spurstepd`` can survive
-     it. As root, run the first block with the directory's path. It lists
+     it, so first check that ``pgrep -af spurstepd`` shows no supervisor for
+     the job's id. As root, run the first block with the directory's path. It lists
      processes whose root or working directory is in the directory or its
      ``merged`` layer, which is how a running container appears from the
      host; a process that only holds a file open there is not listed.
