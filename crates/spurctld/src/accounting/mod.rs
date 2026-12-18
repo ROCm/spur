@@ -6,6 +6,7 @@ mod fairshare;
 mod grpc;
 mod notifier;
 pub(crate) mod preemption;
+pub(crate) mod qos_level;
 mod reconcile;
 pub(crate) mod txn;
 
@@ -393,9 +394,9 @@ pub async fn association_maps(pool: &PgPool) -> anyhow::Result<crate::associatio
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
-            if !set.is_empty() {
-                allowed_qos.insert(key, set);
-            }
+            // Insert even when the set is empty: the key's presence means a
+            // list applies, and an empty one allows no QOS.
+            allowed_qos.insert(key, set);
         }
     }
 
@@ -409,11 +410,6 @@ pub async fn association_maps(pool: &PgPool) -> anyhow::Result<crate::associatio
         .collect();
 
     let accounts = db::list_accounts(pool).await?;
-    // No account allow-list map: list_users already folds it into allowed_qos.
-    let account_default_qos: HashMap<String, String> = accounts
-        .iter()
-        .filter_map(|a| a.default_qos.clone().map(|dq| (a.name.clone(), dq)))
-        .collect();
     let parent_of: HashMap<String, String> = accounts
         .into_iter()
         .filter_map(|account| {
@@ -435,7 +431,6 @@ pub async fn association_maps(pool: &PgPool) -> anyhow::Result<crate::associatio
         allowed_qos,
         admin_level,
         coordinators,
-        account_default_qos,
         loaded: true,
     })
 }

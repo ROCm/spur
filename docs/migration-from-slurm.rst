@@ -129,6 +129,18 @@ Accounting entities map directly from Slurm:
 - The ``[accounting] require_association`` setting is the equivalent of Slurm's
   ``AccountingStorageEnforce=associations``.
 - The ``default_qos`` setting is the equivalent of Slurm's fallback QOS.
+- Account and user ``qos`` lists, ``qos+=``/``qos-=``, and account
+  ``defaultqos`` inherit down the account tree as in Slurm. Slurm's ``root``
+  association always carries a list; in Spur the top of the tree allows every
+  QOS until some account sets one. A ``qos-=`` of a list's last name that
+  would open an association to every QOS is refused instead of inheriting.
+  Deleting a QOS that is the only name on a ``qos=`` list is refused too;
+  Slurm empties the list, which then inherits. An account with sub-accounts
+  or users cannot be deleted; Slurm deletes everything under it, user
+  associations included, and refuses only when that would remove a user's
+  default account or jobs are running. Deleting a QOS also clears the defaults that name it, so the
+  nearest account default applies; Slurm leaves such an association with no
+  usable default. See :doc:`/admin-guide/accounting`.
 - The ``[auth] private_data`` setting is the equivalent of the ``slurm.conf``
   side of Slurm's ``PrivateData`` (see :ref:`private-data`). Like Slurm, it is
   unset by default, so every user sees every job. ``"jobs"``, ``"usage"``,
