@@ -710,4 +710,53 @@ mod tests {
             "a SpurJob carries no script, so the operator can launch it"
         );
     }
+
+    #[test]
+    fn the_scheduler_meets_the_launch_contract() {
+        use spur_core::launch_contract::{BehaviorId, Column, Layer};
+
+        let mut k8s = node("k1");
+        k8s.source = NodeSource::Kubernetes {
+            namespace: "spur".into(),
+        };
+        let now = Utc::now();
+        for column in Column::all() {
+            let job = job_with(column.reference_spec());
+            for behavior in BehaviorId::ALL {
+                let observed = match behavior {
+                    BehaviorId::NeedsNativeNodes => {
+                        Some(!NodePlacement::new(&job).eligible(&k8s, &[], now))
+                    }
+                    BehaviorId::ClientAttached
+                    | BehaviorId::RequeueAllowed
+                    | BehaviorId::CancelledOnPrologFailure
+                    | BehaviorId::NeedsCommand
+                    | BehaviorId::RegistersAllocation
+                    | BehaviorId::AcceptsClusterRequest
+                    | BehaviorId::RunsAgainAfterStart
+                    | BehaviorId::Suspendable
+                    | BehaviorId::PreemptionSuspends
+                    | BehaviorId::StartReleasedAtDispatch
+                    | BehaviorId::ClusterEnvironment
+                    | BehaviorId::ClusterStartGate
+                    | BehaviorId::BatchHostByDefault
+                    | BehaviorId::OneTaskPerNode
+                    | BehaviorId::HoldsForInteractiveSession => None,
+                };
+                assert_eq!(
+                    observed.is_some(),
+                    behavior.owner() == Layer::Scheduler,
+                    "{behavior:?} is checked here exactly when the scheduler owns it"
+                );
+                if let Some(observed) = observed {
+                    let expected = behavior.expected(column);
+                    assert_eq!(
+                        observed, expected.value,
+                        "{behavior:?} for {column:?}: {}",
+                        expected.reason
+                    );
+                }
+            }
+        }
+    }
 }

@@ -26,8 +26,8 @@ use spur_core::config::{EnforcePartLimits, HealthCheck, NodeInventory, SlurmConf
 use spur_core::core_layout::{CoreLayout, NodeCoreSettings};
 use spur_core::end_reason::{Actor, CancelProvenance, LastRequeue, NodeFailure};
 use spur_core::job::{
-    effective_gpus, effective_memory_mb, Job, JobId, JobSpec, JobState, NodeCompleteError,
-    PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
+    effective_gpus, effective_memory_mb, ClientEndRefusal, Job, JobId, JobSpec, JobState,
+    NodeCompleteError, PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
 };
 use spur_core::k0s::{K0sClusterState, K8sJobCluster};
 use spur_core::node::{Node, NodeEvent, NodeSource, NodeState};
@@ -111,7 +111,7 @@ fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Re
 
 /// A job that may not run again ends when preempted; a requeue would re-pend it. A cluster job is
 /// never suspended either: its cluster runs outside the job, so a suspend would stop nothing.
-fn preemption_mode_for(spec: &JobSpec, mode: PreemptMode) -> PreemptMode {
+pub(crate) fn preemption_mode_for(spec: &JobSpec, mode: PreemptMode) -> PreemptMode {
     match mode {
         PreemptMode::Requeue if !spec.may_run_again_after_start() => PreemptMode::Cancel,
         PreemptMode::Suspend if spec.k8s.is_some() => PreemptMode::Cancel,
@@ -986,8 +986,7 @@ fn epilog_hook_context(job_id: JobId, job: Option<&Job>) -> spur_core::hooks::Ho
 /// run. salloc and native srun allocations run no script of their own.
 fn runs_per_node(job: &Job) -> bool {
     job.script_placement() == spur_core::script_placement::ResolvedPlacement::AllNodes
-        && !job.srun_step_dispatch
-        && !job.spec.interactive
+        && job.runs_own_script()
 }
 
 /// A node's exit that ends only its own copy, reported as `JobCopyExited`. A
@@ -2693,8 +2692,8 @@ impl ClusterManager {
                 .ok_or_else(|| anyhow::anyhow!("job {} not found", job_id))?;
             spur_core::auth::check_job_owner(user, caller_is_admin, &job.spec.user, "requeue")
                 .map_err(anyhow::Error::from)?;
-            // Interactive/srun allocations have no batch script to re-run.
-            if job.spec.interactive || job.spec.srun_job || job.spec.pty {
+            // Allocations and pty launches have no batch script to re-run.
+            if !job.spec.requeue_allowed() {
                 anyhow::bail!("job {} is interactive and cannot be requeued", job_id);
             }
             if !job.spec.may_run_again_after_start() {
@@ -2795,12 +2794,12 @@ impl ClusterManager {
             let job = jobs
                 .get(&job_id)
                 .ok_or(SrunCompleteError::NotFound(job_id))?;
-            if !job.spec.srun_job {
-                return Err(SrunCompleteError::NotSrunJob(job_id));
-            }
-            if !job.srun_step_dispatch {
-                return Err(SrunCompleteError::NotStepDispatch(job_id));
-            }
+            job.client_ends_run().map_err(|refusal| match refusal {
+                ClientEndRefusal::NotSrun => SrunCompleteError::NotSrunJob(job_id),
+                ClientEndRefusal::NotDispatchedAsAllocation => {
+                    SrunCompleteError::NotStepDispatch(job_id)
+                }
+            })?;
             // Ownership before the terminal check, so a non-owner never learns
             // whether the job finished and never gets a free idempotent Ok.
             Self::check_job_owner_for(user, &job.spec.user, "complete", operates_jobs).map_err(

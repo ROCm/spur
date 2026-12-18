@@ -78,6 +78,7 @@ cargo clippy --workspace --exclude spur-ffi --all-targets --locked  # no warning
 cargo test --locked                                                 # all tests pass, no external services needed
 cargo shear --locked --deny-warnings                                # no unused dependencies (cargo +stable install --locked cargo-shear@1.14.0)
 scripts/check-knowledge-sync.sh                                     # knowledge base docs match source
+scripts/check-launch-kind.sh                                        # kind-dependent decisions go through LaunchKind
 ```
 
 ## Do Not

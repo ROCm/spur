@@ -611,10 +611,10 @@ async fn runtime_cgroup_reaped(cgroup_path: &std::path::Path) -> bool {
 pub(crate) type StepdKey = (u32, spur_core::step::StepId);
 pub(crate) type StepdMap = HashMap<StepdKey, crate::stepd::StepdDescriptor>;
 
-/// An interactive allocation owns the job's extern step, not its batch script.
+/// A launch held for an interactive session owns the job's extern step, not its batch script.
 /// Fencing and the tracked-attempt check must agree with what launch records.
-fn launch_step_id(pty: bool) -> spur_core::step::StepId {
-    if pty {
+fn launch_step_id(holds_for_session: bool) -> spur_core::step::StepId {
+    if holds_for_session {
         spur_core::step::STEP_EXTERN
     } else {
         spur_core::step::STEP_BATCH
@@ -8117,7 +8117,9 @@ impl SlurmAgent for AgentService {
             "received job launch request"
         );
 
-        let launch_step = launch_step_id(spec.pty);
+        let holds_for_session =
+            spur_core::launch_kind::LaunchFlags::from(&spec).holds_for_interactive_session();
+        let launch_step = launch_step_id(holds_for_session);
 
         if stepd_enabled {
             let already_tracked =
@@ -8587,11 +8589,11 @@ impl SlurmAgent for AgentService {
 
         let cpu_ids: Vec<u32> = alloc_result.cpu_ids.clone();
 
-        // A pty job's own step is allocation-only like `salloc`'s STEP_EXTERN,
-        // so nothing inside its stepd creates the job's cgroup — set it up
-        // here, the same way RegisterAllocation does, or the STEP_INTERACTIVE
+        // A pty job's own step is allocation-only like a registered allocation's
+        // STEP_EXTERN, so nothing inside its stepd creates the job's cgroup — set it
+        // up here, the same way RegisterAllocation does, or the STEP_INTERACTIVE
         // step that later joins it finds nothing to join.
-        let pty_cgroup_path = if spec.pty {
+        let pty_cgroup_path = if holds_for_session {
             let setup = executor::setup_cgroup(
                 executor::CgroupScope {
                     job_id,
@@ -8680,12 +8682,12 @@ impl SlurmAgent for AgentService {
             prolog_script: None,
             // A --pty job takes the legacy path, whose teardown runs no TaskEpilog, so
             // keep both task hooks off for this deferred mode rather than run an unpaired prolog.
-            task_prolog_script: if spec.pty {
+            task_prolog_script: if holds_for_session {
                 None
             } else {
                 self.hooks.task_prolog.clone()
             },
-            task_epilog_script: if spec.pty {
+            task_epilog_script: if holds_for_session {
                 None
             } else {
                 self.hooks.task_epilog.clone()
@@ -8697,7 +8699,7 @@ impl SlurmAgent for AgentService {
             gated_rdma,
             memlock: self.limits.memlock,
             cgroup: self.cgroup.clone(),
-            io_mode: if spec.pty {
+            io_mode: if holds_for_session {
                 executor::LaunchIo::Pty
             } else {
                 executor::LaunchIo::File
@@ -8731,9 +8733,9 @@ impl SlurmAgent for AgentService {
                     fabric_binding: fabric_binding.clone(),
                     gpu_binding: gpu_binding.clone(),
                     step_id: launch_step,
-                    // A `--pty` job's own step is a placeholder like `salloc`'s
-                    // extern step: the real command runs via InteractiveSession.
-                    allocation_only: spec.pty,
+                    // A `--pty` job's own step is a placeholder like a registered
+                    // allocation's extern step: the real command runs via InteractiveSession.
+                    allocation_only: holds_for_session,
                     container_rootfs_mode: launch_cfg
                         .container
                         .as_ref()
@@ -15878,6 +15880,52 @@ mod tests {
     fn an_interactive_allocation_is_recorded_as_the_extern_step() {
         assert_eq!(launch_step_id(true), spur_core::step::STEP_EXTERN);
         assert_eq!(launch_step_id(false), spur_core::step::STEP_BATCH);
+    }
+
+    #[test]
+    fn the_agent_meets_the_launch_contract() {
+        use spur_core::launch_contract::{BehaviorId, Column, Layer};
+        use spur_core::launch_kind::LaunchFlags;
+
+        for column in Column::all() {
+            let launched = column.reference_proto_spec();
+            for behavior in BehaviorId::ALL {
+                let observed = match behavior {
+                    BehaviorId::HoldsForInteractiveSession => {
+                        let holds = LaunchFlags::from(&launched).holds_for_interactive_session();
+                        Some(launch_step_id(holds) == spur_core::step::STEP_EXTERN)
+                    }
+                    BehaviorId::NeedsNativeNodes
+                    | BehaviorId::ClientAttached
+                    | BehaviorId::RequeueAllowed
+                    | BehaviorId::CancelledOnPrologFailure
+                    | BehaviorId::NeedsCommand
+                    | BehaviorId::RegistersAllocation
+                    | BehaviorId::AcceptsClusterRequest
+                    | BehaviorId::RunsAgainAfterStart
+                    | BehaviorId::Suspendable
+                    | BehaviorId::PreemptionSuspends
+                    | BehaviorId::StartReleasedAtDispatch
+                    | BehaviorId::ClusterEnvironment
+                    | BehaviorId::ClusterStartGate
+                    | BehaviorId::BatchHostByDefault
+                    | BehaviorId::OneTaskPerNode => None,
+                };
+                assert_eq!(
+                    observed.is_some(),
+                    behavior.owner() == Layer::Agent,
+                    "{behavior:?} is checked here exactly when the agent owns it"
+                );
+                if let Some(observed) = observed {
+                    let expected = behavior.expected(column);
+                    assert_eq!(
+                        observed, expected.value,
+                        "{behavior:?} for {column:?}: {}",
+                        expected.reason
+                    );
+                }
+            }
+        }
     }
 
     // A supervised job has no tracked pid, so exec and attach enter through the

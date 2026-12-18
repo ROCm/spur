@@ -120,13 +120,13 @@ pub struct LaunchFlags {
 }
 
 impl LaunchFlags {
-    /// salloc wins over srun, and `pty` only refines an srun allocation, so every flag
-    /// combination has exactly one kind.
+    /// srun wins over salloc, as dispatch and completion have always treated a stored spec with
+    /// both, and `pty` only refines an srun allocation, so every flag combination has one kind.
     pub fn kind(self) -> LaunchKind {
-        if self.interactive {
-            LaunchKind::Allocation(AllocationOrigin::Salloc)
-        } else if self.srun_job {
+        if self.srun_job {
             LaunchKind::Allocation(AllocationOrigin::Srun { pty: self.pty })
+        } else if self.interactive {
+            LaunchKind::Allocation(AllocationOrigin::Salloc)
         } else if self.has_script {
             LaunchKind::Batch
         } else {
@@ -179,6 +179,13 @@ impl From<&spur_proto::proto::JobSpec> for LaunchFlags {
 impl JobSpec {
     pub fn launch_kind(&self) -> LaunchKind {
         LaunchFlags::from(self).kind()
+    }
+
+    /// Whether `RequeueJob` may send the job's run back to the queue. A launch that only holds its
+    /// node for an interactive session has no script to run again, whatever its kind.
+    pub fn requeue_allowed(&self) -> bool {
+        let flags = LaunchFlags::from(self);
+        flags.kind().requeue_allowed() && !flags.holds_for_interactive_session()
     }
 }
 
@@ -248,8 +255,9 @@ mod tests {
     }
 
     #[test]
-    fn salloc_wins_over_srun() {
-        assert_eq!(spec(true, true, true, true).launch_kind(), SALLOC);
+    fn srun_wins_over_salloc() {
+        assert_eq!(spec(true, true, false, true).launch_kind(), SRUN);
+        assert_eq!(spec(true, true, true, true).launch_kind(), SRUN_PTY);
     }
 
     #[test]
@@ -320,6 +328,16 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_launch_held_for_an_interactive_session_cannot_be_requeued() {
+        assert!(spec(false, false, false, true).requeue_allowed());
+        assert!(spec(false, false, false, false).requeue_allowed());
+        // An older controller may have stored a pty spec without srun_job, a batch job by kind.
+        assert!(!spec(false, false, true, true).requeue_allowed());
+        assert!(!spec(false, true, true, true).requeue_allowed());
+        assert!(!spec(true, false, false, true).requeue_allowed());
     }
 
     #[test]
