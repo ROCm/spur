@@ -388,6 +388,7 @@ fn a_step_ending_in_grace_frees_the_node_it_kept() {
             exit_code: None,
             pty: false,
             job_shell: false,
+            joined_by: None,
         }),
     });
     per_node_victim_with_a_finished_copy(&cm);
