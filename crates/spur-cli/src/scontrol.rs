@@ -183,6 +183,9 @@ pub enum ScontrolCommand {
         /// Segment size for jobs that request none (Slurm DefSegmentSize)
         #[arg(long)]
         def_segment_size: Option<u32>,
+        /// Every job holds its topology base blocks alone (Slurm Exclusive=TOPO)
+        #[arg(long)]
+        exclusive_topo: bool,
     },
     /// Update a partition
     #[command(name = "update-partition")]
@@ -280,6 +283,9 @@ pub enum ScontrolCommand {
         /// Segment size for jobs that request none; 0 clears it
         #[arg(long)]
         def_segment_size: Option<u32>,
+        /// Whether every job holds its topology base blocks alone
+        #[arg(long)]
+        exclusive_topo: Option<bool>,
     },
     /// Delete a partition
     #[command(name = "delete-partition")]
@@ -478,6 +484,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             qos,
             topology,
             def_segment_size,
+            exclusive_topo,
         } => {
             create_partition(
                 &args.controller,
@@ -502,6 +509,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
                 &qos,
                 &topology,
                 def_segment_size,
+                exclusive_topo,
                 PartitionLimitArgs::default(),
             )
             .await
@@ -537,6 +545,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             qos,
             topology,
             def_segment_size,
+            exclusive_topo,
         } => {
             let selector_map = match selector {
                 Some(ref s) => parse_selector(s)?,
@@ -573,6 +582,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
                 qos,
                 topology,
                 def_segment_size,
+                exclusive_topo,
                 ..Default::default()
             };
             update_partition(&args.controller, req).await
@@ -1323,10 +1333,19 @@ fn format_gpu_topology(
 }
 
 /// Spur never isolates whole topology blocks, so only Slurm's default is accepted.
-fn reject_exclusive_topo(value: &str) -> Result<()> {
-    match value.to_ascii_lowercase().as_str() {
-        "no" | "0" | "false" => Ok(()),
-        "yes" | "1" | "true" => bail!("ExclusiveTopo=YES is not supported"),
+/// Slurm's partition `Exclusive=TOPO` and the deprecated `ExclusiveTopo=YES`.
+fn parse_exclusive_topo(key: &str, value: &str) -> Result<bool> {
+    let value_lower = value.to_ascii_lowercase();
+    if key.eq_ignore_ascii_case("exclusive") {
+        return match value_lower.as_str() {
+            "topo" => Ok(true),
+            "no" => Ok(false),
+            _ => bail!("Exclusive={value} is not supported; use Exclusive=TOPO or Exclusive=NO"),
+        };
+    }
+    match value_lower.as_str() {
+        "yes" | "1" | "true" => Ok(true),
+        "no" | "0" | "false" => Ok(false),
         _ => bail!("invalid value for ExclusiveTopo=: '{value}'"),
     }
 }
@@ -1555,6 +1574,7 @@ struct PartitionCreateParams {
     qos: String,
     topology: String,
     def_segment_size: Option<u32>,
+    exclusive_topo: bool,
     limits: PartitionLimitArgs,
 }
 
@@ -1587,6 +1607,7 @@ fn parse_partition_create_params(params: &[String]) -> Result<PartitionCreatePar
         qos: String::new(),
         topology: String::new(),
         def_segment_size: None,
+        exclusive_topo: false,
         limits: PartitionLimitArgs::default(),
     };
 
@@ -1617,7 +1638,9 @@ fn parse_partition_create_params(params: &[String]) -> Result<PartitionCreatePar
                             .map_err(|_| invalid_value("PreemptExemptTime", value))?,
                     );
                 }
-                "exclusivetopo" => reject_exclusive_topo(value)?,
+                "exclusivetopo" | "exclusive" => {
+                    parsed.exclusive_topo = parse_exclusive_topo(key, value)?
+                }
                 "gracetime" => {
                     parsed.grace_time = Some(
                         value
@@ -1684,6 +1707,7 @@ async fn parse_and_create_partition(controller: &str, params: &[String]) -> Resu
         &p.qos,
         &p.topology,
         p.def_segment_size,
+        p.exclusive_topo,
         p.limits,
     )
     .await?;
@@ -2037,6 +2061,7 @@ fn partition_update_request(
     let mut qos: Option<String> = None;
     let mut topology: Option<String> = None;
     let mut def_segment_size: Option<u32> = None;
+    let mut exclusive_topo: Option<bool> = None;
     let mut limits = PartitionLimitArgs::default();
 
     for param in params {
@@ -2083,7 +2108,9 @@ fn partition_update_request(
                     || value == "1"
                     || value.eq_ignore_ascii_case("true");
             }
-            "exclusivetopo" => reject_exclusive_topo(value)?,
+            "exclusivetopo" | "exclusive" => {
+                exclusive_topo = Some(parse_exclusive_topo(key, value)?)
+            }
             "gracetime" => grace_time = Some(value.parse().map_err(|_| invalid())?),
             "cleargracetime" => {
                 clear_grace_time = crate::boolean::parse_bool(key, value).map_err(|_| invalid())?
@@ -2157,6 +2184,7 @@ fn partition_update_request(
         def_cpu_per_gpu: limits.def_cpu_per_gpu,
         topology,
         def_segment_size,
+        exclusive_topo,
     })
 }
 
@@ -2411,6 +2439,7 @@ async fn create_partition(
     qos: &str,
     topology: &str,
     def_segment_size: Option<u32>,
+    exclusive_topo: bool,
     limits: PartitionLimitArgs,
 ) -> Result<()> {
     let channel = crate::authclient::connect(controller)
@@ -2449,6 +2478,7 @@ async fn create_partition(
             def_cpu_per_gpu: limits.def_cpu_per_gpu.filter(|v| *v != 0),
             topology: topology.to_string(),
             def_segment_size: def_segment_size.filter(|&size| size > 0),
+            exclusive_topo,
         })
         .await
         .context("failed to create partition")?;
@@ -2707,6 +2737,9 @@ fn format_partition_detail(part: &spur_proto::proto::PartitionInfo) -> String {
     if let Some(size) = part.def_segment_size {
         let _ = writeln!(out, "   JobDefaults=DefSegmentSize={size}");
     }
+    if part.exclusive_topo {
+        let _ = writeln!(out, "   ExclusiveTopo=YES");
+    }
     let _ = writeln!(out, "   Nodes={}", part.nodes);
     let _ = writeln!(
         out,
@@ -2842,7 +2875,14 @@ fn format_job_detail(job: &spur_proto::proto::JobInfo) -> String {
     let _ = writeln!(
         out,
         "   Requeue={} Restarts={} BatchFlag={} Exclusive={}",
-        job.requeue as u8, job.restarts, job.batch_flag as u8, job.exclusive as u8,
+        job.requeue as u8,
+        job.restarts,
+        job.batch_flag as u8,
+        if job.exclusive_topo {
+            "TOPO".to_string()
+        } else {
+            (job.exclusive as u8).to_string()
+        },
     );
     if let Some(line) = actor_line(job) {
         let _ = writeln!(out, "   {line}");
@@ -3136,34 +3176,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exclusive_topology_accepts_only_slurms_default() {
-        for params in [
-            vec!["PartitionName=rack".into(), "ExclusiveTopo=yes".into()],
-            vec!["ExclusiveTopo=YES".into(), "PartitionName=rack".into()],
+    fn partition_exclusive_topology_accepts_both_slurm_spellings() {
+        for (key, enabled) in [
+            ("ExclusiveTopo=yes", true),
+            ("Exclusive=TOPO", true),
+            ("ExclusiveTopo=NO", false),
+            ("Exclusive=no", false),
         ] {
-            let error = parse_partition_create_params(&params).unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("ExclusiveTopo=YES is not supported"));
-            let error = partition_update_request(&params).unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("ExclusiveTopo=YES is not supported"));
+            let params: Vec<String> = vec!["PartitionName=rack".into(), key.into()];
+            let created = parse_partition_create_params(&params).unwrap();
+            assert_eq!(created.exclusive_topo, enabled, "{key}");
+            let updated = partition_update_request(&params).unwrap();
+            assert_eq!(updated.exclusive_topo, Some(enabled), "{key}");
         }
-        for params in [
-            vec!["PartitionName=rack".into(), "ExclusiveTopo=NO".into()],
-            vec!["ExclusiveTopo=no".into(), "PartitionName=rack".into()],
-        ] {
-            parse_partition_create_params(&params).expect("NO is Slurm's default");
-        }
-        let error = parse_partition_create_params(&[
-            "PartitionName=rack".into(),
-            "ExclusiveTopo=maybe".into(),
-        ])
-        .unwrap_err();
+        assert_eq!(
+            partition_update_request(&p(&["PartitionName=rack"]))
+                .unwrap()
+                .exclusive_topo,
+            None
+        );
+        let error =
+            parse_partition_create_params(&p(&["PartitionName=rack", "ExclusiveTopo=maybe"]))
+                .unwrap_err();
         assert!(error
             .to_string()
             .contains("invalid value for ExclusiveTopo="));
+        let error = parse_partition_create_params(&p(&["PartitionName=rack", "Exclusive=USER"]))
+            .unwrap_err();
+        assert!(error.to_string().contains("not supported"));
+        let shown = format_partition_detail(&spur_proto::proto::PartitionInfo {
+            name: "rack".into(),
+            exclusive_topo: true,
+            ..Default::default()
+        });
+        assert!(shown.contains("   ExclusiveTopo=YES\n"), "{shown}");
+        let job = format_job_detail(&spur_proto::proto::JobInfo {
+            job_id: 1,
+            exclusive: true,
+            exclusive_topo: true,
+            ..Default::default()
+        });
+        assert!(job.contains(" Exclusive=TOPO\n"), "{job}");
     }
 
     #[test]
