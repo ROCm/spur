@@ -36,6 +36,20 @@ Deploy
 
    Before applying, review the manifests and update namespaces, image names/tags, resource limits, and storage classes to match your environment. Ensure the ``--controller`` argument in ``spurd.yaml`` includes the ``http://`` scheme (e.g. ``http://spurctld.spur.svc.cluster.local:6817``).
 
+.. warning::
+
+   **Set the final replica count of** ``spurctld`` **before the first apply.** It cannot
+   be raised later. Each new StatefulSet ordinal starts with an empty volume from
+   ``volumeClaimTemplates``, and an empty replica that finds a running cluster which does
+   not list it refuses to start rather than form a second Raft cluster. If the count was
+   raised by mistake, scale the StatefulSet back right away. To change the count, rebuild
+   every controller from empty volumes and set ``controller.first_job_id`` above the
+   highest job id in accounting.
+
+   Only the first ``controller.peers`` entry creates the cluster, so that entry must be
+   ``spurctld-0`` and it must be up for the first start. The other replicas wait until it
+   leads.
+
 Apply manifests in order:
 
 .. code-block:: bash
