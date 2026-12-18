@@ -73,6 +73,9 @@ pub struct NamedTopology {
 pub struct TopologySet {
     entries: Vec<NamedTopology>,
     default: usize,
+    /// Slurm `TopologyParam=TopoOptional`: only jobs that request a switch
+    /// count are held to an enforced tree.
+    topo_optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,7 +96,11 @@ impl TopologySet {
             return Err(TopologySetError::DuplicateName(duplicate.name.clone()));
         }
         let default = entries.iter().position(|e| e.cluster_default).unwrap_or(0);
-        Ok(Self { entries, default })
+        Ok(Self {
+            entries,
+            default,
+            topo_optional: false,
+        })
     }
 
     pub fn single(name: &str, topology: Topology) -> Self {
@@ -105,6 +112,7 @@ impl TopologySet {
                 enforced: false,
             }],
             default: 0,
+            topo_optional: false,
         }
     }
 
@@ -114,6 +122,15 @@ impl TopologySet {
 
     pub fn cluster_default(&self) -> &NamedTopology {
         &self.entries[self.default]
+    }
+
+    pub fn with_topo_optional(mut self, topo_optional: bool) -> Self {
+        self.topo_optional = topo_optional;
+        self
+    }
+
+    pub fn topo_optional(&self) -> bool {
+        self.topo_optional
     }
 
     pub fn get(&self, name: &str) -> Option<&NamedTopology> {
