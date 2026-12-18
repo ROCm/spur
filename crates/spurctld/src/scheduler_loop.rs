@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
+use spur_core::launch_kind::PrologFailure;
 use spur_core::node::{Node, NodeSource};
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
 use spur_core::task_launch::batch_dispatched_multi_node_pmix;
@@ -583,8 +584,8 @@ async fn process_assignment_inner(
     // Run PrologSlurmctld before any node is touched. In Slurm it gates node
     // access: a failure must abort admission before allocations are registered,
     // the node prolog (prolog_slurmd) runs, or anything launches. The job is
-    // still Pending here, so a failure just requeues it (batch) or cancels it
-    // (interactive) — nothing on any node to tear down.
+    // still Pending here, so a failure just requeues it or, for an allocation,
+    // cancels it — nothing on any node to tear down.
     if let Some(prolog_ctld) = cluster.config().hooks.prolog_slurmctld.clone() {
         let ctx = spur_core::hooks::HookContext {
             job_id: assignment.job_id,
@@ -605,12 +606,17 @@ async fn process_assignment_inner(
                 error = %e,
                 "PrologSlurmctld failed"
             );
-            if job.spec.interactive {
-                if let Err(ce) = cluster.cancel_job_as_system(assignment.job_id) {
-                    error!(job_id = assignment.job_id, error = %ce, "failed to cancel job after PrologSlurmctld failure");
+            match job.spec.launch_kind().on_prolog_failure() {
+                PrologFailure::Cancel => {
+                    if let Err(ce) = cluster.cancel_job_as_system(assignment.job_id) {
+                        error!(job_id = assignment.job_id, error = %ce, "failed to cancel job after PrologSlurmctld failure");
+                    }
                 }
-            } else if let Err(re) = cluster.requeue_job(assignment.job_id) {
-                error!(job_id = assignment.job_id, error = %re, "failed to requeue job after PrologSlurmctld failure");
+                PrologFailure::Retry => {
+                    if let Err(re) = cluster.requeue_job(assignment.job_id) {
+                        error!(job_id = assignment.job_id, error = %re, "failed to requeue job after PrologSlurmctld failure");
+                    }
+                }
             }
             return false;
         }
@@ -12755,7 +12761,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn process_assignment_cancels_interactive_job_when_prolog_slurmctld_fails() {
+        async fn process_assignment_cancels_allocations_when_prolog_slurmctld_fails() {
             use spur_core::job::JobState;
 
             let script = make_script("exit 1");
@@ -12765,25 +12771,33 @@ pub(crate) mod tests {
             let (addr, cancel_calls) = spawn_mock_agent().await;
             register_node_at(&cm, "n1", addr);
 
-            let mut spec = batch_spec("prolog-slurmctld-interactive", 1);
-            spec.interactive = true;
-            let job_id = submit_and_wait(&cm, spec);
+            for (interactive, srun_job, pty) in [
+                (true, false, false),
+                (false, true, false),
+                (false, true, true),
+            ] {
+                let mut spec = batch_spec("prolog-slurmctld-allocation", 1);
+                spec.interactive = interactive;
+                spec.srun_job = srun_job;
+                spec.pty = pty;
+                let kind = spec.launch_kind();
+                let job_id = submit_and_wait(&cm, spec);
 
-            let started = process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+                let started =
+                    process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
 
-            assert!(
-                !started,
-                "a job whose PrologSlurmctld fails must not count as started"
-            );
-            // Slurm cancels an interactive job here rather than holding it —
-            // holding would strand its waiting srun with nothing to wait for.
-            settle(&cm, job_id, JobState::Cancelled);
-            // PrologSlurmctld runs before dispatch, so no node was ever
-            // launched — there is nothing to tear down.
+                assert!(
+                    !started,
+                    "a job whose PrologSlurmctld fails must not count as started ({kind:?})"
+                );
+                // Left pending, the client would wait while every scheduling pass reran the
+                // failing script.
+                settle(&cm, job_id, JobState::Cancelled);
+            }
             assert_eq!(
                 cancel_calls.load(Ordering::SeqCst),
                 0,
-                "no node should have been launched when PrologSlurmctld fails pre-dispatch"
+                "no node should have been touched when PrologSlurmctld fails pre-dispatch"
             );
         }
 

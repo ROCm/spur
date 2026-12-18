@@ -3349,6 +3349,11 @@ that refuses a node with leftover GPU processes. Keep it on when a failure
 would recur on every node, such as a check on the job's user or requested
 resources, or a shared file every node's prolog sources.
 
+When ``prolog_slurmctld`` exits non-zero, the job has not reached any node yet,
+so no node is drained and ``hold_on_prolog_fail`` does not apply. An
+interactive ``salloc`` or standalone ``srun`` is cancelled, as in Slurm, where
+only batch jobs are requeued. Any other job stays pending to be tried again.
+
 .. _epilog-timeout:
 
 Epilog timeout
