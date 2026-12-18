@@ -13940,6 +13940,7 @@ impl AgentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{executable_script, shell_path};
     use spur_core::device::Device;
     use spur_core::resource::ResourceSet;
     use tonic::Request;
@@ -19692,34 +19693,8 @@ mod tests {
         );
     }
 
-    /// Written by a child process onto a fresh inode: a write handle held here
-    /// could be inherited by a process another test is forking, and executing
-    /// the script would then fail with ETXTBSY.
-    fn hook_script(body: &str) -> tempfile::TempPath {
-        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        std::fs::remove_file(&path).unwrap();
-        let status = std::process::Command::new("sh")
-            .args([
-                "-c",
-                "printf '%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"",
-                "sh",
-            ])
-            .arg(format!("#!/bin/bash\n{body}"))
-            .arg(&path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "writing the hook script failed: {status}");
-        path
-    }
-
-    fn shell_path(path: &std::path::Path) -> String {
-        shlex::try_quote(path.to_str().unwrap())
-            .unwrap()
-            .into_owned()
-    }
-
     fn recording_hook_script(target: &std::path::Path) -> tempfile::TempPath {
-        hook_script(&format!(
+        executable_script(&format!(
             "echo \"$SPUR_SCRIPT_CONTEXT $SPUR_JOB_ID\" >> {}",
             shell_path(target)
         ))
@@ -19736,7 +19711,7 @@ mod tests {
             dir.join(format!("{name}.started")),
             dir.join(format!("{name}.release")),
         ];
-        let script = hook_script(&format!(
+        let script = executable_script(&format!(
             "touch {started}\nwhile [ ! -e {release} ] && [ -d {dir} ]; do sleep 0.01; done",
             started = shell_path(&markers[0]),
             release = shell_path(&markers[1]),
@@ -19872,7 +19847,7 @@ mod tests {
     async fn a_cancel_leaves_a_failed_launch_reserved_until_its_epilog_exits() {
         let dir = tempfile::tempdir().unwrap();
         let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
-        let hooks = [hook_script("exit 0"), epilog];
+        let hooks = [executable_script("exit 0"), epilog];
         let svc = Arc::new(agent_failing_after_prolog(
             test_reporter(),
             &hooks,
@@ -19912,7 +19887,7 @@ mod tests {
     async fn a_dropped_launch_handler_still_finishes_its_epilog_before_releasing() {
         let dir = tempfile::tempdir().unwrap();
         let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
-        let hooks = [hook_script("exit 0"), epilog];
+        let hooks = [executable_script("exit 0"), epilog];
         let svc = Arc::new(agent_failing_after_prolog(
             test_reporter(),
             &hooks,
@@ -19944,7 +19919,7 @@ mod tests {
     async fn a_failed_launch_epilog_failure_quarantines_the_node_before_releasing() {
         let (controller, reports, drains, gate) = spawn_gated_mock_controller();
         let dir = tempfile::tempdir().unwrap();
-        let hooks = [hook_script("exit 0"), hook_script("exit 1")];
+        let hooks = [executable_script("exit 0"), executable_script("exit 1")];
         let svc = Arc::new(agent_failing_after_prolog(
             test_reporter_with_controller(&controller),
             &hooks,
@@ -20181,7 +20156,7 @@ mod tests {
     async fn a_failed_launch_keeps_its_epilog_on_record_until_it_releases() {
         let dir = tempfile::tempdir().unwrap();
         let (epilog, [started, release]) = blocking_hook(dir.path(), "epilog");
-        let hooks = [hook_script("exit 0"), epilog];
+        let hooks = [executable_script("exit 0"), epilog];
         let svc = Arc::new(agent_failing_after_prolog(
             test_reporter(),
             &hooks,
@@ -20329,7 +20304,7 @@ mod tests {
     async fn a_restarted_agent_recovers_only_a_jobs_newest_attempt() {
         let (controller, _reports, _drains, gate) = spawn_gated_mock_controller();
         let dir = tempfile::tempdir().unwrap();
-        let epilog = hook_script("exit 0");
+        let epilog = executable_script("exit 0");
         let records = LaunchRecords::new(dir.path());
         let older = launch_record(91, LaunchPhase::QuarantinePending);
         let newer = LaunchRecord {
