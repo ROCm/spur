@@ -37,8 +37,8 @@ pub enum Skipped {
         rdma_device: String,
     },
     UnsupportedAddress,
-    /// A physical function with SR-IOV virtual functions enabled; its VFs are
-    /// scheduled instead, so one card is never handed out as both.
+    /// A physical function with SR-IOV virtual functions enabled. It leaves the
+    /// registry, so it is neither scheduled nor RDMA-gated.
     SriovPf {
         vfs: u32,
     },
@@ -192,8 +192,7 @@ fn log_event(event: &NicEvent) {
         NicEvent::PfHasVfs { bdf, vfs } => info!(
             %bdf,
             vfs,
-            "AI NIC physical function has virtual functions enabled; scheduling \
-             its virtual functions, not the physical function"
+            "AI NIC physical function has virtual functions enabled; not scheduling it"
         ),
     }
 }
@@ -272,13 +271,6 @@ fn discover_nic(
     rdma: &HashMap<String, String>,
     uverbs: &HashMap<String, String>,
 ) -> Result<DiscoveredNic, Skipped> {
-    // As the AMD network device plugin does, a PF that has VFs enabled is left
-    // out whatever driver the VFs use, so a card is offered as its PF or its VFs.
-    if kind == "amd.com/nic" {
-        if let Some(vfs) = enabled_vfs(function) {
-            return Err(Skipped::SriovPf { vfs });
-        }
-    }
     let rdma_device = rdma.get(bdf).cloned().ok_or(Skipped::NoRdmaDevice)?;
     let uverbs = uverbs
         .get(&rdma_device)
@@ -287,6 +279,14 @@ fn discover_nic(
         .ok_or_else(|| Skipped::NoUverbs {
             rdma_device: rdma_device.clone(),
         })?;
+    // As the AMD network device plugin does, a PF that has VFs enabled is left
+    // out whatever driver the VFs use. Checked after RDMA so a node without
+    // ionic_rdma still reports why it has no NICs.
+    if kind == "amd.com/nic" {
+        if let Some(vfs) = enabled_vfs(function) {
+            return Err(Skipped::SriovPf { vfs });
+        }
+    }
     Ok(DiscoveredNic {
         stable_id: stable_id_from_bdf(bdf).ok_or(Skipped::UnsupportedAddress)?,
         uverbs,
@@ -1016,6 +1016,36 @@ mod tests {
         );
         assert!(!registry.has_injectable("nic"));
         assert!(registry.has_injectable("vnic"));
+    }
+
+    #[test]
+    fn a_node_without_ionic_rdma_still_warns_when_a_pf_has_vfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        PciFunction {
+            rdma: None,
+            sriov_numvfs: Some("4"),
+            ..PciFunction::pollara(A, "ionic_0", "enp5s0")
+        }
+        .write(root);
+        PciFunction {
+            device: "0x1003",
+            rdma: None,
+            ..PciFunction::pollara("0000:05:00.1", "ionic_2", "enp5s0v0")
+        }
+        .write(root);
+        let found = discover_nic_cdi_from_root(root);
+        assert_eq!(
+            found.scan,
+            scan(vec![f(A, no_rdma()), vf("0000:05:00.1", no_rdma())])
+        );
+        assert_eq!(
+            NicLog::default().observe(&found.scan),
+            [NicEvent::NoRdmaOnNode(vec![
+                A.into(),
+                "0000:05:00.1".into()
+            ])]
+        );
     }
 
     #[test]
