@@ -3490,6 +3490,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "serde_yaml",
  "serial_test",
  "sha2",
  "spur-devices",

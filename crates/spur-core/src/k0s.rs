@@ -62,6 +62,81 @@ mod local_path_tests {
     }
 }
 
+/// Kubelet image-pull settings (`[cluster]` `serialize_image_pulls` / `max_parallel_image_pulls`).
+/// All-`None` leaves the kubelet default untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KubeletPullConfig {
+    pub serialize_image_pulls: Option<bool>,
+    pub max_parallel_image_pulls: Option<u32>,
+}
+
+impl KubeletPullConfig {
+    pub fn is_set(&self) -> bool {
+        self.serialize_image_pulls.is_some() || self.max_parallel_image_pulls.is_some()
+    }
+
+    /// The `KubeletConfiguration` drop-in that spurd puts in the kubelet `--config-dir`; None when
+    /// no field is set. Both fields are always written, so a value from a k0s worker profile cannot
+    /// stay: `null` removes the limit.
+    pub fn kubelet_drop_in(&self) -> Option<String> {
+        self.is_set().then(|| {
+            let serialize = self.serialize_image_pulls.unwrap_or(true);
+            let max = self
+                .max_parallel_image_pulls
+                .map_or_else(|| "null".to_string(), |n| n.to_string());
+            format!(
+                "apiVersion: kubelet.config.k8s.io/v1beta1\n\
+                 kind: KubeletConfiguration\n\
+                 serializeImagePulls: {serialize}\n\
+                 maxParallelImagePulls: {max}\n"
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod kubelet_drop_in_tests {
+    use super::KubeletPullConfig;
+
+    fn values(pulls: KubeletPullConfig) -> serde_yaml::Value {
+        let y = pulls
+            .kubelet_drop_in()
+            .expect("a drop-in when a field is set");
+        let v: serde_yaml::Value = serde_yaml::from_str(&y).expect("valid YAML");
+        assert_eq!(
+            v["apiVersion"].as_str(),
+            Some("kubelet.config.k8s.io/v1beta1")
+        );
+        assert_eq!(v["kind"].as_str(), Some("KubeletConfiguration"));
+        v
+    }
+
+    #[test]
+    fn no_pull_settings_give_no_drop_in() {
+        assert_eq!(KubeletPullConfig::default().kubelet_drop_in(), None);
+    }
+
+    #[test]
+    fn the_drop_in_always_carries_both_fields() {
+        let limited = values(KubeletPullConfig {
+            serialize_image_pulls: Some(false),
+            max_parallel_image_pulls: Some(4),
+        });
+        assert_eq!(limited["serializeImagePulls"].as_bool(), Some(false));
+        assert_eq!(limited["maxParallelImagePulls"].as_u64(), Some(4));
+
+        for serialize in [false, true] {
+            let v = values(KubeletPullConfig {
+                serialize_image_pulls: Some(serialize),
+                max_parallel_image_pulls: None,
+            });
+            assert_eq!(v["serializeImagePulls"].as_bool(), Some(serialize));
+            assert!(v["maxParallelImagePulls"].is_null(), "{v:?}");
+            assert!(v.get("maxParallelImagePulls").is_some(), "{v:?}");
+        }
+    }
+}
+
 /// Generates the k0s controller config: `pod_cidr`/`service_cidr` apply to either `cni`; the
 /// `api`/`sans`/Calico/load-balancing blocks are calico-only, and `sans` further needs `api_address`.
 /// `mesh_native` picks Calico's mode — `bird` (native routing over the WireGuard mesh, `api_address`

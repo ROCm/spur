@@ -155,6 +155,8 @@ pub struct ClusterConfig {
     pub join_token_file: Option<PathBuf>,
     /// Worker kubelet `--node-ip` (its mesh IP) for a native-routing CNI. None = k0s default.
     pub node_ip: Option<String>,
+    /// Kubelet `--config-dir` that holds spurd's drop-in. None = no drop-in.
+    pub kubelet_config_dir: Option<PathBuf>,
     /// The slice a cluster job's unit runs in and the kubelet arguments that go with it. None for
     /// the `spur k8s up` cluster and for a job cluster started before slices existed.
     pub confinement: Option<Confinement>,
@@ -164,7 +166,8 @@ pub struct ClusterConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confinement {
     pub slice: String,
-    /// Kubelet arguments other than `--node-ip`; empty for a role without a kubelet.
+    /// Kubelet arguments other than `--node-ip` and `--config-dir`; empty for a role without a
+    /// kubelet.
     pub kubelet_args: Vec<String>,
     /// The slice's limits when the unit was written; None for a unit written before they were
     /// recorded.
@@ -273,8 +276,8 @@ impl ClusterSupervisor {
     }
 
     /// The one `--kubelet-extra-args` the kubelet reads (a repeated flag keeps only the last):
-    /// the mesh node IP first, then a confined cluster's arguments in quotes so systemd keeps
-    /// them as a single value.
+    /// the mesh node IP, the drop-in directory, then a confined cluster's arguments. More than one
+    /// word goes in quotes so systemd keeps them as a single value.
     fn kubelet_extra_args_flag(&self) -> String {
         // Pin kubelet's node IP to the mesh IP so a native-routing CNI peers over the mesh.
         let node_ip = self
@@ -282,22 +285,26 @@ impl ClusterSupervisor {
             .node_ip
             .as_ref()
             .map(|ip| format!("--node-ip={ip}"));
+        let config_dir = self
+            .cfg
+            .kubelet_config_dir
+            .as_ref()
+            .map(|dir| format!("--config-dir={}", dir.display()));
         let confined = self
             .cfg
             .confinement
-            .as_ref()
-            .map(|c| c.kubelet_args.as_slice())
-            .unwrap_or_default();
-        if confined.is_empty() {
-            return node_ip
-                .map(|arg| format!(" --kubelet-extra-args={arg}"))
-                .unwrap_or_default();
-        }
+            .iter()
+            .flat_map(|c| c.kubelet_args.iter().cloned());
         let words: Vec<String> = node_ip
             .into_iter()
-            .chain(confined.iter().cloned())
+            .chain(config_dir)
+            .chain(confined)
             .collect();
-        format!(" --kubelet-extra-args=\"{}\"", words.join(" "))
+        match words.as_slice() {
+            [] => String::new(),
+            [word] => format!(" --kubelet-extra-args={word}"),
+            _ => format!(" --kubelet-extra-args=\"{}\"", words.join(" ")),
+        }
     }
 
     /// One reconcile pass. Returns `Ok(true)` if it changed anything (wrote/enabled/started).
@@ -566,6 +573,35 @@ impl ClusterSupervisor {
     }
 }
 
+/// The kubelet drop-in directory under the k0s config directory, and spurd's one file in it.
+const KUBELET_DROP_IN_DIR: &str = "kubelet.conf.d";
+const KUBELET_DROP_IN: &str = "spurd.conf";
+
+/// Writes `drop_in` as spurd's kubelet drop-in and returns its directory for `--config-dir`, or
+/// removes the file when there is none: the kubelet then keeps the values from k0s.
+async fn sync_kubelet_drop_in(
+    config_dir: &Path,
+    drop_in: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let dir = config_dir.join(KUBELET_DROP_IN_DIR);
+    let path = dir.join(KUBELET_DROP_IN);
+    let Some(yaml) = drop_in else {
+        return match tokio::fs::remove_file(&path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(None),
+        };
+    };
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .with_context(|| format!("create {}", dir.display()))?;
+    tokio::fs::write(&path, yaml)
+        .await
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(Some(dir))
+}
+
 /// Parse a spurd-rendered unit file: its `ExecStart` (see [`parse_execstart`]) and its `Slice=`.
 fn parse_unit(content: &str) -> anyhow::Result<ClusterConfig> {
     let exec = content
@@ -623,8 +659,8 @@ fn split_exec_words(exec: &str) -> Vec<String> {
 /// Parse a spurd-rendered k0s `ExecStart` value — `<bin> (controller|worker) [--single=true]
 /// [--config=P] [--token-file=P] [--kubelet-extra-args=...]` — back into a [`ClusterConfig`].
 /// Used to re-adopt a running unit after a spurd restart (the unit file is the authoritative
-/// record of what spurd started). Kubelet arguments other than `--node-ip` come back as a
-/// [`Confinement`] with an empty slice, which [`parse_unit`] fills from `Slice=`.
+/// record of what spurd started). Kubelet arguments other than `--node-ip` and `--config-dir`
+/// come back as a [`Confinement`] with an empty slice, which [`parse_unit`] fills from `Slice=`.
 fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
     let mut parts = split_exec_words(exec).into_iter();
     let bin = parts.next().context("empty ExecStart")?;
@@ -648,9 +684,12 @@ fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
     let node_ip = kubelet_words
         .iter()
         .find_map(|a| a.strip_prefix("--node-ip=").map(String::from));
+    let kubelet_config_dir = kubelet_words
+        .iter()
+        .find_map(|a| a.strip_prefix("--config-dir=").map(PathBuf::from));
     let kubelet_args: Vec<String> = kubelet_words
         .iter()
-        .filter(|a| !a.starts_with("--node-ip="))
+        .filter(|a| !a.starts_with("--node-ip=") && !a.starts_with("--config-dir="))
         .map(|a| a.to_string())
         .collect();
     Ok(ClusterConfig {
@@ -659,6 +698,7 @@ fn parse_execstart(exec: &str) -> anyhow::Result<ClusterConfig> {
         k0s_config: flag_value("--config="),
         join_token_file: flag_value("--token-file="),
         node_ip,
+        kubelet_config_dir,
         confinement: (!kubelet_args.is_empty()).then(|| Confinement {
             slice: String::new(),
             kubelet_args,
@@ -2326,6 +2366,7 @@ impl K0sAgent {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         })
     }
@@ -2526,6 +2567,7 @@ impl K0sAgent {
         k0s_config: Option<String>,
         node_ip: Option<String>,
         cluster_job_id: u32,
+        kubelet_config: Option<String>,
     ) -> anyhow::Result<String> {
         // Honor the documented `[cluster].enabled` contract ("spurd never touches systemd/k0s" when
         // false): refuse to install/write/enable/start k0s on a node whose operator disabled it, even
@@ -2539,7 +2581,7 @@ impl K0sAgent {
         if cluster_job_id == 0 {
             self.refuse_legacy_start_over_job().await?;
             return self
-                .start_admitted(role, join_token, k0s_config, node_ip, 0)
+                .start_admitted(role, join_token, k0s_config, node_ip, 0, kubelet_config)
                 .await;
         }
         if let Some(joined) = self.in_flight_start(cluster_job_id)? {
@@ -2548,7 +2590,14 @@ impl K0sAgent {
         self.admit_start(cluster_job_id).await?;
         self.run_detached(cluster_job_id, move |agent| async move {
             agent
-                .start_admitted(role, join_token, k0s_config, node_ip, cluster_job_id)
+                .start_admitted(
+                    role,
+                    join_token,
+                    k0s_config,
+                    node_ip,
+                    cluster_job_id,
+                    kubelet_config,
+                )
                 .await
         })
         .await
@@ -2626,6 +2675,7 @@ impl K0sAgent {
         k0s_config: Option<String>,
         node_ip: Option<String>,
         cluster_job_id: u32,
+        kubelet_config: Option<String>,
     ) -> anyhow::Result<String> {
         self.host_guard()?;
         // Before any download or write: a job whose cgroup is not here yet is retried, not run
@@ -2675,12 +2725,18 @@ impl K0sAgent {
             }
             None => None,
         };
+        // A controller runs no kubelet.
+        let kubelet_config = kubelet_config.filter(|_| role != ClusterRole::Controller);
+        let kubelet_config_dir =
+            sync_kubelet_drop_in(&self.config_dir, kubelet_config.as_deref()).await?;
+        written.extend(kubelet_config_dir.as_ref().map(|d| d.join(KUBELET_DROP_IN)));
         let cfg = ClusterConfig {
             role,
             k0s_binary: self.k0s_binary.clone(),
             k0s_config,
             join_token_file,
             node_ip,
+            kubelet_config_dir,
             confinement: confined.confinement,
         };
         // Worker/single nodes run pods, so write the GPU CDI spec before k0s starts (best-effort).
@@ -4045,6 +4101,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: Some(token.clone()),
                 node_ip: None,
+                kubelet_config_dir: None,
                 confinement: None,
             },
             unit_dir: unit_dir.clone(),
@@ -4073,6 +4130,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         });
         let unit = sup.render_unit();
@@ -4098,6 +4156,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         })
         .render_unit();
@@ -4123,6 +4182,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         })
         .render_unit();
@@ -4142,6 +4202,7 @@ mod tests {
             k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
             join_token_file: Some(PathBuf::from("/etc/k0s/token")),
             node_ip: Some("10.44.0.2".to_string()),
+            kubelet_config_dir: None,
             confinement: None,
         });
         let unit = sup.render_unit();
@@ -4162,6 +4223,7 @@ mod tests {
             k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
             join_token_file: Some(PathBuf::from("/etc/k0s/token")),
             node_ip: Some("10.44.0.2".to_string()),
+            kubelet_config_dir: None,
             confinement: None,
         });
         let golden = "[Unit]\n\
@@ -4194,6 +4256,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         });
         assert!(single
@@ -4239,6 +4302,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: None,
                 node_ip: None,
+                kubelet_config_dir: None,
                 confinement: None,
             },
             ClusterConfig {
@@ -4247,6 +4311,25 @@ mod tests {
                 k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
                 join_token_file: Some(PathBuf::from("/etc/k0s/token")),
                 node_ip: Some("10.44.0.2".to_string()),
+                kubelet_config_dir: None,
+                confinement: None,
+            },
+            ClusterConfig {
+                role: ClusterRole::Single,
+                k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+                k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
+                join_token_file: None,
+                node_ip: None,
+                kubelet_config_dir: Some(PathBuf::from("/etc/k0s/kubelet.conf.d")),
+                confinement: None,
+            },
+            ClusterConfig {
+                role: ClusterRole::Worker,
+                k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+                k0s_config: None,
+                join_token_file: Some(PathBuf::from("/etc/k0s/token")),
+                node_ip: Some("10.44.0.2".to_string()),
+                kubelet_config_dir: Some(PathBuf::from("/etc/k0s/kubelet.conf.d")),
                 confinement: None,
             },
         ] {
@@ -4261,9 +4344,49 @@ mod tests {
             assert_eq!(parsed.k0s_config, cfg.k0s_config);
             assert_eq!(parsed.join_token_file, cfg.join_token_file);
             assert_eq!(parsed.node_ip, cfg.node_ip);
+            assert_eq!(parsed.kubelet_config_dir, cfg.kubelet_config_dir);
+            assert!(parsed.confinement.is_none(), "{exec}");
             // Re-rendered unit is byte-identical -> reconcile stays a no-op.
             assert_eq!(ClusterSupervisor::new(parsed).render_unit(), unit);
         }
+    }
+
+    /// Two words without confinement go in quotes, or systemd would give k0s the second word as
+    /// an argument of its own.
+    #[test]
+    fn node_ip_and_config_dir_share_one_quoted_value() {
+        let sup = ClusterSupervisor::new(ClusterConfig {
+            role: ClusterRole::Worker,
+            k0s_binary: PathBuf::from("/usr/local/bin/k0s"),
+            k0s_config: None,
+            join_token_file: None,
+            node_ip: Some("10.44.0.2".to_string()),
+            kubelet_config_dir: Some(PathBuf::from("/etc/k0s/kubelet.conf.d")),
+            confinement: None,
+        });
+        assert!(sup.render_unit().contains(
+            " --kubelet-extra-args=\"--node-ip=10.44.0.2 --config-dir=/etc/k0s/kubelet.conf.d\"\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn kubelet_drop_in_is_written_then_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(KUBELET_DROP_IN_DIR).join(KUBELET_DROP_IN);
+
+        let written = sync_kubelet_drop_in(dir.path(), Some("kind: KubeletConfiguration\n"))
+            .await
+            .unwrap();
+        assert_eq!(written, Some(dir.path().join(KUBELET_DROP_IN_DIR)));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "kind: KubeletConfiguration\n"
+        );
+
+        assert_eq!(sync_kubelet_drop_in(dir.path(), None).await.unwrap(), None);
+        assert!(!file.exists());
+        // Nothing to remove is not an error.
+        assert_eq!(sync_kubelet_drop_in(dir.path(), None).await.unwrap(), None);
     }
 
     /// Live de-risk: exercises the real reconcile against systemd + k0s. Gated behind
@@ -4283,6 +4406,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         });
 
@@ -4351,6 +4475,7 @@ mod tests {
                 k0s_config: None,
                 join_token_file: Some(token.clone()),
                 node_ip: None,
+                kubelet_config_dir: None,
                 confinement: None,
             },
             unit_dir: unit_dir.clone(),
@@ -4424,6 +4549,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         })
     }
@@ -5671,6 +5797,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: None,
         })
     }
@@ -6350,7 +6477,7 @@ mod tests {
         agent.admit_start(7).await.unwrap();
 
         let err = agent
-            .start(ClusterRole::Single, None, None, None, 0)
+            .start(ClusterRole::Single, None, None, None, 0, None)
             .await
             .expect_err("job 7 owns the node");
         assert!(was_refused(&err), "{err:#}");
@@ -6364,7 +6491,7 @@ mod tests {
         let mut agent = job_agent(dir.path());
         agent.set_enabled(true);
         let err = Arc::new(agent)
-            .start(ClusterRole::Single, None, None, None, 0)
+            .start(ClusterRole::Single, None, None, None, 0, None)
             .await
             .expect_err("the host double stops the start itself");
         assert!(!was_refused(&err), "{err:#}");
@@ -6387,7 +6514,7 @@ mod tests {
         // Fail closed: a damaged record must not read as "no job here" and let a legacy start stamp
         // over a cluster job's k0s, so it is refused before reaching the host at all.
         let err = Arc::new(agent)
-            .start(ClusterRole::Single, None, None, None, 0)
+            .start(ClusterRole::Single, None, None, None, 0, None)
             .await
             .expect_err("an unreadable record fails the start closed");
         assert!(err.to_string().contains("unreadable"), "{err:#}");
@@ -6682,6 +6809,7 @@ mod tests {
             k0s_config: None,
             join_token_file: Some(PathBuf::from("/etc/k0s/token")),
             node_ip: Some("10.44.0.2".to_string()),
+            kubelet_config_dir: None,
             confinement,
         }
     }
@@ -6717,7 +6845,7 @@ mod tests {
         let agent = Arc::new(agent);
 
         let state = agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap();
 
@@ -6746,7 +6874,14 @@ mod tests {
         let agent = Arc::new(agent);
 
         let state = agent
-            .start(ClusterRole::Worker, Some("token".into()), None, None, 7)
+            .start(
+                ClusterRole::Worker,
+                Some("token".into()),
+                None,
+                None,
+                7,
+                None,
+            )
             .await
             .unwrap();
 
@@ -6784,7 +6919,14 @@ mod tests {
         let agent = Arc::new(agent);
 
         let err = agent
-            .start(ClusterRole::Worker, Some("token".into()), None, None, 7)
+            .start(
+                ClusterRole::Worker,
+                Some("token".into()),
+                None,
+                None,
+                7,
+                None,
+            )
             .await
             .unwrap_err();
 
@@ -6802,7 +6944,7 @@ mod tests {
         let mut agent = job_agent(dir.path());
         startable(&mut agent, dir.path(), &log);
         let err = Arc::new(agent)
-            .start(ClusterRole::Worker, None, None, None, 7)
+            .start(ClusterRole::Worker, None, None, None, 7, None)
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<JobNotRecorded>().is_some(), "{err:#}");
@@ -6818,7 +6960,7 @@ mod tests {
         let agent = Arc::new(agent);
 
         let result = agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await;
 
         assert!(result.is_err());
@@ -6946,6 +7088,7 @@ mod tests {
             k0s_config: None,
             join_token_file: None,
             node_ip: None,
+            kubelet_config_dir: None,
             confinement: confined.confinement,
         })
         .render_unit();
@@ -6965,6 +7108,7 @@ mod tests {
             k0s_config: Some(PathBuf::from("/etc/k0s/k0s.yaml")),
             join_token_file: None,
             node_ip: Some("10.44.0.2".to_string()),
+            kubelet_config_dir: Some(PathBuf::from("/etc/k0s/kubelet.conf.d")),
             confinement: Some(Confinement {
                 slice: "spurk8s_7.slice".to_string(),
                 kubelet_args: vec![
@@ -6985,6 +7129,7 @@ mod tests {
         assert_eq!(parsed.role, ClusterRole::Single);
         assert_eq!(parsed.k0s_config, cfg.k0s_config);
         assert_eq!(parsed.node_ip, cfg.node_ip);
+        assert_eq!(parsed.kubelet_config_dir, cfg.kubelet_config_dir);
         assert_eq!(parsed.confinement, cfg.confinement);
         assert_eq!(ClusterSupervisor::new(parsed).render_unit(), unit);
 
@@ -7116,7 +7261,7 @@ mod tests {
         let agent = Arc::new(agent);
 
         let err = agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap_err();
 
@@ -7519,7 +7664,7 @@ mod tests {
         make_cgroup_dirs(dir.path(), 7);
         let agent = Arc::new(agent);
         agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap();
 
@@ -7531,7 +7676,7 @@ mod tests {
         }
         let before = logged(&log).len();
         agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap();
 
@@ -7554,7 +7699,7 @@ mod tests {
         make_cgroup_dirs(dir.path(), 7);
         let agent = Arc::new(agent);
         agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap();
         assert_eq!(
@@ -7564,7 +7709,7 @@ mod tests {
 
         // Tracked and the slice file still there: only the unit is started again.
         agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap();
         assert_eq!(logged(&log)[3..], ["k0s start"]);
@@ -7572,7 +7717,7 @@ mod tests {
         // The slice file is lost (a reboot): the next start writes it before the unit starts.
         std::fs::remove_file(dir.path().join("units/spurk8s_7.slice")).unwrap();
         agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap();
         assert_eq!(
@@ -7613,6 +7758,7 @@ mod tests {
                 k0s_config: config.map(PathBuf::from),
                 join_token_file: None,
                 node_ip: None,
+                kubelet_config_dir: None,
                 confinement: None,
             })
             .render_unit()
@@ -8156,7 +8302,7 @@ mod tests {
         make_cgroup_dirs(dir, 7);
         let agent = Arc::new(agent);
         agent
-            .start(ClusterRole::Controller, None, None, None, 7)
+            .start(ClusterRole::Controller, None, None, None, 7, None)
             .await
             .unwrap();
         // What a reset that failed late leaves: no cluster data, so only the marker remembers.

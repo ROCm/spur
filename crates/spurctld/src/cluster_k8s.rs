@@ -65,9 +65,30 @@ pub struct ClusterNetworking {
     /// How long a k8s (k0s) node may stay non-`active` during provisioning before the loop
     /// marks the cluster `degraded` (cluster.k8s_provisioning_timeout_secs).
     pub provisioning_timeout: Duration,
+    /// Kubelet image-pull settings (cluster.serialize_image_pulls / max_parallel_image_pulls).
+    pub kubelet_pulls: spur_core::k0s::KubeletPullConfig,
 }
 
 impl ClusterNetworking {
+    /// `cluster` gives the values it fixed at startup; the rest come from `config`.
+    pub fn from_config(
+        config: &spur_core::config::SlurmConfig,
+        cluster: &crate::cluster::ClusterManager,
+    ) -> Self {
+        Self {
+            wg_enabled: config.network.wg_enabled,
+            mesh_cidr: config.network.wg_cidr.clone(),
+            mesh_interface: config.network.wg_interface.clone(),
+            pod_cidr: config.cluster.pod_cidr.clone(),
+            service_cidr: config.cluster.service_cidr.clone(),
+            cni_mtu: config.cluster.cni_mtu,
+            cni: config.cluster.cni.clone(),
+            control_plane_node: config.cluster.control_plane_node.clone(),
+            provisioning_timeout: Duration::from_secs(cluster.k8s_provisioning_timeout_secs()),
+            kubelet_pulls: cluster.kubelet_pulls(),
+        }
+    }
+
     /// Whether pods route natively over the WireGuard mesh. Only Calico (`bird` mode) can; kube-router
     /// always tunnels over the underlay, so a mesh IP must never be advertised to it.
     fn mesh_native(&self) -> bool {
@@ -104,6 +125,7 @@ pub(crate) fn start_request(
     join_token: Option<String>,
     k0s_config: Option<String>,
     node_ip: Option<String>,
+    kubelet_config: Option<String>,
 ) -> StartClusterComponentRequest {
     StartClusterComponentRequest {
         role,
@@ -111,6 +133,7 @@ pub(crate) fn start_request(
         k0s_config,
         node_ip,
         cluster_job_id: key.agent_job_id(),
+        kubelet_config,
     }
 }
 
@@ -2379,7 +2402,14 @@ async fn converge_provisioning(
         // The bootstrap seeds etcd — no join token. Its k0s config pins the CIDRs and CNI mode for
         // the whole cluster.
         let k0s_config = Some(controller_k0s_config(net, node, cp_count));
-        let request = start_request(key, role_str(role), None, k0s_config, None);
+        let request = start_request(
+            key,
+            role_str(role),
+            None,
+            k0s_config,
+            None,
+            net.kubelet_pulls.kubelet_drop_in(),
+        );
         spawn_start_component(cluster, starts, &node.name, request);
     }
     // Don't mint join tokens for secondary CPs / workers until the bootstrap's etcd is seeded and its
@@ -2446,7 +2476,14 @@ async fn converge_provisioning(
             },
         };
         starts.note_failed_unit(cluster, node, component.as_deref(), phase, now);
-        let request = start_request(key, role_str(role), Some(token), k0s_config, node_ip);
+        let request = start_request(
+            key,
+            role_str(role),
+            Some(token),
+            k0s_config,
+            node_ip,
+            net.kubelet_pulls.kubelet_drop_in(),
+        );
         spawn_start_component(cluster, starts, &node.name, request);
     }
     maybe_mark_ready(cluster, key, &active_cp);
@@ -3982,6 +4019,32 @@ mod tests {
     }
 
     #[test]
+    fn from_config_carries_cluster_settings() {
+        let config = spur_core::config::SlurmConfig::load_from_str(
+            "cluster_name = \"t\"\n[cluster]\nenabled = true\ncni = \"calico\"\n\
+             pod_cidr = \"192.0.2.0/24\"\nk8s_provisioning_timeout_secs = 42\n\
+             serialize_image_pulls = false\nmax_parallel_image_pulls = 3\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = crate::cluster::ClusterManager::new(config.clone(), dir.path()).unwrap();
+        let reloaded =
+            spur_core::config::SlurmConfig::load_from_str("cluster_name = \"t\"\n").unwrap();
+        cluster.replace_config_for_test(reloaded);
+        let net = ClusterNetworking::from_config(&config, &cluster);
+        assert_eq!(net.cni, "calico");
+        assert_eq!(net.pod_cidr, "192.0.2.0/24");
+        assert_eq!(net.provisioning_timeout, Duration::from_secs(42));
+        assert_eq!(
+            net.kubelet_pulls,
+            spur_core::k0s::KubeletPullConfig {
+                serialize_image_pulls: Some(false),
+                max_parallel_image_pulls: Some(3),
+            }
+        );
+    }
+
+    #[test]
     fn controller_k0s_config_carries_cidr_even_without_a_mesh_ip_yet() {
         let net = test_net(true, "calico");
         let node = mesh_node("cp", None, None, None, None);
@@ -4093,6 +4156,7 @@ mod tests {
             cni: cni.into(),
             control_plane_node: None,
             provisioning_timeout: Duration::from_secs(600),
+            kubelet_pulls: Default::default(),
         }
     }
 
