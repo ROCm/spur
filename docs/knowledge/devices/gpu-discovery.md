@@ -38,6 +38,17 @@ This page covers the cross-crate contracts behind it.
   `amd.com/nic` (physical functions) and `amd.com/vnic` (virtual functions)
   beside the GPU spec, plus a `NicScan` of every function's outcome. A function
   is claimed only if its `uverbs` node exists on the host, not just in sysfs.
+  A physical function with `sriov_numvfs > 0` is skipped (`Skipped::SriovPf`,
+  checked after the RDMA and uverbs lookups so `NoRdmaOnNode` still fires), the
+  device plugin's rule. A skipped PF leaves the registry, so its `uverbs` node
+  drops out of `allocation_gated_rdma_nodes` and is open to every job, and an
+  adopted job holding it after a `spurd` restart is reported from the baseline
+  but cannot resolve it for new steps (the startup registry pins only GPUs).
+  Both are documented limits. The fix, if needed, is to keep the PF registered
+  but leave it out of `devices_from_registry`, with `with_pinned` keeping it.
+  `reconcile_free_pool` withholds new devices on held silicon only for GPUs, so
+  a PF held while VFs appear is offered beside them; admins change
+  `sriov_numvfs` on drained nodes.
   Each NIC carries the `spur.amd.com/topology` annotation (PCI address, NUMA
   node, `pci_root`) like a GPU, so `Device.topology` is set for discovered NICs;
   NICs from an on-disk spec without that annotation have none.
