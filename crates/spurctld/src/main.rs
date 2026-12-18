@@ -254,6 +254,10 @@ async fn main() -> anyhow::Result<()> {
     // Start node health checker (only on leader).
     let health_tick_secs = config.controller.health_tick_secs;
     let hb_timeout = config.controller.effective_heartbeat_timeout_secs();
+    let down_detection = config.controller.down_detection_enabled();
+    if !down_detection {
+        info!("heartbeat_timeout_secs = 0: node down-detection disabled");
+    }
     let max_stale_fraction = config.controller.max_stale_node_fraction;
     let health_cluster = cluster.clone();
     let health_raft = raft_handle.clone();
@@ -283,6 +287,13 @@ async fn main() -> anyhow::Result<()> {
             liveness.observe_term(&health_cluster, policy.as_ref().map(|_| live_term));
             let Some(mark_down) = policy else {
                 continue;
+            };
+            // An empty `Only` still flags not-responding and recovers nodes; it skips probes.
+            let mark_down = match mark_down {
+                cluster::MarkDownPolicy::Allowed if !down_detection => {
+                    cluster::MarkDownPolicy::Only(Default::default())
+                }
+                other => other,
             };
             let evicted = liveness
                 .sweep(
