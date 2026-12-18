@@ -222,6 +222,13 @@ fn read_forwarding_policy(is_leader: bool, is_forwarded: bool) -> bool {
     !is_leader && !is_forwarded
 }
 
+/// Whether a forwarded read's error is the leader's own answer rather than a
+/// failure to reach it. Auth and `Unimplemented` errors can come from the leader
+/// refusing the forward itself (key rotation, version skew), so they fall back.
+fn leader_answered_read(status: &Status) -> bool {
+    status.code() == Code::NotFound
+}
+
 /// `own` narrowed to the names `leader` also advertises: a follower must never
 /// claim a `Ping` capability the leader lacks.
 fn narrow_to_leader_capabilities(own: Vec<String>, leader: &[String]) -> Vec<String> {
@@ -1251,9 +1258,9 @@ impl ControllerService {
     }
 
     /// Best-effort forward of a read to the leader: `Some(payload)` forwards
-    /// (clone lazily via `forward.then(|| ...)`), `None` serves local state. Any
-    /// forward error is swallowed to local — safe only while read handlers return
-    /// Ok/NotFound; a handler with a real error (e.g. InvalidArgument) masks it.
+    /// (clone lazily via `forward.then(|| ...)`), `None` serves local state.
+    /// Returns the leader's answer, including a `NotFound` ([`leader_answered_read`]);
+    /// any other forward error returns `None` so the caller serves local state.
     ///
     /// `path` is the RPC method path, signed into the envelope so the leader's action
     /// check accepts it. It must be captured before `into_inner`, since it lives in the
@@ -1264,7 +1271,7 @@ impl ControllerService {
         payload: Option<Req>,
         identity: Option<spur_core::auth::Identity>,
         path: Option<String>,
-    ) -> Option<Response<Resp>>
+    ) -> Option<Result<Response<Resp>, Status>>
     where
         Req: prost::Message,
         Resp: prost::Message + Default + Send + 'static,
@@ -1276,7 +1283,8 @@ impl ControllerService {
             .send_to_leader::<Resp>(channel, &meta, &payload, identity, &path)
             .await
         {
-            Ok(resp) => Some(resp),
+            Ok(resp) => Some(Ok(resp)),
+            Err(status) if leader_answered_read(&status) => Some(Err(status)),
             Err(e) => {
                 warn!("forwarding {path} to leader failed, serving locally: {e}");
                 None
@@ -2259,7 +2267,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then(|| req.clone()), __identity.clone(), path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         // Scope the list to the caller when `jobs` is private. A query naming a
@@ -2358,7 +2366,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then_some(req), identity.clone(), path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         let job = self
@@ -2772,7 +2780,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then(|| req.clone()), identity.clone(), path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         let nodes = self.cluster.get_nodes();
@@ -2819,7 +2827,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then_some(req), identity, path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
         let config = self.cluster.config();
         let view = file.view(
@@ -2844,7 +2852,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then_some(()), identity, path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
         Ok(Response::new(
             (&self.cluster.fabric_view(Utc::now())).into(),
@@ -2864,7 +2872,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then(|| req.clone()), identity.clone(), path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         let name = req.name;
@@ -3078,7 +3086,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then(|| request.into_inner()), identity, path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         let partitions = self.cluster.get_partitions();
@@ -3128,7 +3136,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then_some(()), identity, path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         let snap = self.cluster.job_metrics();
@@ -3149,7 +3157,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then_some(()), identity, path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         let snap = self.cluster.node_metrics();
@@ -3775,7 +3783,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then_some(req), identity.clone(), path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
 
         // Same visibility as get_job: identified Users cannot probe another tenant's steps.
@@ -4420,7 +4428,7 @@ impl SlurmController for ControllerService {
             .forward_read(meta, forward.then(|| req.clone()), identity.clone(), path)
             .await
         {
-            return Ok(resp);
+            return resp;
         }
         let name = req.name.trim();
         let visible = reservation_visibility(&self.cluster, identity.as_ref());
@@ -8395,6 +8403,24 @@ mod tests {
         assert!(!read_forwarding_policy(false, true));
     }
 
+    #[test]
+    fn only_not_found_counts_as_the_leaders_answer_to_a_read() {
+        assert!(leader_answered_read(&Status::not_found("job 7 not found")));
+        for code in [
+            Code::Unavailable,
+            Code::Unauthenticated,
+            Code::PermissionDenied,
+            Code::Unimplemented,
+            Code::Internal,
+            Code::DeadlineExceeded,
+        ] {
+            assert!(
+                !leader_answered_read(&Status::new(code, "")),
+                "{code:?} must fall back to local state"
+            );
+        }
+    }
+
     /// A non-leader that can't reach a leader must still answer reads
     /// from local applied state, not fail with "no leader elected yet".
     #[tokio::test]
@@ -11181,6 +11207,9 @@ mod tests {
         addr
     }
 
+    /// The one job id [`ProbeController`] answers `GetJob` for, with `NotFound`.
+    const PROBE_MISSING_JOB_ID: u32 = 404;
+
     /// A controller stub that answers `Ping` with a configurable capability
     /// list and refuses every other RPC; a stand-in for "the leader" when only
     /// its advertised capabilities matter to the test.
@@ -11207,8 +11236,12 @@ mod tests {
         }
         async fn get_job(
             &self,
-            _request: Request<GetJobRequest>,
+            request: Request<GetJobRequest>,
         ) -> Result<Response<JobInfo>, Status> {
+            let job_id = request.into_inner().job_id;
+            if job_id == PROBE_MISSING_JOB_ID {
+                return Err(Status::not_found(format!("job {job_id} not found")));
+            }
             Err(Status::unimplemented("not used in tests"))
         }
         async fn cancel_job(
@@ -11553,6 +11586,47 @@ mod tests {
 
         let caps = svc.leader_capabilities().await.unwrap();
         assert_eq!(caps, vec![spur_core::node::CAP_STEP_RESOURCES.to_string()]);
+    }
+
+    async fn forward_get_job(
+        svc: &ControllerService,
+        job_id: u32,
+    ) -> Option<Result<Response<JobInfo>, Status>> {
+        svc.forward_read(
+            tonic::metadata::MetadataMap::new(),
+            Some(GetJobRequest { job_id }),
+            None,
+            Some("/slurm.SlurmController/GetJob".to_string()),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forwarded_read_returns_the_leaders_not_found() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub_addr = spawn_probe_controller_server(Vec::new()).await;
+        let svc = service_with_leader_addr(&dir, stub_addr).await;
+
+        let status = forward_get_job(&svc, PROBE_MISSING_JOB_ID)
+            .await
+            .expect("the leader's NotFound is its answer, not a reason to serve locally")
+            .expect_err("the leader answered NotFound");
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), "job 404 not found");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forwarded_read_the_leader_refuses_falls_back_to_local() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub_addr = spawn_probe_controller_server(Vec::new()).await;
+        let svc = service_with_leader_addr(&dir, stub_addr).await;
+
+        assert!(
+            forward_get_job(&svc, PROBE_MISSING_JOB_ID + 1)
+                .await
+                .is_none(),
+            "an Unimplemented leader (older version) must leave the read to local state"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
