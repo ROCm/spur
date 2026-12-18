@@ -44,16 +44,23 @@ RDMA device. These names match the AMD network device plugin for Kubernetes:
      - SR-IOV virtual function.
 
 A physical function with virtual functions enabled (``sriov_numvfs`` above 0
-in sysfs) is not scheduled; its virtual functions are. One card is therefore
-never handed out as both ``nic`` and ``vnic``, so one job cannot hold a card
-while another holds a slice of it. This is the same rule as the AMD network
-device plugin, and it applies whatever driver the virtual functions use: a host
-that passes them to virtual machines does not schedule the physical function
-either. ``spurd`` logs the change at ``info``. It is read on every inventory
-refresh, so enabling virtual functions while ``spurd`` runs takes effect on the
-next one, and a job that already holds the physical function keeps it until it
-ends. To schedule the physical function anyway, list it in an on-disk CDI spec
-of kind ``amd.com/nic``.
+in sysfs) is not scheduled, so one job does not hold a card while another holds
+a slice of it. This is the same rule as the AMD network device plugin, and it
+applies whatever driver the virtual functions use: a host that passes them to
+virtual machines does not schedule the physical function either. ``spurd`` logs
+the change at ``info``. Such a physical function is also not RDMA-gated (see
+`Isolation`_).
+
+Change ``sriov_numvfs`` only on a drained node. Changing it goes through 0,
+which tears down the virtual functions already in use, and while a job holds
+the physical function or one of its virtual functions, the next refresh can
+offer both: a held physical function stays reported until its job ends, beside
+the new virtual functions.
+
+To schedule the physical functions anyway, list every one of them in an on-disk
+CDI spec of kind ``amd.com/nic``. That spec replaces discovery for the whole
+kind, and it lets a job hold a physical function while another job holds one of
+its virtual functions.
 
 Every RDMA-enabled ``ionic`` function is claimed this way, whether it sits on a
 Pollara card or on another Pensando card such as a storage NIC, and is typed
@@ -179,6 +186,11 @@ Limits of RDMA gating:
   ``spurd`` runs is not picked up: restart ``spurd`` afterwards.
 * Gating compares paths under ``/dev/infiniband/``. A device node for the same
   RDMA device elsewhere is not withheld.
+* A physical function that discovery leaves out because its virtual functions
+  are enabled is not gated: its ``uverbs`` node is open to every job on the
+  node, as a device not configured as a GRES is under Slurm's
+  ``ConstrainDevices``. This matters only when jobs run on a node beside a
+  physical function whose virtual functions they hold.
 * Gating does not reset the RDMA state of a NIC between jobs; see below.
 
 Clearing queue pairs between jobs
@@ -230,11 +242,11 @@ as a ``nicctl`` or firmware version that lists no LIF for virtual functions.
 Set ``SPUR_NIC_QP_CLEAR_REQUIRED=0`` in ``common-env.sh`` to log a failure and
 start the job anyway.
 
-Spur can give one job a card's physical function (``nic``) and another job one
-of its virtual functions (``vnic``); the device plugin does not offer a physical
-function that has virtual functions. Whether clearing a physical function's
-queue pairs affects a virtual function in use by another job has not been
-verified, so avoid handing out both kinds of one card at the same time.
+Discovery does not schedule a physical function whose virtual functions are
+enabled (see `Discovery`_), so the example does not clear a card's physical
+function while another job uses one of its virtual functions. An on-disk CDI
+spec that lists such a physical function brings that back; whether clearing its
+queue pairs affects a virtual function in use has not been verified.
 
 Configuring NICs by hand
 ------------------------
