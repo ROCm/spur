@@ -128,6 +128,29 @@ do not change it.
 file fails the reconfigure and the running topology stays in place. The
 controller logs the loaded revision and any warnings.
 
+Inspecting topologies
+---------------------
+
+``scontrol show topology`` prints the cluster default topology in Slurm's
+format; name another topology to print it instead, and filter with
+``unit=`` (a switch or block name) or ``node=`` (records containing every listed
+node):
+
+.. code-block:: console
+
+   $ scontrol show topology
+   SwitchName=leaf0 Level=0 LinkSpeed=1 Nodes=gpu[001-016]
+   SwitchName=leaf1 Level=0 LinkSpeed=1 Nodes=gpu[017-032]
+   SwitchName=spine Level=1 LinkSpeed=1 Nodes=gpu[001-032] Switches=leaf[0-1]
+   $ scontrol show topology rack node=gpu010
+   BlockName=b1 BlockIndex=1 Nodes=gpu[009-016] BlockSize=8
+
+As in Slurm, a switch's ``Nodes`` lists every node below it, ``LinkSpeed`` is
+always ``1``, and ``BlockSize`` is the planning base block size. A flat
+topology prints ``No topology information available``. Without a topology
+file the legacy configuration is shown as the topology ``default``. GPU fabric
+membership is shown by ``scontrol topology show`` (see :doc:`fabric-observation`).
+
 Selecting a topology per partition
 ----------------------------------
 

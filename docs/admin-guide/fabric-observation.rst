@@ -133,7 +133,6 @@ GPU IDs, physical endpoint IDs, and inventory generations.
 .. code-block:: console
 
    spur control topology show
-   scontrol show topology
    scontrol topology show --json
    scontrol topology export > fabric.json
    scontrol topology validate fabric.json
