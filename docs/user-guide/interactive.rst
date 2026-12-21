@@ -169,7 +169,7 @@ A step's own share of the allocation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 By default every step shares the whole allocation on its nodes: all of the job's
-CPUs, memory, and GPUs. A buffered step can instead take a share of its own by
+CPUs, memory, GPUs and NICs. A buffered step can instead take a share of its own by
 typing resource flags on its ``srun`` command line. Each one is enforced on the
 step's own ``step_<n>`` cgroup, below the job's, so it can only narrow what the
 job already holds:
@@ -212,6 +212,16 @@ job already holds:
        ``--gpus`` must split evenly across the step's nodes. ``0`` means no GPU
        at all. A type (``--gpus-per-node=mi300x:1``) takes only the job's GPUs of
        that type; a type the job holds none of is refused, naming the types it holds.
+   * - ``--gres=nic:N``, ``--gres=vnic:N``
+     - That many of the job's AI NICs of that kind on the node, nearest the
+       step's GPUs, kept from every other step that also names devices. ``0``
+       means none of that kind; a type (``nic:pollara400:1``) works as for GPUs.
+       See :ref:`step-nics`.
+
+A step that names any device kind (a GPU flag or a ``nic``/``vnic`` gres) gets
+only the kinds it names, as in Slurm: ``--gpus=1`` alone gets no NICs, and
+``--gres=nic:1`` alone gets no GPUs. Other ``--gres`` kinds are not carved per
+step and stay shared.
 
 Only flags typed on the command line count. The values an allocation exports
 into its shell (``SPUR_CPUS_PER_TASK``, ``SPUR_MEM_PER_NODE``,
@@ -230,7 +240,7 @@ does, which also sizes ``--mem-per-cpu``.
    done
    wait
 
-What a step holds — CPUs, memory and GPUs — is kept from the job's other typed
+What a step holds — CPUs, memory, GPUs and NICs — is kept from the job's other typed
 steps until it ends, including across an ``spurd`` restart. A step whose share is
 not free right now waits for one to end, printing Slurm's own messages while it
 retries with a 1-second backoff that doubles up to a 10-second cap. Each delay
@@ -257,8 +267,8 @@ the other nodes running. The claim's lifetime is sized from the step's own
 expire a fast node's claim early.
 
 ``srun --overlap`` runs a step that holds nothing: it is limited by the flags it
-types like any other step, but takes the first GPUs of the job whether other steps
-hold them or not, and never waits, as in Slurm.
+types like any other step, but takes the first GPUs of the job (and the NICs
+nearest them) whether other steps hold them or not, and never waits, as in Slurm.
 
 Inside a step with GPUs of its own, the GPU runtimes can open no other GPU, so
 they number the step's GPUs from ``0``. The same holds in every step of a job that
@@ -273,7 +283,7 @@ which is not always the order of the ids: a step on GPUs 1 and 2 can get
 
 The node refuses a step whose share it cannot enforce rather than run it with the
 job's: ``spurd`` must run as root with ``[cgroup] enabled``, a memory cap also
-needs ``constrain_ram_space`` or ``constrain_swap``, and GPUs need
+needs ``constrain_ram_space`` or ``constrain_swap``, and GPUs or NICs need
 ``constrain_devices`` (see :doc:`/admin-guide/configuration`). A ``--pty`` step
 always shares the whole job, so there is nothing to carve out: typed resource
 flags are ignored with a warning, and the step runs on the job's CPUs, memory
@@ -296,13 +306,19 @@ release's step resources rather than let it silently ignore the carve-out:
 
 .. code-block:: text
 
-   Error: the controller does not support step resources (-c/--mem*/--cpus-per-gpu/--gpus* on a step); upgrade spurctld or run the step without them
+   Error: the controller does not support step resources (-c/--mem*/--cpus-per-gpu/--gpus*/--gres on a step); upgrade spurctld or run the step without them
+
+A step that names NICs also needs a controller that supports them:
+
+.. code-block:: text
+
+   Error: the controller does not support NICs for a step (--gres=nic/vnic on a step); upgrade spurctld or run the step without them
 
 .. note::
 
-   A step with GPUs of its own reaches only those GPUs, every non-GPU device
-   allocated to the job (its NICs, for example), and the node's
-   shared infrastructure devices; only the GPUs are narrowed. The filter
+   A step that names devices reaches only its own GPUs and NICs, every other
+   device allocated to the job, and the node's shared infrastructure devices.
+   The filter
    governs opening a device: it does not stop two cooperating processes in
    different steps from handing an already-open descriptor to each other over a
    Unix socket. The controller refuses a typed step on a node whose ``spurd``

@@ -194,6 +194,16 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   A busy-retry release (`ClaimStepRequest{release: true}`) never tombstones, since srun retries
   the same step id.
 - An `--overlap` step is limited like a typed step but holds nothing against the job's share.
+- Devices follow Slurm's step gres rule (`step_shape::names_devices`): a step naming any
+  device kind gets only those kinds, so `resolve` turns an unnamed GPU form into `Some(0)` and
+  unnamed NIC kinds into none. `StepLimits.nics`: `None` shares every job NIC (also how
+  descriptors from older agents load), `Some(map)` holds exactly the map, and a NIC kind the
+  job holds but the map lacks is withheld by `step_launch_devices`. NICs are picked after the
+  step's GPUs through `spur_core::resource::pick_nearest`, the same rule as job-level
+  `pair_nics`; change one and the other changes with it. `StepLimits::narrows_devices`
+  decides whether the step's leaf gets its own device filter, so a NIC-only hold is fenced too.
+- A step naming NICs needs `CAP_STEP_NICS` on the agent and controller: an older peer drops
+  `StepResources.gres` (prost keeps no unknown fields) and would hand out every NIC.
 - `pick_step_cpus` returns an empty pick when too few job CPUs are free; the step then holds
   CPUs by count and shares the job's cpuset. Silent degrade, not an error.
 - **PendingStepShares** covers only the window between reserving a share and handing it to a

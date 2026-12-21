@@ -923,6 +923,7 @@ impl ControllerService {
             spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
             spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
             spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
+            spur_core::node::CAP_STEP_NICS.to_string(),
         ]
     }
 
@@ -4656,23 +4657,9 @@ impl SlurmController for ControllerService {
                         }
                     };
                     refuse_tmpfs_on_old_agent(step_container.as_ref(), &node, &node_name)?;
-                    if step_takes_own_share(req.resources.as_ref())
-                        && !node.supports(spur_core::node::CAP_STEP_RESOURCES)
+                    if let Some(message) =
+                        unenforceable_step_share(req.resources.as_ref(), &node, &node_name)
                     {
-                        let message = if matches!(
-                            node.source,
-                            spur_core::node::NodeSource::Kubernetes { .. }
-                        ) {
-                            format!(
-                                "typed steps (-c, --mem*, --cpus-per-gpu, --gpus*) are not \
-                                 supported on Kubernetes-backed node {node_name}"
-                            )
-                        } else {
-                            format!(
-                                "this step asks for its own CPU, memory or GPU share, which \
-                                 spurd on {node_name} cannot enforce: upgrade spurd on {node_name}"
-                            )
-                        };
                         return Err(Status::failed_precondition(message));
                     }
                     dispatches.push(NodeDispatch {
@@ -6144,6 +6131,40 @@ fn select_step_node<'a>(
 /// Whether a step asks for its own share instead of sharing the job's.
 fn step_takes_own_share(resources: Option<&spur_proto::proto::StepResources>) -> bool {
     resources.is_some_and(spur_core::step_shape::takes_own_share)
+}
+
+/// Why `node`'s agent cannot give the step the share it asks for, if it cannot.
+/// An agent that predates a field drops it and would run the step with the
+/// job's whole share, so the step is refused instead.
+fn unenforceable_step_share(
+    resources: Option<&spur_proto::proto::StepResources>,
+    node: &spur_core::node::Node,
+    node_name: &str,
+) -> Option<String> {
+    use spur_core::node::{NodeSource, CAP_STEP_NICS, CAP_STEP_RESOURCES};
+    let resources = resources?;
+    if !spur_core::step_shape::takes_own_share(resources) {
+        return None;
+    }
+    if !node.supports(CAP_STEP_RESOURCES) {
+        if matches!(node.source, NodeSource::Kubernetes { .. }) {
+            return Some(format!(
+                "typed steps (-c, --mem*, --cpus-per-gpu, --gpus*, --gres) are not supported on \
+                 Kubernetes-backed node {node_name}"
+            ));
+        }
+        return Some(format!(
+            "this step asks for its own CPU, memory or GPU share, which spurd on {node_name} \
+             cannot enforce: upgrade spurd on {node_name}"
+        ));
+    }
+    if spur_core::step_shape::names_nics(resources) && !node.supports(CAP_STEP_NICS) {
+        return Some(format!(
+            "this step asks for NICs of its own, which spurd on {node_name} cannot enforce: \
+             upgrade spurd on {node_name}"
+        ));
+    }
+    None
 }
 
 /// The agents' verdict when every node refused the step with the same one, so
@@ -10754,6 +10775,7 @@ mod tests {
                 spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
                 spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
                 spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
+                spur_core::node::CAP_STEP_NICS.to_string(),
             ]
         );
     }
@@ -11743,6 +11765,7 @@ mod tests {
                 spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
                 spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
                 spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
+                spur_core::node::CAP_STEP_NICS.to_string(),
             ]
         );
     }
@@ -17175,6 +17198,76 @@ mod tests {
             err.message()
         );
         assert!(commands.lock().unwrap().is_empty(), "nothing dispatched");
+    }
+
+    fn nic_step_request(job_id: u32) -> RunStepRequest {
+        RunStepRequest {
+            resources: Some(spur_proto::proto::StepResources {
+                gres: vec![spur_proto::proto::StepGres {
+                    name: "nic".into(),
+                    count: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..step_request(job_id, false, false)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_refuses_a_nic_step_on_an_agent_without_step_nics() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, commands) =
+            step_on_recording_agent(&svc, step_capable(), Ok(ran(0, false))).await;
+        let err = svc
+            .run_step(Request::new(nic_step_request(job_id)))
+            .await
+            .expect_err("an agent that drops StepResources.gres would hand out every NIC");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("NICs of its own")
+                && err.message().contains("upgrade spurd on n1"),
+            "{}",
+            err.message()
+        );
+        assert!(commands.lock().unwrap().is_empty(), "nothing dispatched");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_step_dispatches_a_nic_step_to_a_capable_agent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let mut capabilities = step_capable();
+        capabilities.push(spur_core::node::CAP_STEP_NICS.to_string());
+        let (job_id, commands) =
+            step_on_recording_agent(&svc, capabilities, Ok(ran(0, false))).await;
+        svc.run_step(Request::new(nic_step_request(job_id)))
+            .await
+            .expect("a capable agent gets the NIC step");
+        let sent = commands.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].resources.as_ref().unwrap().gres.len(), 1);
+    }
+
+    #[test]
+    fn only_a_step_naming_nics_needs_step_nics() {
+        let mut node = spur_core::node::Node::new("n1".into(), Default::default());
+        node.capabilities = vec![spur_core::node::CAP_STEP_RESOURCES.to_string()];
+        let gpus_only = spur_proto::proto::StepResources {
+            gpus_per_node: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            unenforceable_step_share(Some(&gpus_only), &node, "n1"),
+            None
+        );
+        assert_eq!(unenforceable_step_share(None, &node, "n1"), None);
+        let nics = nic_step_request(1).resources.unwrap();
+        assert!(unenforceable_step_share(Some(&nics), &node, "n1").is_some());
+        node.capabilities
+            .push(spur_core::node::CAP_STEP_NICS.to_string());
+        assert_eq!(unenforceable_step_share(Some(&nics), &node, "n1"), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

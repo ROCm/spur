@@ -1666,6 +1666,26 @@ keep the access they started with, so until they end they can still reach
 NICs the scheduler now allocates to new jobs. Drain NIC nodes before upgrading
 ``spurd``, or requeue those jobs, if a NIC must not be shared.
 
+NICs for srun steps (behavior change)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+An ``srun`` step inside an allocation now gets NICs the way Slurm gives a step
+GRES (:ref:`step-nics`): a step that names any device kind gets only the kinds it
+names.
+
+**Effect:** inside a job that holds NICs, a step that asks only for GPUs
+(``srun --gpus=N``, ``--gres=gpu:N``) gets **no NICs**: its ``NCCL_IB_HCA`` and
+``PCIDEVICE_AMD_COM_*`` are unset and opening a NIC's ``uverbsN`` fails with
+``EPERM``. NCCL and RCCL may then fall back to TCP sockets without failing. Add
+the NICs to the step's request, for example ``srun --gpus=4 --gres=nic:4``. A step
+that names no device, or only CPUs and memory, still gets every NIC of its job.
+
+Upgrade every controller and agent before relying on per-step NICs. ``srun``
+refuses a step that names NICs against an older controller, and the controller
+refuses one on a node whose ``spurd`` is older ("upgrade spurd on <node>"). On an
+older ``spurd`` a GPU-only step keeps every NIC of its job, as before. A step
+already running when ``spurd`` is upgraded keeps the NICs it started with.
+
 Generic device inventory
 ~~~~~~~~~~~~~~~~~~~~~~~~
 

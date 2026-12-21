@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A numbered step's own share of its job on one node: what it asked for,
-//! checked against the job's share, and which of the job's GPUs it takes.
+//! checked against the job's share, and which of the job's GPUs and NICs it takes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use spur_core::config::CgroupConfig;
+use spur_core::device::Device;
 use spur_core::step::StepId;
+use spur_devices::DeviceClass;
 use spur_proto::proto::StepResources;
 
 /// What a step narrows its job's limits to on this node, applied to the step's
@@ -23,6 +25,10 @@ pub struct StepLimits {
     /// The step's own GPUs (stable ids), a subset of the job's; empty means none.
     #[serde(default)]
     pub gpus: Option<Vec<u64>>,
+    /// The step's own NICs by gres name, a subset of the job's. A kind the job
+    /// holds but the map lacks is withheld; an empty map withholds every NIC.
+    #[serde(default)]
+    pub nics: Option<BTreeMap<String, Vec<u64>>>,
     /// The job CPUs the step is pinned to; empty when it is not pinned.
     #[serde(default)]
     pub cpu_ids: Vec<u32>,
@@ -33,11 +39,20 @@ pub struct StepLimits {
 
 impl StepLimits {
     pub fn is_empty(&self) -> bool {
-        self.cpus.is_none() && self.memory_mb.is_none() && self.gpus.is_none()
+        self.cpus.is_none()
+            && self.memory_mb.is_none()
+            && self.gpus.is_none()
+            && self.nics.is_none()
+    }
+
+    /// Whether the step holds devices of its own, so it needs a device filter.
+    pub fn narrows_devices(&self) -> bool {
+        self.gpus.is_some() || self.nics.is_some()
     }
 }
 
 /// The job's share of this node that a step's request is carved from.
+#[derive(Default)]
 pub struct JobShare<'a> {
     pub cpus: u32,
     pub memory_mb: u64,
@@ -47,6 +62,17 @@ pub struct JobShare<'a> {
     pub gpus: &'a [u64],
     /// Each job GPU's type, for steps that ask for one type.
     pub gpu_types: &'a [(u64, String)],
+    /// The job's GPUs and NICs on this node as the inventory reports them: the
+    /// NICs a step may take, and the topology that pairs them with its GPUs.
+    pub devices: &'a [Device],
+}
+
+impl JobShare<'_> {
+    fn nics(&self) -> impl Iterator<Item = &Device> {
+        self.devices
+            .iter()
+            .filter(|d| DeviceClass::of(&d.gres_name) == DeviceClass::Nic)
+    }
 }
 
 /// Where this node runs the step: its tasks here, out of how many nodes.
@@ -64,22 +90,42 @@ pub struct NodeRequest {
     pub gpus: Option<usize>,
     /// The job GPUs the step may take: all of them, or those of its type.
     pub gpu_pool: Vec<u64>,
+    /// The NIC kinds the step takes; `None` shares the job's NICs.
+    pub nics: Option<Vec<NicAsk>>,
 }
 
 impl NodeRequest {
     pub fn is_empty(&self) -> bool {
-        self.cpus.is_none() && self.memory_mb.is_none() && self.gpus.is_none()
+        self.cpus.is_none()
+            && self.memory_mb.is_none()
+            && self.gpus.is_none()
+            && self.nics.is_none()
     }
 }
 
+/// One NIC kind a step takes on this node.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NicAsk {
+    pub gres_name: String,
+    pub count: usize,
+    /// The job NICs of this kind the step may take: all, or those of its type.
+    pub pool: Vec<u64>,
+}
+
 /// Resolve `request` for this node. The error names what does not fit the job.
+/// A step that names any device kind gets none of the kinds it leaves out (Slurm's
+/// step gres rule), so its unnamed GPU form reads as zero and its NICs as none.
 pub fn resolve(
     request: &StepResources,
     placement: StepPlacement,
     job: &JobShare<'_>,
 ) -> Result<NodeRequest, String> {
     spur_core::step_shape::check(request, Some(placement.step_nodes))?;
-    let gpus = resolve_gpu_count(request, placement)?;
+    let names_devices = spur_core::step_shape::names_devices(request);
+    let gpus = resolve_gpu_count(request, placement)?.or(names_devices.then_some(0));
+    let nics = names_devices
+        .then(|| resolve_nics(request, job))
+        .transpose()?;
     let gpu_pool = gpu_pool(&request.gpu_type, job)?;
     if let Some(count) = gpus {
         if count > gpu_pool.len() {
@@ -103,7 +149,55 @@ pub fn resolve(
         memory_mb,
         gpus,
         gpu_pool,
+        nics,
     })
+}
+
+/// Each NIC kind the step names, with the job's NICs of that kind (and type) it
+/// may take. A count is per node, as for a job's `--gres`.
+fn resolve_nics(request: &StepResources, job: &JobShare<'_>) -> Result<Vec<NicAsk>, String> {
+    request
+        .gres
+        .iter()
+        .map(|entry| {
+            let of_kind: Vec<&Device> = job.nics().filter(|d| d.gres_name == entry.name).collect();
+            let pool: Vec<u64> = of_kind
+                .iter()
+                .filter(|d| {
+                    entry.device_type.is_empty()
+                        || d.device_type.eq_ignore_ascii_case(&entry.device_type)
+                })
+                .map(|d| d.stable_id)
+                .collect();
+            let count = entry.count as usize;
+            if count > 0 && pool.is_empty() && !entry.device_type.is_empty() {
+                let mut held: Vec<&str> = of_kind.iter().map(|d| d.device_type.as_str()).collect();
+                held.sort_unstable();
+                held.dedup();
+                let held = if held.is_empty() {
+                    "none".into()
+                } else {
+                    held.join(", ")
+                };
+                return Err(format!(
+                    "the step asks for {} {} but its job holds none here (it holds: {held})",
+                    entry.device_type, entry.name
+                ));
+            }
+            if count > pool.len() {
+                return Err(format!(
+                    "the step asks for {count} {} on this node but its job holds {}",
+                    entry.name,
+                    pool.len()
+                ));
+            }
+            Ok(NicAsk {
+                gres_name: entry.name.clone(),
+                count,
+                pool,
+            })
+        })
+        .collect()
 }
 
 /// The job's GPUs a step may take: all of them, or only those of `gpu_type`.
@@ -245,7 +339,7 @@ pub fn unenforceable(
     if request.memory_mb.is_some() && !(cgroup.constrain_ram_space || cgroup.constrain_swap) {
         return Some("memory limits are disabled ([cgroup] constrain_ram_space = false)");
     }
-    if request.gpus.is_some() && !cgroup.constrain_devices {
+    if (request.gpus.is_some() || request.nics.is_some()) && !cgroup.constrain_devices {
         return Some("device limits are disabled ([cgroup] constrain_devices = false)");
     }
     None
@@ -374,6 +468,11 @@ impl PendingStepShares {
             Some(count) => Some(free_gpus(&request.gpu_pool, &taken, count)?),
             None => None,
         };
+        let nics = request
+            .nics
+            .as_deref()
+            .map(|asks| pick_step_nics(asks, job, gpus.as_deref().unwrap_or(&[]), &taken))
+            .transpose()?;
         let cpu_ids = match (pin, request.cpus, gpus.as_deref()) {
             (Some(pin), Some(cpus), Some(step_gpus)) if !step_gpus.is_empty() => {
                 let taken: HashSet<u32> = taken
@@ -388,6 +487,7 @@ impl PendingStepShares {
             cpus: request.cpus,
             memory_mb: request.memory_mb,
             gpus,
+            nics,
             cpu_ids,
             overlap: false,
         };
@@ -434,6 +534,29 @@ fn check_room(
     Ok(())
 }
 
+/// The ids of `pool` that `held` lacks, refused when fewer than `count` remain.
+fn free_beside(
+    pool: &[u64],
+    held: &HashSet<u64>,
+    count: usize,
+    what: &str,
+) -> Result<Vec<u64>, ShareExhausted> {
+    let free: Vec<u64> = pool
+        .iter()
+        .copied()
+        .filter(|id| !held.contains(id))
+        .collect();
+    if free.len() < count {
+        return Err(ShareExhausted(format!(
+            "the step asks for {count} {what} but only {} of its job's {} {what} on this node \
+             are not held by other steps",
+            free.len(),
+            pool.len()
+        )));
+    }
+    Ok(free)
+}
+
 fn free_gpus(pool: &[u64], taken: &[StepLimits], count: usize) -> Result<Vec<u64>, ShareExhausted> {
     let held: HashSet<u64> = taken
         .iter()
@@ -441,16 +564,74 @@ fn free_gpus(pool: &[u64], taken: &[StepLimits], count: usize) -> Result<Vec<u64
         .flatten()
         .copied()
         .collect();
-    let free: Vec<u64> = pool.iter().copied().filter(|g| !held.contains(g)).collect();
-    if free.len() < count {
-        return Err(ShareExhausted(format!(
-            "the step asks for {count} GPUs but only {} of its job's {} GPUs on this node are \
-             not held by other steps",
-            free.len(),
-            pool.len()
-        )));
+    let mut free = free_beside(pool, &held, count, "GPUs")?;
+    free.truncate(count);
+    Ok(free)
+}
+
+/// Each asked NIC kind's free NICs nearest the step's GPUs, `nic` and `vnic` in
+/// one round as for a job (`spur_core::resource::pick_nearest`).
+fn pick_step_nics(
+    asks: &[NicAsk],
+    job: &JobShare<'_>,
+    step_gpus: &[u64],
+    taken: &[StepLimits],
+) -> Result<BTreeMap<String, Vec<u64>>, ShareExhausted> {
+    let near: Vec<&Device> = job
+        .devices
+        .iter()
+        .filter(|d| d.is_gpu() && step_gpus.contains(&d.stable_id))
+        .collect();
+    let mut picked = BTreeMap::new();
+    let mut next_slot = 0;
+    for ask in asks {
+        let held: HashSet<u64> = taken
+            .iter()
+            .filter_map(|l| l.nics.as_ref()?.get(&ask.gres_name))
+            .flatten()
+            .copied()
+            .collect();
+        let free: HashSet<u64> = free_beside(&ask.pool, &held, ask.count, &ask.gres_name)?
+            .into_iter()
+            .collect();
+        let free: Vec<&Device> = job
+            .nics()
+            .filter(|d| d.gres_name == ask.gres_name && free.contains(&d.stable_id))
+            .collect();
+        let ids = spur_core::resource::pick_nearest(free, near.clone(), ask.count, next_slot);
+        next_slot += ids.len();
+        picked.insert(ask.gres_name.clone(), ids);
     }
-    Ok(free[..count].to_vec())
+    Ok(picked)
+}
+
+/// An `--overlap` step's limits: narrowed like a typed step, but picked from the
+/// job's whole share since it holds nothing against other steps.
+pub fn overlap_limits(
+    request: &NodeRequest,
+    job: &JobShare<'_>,
+) -> Result<StepLimits, ShareExhausted> {
+    let gpus = request.gpus.map(|count| {
+        request
+            .gpu_pool
+            .iter()
+            .copied()
+            .take(count)
+            .collect::<Vec<_>>()
+    });
+    let nics = request
+        .nics
+        .as_deref()
+        .map(|asks| pick_step_nics(asks, job, gpus.as_deref().unwrap_or(&[]), &[]))
+        .transpose()?;
+    Ok(StepLimits {
+        cpus: request.cpus,
+        memory_mb: request.memory_mb,
+        gpus,
+        nics,
+        cpu_ids: Vec::new(),
+        overlap: true,
+    })
 }
 
 /// Keeps a launching step's share out of other steps' reach until dropped.
@@ -577,6 +758,7 @@ mod tests {
             memory_ceiling_mb: 0,
             gpus,
             gpu_types: &[],
+            ..Default::default()
         }
     }
 
@@ -642,6 +824,7 @@ mod tests {
             memory_ceiling_mb: 0,
             gpus: &[],
             gpu_types: &[],
+            ..Default::default()
         };
         let resolved = resolve(&request, ONE_NODE_TWO_TASKS, &unbounded).unwrap();
         assert_eq!(resolved.cpus, Some(128));
@@ -660,6 +843,7 @@ mod tests {
             memory_ceiling_mb: 4096,
             gpus: &[],
             gpu_types: &[],
+            ..Default::default()
         };
         assert!(resolve(&request, ONE_NODE_TWO_TASKS, &ceilinged)
             .unwrap_err()
@@ -810,6 +994,7 @@ mod tests {
             memory_mb,
             gpus,
             gpu_pool: pool.to_vec(),
+            nics: None,
         }
     }
 
@@ -902,6 +1087,7 @@ mod tests {
             memory_ceiling_mb: 8000,
             gpus: &[],
             gpu_types: &[],
+            ..Default::default()
         };
         let _first = pending
             .reserve(
@@ -935,6 +1121,7 @@ mod tests {
             memory_ceiling_mb: 0,
             gpus: &[],
             gpu_types: &[],
+            ..Default::default()
         };
         pending
             .reserve(
@@ -1055,6 +1242,7 @@ mod tests {
             memory_ceiling_mb: 0,
             gpus: &[1, 2],
             gpu_types: &types,
+            ..Default::default()
         };
         let typed = |ty: &str| StepResources {
             gpus_per_node: Some(1),
@@ -1264,5 +1452,311 @@ mod tests {
             pending.reserve((7, 0, 2), &job, &one, []).is_ok(),
             "a claim held with a 630s TTL must free its share at 630s"
         );
+    }
+}
+
+#[cfg(test)]
+mod nic_tests {
+    use super::*;
+    use spur_core::device::DeviceTopology;
+    use spur_proto::proto::StepGres;
+
+    const GPU: [u64; 4] = [0x10, 0x11, 0x12, 0x13];
+    const NIC: [u64; 4] = [0x20, 0x21, 0x22, 0x23];
+    const VNIC: [u64; 2] = [0x30, 0x31];
+    const ROOT: [&str; 2] = ["pci0000:00", "pci0000:80"];
+
+    /// GPU/NIC 0-1 and VNIC 0 sit on root 0 / NUMA 0, the rest on root 1 / NUMA 1.
+    /// NICs are listed out of root order, so "first free" and "nearest" differ.
+    fn devices() -> Vec<Device> {
+        let placed = |gres: &str, id: u64, side: usize| Device {
+            numa_node: Some(side as u32),
+            topology: Some(DeviceTopology {
+                pci_root: Some(ROOT[side].to_string()),
+                ..Default::default()
+            }),
+            ..Device::new(gres, "pollara400", id, 0)
+        };
+        vec![
+            placed("gpu", GPU[0], 0),
+            placed("gpu", GPU[1], 0),
+            placed("gpu", GPU[2], 1),
+            placed("gpu", GPU[3], 1),
+            placed("nic", NIC[2], 1),
+            placed("nic", NIC[0], 0),
+            placed("nic", NIC[3], 1),
+            placed("nic", NIC[1], 0),
+            placed("vnic", VNIC[1], 1),
+            placed("vnic", VNIC[0], 0),
+        ]
+    }
+
+    fn share(devices: &[Device]) -> JobShare<'_> {
+        JobShare {
+            cpus: 16,
+            memory_mb: 65536,
+            gpus: &GPU,
+            devices,
+            ..Default::default()
+        }
+    }
+
+    const ONE_NODE: StepPlacement = StepPlacement {
+        tasks_on_node: 1,
+        step_nodes: 1,
+    };
+
+    fn gres(name: &str, count: u32) -> StepGres {
+        StepGres {
+            name: name.into(),
+            count,
+            ..Default::default()
+        }
+    }
+
+    fn asking(gpus: Option<u32>, nics: Vec<StepGres>) -> StepResources {
+        StepResources {
+            gpus_per_node: gpus,
+            gres: nics,
+            ..Default::default()
+        }
+    }
+
+    fn reserve(
+        pending: &PendingStepShares,
+        step: u32,
+        request: &StepResources,
+        devices: &[Device],
+    ) -> Result<StepShareReservation, ShareExhausted> {
+        let job = share(devices);
+        let resolved = resolve(request, ONE_NODE, &job).expect("fits the job");
+        pending.reserve((7, 0, step), &job, &resolved, [])
+    }
+
+    #[test]
+    fn a_step_naming_no_device_shares_every_nic() {
+        let devices = devices();
+        let cpus_only = StepResources {
+            cpus_per_task: Some(1),
+            ..Default::default()
+        };
+        let resolved = resolve(&cpus_only, ONE_NODE, &share(&devices)).unwrap();
+        assert_eq!(resolved.nics, None);
+        assert_eq!(resolved.gpus, None);
+    }
+
+    #[test]
+    fn a_gpu_only_step_gets_no_nics() {
+        let devices = devices();
+        let held = reserve(
+            &PendingStepShares::default(),
+            1,
+            &asking(Some(2), vec![]),
+            &devices,
+        )
+        .unwrap();
+        assert_eq!(held.limits().gpus.as_ref().map(Vec::len), Some(2));
+        assert_eq!(held.limits().nics, Some(BTreeMap::new()));
+        assert!(held.limits().narrows_devices());
+    }
+
+    #[test]
+    fn a_nic_only_step_gets_no_gpus() {
+        let devices = devices();
+        let held = reserve(
+            &PendingStepShares::default(),
+            1,
+            &asking(None, vec![gres("nic", 2)]),
+            &devices,
+        )
+        .unwrap();
+        assert_eq!(held.limits().gpus, Some(Vec::new()));
+        assert_eq!(held.limits().nics.as_ref().unwrap()["nic"].len(), 2);
+        assert!(!held.limits().nics.as_ref().unwrap().contains_key("vnic"));
+    }
+
+    #[test]
+    fn nics_follow_the_steps_gpus() {
+        let devices = devices();
+        let pending = PendingStepShares::default();
+        let first = reserve(
+            &pending,
+            1,
+            &asking(Some(2), vec![gres("nic", 2)]),
+            &devices,
+        )
+        .unwrap();
+        assert_eq!(first.limits().gpus.as_deref(), Some(&GPU[..2]));
+        let mut nics = first.limits().nics.as_ref().unwrap()["nic"].clone();
+        nics.sort_unstable();
+        assert_eq!(nics, NIC[..2], "the NICs on the first two GPUs' root");
+
+        let second = reserve(
+            &pending,
+            2,
+            &asking(Some(1), vec![gres("vnic", 1)]),
+            &devices,
+        )
+        .unwrap();
+        assert_eq!(second.limits().gpus.as_deref(), Some(&GPU[2..3]));
+        assert_eq!(
+            second.limits().nics.as_ref().unwrap()["vnic"],
+            vec![VNIC[1]]
+        );
+    }
+
+    #[test]
+    fn nic_and_vnic_take_one_round_of_the_steps_gpus() {
+        let devices = devices();
+        let held = reserve(
+            &PendingStepShares::default(),
+            1,
+            &StepResources {
+                gpus_per_node: Some(4),
+                gres: vec![gres("nic", 1), gres("vnic", 1)],
+                ..Default::default()
+            },
+            &devices,
+        )
+        .unwrap();
+        let nics = held.limits().nics.as_ref().unwrap();
+        // GPUs spread NUMA-first, so slot 0 is a NUMA 0 GPU and slot 1 a NUMA 1 one.
+        assert_eq!(nics["nic"], vec![NIC[0]]);
+        assert_eq!(nics["vnic"], vec![VNIC[1]]);
+    }
+
+    #[test]
+    fn sibling_steps_never_share_a_nic_and_the_next_one_waits() {
+        let devices = devices();
+        let pending = PendingStepShares::default();
+        let two = asking(Some(2), vec![gres("nic", 2)]);
+        let first = reserve(&pending, 1, &two, &devices).unwrap();
+        let second = reserve(&pending, 2, &two, &devices).unwrap();
+        let ids = |r: &StepShareReservation| -> HashSet<u64> {
+            r.limits().nics.as_ref().unwrap()["nic"]
+                .iter()
+                .copied()
+                .collect()
+        };
+        assert!(ids(&first).is_disjoint(&ids(&second)));
+
+        let err = reserve(&pending, 3, &asking(None, vec![gres("nic", 1)]), &devices).unwrap_err();
+        assert!(
+            err.to_string().contains("only 0 of its job's 4 nic"),
+            "{err}"
+        );
+        drop(first);
+        assert!(reserve(&pending, 3, &asking(None, vec![gres("nic", 1)]), &devices).is_ok());
+    }
+
+    #[test]
+    fn a_live_steps_descriptor_holds_its_nics() {
+        let devices = devices();
+        let job = share(&devices);
+        let request = resolve(&asking(None, vec![gres("nic", 4)]), ONE_NODE, &job).unwrap();
+        let live = StepLimits {
+            nics: Some(BTreeMap::from([("nic".to_string(), vec![NIC[0]])])),
+            ..Default::default()
+        };
+        let err = PendingStepShares::default()
+            .reserve((7, 0, 2), &job, &request, [((7, 0, 1), live)])
+            .unwrap_err();
+        assert!(err.to_string().contains("only 3"), "{err}");
+    }
+
+    #[test]
+    fn an_overlap_step_is_narrowed_but_holds_nothing() {
+        let devices = devices();
+        let job = share(&devices);
+        let request = resolve(&asking(Some(1), vec![gres("nic", 1)]), ONE_NODE, &job).unwrap();
+        let limits = overlap_limits(&request, &job).unwrap();
+        assert_eq!(limits.nics.as_ref().unwrap()["nic"], vec![NIC[0]]);
+        assert!(limits.overlap);
+
+        let pending = PendingStepShares::default();
+        let all = resolve(&asking(None, vec![gres("nic", 4)]), ONE_NODE, &job).unwrap();
+        assert!(pending
+            .reserve((7, 0, 2), &job, &all, [((7, 0, 1), limits)])
+            .is_ok());
+    }
+
+    #[test]
+    fn a_zero_count_withholds_that_kind() {
+        let devices = devices();
+        let held = reserve(
+            &PendingStepShares::default(),
+            1,
+            &asking(Some(1), vec![gres("nic", 0)]),
+            &devices,
+        )
+        .unwrap();
+        assert_eq!(
+            held.limits().nics.as_ref().unwrap()["nic"],
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn asking_for_more_nics_than_the_job_holds_is_refused() {
+        let devices = devices();
+        let err = resolve(
+            &asking(None, vec![gres("nic", 5)]),
+            ONE_NODE,
+            &share(&devices),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("asks for 5 nic on this node but its job holds 4"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_nic_type_picks_only_that_type_and_names_held_ones() {
+        let devices = devices();
+        let typed = |ty: &str| {
+            asking(
+                None,
+                vec![StepGres {
+                    device_type: ty.into(),
+                    ..gres("nic", 1)
+                }],
+            )
+        };
+        let job = share(&devices);
+        let ok = resolve(&typed("Pollara400"), ONE_NODE, &job).unwrap();
+        assert_eq!(ok.nics.unwrap()[0].pool.len(), 4);
+        let err = resolve(&typed("bogus"), ONE_NODE, &job).unwrap_err();
+        assert!(err.contains("(it holds: pollara400)"), "{err}");
+    }
+
+    #[test]
+    fn a_nic_step_needs_device_limits() {
+        let request = NodeRequest {
+            nics: Some(Vec::new()),
+            ..Default::default()
+        };
+        let no_devices = CgroupConfig {
+            constrain_devices: false,
+            ..Default::default()
+        };
+        assert!(unenforceable(&request, &no_devices, true).is_some());
+        assert_eq!(
+            unenforceable(&request, &CgroupConfig::default(), true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_descriptor_without_nics_still_loads_as_sharing_them() {
+        let old: StepLimits = serde_json::from_str(r#"{"cpus":2,"gpus":[5]}"#).unwrap();
+        assert_eq!(old.nics, None);
+        let limits = StepLimits {
+            nics: Some(BTreeMap::from([("vnic".to_string(), vec![VNIC[0]])])),
+            ..Default::default()
+        };
+        let round: StepLimits =
+            serde_json::from_str(&serde_json::to_string(&limits).unwrap()).unwrap();
+        assert_eq!(round, limits);
     }
 }

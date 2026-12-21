@@ -133,16 +133,47 @@ fn device_claim_status(job_id: u32, error: AllocError) -> Status {
     }
 }
 
-/// A typed step narrows only the job's GPUs; every other device the job holds
-/// stays reachable from the step.
+/// A typed step narrows the job's GPUs and NICs to its own when it holds them;
+/// any other device the job holds stays reachable from the step.
 fn step_launch_devices(
     job_devices: &spur_devices::DeviceSelection,
-    step_gpus: Option<&[u64]>,
+    step: &crate::step_resources::StepLimits,
 ) -> spur_devices::DeviceSelection {
-    match step_gpus {
-        Some(gpus) => job_devices.clone().with("gpu", gpus.to_vec()),
-        None => job_devices.clone(),
+    let mut devices = job_devices.clone();
+    if let Some(gpus) = &step.gpus {
+        devices.set("gpu", gpus.clone());
     }
+    if let Some(nics) = &step.nics {
+        for (gres, _) in job_devices.iter() {
+            if spur_devices::DeviceClass::of(gres) == spur_devices::DeviceClass::Nic {
+                devices.set(gres, nics.get(gres).cloned().unwrap_or_default());
+            }
+        }
+    }
+    devices
+}
+
+/// The job's GPUs and NICs as `inventory` reports them, so a step's NICs pair
+/// with its GPUs. An id the inventory no longer lists is kept without topology:
+/// it is still the job's to hand to a step.
+fn job_share_devices(
+    inventory: &[spur_core::device::Device],
+    job_devices: &spur_devices::DeviceSelection,
+) -> Vec<spur_core::device::Device> {
+    use spur_devices::DeviceClass;
+    job_devices
+        .iter()
+        .filter(|(gres, _)| matches!(DeviceClass::of(gres), DeviceClass::Gpu | DeviceClass::Nic))
+        .flat_map(|(gres, ids)| {
+            ids.iter().map(move |id| {
+                inventory
+                    .iter()
+                    .find(|d| d.gres_name == gres && d.stable_id == *id)
+                    .cloned()
+                    .unwrap_or_else(|| spur_core::device::Device::new(gres, "", *id, 0))
+            })
+        })
+        .collect()
 }
 
 /// Apply GPU-deny sentinels to a job env when no GPUs were allocated.
@@ -6072,17 +6103,20 @@ impl AgentService {
             )));
         }
         if overlap {
-            let limits = crate::step_resources::StepLimits {
-                cpus: resolved.cpus,
-                memory_mb: resolved.memory_mb,
-                gpus: resolved.gpus.map(|n| resolved.gpu_pool[..n].to_vec()),
-                cpu_ids: Vec::new(),
-                overlap: true,
-            };
+            let limits = crate::step_resources::overlap_limits(&resolved, job)
+                .map_err(|exhausted| spur_proto::step_share_busy(exhausted.to_string()))?;
             return Ok((limits, None));
         }
         let reservation = self.reserve_step_share(key, job, &resolved).await?;
         Ok((reservation.limits().clone(), Some(reservation)))
+    }
+
+    /// The job's GPUs and NICs with the topology this node reports for them.
+    fn job_share_devices(
+        &self,
+        job_devices: &spur_devices::DeviceSelection,
+    ) -> Vec<spur_core::device::Device> {
+        job_share_devices(&self.reporter.snapshot_resources().devices, job_devices)
     }
 
     /// Checks a `ClaimStep` request's credential, when native auth is
@@ -9295,7 +9329,7 @@ impl SlurmAgent for AgentService {
             )));
         }
         self.ensure_node_cleanup_ready()?;
-        let (cpus, memory_mb, memory_ceiling_mb, gpu_devices, attempt) = {
+        let (cpus, memory_mb, memory_ceiling_mb, job_devices, attempt) = {
             let jobs = self.running.lock().await;
             let tracked = jobs.get(&req.job_id).ok_or_else(|| {
                 Status::not_found(format!("job {} not running on this node", req.job_id))
@@ -9304,10 +9338,11 @@ impl SlurmAgent for AgentService {
                 tracked.cpus,
                 tracked.memory_mb,
                 tracked.memory_ceiling_mb,
-                tracked.devices.gpus().to_vec(),
+                tracked.devices.clone(),
                 tracked.run_attempt,
             )
         };
+        let gpu_devices = job_devices.gpus().to_vec();
         if attempt != req.run_attempt {
             return Err(Status::aborted(
                 "job attempt changed while claiming the step",
@@ -9320,6 +9355,7 @@ impl SlurmAgent for AgentService {
             .count()
             .max(1) as u32;
         let gpu_types = self.reporter.gpu_types();
+        let share_devices = self.job_share_devices(&job_devices);
         let (_, reservation) = self
             .claim_step_share(
                 req.resources.as_ref(),
@@ -9334,6 +9370,7 @@ impl SlurmAgent for AgentService {
                     memory_ceiling_mb,
                     gpus: &gpu_devices,
                     gpu_types: &gpu_types,
+                    devices: &share_devices,
                 },
                 false,
             )
@@ -10281,13 +10318,14 @@ impl SlurmAgent for AgentService {
                         memory_ceiling_mb,
                         gpus: &gpu_devices,
                         gpu_types: &gpu_types,
+                        devices: &self.job_share_devices(&job_devices),
                     },
                     req.overlap,
                 )
                 .await?
             }
         };
-        let launch_devices = step_launch_devices(&job_devices, step_limits.gpus.as_deref());
+        let launch_devices = step_launch_devices(&job_devices, &step_limits);
         let launch_gpus = launch_devices.gpus().to_vec();
         let (mut gpu_env, host_device_plan, container_device_plan) = if launch_devices.is_empty() {
             (HashMap::new(), None, None)
@@ -18777,19 +18815,52 @@ mod tests {
         reg
     }
 
+    fn step_holding(
+        gpus: Option<&[u64]>,
+        nics: Option<&[(&str, &[u64])]>,
+    ) -> crate::step_resources::StepLimits {
+        crate::step_resources::StepLimits {
+            gpus: gpus.map(<[u64]>::to_vec),
+            nics: nics.map(|kinds| {
+                kinds
+                    .iter()
+                    .map(|(gres, ids)| (gres.to_string(), ids.to_vec()))
+                    .collect()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A descriptor written before steps held NICs has `nics: None`.
     #[test]
-    fn a_typed_step_in_a_gpu_and_vnic_job_takes_one_gpu_and_keeps_every_nic() {
+    fn step_limits_without_nics_take_one_gpu_and_keep_every_nic() {
         let job = spur_devices::DeviceSelection::new()
             .with("gpu", vec![10, 11])
             .with("vnic", vec![0x900, 0x901]);
-        let step = step_launch_devices(&job, Some(&[11]));
+        let step = step_launch_devices(&job, &step_holding(Some(&[11]), None));
         assert_eq!(step.gpus(), &[11]);
         assert_eq!(step.of("vnic"), &[0x900, 0x901]);
-        assert_eq!(step_launch_devices(&job, None), job);
+        assert_eq!(step_launch_devices(&job, &Default::default()), job);
     }
 
     #[test]
-    fn a_typed_step_device_filter_still_allows_the_jobs_uverbs() {
+    fn a_step_holding_nics_sees_only_its_own_of_each_kind() {
+        let job = spur_devices::DeviceSelection::new()
+            .with("gpu", vec![10, 11])
+            .with("nic", vec![0x500, 0x501])
+            .with("vnic", vec![0x900, 0x901]);
+        let step =
+            step_launch_devices(&job, &step_holding(Some(&[11]), Some(&[("nic", &[0x501])])));
+        assert_eq!(step.gpus(), &[11]);
+        assert_eq!(step.of("nic"), &[0x501]);
+        assert!(step.of("vnic").is_empty(), "an unnamed kind is withheld");
+
+        let none = step_launch_devices(&job, &step_holding(Some(&[]), Some(&[])));
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    #[test]
+    fn a_typed_step_device_filter_allows_only_its_own_uverbs() {
         let reg = test_gpu_and_nic_registry();
         let ids = |gres: &str| -> Vec<u64> {
             reg.list()
@@ -18801,15 +18872,36 @@ mod tests {
         let (gpus, nics) = (ids("gpu"), ids("nic"));
         let job = spur_devices::DeviceSelection::new()
             .with("gpu", gpus.clone())
-            .with("nic", nics);
-        let step = step_launch_devices(&job, Some(&gpus[..1]));
+            .with("nic", nics.clone());
+        let step = step_launch_devices(
+            &job,
+            &step_holding(Some(&gpus[..1]), Some(&[("nic", &nics[1..])])),
+        );
         let (host, _) = reg.build_job_injection_plans(&step, 1000, 1000).unwrap();
-        for path in ["/dev/infiniband/uverbs0", "/dev/infiniband/uverbs1"] {
-            assert!(host.device_paths.contains(&path.to_string()), "{path}");
-        }
-        assert!(!host
+        assert!(host
             .device_paths
-            .contains(&"/dev/dri/renderD129".to_string()));
+            .contains(&"/dev/infiniband/uverbs1".to_string()));
+        for path in ["/dev/infiniband/uverbs0", "/dev/dri/renderD129"] {
+            assert!(!host.device_paths.contains(&path.to_string()), "{path}");
+        }
+        assert_eq!(host.env["SPUR_JOB_NICS"], "1");
+    }
+
+    #[test]
+    fn job_share_devices_carry_inventory_topology_and_keep_lost_ids() {
+        use spur_core::device::Device;
+        let mut placed = Device::new("nic", "pollara400", 0x500, 3);
+        placed.numa_node = Some(1);
+        let inventory = vec![Device::gpu(10, "mi300x", 0), placed.clone()];
+        let job = spur_devices::DeviceSelection::new()
+            .with("gpu", vec![10])
+            .with("nic", vec![0x500, 0x999]);
+        let devices = job_share_devices(&inventory, &job);
+        assert_eq!(devices.len(), 3);
+        assert!(devices.contains(&placed));
+        assert!(devices
+            .iter()
+            .any(|d| d.gres_name == "nic" && d.stable_id == 0x999 && d.topology.is_none()));
     }
 
     #[test]
@@ -26645,6 +26737,7 @@ mod tests {
             memory_ceiling_mb: 0,
             gpus,
             gpu_types: &[],
+            ..Default::default()
         }
     }
 
@@ -27190,6 +27283,7 @@ mod tests {
             memory_ceiling_mb: 0,
             gpus: &[],
             gpu_types: &[],
+            ..Default::default()
         };
         let cpus = |n| StepResources {
             cpus_per_task: Some(n),

@@ -55,7 +55,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   whole placement if any node cannot hold its share.
 - NICs follow GPUs: `build_node_allocation()` ends with `pair_nics()`, which picks `nic`/`vnic`
   through `ResourceSet::pick_devices_near()`, round-robin over the allocation's GPUs (same PCIe
-  root, then NUMA node, then inventory order). Anything that changes an allocation's GPU ids
+  root, then NUMA node, then inventory order). The pick itself is `resource::pick_nearest`, which
+  spurd also uses to pair a typed step's NICs with its GPUs (`crates/spurd/AGENTS.md`), so job and
+  step pairing cannot drift apart. Anything that changes an allocation's GPU ids
   after `build_node_allocation()` must call `pair_nics()` again; `plan_gpu_job`'s window re-pick
   does, against `accumulated_at(start)`. Never call it on an exclusive allocation: it keeps
   only the requested NICs, dropping the rest of the node's. Pairing only reorders the free ids

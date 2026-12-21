@@ -77,9 +77,8 @@ Requesting NICs
    sbatch --gres=gpu:8,nic:8 train.sh
    srun -N 1 --gres=nic:pollara400:2 ./ib_test
 
-An untyped request (``nic:2``) matches NICs of any type. Every step of a job
-gets all of the job's NICs on its node; ``--gres=nic`` on an ``srun`` inside an
-existing allocation does not narrow them.
+An untyped request (``nic:2``) matches NICs of any type. Steps of a job get
+the job's NICs as described in :ref:`step-nics`.
 
 Once ``spurd`` has handed out NICs by device, it keeps doing so until it
 restarts. If every NIC disappears (for example ``ionic_rdma`` is unloaded), the
@@ -104,6 +103,51 @@ and the GPUs it gets do not depend on which NICs are free. A job that takes the
 whole node, or asks for NICs without GPUs, gets NICs as before. Pairing by PCIe
 root needs the ``PCIRoot=`` that ``scontrol show node`` reports; without it
 NICs are paired by NUMA node only.
+
+.. _step-nics:
+
+NICs for srun steps
+-------------------
+
+An ``srun`` step inside an allocation follows Slurm's rule for step GRES:
+
+* A step that names no device (no ``--gpus*`` and no ``--gres``), or only CPUs
+  and memory, gets all of the job's NICs on its node.
+* A step that names any device kind gets only the kinds it names. ``--gpus=2``
+  gets two GPUs and **no NICs**; ``--gres=vnic:2`` gets two virtual functions
+  and no GPUs. Ask for both to get both:
+
+  .. code-block:: bash
+
+     sbatch --gres=gpu:8,nic:8 train.sh
+     # ...in train.sh: two steps, each with four GPUs and the four NICs nearest them
+     srun --gpus=4 --gres=nic:4 ./rank_group.sh &
+     srun --gpus=4 --gres=nic:4 ./rank_group.sh &
+     wait
+
+The count is per node, like a job's ``--gres``. ``nic:0`` means none of that
+kind, and a type (``nic:pollara400:2``) takes only the job's NICs of that type.
+The step's GPUs are picked first; then each of them takes the free job NIC
+closest to it, the same way a job's NICs are chosen above, with ``nic`` and
+``vnic`` sharing one round.
+
+A step's NICs are kept from every other step of the job that also names
+devices, until it ends, including across an ``spurd`` restart. A step whose NICs
+are not free waits like a step waiting for GPUs (see :ref:`step-own-share`);
+asking for more than the job holds on the node is refused at once. An
+``--overlap`` step is narrowed the same way but holds nothing.
+
+The step's environment (``NCCL_IB_HCA``, ``PCIDEVICE_AMD_COM_NIC``/``VNIC``,
+``SPUR_JOB_NICS``/``VNICS``) lists only its own NICs, and its device filter lets
+it open only their ``uverbs`` nodes. That needs ``[cgroup] constrain_devices``;
+a node without it refuses the step. With ``constrain_rdma_devices = false``, or
+for a job started before its node recorded which RDMA nodes it hands out, the
+environment is still narrowed but every ``uverbs`` node stays open, as it does
+for the job.
+
+The controller refuses a step that names NICs on a node whose ``spurd`` predates
+per-step NICs ("upgrade spurd on <node>"), and ``srun`` refuses it against an
+older controller. An older ``spurd`` still gives a GPU-only step every NIC.
 
 Job environment
 ---------------
@@ -154,7 +198,8 @@ The ``EPERM`` needs the cgroup v2 BPF device filter. If installing it fails,
 Limits of RDMA gating:
 
 * The RDMA devices a job cannot open are fixed when the job starts, from the
-  NICs the node had discovered then, and apply to all of its steps.
+  NICs the node had discovered then, and apply to all of its steps. A step that
+  names devices can open only its own NICs' nodes among them.
 * A NIC whose ``uverbs`` node appears before discovery has picked it up (about
   two refresh intervals after ``ionic_rdma`` loads) is not withheld from jobs
   started in that window.

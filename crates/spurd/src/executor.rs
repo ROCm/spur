@@ -1356,7 +1356,7 @@ fn apply_step_limits(
         }
         // The job's filter stays attached above and the kernel requires both to
         // allow an open, so this can only take devices away from the step.
-        if step.gpus.is_some() {
+        if step.narrows_devices() {
             let paths = device_cgroup::device_paths_for_job(cgroup, devices);
             let rules =
                 device_cgroup::rules_for_device_paths(&paths, device_cgroup::stat_device_node);

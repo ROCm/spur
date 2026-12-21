@@ -274,6 +274,11 @@ pub const CAP_SIGNAL_JOB: &str = "signal-job";
 /// the whole job's share, so typed steps are refused instead.
 pub const CAP_STEP_RESOURCES: &str = "step-resources";
 
+/// Agent and controller capability: a step's own NICs (`StepResources.gres`) are
+/// honoured. A peer without it drops the field and would give the step every NIC
+/// of its job, so a step naming NICs is refused instead.
+pub const CAP_STEP_NICS: &str = "step-nics";
+
 /// Controller capability: `--cpus-per-gpu`/`--mem-per-gpu` on a submitted job
 /// are honoured. A controller without it would silently drop them (and run
 /// the job with 1 CPU per task), so the CLI refuses those options instead.
