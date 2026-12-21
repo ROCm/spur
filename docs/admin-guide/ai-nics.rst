@@ -55,12 +55,24 @@ Change ``sriov_numvfs`` only on a drained node. Changing it goes through 0,
 which tears down the virtual functions already in use, and while a job holds
 the physical function or one of its virtual functions, the next refresh can
 offer both: a held physical function stays reported until its job ends, beside
-the new virtual functions.
+the new virtual functions. Keep the node drained and idle until
+``scontrol show node`` shows the NICs you expect (for example no ``nic`` and
+the new ``vnic`` entries): ``spurd`` publishes a changed set of NICs only after
+two refreshes agree, so a node resumed earlier can still hand out the old
+physical function.
 
 To schedule the physical functions anyway, list every one of them in an on-disk
 CDI spec of kind ``amd.com/nic``. That spec replaces discovery for the whole
 kind, and it lets a job hold a physical function while another job holds one of
 its virtual functions.
+
+With discovery on, do not name the ``uverbs`` node of a physical function with
+virtual functions enabled in a ``[[devices.gres]]`` entry, including through a
+range such as ``uverbs[0-8]``. Such an entry conflicts with discovery and is
+not supported: it has no discovered NIC to apply to, so it brings the physical
+function back next to its virtual functions as a NIC configured by hand,
+without ``NCCL_IB_HCA`` or ``PCIDEVICE_AMD_COM_NIC``. To manage NICs yourself,
+see `Configuring NICs by hand`_.
 
 Every RDMA-enabled ``ionic`` function is claimed this way, whether it sits on a
 Pollara card or on another Pensando card such as a storage NIC, and is typed
@@ -252,9 +264,22 @@ queue pairs affects a virtual function in use has not been verified.
 Configuring NICs by hand
 ------------------------
 
-Without discovery, list the NICs as a file-backed GRES. Each file is one NIC:
+There are two ways to choose the NICs a node schedules yourself, for example to
+pick which physical and virtual functions to offer:
+
+* An on-disk CDI spec of kind ``amd.com/nic`` (and ``amd.com/vnic``) with the
+  ``spur.amd.com/rdma-device`` and ``spur.amd.com/pci-bdf`` annotations. It
+  replaces discovery for that kind only: GPUs are still discovered, and jobs
+  still get ``NCCL_IB_HCA`` and ``PCIDEVICE_AMD_COM_NIC``. This is the
+  preferred way.
+* ``[devices] auto_detect = false`` with the NICs listed as a file-backed GRES.
+
+For the second, each file is one NIC:
 
 .. code-block:: toml
+
+   [devices]
+   auto_detect = false
 
    [[devices.gres]]
    name = "nic"
@@ -262,7 +287,14 @@ Without discovery, list the NICs as a file-backed GRES. Each file is one NIC:
    file = "/dev/infiniband/uverbs[0-7]"
 
 A job then gets the ``uverbs`` nodes it was allocated and ``SPUR_JOB_NICS``,
-but not ``NCCL_IB_HCA`` or ``PCIDEVICE_AMD_COM_NIC``, as a GRES entry has no
-RDMA device name or PCI address. Use a CDI spec with the
-``spur.amd.com/rdma-device`` and ``spur.amd.com/pci-bdf`` annotations to
-provide them.
+and the nodes are RDMA-gated, but it gets neither ``NCCL_IB_HCA`` nor
+``PCIDEVICE_AMD_COM_NIC``, as a GRES entry has no RDMA device name or PCI
+address. Without a PCI address, the node prolog cannot clear its queue
+pairs, and without a PCIe root or NUMA node, NICs are not paired with GPUs.
+``auto_detect = false`` also stops GPU discovery, so list the GPUs too, or
+describe them in an on-disk CDI spec.
+
+A count-only ``nic`` entry is not used while the node discovers NICs. Once
+every physical function on the node has virtual functions enabled and
+``spurd`` restarts, it is used again, and jobs requesting ``nic`` start without
+a NIC. Remove such entries.

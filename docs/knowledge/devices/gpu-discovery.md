@@ -48,7 +48,12 @@ This page covers the cross-crate contracts behind it.
   but leave it out of `devices_from_registry`, with `with_pinned` keeping it.
   `reconcile_free_pool` withholds new devices on held silicon only for GPUs, so
   a PF held while VFs appear is offered beside them; admins change
-  `sriov_numvfs` on drained nodes.
+  `sriov_numvfs` on drained nodes. Because a skipped PF is invisible to the
+  registry, a `[[devices.gres]]` entry naming its node is `Merge::Unmatched` in
+  `merge_into_discovered` and becomes a standalone device, and after a restart
+  with every PF skipped `drop_shadowed_pools` no longer shadows a count-only
+  pool of that kind. Both are documented as unsupported with discovery on, not
+  handled in code.
   Each NIC carries the `spur.amd.com/topology` annotation (PCI address, NUMA
   node, `pci_root`) like a GPU, so `Device.topology` is set for discovered NICs;
   NICs from an on-disk spec without that annotation have none.

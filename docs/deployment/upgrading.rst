@@ -26,6 +26,13 @@ with ``--gres=nic`` for such a node stay pending with ``Reason=Resources``. To
 keep scheduling the physical functions, list every one of them in an on-disk
 CDI spec of kind ``amd.com/nic``.
 
+Before upgrading, remove from ``spur.conf`` on such nodes any count-only
+``nic`` entry, and any ``[[devices.gres]]`` entry (including a range) that
+names the ``uverbs`` node of a physical function with virtual functions
+enabled. Otherwise the upgraded ``spurd`` uses them to offer ``nic`` again,
+without a real NIC behind a count-only entry and without the NIC environment
+behind a file-backed one; neither is supported with discovery on.
+
 Drain such nodes before upgrading ``spurd``. A job that holds a physical
 function with virtual functions enabled keeps it across the upgrade, but it
 cannot start new ``srun`` steps on it, because the upgraded ``spurd`` no longer
