@@ -128,6 +128,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   every discovered block when its fabric breaks, so `could_use_a_block` is true for every job under
   a discovered topology (jobs wait for the fabric instead of running outside it), and
   `nodes_outside_blocks` skips discovered topologies; a partition opts out with a `flat` topology.
+- Outside the scheduler pass, build a `TopologySet` with `ClusterManager::topology_set`: it reads the
+  node inventory and fabric view only when `TopologyConfig::reads_nodes`/`reads_fabric` say
+  `build_set` uses them, from one config snapshot.
 - `--exclusive=topo` (`JobSpec::exclusive_topo`, also set at submit from a partition's
   `exclusive_topo`, and implying `exclusive`) uses only fully free base blocks
   (`BlockOptions::whole_blocks`, carried in the `EnforcedBlocks` shape; monotone in time, since a
