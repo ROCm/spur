@@ -2881,16 +2881,7 @@ impl SlurmController for ControllerService {
             return Ok(resp);
         }
         let config = self.cluster.config();
-        let set = config
-            .topology
-            .as_ref()
-            .map(|topology| {
-                topology.build_set(
-                    &self.cluster.get_nodes(),
-                    &self.cluster.fabric_view(Utc::now()),
-                )
-            })
-            .unwrap_or_default();
+        let set = self.cluster.topology_set(&config);
         let revision = config
             .topology
             .as_ref()

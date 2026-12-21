@@ -111,6 +111,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   `TopologyConfig::build_set` replaces it every pass with `BlockTopology::with_fabric`, which reads
   `TopologyTree::from_fabric`. Anything that changes `from_fabric` membership (including widening
   `fabric::takes_part`) changes which nodes enforced discovered blocks can use.
+- Outside the scheduler pass, build a `TopologySet` with `ClusterManager::topology_set`: it reads the
+  node inventory and fabric view only when `TopologyConfig::reads_nodes`/`reads_fabric` say
+  `build_set` uses them, from one config snapshot.
 - `--exclusive=topo` (`JobSpec::exclusive_topo`, also set at submit from a partition's
   `exclusive_topo`, and implying `exclusive`) uses only fully free base blocks
   (`BlockOptions::whole_blocks`, carried in the `EnforcedBlocks` shape). `reserve_plan` reserves the
