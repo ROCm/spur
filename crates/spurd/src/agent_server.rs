@@ -153,6 +153,29 @@ fn step_launch_devices(
     devices
 }
 
+/// The env keys the job's NICs set (`NCCL_IB_HCA`, `PCIDEVICE_*`, `SPUR_JOB_NICS`, ...).
+/// A step inherits its job's env and its own plan overwrites only the kinds it
+/// holds, so a step narrowed to its own NICs drops these first: a kind it does
+/// not hold must read as unset, not as the job's NICs.
+fn job_nic_env_keys(
+    registry: &DeviceRegistry,
+    job_devices: &spur_devices::DeviceSelection,
+) -> Vec<String> {
+    let mut nics = spur_devices::DeviceSelection::new();
+    for (gres, ids) in job_devices.iter() {
+        if spur_devices::DeviceClass::of(gres) == spur_devices::DeviceClass::Nic {
+            nics.set(gres, ids.to_vec());
+        }
+    }
+    if nics.is_empty() {
+        return Vec::new();
+    }
+    registry
+        .build_job_injection_plans(&nics, 0, 0)
+        .map(|(host, _)| host.env.into_keys().collect())
+        .unwrap_or_default()
+}
+
 /// The job's GPUs and NICs as `inventory` reports them, so a step's NICs pair
 /// with its GPUs. An id the inventory no longer lists is kept without topology:
 /// it is still the job's to hand to a step.
@@ -10327,24 +10350,33 @@ impl SlurmAgent for AgentService {
         };
         let launch_devices = step_launch_devices(&job_devices, &step_limits);
         let launch_gpus = launch_devices.gpus().to_vec();
-        let (mut gpu_env, host_device_plan, container_device_plan) = if launch_devices.is_empty() {
-            (HashMap::new(), None, None)
-        } else {
-            let (mut host_plan, container_plan) = self
-                .device_registry
-                .lock()
-                .await
-                .build_job_injection_plans(&launch_devices, req.uid, req.gid)
-                .map_err(|e| {
-                    Status::failed_precondition(format!("device injection plan failed: {}", e))
-                })?;
-            let env = std::mem::take(&mut host_plan.env);
-            (env, Some(host_plan), Some(container_plan))
+        let (mut gpu_env, host_device_plan, container_device_plan, withheld_env) = {
+            let registry = self.device_registry.lock().await;
+            let withheld_env = if step_limits.nics.is_some() {
+                job_nic_env_keys(&registry, &job_devices)
+            } else {
+                Vec::new()
+            };
+            if launch_devices.is_empty() {
+                (HashMap::new(), None, None, withheld_env)
+            } else {
+                let (mut host_plan, container_plan) = registry
+                    .build_job_injection_plans(&launch_devices, req.uid, req.gid)
+                    .map_err(|e| {
+                        Status::failed_precondition(format!("device injection plan failed: {}", e))
+                    })?;
+                let env = std::mem::take(&mut host_plan.env);
+                (env, Some(host_plan), Some(container_plan), withheld_env)
+            }
         };
         maybe_deny_gpu_env(&mut gpu_env, &launch_gpus);
 
+        let mut inherited = req.environment.clone();
+        for key in &withheld_env {
+            inherited.remove(key);
+        }
         let mut senv = SpurEnv::new();
-        senv.extend(&req.environment);
+        senv.extend(&inherited);
         senv.set_with_slurm_twin("SPUR_JOB_ID", job_id);
         senv.set_with_slurm_twin("SPUR_JOBID", job_id);
         senv.set_with_slurm_twin("SPUR_JOB_PARTITION", &partition);
@@ -18885,6 +18917,36 @@ mod tests {
             assert!(!host.device_paths.contains(&path.to_string()), "{path}");
         }
         assert_eq!(host.env["SPUR_JOB_NICS"], "1");
+    }
+
+    #[test]
+    fn the_nic_env_a_narrowed_step_drops_is_every_key_its_jobs_nics_set() {
+        let reg = test_gpu_and_nic_registry();
+        let ids = |gres: &str| -> Vec<u64> {
+            reg.list()
+                .iter()
+                .filter(|e| e.gres_name == gres)
+                .map(|e| e.stable_id)
+                .collect()
+        };
+        let job = spur_devices::DeviceSelection::new()
+            .with("gpu", ids("gpu"))
+            .with("nic", ids("nic"));
+        let mut keys = job_nic_env_keys(&reg, &job);
+        keys.sort();
+        assert!(keys.contains(&"SPUR_JOB_NICS".to_string()), "{keys:?}");
+        assert!(
+            !keys
+                .iter()
+                .any(|k| k.contains("GPU") || k.starts_with("ROCR")),
+            "GPU variables stay the GPU path's: {keys:?}"
+        );
+        let (job_plan, _) = reg.build_job_injection_plans(&job, 0, 0).unwrap();
+        for key in &keys {
+            assert!(job_plan.env.contains_key(key), "{key} is set for the job");
+        }
+        let gpus_only = spur_devices::DeviceSelection::new().with("gpu", ids("gpu"));
+        assert!(job_nic_env_keys(&reg, &gpus_only).is_empty());
     }
 
     #[test]
