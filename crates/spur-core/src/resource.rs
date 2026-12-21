@@ -690,31 +690,22 @@ impl ResourceSet {
         gpus: &[u64],
         first_slot: usize,
     ) -> Vec<AllocatedDevice> {
-        let near = spread(
-            gpus.iter()
-                .filter_map(|id| self.gpus().find(|gpu| gpu.stable_id == *id))
-                .collect(),
-        );
-        if near.is_empty() {
-            return self.pick_devices(allocated, gres_name, device_type, count);
-        }
+        let gpus: Vec<&Device> = gpus
+            .iter()
+            .filter_map(|id| self.gpus().find(|gpu| gpu.stable_id == *id))
+            .collect();
         let free_ids: HashSet<u64> = self
             .available_device_ids(allocated, gres_name, device_type)
             .into_iter()
             .collect();
-        let mut free: Vec<&Device> = self
+        let free: Vec<&Device> = self
             .devices_of(gres_name)
             .filter(|d| free_ids.contains(&d.stable_id))
             .collect();
-        let mut picked = Vec::with_capacity(count as usize);
-        for slot in first_slot..first_slot + count as usize {
-            let gpu = near[slot % near.len()];
-            let Some(best) = (0..free.len()).min_by_key(|&i| distance(gpu, free[i])) else {
-                break;
-            };
-            picked.push(AllocatedDevice::injectable(free.remove(best).stable_id));
-        }
-        picked
+        pick_nearest(free, gpus, count as usize, first_slot)
+            .into_iter()
+            .map(AllocatedDevice::injectable)
+            .collect()
     }
 
     /// Count GPUs by type.
@@ -729,6 +720,32 @@ impl ResourceSet {
     pub fn total_gpus(&self) -> u32 {
         self.gpus().count() as u32
     }
+}
+
+/// Up to `count` stable ids of `free`. Pick `first_slot + i` goes to the
+/// `(first_slot + i) % len`th of `gpus` in `spread` order and takes the device of
+/// `free` nearest it: same PCIe root, then same NUMA node, then `free`'s order.
+/// With no GPUs it takes `free` in order. Shared by job allocation and agent-side
+/// step picks so both pair NICs with GPUs by one rule.
+pub fn pick_nearest(
+    mut free: Vec<&Device>,
+    gpus: Vec<&Device>,
+    count: usize,
+    first_slot: usize,
+) -> Vec<u64> {
+    let near = spread(gpus);
+    if near.is_empty() {
+        return free.into_iter().take(count).map(|d| d.stable_id).collect();
+    }
+    let mut picked = Vec::with_capacity(count);
+    for slot in first_slot..first_slot + count {
+        let gpu = near[slot % near.len()];
+        let Some(best) = (0..free.len()).min_by_key(|&i| distance(gpu, free[i])) else {
+            break;
+        };
+        picked.push(free.remove(best).stable_id);
+    }
+    picked
 }
 
 /// GPUs on a NUMA node not seen yet first, then on a PCIe root not seen yet, then the
@@ -2286,6 +2303,41 @@ mod nic_pairing_tests {
         request.add_devices(GPU_GRES, None, gpus);
         request.add_devices(nic_gres, None, nics);
         request
+    }
+
+    #[test]
+    fn pick_nearest_pairs_by_root_then_numa_then_order() {
+        let node = paired_node();
+        let of = |id: u64| node.devices.iter().find(|d| d.stable_id == id).unwrap();
+        let nics: Vec<&Device> = node.devices_of("nic").collect();
+        assert_eq!(
+            pick_nearest(nics.clone(), vec![of(GPU[3]), of(GPU[2])], 2, 0),
+            vec![NIC[3], NIC[2]]
+        );
+        let without_root2: Vec<&Device> = nics
+            .iter()
+            .copied()
+            .filter(|d| d.stable_id != NIC[2])
+            .collect();
+        assert_eq!(
+            pick_nearest(without_root2, vec![of(GPU[2])], 1, 0),
+            vec![NIC[3]],
+            "same NUMA node once the same-root NIC is gone"
+        );
+    }
+
+    #[test]
+    fn pick_nearest_without_gpus_keeps_free_order_and_stops_short() {
+        let node = paired_node();
+        let nics: Vec<&Device> = node.devices_of("nic").collect();
+        assert_eq!(
+            pick_nearest(nics.clone(), Vec::new(), 2, 0),
+            vec![NIC[1], NIC[3]]
+        );
+        assert_eq!(pick_nearest(nics, Vec::new(), 9, 0).len(), 4);
+        let one: Vec<&Device> = node.devices_of("nic").take(1).collect();
+        let gpu = node.gpus().next().unwrap();
+        assert_eq!(pick_nearest(one, vec![gpu], 3, 0).len(), 1);
     }
 
     #[test]
