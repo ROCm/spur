@@ -367,40 +367,56 @@ impl TopologyTree {
     }
 
     /// Slurm switch levels: leaves are 0 and a switch is one above its highest
-    /// child. Cycles cannot occur here; both builders reject them.
+    /// child. Iterative so a deep hierarchy cannot overflow the stack; a child
+    /// already on the current path (a cycle, which both builders reject) is
+    /// ignored.
     pub fn slurm_levels(&self) -> HashMap<String, u32> {
-        fn level<'a>(
-            name: &'a str,
-            tree: &'a TopologyTree,
-            memo: &mut HashMap<&'a str, u32>,
-            depth: usize,
-        ) -> u32 {
-            if let Some(&known) = memo.get(name) {
-                return known;
-            }
-            let children = tree
-                .switches
+        let children_of = |name: &str| {
+            self.switches
                 .get(name)
                 .map(|sw| sw.children.as_slice())
-                .unwrap_or_default();
-            let value = if depth > tree.switches.len() {
-                0
-            } else {
-                children
+                .unwrap_or_default()
+        };
+        let mut levels: HashMap<&str, u32> = HashMap::new();
+        let mut on_path: BTreeSet<&str> = BTreeSet::new();
+        for root in self.switches.keys() {
+            if levels.contains_key(root.as_str()) {
+                continue;
+            }
+            // Each frame is a switch on the current path and its next child to visit.
+            let mut path: Vec<(&str, usize)> = vec![(root.as_str(), 0)];
+            on_path.insert(root.as_str());
+            while let Some(&(name, next)) = path.last() {
+                let children = children_of(name);
+                if let Some(child) = children.get(next) {
+                    if let Some(frame) = path.last_mut() {
+                        frame.1 += 1;
+                    }
+                    let child = child.as_str();
+                    let unvisited = self.switches.contains_key(child)
+                        && !levels.contains_key(child)
+                        && !on_path.contains(child);
+                    if unvisited {
+                        on_path.insert(child);
+                        path.push((child, 0));
+                    }
+                    continue;
+                }
+                let level = children
                     .iter()
-                    .filter(|child| tree.switches.contains_key(child.as_str()))
-                    .map(|child| level(child, tree, memo, depth + 1) + 1)
+                    .filter_map(|child| levels.get(child.as_str()))
+                    .map(|level| level + 1)
                     .max()
-                    .unwrap_or(0)
-            };
-            memo.insert(name, value);
-            value
+                    .unwrap_or(0);
+                levels.insert(name, level);
+                on_path.remove(name);
+                path.pop();
+            }
         }
-        let mut memo = HashMap::new();
-        for name in self.switches.keys() {
-            level(name, self, &mut memo, 0);
-        }
-        memo.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        levels
+            .into_iter()
+            .map(|(name, level)| (name.to_string(), level))
+            .collect()
     }
 
     /// Every node attached at or below `switch`, sorted.
@@ -1218,6 +1234,9 @@ mod cycle_tests {
             })
             .collect();
         switches.push(switch(&format!("s{depth}"), Some("node1"), None));
+        let levels = TopologyTree::from_switches(&switches).slurm_levels();
+        assert_eq!(levels["s0"], depth as u32);
+        assert_eq!(levels[&format!("s{depth}")], 0);
         assert!(tree_config(switches).check_switch_hierarchy().is_ok());
     }
 
