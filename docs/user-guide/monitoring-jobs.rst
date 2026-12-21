@@ -400,7 +400,7 @@ Flags:
    * - ``--nodes``
      - ``-n``
      - Filter by node.
-   * - ``--node-oriented``
+   * - ``--Node`` (alias ``--node-oriented``)
      - ``-N``
      - One line per node instead of per partition.
    * - ``--list-reasons``
