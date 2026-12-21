@@ -101,7 +101,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   through `topology::place_in_blocks`: the smallest `block_sizes` level that holds the job (aligned
   runs of base blocks in file order; none big enough means the whole topology), earliest start,
   then fewest available nodes. Nodes outside every base block are never used. `TopoOptional` does
-  not apply to blocks, as in Slurm, whose block plugin ignores it.
+  not apply to blocks, as in Slurm, whose block plugin ignores it. Placement levels and the
+  `AggregatedBlock=` records of `scontrol show topology` both come from
+  `BlockTopology::level_units` (`aggregated_blocks` builds the records); change them together.
 - `--switches` (`JobSpec::switches`) caps the leaves until `switch_deadline`, the wait's end
   counted from `Job::switch_wait_since`. The wait is resolved against `max_switch_wait_secs` at
   submit, because the scheduler has no config. A switch request also opts a job into the tree under
