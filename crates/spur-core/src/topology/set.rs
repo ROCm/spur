@@ -51,6 +51,84 @@ impl BlockTopology {
             order,
         }
     }
+
+    /// Base blocks per block at each level, base level first. As in Slurm,
+    /// levels stop at the first one that holds every base block.
+    pub fn level_units(&self) -> Vec<usize> {
+        let base = self.block_sizes.first().copied().unwrap_or(1).max(1);
+        let mut units = Vec::new();
+        for size in &self.block_sizes {
+            let unit = (size / base).max(1);
+            units.push(unit);
+            if unit >= self.order.len() {
+                break;
+            }
+        }
+        if units.is_empty() {
+            units.push(1);
+        }
+        units
+    }
+
+    /// Slurm's aggregated block records: each level above the base groups
+    /// aligned runs of base blocks in file order. A trailing run no larger than
+    /// one block of the level below is left out, as it would repeat that
+    /// block. Indexes continue after the base blocks, in creation order, and
+    /// records are ordered by level.
+    pub fn aggregated_blocks(&self) -> Vec<AggregatedBlock> {
+        let units = self.level_units();
+        let base_nodes = self.block_sizes.first().copied().unwrap_or(0);
+        let count = self.order.len();
+        let mut records: Vec<AggregatedBlock> = Vec::new();
+        let mut open: Vec<Option<usize>> = vec![None; units.len()];
+        for (i, name) in self.order.iter().enumerate() {
+            for level in 1..units.len() {
+                if i % units[level] != 0 {
+                    if let Some(record) = open[level] {
+                        records[record].blocks.push(name.clone());
+                    }
+                    continue;
+                }
+                let remaining = count - i;
+                if units[level] > remaining && units[level - 1] >= remaining {
+                    open[level] = None;
+                    continue;
+                }
+                open[level] = Some(records.len());
+                records.push(AggregatedBlock {
+                    index: count + records.len(),
+                    level,
+                    blocks: vec![name.clone()],
+                    nodes: Vec::new(),
+                    size: base_nodes * units[level],
+                });
+            }
+        }
+        records.sort_by_key(|record| record.level);
+        for record in &mut records {
+            let mut nodes: Vec<String> = record
+                .blocks
+                .iter()
+                .filter_map(|block| self.tree.switches.get(block))
+                .flat_map(|block| block.nodes.iter().cloned())
+                .collect();
+            nodes.sort();
+            record.nodes = nodes;
+        }
+        records
+    }
+}
+
+/// A block above the base level, as Slurm's `AggregatedBlock=` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregatedBlock {
+    pub index: usize,
+    pub level: usize,
+    /// Base block names, in file order.
+    pub blocks: Vec<String>,
+    pub nodes: Vec<String>,
+    /// Node count of a full block at this level.
+    pub size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -319,5 +397,56 @@ mod tests {
         for request in [None, Some("none"), Some("TREE"), Some("flat")] {
             assert!(!wants_locality(request), "{request:?}");
         }
+    }
+
+    fn blocks(text: &str) -> BlockTopology {
+        match crate::topology::TopologyFile::parse_conf(text)
+            .expect("valid blocks")
+            .topologies
+            .remove(0)
+            .topology
+        {
+            Topology::Block(blocks) => blocks,
+            other => panic!("expected blocks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aggregated_blocks_follow_slurm() {
+        let two = blocks("BlockName=b0 Nodes=n[0-1]\nBlockName=b1 Nodes=n[2-3]\nBlockSizes=2,4\n");
+        assert_eq!(two.level_units(), [1, 2]);
+        assert_eq!(
+            two.aggregated_blocks(),
+            [AggregatedBlock {
+                index: 2,
+                level: 1,
+                blocks: vec!["b0".into(), "b1".into()],
+                nodes: vec!["n0".into(), "n1".into(), "n2".into(), "n3".into()],
+                size: 4,
+            }]
+        );
+
+        // Three base blocks: the level-1 run starting at b2 would only repeat
+        // b2, so Slurm skips it; level 2 stops the levels and keeps a partial run.
+        let three = blocks(
+            "BlockName=b0 Nodes=n[0-1]\nBlockName=b1 Nodes=n[2-3]\nBlockName=b2 Nodes=n[4-5]\n\
+             BlockSizes=2,4,8,16\n",
+        );
+        assert_eq!(three.level_units(), [1, 2, 4]);
+        let records: Vec<_> = three
+            .aggregated_blocks()
+            .into_iter()
+            .map(|r| (r.index, r.level, r.blocks.join(","), r.size))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                (3, 1, "b0,b1".to_string(), 4),
+                (4, 2, "b0,b1,b2".to_string(), 8)
+            ]
+        );
+
+        let legacy = BlockTopology::from_tree(two.tree.clone());
+        assert!(legacy.aggregated_blocks().is_empty());
     }
 }

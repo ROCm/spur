@@ -269,6 +269,19 @@ def _block_of(names, node):
     return 0 if node in names[:2] else 1
 
 
+def test_show_topology_prints_aggregated_blocks(unstarted_cluster):
+    """E5d: a node filter spanning both base blocks matches their aggregate."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _block_yaml(names))
+    c.start({"topology": {"file": path}})
+
+    out = c.scontrol("show", "topology", f"node={names[1]},{names[2]}")
+    assert out.startswith("AggregatedBlock=b[0-1] BlockIndex=2 "), out
+    assert out.rstrip().endswith(" BlockSize=4"), out
+    assert "BlockName=" not in out, out
+
+
 def test_block_topology_is_enforced(unstarted_cluster):
     """E5a: a job stays inside one block while one fits it."""
     c = unstarted_cluster

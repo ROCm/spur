@@ -214,10 +214,14 @@ For example:
    SwitchName=spine Level=1 LinkSpeed=1 Nodes=gpu[001-032] Switches=leaf[0-1]
    $ scontrol show topology rack node=gpu010
    BlockName=b1 BlockIndex=1 Nodes=gpu[009-016] BlockSize=8
+   AggregatedBlock=b[0-1] BlockIndex=4 Nodes=gpu[001-016] BlockSize=16
+   AggregatedBlock=b[0-3] BlockIndex=5 Nodes=gpu[001-032] BlockSize=32
 
 As in Slurm, a switch's ``Nodes`` lists every node below it, ``LinkSpeed`` is
 the configured value (``1`` when unset, and always for ``topology.yaml``), and
-``BlockSize`` is the planning base block size. A flat topology prints
+``BlockSize`` is the node count of a full block at that level.
+``AggregatedBlock`` records are the higher ``block_sizes`` levels placement
+uses: aligned runs of base blocks in file order. A flat topology prints
 ``No topology information available``. Without a topology file the legacy
 configuration is shown as the topology ``default``. GPU fabric
 membership is shown by ``scontrol topology show`` (see :doc:`fabric-observation`).

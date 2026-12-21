@@ -90,7 +90,7 @@ pub fn place_in_blocks<'a, T>(
     if required_ids.iter().any(|&i| bblock_of[i].is_none()) || required_ids.len() > needed_nodes {
         return Err(TopologyUnplaced);
     }
-    let levels = BlockLevels::new(&blocks.block_sizes, blocks.order.len(), needed_nodes);
+    let levels = BlockLevels::new(blocks, needed_nodes);
     let required_ready = required_ids.iter().map(|&i| candidates[i].1).max();
     let mut times: Vec<DateTime<Utc>> = bblock_of
         .iter()
@@ -138,19 +138,18 @@ struct BlockLevels {
 }
 
 impl BlockLevels {
-    fn new(block_sizes: &[usize], block_count: usize, needed: usize) -> Self {
-        let base = block_sizes.first().copied().unwrap_or(1).max(1);
-        let units: Vec<usize> = block_sizes
-            .iter()
-            .map(|size| (size / base).max(1))
-            .collect();
+    /// Levels come from `BlockTopology::level_units`, the same ones
+    /// `scontrol show topology` prints as aggregated blocks.
+    fn new(blocks: &BlockTopology, needed: usize) -> Self {
+        let base = blocks.block_sizes.first().copied().unwrap_or(1).max(1);
+        let units = blocks.level_units();
         let needed_units = needed.div_ceil(base).max(1).next_power_of_two();
         let group = units
             .iter()
             .copied()
             .filter(|&u| u >= needed_units)
             .min()
-            .unwrap_or(block_count.max(1));
+            .unwrap_or(blocks.order.len().max(1));
         let lower = units
             .iter()
             .copied()
@@ -927,6 +926,21 @@ mod tests {
         let placed = sorted(block_place(&free_except(&busy), 10, &blocks, &[]).unwrap());
         assert_eq!(placed.len(), 10);
         assert!(placed.iter().all(|n| !n.starts_with('u')), "{placed:?}");
+    }
+
+    #[test]
+    fn block_levels_stop_at_the_first_that_holds_every_block() {
+        // As in Slurm, levels beyond the one holding all four blocks are dropped.
+        let blocks = four_blocks("4,8,16,32,64");
+        assert_eq!(blocks.level_units(), [1, 2, 4]);
+        let placed = sorted(block_place(&free_except(&[]), 12, &blocks, &[]).unwrap());
+        let used: BTreeSet<&str> = placed
+            .iter()
+            .map(|n| &blocks.tree.node_switch[*n][..])
+            .collect();
+        assert_eq!(used.len(), 3, "whole base blocks: {placed:?}");
+        let whole = sorted(block_place(&free_except(&[]), 16, &blocks, &[]).unwrap());
+        assert_eq!(whole.len(), 16);
     }
 
     #[test]
