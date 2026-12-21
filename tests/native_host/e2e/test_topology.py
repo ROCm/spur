@@ -183,9 +183,16 @@ def test_show_topology_prints_slurm_records(unstarted_cluster):
     assert any(line.startswith("SwitchName=leaf0 Level=0 LinkSpeed=1 Nodes=") for line in lines), out
     spine = [line for line in lines if line.startswith("SwitchName=spine ")]
     assert spine and "Level=1" in spine[0] and "Switches=leaf[0-1]" in spine[0], out
+    spine_nodes = re.search(r"\bNodes=(\S+)", spine[0])
+    assert spine_nodes, out
+    assert set(c.scontrol("show", "hostnames", spine_nodes.group(1)).split()) == set(names), out
 
     out = c.scontrol("show", "topology", f"node={names[3]}")
     assert "SwitchName=leaf0" not in out and "SwitchName=leaf1" in out, out
+    out = c.scontrol("show", "topology", "switch=leaf1")
+    assert out.startswith("SwitchName=leaf1 "), out
 
     code, out = c.cli_with_exit(["scontrol", "topology", "show"])
     assert code == 0, out
+    assert all(field in out for field in ("Namespace=", "Blocks=", "UnresolvedGPUs=")), out
+    assert "SwitchName=" not in out, out
