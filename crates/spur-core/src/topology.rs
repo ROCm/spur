@@ -572,6 +572,28 @@ impl TopologyConfig {
         Ok(())
     }
 
+    /// Whether `build_set` reads the fabric view: for discovered blocks, or
+    /// a legacy block plugin or switchless tree that falls back to fabric
+    /// membership. A tree with declared switches never looks at it.
+    pub fn reads_fabric(&self) -> bool {
+        match &self.loaded_file {
+            Some(file) => file.topologies.iter().any(|named| {
+                matches!(&named.topology, Topology::Block(block) if block.discovered.is_some())
+            }),
+            None => match self.plugin.as_str() {
+                "block" => true,
+                "tree" => self.switches.is_empty(),
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether `build_set` reads the node list: only legacy sized blocks name
+    /// the nodes they group.
+    pub fn reads_nodes(&self) -> bool {
+        self.loaded_file.is_none() && self.plugin == "block"
+    }
+
     pub fn topo_optional(&self) -> bool {
         self.topology_param
             .iter()
@@ -1162,6 +1184,39 @@ mod discovery_tests {
             Topology::Block(block) => block,
             other => panic!("expected a block topology, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_discovered_and_legacy_topologies_read_live_state() {
+        let (_dir, discovered) = discovered_config("");
+        assert!(discovered.reads_fabric() && !discovered.reads_nodes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.conf");
+        std::fs::write(&path, "BlockName=b0 Nodes=n[0-1]\n").unwrap();
+        let mut declared = TopologyConfig {
+            file: Some(path),
+            ..Default::default()
+        };
+        declared.load_file().unwrap();
+        assert!(!declared.reads_fabric() && !declared.reads_nodes());
+
+        let legacy = |plugin: &str| TopologyConfig {
+            plugin: plugin.into(),
+            ..Default::default()
+        };
+        assert!(legacy("block").reads_fabric() && legacy("block").reads_nodes());
+        assert!(legacy("tree").reads_fabric() && !legacy("tree").reads_nodes());
+        let declared_tree = TopologyConfig {
+            switches: vec![SwitchConfig {
+                name: "leaf".into(),
+                nodes: Some("n[0-1]".into()),
+                switches: None,
+            }],
+            ..legacy("tree")
+        };
+        assert!(!declared_tree.reads_fabric() && !declared_tree.reads_nodes());
+        assert!(!legacy("none").reads_fabric() && !legacy("none").reads_nodes());
     }
 
     #[test]
