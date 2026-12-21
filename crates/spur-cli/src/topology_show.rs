@@ -3,10 +3,10 @@
 
 //! `scontrol show topology [topology_name] [unit=NAME] [node=NAME]`, in Slurm's format.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{bail, Context, Result};
-use spur_proto::proto::{GetTopologiesResponse, TopologyInfo};
+use spur_proto::proto::{GetTopologiesResponse, TopologyInfo, TopologySwitchInfo};
 
 /// What `scontrol show topology` was asked for.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -69,34 +69,29 @@ pub fn render(
             .collect(),
         None => BTreeSet::new(),
     };
-    let matches = |name: &str, nodes: &str| -> bool {
+    let matches = |name: &str, have: &BTreeSet<String>| -> bool {
         if query.unit.as_deref().is_some_and(|unit| unit != name) {
             return false;
         }
-        if wanted.is_empty() {
-            return true;
-        }
-        let have: BTreeSet<String> = spur_core::hostlist::expand(nodes)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        wanted.is_subset(&have)
+        wanted.is_subset(have)
     };
 
     let mut out = String::new();
     let (records, unit_kind) = match topology.kind.as_str() {
         "tree" => {
-            for sw in topology
-                .switches
-                .iter()
-                .filter(|sw| matches(&sw.name, &sw.nodes))
-            {
+            let below = nodes_below(&topology.switches);
+            for sw in &topology.switches {
+                let nodes = &below[sw.name.as_str()];
+                if !matches(&sw.name, nodes) {
+                    continue;
+                }
                 out.push_str(&format!(
                     "SwitchName={} Level={} LinkSpeed=1",
                     sw.name, sw.level
                 ));
-                if !sw.nodes.is_empty() {
-                    out.push_str(&format!(" Nodes={}", sw.nodes));
+                if !nodes.is_empty() {
+                    let nodes: Vec<String> = nodes.iter().cloned().collect();
+                    out.push_str(&format!(" Nodes={}", spur_core::hostlist::compress(&nodes)));
                 }
                 if !sw.switches.is_empty() {
                     out.push_str(&format!(" Switches={}", sw.switches));
@@ -106,11 +101,13 @@ pub fn render(
             (topology.switches.len(), "switch")
         }
         "block" => {
-            for block in topology
-                .blocks
-                .iter()
-                .filter(|b| matches(&b.name, &b.nodes))
-            {
+            for block in topology.blocks.iter().filter(|b| {
+                let have = spur_core::hostlist::expand(&b.nodes)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                matches(&b.name, &have)
+            }) {
                 out.push_str(&format!(
                     "BlockName={} BlockIndex={} Nodes={} BlockSize={}\n",
                     block.name, block.index, block.nodes, block.size
@@ -134,6 +131,28 @@ pub fn render(
         diagnostic.push_str(&format!(" with nodes {nodes}"));
     }
     Ok((out, Some(diagnostic)))
+}
+
+/// Every node at or below each switch, as Slurm prints it. The controller sends
+/// only directly attached nodes; a switch's level is above its children's, so
+/// visiting switches by ascending level sees every child first.
+fn nodes_below(switches: &[TopologySwitchInfo]) -> HashMap<&str, BTreeSet<String>> {
+    let mut order: Vec<&TopologySwitchInfo> = switches.iter().collect();
+    order.sort_by_key(|sw| sw.level);
+    let mut below: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    for sw in order {
+        let mut nodes: BTreeSet<String> = spur_core::hostlist::expand(&sw.nodes)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for child in spur_core::hostlist::expand(&sw.switches).unwrap_or_default() {
+            if let Some(child_nodes) = below.get(child.as_str()) {
+                nodes.extend(child_nodes.iter().cloned());
+            }
+        }
+        below.insert(&sw.name, nodes);
+    }
+    below
 }
 
 fn select<'a>(response: &'a GetTopologiesResponse, name: Option<&str>) -> Result<&'a TopologyInfo> {
@@ -178,7 +197,7 @@ mod tests {
                         TopologySwitchInfo {
                             name: "s2".into(),
                             level: 1,
-                            nodes: "tux[0-3]".into(),
+                            nodes: String::new(),
                             switches: "s[0-1]".into(),
                         },
                     ],
@@ -244,6 +263,49 @@ mod tests {
         assert_eq!(
             diagnostic.as_deref(),
             Some("Topology information contains no switch named s0 with nodes tux9")
+        );
+    }
+
+    #[test]
+    fn a_switch_lists_every_node_below_it_once() {
+        let switch = |name: &str, level, nodes: &str, switches: &str| TopologySwitchInfo {
+            name: name.into(),
+            level,
+            nodes: nodes.into(),
+            switches: switches.into(),
+        };
+        let response = GetTopologiesResponse {
+            topologies: vec![TopologyInfo {
+                name: "ib".into(),
+                kind: "tree".into(),
+                cluster_default: true,
+                // Redundant uplinks: both spines and the core share leaf1.
+                switches: vec![
+                    switch("leaf0", 0, "n[0-1]", ""),
+                    switch("leaf1", 0, "n[2-3]", ""),
+                    switch("spine0", 1, "", "leaf[0-1]"),
+                    switch("spine1", 1, "n9", "leaf1"),
+                    switch("core", 2, "", "spine[0-1]"),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (out, _) = render(&response, &query(&[])).unwrap();
+        assert_eq!(
+            out,
+            "SwitchName=leaf0 Level=0 LinkSpeed=1 Nodes=n[0-1]\n\
+             SwitchName=leaf1 Level=0 LinkSpeed=1 Nodes=n[2-3]\n\
+             SwitchName=spine0 Level=1 LinkSpeed=1 Nodes=n[0-3] Switches=leaf[0-1]\n\
+             SwitchName=spine1 Level=1 LinkSpeed=1 Nodes=n[2-3,9] Switches=leaf1\n\
+             SwitchName=core Level=2 LinkSpeed=1 Nodes=n[0-3,9] Switches=spine[0-1]\n"
+        );
+        let (out, _) = render(&response, &query(&["node=n[1-2]"])).unwrap();
+        assert_eq!(
+            out.lines()
+                .map(|l| l.split(' ').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["SwitchName=spine0", "SwitchName=core"]
         );
     }
 

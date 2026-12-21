@@ -7179,7 +7179,7 @@ fn topologies_to_proto(
                         .map(|sw| TopologySwitchInfo {
                             name: sw.name.clone(),
                             level: levels[&sw.name],
-                            nodes: spur_core::hostlist::compress(&tree.nodes_under(&sw.name)),
+                            nodes: spur_core::hostlist::compress(&sw.nodes),
                             switches: spur_core::hostlist::compress(&sw.children),
                         })
                         .collect();
@@ -20771,7 +20771,7 @@ mod tests {
             [
                 ("leaf0", 0, "n[0-1]", ""),
                 ("leaf1", 0, "n[2-3]", ""),
-                ("spine", 1, "n[0-3]", "leaf[0-1]"),
+                ("spine", 1, "", "leaf[0-1]"),
             ]
         );
         let rack = &wire.topologies[1];
