@@ -135,7 +135,10 @@ Inspecting topologies
 ``scontrol show topology`` prints the cluster default topology in Slurm's
 format; name another topology to print it instead, and filter with
 ``unit=`` (a switch or block name) or ``node=`` (records containing every listed
-node):
+node). As in Slurm, ``switch=``, ``block=`` and ``ring=`` also name a unit,
+``nodes=`` is the same as ``node=``, and keys may be abbreviated (``n=``).
+Unlike Slurm, which keeps the last value, giving a filter twice is an error.
+For example:
 
 .. code-block:: console
 

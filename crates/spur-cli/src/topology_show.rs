@@ -14,16 +14,28 @@ pub struct TopologyQuery {
     pub topology: Option<String>,
     pub unit: Option<String>,
     pub nodes: Option<String>,
+    /// `nodes`, expanded while parsing so a bad list fails before connecting.
+    pub node_set: BTreeSet<String>,
 }
 
 impl TopologyQuery {
-    /// Slurm accepts the topology name and `unit=`/`node=` filters in any order.
+    /// Slurm accepts the topology name and the filters in any order. Filter
+    /// keys match as Slurm's do: any case-insensitive prefix of `node`/`nodes`,
+    /// or of `switch`/`block`/`ring`/`unit` for a unit name.
     pub fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Self> {
         let mut query = Self::default();
         for arg in args {
             let target = match arg.split_once('=') {
-                Some((key, value)) if key.eq_ignore_ascii_case("unit") => (&mut query.unit, value),
-                Some((key, value)) if key.eq_ignore_ascii_case("node") => (&mut query.nodes, value),
+                Some((key, value)) if ["node", "nodes"].iter().any(|w| abbreviates(key, w)) => {
+                    (&mut query.nodes, value)
+                }
+                Some((key, value))
+                    if ["switch", "block", "ring", "unit"]
+                        .iter()
+                        .any(|w| abbreviates(key, w)) =>
+                {
+                    (&mut query.unit, value)
+                }
                 Some((key, _)) => bail!("show topology: unknown filter '{key}'"),
                 None => (&mut query.topology, arg),
             };
@@ -31,8 +43,21 @@ impl TopologyQuery {
                 bail!("show topology: '{arg}' repeats an argument");
             }
         }
+        if let Some(nodes) = &query.nodes {
+            query.node_set = spur_core::hostlist::expand(nodes)
+                .with_context(|| format!("show topology: invalid node list '{nodes}'"))?
+                .into_iter()
+                .collect();
+        }
         Ok(query)
     }
+}
+
+fn abbreviates(key: &str, word: &str) -> bool {
+    !key.is_empty()
+        && word
+            .get(..key.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(key))
 }
 
 pub async fn show(controller: &str, query: &TopologyQuery) -> Result<()> {
@@ -62,13 +87,7 @@ pub fn render(
     query: &TopologyQuery,
 ) -> Result<(String, Option<String>)> {
     let topology = select(response, query.topology.as_deref())?;
-    let wanted: BTreeSet<String> = match &query.nodes {
-        Some(nodes) => spur_core::hostlist::expand(nodes)
-            .with_context(|| format!("invalid node list '{nodes}'"))?
-            .into_iter()
-            .collect(),
-        None => BTreeSet::new(),
-    };
+    let wanted = &query.node_set;
     let matches = |name: &str, have: &BTreeSet<String>| -> bool {
         if query.unit.as_deref().is_some_and(|unit| unit != name) {
             return false;
@@ -327,14 +346,46 @@ mod tests {
     fn unknown_topology_and_bad_arguments_fail() {
         assert!(render(&response(), &query(&["missing"])).is_err());
         assert!(TopologyQuery::parse(["a", "b"]).is_err());
-        assert!(TopologyQuery::parse(["switch=x"]).is_err());
+        assert!(TopologyQuery::parse(["x=1"]).is_err());
+        assert!(TopologyQuery::parse(["=1"]).is_err());
+        assert!(TopologyQuery::parse(["unitx=s0"]).is_err());
+        assert!(TopologyQuery::parse(["unit=s0", "switch=s1"]).is_err());
         assert_eq!(
             query(&["Unit=s0", "rack", "NODE=n1"]),
             TopologyQuery {
                 topology: Some("rack".into()),
                 unit: Some("s0".into()),
                 nodes: Some("n1".into()),
+                node_set: BTreeSet::from(["n1".to_string()]),
             }
         );
+    }
+
+    #[test]
+    fn filter_keys_accept_slurm_aliases_and_abbreviations() {
+        for key in ["switch", "block", "ring", "unit", "SW", "b", "u"] {
+            assert_eq!(
+                query(&[&format!("{key}=s1")]).unit.as_deref(),
+                Some("s1"),
+                "{key}"
+            );
+        }
+        for key in ["node", "nodes", "Nodes", "n", "no"] {
+            assert_eq!(
+                query(&[&format!("{key}=tux1")]).nodes.as_deref(),
+                Some("tux1"),
+                "{key}"
+            );
+        }
+        let (out, _) = render(&response(), &query(&["switch=s1"])).unwrap();
+        assert_eq!(out, "SwitchName=s1 Level=0 LinkSpeed=1 Nodes=tux[2-3]\n");
+    }
+
+    #[test]
+    fn a_malformed_node_list_fails_while_parsing() {
+        let error = TopologyQuery::parse(["node=n[3-1]"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid node list 'n[3-1]'"), "{error}");
     }
 }
