@@ -1012,6 +1012,7 @@ message TopologySwitchInfo {
   // shared subtrees are sent once.
   string nodes = 3;
   string switches = 4;    // hostlist of child switches
+  uint32 link_speed = 5;  // Slurm LinkSpeed; 1 when the file sets none
 }
 
 message TopologyBlockInfo {

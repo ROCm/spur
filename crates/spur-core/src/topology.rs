@@ -20,6 +20,7 @@ pub(crate) struct DeclaredSwitch {
     pub name: String,
     pub nodes: Vec<String>,
     pub children: Vec<String>,
+    pub link_speed: Option<u32>,
 }
 
 /// A switch in the fabric hierarchy.
@@ -37,6 +38,14 @@ pub struct Switch {
     pub parent: Option<String>,
     /// Shortest distance from a root (root = 0).
     pub depth: u32,
+    /// Slurm `LinkSpeed`, shown by `scontrol show topology` only; placement
+    /// ignores it. Slurm's default when unset is 1.
+    #[serde(default = "default_link_speed")]
+    pub link_speed: u32,
+}
+
+fn default_link_speed() -> u32 {
+    1
 }
 
 /// The node topology, built from configuration or observed fabric membership.
@@ -105,6 +114,7 @@ impl TopologyTree {
                     children: Vec::new(),
                     parent: None,
                     depth: 0,
+                    link_speed: default_link_speed(),
                 },
             );
         }
@@ -134,6 +144,7 @@ impl TopologyTree {
                         .as_deref()
                         .map(|pattern| pattern.split(',').map(|s| s.trim().to_string()).collect())
                         .unwrap_or_default(),
+                    link_speed: None,
                 })
                 .collect(),
         )
@@ -167,6 +178,7 @@ impl TopologyTree {
                     children: sw.children,
                     parent,
                     depth: 0,
+                    link_speed: sw.link_speed.unwrap_or_else(default_link_speed),
                 },
             );
         }
@@ -226,6 +238,7 @@ impl TopologyTree {
                     children: Vec::new(),
                     parent: None,
                     depth: 0,
+                    link_speed: default_link_speed(),
                 },
             );
         }

@@ -127,6 +127,7 @@ struct SwitchSpec {
     name: String,
     nodes: Option<String>,
     children: Option<String>,
+    link_speed: Option<u32>,
 }
 
 struct BlockSpec {
@@ -252,6 +253,7 @@ impl RawTopology {
                         name: sw.switch,
                         nodes: sw.nodes.map(NameList::into_expression),
                         children: sw.children.map(NameList::into_expression),
+                        link_speed: None,
                     })
                     .collect(),
             ),
@@ -332,12 +334,19 @@ fn parse_conf_records(text: &str) -> Result<TopologySpec, TopologyFileError> {
                 let name = take(&mut fields, "switchname").unwrap_or_default();
                 let nodes = take(&mut fields, "nodes");
                 let children = take(&mut fields, "switches");
-                let _link_speed = take(&mut fields, "linkspeed");
+                let link_speed = take(&mut fields, "linkspeed")
+                    .map(|speed| {
+                        speed
+                            .parse::<u32>()
+                            .map_err(|_| fail(&format!("LinkSpeed {speed:?} is not a number")))
+                    })
+                    .transpose()?;
                 reject_leftover(&fields, &fail)?;
                 switches.push(SwitchSpec {
                     name,
                     nodes,
                     children,
+                    link_speed,
                 });
             }
             "blockname" => {
@@ -593,6 +602,7 @@ fn build_tree(
             name: spec.name.clone(),
             nodes,
             children,
+            link_speed: spec.link_speed,
         });
     }
     let known: HashSet<&str> = declared.iter().map(|sw| sw.name.as_str()).collect();
@@ -665,6 +675,7 @@ fn build_blocks(
             name: spec.name.clone(),
             nodes,
             children: Vec::new(),
+            link_speed: None,
         });
     }
     let smallest = declared.iter().map(|b| b.nodes.len()).min().unwrap_or(1);
@@ -855,6 +866,24 @@ mod tests {
         assert_eq!(tree.switches["s0"].parent.as_deref(), Some("s4"));
         assert_eq!(tree.switches["s1"].parent.as_deref(), Some("s4"));
         assert_eq!(tree.distance("tux0", "tux7"), 2);
+        assert_eq!(tree.switches["s0"].link_speed, 900);
+        assert_eq!(tree.switches["s4"].link_speed, 1800);
+    }
+
+    #[test]
+    fn link_speed_defaults_to_one_and_must_be_a_number() {
+        let file = TopologyFile::parse_conf("SwitchName=s0 Nodes=tux0\n").expect("valid conf");
+        assert_eq!(
+            tree_of(&file, DEFAULT_TOPOLOGY).switches["s0"].link_speed,
+            1
+        );
+        let error = TopologyFile::parse_conf("SwitchName=s0 Nodes=tux0 LinkSpeed=fast\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("LinkSpeed \"fast\" is not a number"),
+            "{error}"
+        );
     }
 
     #[test]

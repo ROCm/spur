@@ -101,9 +101,10 @@ Rules
   the previous one multiplied by a power of two, and every block has at least
   the base size in nodes. Without ``block_sizes``, the smallest block is the
   base size and every doubling up to the node count of the topology is a level.
-- ``LinkSpeed`` is accepted and ignored, as in Slurm. ``enable_one_node_select``
-  and ``alpha_step_rank`` are accepted with a warning and have no effect.
-  ``ring`` and ``torus3d`` topologies are rejected.
+- ``LinkSpeed`` is only displayed by ``scontrol show topology``; as in Slurm,
+  placement ignores it. Like Slurm, ``topology.yaml`` has no link speed.
+  ``enable_one_node_select`` and ``alpha_step_rank`` are accepted with a warning
+  and have no effect. ``ring`` and ``torus3d`` topologies are rejected.
 - Files are limited to 1 MiB, 65,536 node and switch names per topology, and
   262,144 names in total.
 
@@ -146,9 +147,10 @@ node):
    BlockName=b1 BlockIndex=1 Nodes=gpu[009-016] BlockSize=8
 
 As in Slurm, a switch's ``Nodes`` lists every node below it, ``LinkSpeed`` is
-always ``1``, and ``BlockSize`` is the planning base block size. A flat
-topology prints ``No topology information available``. Without a topology
-file the legacy configuration is shown as the topology ``default``. GPU fabric
+the configured value (``1`` when unset, and always for ``topology.yaml``), and
+``BlockSize`` is the planning base block size. A flat topology prints
+``No topology information available``. Without a topology file the legacy
+configuration is shown as the topology ``default``. GPU fabric
 membership is shown by ``scontrol topology show`` (see :doc:`fabric-observation`).
 
 Selecting a topology per partition

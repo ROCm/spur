@@ -86,8 +86,8 @@ pub fn render(
                     continue;
                 }
                 out.push_str(&format!(
-                    "SwitchName={} Level={} LinkSpeed=1",
-                    sw.name, sw.level
+                    "SwitchName={} Level={} LinkSpeed={}",
+                    sw.name, sw.level, sw.link_speed
                 ));
                 if !nodes.is_empty() {
                     let nodes: Vec<String> = nodes.iter().cloned().collect();
@@ -187,18 +187,21 @@ mod tests {
                             level: 0,
                             nodes: "tux[0-1]".into(),
                             switches: String::new(),
+                            link_speed: 1,
                         },
                         TopologySwitchInfo {
                             name: "s1".into(),
                             level: 0,
                             nodes: "tux[2-3]".into(),
                             switches: String::new(),
+                            link_speed: 1,
                         },
                         TopologySwitchInfo {
                             name: "s2".into(),
                             level: 1,
                             nodes: String::new(),
                             switches: "s[0-1]".into(),
+                            link_speed: 1800,
                         },
                     ],
                     blocks: vec![],
@@ -234,7 +237,7 @@ mod tests {
             out,
             "SwitchName=s0 Level=0 LinkSpeed=1 Nodes=tux[0-1]\n\
              SwitchName=s1 Level=0 LinkSpeed=1 Nodes=tux[2-3]\n\
-             SwitchName=s2 Level=1 LinkSpeed=1 Nodes=tux[0-3] Switches=s[0-1]\n"
+             SwitchName=s2 Level=1 LinkSpeed=1800 Nodes=tux[0-3] Switches=s[0-1]\n"
         );
         assert_eq!(diagnostic, None);
     }
@@ -273,6 +276,7 @@ mod tests {
             level,
             nodes: nodes.into(),
             switches: switches.into(),
+            link_speed: 1,
         };
         let response = GetTopologiesResponse {
             topologies: vec![TopologyInfo {

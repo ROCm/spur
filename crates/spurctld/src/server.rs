@@ -7181,6 +7181,7 @@ fn topologies_to_proto(
                             level: levels[&sw.name],
                             nodes: spur_core::hostlist::compress(&sw.nodes),
                             switches: spur_core::hostlist::compress(&sw.children),
+                            link_speed: sw.link_speed,
                         })
                         .collect();
                 }
@@ -20774,6 +20775,7 @@ mod tests {
                 ("spine", 1, "", "leaf[0-1]"),
             ]
         );
+        assert!(ib.switches.iter().all(|sw| sw.link_speed == 1));
         let rack = &wire.topologies[1];
         assert!(rack.cluster_default);
         let blocks: Vec<_> = rack
