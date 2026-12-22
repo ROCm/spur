@@ -119,7 +119,8 @@ the optional ``admission.node_names`` list replicate the same way.
 The saved settings then take precedence over the file for Live fields:
 
 - A controller that restarts applies the saved settings, not a newer edit of its
-  file. If the two differ it logs a warning at startup. Editing ``spur.conf`` and
+  file. A controller whose file differs from the saved settings logs a warning,
+  after startup and each time settings are saved. Editing ``spur.conf`` and
   restarting a controller no longer applies a Live field; run
   ``scontrol reconfigure``.
 - Before the first ``reconfigure`` nothing is saved and each controller uses its own
@@ -135,7 +136,7 @@ The saved settings then take precedence over the file for Live fields:
   the job scripts already kept there. Keep that directory readable by the
   controller's user only.
 - The file that is read is the current leader's. Keep ``spur.conf`` identical on
-  every controller, or a restart of one that differs logs the warning above.
+  every controller, or each one that differs logs the warning above.
 - To undo a change, restore the file on the leader and run ``reconfigure`` again.
   Nothing clears the saved settings.
 
@@ -158,7 +159,8 @@ once every controller has restarted on the new file.
 
 Finish a controller upgrade before running ``reconfigure``: a controller older
 than this feature cannot read the saved-settings entry and stops applying the log
-until it is upgraded.
+until it is upgraded. It also refuses a snapshot that carries saved settings,
+rather than dropping them.
 
 Resource caps are applied by the controller when it stores a node's inventory, so a
 controller that predates cap support stores the raw agent-reported inventory

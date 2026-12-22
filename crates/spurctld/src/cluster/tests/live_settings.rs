@@ -312,3 +312,57 @@ async fn a_controller_keeps_its_own_nodes_when_restart_only_fields_differ() {
         "the rest still applies"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_controller_refuses_a_snapshot_that_carries_saved_settings() {
+    let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (leader, _path) = test_cluster_with_conf_file(&dir, OLD).await;
+    assert!(an_older_controller_installs(
+        &leader.snapshot_state().unwrap()
+    ));
+
+    leader.reconfigure().unwrap();
+    let snapshot = leader.snapshot_state().unwrap();
+    assert!(
+        !an_older_controller_installs(&snapshot),
+        "it would drop the saved settings and run its own file"
+    );
+
+    let restored = follower(&other, OLD);
+    restored.restore_from_snapshot(&snapshot).unwrap();
+    assert_eq!(*restored.live_settings.read(), *leader.live_settings.read());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unchanged_reconfigure_keeps_the_committed_settings_text() {
+    let dir = TempDir::new().unwrap();
+    let (leader, _path) = test_cluster_with_conf_file(&dir, OLD).await;
+    leader.reconfigure().unwrap();
+    // The same values in another text form, as a later load could serialize them.
+    let committed = format!(" {}", leader.live_settings.read().clone().unwrap());
+    leader.apply_operation(&WalOperation::LiveSettingsUpdate {
+        settings: committed.clone(),
+    });
+
+    leader.reconfigure().unwrap();
+
+    assert_eq!(leader.live_settings.read().as_deref(), Some(&*committed));
+}
+
+#[test]
+fn a_controller_tells_whether_its_conf_file_sets_the_saved_settings() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("spur.conf");
+    std::fs::write(&path, OLD).unwrap();
+    let cm =
+        ClusterManager::new_with_config_path(config(OLD), dir.path(), Some(path.clone())).unwrap();
+    let saved = |toml: &str| config(toml).live_settings().unwrap();
+
+    assert_eq!(cm.conf_file_matches(&saved(OLD)), Some(true));
+    assert_eq!(cm.conf_file_matches(&saved(NEW)), Some(false));
+    // The file as it is now counts, not the one this controller started with.
+    std::fs::write(&path, NEW).unwrap();
+    assert_eq!(cm.conf_file_matches(&saved(NEW)), Some(true));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(cm.conf_file_matches(&saved(NEW)), None);
+}

@@ -14,6 +14,7 @@ APPLY_TIMEOUT_SECS = 30
 # Longer than the harness partition's 24h max_time.
 OVER_LIMIT_MINUTES = "1500"
 APPLIED_LINE = "applied the live settings saved by"
+OVERRIDDEN_LINE = "differ from those saved"
 KARMA_ROUTE = "http://127.0.0.1:6822/metrics/jobs-users-accts"
 HOOK_LUA = """\
 function slurm_job_submit(job_desc, submit_uid)
@@ -80,6 +81,16 @@ def _karma_route(cluster, index: int) -> tuple[str, str]:
     )
     body, _, status = out.rpartition("\n")
     return status.strip(), body
+
+
+def _wait_karma_enabled(cluster, follower: int):
+    """A follower with the flag on refuses as a non-leader; with it off, as disabled."""
+    wait_until(
+        lambda: _karma_route(cluster, follower)[0] == "503",
+        timeout_s=APPLY_TIMEOUT_SECS,
+        interval_s=1,
+        desc=f"controller {follower} to enable karma metrics",
+    )
 
 
 def _cpu_tot(cluster, node_name: str) -> int | None:
@@ -151,14 +162,10 @@ class TestReconfigureFailover:
 
         _reconfigure_from(cluster, leader, {"metrics": {"high_cardinality": True}})
         assert _karma_route(cluster, leader)[0] == "200"
-        # A follower with the flag on refuses as a non-leader; with it off, as disabled.
         for follower in _followers(cluster, leader):
-            wait_until(
-                lambda follower=follower: _karma_route(cluster, follower)[0] == "503",
-                timeout_s=APPLY_TIMEOUT_SECS,
-                interval_s=1,
-                desc=f"controller {follower} to enable karma metrics",
-            )
+            _wait_karma_enabled(cluster, follower)
+            # Its own file still has the flag off, which it must say.
+            assert OVERRIDDEN_LINE in cluster.spurctld_log(follower)
 
         new_leader = _kill_leader(cluster, leader)
         user = cluster.nodes[0].user or "root"
@@ -201,7 +208,7 @@ class TestReconfigureFailover:
             "a restart on a stale spur.conf dropped the saved settings"
         )
         wait_until(
-            lambda: "differ from those saved" in cluster.spurctld_log(stale),
+            lambda: OVERRIDDEN_LINE in cluster.spurctld_log(stale),
             timeout_s=APPLY_TIMEOUT_SECS,
             interval_s=1,
             desc="the restarted controller to warn that its file is overridden",
@@ -215,10 +222,11 @@ class TestReconfigureFailover:
         cluster.scontrol("reconfigure")
         _wait_applied(cluster, followers, 1)
         cluster.scontrol("reconfigure")
-        _reconfigure_from(cluster, leader, {"scheduler": {"kill_wait_secs": 45}})
-        _wait_applied(cluster, followers, 2)
+        _reconfigure_from(cluster, leader, {"metrics": {"high_cardinality": True}})
+        # Entries apply in order: once the last one is in force, any earlier one was counted.
+        for follower in followers:
+            _wait_karma_enabled(cluster, follower)
 
-        # Entries apply in order, so the second, unchanged reconfigure wrote none.
         assert [_applied_count(cluster, i) for i in followers] == [2, 2]
 
     def test_controller_without_the_hook_script_stays_up_and_refuses_jobs(self, ha_cluster):

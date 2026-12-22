@@ -122,3 +122,6 @@ break replay. Root `AGENTS.md` (Breaking Changes) covers the general rule.
    `Job.retained_nodes`), `ClusterSnapshot` writes the jobs under `fenced_jobs`
    and omits `jobs`, which older controllers require, so they refuse the
    snapshot and stay stalled as they do on the entry. Restore reads either key.
+   Saved live settings (`LiveSettingsUpdate`) are fenced the same way: once they
+   exist the snapshot omits `license_pool`, which is never restored but which
+   controllers that predate them require.

@@ -749,6 +749,8 @@ pub struct ClusterManager {
     startup_config: Arc<SlurmConfig>,
     /// The live settings last saved through Raft by `reconfigure()`; `None` until the first one.
     live_settings: RwLock<Option<String>>,
+    /// Set once the startup check of `spur.conf` against the saved settings has run.
+    startup_drift_checked: std::sync::atomic::AtomicBool,
     /// `(partition, topology)` pairs already warned about as unknown, so each
     /// is logged once until it resolves again.
     unknown_topology_warned: parking_lot::Mutex<HashSet<(String, String)>>,
@@ -1395,6 +1397,7 @@ impl ClusterManager {
             k8s_provisioning_timeout_secs,
             startup_config: config.clone(),
             live_settings: RwLock::new(None),
+            startup_drift_checked: std::sync::atomic::AtomicBool::new(false),
             config: RwLock::new(config),
             scheduler_interval_secs,
             config_path,
@@ -8077,8 +8080,10 @@ impl ClusterManager {
                     .as_ref()
                     .is_some_and(|external| external.block_file.is_some())
         });
-        if unchanged && !names_files {
-            self.install_live_settings(&settings);
+        let committed = self.live_settings.read().clone();
+        if let (true, false, Some(committed)) = (unchanged, names_files, committed) {
+            // Nothing to save; the committed settings are applied again as they stand.
+            self.apply_saved_settings(&committed);
             self.reconcile_partitions(&mut self.nodes.write());
         } else {
             self.propose(WalOperation::LiveSettingsUpdate { settings }).map_err(|e| {
@@ -8093,11 +8098,21 @@ impl ClusterManager {
         Ok(())
     }
 
-    /// Records saved live settings and applies them over this controller's startup config.
-    /// Never fails: a controller that cannot use them keeps its running config and logs why.
+    /// Records live settings committed through Raft and applies them here. Only the apply
+    /// and snapshot paths call this: the saved blob is replicated state.
     fn install_live_settings(&self, settings: &str) {
-        // Recorded first: the saved settings are replicated state whether or not they apply here.
         *self.live_settings.write() = Some(settings.to_string());
+        self.apply_saved_settings(settings);
+        if self.startup_drift_checked.load(Ordering::Relaxed)
+            && self.conf_file_matches(settings) == Some(false)
+        {
+            warn!("{CONF_OVERRIDDEN}");
+        }
+    }
+
+    /// Applies saved live settings over this controller's startup config. Never fails:
+    /// a controller that cannot use them keeps its running config and logs why.
+    fn apply_saved_settings(&self, settings: &str) {
         let applied = match self.startup_config.with_saved_live_settings(settings) {
             Ok(applied) => applied,
             Err(error) => {
@@ -8128,7 +8143,9 @@ impl ClusterManager {
         // cannot strand capacity already held by running jobs.
         *self.license_pool.write() = config.licenses.clone();
         *self.burst_buffer_total_gb.write() = config.burst_buffer.total_gb;
-        if let Some(ref handle) = *self.billing_weights.read() {
+        // Held across the swap so a handle registered meanwhile cannot copy the old weights.
+        let billing_weights = self.billing_weights.read();
+        if let Some(handle) = billing_weights.as_ref() {
             *handle.write() = config.scheduler.billing_weights();
         }
         // Agent channels are built per call, so new tunables apply to the next RPC.
@@ -8136,26 +8153,21 @@ impl ClusterManager {
         *self.config.write() = Arc::new(config);
     }
 
-    /// Once this controller has caught up with the log, warns if the `spur.conf` it
-    /// started with is overridden by saved settings. Gives up quietly without a leader.
+    /// Whether this controller's `spur.conf`, as it is on disk now, sets the saved live
+    /// settings. `None` when there is no readable file to compare.
+    fn conf_file_matches(&self, settings: &str) -> Option<bool> {
+        let own = SlurmConfig::load_from_file(self.config_path.as_ref()?)
+            .and_then(|config| config.live_settings())
+            .ok()?;
+        Some(spur_core::config::same_live_settings(&own, settings))
+    }
+
+    /// Once this controller has caught up with its own log, warns if the `spur.conf` it
+    /// started with is overridden by saved settings. Later applies check for themselves.
     pub async fn warn_if_startup_conf_overridden(&self) {
-        let Some(raft) = self.raft.read().clone() else {
-            return;
-        };
-        let caught_up = tokio::time::timeout(STARTUP_CATCH_UP_TIMEOUT, async {
-            let metrics = raft
-                .wait(None)
-                .metrics(|m| m.current_leader.is_some(), "a leader is known")
-                .await?;
-            let last = metrics.last_log_index.unwrap_or(0);
-            raft.wait(None)
-                .applied_index_at_least(Some(last), "startup log applied")
-                .await
-        })
-        .await;
-        if !matches!(caught_up, Ok(Ok(_))) {
-            return;
-        }
+        self.wait_for_startup_log().await;
+        // Set before the read below, so an apply landing now is checked by one side or the other.
+        self.startup_drift_checked.store(true, Ordering::Relaxed);
         let Some(saved) = self.live_settings.read().clone() else {
             return;
         };
@@ -8164,11 +8176,24 @@ impl ClusterManager {
             .live_settings()
             .is_ok_and(|own| spur_core::config::same_live_settings(&own, &saved));
         if !matches {
-            warn!(
-                "live settings in spur.conf differ from those saved by the last `scontrol reconfigure`; \
-                 the saved settings apply until `scontrol reconfigure` runs again"
-            );
+            warn!("{CONF_OVERRIDDEN}");
         }
+    }
+
+    async fn wait_for_startup_log(&self) {
+        let Some(raft) = self.raft.read().clone() else {
+            return;
+        };
+        let _ = tokio::time::timeout(STARTUP_CATCH_UP_TIMEOUT, async {
+            let metrics = raft
+                .wait(None)
+                .metrics(|m| m.current_leader.is_some(), "a leader is known")
+                .await?;
+            raft.wait(None)
+                .applied_index_at_least(metrics.last_log_index, "startup log applied")
+                .await
+        })
+        .await;
     }
 
     /// Index of the last committed Raft entry, so a test can tell whether a call proposed a write.
@@ -9173,8 +9198,10 @@ impl ClusterManager {
         handle: std::sync::Arc<parking_lot::RwLock<spur_core::config::BillingWeights>>,
     ) {
         // Saved settings may have been applied before the accounting service came up.
+        // The slot is locked first, so an apply cannot swap the config in between.
+        let mut slot = self.billing_weights.write();
         *handle.write() = self.config().scheduler.billing_weights();
-        *self.billing_weights.write() = Some(handle);
+        *slot = Some(handle);
     }
 
     pub fn set_sched_stats(&self, stats: Arc<SchedStatsCollector>) {
@@ -12222,6 +12249,10 @@ const LAYOUT_REREGISTER_INTERVAL: std::time::Duration = std::time::Duration::fro
 
 const STARTUP_CATCH_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+const CONF_OVERRIDDEN: &str =
+    "live settings in this controller's spur.conf differ from those saved by the last \
+     `scontrol reconfigure`; the saved settings apply until `scontrol reconfigure` runs again";
+
 /// A run in a state only a `JobCopyExited` reaches. A controller that predates that
 /// entry ignores the fields recording it, so it would misapply the run.
 fn holds_per_node_run_state(job: &Job) -> bool {
@@ -12260,7 +12291,10 @@ struct ClusterSnapshot {
     #[serde(default)]
     deleted_nodes: HashMap<String, DeletedAgent>,
     steps: Vec<JobStep>,
-    license_pool: HashMap<String, u64>,
+    /// Never restored. Omitted once live settings are saved: controllers that predate
+    /// them require this field, so they refuse the snapshot instead of dropping the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    license_pool: Option<HashMap<String, u64>>,
     #[serde(default)]
     tokens: Vec<spur_core::admission::AdmissionToken>,
     /// Configured BB total (immutable; serialized for observability but, like
@@ -12431,6 +12465,9 @@ impl StateMachineApply for ClusterManager {
         let preemption_usage = self.preemption_usage.read().clone();
         let node_inventory = self.node_inventory.read().clone();
         let live_settings = self.live_settings.read().clone();
+        let license_pool = live_settings
+            .is_none()
+            .then(|| self.license_pool.read().clone());
         let jobs: Vec<Job> = self.jobs.read().values().cloned().collect();
         let (jobs, fenced_jobs) = if jobs.iter().any(holds_per_node_run_state) {
             (None, jobs)
@@ -12449,7 +12486,7 @@ impl StateMachineApply for ClusterManager {
             deleted_partition_names: self.deleted_partition_names.read().clone(),
             deleted_nodes: self.deleted_nodes.read().clone(),
             steps,
-            license_pool: self.license_pool.read().clone(),
+            license_pool,
             tokens: self.tokens.read().values().cloned().collect(),
             burst_buffer_total_gb: *self.burst_buffer_total_gb.read(),
             k0s: self.k0s.read().clone(),
@@ -25054,11 +25091,13 @@ state = "UP"
 
     /// Whether a controller that requires `jobs` in a snapshot, as older ones do,
     /// would install it.
-    fn an_older_controller_installs(snapshot: &[u8]) -> bool {
+    pub(crate) fn an_older_controller_installs(snapshot: &[u8]) -> bool {
         #[derive(serde::Deserialize)]
         struct OlderSnapshot {
             #[allow(dead_code)]
             jobs: Vec<serde_json::Value>,
+            #[allow(dead_code)]
+            license_pool: HashMap<String, u64>,
         }
         serde_json::from_slice::<OlderSnapshot>(snapshot).is_ok()
     }
@@ -49205,7 +49244,7 @@ state = "UP"
             deleted_partition_names: HashSet::new(),
             deleted_nodes: HashMap::new(),
             steps: Vec::new(),
-            license_pool: HashMap::new(),
+            license_pool: Some(HashMap::new()),
             tokens: Vec::new(),
             burst_buffer_total_gb: 0,
             k0s: spur_core::k0s::K0sClusterState::default(),

@@ -153,6 +153,8 @@ async fn main() -> anyhow::Result<()> {
         &args.state_dir,
         config_path,
     )?);
+    // Before Raft starts: from then on, applying saved live settings owns the tunables.
+    crate::agent_client::set_channel_tuning(&config.controller);
 
     // Raft is always-on. When no peers are configured, run a single-node
     // cluster that self-elects instantly (same pattern as Apache Kudu).
@@ -339,8 +341,6 @@ async fn main() -> anyhow::Result<()> {
     // token signed with it makes every agent that has no key reject the call.
     let jwt_key = server::resolve_startup_jwt_key(&config)?;
     crate::agent_client::set_signing_key(server::agent_signing_key(&config)?);
-    // Saved live settings may already have replaced the file's tunables.
-    crate::agent_client::set_channel_tuning(&cluster.config().controller);
     let bearer = spur_core::auth::BearerAuth::from_config(
         &config,
         jwt_key.as_bytes(),
