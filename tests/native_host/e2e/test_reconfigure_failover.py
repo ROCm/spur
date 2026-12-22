@@ -236,6 +236,7 @@ class TestReconfigureFailover:
         assert parse_job_id(_submit(cluster, "hooked")) is not None
 
         _kill_leader(cluster, leader)
+
         def refusal():
             out = _submit(cluster, "no-hook")
             return out if "hook" in out else None
