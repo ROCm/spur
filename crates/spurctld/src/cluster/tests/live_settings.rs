@@ -201,10 +201,39 @@ async fn a_controller_without_the_topology_file_keeps_its_topology_and_applies_t
     std::fs::remove_file(&topology_path).unwrap();
     let follower = follower(&follower_dir, OLD);
     follower.apply_operation(&entry);
+    follower.refresh_local_files();
 
     assert!(follower.config().topology.is_none());
     assert_eq!(follower.config().scheduler.kill_wait_secs, 45);
     assert_eq!(*follower.live_settings.read(), *leader.live_settings.read());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_reads_the_topology_file_only_after_the_entry_is_applied() {
+    let (leader_dir, follower_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let topology_path = leader_dir.path().join("topology.yaml");
+    std::fs::write(&topology_path, "- topology: racks\n  flat: true\n").unwrap();
+    let (leader, path) = test_cluster_with_conf_file(&leader_dir, OLD).await;
+    std::fs::write(
+        &path,
+        format!("{NEW}\n[topology]\nfile = {topology_path:?}\n"),
+    )
+    .unwrap();
+    leader.reconfigure().unwrap();
+    assert_eq!(
+        default_topology_name(&leader),
+        "racks",
+        "the leader loaded it itself"
+    );
+
+    let follower = follower(&follower_dir, OLD);
+    follower.apply_operation(&saved(&leader));
+    // Applying runs under the Raft store lock, so it must not have read the file.
+    assert!(follower.config().topology.is_none());
+    assert_eq!(follower.config().scheduler.kill_wait_secs, 45);
+
+    follower.refresh_local_files();
+    assert_eq!(default_topology_name(&follower), "racks");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

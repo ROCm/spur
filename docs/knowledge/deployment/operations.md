@@ -55,7 +55,8 @@ they share the WAL schema.
   are marked in `docs/admin-guide/configuration.rst`. Live fields are saved
   verbatim, including a webhook URL or command that embeds a credential. `spurd` reads `[cgroup]` only at
   startup. The entry is new, so run `reconfigure` only after every controller
-  is upgraded.
+  is upgraded; before the first save the leader probes its peers for the
+  `live-settings` capability and refuses if a majority could not read it.
 - `admission.node_names` is saved through Raft only by `scontrol reconfigure`,
   and only when the list differs from the saved one; a removed field equals a
   cleared list. A restart never saves it or deletes nodes. Its Raft entry

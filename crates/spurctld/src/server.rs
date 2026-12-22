@@ -231,6 +231,13 @@ fn routine_read_miss(status: &Status) -> bool {
 
 /// `own` narrowed to the names `leader` also advertises: a follower must never
 /// claim a `Ping` capability the leader lacks.
+/// Whether a first save of live settings could not commit: too few of `controllers`
+/// (this one included) can read the entry once the `older` ones are set aside.
+fn first_save_would_stall(controllers: usize, older: usize) -> bool {
+    let controllers = controllers.max(1);
+    controllers.saturating_sub(older) < controllers / 2 + 1
+}
+
 fn narrow_to_leader_capabilities(own: Vec<String>, leader: &[String]) -> Vec<String> {
     own.into_iter().filter(|c| leader.contains(c)).collect()
 }
@@ -301,8 +308,21 @@ impl LeaderProxy {
             .client_addrs
             .get(&leader_id)
             .ok_or_else(|| Status::unavailable("leader address unknown"))?;
+        Ok((leader_id, Self::endpoint(addr)?))
+    }
+
+    /// Every controller but this one, as an unconnected endpoint.
+    fn other_controllers(&self) -> Vec<(u64, tonic::transport::Endpoint)> {
+        self.client_addrs
+            .iter()
+            .filter(|(id, _)| **id != self.raft.node_id)
+            .filter_map(|(id, addr)| Some((*id, Self::endpoint(addr).ok()?)))
+            .collect()
+    }
+
+    fn endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Status> {
         let url = if addr.starts_with("http") {
-            addr.clone()
+            addr.to_string()
         } else {
             format!("http://{}", addr)
         };
@@ -311,10 +331,9 @@ impl LeaderProxy {
         // bound: a hung dial fails at that bound instead of hanging past it.
         let connect_timeout =
             std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
-        let endpoint = tonic::transport::Endpoint::from_shared(url)
+        Ok(tonic::transport::Endpoint::from_shared(url)
             .map_err(|e| Status::unavailable(format!("invalid leader endpoint: {e}")))?
-            .connect_timeout(connect_timeout);
-        Ok((leader_id, endpoint))
+            .connect_timeout(connect_timeout))
     }
 
     /// An open channel to the current leader, cached and shared across forwards.
@@ -930,8 +949,53 @@ impl ControllerService {
             spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
             spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
             spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
+            spur_core::node::CAP_LIVE_SETTINGS.to_string(),
             spur_core::node::CAP_STEP_NICS.to_string(),
         ]
+    }
+
+    /// The other controllers that answered a bounded `Ping` and cannot read saved live
+    /// settings. One that does not answer is not counted: it may just be down.
+    async fn controllers_without_live_settings(&self) -> Vec<u64> {
+        let timeout =
+            std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
+        let mut probes = tokio::task::JoinSet::new();
+        for (id, endpoint) in self.leader_proxy.other_controllers() {
+            probes.spawn(async move {
+                let ping = async {
+                    let channel = endpoint.connect().await.ok()?;
+                    let mut request = Request::new(());
+                    *request.metadata_mut() = Self::forwarded_metadata();
+                    let response = spur_proto::controller_client(channel).ping(request).await;
+                    Some(response.ok()?.into_inner().capabilities)
+                };
+                let capabilities = tokio::time::timeout(timeout, ping).await.ok()??;
+                let reads_it = capabilities
+                    .iter()
+                    .any(|capability| capability == spur_core::node::CAP_LIVE_SETTINGS);
+                (!reads_it).then_some(id)
+            });
+        }
+        let mut older: Vec<u64> = probes.join_all().await.into_iter().flatten().collect();
+        older.sort_unstable();
+        older
+    }
+
+    /// Refuses the first save of live settings while it could not commit, instead of
+    /// leaving an entry that every later write would wait behind.
+    async fn check_first_live_settings_save(&self) -> Result<(), Status> {
+        if self.cluster.has_saved_live_settings() {
+            return Ok(());
+        }
+        let older = self.controllers_without_live_settings().await;
+        if !first_save_would_stall(self.leader_proxy.client_addrs.len(), older.len()) {
+            return Ok(());
+        }
+        Err(Status::failed_precondition(format!(
+            "reconfigure refused: controllers {older:?} run a release that cannot read saved live \
+             settings, so the change could not commit and every later write would wait behind it. \
+             Finish upgrading the controllers, then run reconfigure again"
+        )))
     }
 
     /// A bounded `Ping` to the leader over the same channel [`Self::forward_to_leader`]
@@ -4328,6 +4392,7 @@ impl SlurmController for ControllerService {
         }
 
         self.require_admin(&request, "reconfigure")?;
+        self.check_first_live_settings_save().await?;
 
         let cluster = self.cluster.clone();
         tokio::task::spawn_blocking(move || cluster.reconfigure())
@@ -10905,6 +10970,7 @@ mod tests {
                 spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
                 spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
                 spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
+                spur_core::node::CAP_LIVE_SETTINGS.to_string(),
                 spur_core::node::CAP_STEP_NICS.to_string(),
             ]
         );
@@ -11708,6 +11774,70 @@ mod tests {
         svc
     }
 
+    #[test]
+    fn a_first_save_stalls_only_when_a_majority_cannot_read_it() {
+        assert!(!first_save_would_stall(1, 0), "single controller");
+        assert!(!first_save_would_stall(0, 0), "no peers configured");
+        assert!(!first_save_would_stall(3, 0));
+        assert!(!first_save_would_stall(3, 1), "the old one stalls alone");
+        assert!(first_save_would_stall(3, 2));
+        assert!(!first_save_would_stall(5, 2));
+        assert!(first_save_would_stall(5, 3));
+    }
+
+    /// A service that leads a three-controller cluster whose two peers answer at `peers`.
+    async fn service_with_peers(
+        dir: &tempfile::TempDir,
+        peers: [std::net::SocketAddr; 2],
+    ) -> ControllerService {
+        let mut svc = test_service(dir).await;
+        let own = svc.raft.node_id;
+        let mut client_addrs = BTreeMap::new();
+        client_addrs.insert(own, "127.0.0.1:1".to_string());
+        client_addrs.insert(own + 1, peers[0].to_string());
+        client_addrs.insert(own + 2, peers[1].to_string());
+        svc.leader_proxy = LeaderProxy::new(svc.raft.clone(), client_addrs);
+        svc
+    }
+
+    fn live_settings_capability() -> Vec<String> {
+        vec![spur_core::node::CAP_LIVE_SETTINGS.to_string()]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_save_is_refused_while_a_majority_of_controllers_is_older() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let older = [
+            spawn_probe_controller_server(Vec::new()).await,
+            spawn_probe_controller_server(Vec::new()).await,
+        ];
+        let svc = service_with_peers(&dir, older).await;
+
+        let refused = svc.check_first_live_settings_save().await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(refused.message().contains("Finish upgrading"), "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_save_goes_ahead_with_one_older_or_one_unreachable_controller() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let one_older = [
+            spawn_probe_controller_server(Vec::new()).await,
+            spawn_probe_controller_server(live_settings_capability()).await,
+        ];
+        let svc = service_with_peers(&dir, one_older).await;
+        svc.check_first_live_settings_save().await.unwrap();
+
+        let other = tempfile::TempDir::new().unwrap();
+        let unreachable: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let one_down = [
+            unreachable,
+            spawn_probe_controller_server(live_settings_capability()).await,
+        ];
+        let svc = service_with_peers(&other, one_down).await;
+        svc.check_first_live_settings_save().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn leader_capabilities_returns_whatever_the_leader_advertises() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -12005,6 +12135,7 @@ mod tests {
                 spur_core::node::CAP_PER_GPU_OPTIONS.to_string(),
                 spur_core::node::CAP_RESERVATION_PARTITION.to_string(),
                 spur_core::node::CAP_K8S_JOB_CLUSTER.to_string(),
+                spur_core::node::CAP_LIVE_SETTINGS.to_string(),
                 spur_core::node::CAP_STEP_NICS.to_string(),
             ]
         );

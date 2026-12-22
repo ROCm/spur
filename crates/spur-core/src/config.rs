@@ -2692,14 +2692,67 @@ fn live_settings_error(error: serde_json::Error) -> ConfigError {
     }
 }
 
-/// Whether two saved live settings set the same live values. Read through today's
-/// config, so a blob saved by another release compares by what it would apply.
+type LiveFields = serde_json::Map<String, serde_json::Value>;
+
+/// Names every field of a struct once, as live or local, and collects the live ones.
+/// No `..` in the pattern: a new field does not compile until it is classified.
+macro_rules! live_fields {
+    ($value:expr, $ty:ident { live: [$($live:ident),* $(,)?], local: [$($local:ident),* $(,)?] }) => {{
+        let $ty { $($live,)* $($local: _,)* } = $value;
+        let mut fields = LiveFields::new();
+        $( fields.insert(stringify!($live).to_string(), serde_json::to_value($live)?); )*
+        Ok::<LiveFields, serde_json::Error>(fields)
+    }};
+}
+
+const LIVE_SETTINGS_VERSION: u32 = 1;
+
+/// What `scontrol reconfigure` saves through Raft: only the keys it applies live, so a
+/// key that is absent leaves each controller's own value alone.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct SavedLiveSettings {
+    version: u32,
+    /// Top-level keys, each replaced whole.
+    #[serde(default)]
+    values: LiveFields,
+    /// Sections, merged field by field.
+    #[serde(default)]
+    sections: BTreeMap<String, LiveFields>,
+}
+
+impl SavedLiveSettings {
+    fn parse(settings: &str) -> Result<Self, ConfigError> {
+        let saved: Self = serde_json::from_str(settings).map_err(live_settings_error)?;
+        if saved.version > LIVE_SETTINGS_VERSION {
+            return Err(ConfigError::InvalidValue {
+                field: "saved live settings".into(),
+                value: format!("version {} is newer than this controller", saved.version),
+            });
+        }
+        Ok(saved)
+    }
+
+    /// Only the keys `live` also has: what this release treats as live.
+    fn limited_to(mut self, live: &Self) -> Self {
+        self.values.retain(|key, _| live.values.contains_key(key));
+        self.sections
+            .retain(|name, _| live.sections.contains_key(name));
+        for (name, fields) in &mut self.sections {
+            fields.retain(|key, _| live.sections[name].contains_key(key));
+        }
+        self
+    }
+}
+
+/// Whether two saved live settings set the same live values. Keys this release does
+/// not treat as live are ignored, so a blob from another release compares by effect.
 pub fn same_live_settings(a: &str, b: &str) -> bool {
-    let live = |s: &str| {
-        let saved: SlurmConfig = serde_json::from_str(s).ok()?;
-        serde_json::from_str::<serde_json::Value>(&saved.live_settings().ok()?).ok()
+    let live = |settings: &str| {
+        let blank: SlurmConfig = toml::from_str("cluster_name = ''").ok()?;
+        let saved = SavedLiveSettings::parse(settings).ok()?;
+        Some(saved.limited_to(&blank.live().ok()?))
     };
-    matches!((live(a), live(b)), (Some(a), Some(b)) if a == b)
+    matches!((live(a), live(b)), (Some(a), Some(b)) if a.values == b.values && a.sections == b.sections)
 }
 
 /// A controller's config with saved live settings applied.
@@ -2710,223 +2763,302 @@ pub struct WithSavedSettings {
 }
 
 impl ControllerConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            listen_addr: _,
-            rest_addr: _,
-            hosts: _,
-            state_dir: _,
-            max_job_id: _,
-            first_job_id: _,
-            peers: _,
-            node_id: _,
-            raft_listen_addr: _,
-            heartbeat_timeout_secs: _,
-            health_tick_secs: _,
-            max_stale_node_fraction: _,
-            max_batch_requeue,
-            max_launch_backoff_secs,
-            hold_on_prolog_fail,
-            terminal_job_retention_secs,
-            dispatch_reject_cooldown_secs,
-            dispatch_timeout_secs,
-            agent_connect_timeout_secs,
-            agent_keepalive_interval_secs,
-            agent_keepalive_timeout_secs,
-            shutdown_grace_secs: _,
-            script_placement,
-        } = live;
-        Self {
-            max_batch_requeue,
-            max_launch_backoff_secs,
-            hold_on_prolog_fail,
-            terminal_job_retention_secs,
-            dispatch_reject_cooldown_secs,
-            dispatch_timeout_secs,
-            agent_connect_timeout_secs,
-            agent_keepalive_interval_secs,
-            agent_keepalive_timeout_secs,
-            script_placement,
-            ..self.clone()
-        }
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [
+                    max_batch_requeue,
+                    max_launch_backoff_secs,
+                    hold_on_prolog_fail,
+                    terminal_job_retention_secs,
+                    dispatch_reject_cooldown_secs,
+                    dispatch_timeout_secs,
+                    agent_connect_timeout_secs,
+                    agent_keepalive_interval_secs,
+                    agent_keepalive_timeout_secs,
+                    script_placement,
+                ],
+                local: [
+                    listen_addr,
+                    rest_addr,
+                    hosts,
+                    state_dir,
+                    max_job_id,
+                    first_job_id,
+                    peers,
+                    node_id,
+                    raft_listen_addr,
+                    heartbeat_timeout_secs,
+                    health_tick_secs,
+                    max_stale_node_fraction,
+                    shutdown_grace_secs,
+                ]
+            }
+        )
     }
 }
 
 impl AccountingConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            database_url: _,
-            fairshare_refresh_secs: _,
-            grp_wall_window_days: _,
-            default_qos,
-            require_qos,
-            require_association,
-            txn_retention_days: _,
-        } = live;
-        Self {
-            default_qos,
-            require_qos,
-            require_association,
-            ..self.clone()
-        }
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [default_qos, require_qos, require_association],
+                local: [
+                    database_url,
+                    fairshare_refresh_secs,
+                    grp_wall_window_days,
+                    txn_retention_days,
+                ]
+            }
+        )
     }
 }
 
 impl SchedulerConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            plugin: _,
-            interval_secs: _,
-            max_jobs_per_cycle: _,
-            fairshare_halflife_days: _,
-            default_time_limit_minutes,
-            enforce_part_limits,
-            complete_wait_secs,
-            kill_wait_secs,
-            timeout_kill_wait_secs,
-            resv_overrun_minutes,
-            inactive_limit_secs,
-            max_user_priority,
-            preempt_type,
-            preempt_exempt_time,
-            preempt_victim_order,
-            idle_fill_enabled,
-            idle_fill_exempt_secs,
-            idle_fill_max_borrow_factor,
-            idle_fill_max_cluster_fraction,
-            tres_billing_weights,
-            usage_reset_period: _,
-            def_cpu_per_gpu,
-        } = live;
-        Self {
-            default_time_limit_minutes,
-            enforce_part_limits,
-            complete_wait_secs,
-            kill_wait_secs,
-            timeout_kill_wait_secs,
-            resv_overrun_minutes,
-            inactive_limit_secs,
-            max_user_priority,
-            preempt_type,
-            preempt_exempt_time,
-            preempt_victim_order,
-            idle_fill_enabled,
-            idle_fill_exempt_secs,
-            idle_fill_max_borrow_factor,
-            idle_fill_max_cluster_fraction,
-            tres_billing_weights,
-            def_cpu_per_gpu,
-            ..self.clone()
-        }
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [
+                    default_time_limit_minutes,
+                    enforce_part_limits,
+                    complete_wait_secs,
+                    kill_wait_secs,
+                    timeout_kill_wait_secs,
+                    resv_overrun_minutes,
+                    inactive_limit_secs,
+                    max_user_priority,
+                    preempt_type,
+                    preempt_exempt_time,
+                    preempt_victim_order,
+                    idle_fill_enabled,
+                    idle_fill_exempt_secs,
+                    idle_fill_max_borrow_factor,
+                    idle_fill_max_cluster_fraction,
+                    tres_billing_weights,
+                    def_cpu_per_gpu,
+                ],
+                local: [
+                    plugin,
+                    interval_secs,
+                    max_jobs_per_cycle,
+                    fairshare_halflife_days,
+                    usage_reset_period,
+                ]
+            }
+        )
+    }
+}
+
+impl AuthConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [
+                    cluster_admins,
+                    admin_groups,
+                    operator_groups,
+                    allow_uid_zero_administrator,
+                    private_data,
+                ],
+                local: [plugin, mode, jwt_key, jwt_key_file, allow_root_jobs]
+            }
+        )
+    }
+}
+
+impl NetworkConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [reject_loopback_comm_addr],
+                local: [wg_enabled, wg_cidr, wg_interface, wg_port, agent_port]
+            }
+        )
+    }
+}
+
+impl ClusterConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [k8s_drift_correction, allow_admin_kubeconfig],
+                local: [
+                    enabled,
+                    distro,
+                    pod_cidr,
+                    service_cidr,
+                    cni_mtu,
+                    control_plane_node,
+                    control_plane_replicas,
+                    k0s_version,
+                    k0s_binary,
+                    cni,
+                    storage_provisioner,
+                    local_path_dir,
+                    k8s_provisioning_timeout_secs,
+                ]
+            }
+        )
+    }
+}
+
+impl PowerConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [suspend_command, resume_command],
+                local: [suspend_timeout_secs]
+            }
+        )
+    }
+}
+
+impl MetricsConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [high_cardinality],
+                local: [enabled, listen_addr, bind]
+            }
+        )
     }
 }
 
 impl CgroupConfig {
     // Only the timeout is read by the controller; the rest is each node's own.
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        Self {
-            cleanup_timeout_secs: live.cleanup_timeout_secs,
-            ..self.clone()
-        }
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [cleanup_timeout_secs],
+                local: [
+                    enabled,
+                    required,
+                    constrain_cores,
+                    cpu_quota,
+                    constrain_ram_space,
+                    allowed_ram_percent,
+                    constrain_swap,
+                    allowed_swap_percent,
+                    min_ram_mb,
+                    oom_kill_job,
+                    constrain_devices,
+                    constrain_rdma_devices,
+                    extra_device_paths,
+                ]
+            }
+        )
     }
 }
 
-impl AuthConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            plugin: _,
-            mode: _,
-            jwt_key: _,
-            jwt_key_file: _,
-            allow_root_jobs: _,
-            cluster_admins,
-            admin_groups,
-            operator_groups,
-            allow_uid_zero_administrator,
-            private_data,
-        } = live;
-        Self {
-            cluster_admins,
-            admin_groups,
-            operator_groups,
-            allow_uid_zero_administrator,
-            private_data,
-            ..self.clone()
-        }
+impl NotificationConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [webhook_url, smtp_command, from_address],
+                local: []
+            }
+        )
     }
 }
 
-impl NetworkConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            wg_enabled: _,
-            wg_cidr: _,
-            wg_interface: _,
-            wg_port: _,
-            agent_port: _,
-            reject_loopback_comm_addr,
-        } = live;
-        Self {
-            reject_loopback_comm_addr,
-            ..self.clone()
-        }
+impl FederationConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [clusters],
+                local: []
+            }
+        )
     }
 }
 
-impl ClusterConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            enabled: _,
-            distro: _,
-            pod_cidr: _,
-            service_cidr: _,
-            cni_mtu: _,
-            control_plane_node: _,
-            control_plane_replicas: _,
-            k0s_version: _,
-            k0s_binary: _,
-            cni: _,
-            storage_provisioner: _,
-            local_path_dir: _,
-            k8s_provisioning_timeout_secs: _,
-            k8s_drift_correction,
-            allow_admin_kubeconfig,
-        } = live;
-        Self {
-            k8s_drift_correction,
-            allow_admin_kubeconfig,
-            ..self.clone()
-        }
+impl HooksConfig {
+    // The node and client hooks are read from each host's own file, never the controller's.
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [
+                    epilog_timeout_secs,
+                    prolog_slurmctld,
+                    epilog_slurmctld,
+                    job_submit,
+                    job_submit_lua,
+                ],
+                local: [
+                    prolog,
+                    epilog,
+                    task_prolog,
+                    task_epilog,
+                    srun_prolog,
+                    srun_epilog,
+                ]
+            }
+        )
     }
 }
 
-impl PowerConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            suspend_timeout_secs: _,
-            suspend_command,
-            resume_command,
-        } = live;
-        Self {
-            suspend_command,
-            resume_command,
-            ..self.clone()
-        }
+impl AdmissionConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [mode, node_names],
+                local: []
+            }
+        )
     }
 }
 
-impl MetricsConfig {
-    fn with_live_settings_of(&self, live: Self) -> Self {
-        let Self {
-            enabled: _,
-            listen_addr: _,
-            bind: _,
-            high_cardinality,
-        } = live;
-        Self {
-            high_cardinality,
-            ..self.clone()
-        }
+impl MpiConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [
+                    pmix_tmpdir,
+                    modex_connect_timeout_secs,
+                    modex_fence_timeout_secs,
+                    modex_verify_timeout_secs,
+                ],
+                local: [plugin_dir, pmix_plugin, pmix_min_version]
+            }
+        )
+    }
+}
+
+impl HealthConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [checks, max_unavailable],
+                local: []
+            }
+        )
+    }
+}
+
+impl BurstBufferConfig {
+    fn live_fields(&self) -> serde_json::Result<LiveFields> {
+        live_fields!(
+            self,
+            Self {
+                live: [total_gb],
+                local: []
+            }
+        )
     }
 }
 
@@ -2946,20 +3078,37 @@ impl SlurmConfig {
         Ok(config)
     }
 
-    /// The settings `scontrol reconfigure` applies live, as saved through Raft. Every other
-    /// field is written at its default, so the database URL and auth keys are not included.
+    /// The settings `scontrol reconfigure` applies live, as saved through Raft. Only live
+    /// keys are written, so the database URL and auth keys are never part of it.
     pub fn live_settings(&self) -> Result<String, ConfigError> {
-        let blank: Self = toml::from_str("cluster_name = ''")?;
-        serde_json::to_string(&blank.with_live_settings_of(self)).map_err(live_settings_error)
+        serde_json::to_string(&self.live().map_err(live_settings_error)?)
+            .map_err(live_settings_error)
     }
 
-    /// This config with saved live settings applied; what a restart reads stays as loaded here.
+    /// This config with saved live settings laid over it. A key the saved settings lack,
+    /// or that this release does not treat as live, keeps the value loaded here.
     pub fn with_saved_live_settings(
         &self,
         settings: &str,
     ) -> Result<WithSavedSettings, ConfigError> {
-        let saved: Self = serde_json::from_str(settings).map_err(live_settings_error)?;
-        let mut config = self.with_live_settings_of(&saved);
+        let own = self.live().map_err(live_settings_error)?;
+        let saved = SavedLiveSettings::parse(settings)?.limited_to(&own);
+        let serde_json::Value::Object(mut merged) =
+            serde_json::to_value(self).map_err(live_settings_error)?
+        else {
+            return Err(ConfigError::InvalidValue {
+                field: "saved live settings".into(),
+                value: "this config does not serialize to a table".into(),
+            });
+        };
+        merged.extend(saved.values);
+        for (name, fields) in saved.sections {
+            if let Some(serde_json::Value::Object(section)) = merged.get_mut(&name) {
+                section.extend(fields);
+            }
+        }
+        let mut config: Self =
+            serde_json::from_value(merged.into()).map_err(live_settings_error)?;
         // A restart-only node change needs every controller restarted, so until
         // then each one keeps the blocks it started with.
         let kept_own_nodes =
@@ -2967,16 +3116,16 @@ impl SlurmConfig {
         if !kept_own_nodes.is_empty() {
             config.nodes = self.nodes.clone();
         }
-        config.validate()?;
+        // The key file is this controller's own and was checked when it started.
+        config.validate_with(false)?;
         Ok(WithSavedSettings {
             config,
             kept_own_nodes,
         })
     }
 
-    // No `..` in the patterns of a mixed section, so a new field there must be
-    // classified to compile. A section copied whole is live in every field.
-    fn with_live_settings_of(&self, live: &Self) -> Self {
+    // No `..` in the pattern: a new section does not compile until it is classified.
+    fn live(&self) -> serde_json::Result<SavedLiveSettings> {
         let Self {
             cluster_name,
             controller,
@@ -3008,31 +3157,39 @@ impl SlurmConfig {
             health,
             spurd: _,
             salloc: _,
-        } = live.clone();
-        Self {
-            cluster_name,
-            controller: self.controller.with_live_settings_of(controller),
-            accounting: self.accounting.with_live_settings_of(accounting),
-            scheduler: self.scheduler.with_live_settings_of(scheduler),
-            auth: self.auth.with_live_settings_of(auth),
-            partitions,
-            nodes,
-            network: self.network.with_live_settings_of(network),
-            cluster: self.cluster.with_live_settings_of(cluster),
-            notifications,
-            power: self.power.with_live_settings_of(power),
-            federation,
-            topology,
-            licenses,
-            burst_buffer,
-            metrics: self.metrics.with_live_settings_of(metrics),
-            hooks,
-            admission,
-            cgroup: self.cgroup.with_live_settings_of(cgroup),
-            mpi,
-            health,
-            ..self.clone()
-        }
+        } = self;
+        let mut values = LiveFields::new();
+        values.insert("cluster_name".into(), serde_json::to_value(cluster_name)?);
+        values.insert("licenses".into(), serde_json::to_value(licenses)?);
+        values.insert("partitions".into(), serde_json::to_value(partitions)?);
+        values.insert("nodes".into(), serde_json::to_value(nodes)?);
+        values.insert("topology".into(), serde_json::to_value(topology)?);
+        let sections = [
+            ("controller", controller.live_fields()?),
+            ("accounting", accounting.live_fields()?),
+            ("scheduler", scheduler.live_fields()?),
+            ("auth", auth.live_fields()?),
+            ("network", network.live_fields()?),
+            ("cluster", cluster.live_fields()?),
+            ("notifications", notifications.live_fields()?),
+            ("power", power.live_fields()?),
+            ("federation", federation.live_fields()?),
+            ("burst_buffer", burst_buffer.live_fields()?),
+            ("metrics", metrics.live_fields()?),
+            ("hooks", hooks.live_fields()?),
+            ("admission", admission.live_fields()?),
+            ("cgroup", cgroup.live_fields()?),
+            ("mpi", mpi.live_fields()?),
+            ("health", health.live_fields()?),
+        ];
+        Ok(SavedLiveSettings {
+            version: LIVE_SETTINGS_VERSION,
+            values,
+            sections: sections
+                .into_iter()
+                .map(|(name, fields)| (name.to_string(), fields))
+                .collect(),
+        })
     }
 
     /// Seconds a node can need after SIGTERM before it reports completion: the
@@ -3114,6 +3271,11 @@ impl SlurmConfig {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_with(true)
+    }
+
+    /// `key_file` false skips reading `auth.jwt_key_file`, for a caller that must not do I/O.
+    fn validate_with(&self, key_file: bool) -> Result<(), ConfigError> {
         if let Some(external) = self
             .topology
             .as_ref()
@@ -3465,8 +3627,12 @@ impl SlurmConfig {
         // Without a key, JWT `required` would fall back to a well-known signing constant —
         // forgeable, so strictly worse than the default. Refuse to start instead.
         // Native `plugin = "spur"` verifies HMAC JWKS, not `jwt_key`.
-        let resolved_jwt_key = self.auth.resolved_jwt_key()?;
-        if self.auth.mode == AuthMode::Required
+        let resolved_jwt_key = match key_file {
+            true => self.auth.resolved_jwt_key()?,
+            false => self.auth.jwt_key.clone(),
+        };
+        if key_file
+            && self.auth.mode == AuthMode::Required
             && self.auth.plugin != "spur"
             && resolved_jwt_key.as_deref().unwrap_or("").is_empty()
         {
@@ -7407,7 +7573,15 @@ features = ["featA"]
             .unwrap()
             .live_settings()
             .unwrap();
-        for local in ["hunter2", "top-secret-key", "10.0.0.2", "/new/state"] {
+        for local in [
+            "hunter2",
+            "top-secret-key",
+            "10.0.0.2",
+            "/new/state",
+            "listen_addr",
+            "database_url",
+            "jwt_key",
+        ] {
             assert!(!settings.contains(local), "{local} must not be saved");
         }
     }
@@ -7459,13 +7633,31 @@ features = ["featA"]
     }
 
     #[test]
-    fn saved_settings_tolerate_unknown_and_missing_fields() {
-        let settings = r#"{"cluster_name":"prod","from_a_newer_release":{"x":1},
-            "scheduler":{"kill_wait_secs":45,"new_knob":true}}"#;
+    fn a_key_the_saved_settings_lack_keeps_this_controllers_value() {
+        let settings = r#"{"version":1,"sections":{"scheduler":{"kill_wait_secs":45}}}"#;
         let config = merged(OLD, settings);
         assert_eq!(config.scheduler.kill_wait_secs, 45);
+        let own = SlurmConfig::load_from_str(OLD).unwrap();
+        assert_eq!(config.nodes[0].features, ["featA"]);
+        assert_eq!(
+            config.scheduler.inactive_limit_secs,
+            own.scheduler.inactive_limit_secs
+        );
+        assert_eq!(config.cluster_name, "prod");
+    }
+
+    #[test]
+    fn saved_keys_this_release_does_not_treat_as_live_are_ignored() {
+        let settings = r#"{"version":1,
+            "values":{"from_a_newer_release":1},
+            "sections":{"auth":{"plugin":"none","jwt_key":"leaked","private_data":["jobs"]},
+                        "scheduler":{"interval_secs":99,"new_knob":true},
+                        "new_section":{"x":1}}}"#;
+        let config = merged(OLD, settings);
+        assert_eq!(config.auth.private_data, [PrivateData::Jobs].into());
+        assert_eq!(config.auth.plugin, "jwt");
+        assert_eq!(config.auth.jwt_key.as_deref(), Some("old-key"));
         assert_eq!(config.scheduler.interval_secs, 3);
-        assert!(config.nodes.is_empty());
     }
 
     #[test]
@@ -7473,8 +7665,152 @@ features = ["featA"]
         let base = SlurmConfig::load_from_str(OLD).unwrap();
         assert!(base.with_saved_live_settings("not json").is_err());
         assert!(base
-            .with_saved_live_settings(r#"{"cluster_name":""}"#)
+            .with_saved_live_settings(r#"{"version":1,"values":{"cluster_name":""}}"#)
             .is_err());
+        assert!(base
+            .with_saved_live_settings(r#"{"version":2,"values":{}}"#)
+            .is_err());
+    }
+
+    #[test]
+    fn applying_saved_settings_does_not_read_the_key_file() {
+        let own = OLD.replace(
+            "jwt_key = \"old-key\"",
+            "jwt_key_file = \"/nonexistent/spur-jwt-key\"",
+        );
+        let base: SlurmConfig = toml::from_str(&own).unwrap();
+        assert!(base.validate().is_err(), "a full load does read it");
+        let settings = SlurmConfig::load_from_str(NEW)
+            .unwrap()
+            .live_settings()
+            .unwrap();
+        let applied = base.with_saved_live_settings(&settings).unwrap();
+        assert_eq!(applied.config.scheduler.kill_wait_secs, 45);
+    }
+
+    /// A serde rename would make a saved key miss its field without any error.
+    #[test]
+    fn every_saved_key_is_a_key_of_the_config() {
+        let config = SlurmConfig::load_from_str(NEW).unwrap();
+        let full = serde_json::to_value(&config).unwrap();
+        let live = config.live().unwrap();
+        for key in live.values.keys() {
+            assert!(full.get(key).is_some(), "{key}");
+        }
+        for (name, fields) in &live.sections {
+            for key in fields.keys() {
+                assert!(full[name].get(key).is_some(), "{name}.{key}");
+            }
+        }
+    }
+
+    /// These are saved whole, so a field added to one is live and replicated:
+    /// decide that it holds no secret or per-host value, then add it here.
+    #[test]
+    fn structs_saved_whole_have_only_the_fields_classified_as_live() {
+        let config = SlurmConfig::load_from_str(
+            r#"
+cluster_name = "c"
+[topology]
+plugin = "tree"
+[[topology.switches]]
+name = "s1"
+nodes = "n1"
+[topology.external]
+[[partitions]]
+name = "p"
+nodes = "n1"
+[[nodes]]
+names = "n1"
+[[federation.clusters]]
+name = "peer"
+address = "http://peer:6817"
+[[health.checks]]
+program = "/bin/true"
+"#,
+        )
+        .unwrap();
+        let full = serde_json::to_value(&config).unwrap();
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            value.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(
+            keys(&full["partitions"][0]),
+            [
+                "allow_accounts",
+                "allow_groups",
+                "allow_qos",
+                "def_cpu_per_gpu",
+                "def_mem_per_cpu",
+                "def_mem_per_gpu",
+                "def_mem_per_node",
+                "default",
+                "default_time",
+                "deny_accounts",
+                "deny_qos",
+                "grace_time",
+                "max_cpus_per_node",
+                "max_mem_per_cpu",
+                "max_mem_per_node",
+                "max_nodes",
+                "max_time",
+                "max_tres_per_node",
+                "min_nodes",
+                "name",
+                "nodes",
+                "preempt_exempt_time",
+                "preempt_mode",
+                "priority_tier",
+                "qos",
+                "selector",
+                "state",
+                "topology",
+            ]
+        );
+        assert_eq!(
+            keys(&full["nodes"][0]),
+            [
+                "address",
+                "core_spec_count",
+                "cpu_spec_list",
+                "cpus",
+                "daemons_off_spec",
+                "features",
+                "gres",
+                "memory_mb",
+                "names",
+                "reserved_memory_mb",
+                "restricted_cores_per_gpu",
+                "selector",
+                "weight",
+            ]
+        );
+        assert_eq!(
+            keys(&full["topology"]),
+            ["block_size", "external", "file", "plugin", "switches"]
+        );
+        assert_eq!(
+            keys(&full["topology"]["switches"][0]),
+            ["name", "nodes", "switches"]
+        );
+        assert_eq!(keys(&full["topology"]["external"]), ["block_file"]);
+        assert_eq!(
+            keys(&full["federation"]["clusters"][0]),
+            ["address", "name"]
+        );
+        assert_eq!(
+            keys(&full["health"]["checks"][0]),
+            [
+                "gid",
+                "interval_secs",
+                "max_wait_secs",
+                "nodes",
+                "program",
+                "timeout_secs",
+                "uid",
+                "user",
+            ]
+        );
     }
 
     #[test]
@@ -7486,11 +7822,12 @@ features = ["featA"]
                 .unwrap()
         };
         let (old, new) = (settings(OLD), settings(NEW));
+        assert!(same_live_settings(&new, &new));
         assert!(!same_live_settings(&old, &new));
-        // A restart-only default that moved between releases is not a difference.
-        let moved = new.replace(r#""state_dir":"/var/spool/spur""#, r#""state_dir":"/x""#);
-        assert_ne!(moved, new);
-        assert!(same_live_settings(&moved, &new));
+        // A key this release does not treat as live is not a difference.
+        let extra = new.replacen(r#""sections":{"#, r#""sections":{"not_live":{"x":1},"#, 1);
+        assert_ne!(extra, new);
+        assert!(same_live_settings(&extra, &new));
         assert!(!same_live_settings("not json", "not json"));
     }
 

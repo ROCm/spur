@@ -129,7 +129,8 @@ The saved settings then take precedence over the file for Live fields:
   file converge.
 - **Restart** fields are never saved, which keeps ``accounting.database_url``,
   ``auth.jwt_key`` and ``auth.jwt_key_file`` out of the log. Each controller keeps
-  the value it started with; ``reconfigure`` does not load a new one.
+  the value it started with; ``reconfigure`` does not load a new one. The same goes
+  for fields only ``spurd`` or the CLI reads, such as ``[hooks] prolog``.
 - Live fields are saved as they are written. A ``[notifications] webhook_url``, a
   ``[power]`` command or a health-check command that embeds a credential is
   stored in the Raft log and snapshots under ``controller.state_dir``, next to
@@ -143,8 +144,10 @@ The saved settings then take precedence over the file for Live fields:
 What does not travel is the content of files that ``spur.conf`` only names:
 
 - ``[topology] file`` and ``[topology.external] block_file``: each controller loads
-  its own copy when ``reconfigure`` runs. A controller whose copy is missing or
-  invalid keeps its running topology and logs an error (see :doc:`topology`).
+  its own copy when ``reconfigure`` runs. The leader loads its copy before saving;
+  the others load theirs just after they apply the settings, and until then keep
+  the topology they were running. A controller whose copy is missing or invalid
+  keeps its running topology and logs an error (see :doc:`topology`).
 - ``[hooks] job_submit`` and ``job_submit_lua``: only the leader checks the script
   before applying. A controller without the script logs an error and, once it
   leads, fails submissions until the script is installed.
@@ -160,7 +163,11 @@ once every controller has restarted on the new file.
 Finish a controller upgrade before running ``reconfigure``: a controller older
 than this feature cannot read the saved-settings entry and stops applying the log
 until it is upgraded. It also refuses a snapshot that carries saved settings,
-rather than dropping them.
+rather than dropping them. While a majority of the controllers is that old the
+entry could not commit at all, and every later write, job submissions included,
+would wait behind it. Before the first save the leader therefore asks the other
+controllers, and refuses the ``reconfigure`` if too few of those that answer can
+read the entry.
 
 Resource caps are applied by the controller when it stores a node's inventory, so a
 controller that predates cap support stores the raw agent-reported inventory

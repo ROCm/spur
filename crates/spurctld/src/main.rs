@@ -203,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
         let cluster = cluster.clone();
         async move { cluster.warn_if_startup_conf_overridden().await }
     });
+    tokio::spawn(cluster.clone().run_local_refresh());
     cluster.set_boot_epoch(raft_handle.boot_epoch);
     crate::native_keys::install(
         &config.cluster_name,

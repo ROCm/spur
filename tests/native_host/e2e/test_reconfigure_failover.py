@@ -74,6 +74,16 @@ def _wait_applied(cluster, indices: list[int], count: int):
     )
 
 
+def _wait_logged(cluster, index: int, line: str):
+    """File checks run after the entry is applied, so their log lines follow it."""
+    wait_until(
+        lambda: line in cluster.spurctld_log(index),
+        timeout_s=APPLY_TIMEOUT_SECS,
+        interval_s=1,
+        desc=f"controller {index} to log {line!r}",
+    )
+
+
 def _karma_route(cluster, index: int) -> tuple[str, str]:
     """HTTP status and body of the karma route as this controller answers it."""
     out = cluster.nodes[index].exec_allow_fail(
@@ -165,7 +175,7 @@ class TestReconfigureFailover:
         for follower in _followers(cluster, leader):
             _wait_karma_enabled(cluster, follower)
             # Its own file still has the flag off, which it must say.
-            assert OVERRIDDEN_LINE in cluster.spurctld_log(follower)
+            _wait_logged(cluster, follower, OVERRIDDEN_LINE)
 
         new_leader = _kill_leader(cluster, leader)
         user = cluster.nodes[0].user or "root"
@@ -207,12 +217,7 @@ class TestReconfigureFailover:
         assert _karma_route(cluster, stale)[0] == "503", (
             "a restart on a stale spur.conf dropped the saved settings"
         )
-        wait_until(
-            lambda: OVERRIDDEN_LINE in cluster.spurctld_log(stale),
-            timeout_s=APPLY_TIMEOUT_SECS,
-            interval_s=1,
-            desc="the restarted controller to warn that its file is overridden",
-        )
+        _wait_logged(cluster, stale, OVERRIDDEN_LINE)
 
     def test_unchanged_reconfigure_writes_nothing_to_followers(self, ha_cluster):
         cluster = ha_cluster
@@ -240,7 +245,7 @@ class TestReconfigureFailover:
         _reconfigure_from(cluster, leader, {"hooks": {"job_submit_lua": hook}})
         _wait_applied(cluster, followers, 1)
         for follower in followers:
-            assert "saved submit hook is not usable" in cluster.spurctld_log(follower)
+            _wait_logged(cluster, follower, "saved submit hook is not usable")
         assert parse_job_id(_submit(cluster, "hooked")) is not None
 
         _kill_leader(cluster, leader)

@@ -89,6 +89,17 @@ fn launch_backoff_secs(interval_secs: u32, cap: u64, requeue_count: u32) -> u64 
         .min(spur_core::config::MAX_LAUNCH_BACKOFF_SECS)
 }
 
+/// Whether the topology settings name a file each controller reads from its own disk.
+fn names_files(topology: Option<&spur_core::topology::TopologyConfig>) -> bool {
+    topology.is_some_and(|topology| {
+        topology.file.is_some()
+            || topology
+                .external
+                .as_ref()
+                .is_some_and(|external| external.block_file.is_some())
+    })
+}
+
 /// Loads the files `[topology]` names from this controller's disk.
 fn load_config_files(config: &mut spur_core::config::SlurmConfig) -> anyhow::Result<()> {
     if let Some(external) = config.topology.as_mut().and_then(|t| t.external.as_mut()) {
@@ -751,6 +762,12 @@ pub struct ClusterManager {
     live_settings: RwLock<Option<String>>,
     /// Set once the startup check of `spur.conf` against the saved settings has run.
     startup_drift_checked: std::sync::atomic::AtomicBool,
+    /// Settings applied since the files they name were last read from this controller's disk.
+    pending_local_refresh: parking_lot::Mutex<Option<String>>,
+    local_refresh_notify: tokio::sync::Notify,
+    /// The topology `reconfigure()` already loaded for the settings it is saving.
+    reconfigure_topology:
+        parking_lot::Mutex<Option<(String, Option<spur_core::topology::TopologyConfig>)>>,
     /// `(partition, topology)` pairs already warned about as unknown, so each
     /// is logged once until it resolves again.
     unknown_topology_warned: parking_lot::Mutex<HashSet<(String, String)>>,
@@ -1398,6 +1415,9 @@ impl ClusterManager {
             startup_config: config.clone(),
             live_settings: RwLock::new(None),
             startup_drift_checked: std::sync::atomic::AtomicBool::new(false),
+            pending_local_refresh: parking_lot::Mutex::new(None),
+            local_refresh_notify: tokio::sync::Notify::new(),
+            reconfigure_topology: parking_lot::Mutex::new(None),
             config: RwLock::new(config),
             scheduler_interval_secs,
             config_path,
@@ -8073,22 +8093,23 @@ impl ClusterManager {
             .as_deref()
             .is_some_and(|saved| spur_core::config::same_live_settings(saved, &settings));
         // A file the settings only name may have changed, and each controller reads its own copy.
-        let names_files = new_config.topology.as_ref().is_some_and(|topology| {
-            topology.file.is_some()
-                || topology
-                    .external
-                    .as_ref()
-                    .is_some_and(|external| external.block_file.is_some())
-        });
+        let names_files = names_files(new_config.topology.as_ref());
         let committed = self.live_settings.read().clone();
         if let (true, false, Some(committed)) = (unchanged, names_files, committed) {
             // Nothing to save; the committed settings are applied again as they stand.
             self.apply_saved_settings(&committed);
             self.reconcile_partitions(&mut self.nodes.write());
         } else {
-            self.propose(WalOperation::LiveSettingsUpdate { settings }).map_err(|e| {
+            // This controller has the files loaded already; its own apply takes them from here.
+            *self.reconfigure_topology.lock() =
+                Some((settings.clone(), new_config.topology.take()));
+            let saved = self.propose(WalOperation::LiveSettingsUpdate { settings });
+            self.reconfigure_topology.lock().take();
+            saved.map_err(|e| {
                 anyhow::anyhow!(
-                    "reconfigure: partitions were applied, but saving the live settings failed; run it again: {e}"
+                    "reconfigure: partitions were applied, but the live settings were not saved: {e}. \
+                     If controllers are being upgraded, finish that first: the entry cannot commit \
+                     until a majority can read it"
                 )
             })?;
         }
@@ -8103,15 +8124,10 @@ impl ClusterManager {
     fn install_live_settings(&self, settings: &str) {
         *self.live_settings.write() = Some(settings.to_string());
         self.apply_saved_settings(settings);
-        if self.startup_drift_checked.load(Ordering::Relaxed)
-            && self.conf_file_matches(settings) == Some(false)
-        {
-            warn!("{CONF_OVERRIDDEN}");
-        }
     }
 
-    /// Applies saved live settings over this controller's startup config. Never fails:
-    /// a controller that cannot use them keeps its running config and logs why.
+    /// Applies saved live settings over the startup config. Reads no file: it runs under the
+    /// Raft store lock. A controller that cannot use them keeps its running config and logs why.
     fn apply_saved_settings(&self, settings: &str) {
         let applied = match self.startup_config.with_saved_live_settings(settings) {
             Ok(applied) => applied,
@@ -8127,15 +8143,77 @@ impl ClusterManager {
             );
         }
         let mut config = applied.config;
-        if let Err(error) = load_config_files(&mut config) {
-            error!(%error, "saved topology settings do not load on this controller; keeping its running topology");
-            config.topology = self.config().topology.clone();
-        }
-        if let Err(error) = crate::hooks::validate_submit_hooks(&config.hooks) {
-            error!(%error, "saved submit hook is not usable on this controller");
+        let loaded_here = self
+            .reconfigure_topology
+            .lock()
+            .take_if(|(for_settings, _)| for_settings == settings);
+        match loaded_here {
+            Some((_, topology)) => config.topology = topology,
+            // Files are read off this path; the running topology stays until they are.
+            None if names_files(config.topology.as_ref()) => {
+                config.topology = self.config().topology.clone();
+            }
+            None => {}
         }
         self.install_config(config);
+        *self.pending_local_refresh.lock() = Some(settings.to_string());
+        self.local_refresh_notify.notify_one();
         info!("applied the live settings saved by `scontrol reconfigure`");
+    }
+
+    /// Whether `reconfigure` has saved live settings through Raft yet.
+    pub fn has_saved_live_settings(&self) -> bool {
+        self.live_settings.read().is_some()
+    }
+
+    /// Reads what the applied settings only name on this controller's disk: topology
+    /// files, the submit hook, and `spur.conf` itself for the drift warning.
+    pub(crate) fn refresh_local_files(&self) {
+        let Some(settings) = self.pending_local_refresh.lock().take() else {
+            return;
+        };
+        self.reload_topology_files(&settings);
+        if let Err(error) = crate::hooks::validate_submit_hooks(&self.config().hooks) {
+            error!(%error, "saved submit hook is not usable on this controller");
+        }
+        if self.startup_drift_checked.load(Ordering::Relaxed)
+            && self.conf_file_matches(&settings) == Some(false)
+        {
+            warn!("{CONF_OVERRIDDEN}");
+        }
+    }
+
+    fn reload_topology_files(&self, settings: &str) {
+        let Ok(applied) = self.startup_config.with_saved_live_settings(settings) else {
+            return;
+        };
+        if !names_files(applied.config.topology.as_ref()) {
+            return;
+        }
+        let mut config = (*self.config()).clone();
+        config.topology = applied.config.topology;
+        if let Err(error) = load_config_files(&mut config) {
+            error!(%error, "saved topology settings do not load on this controller; keeping its running topology");
+            return;
+        }
+        // Held across the swap, so settings applied meanwhile are not overwritten.
+        let saved = self.live_settings.read();
+        if saved.as_deref() == Some(settings) {
+            *self.config.write() = Arc::new(config);
+        }
+    }
+
+    /// Runs [`Self::refresh_local_files`] off the Raft apply path each time settings are applied.
+    pub async fn run_local_refresh(self: Arc<Self>) {
+        loop {
+            self.local_refresh_notify.notified().await;
+            let cluster = self.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || cluster.refresh_local_files()).await
+            {
+                error!(%error, "reloading files named by the saved live settings failed");
+            }
+        }
     }
 
     fn install_config(&self, config: SlurmConfig) {

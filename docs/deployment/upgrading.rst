@@ -22,7 +22,10 @@ them. Two things change for operators:
 
 - Finish upgrading every controller before the first ``reconfigure``. An older
   controller cannot read the new log entry and stops applying the log until it
-  is upgraded.
+  is upgraded. With a majority of older controllers the entry could not commit
+  and every later write would wait behind it, so an upgraded leader refuses the
+  first ``reconfigure`` while that is the case; run it again once the upgrade is
+  done.
 - Once a ``reconfigure`` has run, a restarted controller applies the saved
   settings rather than a newer edit of its file. Editing a Live field and
   restarting is no longer enough; run ``scontrol reconfigure``. This includes
