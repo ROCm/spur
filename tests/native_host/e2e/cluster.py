@@ -9,6 +9,7 @@ and CLI wrappers for interacting with the running cluster.
 """
 
 import concurrent.futures
+import copy
 import contextlib
 import os
 import re
@@ -2488,6 +2489,27 @@ tar -C "$R" -czf '{local_tar}' .
         self.ha_leader_elected_at = time.time()
         self.start_agents(kill_stale=False)
         self.wait_ready()
+
+    def rewrite_ha_controller_config(self, index: int, config_overrides: dict):
+        """Rewrite one HA controller's spur.conf with *config_overrides* merged over
+        the cluster's own. Every other controller keeps the file it has."""
+        peers = [
+            f"{self.nodes[i].address}:{self._raft_port}"
+            for i in self._controller_node_indices
+        ]
+        cluster_overrides = self.config_overrides
+        self.config_overrides = deep_merge(
+            copy.deepcopy(cluster_overrides), config_overrides
+        )
+        try:
+            self._write_ha_controller_config(index, peers, index + 1, self._raft_port)
+        finally:
+            self.config_overrides = cluster_overrides
+
+    def restart_ha_controller(self, index: int):
+        """Kill and start one HA controller on the spur.conf it has on disk."""
+        self.signal_controller(index, "KILL")
+        self._start_controller_on(index)
 
     def _current_raft_leader(self) -> int | None:
         """Index of the single controller whose log ends in "become leader",
