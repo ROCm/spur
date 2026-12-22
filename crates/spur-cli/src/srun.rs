@@ -11,11 +11,12 @@ use crate::resource_opts::{
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, Parser};
 use spur_core::config::HooksConfig;
+use spur_core::device::DeviceClass;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
     CreateJobStepRequest, GetJobRequest, GetNodeRequest, JobSpec, JobState, RunStepRequest,
-    StepResources, StreamJobOutputChunk, StreamJobOutputRequest, SubmitJobRequest,
+    StepGres, StepResources, StreamJobOutputChunk, StreamJobOutputRequest, SubmitJobRequest,
 };
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -1044,6 +1045,11 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
         memory_per_gpu_mb,
         memory_per_cpu_mb,
         gpu_type,
+        gres: if cli("gres") {
+            step_gres_nic_requests(&args.gres)?
+        } else {
+            Vec::new()
+        },
     };
 
     let typed = resources != StepResources::default();
@@ -1092,6 +1098,28 @@ fn step_gres_gpu_request(gres: &[String]) -> Option<(String, u32)> {
     found
 }
 
+/// A step's NIC gres entries (`nic`, `vnic`). Other non-GPU kinds are not carved
+/// per step and stay shared with the job, so they are left out.
+fn step_gres_nic_requests(gres: &[String]) -> Result<Vec<StepGres>> {
+    let mut requests = Vec::new();
+    for entry in gres {
+        let name = entry.trim().split(':').next().unwrap_or_default();
+        if DeviceClass::of(name) != DeviceClass::Nic {
+            continue;
+        }
+        let (name, device_type, count) =
+            spur_core::resource::parse_gres(entry).with_context(|| {
+                format!("a step's NIC request must be name[:type][:count], got '{entry}'")
+            })?;
+        requests.push(StepGres {
+            name,
+            device_type: device_type.unwrap_or_default(),
+            count,
+        });
+    }
+    Ok(requests)
+}
+
 /// Refuse typed step resource flags before `srun --jobid --overlap` attaches
 /// to a running job: it shares the job's resources, so there is nothing to
 /// carve out. Must run before `SrunProlog` and before any warning prints —
@@ -1110,11 +1138,21 @@ fn refuse_typed_jobid_attach(args: &SrunArgs, matches: &ArgMatches) -> Result<()
 /// silently ignore the carve-out.
 async fn require_step_resources_capability(
     client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    resources: &StepResources,
 ) -> Result<()> {
     crate::resource_opts::require_controller_capability(
         client,
         spur_core::node::CAP_STEP_RESOURCES,
-        "the controller does not support step resources (-c/--mem*/--cpus-per-gpu/--gpus* on a step); upgrade spurctld or run the step without them",
+        "the controller does not support step resources (-c/--mem*/--cpus-per-gpu/--gpus*/--gres on a step); upgrade spurctld or run the step without them",
+    )
+    .await?;
+    if !spur_core::step_shape::names_nics(resources) {
+        return Ok(());
+    }
+    crate::resource_opts::require_controller_capability(
+        client,
+        spur_core::node::CAP_STEP_NICS,
+        "the controller does not support NICs for a step (--gres=nic/vnic on a step); upgrade spurctld or run the step without them",
     )
     .await
 }
@@ -2585,7 +2623,7 @@ fn pty_step_unsupported_warnings(args: &SrunArgs, matches: &ArgMatches) -> Vec<S
     .any(|id| crate::env_defaults::was_cli_set(matches, id));
     if own_resources {
         warnings.push(
-            "srun: warning: a --pty step runs with its job's CPUs, memory and GPUs; \
+            "srun: warning: a --pty step runs with its job's CPUs, memory and devices; \
              -c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored"
                 .into(),
         );
@@ -2713,7 +2751,7 @@ async fn run_as_step(
             });
         spur_core::step_shape::check(r, known_step_nodes)
             .map_err(|e| anyhow::anyhow!("srun: error: {e}"))?;
-        require_step_resources_capability(&mut client).await?;
+        require_step_resources_capability(&mut client, r).await?;
     }
     let step_params = StepDispatchParams {
         args,
@@ -2926,6 +2964,65 @@ mod tests {
         let (args, matches) = parse_srun(&["srun", "--gpus", "0", "true"]);
         let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
         assert_eq!(resources.gpus, Some(0), "zero means no GPU, not no request");
+    }
+
+    #[test]
+    fn nic_gres_entries_become_step_nic_requests() {
+        let (args, matches) =
+            parse_srun(&["srun", "--gres=gpu:2,nic:pollara400:2,vnic,fpga:1", "true"]);
+        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        assert_eq!(resources.gpus_per_node, Some(2));
+        assert_eq!(
+            resources.gres,
+            vec![
+                StepGres {
+                    name: "nic".into(),
+                    device_type: "pollara400".into(),
+                    count: 2,
+                },
+                StepGres {
+                    name: "vnic".into(),
+                    device_type: String::new(),
+                    count: 1,
+                },
+            ],
+            "a kind not carved per step (fpga) stays shared"
+        );
+    }
+
+    #[test]
+    fn an_unparseable_nic_entry_is_refused_not_dropped() {
+        for argv in [
+            &["srun", "--gres=nic:pollara400:x", "true"][..],
+            &["srun", "--gpus=2", "--gres=vnic:a:b:c", "true"],
+        ] {
+            let (args, matches) = parse_srun(argv);
+            let err = step_resources_from_cli(&args, &matches).unwrap_err();
+            assert!(err.to_string().contains("NIC request"), "{argv:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_nic_only_step_and_a_zero_nic_count_are_requests() {
+        let (args, matches) = parse_srun(&["srun", "--gres", "vnic:0", "true"]);
+        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        assert_eq!(resources.gres.len(), 1);
+        assert_eq!(resources.gres[0].count, 0);
+        assert!(spur_core::step_shape::names_nics(&resources));
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn gres_inherited_from_the_allocation_env_is_not_a_nic_request() {
+        let env = EnvGuard::new();
+        env.set("SLURM_GRES", "nic:2");
+        let matches = SrunArgs::command()
+            .try_get_matches_from(["srun", "true"])
+            .expect("parse failed");
+        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
+        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        assert_eq!(args.gres, vec!["nic:2"], "env must reach args");
+        assert_eq!(step_resources_from_cli(&args, &matches).unwrap(), None);
     }
 
     #[test]
@@ -3188,7 +3285,7 @@ mod tests {
             let warnings = pty_step_unsupported_warnings(&args, &matches);
             assert!(
                 warnings.iter().any(|w| w.contains(
-                    "a --pty step runs with its job's CPUs, memory and GPUs; \
+                    "a --pty step runs with its job's CPUs, memory and devices; \
                      -c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored"
                 )),
                 "{argv:?}: {warnings:?}"
@@ -3294,15 +3391,46 @@ mod tests {
         let (addr, capture) = crate::mock_controller::spawn().await;
         let mut client = crate::mock_controller::client(addr).await;
 
-        let err = require_step_resources_capability(&mut client)
+        let cpus = StepResources {
+            cpus_per_task: Some(1),
+            ..Default::default()
+        };
+        let err = require_step_resources_capability(&mut client, &cpus)
             .await
             .expect_err("an old controller without the capability must be refused");
         assert!(err.to_string().contains("does not support step resources"));
 
         capture.set_ping_capabilities(vec![spur_core::node::CAP_STEP_RESOURCES.to_string()]);
-        require_step_resources_capability(&mut client)
+        require_step_resources_capability(&mut client, &cpus)
             .await
             .expect("a controller advertising the capability is accepted");
+    }
+
+    #[tokio::test]
+    async fn a_nic_step_also_requires_the_step_nics_capability() {
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        let mut client = crate::mock_controller::client(addr).await;
+        let nics = StepResources {
+            gres: vec![StepGres {
+                name: "nic".into(),
+                count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        capture.set_ping_capabilities(vec![spur_core::node::CAP_STEP_RESOURCES.to_string()]);
+        let err = require_step_resources_capability(&mut client, &nics)
+            .await
+            .expect_err("a controller that would drop StepResources.gres must be refused");
+        assert!(err.to_string().contains("NICs for a step"), "{err}");
+
+        capture.set_ping_capabilities(vec![
+            spur_core::node::CAP_STEP_RESOURCES.to_string(),
+            spur_core::node::CAP_STEP_NICS.to_string(),
+        ]);
+        require_step_resources_capability(&mut client, &nics)
+            .await
+            .expect("a controller advertising both is accepted");
     }
 
     /// An allocation exports its own sizing into every step's environment; taking
@@ -3356,7 +3484,7 @@ mod tests {
         let (args, matches) = parse_srun(&["srun", "--pty", "--mem", "1G", "bash"]);
         let warnings = pty_step_unsupported_warnings(&args, &matches);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("a --pty step runs with its job's CPUs, memory and GPUs"));
+        assert!(warnings[0].contains("a --pty step runs with its job's CPUs, memory and devices"));
     }
 
     #[test]

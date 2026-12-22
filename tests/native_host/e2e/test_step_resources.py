@@ -369,7 +369,7 @@ class TestTypedStepRefusals:
         finally:
             cluster.scancel(str(job_id))
         assert pty_code == 0 and (
-            "a --pty step runs with its job's CPUs, memory and GPUs; "
+            "a --pty step runs with its job's CPUs, memory and devices; "
             "-c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored"
         ) in pty, pty
         assert attach_code != 0 and "srun --jobid attach shares the job's resources" in attach, (

@@ -256,6 +256,11 @@ mod tests {
             memory_per_gpu_mb: Some(4096),
             memory_per_cpu_mb: Some(512),
             gpu_type: "mi355x".into(),
+            gres: vec![super::StepGres {
+                name: "nic".into(),
+                device_type: "pollara400".into(),
+                count: 2,
+            }],
             ..decoded
         };
         let new_wire = new.encode_to_vec();
@@ -578,6 +583,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(gpu_type.encode_to_vec(), [0x4A, 0x01, b'a']);
+        let step_gres = crate::proto::StepResources {
+            gres: vec![crate::proto::StepGres {
+                name: "a".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(step_gres.encode_to_vec(), [0x52, 0x03, 0x0A, 0x01, b'a']);
         let capabilities = crate::proto::PingResponse {
             capabilities: vec!["a".into()],
             ..Default::default()

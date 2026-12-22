@@ -1598,6 +1598,16 @@ message StepResources {
   optional uint64 memory_per_gpu_mb = 7;  // Memory cap per GPU the step holds on the node
   optional uint64 memory_per_cpu_mb = 8;  // Memory cap per CPU the step holds on the node
   string gpu_type = 9;                    // Only GPUs of this type; empty = any
+  // Dedicated NICs per node (nic, vnic). A step naming GPUs or NICs gets none of
+  // the GPU and NIC kinds it leaves out; other kinds stay shared.
+  repeated StepGres gres = 10;
+}
+
+// One device kind a step asks for on each of its nodes.
+message StepGres {
+  string name = 1;         // gres name, e.g. "nic" or "vnic"
+  string device_type = 2;  // e.g. "pollara400"; empty = any
+  uint32 count = 3;        // 0 = none of this kind
 }
 
 // Container settings carried on a step RPC, mirroring the JobSpec container

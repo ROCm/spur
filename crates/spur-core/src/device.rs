@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 pub use spur_devices::topology::DeviceTopology;
-pub use spur_devices::DeviceSelection;
+pub use spur_devices::{DeviceClass, DeviceSelection};
 
 use crate::resource::GpuLinkType;
 

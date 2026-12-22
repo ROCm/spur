@@ -871,6 +871,7 @@ fn capabilities_for(euid: u32) -> Vec<String> {
         spur_core::node::CAP_STEP_RESOURCES.to_string(),
         spur_core::node::CAP_SCRIPT_PLACEMENT.to_string(),
         spur_core::node::CAP_CONTAINER_TMPFS.to_string(),
+        spur_core::node::CAP_STEP_NICS.to_string(),
     ];
     if advertises_k8s_job_cluster(euid) {
         capabilities.push(spur_core::node::CAP_K8S_JOB_CLUSTER.to_string());
@@ -3452,6 +3453,7 @@ mod tests {
                 "step-resources".to_string(),
                 "script-placement".to_string(),
                 "container-tmpfs".to_string(),
+                "step-nics".to_string(),
                 "k8s-job-cluster".to_string(),
             ]
         );
@@ -3467,6 +3469,7 @@ mod tests {
                 "step-resources".to_string(),
                 "script-placement".to_string(),
                 "container-tmpfs".to_string(),
+                "step-nics".to_string(),
             ]
         );
     }
