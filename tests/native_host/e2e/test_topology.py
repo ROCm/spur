@@ -169,3 +169,30 @@ def test_each_partition_uses_its_own_topology(unstarted_cluster):
     _cancel(c, job)
     c.scontrol("update", "PartitionName=default", "Topology=")
     assert "Topology=" not in _partition(c, "default")
+
+
+def test_show_topology_prints_slurm_records(unstarted_cluster):
+    """E6: scontrol show topology uses Slurm's format; the fabric view moved."""
+    c = unstarted_cluster
+    names = _require_four(c)
+    path = _write_topology(c, _tree_yaml(names))
+    c.start({"topology": {"file": path}})
+
+    out = c.scontrol("show", "topology")
+    lines = out.strip().splitlines()
+    assert any(line.startswith("SwitchName=leaf0 Level=0 LinkSpeed=1 Nodes=") for line in lines), out
+    spine = [line for line in lines if line.startswith("SwitchName=spine ")]
+    assert spine and "Level=1" in spine[0] and "Switches=leaf[0-1]" in spine[0], out
+    spine_nodes = re.search(r"\bNodes=(\S+)", spine[0])
+    assert spine_nodes, out
+    assert set(c.scontrol("show", "hostnames", spine_nodes.group(1)).split()) == set(names), out
+
+    out = c.scontrol("show", "topology", f"node={names[3]}")
+    assert "SwitchName=leaf0" not in out and "SwitchName=leaf1" in out, out
+    out = c.scontrol("show", "topology", "switch=leaf1")
+    assert out.startswith("SwitchName=leaf1 "), out
+
+    code, out = c.cli_with_exit(["scontrol", "topology", "show"])
+    assert code == 0, out
+    assert all(field in out for field in ("Namespace=", "Blocks=", "UnresolvedGPUs=")), out
+    assert "SwitchName=" not in out, out

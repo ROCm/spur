@@ -101,9 +101,10 @@ Rules
   the previous one multiplied by a power of two, and every block has at least
   the base size in nodes. Without ``block_sizes``, the smallest block is the
   base size and every doubling up to the node count of the topology is a level.
-- ``LinkSpeed`` is accepted and ignored, as in Slurm. ``enable_one_node_select``
-  and ``alpha_step_rank`` are accepted with a warning and have no effect.
-  ``ring`` and ``torus3d`` topologies are rejected.
+- ``LinkSpeed`` is only displayed by ``scontrol show topology``; as in Slurm,
+  placement ignores it. Like Slurm, ``topology.yaml`` has no link speed.
+  ``enable_one_node_select`` and ``alpha_step_rank`` are accepted with a warning
+  and have no effect. ``ring`` and ``torus3d`` topologies are rejected.
 - Files are limited to 1 MiB, 65,536 node and switch names per topology, and
   262,144 names in total.
 
@@ -127,6 +128,33 @@ do not change it.
 ``scontrol reconfigure`` parses the file before applying anything. An invalid
 file fails the reconfigure and the running topology stays in place. The
 controller logs the loaded revision and any warnings.
+
+Inspecting topologies
+---------------------
+
+``scontrol show topology`` prints the cluster default topology in Slurm's
+format; name another topology to print it instead, and filter with
+``unit=`` (a switch or block name) or ``node=`` (records containing every listed
+node). As in Slurm, ``switch=``, ``block=`` and ``ring=`` also name a unit,
+``nodes=`` is the same as ``node=``, and keys may be abbreviated (``n=``).
+Unlike Slurm, which keeps the last value, giving a filter twice is an error.
+For example:
+
+.. code-block:: console
+
+   $ scontrol show topology
+   SwitchName=leaf0 Level=0 LinkSpeed=1 Nodes=gpu[001-016]
+   SwitchName=leaf1 Level=0 LinkSpeed=1 Nodes=gpu[017-032]
+   SwitchName=spine Level=1 LinkSpeed=1 Nodes=gpu[001-032] Switches=leaf[0-1]
+   $ scontrol show topology rack node=gpu010
+   BlockName=b1 BlockIndex=1 Nodes=gpu[009-016] BlockSize=8
+
+As in Slurm, a switch's ``Nodes`` lists every node below it, ``LinkSpeed`` is
+the configured value (``1`` when unset, and always for ``topology.yaml``), and
+``BlockSize`` is the planning base block size. A flat topology prints
+``No topology information available``. Without a topology file the legacy
+configuration is shown as the topology ``default``. GPU fabric
+membership is shown by ``scontrol topology show`` (see :doc:`fabric-observation`).
 
 Selecting a topology per partition
 ----------------------------------

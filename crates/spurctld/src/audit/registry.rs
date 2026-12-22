@@ -127,6 +127,7 @@ pub(crate) fn classify(method: &str) -> Option<RpcClass> {
         | "GetJob"
         | "GetNodes"
         | "GetFabricTopology"
+        | "GetTopologies"
         | "ValidateBlockFile"
         | "GetNode"
         | "GetPartitions"

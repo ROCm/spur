@@ -20,6 +20,7 @@ pub(crate) struct DeclaredSwitch {
     pub name: String,
     pub nodes: Vec<String>,
     pub children: Vec<String>,
+    pub link_speed: Option<u32>,
 }
 
 /// A switch in the fabric hierarchy.
@@ -37,6 +38,14 @@ pub struct Switch {
     pub parent: Option<String>,
     /// Shortest distance from a root (root = 0).
     pub depth: u32,
+    /// Slurm `LinkSpeed`, shown by `scontrol show topology` only; placement
+    /// ignores it. Slurm's default when unset is 1.
+    #[serde(default = "default_link_speed")]
+    pub link_speed: u32,
+}
+
+fn default_link_speed() -> u32 {
+    1
 }
 
 /// The node topology, built from configuration or observed fabric membership.
@@ -105,6 +114,7 @@ impl TopologyTree {
                     children: Vec::new(),
                     parent: None,
                     depth: 0,
+                    link_speed: default_link_speed(),
                 },
             );
         }
@@ -134,6 +144,7 @@ impl TopologyTree {
                         .as_deref()
                         .map(|pattern| pattern.split(',').map(|s| s.trim().to_string()).collect())
                         .unwrap_or_default(),
+                    link_speed: None,
                 })
                 .collect(),
         )
@@ -167,6 +178,7 @@ impl TopologyTree {
                     children: sw.children,
                     parent,
                     depth: 0,
+                    link_speed: sw.link_speed.unwrap_or_else(default_link_speed),
                 },
             );
         }
@@ -226,6 +238,7 @@ impl TopologyTree {
                     children: Vec::new(),
                     parent: None,
                     depth: 0,
+                    link_speed: default_link_speed(),
                 },
             );
         }
@@ -364,6 +377,77 @@ impl TopologyTree {
         result.extend(unknown.into_iter().take(count - result.len()));
 
         result
+    }
+
+    /// Slurm switch levels: leaves are 0 and a switch is one above its highest
+    /// child. Iterative so a deep hierarchy cannot overflow the stack; a child
+    /// already on the current path (a cycle, which both builders reject) is
+    /// ignored.
+    pub fn slurm_levels(&self) -> HashMap<String, u32> {
+        let children_of = |name: &str| {
+            self.switches
+                .get(name)
+                .map(|sw| sw.children.as_slice())
+                .unwrap_or_default()
+        };
+        let mut levels: HashMap<&str, u32> = HashMap::new();
+        let mut on_path: BTreeSet<&str> = BTreeSet::new();
+        for root in self.switches.keys() {
+            if levels.contains_key(root.as_str()) {
+                continue;
+            }
+            // Each frame is a switch on the current path and its next child to visit.
+            let mut path: Vec<(&str, usize)> = vec![(root.as_str(), 0)];
+            on_path.insert(root.as_str());
+            while let Some(&(name, next)) = path.last() {
+                let children = children_of(name);
+                if let Some(child) = children.get(next) {
+                    if let Some(frame) = path.last_mut() {
+                        frame.1 += 1;
+                    }
+                    let child = child.as_str();
+                    let unvisited = self.switches.contains_key(child)
+                        && !levels.contains_key(child)
+                        && !on_path.contains(child);
+                    if unvisited {
+                        on_path.insert(child);
+                        path.push((child, 0));
+                    }
+                    continue;
+                }
+                let level = children
+                    .iter()
+                    .filter_map(|child| levels.get(child.as_str()))
+                    .map(|level| level + 1)
+                    .max()
+                    .unwrap_or(0);
+                levels.insert(name, level);
+                on_path.remove(name);
+                path.pop();
+            }
+        }
+        levels
+            .into_iter()
+            .map(|(name, level)| (name.to_string(), level))
+            .collect()
+    }
+
+    /// Every node attached at or below `switch`, sorted.
+    pub fn nodes_under(&self, switch: &str) -> Vec<String> {
+        let mut nodes = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![switch];
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(sw) = self.switches.get(name) else {
+                continue;
+            };
+            nodes.extend(sw.nodes.iter().cloned());
+            stack.extend(sw.children.iter().map(String::as_str));
+        }
+        nodes.into_iter().collect()
     }
 
     /// Distance between two switches (not nodes).
@@ -724,6 +808,21 @@ mod tests {
         assert_eq!(tree.switches.get("fabric0").unwrap().depth, 0);
         assert_eq!(tree.switches.get("rack01").unwrap().depth, 1);
         assert_eq!(tree.switches.get("rack02").unwrap().depth, 1);
+    }
+
+    #[test]
+    fn slurm_levels_count_up_from_the_leaves() {
+        let tree = TopologyTree::from_switches(&make_tree_config());
+        let levels = tree.slurm_levels();
+        assert_eq!(levels["rack01"], 0);
+        assert_eq!(levels["rack02"], 0);
+        assert_eq!(levels["fabric0"], 1);
+        assert_eq!(tree.nodes_under("fabric0").len(), 8);
+        assert_eq!(
+            tree.nodes_under("rack01"),
+            ["node001", "node002", "node003", "node004"]
+        );
+        assert!(tree.nodes_under("missing").is_empty());
     }
 
     #[test]
@@ -1148,6 +1247,9 @@ mod cycle_tests {
             })
             .collect();
         switches.push(switch(&format!("s{depth}"), Some("node1"), None));
+        let levels = TopologyTree::from_switches(&switches).slurm_levels();
+        assert_eq!(levels["s0"], depth as u32);
+        assert_eq!(levels[&format!("s{depth}")], 0);
         assert!(tree_config(switches).check_switch_hierarchy().is_ok());
     }
 
