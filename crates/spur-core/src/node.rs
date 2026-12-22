@@ -275,8 +275,7 @@ pub const CAP_SIGNAL_JOB: &str = "signal-job";
 pub const CAP_STEP_RESOURCES: &str = "step-resources";
 
 /// Agent and controller capability: a step's own NICs (`StepResources.gres`) are
-/// honoured. A peer without it drops the field and would give the step every NIC
-/// of its job, so a step naming NICs is refused instead.
+/// honoured. A peer without it drops the field and hands out every job NIC.
 pub const CAP_STEP_NICS: &str = "step-nics";
 
 /// Controller capability: `--cpus-per-gpu`/`--mem-per-gpu` on a submitted job

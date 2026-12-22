@@ -112,9 +112,8 @@ pub struct NicAsk {
     pub pool: Vec<u64>,
 }
 
-/// Resolve `request` for this node. The error names what does not fit the job.
-/// A step that names any device kind gets none of the kinds it leaves out (Slurm's
-/// step gres rule), so its unnamed GPU form reads as zero and its NICs as none.
+/// Resolve `request` for this node; the error names what does not fit the job. As in
+/// Slurm, a step naming GPUs or NICs gets none of the GPU and NIC kinds it leaves out.
 pub fn resolve(
     request: &StepResources,
     placement: StepPlacement,
@@ -185,9 +184,16 @@ fn resolve_nics(request: &StepResources, job: &JobShare<'_>) -> Result<Vec<NicAs
                 ));
             }
             if count > pool.len() {
+                let (kind, of_type) = if entry.device_type.is_empty() {
+                    (entry.name.clone(), "")
+                } else {
+                    (
+                        format!("{} {}", entry.device_type, entry.name),
+                        " of that type",
+                    )
+                };
                 return Err(format!(
-                    "the step asks for {count} {} on this node but its job holds {}",
-                    entry.name,
+                    "the step asks for {count} {kind} on this node but its job holds {}{of_type}",
                     pool.len()
                 ));
             }
@@ -1726,8 +1732,98 @@ mod nic_tests {
         let job = share(&devices);
         let ok = resolve(&typed("Pollara400"), ONE_NODE, &job).unwrap();
         assert_eq!(ok.nics.unwrap()[0].pool.len(), 4);
+        let five = asking(
+            None,
+            vec![StepGres {
+                device_type: "pollara400".into(),
+                ..gres("nic", 5)
+            }],
+        );
+        let err = resolve(&five, ONE_NODE, &job).unwrap_err();
+        assert!(
+            err.contains("asks for 5 pollara400 nic on this node but its job holds 4 of that type"),
+            "{err}"
+        );
         let err = resolve(&typed("bogus"), ONE_NODE, &job).unwrap_err();
         assert!(err.contains("(it holds: pollara400)"), "{err}");
+    }
+
+    #[test]
+    fn a_typed_ask_counts_only_what_siblings_left_of_that_type() {
+        let mut devices = devices();
+        for d in devices
+            .iter_mut()
+            .filter(|d| d.stable_id == NIC[2] || d.stable_id == NIC[3])
+        {
+            d.device_type = "other".into();
+        }
+        let job = share(&devices);
+        let typed = |count| {
+            asking(
+                None,
+                vec![StepGres {
+                    device_type: "pollara400".into(),
+                    ..gres("nic", count)
+                }],
+            )
+        };
+        let sibling = StepLimits {
+            nics: Some(BTreeMap::from([("nic".to_string(), vec![NIC[0]])])),
+            ..Default::default()
+        };
+        let pending = PendingStepShares::default();
+        let one = resolve(&typed(1), ONE_NODE, &job).unwrap();
+        let held = pending
+            .reserve((7, 0, 2), &job, &one, [((7, 0, 1), sibling.clone())])
+            .unwrap();
+        assert_eq!(held.limits().nics.as_ref().unwrap()["nic"], vec![NIC[1]]);
+        drop(held);
+
+        let two = resolve(&typed(2), ONE_NODE, &job).unwrap();
+        let err = pending
+            .reserve((7, 0, 3), &job, &two, [((7, 0, 1), sibling)])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only 1 of its job's 2 nic"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_nic_ask_in_a_job_without_nics_is_refused() {
+        let gpus_only: Vec<Device> = devices().into_iter().filter(Device::is_gpu).collect();
+        let err = resolve(
+            &asking(None, vec![gres("nic", 1)]),
+            ONE_NODE,
+            &share(&gpus_only),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("asks for 1 nic on this node but its job holds 0"),
+            "{err}"
+        );
+        let none = resolve(
+            &asking(Some(1), vec![gres("nic", 0)]),
+            ONE_NODE,
+            &share(&gpus_only),
+        )
+        .unwrap();
+        assert_eq!(none.nics.unwrap()[0].count, 0);
+    }
+
+    #[test]
+    fn holding_nics_alone_narrows_devices() {
+        let nics_only = StepLimits {
+            nics: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        assert!(nics_only.narrows_devices());
+        assert!(!StepLimits::default().narrows_devices());
+        let cpus_only = StepLimits {
+            cpus: Some(2),
+            ..Default::default()
+        };
+        assert!(!cpus_only.narrows_devices());
     }
 
     #[test]

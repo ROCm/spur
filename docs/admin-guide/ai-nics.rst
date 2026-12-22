@@ -113,9 +113,10 @@ An ``srun`` step inside an allocation follows Slurm's rule for step GRES:
 
 * A step that names no device (no ``--gpus*`` and no ``--gres``), or only CPUs
   and memory, gets all of the job's NICs on its node.
-* A step that names any device kind gets only the kinds it names. ``--gpus=2``
-  gets two GPUs and **no NICs**; ``--gres=vnic:2`` gets two virtual functions
-  and no GPUs. Ask for both to get both:
+* A step that names a GPU or NIC kind gets only the GPU and NIC kinds it names;
+  other ``--gres`` kinds stay shared. ``--gpus=2`` gets two GPUs and **no
+  NICs**; ``--gres=vnic:2`` gets two virtual functions and no GPUs. Ask for both
+  to get both:
 
   .. code-block:: bash
 
@@ -127,7 +128,8 @@ An ``srun`` step inside an allocation follows Slurm's rule for step GRES:
 
 The count is per node, like a job's ``--gres``. ``nic:0`` means none of that
 kind, and a type (``nic:pollara400:2``) takes only the job's NICs of that type.
-The step's GPUs are picked first; then each of them takes the free job NIC
+A step names each NIC kind once, so it takes one type per kind; an entry that
+does not parse is refused. The step's GPUs are picked first; then each of them takes the free job NIC
 closest to it, the same way a job's NICs are chosen above, with ``nic`` and
 ``vnic`` sharing one round.
 
@@ -138,12 +140,13 @@ asking for more than the job holds on the node is refused at once. An
 ``--overlap`` step is narrowed the same way but holds nothing.
 
 The step's environment (``NCCL_IB_HCA``, ``PCIDEVICE_AMD_COM_NIC``/``VNIC``,
-``SPUR_JOB_NICS``/``VNICS``) lists only its own NICs, and its device filter lets
-it open only their ``uverbs`` nodes. That needs ``[cgroup] constrain_devices``;
+``SPUR_JOB_NICS``/``VNICS``) lists only its own NICs, even when the job script
+exported other values, and its device filter lets it open only their ``uverbs``
+nodes. That needs ``[cgroup] constrain_devices``;
 a node without it refuses the step. With ``constrain_rdma_devices = false``, or
 for a job started before its node recorded which RDMA nodes it hands out, the
-environment is still narrowed but every ``uverbs`` node stays open, as it does
-for the job.
+environment is still narrowed and NICs are still held apart from other steps,
+but every ``uverbs`` node stays open, as it does for the job.
 
 The controller refuses a step that names NICs on a node whose ``spurd`` predates
 per-step NICs ("upgrade spurd on <node>"), and ``srun`` refuses it against an

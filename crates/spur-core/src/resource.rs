@@ -722,11 +722,8 @@ impl ResourceSet {
     }
 }
 
-/// Up to `count` stable ids of `free`. Pick `first_slot + i` goes to the
-/// `(first_slot + i) % len`th of `gpus` in `spread` order and takes the device of
-/// `free` nearest it: same PCIe root, then same NUMA node, then `free`'s order.
-/// With no GPUs it takes `free` in order. Shared by job allocation and agent-side
-/// step picks so both pair NICs with GPUs by one rule.
+/// Up to `count` ids of `free`, pick `first_slot + i` nearest the next of `gpus` in
+/// `spread` order (same PCIe root, then NUMA node, then `free`'s order).
 pub fn pick_nearest(
     mut free: Vec<&Device>,
     gpus: Vec<&Device>,

@@ -1564,9 +1564,8 @@ message StepResources {
   optional uint64 memory_per_gpu_mb = 7;  // Memory cap per GPU the step holds on the node
   optional uint64 memory_per_cpu_mb = 8;  // Memory cap per CPU the step holds on the node
   string gpu_type = 9;                    // Only GPUs of this type; empty = any
-  // Dedicated non-GPU devices per node, by gres name (only NIC kinds: nic, vnic).
-  // A step that names any device kind here or by a GPU form gets none of the
-  // kinds it leaves out.
+  // Dedicated NICs per node (nic, vnic). A step naming GPUs or NICs gets none of
+  // the GPU and NIC kinds it leaves out; other kinds stay shared.
   repeated StepGres gres = 10;
 }
 

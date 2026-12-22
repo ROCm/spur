@@ -6133,9 +6133,8 @@ fn step_takes_own_share(resources: Option<&spur_proto::proto::StepResources>) ->
     resources.is_some_and(spur_core::step_shape::takes_own_share)
 }
 
-/// Why `node`'s agent cannot give the step the share it asks for, if it cannot.
-/// An agent that predates a field drops it and would run the step with the
-/// job's whole share, so the step is refused instead.
+/// Why `node`'s agent cannot give the step the share it asks for, if it cannot:
+/// an agent that predates a field drops it and would run with the job's share.
 fn unenforceable_step_share(
     resources: Option<&spur_proto::proto::StepResources>,
     node: &spur_core::node::Node,
@@ -6154,7 +6153,7 @@ fn unenforceable_step_share(
             ));
         }
         return Some(format!(
-            "this step asks for its own CPU, memory or GPU share, which spurd on {node_name} \
+            "this step asks for its own CPU, memory, GPU or NIC share, which spurd on {node_name} \
              cannot enforce: upgrade spurd on {node_name}"
         ));
     }
@@ -17248,6 +17247,45 @@ mod tests {
         let sent = commands.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].resources.as_ref().unwrap().gres.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nic_step_with_one_node_lacking_step_nics_dispatches_to_neither() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (n1_agent, n1_claims, n1_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), Some(Ok(())));
+        let (n2_agent, n2_claims, n2_commands, _) =
+            claim_recording_agent(Some(Ok(ran(0, false))), Some(Ok(())));
+        let n1 = spawn_probe_agent_server(n1_agent).await;
+        let n2 = spawn_probe_agent_server(n2_agent).await;
+        let mut capable = step_capable();
+        capable.push(spur_core::node::CAP_STEP_NICS.to_string());
+        let job_id = two_node_typed_step_job(&svc, "ubuntu", n1.port(), n2.port(), capable).await;
+        point_node_at_agent_with(&svc, "n2", n2.port(), step_capable()).await;
+
+        let err = svc
+            .run_step(Request::new(nic_step_request(job_id)))
+            .await
+            .expect_err("n2 would drop the NIC request");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("upgrade spurd on n2"),
+            "{}",
+            err.message()
+        );
+        for log in [&n1_claims, &n2_claims] {
+            assert!(
+                log.lock().unwrap().is_empty(),
+                "no claim reached either node"
+            );
+        }
+        for log in [&n1_commands, &n2_commands] {
+            assert!(
+                log.lock().unwrap().is_empty(),
+                "no command reached either node"
+            );
+        }
     }
 
     #[test]

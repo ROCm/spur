@@ -1046,7 +1046,7 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
         memory_per_cpu_mb,
         gpu_type,
         gres: if cli("gres") {
-            step_gres_nic_requests(&args.gres)
+            step_gres_nic_requests(&args.gres)?
         } else {
             Vec::new()
         },
@@ -1100,16 +1100,24 @@ fn step_gres_gpu_request(gres: &[String]) -> Option<(String, u32)> {
 
 /// A step's NIC gres entries (`nic`, `vnic`). Other non-GPU kinds are not carved
 /// per step and stay shared with the job, so they are left out.
-fn step_gres_nic_requests(gres: &[String]) -> Vec<StepGres> {
-    gres.iter()
-        .filter_map(|entry| spur_core::resource::parse_gres(entry))
-        .filter(|(name, _, _)| DeviceClass::of(name) == DeviceClass::Nic)
-        .map(|(name, device_type, count)| StepGres {
+fn step_gres_nic_requests(gres: &[String]) -> Result<Vec<StepGres>> {
+    let mut requests = Vec::new();
+    for entry in gres {
+        let name = entry.trim().split(':').next().unwrap_or_default();
+        if DeviceClass::of(name) != DeviceClass::Nic {
+            continue;
+        }
+        let (name, device_type, count) =
+            spur_core::resource::parse_gres(entry).with_context(|| {
+                format!("a step's NIC request must be name[:type][:count], got '{entry}'")
+            })?;
+        requests.push(StepGres {
             name,
             device_type: device_type.unwrap_or_default(),
             count,
-        })
-        .collect()
+        });
+    }
+    Ok(requests)
 }
 
 /// Refuse typed step resource flags before `srun --jobid --overlap` attaches
@@ -2615,7 +2623,7 @@ fn pty_step_unsupported_warnings(args: &SrunArgs, matches: &ArgMatches) -> Vec<S
     .any(|id| crate::env_defaults::was_cli_set(matches, id));
     if own_resources {
         warnings.push(
-            "srun: warning: a --pty step runs with its job's CPUs, memory and GPUs; \
+            "srun: warning: a --pty step runs with its job's CPUs, memory and devices; \
              -c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored"
                 .into(),
         );
@@ -2983,6 +2991,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unparseable_nic_entry_is_refused_not_dropped() {
+        for argv in [
+            &["srun", "--gres=nic:pollara400:x", "true"][..],
+            &["srun", "--gpus=2", "--gres=vnic:a:b:c", "true"],
+        ] {
+            let (args, matches) = parse_srun(argv);
+            let err = step_resources_from_cli(&args, &matches).unwrap_err();
+            assert!(err.to_string().contains("NIC request"), "{argv:?}: {err}");
+        }
+    }
+
+    #[test]
     fn a_nic_only_step_and_a_zero_nic_count_are_requests() {
         let (args, matches) = parse_srun(&["srun", "--gres", "vnic:0", "true"]);
         let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
@@ -3265,7 +3285,7 @@ mod tests {
             let warnings = pty_step_unsupported_warnings(&args, &matches);
             assert!(
                 warnings.iter().any(|w| w.contains(
-                    "a --pty step runs with its job's CPUs, memory and GPUs; \
+                    "a --pty step runs with its job's CPUs, memory and devices; \
                      -c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored"
                 )),
                 "{argv:?}: {warnings:?}"
@@ -3464,7 +3484,7 @@ mod tests {
         let (args, matches) = parse_srun(&["srun", "--pty", "--mem", "1G", "bash"]);
         let warnings = pty_step_unsupported_warnings(&args, &matches);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("a --pty step runs with its job's CPUs, memory and GPUs"));
+        assert!(warnings[0].contains("a --pty step runs with its job's CPUs, memory and devices"));
     }
 
     #[test]

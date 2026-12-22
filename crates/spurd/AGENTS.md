@@ -203,9 +203,13 @@ agent auth in `docs/knowledge/security/auth-model.md`. This file covers spurd-lo
   `pair_nics`; change one and the other changes with it. `StepLimits::narrows_devices`
   decides whether the step's leaf gets its own device filter, so a NIC-only hold is fenced too.
 - A step inherits its job's env (`RunCommandRequest.environment`), and its injection plan
-  overwrites only the kinds it holds. So when `StepLimits.nics` is set, `run_command` first
-  drops every key the job's NICs set (`job_nic_env_keys`); otherwise a withheld kind keeps
-  the job's `NCCL_IB_HCA`/`PCIDEVICE_*`/`SPUR_JOB_NICS` and points RCCL at NICs it cannot open.
+  overwrites only the kinds it holds. So when `StepLimits.nics` is set, `step_inherited_env`
+  drops every key `spur_devices::inject::is_nic_env_key` matches; otherwise a withheld kind
+  keeps the job's `NCCL_IB_HCA`/`PCIDEVICE_*`/`SPUR_JOB_NICS` and points RCCL at NICs it
+  cannot open. A new key in `apply_nic_env` must match `is_nic_env_key` (a test pins this).
+- Exception to "refused rather than silently sharing": with `constrain_rdma_devices = false`
+  (or a job started before its gated RDMA list was recorded) a NIC step is still held apart and
+  its env narrowed, but its device filter leaves every `uverbs` node open, as for the job.
 - A step naming NICs needs `CAP_STEP_NICS` on the agent and controller: an older peer drops
   `StepResources.gres` (prost keeps no unknown fields) and would hand out every NIC.
 - `pick_step_cpus` returns an empty pick when too few job CPUs are free; the step then holds

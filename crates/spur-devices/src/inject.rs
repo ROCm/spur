@@ -202,6 +202,19 @@ pub fn device_identity_env(env: &HashMap<String, String>) -> BTreeMap<String, St
         .collect()
 }
 
+const NCCL_IB_HCA: &str = "NCCL_IB_HCA";
+
+/// Whether `apply_nic_env` writes `key`. A launch narrowed to its own NICs drops
+/// these from what it inherits, so a kind it does not hold reads as unset.
+pub fn is_nic_env_key(key: &str) -> bool {
+    let nic_list = || {
+        key.strip_prefix("SPUR_JOB_")
+            .and_then(|rest| rest.strip_suffix('S'))
+            .is_some_and(|name| DeviceClass::of(&name.to_ascii_lowercase()) == DeviceClass::Nic)
+    };
+    key == NCCL_IB_HCA || key.starts_with(PCIDEVICE_ENV_PREFIX) || nic_list()
+}
+
 /// NCCL/RCCL HCA selection, the AMD network device plugin's `PCIDEVICE_*`,
 /// and Spur's own positional list per NIC kind.
 fn apply_nic_env(env: &mut HashMap<String, String>, devices: &[&DeviceEntry]) {
@@ -230,7 +243,7 @@ fn apply_nic_env(env: &mut HashMap<String, String>, devices: &[&DeviceEntry]) {
     }
     if !hcas.is_empty() {
         // A leading "=" makes NCCL match names exactly instead of by prefix.
-        env.insert("NCCL_IB_HCA".into(), format!("={}", hcas.join(",")));
+        env.insert(NCCL_IB_HCA.into(), format!("={}", hcas.join(",")));
     }
 }
 
@@ -639,6 +652,26 @@ mod tests {
         ]);
         assert_eq!(env["SPUR_JOB_NICS"], "1");
         assert_eq!(env["SPUR_JOB_VNICS"], "0");
+    }
+
+    #[test]
+    fn every_key_the_nic_env_writes_is_a_nic_env_key() {
+        let env = device_env(&[
+            nic_entry("nic", 0, "ionic_0", "0000:05:00.0"),
+            nic_entry("vnic", 0, "ionic_1", "0000:05:00.1"),
+        ]);
+        assert_eq!(env.len(), 5, "{env:?}");
+        for key in env.keys() {
+            assert!(is_nic_env_key(key), "{key}");
+        }
+        for key in [
+            "SPUR_JOB_GPUS",
+            "ROCR_VISIBLE_DEVICES",
+            "SPUR_JOB_ID",
+            "NCCL_DEBUG",
+        ] {
+            assert!(!is_nic_env_key(key), "{key}");
+        }
     }
 
     #[test]

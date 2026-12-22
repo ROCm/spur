@@ -218,10 +218,13 @@ job already holds:
        means none of that kind; a type (``nic:pollara400:1``) works as for GPUs.
        See :ref:`step-nics`.
 
-A step that names any device kind (a GPU flag or a ``nic``/``vnic`` gres) gets
-only the kinds it names, as in Slurm: ``--gpus=1`` alone gets no NICs, and
-``--gres=nic:1`` alone gets no GPUs. Other ``--gres`` kinds are not carved per
-step and stay shared.
+A step that names a GPU or NIC kind (a GPU flag or a ``nic``/``vnic``
+``--gres`` entry) gets only the GPU and NIC kinds it names, as in Slurm:
+``--gpus=1`` alone gets no NICs, and ``--gres=nic:1`` alone gets no GPUs. Other
+``--gres`` kinds are not carved per step and stay shared. Such a step also drops
+the job's NIC variables (``NCCL_IB_HCA``, ``PCIDEVICE_*``, ``SPUR_JOB_NICS``)
+from the environment it inherits, including values exported in the job script,
+and gets only those of its own NICs.
 
 Only flags typed on the command line count. The values an allocation exports
 into its shell (``SPUR_CPUS_PER_TASK``, ``SPUR_MEM_PER_NODE``,
@@ -286,12 +289,12 @@ job's: ``spurd`` must run as root with ``[cgroup] enabled``, a memory cap also
 needs ``constrain_ram_space`` or ``constrain_swap``, and GPUs or NICs need
 ``constrain_devices`` (see :doc:`/admin-guide/configuration`). A ``--pty`` step
 always shares the whole job, so there is nothing to carve out: typed resource
-flags are ignored with a warning, and the step runs on the job's CPUs, memory
-and GPUs:
+flags are ignored with a warning, and the step runs on the job's CPUs, memory,
+GPUs and NICs:
 
 .. code-block:: text
 
-   srun: warning: a --pty step runs with its job's CPUs, memory and GPUs; -c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored
+   srun: warning: a --pty step runs with its job's CPUs, memory and devices; -c/--mem*/--cpus-per-gpu/--gres/--gpus* are ignored
 
 ``srun --jobid <id>`` (interactive attach) also always shares the whole job,
 but refuses typed resource flags instead of ignoring them:
