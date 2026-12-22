@@ -106,10 +106,10 @@ Adjust partition definitions to match your cluster hardware. Once the controller
 is running, ``scontrol reconfigure`` applies many sections live, while others
 need a controller or agent restart — see
 :ref:`the configuration reference <reload-scope>` for the per-field breakdown.
-``reconfigure`` runs on the Raft leader only — followers keep their startup
-config until restarted, at which point they re-read this same Secret and
-converge. To roll all controllers onto an updated Secret, restart the
-StatefulSet pods.
+``reconfigure`` saves the live settings through Raft, so every controller applies
+them without a restart, and a restarted pod keeps them even if its Secret was
+edited since. Restart-only fields still need the StatefulSet pods restarted onto
+the updated Secret.
 
 Pod security
 ------------

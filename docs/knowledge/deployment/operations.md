@@ -48,10 +48,14 @@ they share the WAL schema.
 
 ## Reconfigure and node inventory
 
-- `scontrol reconfigure` re-reads the file on the Raft leader only. Followers
-  keep their startup config until restarted. Restart-only fields are marked
-  in `docs/admin-guide/configuration.rst`; `spurd` reads `[cgroup]` only at
-  startup.
+- `scontrol reconfigure` re-reads the file on the Raft leader and saves its
+  live settings through Raft (`LiveSettingsUpdate`); every controller applies
+  them over its startup config, and they win over the file after a restart.
+  Restart-only fields (so the database URL and JWT key) are never saved; they
+  are marked in `docs/admin-guide/configuration.rst`. Live fields are saved
+  verbatim, including a webhook URL or command that embeds a credential. `spurd` reads `[cgroup]` only at
+  startup. The entry is new, so run `reconfigure` only after every controller
+  is upgraded.
 - `admission.node_names` is saved through Raft only by `scontrol reconfigure`,
   and only when the list differs from the saved one; a removed field equals a
   cleared list. A restart never saves it or deletes nodes. Its Raft entry

@@ -89,6 +89,14 @@ fn launch_backoff_secs(interval_secs: u32, cap: u64, requeue_count: u32) -> u64 
         .min(spur_core::config::MAX_LAUNCH_BACKOFF_SECS)
 }
 
+/// Loads the files `[topology]` names from this controller's disk.
+fn load_config_files(config: &mut spur_core::config::SlurmConfig) -> anyhow::Result<()> {
+    if let Some(external) = config.topology.as_mut().and_then(|t| t.external.as_mut()) {
+        external.load_block_file().map_err(anyhow::Error::msg)?;
+    }
+    load_topology_file(config)
+}
+
 /// Check and parse `[topology] file`, so a bad file fails startup or
 /// reconfigure before it replaces a working topology.
 fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Result<()> {
@@ -737,6 +745,10 @@ pub struct ClusterManager {
     startup_node_inventory: NodeInventory,
     node_names_unsaved_warned: std::sync::atomic::AtomicBool,
     node_names_mismatch_warned: std::sync::atomic::AtomicBool,
+    /// The config this controller started with: the base that saved live settings are applied to.
+    startup_config: Arc<SlurmConfig>,
+    /// The live settings last saved through Raft by `reconfigure()`; `None` until the first one.
+    live_settings: RwLock<Option<String>>,
     /// `(partition, topology)` pairs already warned about as unknown, so each
     /// is logged once until it resolves again.
     unknown_topology_warned: parking_lot::Mutex<HashSet<(String, String)>>,
@@ -1348,10 +1360,7 @@ impl ClusterManager {
         _state_dir: &Path,
         config_path: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
-        if let Some(external) = config.topology.as_mut().and_then(|t| t.external.as_mut()) {
-            external.load_block_file().map_err(anyhow::Error::msg)?;
-        }
-        load_topology_file(&mut config)?;
+        load_config_files(&mut config)?;
         let startup_node_inventory = config.admission.node_inventory()?;
         let partitions = config.build_partitions();
         let config_seeded_partitions: HashSet<String> =
@@ -1380,10 +1389,13 @@ impl ClusterManager {
                  effective value so the controller's timeout fires before the agent gives up"
             );
         }
+        let config = Arc::new(config);
         let cm = Self {
             cluster_loops_started,
             k8s_provisioning_timeout_secs,
-            config: RwLock::new(Arc::new(config)),
+            startup_config: config.clone(),
+            live_settings: RwLock::new(None),
+            config: RwLock::new(config),
             scheduler_interval_secs,
             config_path,
             jobs: RwLock::new(HashMap::new()),
@@ -7838,8 +7850,8 @@ impl ClusterManager {
         Ok(())
     }
 
-    /// Leader-only: node_names and partitions replicate through Raft; other sections swap
-    /// in memory here. Per-field scope: configuration.rst, "Applying configuration changes".
+    /// Runs on the leader: validates the file, then saves node_names, partitions and the live
+    /// settings through Raft, so every controller applies them. Per-field scope: configuration.rst.
     pub fn reconfigure(&self) -> Result<(), anyhow::Error> {
         let _reconfigure = self.reconfigure_lock.lock();
         let Some(ref path) = self.config_path else {
@@ -7858,7 +7870,10 @@ impl ClusterManager {
                     &new_config.cluster_name,
                     &self.get_nodes(),
                     Utc::now(),
-                    new_config.controller.heartbeat_timeout_secs.unwrap_or(90),
+                    self.startup_config
+                        .controller
+                        .heartbeat_timeout_secs
+                        .unwrap_or(90),
                     false,
                 );
                 for notice in &view.notices {
@@ -7902,7 +7917,6 @@ impl ClusterManager {
         if let Some(warning) = new_config.auth.private_data_warning() {
             warn!("{warning}");
         }
-        warn_if_complete_wait_too_short(&new_config);
         // Reject a broken submit hook before it goes live, so reconfigure can't
         // silently swap in a hook that fails every subsequent submission.
         crate::hooks::validate_submit_hooks(&new_config.hooks)?;
@@ -7920,6 +7934,11 @@ impl ClusterManager {
             );
         }
         self.check_kept_partition_topologies(&new_config)?;
+        let settings = new_config.live_settings()?;
+        // Checked here so a file that cannot combine with what this controller started
+        // with is refused before anything is written.
+        let applied = self.startup_config.with_saved_live_settings(&settings)?;
+        warn_if_complete_wait_too_short(&applied.config);
         let inventory = new_config
             .admission
             .node_inventory()
@@ -8043,38 +8062,113 @@ impl ClusterManager {
             .map_err(|e| anyhow::anyhow!("reconfigure: update {}: {e}", part.name))?;
         }
 
-        // Re-derive the config-total pools. Availability is computed as total
-        // minus in-use elsewhere, so swapping the totals cannot strand
-        // capacity already held by running jobs.
-        *self.license_pool.write() = new_config.licenses.clone();
-        *self.burst_buffer_total_gb.write() = new_config.burst_buffer.total_gb;
-
-        // Swap the live config last, after partition WAL ops have been accepted,
-        // so a mid-reconfigure failure leaves the previous config in place.
-        // Readers pick up the new sections on their next `config()` snapshot.
-        let new_weights = new_config.scheduler.billing_weights();
-        *self.config.write() = Arc::new(new_config);
-        if let Some(ref handle) = *self.billing_weights.read() {
-            *handle.write() = new_weights;
-        }
-        // Agent channels are built per call, so new tunables apply to the next RPC. Unlike the
-        // jwt key, these carry no security posture, so adopting them live is safe.
-        crate::agent_client::set_channel_tuning(&self.config.read().controller);
-
-        // Re-derive per-node `[[nodes]]` policy (features/weight) and partition
-        // membership against the freshly-swapped config. This is a local derived
-        // projection (recomputed identically on snapshot restore and inside the
-        // partition WAL apply handlers), so recomputing it here is consistent.
-        // Partition ops above already trigger the same recompute on every peer
-        // via the WAL; this covers a nodes-only edit that proposes no op.
-        {
-            let mut nodes = self.nodes.write();
-            self.reconcile_partitions(&mut nodes);
+        // Saved last, after the partition writes were accepted, so a failure
+        // before this point leaves the previous settings in place everywhere.
+        let unchanged = self
+            .live_settings
+            .read()
+            .as_deref()
+            .is_some_and(|saved| spur_core::config::same_live_settings(saved, &settings));
+        // A file the settings only name may have changed, and each controller reads its own copy.
+        let names_files = new_config.topology.as_ref().is_some_and(|topology| {
+            topology.file.is_some()
+                || topology
+                    .external
+                    .as_ref()
+                    .is_some_and(|external| external.block_file.is_some())
+        });
+        if unchanged && !names_files {
+            self.install_live_settings(&settings);
+            self.reconcile_partitions(&mut self.nodes.write());
+        } else {
+            self.propose(WalOperation::LiveSettingsUpdate { settings }).map_err(|e| {
+                anyhow::anyhow!(
+                    "reconfigure: partitions were applied, but saving the live settings failed; run it again: {e}"
+                )
+            })?;
         }
         self.warn_partition_cap_overcommits();
 
-        info!("reconfigure: applied spur.conf on the leader (followers converge on restart; see docs/admin-guide/configuration.rst, \"Applying configuration changes\", for per-field reload scope)");
+        info!("reconfigure: applied spur.conf (see docs/admin-guide/configuration.rst, \"Applying configuration changes\", for per-field reload scope)");
         Ok(())
+    }
+
+    /// Records saved live settings and applies them over this controller's startup config.
+    /// Never fails: a controller that cannot use them keeps its running config and logs why.
+    fn install_live_settings(&self, settings: &str) {
+        // Recorded first: the saved settings are replicated state whether or not they apply here.
+        *self.live_settings.write() = Some(settings.to_string());
+        let applied = match self.startup_config.with_saved_live_settings(settings) {
+            Ok(applied) => applied,
+            Err(error) => {
+                error!(%error, "saved live settings do not apply on this controller; keeping its running config");
+                return;
+            }
+        };
+        if !applied.kept_own_nodes.is_empty() {
+            warn!(
+                changes = %applied.kept_own_nodes.join(", "),
+                "saved [[nodes]] settings differ from this controller's in restart-only fields; keeping its own [[nodes]]"
+            );
+        }
+        let mut config = applied.config;
+        if let Err(error) = load_config_files(&mut config) {
+            error!(%error, "saved topology settings do not load on this controller; keeping its running topology");
+            config.topology = self.config().topology.clone();
+        }
+        if let Err(error) = crate::hooks::validate_submit_hooks(&config.hooks) {
+            error!(%error, "saved submit hook is not usable on this controller");
+        }
+        self.install_config(config);
+        info!("applied the live settings saved by `scontrol reconfigure`");
+    }
+
+    fn install_config(&self, config: SlurmConfig) {
+        // Availability is the total minus what is in use, so swapping the totals
+        // cannot strand capacity already held by running jobs.
+        *self.license_pool.write() = config.licenses.clone();
+        *self.burst_buffer_total_gb.write() = config.burst_buffer.total_gb;
+        if let Some(ref handle) = *self.billing_weights.read() {
+            *handle.write() = config.scheduler.billing_weights();
+        }
+        // Agent channels are built per call, so new tunables apply to the next RPC.
+        crate::agent_client::set_channel_tuning(&config.controller);
+        *self.config.write() = Arc::new(config);
+    }
+
+    /// Once this controller has caught up with the log, warns if the `spur.conf` it
+    /// started with is overridden by saved settings. Gives up quietly without a leader.
+    pub async fn warn_if_startup_conf_overridden(&self) {
+        let Some(raft) = self.raft.read().clone() else {
+            return;
+        };
+        let caught_up = tokio::time::timeout(STARTUP_CATCH_UP_TIMEOUT, async {
+            let metrics = raft
+                .wait(None)
+                .metrics(|m| m.current_leader.is_some(), "a leader is known")
+                .await?;
+            let last = metrics.last_log_index.unwrap_or(0);
+            raft.wait(None)
+                .applied_index_at_least(Some(last), "startup log applied")
+                .await
+        })
+        .await;
+        if !matches!(caught_up, Ok(Ok(_))) {
+            return;
+        }
+        let Some(saved) = self.live_settings.read().clone() else {
+            return;
+        };
+        let matches = self
+            .startup_config
+            .live_settings()
+            .is_ok_and(|own| spur_core::config::same_live_settings(&own, &saved));
+        if !matches {
+            warn!(
+                "live settings in spur.conf differ from those saved by the last `scontrol reconfigure`; \
+                 the saved settings apply until `scontrol reconfigure` runs again"
+            );
+        }
     }
 
     /// Index of the last committed Raft entry, so a test can tell whether a call proposed a write.
@@ -9078,6 +9172,8 @@ impl ClusterManager {
         &self,
         handle: std::sync::Arc<parking_lot::RwLock<spur_core::config::BillingWeights>>,
     ) {
+        // Saved settings may have been applied before the accounting service came up.
+        *handle.write() = self.config().scheduler.billing_weights();
         *self.billing_weights.write() = Some(handle);
     }
 
@@ -10233,6 +10329,12 @@ impl ClusterManager {
     fn apply_job_operation(&self, op: &WalOperation) -> ClientResponse {
         if let WalOperation::JobFailIfRunning { job_id, detail, at } = op {
             return self.apply_fail_if_running(*job_id, detail, *at);
+        }
+        // Reads files, so it runs before the job and node locks are taken.
+        if let WalOperation::LiveSettingsUpdate { settings } = op {
+            self.install_live_settings(settings);
+            self.reconcile_partitions(&mut self.nodes.write());
+            return ClientResponse::default();
         }
         let mut response = ClientResponse::default();
         let mut jobs = self.jobs.write();
@@ -11515,6 +11617,7 @@ impl ClusterManager {
                 }
                 *self.node_inventory.write() = Some(inventory.clone());
             }
+            WalOperation::LiveSettingsUpdate { .. } => {}
             WalOperation::TokenCreate { token } => {
                 self.tokens.write().insert(token.id.clone(), token.clone());
             }
@@ -12117,6 +12220,8 @@ fn unlisted_node_names(listed: &BTreeSet<String>, nodes: &HashMap<String, Node>)
 
 const LAYOUT_REREGISTER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
 
+const STARTUP_CATCH_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// A run in a state only a `JobCopyExited` reaches. A controller that predates that
 /// entry ignores the fields recording it, so it would misapply the run.
 fn holds_per_node_run_state(job: &Job) -> bool {
@@ -12131,6 +12236,8 @@ struct ClusterSnapshot {
     preemption_usage: preemption_usage::UsageLedger,
     #[serde(default)]
     node_inventory: Option<NodeInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_settings: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jobs: Option<Vec<Job>>,
     /// The jobs, written here instead of `jobs` while a run holds state only a
@@ -12323,6 +12430,7 @@ impl StateMachineApply for ClusterManager {
         let steps: Vec<_> = self.steps.read().values().cloned().collect();
         let preemption_usage = self.preemption_usage.read().clone();
         let node_inventory = self.node_inventory.read().clone();
+        let live_settings = self.live_settings.read().clone();
         let jobs: Vec<Job> = self.jobs.read().values().cloned().collect();
         let (jobs, fenced_jobs) = if jobs.iter().any(holds_per_node_run_state) {
             (None, jobs)
@@ -12332,6 +12440,7 @@ impl StateMachineApply for ClusterManager {
         let snap = ClusterSnapshot {
             preemption_usage,
             node_inventory,
+            live_settings,
             jobs,
             fenced_jobs,
             nodes: self.nodes.read().values().cloned().collect(),
@@ -12354,6 +12463,14 @@ impl StateMachineApply for ClusterManager {
     fn restore_from_snapshot(&self, data: &[u8]) -> Result<(), anyhow::Error> {
         let snap = serde_json::from_slice::<ClusterSnapshot>(data)?;
         *self.node_inventory.write() = snap.node_inventory;
+        match &snap.live_settings {
+            Some(settings) => self.install_live_settings(settings),
+            // The snapshot is the whole state: settings it does not carry are not in force.
+            None if self.live_settings.write().take().is_some() => {
+                self.install_config((*self.startup_config).clone());
+            }
+            None => {}
+        }
 
         // Fold in the persisted high-water mark so evicting the high-id tail
         // can't lower next_job_id and reissue used ids (absent → 0, harmless).
@@ -15340,6 +15457,7 @@ pub(crate) mod tests {
     use tempfile::TempDir;
 
     mod limits_at_start;
+    mod live_settings;
     mod node_inventory;
     mod partition_limits;
     mod partition_qos;
@@ -17484,7 +17602,7 @@ state = "UP"
          [[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n";
 
     /// A controller booted with `[cluster] enabled = booted_enabled` from a conf file, plus a way
-    /// to rewrite that file and `reconfigure` to `reconfigured_enabled`.
+    /// to rewrite that file with another value and `reconfigure`.
     async fn cluster_booted_with_feature(
         dir: &TempDir,
         booted_enabled: bool,
@@ -17514,8 +17632,8 @@ state = "UP"
                 cm.reconfigure().unwrap();
                 assert_eq!(
                     cm.config().cluster.enabled,
-                    enabled,
-                    "reconfigure must swap the live config"
+                    booted_enabled,
+                    "a restart-only field keeps its startup value"
                 );
             }
         };
@@ -49078,6 +49196,7 @@ state = "UP"
         let snap = ClusterSnapshot {
             preemption_usage: Default::default(),
             node_inventory: None,
+            live_settings: None,
             jobs: Some(Vec::new()),
             fenced_jobs: Vec::new(),
             nodes: vec![stale],

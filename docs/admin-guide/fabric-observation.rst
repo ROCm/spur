@@ -502,8 +502,8 @@ Deployment and updates
 
 For first activation, upgrade all controllers and participating agents, install
 the validated file on controllers and file-only agents, and restart those
-agents to load the new ``block_file`` setting. Reconfigure or restart the controller to enable the
-setting. A controller can start before nodes register; affected blocks remain
+agents to load the new ``block_file`` setting. Run ``scontrol reconfigure`` to
+enable the setting on the controllers. A controller can start before nodes register; affected blocks remain
 unavailable until complete live inventory and matching revisions arrive.
 Reconfigure rejects a file-only block that names an unregistered node, a node
 without GPUs, or GPUs without stable identities, so wait for registration before
@@ -550,10 +550,9 @@ rejects it. Quiesce affected allocations before changing membership.
 Existing running processes are not moved or killed by a file update.
 
 High-availability deployments follow the existing controller configuration
-model: ``reconfigure`` applies on the active leader, and does not replicate
-file contents or local configuration to followers. Deploy matching files and
-configuration to every controller and restart followers with that configuration
-before relying on failover. This feature adds no distributed file rollout or
+model: ``reconfigure`` makes every controller reload the block file from its own
+disk, and does not replicate file contents. Deploy the matching file to every
+controller before running ``reconfigure`` and before relying on failover. This feature adds no distributed file rollout or
 atomic fabric lease.
 
 Scheduling and inspection

@@ -10792,16 +10792,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // The live config reflects the new key (proving reconfigure did swap
-        // config)...
         assert_eq!(
             cluster.config().auth.jwt_key.as_deref(),
-            Some("new-secret"),
-            "reconfigure must swap the live config"
+            Some("old-secret"),
+            "reconfigure must not load a restart-only key"
         );
-        // ...but the controller's captured key is unchanged, so tokens minted
-        // with the startup key still verify. A live-reloaded key would reject
-        // this token.
+        // The captured key is unchanged too, so tokens minted with the startup
+        // key still verify. A live-reloaded key would reject this token.
         assert_eq!(startup_key, "old-secret", "captured key must not change");
         assert!(
             verify_node_token(&token, startup_key.as_bytes()).is_ok(),
@@ -19464,8 +19461,8 @@ mod tests {
         assert_eq!(svc.cluster.k0s_state().member_nodes, vec!["node-a"]);
     }
 
-    /// `reconfigure` swaps the live config but cannot stop a loop started at boot, so a
-    /// controller that booted with `[cluster] enabled` must keep accepting `up`.
+    /// `reconfigure` cannot stop a loop started at boot, so a controller that booted
+    /// with `[cluster] enabled` must keep accepting `up`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cluster_up_still_accepted_after_reconfigure_drops_the_cluster_section() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -19494,8 +19491,8 @@ mod tests {
         .unwrap();
         svc.cluster.reconfigure().unwrap();
         assert!(
-            !svc.cluster.config().cluster.enabled,
-            "reconfigure must swap the live config"
+            svc.cluster.config().cluster.enabled,
+            "a restart-only field keeps its startup value"
         );
 
         let resp = svc

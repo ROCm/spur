@@ -7,8 +7,8 @@ topologies; each is a switch tree, a set of node blocks, or flat (no
 locality).
 
 Agents never read this file. Each controller in a high-availability set loads
-its own copy at startup and on ``scontrol reconfigure``, like the rest of
-``spur.conf``: install the same file on every controller.
+its own copy at startup and when ``scontrol reconfigure`` runs: install the same
+file on every controller.
 
 Configuring the file
 --------------------
@@ -225,13 +225,12 @@ drops. A job submitted to several partitions is placed with the topology of
 whichever partition it runs in.
 
 The partition's topology name is stored in the Raft log, but the topology file
-is not: like the rest of ``spur.conf``, ``reconfigure`` loads it only on the
-leader. A leader that does not define a partition's topology, such as a
-follower that took over without restarting since the file changed, does not
-place that partition's jobs with another topology. They wait, with a pending
-reason naming the partition and the topology, and the leader logs a warning.
-Deploy the same file to every controller and restart followers before relying
-on failover.
+is not: on ``reconfigure`` each controller loads its own copy. A leader that
+does not define a partition's topology, such as a follower whose copy of the
+file was missing or stale when ``reconfigure`` ran, does not place that
+partition's jobs with another topology. They wait, with a pending reason naming
+the partition and the topology, and the leader logs a warning. Deploy the same
+file to every controller before running ``reconfigure``.
 
 Legacy topology configuration
 -----------------------------

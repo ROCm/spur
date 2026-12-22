@@ -164,11 +164,11 @@ After editing ``spur.conf``, apply the changes to the running controller:
 ``reconfigure`` re-reads ``spur.conf`` and makes the file authoritative:
 runtime-only changes not reflected in the file are overwritten.
 
-Partition changes apply immediately, and they are the only part of the file that
-also replicates to follower controllers. Many other sections apply live too, but
-some are read once at daemon startup and some are consumed by ``spurd`` on each
-compute node — see :ref:`the configuration reference <reload-scope>` for the
-per-field breakdown, the leader-only caveat, and the behaviour when a partition
+Partition changes apply immediately and replicate to every controller, as do
+the other live sections. Some fields are read once at daemon startup and some
+are consumed by ``spurd`` on each compute node — see
+:ref:`the configuration reference <reload-scope>` for the per-field breakdown,
+how live settings behave in an HA cluster, and the behaviour when a partition
 being removed still has active jobs (drain it first).
 
 Verifying Membership

@@ -39,10 +39,11 @@ Kind-dependent decisions follow the launch-kind rule in `docs/knowledge/executio
 
 ## Config reload vs restart
 
-- `scontrol reconfigure` swaps `ClusterManager.config`, but these are captured once and restart-only: gRPC listen address, Raft peer list, scheduler tick interval, `max_jobs_per_cycle`, JWT signing key, database pool.
-- `[topology]` is rebuilt from `cluster.config()` in every `PassView::read`, so `scontrol reconfigure` updates it on the leader, unlike `interval_secs` / `max_jobs_per_cycle`.
+- `scontrol reconfigure` saves the leader file's live settings as one Raft entry (`LiveSettingsUpdate`, an opaque JSON blob); every controller applies it in `install_live_settings` as startup config + saved live fields, and it never fails apply: the blob is always recorded in `live_settings` (replicated state, carried in snapshots) even when this controller cannot use it. It runs before the job and node locks because it reads files. Which fields are live is decided only in `SlurmConfig::with_live_settings_of` (`spur-core/src/config.rs`): a mixed section's pattern has no `..`, so a new field there must be classified; a section copied whole is live in every field. Keep secrets and per-host fields out of it. Tests: `cluster/tests/live_settings.rs`.
+- The swap replaces `ClusterManager.config`, but these are captured once and restart-only: gRPC listen address, Raft peer list, scheduler tick interval, `max_jobs_per_cycle`, JWT signing key, database pool.
+- `[topology]` is rebuilt from `cluster.config()` in every `PassView::read`, so `scontrol reconfigure` updates it live, unlike `interval_secs` / `max_jobs_per_cycle`.
 - `[topology] file` is parsed by `load_topology_file` at startup and before `reconfigure` swaps the config, so a bad file keeps the running topology. Only the controller loads it; agents read the same `spur.conf` and must never need the file.
-- A `[[nodes]]` change to spec cores or `restricted_cores_per_gpu` is rejected by `reconfigure` (`core_layout::restart_only_node_changes`) so leader and followers cannot recompute isolation unevenly before a failover.
+- A `[[nodes]]` change to spec cores or `restricted_cores_per_gpu` is rejected by `reconfigure` (`core_layout::restart_only_node_changes`) so leader and followers cannot recompute isolation unevenly before a failover. For the same reason a controller whose startup `[[nodes]]` differ from the saved ones in those fields keeps all of its own `[[nodes]]` (`with_saved_live_settings`).
 - `admission.node_names` semantics are in `docs/knowledge/deployment/operations.md`. `reconfigure()` waits for earlier Raft writes before proposing `NodeInventoryUpdate`. Tests: `cluster/tests/node_inventory.rs`.
 
 ## Scheduler
