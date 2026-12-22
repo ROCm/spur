@@ -244,6 +244,29 @@ async fn a_follower_reads_the_topology_file_only_after_the_entry_is_applied() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topology_reload_installs_the_settings_it_loaded_for() {
+    let (leader_dir, follower_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let topology_path = leader_dir.path().join("topology.yaml");
+    std::fs::write(&topology_path, "- topology: racks\n  flat: true\n").unwrap();
+    let (leader, path) = test_cluster_with_conf_file(&leader_dir, OLD).await;
+    std::fs::write(
+        &path,
+        format!("{NEW}\n[topology]\nfile = {topology_path:?}\n"),
+    )
+    .unwrap();
+    leader.reconfigure().unwrap();
+    let follower = follower(&follower_dir, OLD);
+    follower.apply_operation(&saved(&leader));
+
+    // Other settings were applied and these again while the file was being read.
+    follower.replace_config_for_test(config(OLD));
+    follower.refresh_local_files();
+
+    assert_eq!(default_topology_name(&follower), "racks");
+    assert_eq!(follower.config().scheduler.kill_wait_secs, 45);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_controller_keeps_its_loaded_topology_when_the_saved_file_is_missing() {
     let (leader_dir, follower_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let leader_topology = leader_dir.path().join("topology.yaml");

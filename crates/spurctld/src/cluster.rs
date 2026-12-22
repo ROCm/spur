@@ -8194,8 +8194,8 @@ impl ClusterManager {
         if !names_files(applied.config.topology.as_ref()) {
             return;
         }
-        let mut config = (*self.config()).clone();
-        config.topology = applied.config.topology;
+        // Built from these settings, not from whatever is running by now.
+        let mut config = applied.config;
         if let Err(error) = self.load_config_files_checked(&mut config) {
             error!(%error, "saved topology settings do not load on this controller; keeping its running topology until `scontrol reconfigure` runs again");
             return;
