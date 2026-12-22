@@ -222,6 +222,13 @@ fn read_forwarding_policy(is_leader: bool, is_forwarded: bool) -> bool {
     !is_leader && !is_forwarded
 }
 
+/// Whether a forwarded read's error is a routine miss on the leader (a purged
+/// record, or apply lag on a just-elected leader) rather than a forwarding
+/// failure. Both fall back to local state; only a failure is worth a warning.
+fn routine_read_miss(status: &Status) -> bool {
+    status.code() == Code::NotFound
+}
+
 /// `own` narrowed to the names `leader` also advertises: a follower must never
 /// claim a `Ping` capability the leader lacks.
 fn narrow_to_leader_capabilities(own: Vec<String>, leader: &[String]) -> Vec<String> {
@@ -1251,9 +1258,12 @@ impl ControllerService {
     }
 
     /// Best-effort forward of a read to the leader: `Some(payload)` forwards
-    /// (clone lazily via `forward.then(|| ...)`), `None` serves local state. Any
-    /// forward error is swallowed to local — safe only while read handlers return
-    /// Ok/NotFound; a handler with a real error (e.g. InvalidArgument) masks it.
+    /// (clone lazily via `forward.then(|| ...)`), `None` serves local state.
+    /// Every forward error returns `None` so the caller serves local state; a
+    /// leader `NotFound` does so quietly ([`routine_read_miss`]), since a
+    /// just-elected leader can miss a record this follower already applied.
+    /// Safe only while read handlers return Ok/NotFound; a handler with a real
+    /// error (e.g. InvalidArgument) masks it.
     ///
     /// `path` is the RPC method path, signed into the envelope so the leader's action
     /// check accepts it. It must be captured before `into_inner`, since it lives in the
@@ -1277,6 +1287,10 @@ impl ControllerService {
             .await
         {
             Ok(resp) => Some(resp),
+            Err(status) if routine_read_miss(&status) => {
+                debug!("leader has no match for forwarded {path}, serving locally: {status}");
+                None
+            }
             Err(e) => {
                 warn!("forwarding {path} to leader failed, serving locally: {e}");
                 None
@@ -8395,6 +8409,24 @@ mod tests {
         assert!(!read_forwarding_policy(false, true));
     }
 
+    #[test]
+    fn only_not_found_is_a_routine_miss_on_a_forwarded_read() {
+        assert!(routine_read_miss(&Status::not_found("job 7 not found")));
+        for code in [
+            Code::Unavailable,
+            Code::Unauthenticated,
+            Code::PermissionDenied,
+            Code::Unimplemented,
+            Code::Internal,
+            Code::DeadlineExceeded,
+        ] {
+            assert!(
+                !routine_read_miss(&Status::new(code, "")),
+                "{code:?} is a forwarding failure and must still warn"
+            );
+        }
+    }
+
     /// A non-leader that can't reach a leader must still answer reads
     /// from local applied state, not fail with "no leader elected yet".
     #[tokio::test]
@@ -11181,6 +11213,9 @@ mod tests {
         addr
     }
 
+    /// The one job id [`ProbeController`] answers `GetJob` for, with `NotFound`.
+    const PROBE_MISSING_JOB_ID: u32 = 404;
+
     /// A controller stub that answers `Ping` with a configurable capability
     /// list and refuses every other RPC; a stand-in for "the leader" when only
     /// its advertised capabilities matter to the test.
@@ -11207,8 +11242,12 @@ mod tests {
         }
         async fn get_job(
             &self,
-            _request: Request<GetJobRequest>,
+            request: Request<GetJobRequest>,
         ) -> Result<Response<JobInfo>, Status> {
+            let job_id = request.into_inner().job_id;
+            if job_id == PROBE_MISSING_JOB_ID {
+                return Err(Status::not_found(format!("job {job_id} not found")));
+            }
             Err(Status::unimplemented("not used in tests"))
         }
         async fn cancel_job(
@@ -11553,6 +11592,103 @@ mod tests {
 
         let caps = svc.leader_capabilities().await.unwrap();
         assert_eq!(caps, vec![spur_core::node::CAP_STEP_RESOURCES.to_string()]);
+    }
+
+    async fn forward_get_job(svc: &ControllerService, job_id: u32) -> Option<Response<JobInfo>> {
+        svc.forward_read(
+            tonic::metadata::MetadataMap::new(),
+            Some(GetJobRequest { job_id }),
+            None,
+            Some("/slurm.SlurmController/GetJob".to_string()),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leader_miss_on_a_forwarded_read_falls_back_to_local() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub_addr = spawn_probe_controller_server(Vec::new()).await;
+        let svc = service_with_leader_addr(&dir, stub_addr).await;
+
+        assert!(
+            forward_get_job(&svc, PROBE_MISSING_JOB_ID).await.is_none(),
+            "a just-elected leader can miss a job this controller already applied"
+        );
+    }
+
+    /// A `GetJob` request as the gRPC layer hands it over, with its RPC path recorded,
+    /// so a follower actually forwards it.
+    fn get_job_request(job_id: u32) -> Request<GetJobRequest> {
+        let mut request = Request::new(GetJobRequest { job_id });
+        request
+            .extensions_mut()
+            .insert(spur_core::native_peer::RpcPath(
+                "/slurm.SlurmController/GetJob".into(),
+            ));
+        request
+    }
+
+    /// A just-elected leader still applying its log answers NotFound for a job
+    /// the follower already applied; the follower must serve its own copy, or
+    /// `sbatch --wait` exits while the job is still running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_job_survives_a_lagging_leader_that_misses_the_job() {
+        use crate::raft::StateMachineApply;
+        use spur_core::job::JobSpec;
+        use spur_core::wal::WalOperation;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub_addr = spawn_probe_controller_server(Vec::new()).await;
+        let svc = follower_service_with_leader_addr(&dir, stub_addr).await;
+        <crate::cluster::ClusterManager as StateMachineApply>::apply_operation(
+            svc.cluster.as_ref(),
+            &WalOperation::JobSubmit {
+                job_id: PROBE_MISSING_JOB_ID,
+                spec: Box::new(JobSpec {
+                    name: "job-a".into(),
+                    user: "alice".into(),
+                    num_nodes: 1,
+                    num_tasks: 1,
+                    cpus_per_task: 1,
+                    work_dir: "/tmp".into(),
+                    ..Default::default()
+                }),
+            },
+        );
+
+        let job = svc
+            .get_job(get_job_request(PROBE_MISSING_JOB_ID))
+            .await
+            .expect("the follower's applied copy must answer a lagging leader's miss")
+            .into_inner();
+        assert_eq!(job.job_id, PROBE_MISSING_JOB_ID);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_job_is_not_found_when_leader_and_follower_both_miss() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub_addr = spawn_probe_controller_server(Vec::new()).await;
+        let svc = follower_service_with_leader_addr(&dir, stub_addr).await;
+
+        let status = svc
+            .get_job(get_job_request(PROBE_MISSING_JOB_ID))
+            .await
+            .expect_err("no controller has the job");
+        assert_eq!(status.code(), Code::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forwarded_read_the_leader_refuses_falls_back_to_local() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub_addr = spawn_probe_controller_server(Vec::new()).await;
+        let svc = service_with_leader_addr(&dir, stub_addr).await;
+
+        assert!(
+            forward_get_job(&svc, PROBE_MISSING_JOB_ID + 1)
+                .await
+                .is_none(),
+            "an Unimplemented leader (older version) must leave the read to local state"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

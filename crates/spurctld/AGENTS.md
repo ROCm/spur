@@ -30,6 +30,7 @@ Accounting migrations, bring-up, and outage semantics are in `docs/knowledge/acc
   of freshness and requires `unrestricted_visibility` plus `next_job_id`.
 
 - Read RPCs are forwarded too, unless the request is already forwarded (prevents bounce loops).
+- Every forward error on an ordinary read falls back to local applied state, never to the client. A leader `NotFound` (`routine_read_miss`) does so at `debug`: a just-elected leader still applying its log can miss a record this follower already applied, so it is not an authoritative answer.
 - `Ping` is answered locally, but its `capabilities` are the leader's list intersected with this controller's, failing closed to none if no leader answers. This stops a client passing a capability check on a follower during a leader-last upgrade while the leader drops fields it does not know.
 - `GetJobHistory` is answered by whichever controller the client reaches and never forwarded, so its window rule is reported on the response (`selected_by_overlap`), not as a `Ping` capability: the narrowed list would withhold it from an upgraded follower, and from every controller while no leader answers.
 - The capability probe is bounded by `LEADER_CAPABILITY_PROBE_TIMEOUT_SECS` including channel acquisition: `get_leader_channel()` holds the `cached_channel` mutex across `Endpoint::connect()`, so an unbounded dial would jam every forwarded RPC. The leader `Endpoint` `connect_timeout` reuses that constant and must not exceed it.
