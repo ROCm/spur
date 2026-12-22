@@ -2755,6 +2755,20 @@ pub fn same_live_settings(a: &str, b: &str) -> bool {
     matches!((live(a), live(b)), (Some(a), Some(b)) if a.values == b.values && a.sections == b.sections)
 }
 
+/// Whether a controller's own live settings agree with the saved ones on every key the
+/// saved settings carry. A key they lack is this controller's own to set.
+pub fn agrees_with_saved_settings(own: &str, saved: &str) -> bool {
+    let agrees = || {
+        let blank: SlurmConfig = toml::from_str("cluster_name = ''").ok()?;
+        let saved = SavedLiveSettings::parse(saved)
+            .ok()?
+            .limited_to(&blank.live().ok()?);
+        let own = SavedLiveSettings::parse(own).ok()?.limited_to(&saved);
+        Some(own.values == saved.values && own.sections == saved.sections)
+    };
+    agrees().unwrap_or(false)
+}
+
 /// A controller's config with saved live settings applied.
 pub struct WithSavedSettings {
     pub config: SlurmConfig,
@@ -3126,8 +3140,9 @@ impl SlurmConfig {
 
     // No `..` in the pattern: a new section does not compile until it is classified.
     fn live(&self) -> serde_json::Result<SavedLiveSettings> {
+        // The cluster name is bound into the signing keys at startup, so it stays local.
         let Self {
-            cluster_name,
+            cluster_name: _,
             controller,
             accounting,
             scheduler,
@@ -3159,7 +3174,6 @@ impl SlurmConfig {
             salloc: _,
         } = self;
         let mut values = LiveFields::new();
-        values.insert("cluster_name".into(), serde_json::to_value(cluster_name)?);
         values.insert("licenses".into(), serde_json::to_value(licenses)?);
         values.insert("partitions".into(), serde_json::to_value(partitions)?);
         values.insert("nodes".into(), serde_json::to_value(nodes)?);
@@ -3616,6 +3630,24 @@ impl SlurmConfig {
                 })
             }
         }
+        // Saved live settings are JSON, which has no way to write these.
+        for (field, value) in [
+            (
+                "scheduler.idle_fill_max_borrow_factor",
+                self.scheduler.idle_fill_max_borrow_factor,
+            ),
+            (
+                "scheduler.idle_fill_max_cluster_fraction",
+                self.scheduler.idle_fill_max_cluster_fraction,
+            ),
+        ] {
+            if !value.is_finite() {
+                return Err(ConfigError::InvalidValue {
+                    field: field.into(),
+                    value: format!("{value} (must be a finite number)"),
+                });
+            }
+        }
         // "none" and a mode that promises enforcement are contradictory; fail rather than pick one.
         if self.auth.plugin == "none" && self.auth.mode == AuthMode::Required {
             return Err(ConfigError::InvalidValue {
@@ -3627,14 +3659,10 @@ impl SlurmConfig {
         // Without a key, JWT `required` would fall back to a well-known signing constant —
         // forgeable, so strictly worse than the default. Refuse to start instead.
         // Native `plugin = "spur"` verifies HMAC JWKS, not `jwt_key`.
-        let resolved_jwt_key = match key_file {
-            true => self.auth.resolved_jwt_key()?,
-            false => self.auth.jwt_key.clone(),
-        };
         if key_file
+            && self.auth.resolved_jwt_key()?.unwrap_or_default().is_empty()
             && self.auth.mode == AuthMode::Required
             && self.auth.plugin != "spur"
-            && resolved_jwt_key.as_deref().unwrap_or("").is_empty()
         {
             return Err(ConfigError::InvalidValue {
                 field: "auth.jwt_key".into(),
@@ -7586,18 +7614,79 @@ features = ["featA"]
         }
     }
 
+    /// The fixture stays as it was first saved: a release that adds live keys must still
+    /// apply it, leaving those keys at this controller's own values.
     #[test]
     fn saved_settings_from_an_earlier_release_still_apply() {
         const FROZEN: &str = include_str!("../testdata/live_settings_frozen.json");
-        let today = SlurmConfig::load_from_str(NEW)
+        let config = merged(OLD, FROZEN);
+        assert_eq!(config.scheduler.enforce_part_limits, EnforcePartLimits::All);
+        assert_eq!(config.scheduler.kill_wait_secs, 45);
+        assert_eq!(config.controller.max_batch_requeue, 9);
+        assert!(config.metrics.high_cardinality);
+        assert_eq!(config.licenses["matlab"], 4);
+        assert_eq!(config.nodes[0].cpus, 1);
+        assert_eq!(config.partitions[0].name, "batch");
+        assert_eq!(config.controller.listen_addr, "10.0.0.1:6817");
+        assert_eq!(config.cluster_name, "prod");
+    }
+
+    #[test]
+    fn an_unset_value_is_saved_and_clears_the_other_controllers_value() {
+        let own = format!(
+            "{}\nlicenses = {{ ansys = 2 }}\n{}\n[hooks]\njob_submit_lua = \"/etc/spur/own.lua\"\n\
+             [topology]\nplugin = \"tree\"\n",
+            "cluster_name = \"prod\"",
+            OLD.replace("cluster_name = \"prod\"", "")
+        );
+        let unset = "cluster_name = \"prod\"\n[auth]\nplugin = \"jwt\"\njwt_key = \"k\"\n";
+        let settings = SlurmConfig::load_from_str(unset)
             .unwrap()
             .live_settings()
             .unwrap();
+        let base = SlurmConfig::load_from_str(&own).unwrap();
+        assert!(base.topology.is_some() && base.hooks.job_submit_lua.is_some());
+
+        let config = base.with_saved_live_settings(&settings).unwrap().config;
+        assert_eq!(config.hooks.job_submit_lua, None);
+        assert!(config.topology.is_none());
+        assert!(config.licenses.is_empty());
+        assert!(config.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_controller_agrees_with_saved_settings_on_the_keys_they_carry() {
+        let settings = |toml: &str| {
+            SlurmConfig::load_from_str(toml)
+                .unwrap()
+                .live_settings()
+                .unwrap()
+        };
+        let (old, new) = (settings(OLD), settings(NEW));
+        assert!(agrees_with_saved_settings(&new, &new));
+        assert!(!agrees_with_saved_settings(&old, &new));
+        // Saved by a release that did not yet treat `kill_wait_secs` as live.
+        let earlier = new.replace(r#""kill_wait_secs":45,"#, "");
+        assert_ne!(earlier, new);
+        assert!(agrees_with_saved_settings(&new, &earlier));
         assert!(
-            same_live_settings(FROZEN, &today),
-            "the frozen settings no longer apply the values they were saved with"
+            !same_live_settings(&new, &earlier),
+            "reconfigure still saves it"
         );
-        assert_eq!(merged(OLD, FROZEN).controller.listen_addr, "10.0.0.1:6817");
+    }
+
+    #[test]
+    fn a_number_json_cannot_write_is_refused_when_the_file_loads() {
+        let config = format!("{OLD}\n[scheduler]\nidle_fill_max_borrow_factor = inf\n").replacen(
+            "[scheduler]\ninterval_secs = 3\n",
+            "",
+            1,
+        );
+        let error = SlurmConfig::load_from_str(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("idle_fill_max_borrow_factor"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -7664,9 +7753,8 @@ features = ["featA"]
     fn unusable_saved_settings_are_an_error_not_a_panic() {
         let base = SlurmConfig::load_from_str(OLD).unwrap();
         assert!(base.with_saved_live_settings("not json").is_err());
-        assert!(base
-            .with_saved_live_settings(r#"{"version":1,"values":{"cluster_name":""}}"#)
-            .is_err());
+        let invalid = r#"{"version":1,"sections":{"controller":{"max_batch_requeue":0}}}"#;
+        assert!(base.with_saved_live_settings(invalid).is_err());
         assert!(base
             .with_saved_live_settings(r#"{"version":2,"values":{}}"#)
             .is_err());

@@ -2451,7 +2451,8 @@ async fn reconfigure(controller: &str) -> Result<()> {
     client.reconfigure(()).await.context("reconfigure failed")?;
 
     println!(
-        "Reconfiguration complete. Live settings are replicated to every controller. \
+        "Reconfiguration complete. Live settings are saved for every controller; one that \
+         cannot apply them says why in its log. \
          Not every setting is reloadable — see the Reload column in \
          docs/admin-guide/configuration.rst for what needs a controller or spurd restart."
     );

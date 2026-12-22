@@ -528,8 +528,10 @@ For later membership changes:
 There is no automatic controller filesystem watch. Agents reread the file
 through the existing inventory refresh/debounce loop and directly before
 admission and new steps. The controller retains a parsed immutable snapshot
-until reconfigure/restart. A malformed or missing candidate causes reconfigure
-to fail while preserving the previous configuration. A missing, malformed, or
+until reconfigure/restart. A malformed or missing candidate on the leader causes
+reconfigure to fail while preserving the previous configuration; on another
+controller it is logged, that controller keeps its previous snapshot, and
+reconfigure still succeeds. A missing, malformed, or
 different agent file fences that agent's declared block; another valid block
 can still schedule. Native agents ignore file revisions, so file changes do
 not change their inventory generation or invalidate their native bindings.

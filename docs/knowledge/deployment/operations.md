@@ -56,7 +56,8 @@ they share the WAL schema.
   verbatim, including a webhook URL or command that embeds a credential. `spurd` reads `[cgroup]` only at
   startup. The entry is new, so run `reconfigure` only after every controller
   is upgraded; before the first save the leader probes its peers for the
-  `live-settings` capability and refuses if a majority could not read it.
+  `live-settings` capability and refuses unless it and the peers that confirm
+  it make a majority (a peer that does not answer is not confirmed).
 - `admission.node_names` is saved through Raft only by `scontrol reconfigure`,
   and only when the list differs from the saved one; a removed field equals a
   cleared list. A restart never saves it or deletes nodes. Its Raft entry

@@ -7881,60 +7881,7 @@ impl ClusterManager {
             anyhow::bail!("reconfigure requires a config file path, but none is configured");
         };
         let mut new_config = spur_core::config::SlurmConfig::load_from_file(path)?;
-        load_topology_file(&mut new_config)?;
-        if let Some(external) = new_config
-            .topology
-            .as_mut()
-            .and_then(|t| t.external.as_mut())
-        {
-            external.load_block_file().map_err(anyhow::Error::msg)?;
-            if let Some(file) = &external.loaded_block_file {
-                let view = file.view(
-                    &new_config.cluster_name,
-                    &self.get_nodes(),
-                    Utc::now(),
-                    self.startup_config
-                        .controller
-                        .heartbeat_timeout_secs
-                        .unwrap_or(90),
-                    false,
-                );
-                for notice in &view.notices {
-                    if notice.warning {
-                        warn!(block_name = %notice.block_name, "{}", notice.message);
-                    } else {
-                        info!(block_name = %notice.block_name, "{}", notice.message);
-                    }
-                }
-                for block in view.blocks.iter().filter(|b| b.file_revision.is_some()) {
-                    let (membership, health): (Vec<&String>, Vec<&String>) = block
-                        .issues
-                        .iter()
-                        .partition(|i| spur_core::block_file::is_membership_error(i));
-                    let join = |issues: Vec<&String>| {
-                        issues
-                            .into_iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    };
-                    if !membership.is_empty() {
-                        anyhow::bail!(
-                            "invalid block file membership for {}: {}",
-                            block.key.fabric_domain,
-                            join(membership)
-                        );
-                    }
-                    if !health.is_empty() {
-                        warn!(
-                            block = %block.key.fabric_domain,
-                            "block is unavailable until its nodes recover: {}",
-                            join(health)
-                        );
-                    }
-                }
-            }
-        }
+        self.load_config_files_checked(&mut new_config)?;
         new_config.auth.check_private_data()?;
         new_config.check_topology()?;
         if let Some(warning) = new_config.auth.private_data_warning() {
@@ -8087,17 +8034,14 @@ impl ClusterManager {
 
         // Saved last, after the partition writes were accepted, so a failure
         // before this point leaves the previous settings in place everywhere.
-        let unchanged = self
-            .live_settings
-            .read()
+        let committed = self.live_settings.read().clone();
+        let unchanged = committed
             .as_deref()
             .is_some_and(|saved| spur_core::config::same_live_settings(saved, &settings));
         // A file the settings only name may have changed, and each controller reads its own copy.
         let names_files = names_files(new_config.topology.as_ref());
-        let committed = self.live_settings.read().clone();
-        if let (true, false, Some(committed)) = (unchanged, names_files, committed) {
-            // Nothing to save; the committed settings are applied again as they stand.
-            self.apply_saved_settings(&committed);
+        if unchanged && !names_files {
+            // Nothing to save, and the committed settings are already in force here.
             self.reconcile_partitions(&mut self.nodes.write());
         } else {
             // This controller has the files loaded already; its own apply takes them from here.
@@ -8105,12 +8049,14 @@ impl ClusterManager {
                 Some((settings.clone(), new_config.topology.take()));
             let saved = self.propose(WalOperation::LiveSettingsUpdate { settings });
             self.reconfigure_topology.lock().take();
-            saved.map_err(|e| {
-                anyhow::anyhow!(
-                    "reconfigure: partitions were applied, but the live settings were not saved: {e}. \
-                     If controllers are being upgraded, finish that first: the entry cannot commit \
-                     until a majority can read it"
-                )
+            saved.map_err(|e| match e.is::<OutcomeUnknown>() {
+                true => anyhow::anyhow!(
+                    "reconfigure: partitions were applied; saving the live settings timed out \
+                     and may still complete. Run reconfigure again to check: {e}"
+                ),
+                false => anyhow::anyhow!(
+                    "reconfigure: partitions were applied, but the live settings were not saved: {e}"
+                ),
             })?;
         }
         self.warn_partition_cap_overcommits();
@@ -8161,6 +8107,64 @@ impl ClusterManager {
         info!("applied the live settings saved by `scontrol reconfigure`");
     }
 
+    /// Loads the files `[topology]` names and refuses a block file whose membership is wrong.
+    fn load_config_files_checked(&self, config: &mut SlurmConfig) -> anyhow::Result<()> {
+        load_config_files(config)?;
+        let Some(file) = config
+            .topology
+            .as_ref()
+            .and_then(|topology| topology.external.as_ref())
+            .and_then(|external| external.loaded_block_file.as_ref())
+        else {
+            return Ok(());
+        };
+        let view = file.view(
+            &config.cluster_name,
+            &self.get_nodes(),
+            Utc::now(),
+            self.startup_config
+                .controller
+                .heartbeat_timeout_secs
+                .unwrap_or(90),
+            false,
+        );
+        for notice in &view.notices {
+            if notice.warning {
+                warn!(block_name = %notice.block_name, "{}", notice.message);
+            } else {
+                info!(block_name = %notice.block_name, "{}", notice.message);
+            }
+        }
+        for block in view.blocks.iter().filter(|b| b.file_revision.is_some()) {
+            let (membership, health): (Vec<&String>, Vec<&String>) = block
+                .issues
+                .iter()
+                .partition(|i| spur_core::block_file::is_membership_error(i));
+            let join = |issues: Vec<&String>| {
+                issues
+                    .into_iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            if !membership.is_empty() {
+                anyhow::bail!(
+                    "invalid block file membership for {}: {}",
+                    block.key.fabric_domain,
+                    join(membership)
+                );
+            }
+            if !health.is_empty() {
+                warn!(
+                    block = %block.key.fabric_domain,
+                    "block is unavailable until its nodes recover: {}",
+                    join(health)
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `reconfigure` has saved live settings through Raft yet.
     pub fn has_saved_live_settings(&self) -> bool {
         self.live_settings.read().is_some()
@@ -8192,8 +8196,8 @@ impl ClusterManager {
         }
         let mut config = (*self.config()).clone();
         config.topology = applied.config.topology;
-        if let Err(error) = load_config_files(&mut config) {
-            error!(%error, "saved topology settings do not load on this controller; keeping its running topology");
+        if let Err(error) = self.load_config_files_checked(&mut config) {
+            error!(%error, "saved topology settings do not load on this controller; keeping its running topology until `scontrol reconfigure` runs again");
             return;
         }
         // Held across the swap, so settings applied meanwhile are not overwritten.
@@ -8237,7 +8241,9 @@ impl ClusterManager {
         let own = SlurmConfig::load_from_file(self.config_path.as_ref()?)
             .and_then(|config| config.live_settings())
             .ok()?;
-        Some(spur_core::config::same_live_settings(&own, settings))
+        Some(spur_core::config::agrees_with_saved_settings(
+            &own, settings,
+        ))
     }
 
     /// Once this controller has caught up with its own log, warns if the `spur.conf` it
@@ -8252,7 +8258,7 @@ impl ClusterManager {
         let matches = self
             .startup_config
             .live_settings()
-            .is_ok_and(|own| spur_core::config::same_live_settings(&own, &saved));
+            .is_ok_and(|own| spur_core::config::agrees_with_saved_settings(&own, &saved));
         if !matches {
             warn!("{CONF_OVERRIDDEN}");
         }
@@ -10435,7 +10441,7 @@ impl ClusterManager {
         if let WalOperation::JobFailIfRunning { job_id, detail, at } = op {
             return self.apply_fail_if_running(*job_id, detail, *at);
         }
-        // Reads files, so it runs before the job and node locks are taken.
+        // Swaps the config and re-derives every node from it, so it takes the node lock itself.
         if let WalOperation::LiveSettingsUpdate { settings } = op {
             self.install_live_settings(settings);
             self.reconcile_partitions(&mut self.nodes.write());
@@ -12329,7 +12335,7 @@ const STARTUP_CATCH_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 const CONF_OVERRIDDEN: &str =
     "live settings in this controller's spur.conf differ from those saved by the last \
-     `scontrol reconfigure`; the saved settings apply until `scontrol reconfigure` runs again";
+     `scontrol reconfigure`; the saved settings apply. Keep spur.conf identical on every controller";
 
 /// A run in a state only a `JobCopyExited` reaches. A controller that predates that
 /// entry ignores the fields recording it, so it would misapply the run.
@@ -12582,6 +12588,7 @@ impl StateMachineApply for ClusterManager {
             Some(settings) => self.install_live_settings(settings),
             // The snapshot is the whole state: settings it does not carry are not in force.
             None if self.live_settings.write().take().is_some() => {
+                self.pending_local_refresh.lock().take();
                 self.install_config((*self.startup_config).clone());
             }
             None => {}

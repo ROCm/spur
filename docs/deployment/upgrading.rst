@@ -18,14 +18,20 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
 
 ``scontrol reconfigure`` now saves the live settings of ``spur.conf`` in the Raft
 log, and every controller applies them, so a leader change no longer reverts
-them. Two things change for operators:
+them. What changes for operators:
 
 - Finish upgrading every controller before the first ``reconfigure``. An older
   controller cannot read the new log entry and stops applying the log until it
   is upgraded. With a majority of older controllers the entry could not commit
   and every later write would wait behind it, so an upgraded leader refuses the
-  first ``reconfigure`` while that is the case; run it again once the upgrade is
+  first ``reconfigure`` unless it and the controllers that confirm they can read
+  the entry make a majority. The error starts with ``reconfigure refused: too few
+  controllers can read saved live settings``; run it again once the upgrade is
   done.
+- If ``reconfigure`` reports ``partitions were applied``, the partition changes
+  are in force but the live settings were not saved, or the save timed out and
+  may still complete. Run it again.
+- ``cluster_name`` is a Restart field: ``reconfigure`` no longer changes it.
 - Once a ``reconfigure`` has run, a restarted controller applies the saved
   settings rather than a newer edit of its file. Editing a Live field and
   restarting is no longer enough; run ``scontrol reconfigure``. This includes
@@ -1327,9 +1333,9 @@ margin, ``[cgroup] cleanup_timeout_secs`` and the epilog bound). A node reports
 only after the job is killed and its cgroup cleanup finishes, so a shorter
 ``complete_wait_secs`` force-finishes the job while healthy nodes are still
 working, and every node that has not reported is drained. The controller logs a
-warning on startup and on reconfigure. The warning uses the controller's own
-``[cgroup] cleanup_timeout_secs``, so set it there to the largest value any
-node uses. ``kill_wait_secs`` and ``timeout_kill_wait_secs`` both accept
+warning on startup and on reconfigure. The warning uses the
+``[cgroup] cleanup_timeout_secs`` in the controllers' ``spur.conf``, so set it
+there to the largest value any node uses. ``kill_wait_secs`` and ``timeout_kill_wait_secs`` both accept
 ``0``-``65533``, and a value below 5 acts as 5. See
 :doc:`/admin-guide/configuration` for the fields, including a
 known issue with requeue: a requeued job frees its nodes while the old run is

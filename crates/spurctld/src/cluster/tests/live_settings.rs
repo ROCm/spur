@@ -234,6 +234,41 @@ async fn a_follower_reads_the_topology_file_only_after_the_entry_is_applied() {
 
     follower.refresh_local_files();
     assert_eq!(default_topology_name(&follower), "racks");
+
+    // Same settings, new file content: the entry is saved again so everyone rereads it.
+    std::fs::write(&topology_path, "- topology: rows\n  flat: true\n").unwrap();
+    leader.reconfigure().unwrap();
+    follower.apply_operation(&saved(&leader));
+    follower.refresh_local_files();
+    assert_eq!(default_topology_name(&follower), "rows");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_keeps_its_loaded_topology_when_the_saved_file_is_missing() {
+    let (leader_dir, follower_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let leader_topology = leader_dir.path().join("topology.yaml");
+    std::fs::write(&leader_topology, "- topology: racks\n  flat: true\n").unwrap();
+    let (leader, path) = test_cluster_with_conf_file(&leader_dir, OLD).await;
+    std::fs::write(
+        &path,
+        format!("{NEW}\n[topology]\nfile = {leader_topology:?}\n"),
+    )
+    .unwrap();
+    leader.reconfigure().unwrap();
+    let entry = saved(&leader);
+    std::fs::remove_file(&leader_topology).unwrap();
+
+    let own_topology = follower_dir.path().join("own.yaml");
+    std::fs::write(&own_topology, "- topology: own\n  flat: true\n").unwrap();
+    let own = format!("{OLD}\n[topology]\nfile = {own_topology:?}\n");
+    let follower = follower(&follower_dir, &own);
+    assert_eq!(default_topology_name(&follower), "own");
+
+    follower.apply_operation(&entry);
+    assert_eq!(default_topology_name(&follower), "own");
+    follower.refresh_local_files();
+    assert_eq!(default_topology_name(&follower), "own");
+    assert_eq!(follower.config().scheduler.kill_wait_secs, 45);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

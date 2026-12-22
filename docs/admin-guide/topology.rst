@@ -125,8 +125,10 @@ not registered are listed but do not fail validation, since nodes may register
 later. The revision is a digest of the parsed content; comments and whitespace
 do not change it.
 
-``scontrol reconfigure`` parses the file before applying anything. An invalid
-file fails the reconfigure and the running topology stays in place. The
+``scontrol reconfigure`` parses the leader's copy before applying anything. An
+invalid file there fails the reconfigure and the running topology stays in place.
+An invalid copy on another controller is logged, and that controller keeps its
+running topology. The
 controller logs the loaded revision and any warnings.
 
 Placement in a tree topology
@@ -230,7 +232,8 @@ does not define a partition's topology, such as a follower whose copy of the
 file was missing or stale when ``reconfigure`` ran, does not place that
 partition's jobs with another topology. They wait, with a pending reason naming
 the partition and the topology, and the leader logs a warning. Deploy the same
-file to every controller before running ``reconfigure``.
+file to every controller before running ``reconfigure``; if one was missed,
+install it there and run ``reconfigure`` again.
 
 Legacy topology configuration
 -----------------------------

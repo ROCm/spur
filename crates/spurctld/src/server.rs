@@ -229,15 +229,15 @@ fn routine_read_miss(status: &Status) -> bool {
     status.code() == Code::NotFound
 }
 
-/// `own` narrowed to the names `leader` also advertises: a follower must never
-/// claim a `Ping` capability the leader lacks.
-/// Whether a first save of live settings could not commit: too few of `controllers`
-/// (this one included) can read the entry once the `older` ones are set aside.
-fn first_save_would_stall(controllers: usize, older: usize) -> bool {
+/// Whether a first save of live settings can commit: this controller plus the peers
+/// that confirmed they read the entry make a majority of `controllers`.
+fn first_save_can_commit(controllers: usize, confirmed_peers: usize) -> bool {
     let controllers = controllers.max(1);
-    controllers.saturating_sub(older) < controllers / 2 + 1
+    1 + confirmed_peers > controllers / 2
 }
 
+/// `own` narrowed to the names `leader` also advertises: a follower must never
+/// claim a `Ping` capability the leader lacks.
 fn narrow_to_leader_capabilities(own: Vec<String>, leader: &[String]) -> Vec<String> {
     own.into_iter().filter(|c| leader.contains(c)).collect()
 }
@@ -277,6 +277,14 @@ enum StepdRecoveryCohortState {
     Fencing(std::time::Instant),
 }
 
+/// What the other controllers answered when asked whether they read saved live settings.
+#[derive(Default)]
+struct LiveSettingsPeers {
+    confirmed: usize,
+    older: Vec<String>,
+    unreachable: Vec<String>,
+}
+
 /// The leader's node id and an open channel to it.
 type CachedLeader = Option<(u64, tonic::transport::Channel)>;
 
@@ -311,12 +319,12 @@ impl LeaderProxy {
         Ok((leader_id, Self::endpoint(addr)?))
     }
 
-    /// Every controller but this one, as an unconnected endpoint.
-    fn other_controllers(&self) -> Vec<(u64, tonic::transport::Endpoint)> {
+    /// Every controller but this one: its address and an unconnected endpoint to it.
+    fn other_controllers(&self) -> Vec<(String, tonic::transport::Endpoint)> {
         self.client_addrs
             .iter()
             .filter(|(id, _)| **id != self.raft.node_id)
-            .filter_map(|(id, addr)| Some((*id, Self::endpoint(addr).ok()?)))
+            .filter_map(|(_, addr)| Some((addr.clone(), Self::endpoint(addr).ok()?)))
             .collect()
     }
 
@@ -954,13 +962,13 @@ impl ControllerService {
         ]
     }
 
-    /// The other controllers that answered a bounded `Ping` and cannot read saved live
-    /// settings. One that does not answer is not counted: it may just be down.
-    async fn controllers_without_live_settings(&self) -> Vec<u64> {
+    /// Asks every other controller, with a bounded `Ping`, whether it reads saved live
+    /// settings. One that does not answer is unconfirmed: it may be down or older.
+    async fn peers_reading_live_settings(&self) -> LiveSettingsPeers {
         let timeout =
             std::time::Duration::from_secs(spur_core::config::LEADER_CAPABILITY_PROBE_TIMEOUT_SECS);
         let mut probes = tokio::task::JoinSet::new();
-        for (id, endpoint) in self.leader_proxy.other_controllers() {
+        for (addr, endpoint) in self.leader_proxy.other_controllers() {
             probes.spawn(async move {
                 let ping = async {
                     let channel = endpoint.connect().await.ok()?;
@@ -969,16 +977,27 @@ impl ControllerService {
                     let response = spur_proto::controller_client(channel).ping(request).await;
                     Some(response.ok()?.into_inner().capabilities)
                 };
-                let capabilities = tokio::time::timeout(timeout, ping).await.ok()??;
-                let reads_it = capabilities
-                    .iter()
-                    .any(|capability| capability == spur_core::node::CAP_LIVE_SETTINGS);
-                (!reads_it).then_some(id)
+                let capabilities = tokio::time::timeout(timeout, ping).await.ok().flatten();
+                (addr, capabilities)
             });
         }
-        let mut older: Vec<u64> = probes.join_all().await.into_iter().flatten().collect();
-        older.sort_unstable();
-        older
+        let mut peers = LiveSettingsPeers::default();
+        for (addr, capabilities) in probes.join_all().await {
+            match capabilities {
+                Some(capabilities)
+                    if capabilities
+                        .iter()
+                        .any(|capability| capability == spur_core::node::CAP_LIVE_SETTINGS) =>
+                {
+                    peers.confirmed += 1
+                }
+                Some(_) => peers.older.push(addr),
+                None => peers.unreachable.push(addr),
+            }
+        }
+        peers.older.sort();
+        peers.unreachable.sort();
+        peers
     }
 
     /// Refuses the first save of live settings while it could not commit, instead of
@@ -987,14 +1006,16 @@ impl ControllerService {
         if self.cluster.has_saved_live_settings() {
             return Ok(());
         }
-        let older = self.controllers_without_live_settings().await;
-        if !first_save_would_stall(self.leader_proxy.client_addrs.len(), older.len()) {
+        let peers = self.peers_reading_live_settings().await;
+        if first_save_can_commit(self.leader_proxy.client_addrs.len(), peers.confirmed) {
             return Ok(());
         }
         Err(Status::failed_precondition(format!(
-            "reconfigure refused: controllers {older:?} run a release that cannot read saved live \
-             settings, so the change could not commit and every later write would wait behind it. \
-             Finish upgrading the controllers, then run reconfigure again"
+            "reconfigure refused: too few controllers can read saved live settings (on an older \
+             release: {:?}; not answering: {:?}), so the change could not commit and every later \
+             write would wait behind it. Finish upgrading the controllers, then run reconfigure \
+             again",
+            peers.older, peers.unreachable
         )))
     }
 
@@ -11775,14 +11796,18 @@ mod tests {
     }
 
     #[test]
-    fn a_first_save_stalls_only_when_a_majority_cannot_read_it() {
-        assert!(!first_save_would_stall(1, 0), "single controller");
-        assert!(!first_save_would_stall(0, 0), "no peers configured");
-        assert!(!first_save_would_stall(3, 0));
-        assert!(!first_save_would_stall(3, 1), "the old one stalls alone");
-        assert!(first_save_would_stall(3, 2));
-        assert!(!first_save_would_stall(5, 2));
-        assert!(first_save_would_stall(5, 3));
+    fn a_first_save_commits_only_with_a_confirmed_majority() {
+        assert!(first_save_can_commit(1, 0), "single controller");
+        assert!(first_save_can_commit(0, 0), "no peers configured");
+        assert!(first_save_can_commit(3, 2));
+        assert!(
+            first_save_can_commit(3, 1),
+            "one older or down peer waits alone"
+        );
+        assert!(!first_save_can_commit(3, 0));
+        assert!(first_save_can_commit(5, 2));
+        assert!(!first_save_can_commit(5, 1));
+        assert!(!first_save_can_commit(4, 1), "half is not a majority");
     }
 
     /// A service that leads a three-controller cluster whose two peers answer at `peers`.
@@ -11800,42 +11825,51 @@ mod tests {
         svc
     }
 
-    fn live_settings_capability() -> Vec<String> {
-        vec![spur_core::node::CAP_LIVE_SETTINGS.to_string()]
+    async fn older_peer() -> std::net::SocketAddr {
+        spawn_probe_controller_server(Vec::new()).await
+    }
+
+    async fn upgraded_peer() -> std::net::SocketAddr {
+        spawn_probe_controller_server(vec![spur_core::node::CAP_LIVE_SETTINGS.to_string()]).await
+    }
+
+    fn unreachable_peer() -> std::net::SocketAddr {
+        "127.0.0.1:1".parse().unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_first_save_is_refused_while_a_majority_of_controllers_is_older() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let older = [
-            spawn_probe_controller_server(Vec::new()).await,
-            spawn_probe_controller_server(Vec::new()).await,
-        ];
-        let svc = service_with_peers(&dir, older).await;
+    async fn the_first_save_is_refused_without_a_confirmed_majority() {
+        for peers in [
+            [older_peer().await, older_peer().await],
+            [older_peer().await, unreachable_peer()],
+            [unreachable_peer(), unreachable_peer()],
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let svc = service_with_peers(&dir, peers).await;
+            let refused = svc.check_first_live_settings_save().await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+            assert!(refused.message().contains("Finish upgrading"), "{refused}");
+        }
+    }
 
-        let refused = svc.check_first_live_settings_save().await.unwrap_err();
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_save_goes_ahead_once_one_peer_confirms() {
+        for other in [older_peer().await, unreachable_peer()] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let svc = service_with_peers(&dir, [other, upgraded_peer().await]).await;
+            svc.check_first_live_settings_save().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reconfigure_rpc_refuses_a_first_save_that_could_not_commit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service_with_peers(&dir, [older_peer().await, older_peer().await]).await;
+
+        let refused = svc.reconfigure(Request::new(())).await.unwrap_err();
+
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-        assert!(refused.message().contains("Finish upgrading"), "{refused}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_first_save_goes_ahead_with_one_older_or_one_unreachable_controller() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let one_older = [
-            spawn_probe_controller_server(Vec::new()).await,
-            spawn_probe_controller_server(live_settings_capability()).await,
-        ];
-        let svc = service_with_peers(&dir, one_older).await;
-        svc.check_first_live_settings_save().await.unwrap();
-
-        let other = tempfile::TempDir::new().unwrap();
-        let unreachable: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let one_down = [
-            unreachable,
-            spawn_probe_controller_server(live_settings_capability()).await,
-        ];
-        let svc = service_with_peers(&other, one_down).await;
-        svc.check_first_live_settings_save().await.unwrap();
+        assert!(!svc.cluster.has_saved_live_settings());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
