@@ -80,7 +80,7 @@ Kind-dependent decisions follow the launch-kind rule in `docs/knowledge/executio
 ## Pitfalls
 
 - `accounting_block()` fails closed: before the first successful cache load, jobs naming a QOS or account are held in `Pending` (`AccountingUnavailable`).
-- REST `ntasks` absent or zero defaults to one task per requested node (`rest_effective_ntasks`), not 1, so multi-node REST requests are not collapsed.
+- REST builds its spec from a `JobRequest` with `build()`, not `into_spec()`: it dispatches into the `SubmitJob` handler, which applies the rules and audits a refusal. The shared defaults come with it, such as one task per requested node when `ntasks` is absent or zero.
 - `rest/convert.rs:node_to_json` must use `Node::socket_core_thread()` / `Node::gpu_cpus()` (shared with `node_to_proto`) so gRPC and REST cannot disagree.
 - `submit_job` re-runs `spur-core`'s `job_validate` rules, so a client that bypasses the CLI gains nothing. `check_per_gpu` runs after the job_submit hook, which may drop the GPU request the per-GPU options need. A rule that needs cluster state stays in `ClusterManager::submit_job`.
 - `CompleteJobStep` from a client is cancel-or-PTY only: `cancelled: false` for a non-PTY step is `InvalidArgument`, so a client never overwrites a running step's result.
