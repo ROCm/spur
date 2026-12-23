@@ -81,7 +81,14 @@ REST-specific invariants are in `crates/spurctld/AGENTS.md`.
   Spur-specific. Pitfalls and memory ownership are in `crates/spur-ffi/AGENTS.md`.
 - `slurm_init_job_desc_msg` does not zero the descriptor; it applies
   `SlurmJobDescMsg::default()` (`min_nodes`/`max_nodes` 1, `cpus_per_task` 1,
-  `num_tasks = NO_VAL` so the controller defaults to one task per node).
+  `num_tasks = NO_VAL` for one task per node).
+- `slurm_submit_batch_job` sends every descriptor field except `max_nodes`, since Spur has
+  no node ranges. In a numeric field, 0, `NO_VAL` and `INFINITE` (slurm.h's values) all mean
+  not set, and in `cpus_per_task`, 16 bits wide there, so do `NO_VAL16` and `INFINITE16`. So
+  `priority = 0` does not hold the job as it does in Slurm, and an `INFINITE` time limit
+  takes the partition's default, as `--time=UNLIMITED` does.
+- It builds the job through `JobRequest` (`../execution/job-execution.md`, "Launch kind"). A
+  request the shared rules refuse returns -1 without a call to the controller.
 - Controller address comes from `SLURM_CONTROLLER_ADDR` (not
   `SPUR_CONTROLLER_ADDR`), default `http://localhost:6817`.
 - To use it in place of libslurm, symlink `libslurm.so` to `libspur_compat.so`

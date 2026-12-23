@@ -12,6 +12,8 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint};
 use std::sync::OnceLock;
 
+use spur_core::job_request::{JobRequest, Sizing, Work};
+
 use types::*;
 
 /// Global controller address (set via SLURM_CONTROLLER_ADDR env var or slurm_init).
@@ -50,7 +52,7 @@ pub extern "C" fn slurm_init_job_desc_msg(desc: *mut SlurmJobDescMsg) {
 
 /// Submit a batch job.
 ///
-/// Returns 0 on success, -1 on error.
+/// Returns 0 on success, -1 on error, including a request refused before it is sent.
 /// On success, *job_id is set to the assigned job ID.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -62,35 +64,19 @@ pub extern "C" fn slurm_submit_batch_job(
         return -1;
     }
 
-    let desc = unsafe { &*desc };
+    let Ok(spec) = job_request(unsafe { &*desc }).into_spec() else {
+        return -1;
+    };
     let result = runtime().block_on(async {
-        use spur_proto::proto::{JobSpec, SubmitJobRequest};
+        use spur_proto::proto::SubmitJobRequest;
 
         let channel = spur_client::connect_channel(controller_addr()).await.ok()?;
         let mut client = spur_proto::controller_client(channel);
 
-        let spec = JobSpec {
-            name: c_str_to_string(desc.name),
-            partition: c_str_to_string(desc.partition),
-            account: c_str_to_string(desc.account),
-            script: c_str_to_string(desc.script),
-            work_dir: c_str_to_string(desc.work_dir),
-            num_nodes: desc.min_nodes,
-            num_tasks: desc_num_tasks(desc.num_tasks),
-            cpus_per_task: desc.cpus_per_task,
-            time_limit: if desc.time_limit > 0 {
-                Some(prost_types::Duration {
-                    seconds: desc.time_limit as i64 * 60,
-                    nanos: 0,
-                })
-            } else {
-                None
-            },
-            ..Default::default()
-        };
-
         let resp = client
-            .submit_job(SubmitJobRequest { spec: Some(spec) })
+            .submit_job(SubmitJobRequest {
+                spec: Some(spec.to_wire()),
+            })
             .await
             .ok()?;
 
@@ -396,14 +382,33 @@ fn c_str_to_string(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
-/// Map a descriptor's task count to the proto field. `NO_VAL` (the caller left
-/// it unset) becomes 0 so the controller defaults to one task per node instead
-/// of collapsing a multi-node request onto a single node.
-fn desc_num_tasks(raw: c_uint) -> u32 {
-    match raw {
-        crate::types::NO_VAL => 0,
-        n => n,
-    }
+/// The job a descriptor asks for. `max_nodes` is left out: Spur has no node ranges.
+fn job_request(desc: &SlurmJobDescMsg) -> JobRequest {
+    let text = |ptr| Some(c_str_to_string(ptr)).filter(|text| !text.is_empty());
+    let mut request = JobRequest::new(Work::Batch {
+        script: c_str_to_string(desc.script),
+        args: Vec::new(),
+    });
+    request.sizing = Sizing {
+        nodes: given(desc.min_nodes),
+        ntasks: given(desc.num_tasks),
+        ntasks_per_node: None,
+        cpus_per_task: given(desc.cpus_per_task)
+            .filter(|cpus| !matches!(*cpus, NO_VAL16 | INFINITE16)),
+    };
+    request.spec.name = c_str_to_string(desc.name);
+    request.spec.partition = text(desc.partition);
+    request.spec.account = text(desc.account);
+    request.spec.work_dir = c_str_to_string(desc.work_dir);
+    request.spec.time_limit = given(desc.time_limit).map(|m| chrono::Duration::minutes(m.into()));
+    request.spec.priority = given(desc.priority);
+    request
+}
+
+/// A numeric field's value, unless the caller left it unset. 0 is unset as well, because that is
+/// how `slurm_init_job_desc_msg` leaves the time limit and the priority.
+fn given(value: c_uint) -> Option<u32> {
+    (!matches!(value, 0 | NO_VAL | INFINITE)).then_some(value)
 }
 
 fn string_to_c_str(s: &str) -> *mut c_char {
@@ -423,21 +428,182 @@ fn free_c_str(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spur_core::job::JobSpec;
+    use spur_core::job_request::reference_request;
+    use std::task::{Context, Poll};
+    use tonic::codegen::{http, Service};
+    use tonic::transport::server::TcpIncoming;
 
-    #[test]
-    fn desc_num_tasks_maps_no_val_to_unset() {
-        // NO_VAL (the init default) -> 0 so the controller defaults
-        // to one task per node; explicit values pass through unchanged.
-        assert_eq!(desc_num_tasks(crate::types::NO_VAL), 0);
-        assert_eq!(desc_num_tasks(1), 1);
-        assert_eq!(desc_num_tasks(8), 8);
+    /// `NO_VAL` and `INFINITE` as slurm.h defines them: what a C caller writes.
+    const SLURM_NO_VAL: c_uint = 0xffff_fffe;
+    const SLURM_INFINITE: c_uint = 0xffff_ffff;
+
+    fn batch_desc() -> SlurmJobDescMsg {
+        SlurmJobDescMsg {
+            script: c"#!/bin/sh\ntrue\n".as_ptr(),
+            ..Default::default()
+        }
+    }
+
+    /// The spec the controller reads from what a descriptor sends.
+    fn submitted(desc: &SlurmJobDescMsg) -> JobSpec {
+        JobSpec::from_wire(job_request(desc).into_spec().unwrap().to_wire()).unwrap()
+    }
+
+    /// A controller that records the method of every call and implements none.
+    #[derive(Clone, Default)]
+    struct StubController {
+        calls: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    impl StubController {
+        /// Serve it as the controller every exported function dials.
+        fn start() -> Self {
+            let stub = Self::default();
+            let addr = runtime().block_on(async {
+                let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let addr = incoming.local_addr().unwrap();
+                tokio::spawn(
+                    tonic::transport::Server::builder()
+                        .add_service(stub.clone())
+                        .serve_with_incoming(incoming),
+                );
+                addr
+            });
+            CONTROLLER_ADDR.set(format!("http://{addr}")).unwrap();
+            stub
+        }
+
+        fn take_calls(&self) -> Vec<String> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    impl tonic::server::NamedService for StubController {
+        const NAME: &'static str = "slurm.SlurmController";
+    }
+
+    impl Service<http::Request<tonic::body::Body>> for StubController {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+            let method = request.uri().path().rsplit('/').next().unwrap();
+            self.calls.lock().unwrap().push(method.into());
+            std::future::ready(Ok(tonic::Status::unimplemented("stub").into_http()))
+        }
     }
 
     #[test]
-    fn job_desc_default_leaves_tasks_unset() {
+    fn a_refused_descriptor_never_reaches_the_controller() {
+        let controller = StubController::start();
+        let mut job_id = 0;
+
+        let no_script = SlurmJobDescMsg::default();
+        assert_eq!(slurm_submit_batch_job(&no_script, &mut job_id), -1);
+        assert!(controller.take_calls().is_empty());
+
+        assert_eq!(slurm_submit_batch_job(&batch_desc(), &mut job_id), -1);
+        assert_eq!(controller.take_calls(), ["SubmitJob"]);
+    }
+
+    #[test]
+    fn unset_cpus_per_task_is_left_to_the_controller() {
+        // slurm.h's NO_VAL16 and INFINITE16 too: its cpus_per_task is a uint16_t.
+        for unset in [0, SLURM_NO_VAL, SLURM_INFINITE, 0xfffe, 0xffff] {
+            let spec = submitted(&SlurmJobDescMsg {
+                cpus_per_task: unset,
+                ..batch_desc()
+            });
+            assert_eq!(spec.cpus_per_task, 1, "{unset:#x}");
+            assert!(spec.cpus_per_task_unset, "{unset:#x}");
+        }
+    }
+
+    #[test]
+    fn unset_node_and_task_counts_run_one_task_on_one_node() {
+        for unset in [0, SLURM_NO_VAL, SLURM_INFINITE] {
+            let spec = submitted(&SlurmJobDescMsg {
+                min_nodes: unset,
+                num_tasks: unset,
+                ..batch_desc()
+            });
+            assert_eq!((spec.num_nodes, spec.num_tasks), (1, 1), "{unset:#x}");
+        }
+    }
+
+    #[test]
+    fn unset_time_limit_is_left_to_the_partition() {
+        for unset in [0, SLURM_NO_VAL, SLURM_INFINITE] {
+            let spec = submitted(&SlurmJobDescMsg {
+                time_limit: unset,
+                ..batch_desc()
+            });
+            assert_eq!(spec.time_limit, None, "{unset:#x}");
+        }
+    }
+
+    #[test]
+    fn a_priority_is_sent_when_set() {
+        let priority = |priority| {
+            submitted(&SlurmJobDescMsg {
+                priority,
+                ..batch_desc()
+            })
+            .priority
+        };
+        assert_eq!(priority(500), Some(500));
+        for unset in [0, SLURM_NO_VAL, SLURM_INFINITE] {
+            assert_eq!(priority(unset), None, "{unset:#x}");
+        }
+    }
+
+    #[test]
+    fn an_initialized_descriptor_runs_one_task_per_node() {
+        let mut desc = std::mem::MaybeUninit::<SlurmJobDescMsg>::uninit();
+        slurm_init_job_desc_msg(desc.as_mut_ptr());
+        let desc = SlurmJobDescMsg {
+            script: batch_desc().script,
+            min_nodes: 4,
+            ..unsafe { desc.assume_init() }
+        };
+        let spec = submitted(&desc);
+        assert_eq!((spec.num_nodes, spec.num_tasks), (4, 4));
+        assert_eq!(spec.cpus_per_task, 1);
+        assert!(!spec.cpus_per_task_unset);
+    }
+
+    #[test]
+    fn a_descriptor_builds_the_reference_request() {
+        let script = c"#!/bin/sh\ntrue\n";
+        let spec = submitted(&SlurmJobDescMsg {
+            name: c"reference".as_ptr(),
+            partition: c"batch".as_ptr(),
+            account: c"research".as_ptr(),
+            script: script.as_ptr(),
+            work_dir: c"/tmp".as_ptr(),
+            min_nodes: 2,
+            num_tasks: 4,
+            cpus_per_task: 2,
+            time_limit: 90,
+            ..Default::default()
+        });
+        // The descriptor has no memory field.
+        let reference = JobRequest {
+            memory: None,
+            ..reference_request(Work::Batch {
+                script: script.to_str().unwrap().into(),
+                args: Vec::new(),
+            })
+        };
         assert_eq!(
-            crate::types::SlurmJobDescMsg::default().num_tasks,
-            crate::types::NO_VAL
+            serde_json::to_value(spec).unwrap(),
+            serde_json::to_value(reference.into_spec().unwrap()).unwrap()
         );
     }
 }

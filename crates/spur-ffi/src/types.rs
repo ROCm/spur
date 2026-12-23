@@ -5,9 +5,15 @@
 
 use std::os::raw::{c_char, c_uint};
 
-/// Slurm's "field not set" sentinel (`NO_VAL`). A descriptor left at this value
-/// means the caller did not specify it, so the controller applies its default.
-pub const NO_VAL: c_uint = u32::MAX;
+/// Slurm's "field not set" value: the controller applies its default.
+pub const NO_VAL: c_uint = 0xffff_fffe;
+
+/// Slurm's "no limit" value. It counts as not set, as `--time=UNLIMITED` does on the CLI.
+pub const INFINITE: c_uint = 0xffff_ffff;
+
+/// The same two values in `cpus_per_task`, which slurm.h declares as 16 bits.
+pub const NO_VAL16: c_uint = 0xfffe;
+pub const INFINITE16: c_uint = 0xffff;
 
 /// Job submission descriptor (simplified).
 #[repr(C)]
@@ -35,8 +41,7 @@ impl Default for SlurmJobDescMsg {
             work_dir: std::ptr::null(),
             min_nodes: 1,
             max_nodes: 1,
-            // NO_VAL, not 1: an unset task count must default to one task per
-            // node at the controller, matching slurm_init_job_desc_msg.
+            // NO_VAL, not 1: a caller that sets only min_nodes gets one task on each node.
             num_tasks: NO_VAL,
             cpus_per_task: 1,
             time_limit: 0,

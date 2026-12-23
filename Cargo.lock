@@ -3506,10 +3506,13 @@ dependencies = [
 name = "spur-ffi"
 version = "0.17.0"
 dependencies = [
- "prost-types",
+ "chrono",
+ "serde_json",
  "spur-client",
+ "spur-core",
  "spur-proto",
  "tokio",
+ "tonic",
 ]
 
 [[package]]
