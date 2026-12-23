@@ -82,7 +82,7 @@ Kind-dependent decisions follow the launch-kind rule in `docs/knowledge/executio
 - `accounting_block()` fails closed: before the first successful cache load, jobs naming a QOS or account are held in `Pending` (`AccountingUnavailable`).
 - REST `ntasks` absent or zero defaults to one task per requested node (`rest_effective_ntasks`), not 1, so multi-node REST requests are not collapsed.
 - `rest/convert.rs:node_to_json` must use `Node::socket_core_thread()` / `Node::gpu_cpus()` (shared with `node_to_proto`) so gRPC and REST cannot disagree.
-- `validate_per_gpu_options()` backstops spur-cli's own per-GPU flag checks for REST/gRPC clients that bypass the CLI.
+- `submit_job` re-runs `spur-core`'s `job_validate` rules, so a client that bypasses the CLI gains nothing. `check_per_gpu` runs after the job_submit hook, which may drop the GPU request the per-GPU options need. A rule that needs cluster state stays in `ClusterManager::submit_job`.
 - `CompleteJobStep` from a client is cancel-or-PTY only: `cancelled: false` for a non-PTY step is `InvalidArgument`, so a client never overwrites a running step's result.
 - Stepd recovery: `claim_stepd_recovery_fence()` serializes concurrent reporters so two past-grace reports cannot both fence (requeue) the same run.
 - Multi-node PMIx `ReleasePmix` rollback is best-effort with its own short timeout (`RELEASE_RPC_TIMEOUT`), independent of the prepare/launch deadlines.

@@ -26,6 +26,7 @@ pub mod gpu_request;
 pub mod hooks;
 pub mod hostlist;
 pub mod job;
+pub mod job_validate;
 pub mod job_wire;
 pub mod k0s;
 pub mod k8s_job;

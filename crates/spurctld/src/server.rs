@@ -2277,15 +2277,9 @@ impl SlurmController for ControllerService {
             .spec
             .ok_or_else(|| Status::invalid_argument("missing job spec"))?;
 
-        let flags = spur_core::launch_kind::LaunchFlags::from(&spec);
-        if let Some(reason) = flags.contradiction() {
-            return Err(Status::invalid_argument(reason.to_string()));
-        }
-        if flags.kind().needs_command() && spec.argv.is_empty() {
-            return Err(Status::invalid_argument("job script or argv is required"));
-        }
-
         let mut core_spec = spur_core::job::JobSpec::from_wire(spec).map_err(undecodable)?;
+        spur_core::job_validate::check_launch(&core_spec)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
         self.authorize_k8s_cluster_job(&mut core_spec, identity.as_ref())
             .await?;
