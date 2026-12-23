@@ -10,6 +10,7 @@ use crate::server::ControllerService;
 use spur_core::job::{JobId, JobState};
 use spur_core::launch_contract::{BehaviorId, Column, Layer};
 use spur_core::partition::PreemptMode;
+use spur_core::script_placement::ScriptPlacement;
 use spur_proto::proto::slurm_controller_server::SlurmController;
 use spur_proto::proto::{
     CreateJobStepRequest, JobKeepaliveRequest, LaunchFailureKind, LaunchJobRequest,

@@ -1882,6 +1882,9 @@ impl ClusterManager {
         // would otherwise only catch a breach at schedule time.
         let cpu_per_gpu_filled =
             apply_default_cpu_per_gpu(&mut spec, &partitions, config.scheduler.def_cpu_per_gpu);
+        // Settled now and never persisted, so cleared: the leader's record has to match the one
+        // its log replays.
+        spec.cpus_per_task_unset = false;
         if cpu_per_gpu_filled && config.scheduler.enforce_part_limits != EnforcePartLimits::No {
             validate_partition_limits(
                 &spec,

@@ -9,14 +9,15 @@ use chrono::{DateTime, Utc};
 use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
+use spur_core::job_wire::AgentCopy;
 use spur_core::launch_kind::{AllocationOrigin, LaunchKind, PrologFailure};
 use spur_core::node::{Node, NodeSource};
-use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
+use spur_core::script_placement::ResolvedPlacement;
 use spur_core::task_launch::batch_dispatched_multi_node_pmix;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
-    AgentCancelJobRequest, AgentSignalJobRequest, AgentSuspendJobRequest, JobSpec as ProtoJobSpec,
-    LaunchJobRequest, RegisterJobAllocationRequest, SignalTarget, SubmitJobRequest,
+    AgentCancelJobRequest, AgentSignalJobRequest, AgentSuspendJobRequest, LaunchJobRequest,
+    RegisterJobAllocationRequest, SignalTarget, SubmitJobRequest,
 };
 use spur_sched::backfill::{self, BackfillScheduler};
 use spur_sched::partition_cap::{
@@ -3003,7 +3004,7 @@ async fn forward_to_federation(cluster: &ClusterManager, jobs: &[spur_core::job:
                 }) {
                 Ok(mut client) => {
                     let req = SubmitJobRequest {
-                        spec: Some(core_spec_to_proto(&job.spec)),
+                        spec: Some(job.spec.to_wire()),
                     };
                     match client.submit_job(req).await {
                         Ok(resp) => {
@@ -3035,114 +3036,6 @@ async fn forward_to_federation(cluster: &ClusterManager, jobs: &[spur_core::job:
                 }
             }
         }
-    }
-}
-
-/// Convert a core JobSpec to its proto representation for cross-cluster forwarding.
-fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
-    // Split licenses back out of GRES (stored as "license:<entry>")
-    let mut gres = Vec::new();
-    let mut licenses = Vec::new();
-    for g in &s.gres {
-        if let Some(lic) = g.strip_prefix("license:") {
-            licenses.push(lic.to_string());
-        } else {
-            gres.push(g.clone());
-        }
-    }
-
-    ProtoJobSpec {
-        name: s.name.clone(),
-        partition: s.partition.clone().unwrap_or_default(),
-        account: s.account.clone().unwrap_or_default(),
-        user: s.user.clone(),
-        uid: s.uid,
-        gid: s.gid,
-        num_nodes: s.num_nodes,
-        num_tasks: s.num_tasks,
-        tasks_per_node: s.tasks_per_node.unwrap_or(0),
-        cpus_per_task: s.cpus_per_task,
-        memory_per_node_mb: s.memory_per_node_mb.unwrap_or(0),
-        memory_per_cpu_mb: s.memory_per_cpu_mb.unwrap_or(0),
-        gres,
-        gpus: s.gpus.as_ref().map(Into::into),
-        gpus_per_node: s.gpus_per_node.as_ref().map(Into::into),
-        gpus_per_task: s.gpus_per_task.as_ref().map(Into::into),
-        licenses,
-        script: s.script.clone().unwrap_or_default(),
-        argv: s.argv.clone(),
-        script_args: s.script_args.clone(),
-        work_dir: s.work_dir.clone(),
-        stdout_path: s.stdout_path.clone().unwrap_or_default(),
-        stderr_path: s.stderr_path.clone().unwrap_or_default(),
-        stdin_path: s.stdin_path.clone().unwrap_or_default(),
-        environment: s.environment.clone(),
-        time_limit: s.time_limit.map(|d| prost_types::Duration {
-            seconds: d.num_seconds(),
-            nanos: 0,
-        }),
-        time_min: s.time_min.map(|d| prost_types::Duration {
-            seconds: d.num_seconds(),
-            nanos: 0,
-        }),
-        qos: s.qos.clone().unwrap_or_default(),
-        // Proto `priority` is non-optional; 0 encodes "unset", not a base
-        // priority of zero. The receiver decodes 0 back to `None`, which
-        // `Job::new` then resolves to the default.
-        priority: s.priority.unwrap_or(0),
-        reservation: s.reservation.clone().unwrap_or_default(),
-        dependency: s.dependency.clone(),
-        nodelist: s.nodelist.clone().unwrap_or_default(),
-        exclude: s.exclude.clone().unwrap_or_default(),
-        constraint: s.constraint.clone().unwrap_or_default(),
-        mpi: s.mpi.clone().unwrap_or_default(),
-        distribution: s.distribution.clone().unwrap_or_default(),
-        het_group: s.het_group.unwrap_or(0),
-        array_spec: s.array_spec.clone().unwrap_or_default(),
-        requeue: s.requeue,
-        exclusive: s.exclusive,
-        hold: s.hold,
-        interactive: s.interactive,
-        srun_job: s.srun_job,
-        mail_type: s.mail_type.clone(),
-        mail_user: s.mail_user.clone().unwrap_or_default(),
-        comment: s.comment.clone().unwrap_or_default(),
-        wckey: s.wckey.clone().unwrap_or_default(),
-        container_image: s.container_image.clone().unwrap_or_default(),
-        container_mounts: s.container_mounts.clone(),
-        container_workdir: s.container_workdir.clone().unwrap_or_default(),
-        container_name: s.container_name.clone().unwrap_or_default(),
-        container_readonly: s.container_readonly,
-        container_mount_home: s.container_mount_home,
-        container_env: s.container_env.clone(),
-        container_entrypoint: s.container_entrypoint.clone().unwrap_or_default(),
-        container_remap_root: s.container_remap_root,
-        container_auth_socket: s.container_auth_socket,
-        burst_buffer: s.burst_buffer.clone().unwrap_or_default(),
-        begin_time: s.begin_time.map(|dt| prost_types::Timestamp {
-            seconds: dt.timestamp(),
-            nanos: 0,
-        }),
-        deadline: s.deadline.map(|dt| prost_types::Timestamp {
-            seconds: dt.timestamp(),
-            nanos: 0,
-        }),
-        spread_job: s.spread_job,
-        topology: s.topology.clone().unwrap_or_default(),
-        host_network: s.host_network,
-        privileged: s.privileged,
-        host_ipc: s.host_ipc,
-        shm_size: s.shm_size.clone().unwrap_or_default(),
-        extra_resources: s.extra_resources.clone(),
-        open_mode: s.open_mode.clone().unwrap_or_default(),
-        pty: s.pty,
-        initial_winsize: None,
-        submit_line: s.submit_line.clone().unwrap_or_default(),
-        client_keepalive: s.client_keepalive,
-        cpus_per_gpu: s.cpus_per_gpu,
-        memory_per_gpu_mb: s.memory_per_gpu_mb.unwrap_or(0),
-        script_placement: ScriptPlacement::to_wire(s.script_placement),
-        k8s: s.k8s.as_ref().map(crate::server::k8s_spec_to_proto),
     }
 }
 
@@ -3319,27 +3212,6 @@ async fn dispatch_to_agent(
 
     let spec = params.spec;
 
-    // The scheduler distributes GPUs per node (a --gpus total may be uneven
-    // across nodes). Rewrite this node's `gres` to its concrete GPU count so the
-    // agent's fallback and any display see the real per-node figure; the agent
-    // itself binds the exact device IDs from `allocated`.
-    let node_gpu_count = params.allocated.total_device_count("gpu") as u32;
-    let gpu_type = spur_core::gpu_request::resolve_gpu_demand(spec)
-        .ok()
-        .and_then(|d| d.gpu_type().map(str::to_string));
-    let mut per_node_gres: Vec<String> = spec
-        .gres
-        .iter()
-        .filter(|g| !(g.starts_with("gpu:") || g.as_str() == "gpu"))
-        .cloned()
-        .collect();
-    if node_gpu_count > 0 {
-        per_node_gres.push(match &gpu_type {
-            Some(t) => format!("gpu:{}:{}", t, node_gpu_count),
-            None => format!("gpu:{}", node_gpu_count),
-        });
-    }
-
     let tasks_per_node = if spec.tasks_per_node.unwrap_or(0) > 0 {
         spec.tasks_per_node.unwrap_or(1)
     } else {
@@ -3347,103 +3219,15 @@ async fn dispatch_to_agent(
     };
     let pmix_plan = build_pmix_plan_proto(params, spec, tasks_per_node)
         .map_err(|e| anyhow::anyhow!("invalid PMIx launch plan: {e}"))?;
-    let proto_spec = ProtoJobSpec {
-        name: spec.name.clone(),
-        partition: spec.partition.clone().unwrap_or_default(),
-        account: spec.account.clone().unwrap_or_default(),
-        user: spec.user.clone(),
-        uid: spec.uid,
-        gid: spec.gid,
-        num_nodes: spec.num_nodes,
-        num_tasks: spec.num_tasks,
-        tasks_per_node: spec.tasks_per_node.unwrap_or(0),
-        cpus_per_task: spec.cpus_per_task,
-        memory_per_node_mb: spec.memory_per_node_mb.unwrap_or(0),
-        memory_per_cpu_mb: spec.memory_per_cpu_mb.unwrap_or(0),
-        gres: per_node_gres,
-        // Per-node count is carried in `gres` above; the explicit GPU request
-        // fields are controller-side scheduling inputs the agent does not use.
-        gpus: None,
-        gpus_per_node: None,
-        gpus_per_task: None,
-        script: spec.script.clone().unwrap_or_default(),
-        argv: spec.argv.clone(),
-        script_args: spec.script_args.clone(),
-        work_dir: spec.work_dir.clone(),
-        stdout_path: spec.stdout_path.clone().unwrap_or_default(),
-        stderr_path: spec.stderr_path.clone().unwrap_or_default(),
-        stdin_path: spec.stdin_path.clone().unwrap_or_default(),
-        environment: spec.environment.clone(),
-        time_limit: spec.time_limit.map(|d| prost_types::Duration {
-            seconds: d.num_seconds(),
-            nanos: 0,
-        }),
-        time_min: None,
-        qos: spec.qos.clone().unwrap_or_default(),
-        // Proto `priority` is non-optional; 0 encodes "unset". The agent does
-        // not schedule, so this value is carried for fidelity only.
-        priority: spec.priority.unwrap_or(0),
-        reservation: spec.reservation.clone().unwrap_or_default(),
-        dependency: spec.dependency.clone(),
-        nodelist: params.allocated_nodelist.to_string(),
-        exclude: spec.exclude.clone().unwrap_or_default(),
-        constraint: spec.constraint.clone().unwrap_or_default(),
-        mpi: spec.mpi.clone().unwrap_or_default(),
-        distribution: spec.distribution.clone().unwrap_or_default(),
-        het_group: spec.het_group.unwrap_or(0),
-        array_spec: spec.array_spec.clone().unwrap_or_default(),
-        requeue: spec.requeue,
-        exclusive: spec.exclusive,
-        hold: spec.hold,
-        interactive: spec.interactive,
-        srun_job: spec.srun_job,
-        comment: spec.comment.clone().unwrap_or_default(),
-        wckey: spec.wckey.clone().unwrap_or_default(),
-        container_image: spec.container_image.clone().unwrap_or_default(),
-        container_mounts: spec.container_mounts.clone(),
-        container_workdir: spec.container_workdir.clone().unwrap_or_default(),
-        container_name: spec.container_name.clone().unwrap_or_default(),
-        container_readonly: spec.container_readonly,
-        container_mount_home: spec.container_mount_home,
-        container_env: spec.container_env.clone(),
-        container_entrypoint: spec.container_entrypoint.clone().unwrap_or_default(),
-        container_remap_root: spec.container_remap_root,
-        container_auth_socket: spec.container_auth_socket,
-        burst_buffer: spec.burst_buffer.clone().unwrap_or_default(),
-        licenses: Vec::new(),
-        mail_type: spec.mail_type.clone(),
-        mail_user: spec.mail_user.clone().unwrap_or_default(),
-        begin_time: spec.begin_time.map(|dt| prost_types::Timestamp {
-            seconds: dt.timestamp(),
-            nanos: dt.timestamp_subsec_nanos() as i32,
-        }),
-        deadline: spec.deadline.map(|dt| prost_types::Timestamp {
-            seconds: dt.timestamp(),
-            nanos: dt.timestamp_subsec_nanos() as i32,
-        }),
-        spread_job: spec.spread_job,
-        topology: spec.topology.clone().unwrap_or_default(),
-        host_network: spec.host_network,
-        privileged: spec.privileged,
-        host_ipc: spec.host_ipc,
-        shm_size: spec.shm_size.clone().unwrap_or_default(),
-        extra_resources: spec.extra_resources.clone(),
-        open_mode: spec.open_mode.clone().unwrap_or_default(),
-        pty: spec.pty,
-        initial_winsize: None,
-        submit_line: spec.submit_line.clone().unwrap_or_default(),
-        client_keepalive: spec.client_keepalive,
-        cpus_per_gpu: spec.cpus_per_gpu,
-        memory_per_gpu_mb: spec.memory_per_gpu_mb.unwrap_or(0),
-        script_placement: ScriptPlacement::to_wire(spec.script_placement),
-        // The agent runs the job's script; the controller alone drives the cluster.
-        k8s: None,
-    };
+    let agent_spec = spec.to_agent_wire(&AgentCopy {
+        allocated_nodelist: params.allocated_nodelist,
+        node_gpu_count: params.allocated.total_device_count("gpu") as u32,
+    });
 
     let response = client
         .launch_job(LaunchJobRequest {
             job_id: params.job_id,
-            spec: Some(proto_spec),
+            spec: Some(agent_spec),
             allocated: Some(crate::server::allocations_to_proto(params.allocated)),
             peer_nodes: params.peer_nodes.to_vec(),
             task_offset: params.task_offset,
@@ -5466,26 +5250,6 @@ pub(crate) mod tests {
         build_exclusive_allocation, build_node_allocation, ResourceAllocations, ResourceSet,
     };
     use std::collections::HashMap;
-
-    #[test]
-    fn federation_forward_conversion_carries_the_k8s_request() {
-        let spec = JobSpec {
-            k8s: Some(spur_core::k8s_job::K8sJobSpec {
-                name: "dev".into(),
-                distro: spur_core::k8s_job::K8sDistro::K0s,
-                control_plane: 3,
-                submit_grant_unverifiable: false,
-            }),
-            ..Default::default()
-        };
-        let wire = core_spec_to_proto(&spec)
-            .k8s
-            .expect("k8s request forwarded");
-        assert_eq!(wire.name, "dev");
-        assert_eq!(wire.distro, "k0s");
-        assert_eq!(wire.control_plane, 3);
-        assert!(core_spec_to_proto(&JobSpec::default()).k8s.is_none());
-    }
 
     #[test]
     fn stall_reporter_reports_a_stalled_leader_once_per_window() {
