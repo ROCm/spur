@@ -535,7 +535,16 @@ impl PlacementRequest {
                 .checked_add((job.spec.num_nodes as usize).max(1))?;
             let per_node = if enforced {
                 let above = topology.switches_above().values().map(Vec::len).max();
-                chain_work.checked_mul(above.unwrap_or(1))?
+                let above = above.unwrap_or(1);
+                // A switch count sorts each switch's candidates by start to
+                // find its leaves, and compares two start orders per trial.
+                let leaf_search = if job.spec.switches.is_some() {
+                    let log = state.nodes.len().checked_add(1)?.ilog2() as usize + 1;
+                    above.checked_add(2)?.checked_mul(log)?
+                } else {
+                    0
+                };
+                chain_work.checked_mul(above)?.checked_add(leaf_search)?
             } else {
                 chain_work
             };
@@ -661,6 +670,7 @@ pub fn placement_job(job: &Job) -> Job {
         exclusive: s.exclusive,
         spread_job: s.spread_job,
         topology: s.topology.clone(),
+        switches: s.switches,
         requeue: s.requeue,
         begin_time: s.begin_time,
         deadline: s.deadline,
