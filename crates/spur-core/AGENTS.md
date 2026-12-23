@@ -31,6 +31,12 @@ Shared types for every other crate. General WAL schema rules are in root
 - `K8sJobClusterSet` / `K8sJobClusterRemove` / `JobFailIfRunning` are appended `WalOperation` variants and `NodeK0sAssign.cluster_job` is `#[serde(default)]`: entries and snapshots written before them replay with no job clusters and `Node.k0s_cluster_job == None`. `k0s_ops_without_a_cluster_job_field_apply` and `snapshot_without_job_clusters_restores_empty` (`spurctld`) pin the old JSON.
 - `JobSpec.k8s` (`K8sJobSpec`) marks a job as a Kubernetes cluster. `K8sJobSpec::validate(num_nodes)` is the one rule set (DNS-label name, control planes 1/3/5, not above the node count); callers must invoke it at submit, the type does not enforce it on deserialize. `K8sJobSpec.submit_grant_unverifiable` is `#[serde(default)]`, has no wire field, and is set only by the controller's submit handler.
 
+## Wire form (`job_wire.rs`)
+
+- `JobSpec::from_wire` and `to_wire` are the only conversions between the core and the proto spec. A new field needs both: the round-trip fixture is a full literal, so it does not compile without the field, and `the_round_trip_fixture_sets_every_field_the_wire_carries` fails if it is left at its default.
+- An agent launches `to_agent_wire`, not `to_wire`. When a field means something else on a node (the allocated nodelist, this node's GPUs, the resolved `cpus_per_task`) or must not reach it (`k8s`), override it there.
+- The wire has no "not given" for a plain scalar, so its default stands for one. `cpus_per_task` 0 decodes as 1 with `cpus_per_task_unset`; `submit_job` clears that flag once `def_cpu_per_gpu` has been applied, so no stored spec has it.
+
 ## Launch kind
 
 - `LaunchFlags` reads a `LaunchKind` from both the core and the proto `JobSpec`, because the controller holds the stored spec while an agent sees only the spec it was dispatched. Both `From` impls must read every flag that changes how a job launches, so equivalent specs get the same kind; `a_proto_spec_classifies_like_the_spec_it_is_stored_as` checks this for every combination of the flags they read. A dispatched spec is not always equivalent to the stored one: srun's fallback dispatch clears `srun_job`, so the spec it sends classifies as `Batch`.

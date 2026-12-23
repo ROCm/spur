@@ -26,7 +26,7 @@ Each crate has an `AGENTS.md` with crate-local rules. Read it before editing tha
 
 ## Conventions
 
-- Proto conversion helpers live in the same file as the gRPC server (e.g. `server.rs` has `proto_to_job_spec`, `job_to_proto`).
+- Proto conversion helpers live in the same file as the gRPC server (e.g. `server.rs` has `job_to_proto`). `JobSpec` is the exception: its only conversions are in `crates/spur-core/src/job_wire.rs`, shared by submits, forwards and agent launches.
 - When designing, implementing, or updating RPC calls, avoid unbounded requests: set a clear timeout unless there is a specific, justified reason not to.
 - Write idiomatic Rust. Keep control flow flat: early returns and `?` instead of deep nesting. Prefer small, focused, independently testable functions.
 - Slurm compatibility is a migration bridge, not a design constraint. Only user-facing surfaces (CLI, REST API, FFI) need to stay compatible. Internals should prefer simple, modern defaults; do not inherit legacy complexity.

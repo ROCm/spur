@@ -1021,7 +1021,7 @@ fn build_sbatch_job_spec_from(
             &gres,
         ),
     )?;
-    // Don't push licenses into gres here — proto_to_job_spec already folds them in.
+    // Don't push licenses into gres here: the controller folds them in as it decodes the spec.
 
     // Parse time limit — use parse_time_seconds so that short values like
     // "0:00:10" (10 seconds) are stored with full second precision instead of

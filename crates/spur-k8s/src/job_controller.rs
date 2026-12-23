@@ -205,8 +205,7 @@ async fn submit_to_controller(
         .cloned()
         .unwrap_or_else(|| "k8s".to_string());
 
-    let core_spec = to_core_job_spec(&job.spec, &user);
-    let proto_spec = core_job_spec_to_proto(&core_spec);
+    let proto_spec = to_core_job_spec(&job.spec, &user).to_wire();
 
     let mut ctrl = ctx.ctrl_client.lock().await;
     let job_id = match ctrl
@@ -956,114 +955,6 @@ fn proto_job_state_to_string(state: i32) -> String {
         .unwrap_or_else(|| "Unknown".into())
 }
 
-/// Convert a core JobSpec into proto JobSpec for gRPC submission.
-fn core_job_spec_to_proto(spec: &spur_core::job::JobSpec) -> spur_proto::proto::JobSpec {
-    spur_proto::proto::JobSpec {
-        name: spec.name.clone(),
-        partition: spec.partition.clone().unwrap_or_default(),
-        account: spec.account.clone().unwrap_or_default(),
-        user: spec.user.clone(),
-        uid: spec.uid,
-        gid: spec.gid,
-        num_nodes: spec.num_nodes,
-        num_tasks: spec.num_tasks,
-        tasks_per_node: spec.tasks_per_node.unwrap_or(0),
-        cpus_per_task: spec.cpus_per_task,
-        memory_per_node_mb: spec.memory_per_node_mb.unwrap_or(0),
-        memory_per_cpu_mb: spec.memory_per_cpu_mb.unwrap_or(0),
-        gres: spec.gres.clone(),
-        gpus: spec.gpus.as_ref().map(Into::into),
-        gpus_per_node: spec.gpus_per_node.as_ref().map(Into::into),
-        gpus_per_task: spec.gpus_per_task.as_ref().map(Into::into),
-        script: spec.script.clone().unwrap_or_default(),
-        argv: spec.argv.clone(),
-        script_args: spec.script_args.clone(),
-        work_dir: spec.work_dir.clone(),
-        stdout_path: spec.stdout_path.clone().unwrap_or_default(),
-        stderr_path: spec.stderr_path.clone().unwrap_or_default(),
-        stdin_path: spec.stdin_path.clone().unwrap_or_default(),
-        environment: spec.environment.clone(),
-        time_limit: spec.time_limit.map(|d| prost_types::Duration {
-            seconds: d.num_seconds(),
-            nanos: 0,
-        }),
-        time_min: spec.time_min.map(|d| prost_types::Duration {
-            seconds: d.num_seconds(),
-            nanos: 0,
-        }),
-        qos: spec.qos.clone().unwrap_or_default(),
-        // Proto `priority` is non-optional; 0 encodes "unset", not a base
-        // priority of zero. The receiver decodes 0 back to `None`, which
-        // `Job::new` then resolves to the default.
-        priority: spec.priority.unwrap_or(0),
-        reservation: spec.reservation.clone().unwrap_or_default(),
-        dependency: spec.dependency.clone(),
-        nodelist: spec.nodelist.clone().unwrap_or_default(),
-        exclude: spec.exclude.clone().unwrap_or_default(),
-        constraint: spec.constraint.clone().unwrap_or_default(),
-        mpi: spec.mpi.clone().unwrap_or_default(),
-        distribution: spec.distribution.clone().unwrap_or_default(),
-        het_group: spec.het_group.unwrap_or(0),
-        array_spec: spec.array_spec.clone().unwrap_or_default(),
-        requeue: spec.requeue,
-        exclusive: spec.exclusive,
-        hold: spec.hold,
-        comment: spec.comment.clone().unwrap_or_default(),
-        wckey: spec.wckey.clone().unwrap_or_default(),
-        container_image: spec.container_image.clone().unwrap_or_default(),
-        container_mounts: spec.container_mounts.clone(),
-        container_workdir: spec.container_workdir.clone().unwrap_or_default(),
-        container_name: spec.container_name.clone().unwrap_or_default(),
-        container_readonly: spec.container_readonly,
-        container_mount_home: spec.container_mount_home,
-        container_env: spec.container_env.clone(),
-        container_entrypoint: spec.container_entrypoint.clone().unwrap_or_default(),
-        container_remap_root: spec.container_remap_root,
-        container_auth_socket: spec.container_auth_socket,
-        burst_buffer: spec.burst_buffer.clone().unwrap_or_default(),
-        licenses: Vec::new(),
-        mail_type: Vec::new(),
-        mail_user: String::new(),
-        interactive: false,
-        srun_job: spec.srun_job,
-        begin_time: spec.begin_time.map(|dt| prost_types::Timestamp {
-            seconds: dt.timestamp(),
-            nanos: dt.timestamp_subsec_nanos() as i32,
-        }),
-        deadline: spec.deadline.map(|dt| prost_types::Timestamp {
-            seconds: dt.timestamp(),
-            nanos: dt.timestamp_subsec_nanos() as i32,
-        }),
-        spread_job: spec.spread_job,
-        topology: spec.topology.clone().unwrap_or_default(),
-        host_network: spec.host_network,
-        privileged: spec.privileged,
-        host_ipc: spec.host_ipc,
-        shm_size: spec.shm_size.clone().unwrap_or_default(),
-        extra_resources: spec.extra_resources.clone(),
-        open_mode: spec.open_mode.clone().unwrap_or_default(),
-        pty: spec.pty,
-        initial_winsize: None,
-        submit_line: spec.submit_line.clone().unwrap_or_default(),
-        // The operator submits non-interactive jobs; it is intentionally exempt
-        // from inactivity reaping.
-        client_keepalive: false,
-        cpus_per_gpu: None,
-        memory_per_gpu_mb: 0,
-        k8s: spec
-            .k8s
-            .as_ref()
-            .map(|k8s| spur_proto::proto::K8sClusterSpec {
-                name: k8s.name.clone(),
-                distro: k8s.distro.as_str().to_string(),
-                control_plane: k8s.control_plane,
-            }),
-        script_placement: spur_core::script_placement::ScriptPlacement::to_wire(
-            spec.script_placement,
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1452,122 +1343,20 @@ mod tests {
         assert_eq!(message, "Pod failed");
     }
 
-    // --- core_job_spec_to_proto ---
+    // --- submission ---
 
     #[test]
     fn a_spurjob_submission_sends_consistent_launch_flags() {
         let job = make_spurjob(None, None);
-        let proto = core_job_spec_to_proto(&crate::crd::to_core_job_spec(&job.spec, "alice"));
+        let proto = crate::crd::to_core_job_spec(&job.spec, "alice").to_wire();
         assert_eq!(
             spur_core::launch_kind::LaunchFlags::from(&proto).contradiction(),
             None
         );
-    }
-
-    #[test]
-    fn test_core_job_spec_to_proto_basic() {
-        let spec = spur_core::job::JobSpec {
-            name: "test-job".into(),
-            user: "alice".into(),
-            num_nodes: 2,
-            num_tasks: 4,
-            cpus_per_task: 8,
-            ..Default::default()
-        };
-        let proto = core_job_spec_to_proto(&spec);
-        assert_eq!(proto.name, "test-job");
-        assert_eq!(proto.user, "alice");
-        assert_eq!(proto.num_nodes, 2);
-        assert_eq!(proto.num_tasks, 4);
-        assert_eq!(proto.cpus_per_task, 8);
-    }
-
-    #[test]
-    fn test_core_job_spec_to_proto_optional_fields() {
-        let spec = spur_core::job::JobSpec {
-            name: "with-opts".into(),
-            partition: Some("gpu".into()),
-            account: Some("research".into()),
-            qos: Some("high".into()),
-            priority: Some(100),
-            ..Default::default()
-        };
-        let proto = core_job_spec_to_proto(&spec);
-        assert_eq!(proto.partition, "gpu");
-        assert_eq!(proto.account, "research");
-        assert_eq!(proto.qos, "high");
-        assert_eq!(proto.priority, 100);
-    }
-
-    #[test]
-    fn test_core_job_spec_to_proto_none_fields_default() {
-        let spec = spur_core::job::JobSpec::default();
-        let proto = core_job_spec_to_proto(&spec);
-        assert_eq!(proto.partition, "");
-        assert_eq!(proto.account, "");
-        assert_eq!(proto.qos, "");
-        assert_eq!(proto.priority, 0);
-        assert!(proto.time_limit.is_none());
-    }
-
-    #[test]
-    fn test_core_job_spec_to_proto_container_fields() {
-        let spec = spur_core::job::JobSpec {
-            container_image: Some("pytorch:latest".into()),
-            container_mounts: vec!["/data:/data:ro".into()],
-            container_mount_home: true,
-            container_readonly: true,
-            ..Default::default()
-        };
-        let proto = core_job_spec_to_proto(&spec);
-        assert_eq!(proto.container_image, "pytorch:latest");
-        assert_eq!(proto.container_mounts, vec!["/data:/data:ro"]);
-        assert!(proto.container_mount_home);
-        assert!(proto.container_readonly);
-    }
-
-    #[test]
-    fn test_core_job_spec_to_proto_k8s_request() {
-        let spec = spur_core::job::JobSpec {
-            k8s: Some(spur_core::k8s_job::K8sJobSpec {
-                name: "dev".into(),
-                distro: spur_core::k8s_job::K8sDistro::K0s,
-                control_plane: 3,
-                submit_grant_unverifiable: false,
-            }),
-            ..Default::default()
-        };
-        let k8s = core_job_spec_to_proto(&spec).k8s.expect("k8s request kept");
-        assert_eq!(k8s.name, "dev");
-        assert_eq!(k8s.distro, "k0s");
-        assert_eq!(k8s.control_plane, 3);
-        assert!(core_job_spec_to_proto(&Default::default()).k8s.is_none());
-    }
-
-    #[test]
-    fn test_core_job_spec_to_proto_time_limit() {
-        let spec = spur_core::job::JobSpec {
-            time_limit: Some(chrono::Duration::seconds(7200)),
-            ..Default::default()
-        };
-        let proto = core_job_spec_to_proto(&spec);
-        let tl = proto.time_limit.unwrap();
-        assert_eq!(tl.seconds, 7200);
-        assert_eq!(tl.nanos, 0);
-    }
-
-    #[test]
-    fn test_core_job_spec_to_proto_gres_and_deps() {
-        let spec = spur_core::job::JobSpec {
-            gres: vec!["gpu:mi300x:8".into()],
-            dependency: vec!["afterok:42".into()],
-            array_spec: Some("0-99%10".into()),
-            ..Default::default()
-        };
-        let proto = core_job_spec_to_proto(&spec);
-        assert_eq!(proto.gres, vec!["gpu:mi300x:8"]);
-        assert_eq!(proto.dependency, vec!["afterok:42"]);
-        assert_eq!(proto.array_spec, "0-99%10");
+        assert!(
+            !proto.client_keepalive,
+            "the operator sends no keepalives, so inactivity must not reap its jobs"
+        );
     }
 
     // --- map_finalizer_err ---
