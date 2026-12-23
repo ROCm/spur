@@ -65,21 +65,8 @@ fn load_controller_addr_from_config() {
     if std::env::var("SPUR_CONTROLLER_ADDR").is_ok() {
         return; // User already set it explicitly
     }
-
-    // Check SPUR_CONF for custom config path, then /etc/spur/spur.conf
-    let config_path = std::env::var("SPUR_CONF")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/etc/spur/spur.conf"));
-
-    if !config_path.exists() {
-        return;
-    }
-
-    if let Ok(config) = spur_core::config::SlurmConfig::load_from_file(&config_path) {
-        let endpoints = config.controller.endpoints();
-        if !endpoints.is_empty() {
-            std::env::set_var("SPUR_CONTROLLER_ADDR", endpoints.join(","));
-        }
+    if let Some(endpoints) = spur_client::spur_config::controller_endpoints() {
+        std::env::set_var("SPUR_CONTROLLER_ADDR", endpoints);
     }
 }
 

@@ -72,7 +72,7 @@ pub async fn connect_channel_tracked(
 }
 
 /// Dial/keepalive timeouts for a controller channel. A caller with its own config should
-/// derive this from it; [`Default`] is for callers with none (one-shot CLI, FFI).
+/// derive this from it; [`Default`] is for callers with none.
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelTimeouts {
     pub connect: Duration,

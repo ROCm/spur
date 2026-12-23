@@ -31,6 +31,26 @@ that adds a ``gpu`` entry to ``gres`` makes the submission fail, and one that
 clears ``gres`` leaves the GPUs in place, so a hook that must limit them has to
 reject the job.
 
+C FFI library
+-------------
+
+Calls through ``libspur_compat.so`` now carry the credential the CLI would use,
+so the library works under ``[auth] mode = "required"``. They used to be
+anonymous. Where there is a credential:
+
+- Jobs submitted through the library belong to the user running the program.
+- ``slurm_kill_job`` cancels only what that user may cancel, and
+  ``slurm_load_jobs`` returns only what that user may see.
+- A call that cannot authenticate returns ``-1``: the token is invalid or
+  expired, or ``plugin = "spur"`` is set and ``spurauthd`` is not running on the
+  host.
+
+A program that does not set ``SLURM_CONTROLLER_ADDR`` now reaches the controller
+the CLI would (``SPUR_CONTROLLER_ADDR``, then ``[controller] hosts`` in
+``spur.conf``) instead of always ``localhost``. The descriptor's ``priority`` is
+sent instead of dropped, and a call that has no answer after 60 seconds returns
+``-1``.
+
 Read-only containers over gRPC
 ------------------------------
 

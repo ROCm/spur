@@ -89,8 +89,12 @@ REST-specific invariants are in `crates/spurctld/AGENTS.md`.
   takes the partition's default, as `--time=UNLIMITED` does.
 - It builds the job through `JobRequest` (`../execution/job-execution.md`, "Launch kind"). A
   request the shared rules refuse returns -1 without a call to the controller.
-- Controller address comes from `SLURM_CONTROLLER_ADDR` (not
-  `SPUR_CONTROLLER_ADDR`), default `http://localhost:6817`.
+- The controller address is `SLURM_CONTROLLER_ADDR`, else the CLI's (`SPUR_CONTROLLER_ADDR`,
+  then `[controller] hosts`), else `http://localhost:6817`. Calls carry the user's credential,
+  so localhost must never win over a configured controller.
+- Calls authenticate as the user running the process, through the same client as the CLI
+  (`spur_client::auth::connect`): a credential minted on the host under `plugin = "spur"`,
+  else the user's JWT. Without a JWT the call goes out anonymous.
 - To use it in place of libslurm, symlink `libslurm.so` to `libspur_compat.so`
   or relink the consumer; `LD_LIBRARY_PATH` alone does not make `-lslurm`
   resolve to the compat library.

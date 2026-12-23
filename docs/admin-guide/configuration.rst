@@ -3801,8 +3801,8 @@ Environment overrides
 
    Config-file fields are **not** overridable by environment variables.
    ``SPUR_CONTROLLER_ADDR`` is a CLI-level override that sets the controller address
-   for client commands (``sacctmgr``, ``scontrol``, ``spur token``); it does not
-   affect any ``spur.conf`` field.
+   for client commands (``sacctmgr``, ``scontrol``, ``spur token``) and the C FFI
+   library; it does not affect any ``spur.conf`` field.
 
 See Also
 --------

@@ -9,20 +9,57 @@
 mod types;
 
 use std::ffi::{CStr, CString};
+use std::future::Future;
 use std::os::raw::{c_char, c_int, c_uint};
 use std::sync::OnceLock;
+use std::time::Duration;
 
+use spur_client::auth::AuthChannel;
 use spur_core::job_request::{JobRequest, Sizing, Work};
+use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 
 use types::*;
 
-/// Global controller address (set via SLURM_CONTROLLER_ADDR env var or slurm_init).
+/// How long a call may take, from dialing to the reply. Longer than the 30 seconds a `job_submit`
+/// hook may run, so that a submission the controller is still working on is not reported as failed.
+const CALL_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Global controller address, resolved on the first call.
 static CONTROLLER_ADDR: OnceLock<String> = OnceLock::new();
 
 fn controller_addr() -> &'static str {
     CONTROLLER_ADDR.get_or_init(|| {
-        std::env::var("SLURM_CONTROLLER_ADDR").unwrap_or_else(|_| "http://localhost:6817".into())
+        let env = |name: &str| std::env::var(name).ok();
+        resolve_controller_addr(env, spur_client::spur_config::controller_endpoints)
     })
+}
+
+/// `SLURM_CONTROLLER_ADDR`, else the controller the CLI would use. Localhost is the last resort:
+/// calls carry the user's credential, and there any local user may be the one listening.
+fn resolve_controller_addr(
+    env: impl Fn(&str) -> Option<String>,
+    configured: impl FnOnce() -> Option<String>,
+) -> String {
+    let set = |name| env(name).filter(|addr| !addr.trim().is_empty());
+    set("SLURM_CONTROLLER_ADDR")
+        .or_else(|| set("SPUR_CONTROLLER_ADDR"))
+        .or_else(configured)
+        .unwrap_or_else(|| "http://localhost:6817".into())
+}
+
+/// A client whose calls carry the calling user's credential. Dial only through it: a call without
+/// one is anonymous, and refused under `[auth] mode = "required"`.
+async fn controller() -> Option<SlurmControllerClient<AuthChannel>> {
+    let channel = spur_client::auth::connect(controller_addr()).await.ok()?;
+    Some(spur_proto::controller_client(channel))
+}
+
+/// `None` as well when the controller takes too long: a C caller has no way to give up on a call.
+async fn within_deadline<T>(call: impl Future<Output = Option<T>>) -> Option<T> {
+    tokio::time::timeout(CALL_DEADLINE, call)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Global tokio runtime for async operations.
@@ -67,11 +104,10 @@ pub extern "C" fn slurm_submit_batch_job(
     let Ok(spec) = job_request(unsafe { &*desc }).into_spec() else {
         return -1;
     };
-    let result = runtime().block_on(async {
+    let result = runtime().block_on(within_deadline(async {
         use spur_proto::proto::SubmitJobRequest;
 
-        let channel = spur_client::connect_channel(controller_addr()).await.ok()?;
-        let mut client = spur_proto::controller_client(channel);
+        let mut client = controller().await?;
 
         let resp = client
             .submit_job(SubmitJobRequest {
@@ -81,7 +117,7 @@ pub extern "C" fn slurm_submit_batch_job(
             .ok()?;
 
         Some(resp.into_inner().job_id)
-    });
+    }));
 
     match result {
         Some(id) => {
@@ -106,16 +142,15 @@ pub extern "C" fn slurm_load_jobs(
         return -1;
     }
 
-    let result = runtime().block_on(async {
+    let result = runtime().block_on(within_deadline(async {
         use spur_proto::proto::GetJobsRequest;
 
-        let channel = spur_client::connect_channel(controller_addr()).await.ok()?;
-        let mut client = spur_proto::controller_client(channel);
+        let mut client = controller().await?;
 
         let resp = client.get_jobs(GetJobsRequest::default()).await.ok()?;
 
         Some(resp.into_inner().jobs)
-    });
+    }));
 
     match result {
         Some(jobs) => {
@@ -182,16 +217,15 @@ pub extern "C" fn slurm_load_node(
         return -1;
     }
 
-    let result = runtime().block_on(async {
+    let result = runtime().block_on(within_deadline(async {
         use spur_proto::proto::GetNodesRequest;
 
-        let channel = spur_client::connect_channel(controller_addr()).await.ok()?;
-        let mut client = spur_proto::controller_client(channel);
+        let mut client = controller().await?;
 
         let resp = client.get_nodes(GetNodesRequest::default()).await.ok()?;
 
         Some(resp.into_inner().nodes)
-    });
+    }));
 
     match result {
         Some(nodes) => {
@@ -234,11 +268,10 @@ pub extern "C" fn slurm_load_partitions(
         return -1;
     }
 
-    let result = runtime().block_on(async {
+    let result = runtime().block_on(within_deadline(async {
         use spur_proto::proto::GetPartitionsRequest;
 
-        let channel = spur_client::connect_channel(controller_addr()).await.ok()?;
-        let mut client = spur_proto::controller_client(channel);
+        let mut client = controller().await?;
 
         let resp = client
             .get_partitions(GetPartitionsRequest::default())
@@ -246,7 +279,7 @@ pub extern "C" fn slurm_load_partitions(
             .ok()?;
 
         Some(resp.into_inner().partitions)
-    });
+    }));
 
     match result {
         Some(parts) => {
@@ -279,11 +312,10 @@ pub extern "C" fn slurm_load_partitions(
 /// Kill (cancel) a job.
 #[no_mangle]
 pub extern "C" fn slurm_kill_job(job_id: c_uint, signal: u16, _flags: u16) -> c_int {
-    let result = runtime().block_on(async {
+    let result = runtime().block_on(within_deadline(async {
         use spur_proto::proto::CancelJobRequest;
 
-        let channel = spur_client::connect_channel(controller_addr()).await.ok()?;
-        let mut client = spur_proto::controller_client(channel);
+        let mut client = controller().await?;
 
         client
             .cancel_job(CancelJobRequest {
@@ -295,7 +327,7 @@ pub extern "C" fn slurm_kill_job(job_id: c_uint, signal: u16, _flags: u16) -> c_
             .ok()?;
 
         Some(())
-    });
+    }));
 
     match result {
         Some(()) => 0,
@@ -450,15 +482,38 @@ mod tests {
         JobSpec::from_wire(job_request(desc).into_spec().unwrap().to_wire()).unwrap()
     }
 
-    /// A controller that records the method of every call and implements none.
+    const TOKEN: &str = "ffi-test-token";
+
+    #[derive(Debug, PartialEq)]
+    struct Call {
+        method: String,
+        authorization: Option<String>,
+    }
+
+    /// A controller that records every call and implements none.
     #[derive(Clone, Default)]
     struct StubController {
-        calls: std::sync::Arc<Mutex<Vec<String>>>,
+        calls: std::sync::Arc<Mutex<Vec<Call>>>,
     }
 
     impl StubController {
-        /// Serve it as the controller every exported function dials.
+        /// The controller every exported function dials. The library reads its address once per
+        /// process, so tests share one and take turns by holding the guard.
+        fn exclusive() -> std::sync::MutexGuard<'static, Self> {
+            static STUB: OnceLock<Mutex<StubController>> = OnceLock::new();
+            STUB.get_or_init(|| Mutex::new(Self::start()))
+                .lock()
+                .unwrap()
+        }
+
         fn start() -> Self {
+            // A credential of the test's own, whatever this host's config and token file say.
+            // SAFETY: only the calls these tests make, which come later, read these variables.
+            unsafe {
+                std::env::set_var("SPUR_CONF", "/nonexistent/spur.conf");
+                std::env::set_var("SPUR_AUTH_PLUGIN", "jwt");
+                std::env::set_var(spur_client::auth::TOKEN_ENV, TOKEN);
+            }
             let stub = Self::default();
             let addr = runtime().block_on(async {
                 let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -474,7 +529,7 @@ mod tests {
             stub
         }
 
-        fn take_calls(&self) -> Vec<String> {
+        fn take_calls(&self) -> Vec<Call> {
             std::mem::take(&mut *self.calls.lock().unwrap())
         }
     }
@@ -493,15 +548,18 @@ mod tests {
         }
 
         fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
-            let method = request.uri().path().rsplit('/').next().unwrap();
-            self.calls.lock().unwrap().push(method.into());
+            let header = request.headers().get("authorization");
+            self.calls.lock().unwrap().push(Call {
+                method: request.uri().path().rsplit('/').next().unwrap().into(),
+                authorization: header.map(|value| value.to_str().unwrap().into()),
+            });
             std::future::ready(Ok(tonic::Status::unimplemented("stub").into_http()))
         }
     }
 
     #[test]
     fn a_refused_descriptor_never_reaches_the_controller() {
-        let controller = StubController::start();
+        let controller = StubController::exclusive();
         let mut job_id = 0;
 
         let no_script = SlurmJobDescMsg::default();
@@ -509,7 +567,65 @@ mod tests {
         assert!(controller.take_calls().is_empty());
 
         assert_eq!(slurm_submit_batch_job(&batch_desc(), &mut job_id), -1);
-        assert_eq!(controller.take_calls(), ["SubmitJob"]);
+        assert_eq!(controller.take_calls().len(), 1);
+    }
+
+    #[test]
+    fn localhost_is_dialed_only_when_no_controller_is_configured() {
+        let resolve = |env: &[(&str, &str)], configured: Option<&str>| {
+            resolve_controller_addr(
+                |name| {
+                    let set = env.iter().find(|(key, _)| *key == name);
+                    set.map(|(_, addr)| addr.to_string())
+                },
+                || configured.map(Into::into),
+            )
+        };
+        let slurm = ("SLURM_CONTROLLER_ADDR", "http://slurm:6817");
+        let spur = ("SPUR_CONTROLLER_ADDR", "http://spur:6817");
+        let configured = "http://ctl-1:6817,http://ctl-2:6817";
+
+        assert_eq!(resolve(&[slurm, spur], Some(configured)), slurm.1);
+        assert_eq!(resolve(&[spur], Some(configured)), spur.1);
+        assert_eq!(resolve(&[], Some(configured)), configured);
+        let blank = [("SLURM_CONTROLLER_ADDR", ""), ("SPUR_CONTROLLER_ADDR", " ")];
+        assert_eq!(resolve(&blank, Some(configured)), configured);
+        assert_eq!(resolve(&[], None), "http://localhost:6817");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_gets_no_answer_fails() {
+        assert_eq!(
+            within_deadline(std::future::pending::<Option<()>>()).await,
+            None
+        );
+        assert_eq!(within_deadline(async { Some(7) }).await, Some(7));
+    }
+
+    #[test]
+    fn every_call_carries_the_callers_credential() {
+        let controller = StubController::exclusive();
+
+        slurm_submit_batch_job(&batch_desc(), &mut 0);
+        slurm_load_jobs(0, &mut std::ptr::null_mut(), 0);
+        slurm_load_node(0, &mut std::ptr::null_mut(), 0);
+        slurm_load_partitions(0, &mut std::ptr::null_mut(), 0);
+        slurm_kill_job(1, 0, 0);
+
+        let methods = [
+            "SubmitJob",
+            "GetJobs",
+            "GetNodes",
+            "GetPartitions",
+            "CancelJob",
+        ];
+        assert_eq!(
+            controller.take_calls(),
+            methods.map(|method| Call {
+                method: method.into(),
+                authorization: Some(format!("Bearer {TOKEN}")),
+            })
+        );
     }
 
     #[test]
