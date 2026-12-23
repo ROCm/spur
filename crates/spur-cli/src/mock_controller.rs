@@ -841,8 +841,8 @@ pub(crate) async fn spawn() -> (SocketAddr, StepCapture) {
 /// Dial the mock through the same helper production code uses.
 pub(crate) async fn client(
     addr: SocketAddr,
-) -> SlurmControllerClient<crate::authclient::AuthChannel> {
-    let channel = crate::authclient::connect(&format!("http://{addr}"))
+) -> SlurmControllerClient<spur_client::auth::AuthChannel> {
+    let channel = spur_client::auth::connect(&format!("http://{addr}"))
         .await
         .expect("connect to mock controller");
     spur_proto::controller_client(channel)
@@ -852,11 +852,11 @@ pub(crate) async fn client(
 /// fails. Lets tests drive the RPC-failure path without a server.
 pub(crate) fn lazy_client(
     addr: SocketAddr,
-) -> SlurmControllerClient<crate::authclient::AuthChannel> {
+) -> SlurmControllerClient<spur_client::auth::AuthChannel> {
     let channel = Endpoint::from_shared(format!("http://{addr}"))
         .expect("valid endpoint")
         .connect_lazy();
-    spur_proto::controller_client(crate::authclient::wrap_with_audience(
+    spur_proto::controller_client(spur_client::auth::wrap_with_audience(
         channel,
         &format!("http://{addr}"),
     ))

@@ -7,7 +7,11 @@
 //! endpoints, rotating to the next endpoint when one is unreachable. The helper
 //! is service-agnostic: callers wrap the returned channel in whatever generated
 //! client they need (e.g. `spur_proto::controller_client(channel)`, which
-//! applies the shared `MAX_GRPC_MESSAGE_SIZE` limit).
+//! applies the shared `MAX_GRPC_MESSAGE_SIZE` limit). [`auth`] adds the caller's
+//! credential to a dialed channel.
+
+pub mod auth;
+pub mod spur_config;
 
 use std::time::Duration;
 

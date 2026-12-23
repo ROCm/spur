@@ -3,7 +3,7 @@
 
 //! Controller channel that attaches the caller's credential.
 //!
-//! Every CLI subcommand connects through [`connect`]. JWT plugins attach a cached
+//! First-party clients connect through [`connect`]. JWT plugins attach a cached
 //! bearer for the channel lifetime. Native `plugin = "spur"` mints a fresh
 //! audience-bound credential on every RPC — tonic interceptors are synchronous,
 //! so that mint is blocking.
@@ -18,7 +18,7 @@ use tonic::transport::Channel;
 use tonic::{Request, Status};
 
 /// Environment variable holding a JWT credential, checked before the on-disk token.
-pub(crate) const TOKEN_ENV: &str = "SPUR_AUTH_TOKEN";
+pub const TOKEN_ENV: &str = "SPUR_AUTH_TOKEN";
 
 /// Override `[auth] plugin` without rewriting the config file (tests and login-host debugging).
 const PLUGIN_ENV: &str = "SPUR_AUTH_PLUGIN";
@@ -108,33 +108,6 @@ fn mint_failure_text(error: &MintError, in_container: bool) -> String {
     }
 }
 
-/// Refuse at submission a `--container-mounts` source that would bind the node's
-/// mint socket into a container that was not granted it. The check is lexical and
-/// uses this host's socket path, so the agent keeps its own check against the
-/// resolved paths on the compute node as a backstop.
-pub fn refuse_ungranted_socket_mounts(mounts: &[String], granted: bool) -> anyhow::Result<()> {
-    if granted || mounts.is_empty() {
-        return Ok(());
-    }
-    let cluster = native_cluster_name().unwrap_or_default();
-    let Ok(socket) = resolve_socket_path(&cluster) else {
-        return Ok(());
-    };
-    let entries = spur_core::container_mount::split(mounts)
-        .map_err(|e| anyhow::anyhow!("--container-mounts: {e}"))?;
-    for m in entries {
-        let source = m.split(':').next().unwrap_or_default().trim();
-        if spur_core::native_mint::mount_source_exposes_socket(source, &socket) {
-            anyhow::bail!(
-                "--container-mounts entry '{m}' would expose the credential socket {}, which \
-                 --container-auth-socket makes available; drop the mount or pass the flag",
-                socket.display()
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Read the caller's JWT: `$SPUR_AUTH_TOKEN`, else `~/.spur/token`.
 ///
 /// Unused when `[auth] plugin = "spur"`: that path mints from the local socket
@@ -197,7 +170,8 @@ fn interceptor(_audience: &str) -> AuthInterceptor {
     }
 }
 
-fn native_cluster_name() -> anyhow::Result<String> {
+/// The cluster whose credential mint this host uses.
+pub fn native_cluster_name() -> anyhow::Result<String> {
     let path_str = std::env::var("SPUR_CONF").unwrap_or_else(|_| "/etc/spur/spur.conf".to_string());
     if let Ok(cfg) = spur_core::config::SlurmConfig::load_from_file(std::path::Path::new(&path_str))
     {
@@ -214,7 +188,7 @@ fn native_cluster_name() -> anyhow::Result<String> {
         })
 }
 
-/// The CLI's own `[spurd]` channel/mint timeouts, read from the same config file
+/// The client's own `[spurd]` channel/mint timeouts, read from the same config file
 /// `auth_plugin()` uses — so a cluster that tunes these for spurd gets the same
 /// values here instead of a constant hardcoded independently of that config.
 fn spurd_config() -> spur_core::config::SpurdConfig {
@@ -249,13 +223,12 @@ pub fn wrap_with_audience(channel: Channel, audience: &str) -> AuthChannel {
 /// verifier's audience and boot epoch, then mints against those values.
 pub async fn connect(endpoints: &str) -> anyhow::Result<AuthChannel> {
     let cfg = spurd_config();
-    let timeouts = spur_client::ChannelTimeouts {
+    let timeouts = crate::ChannelTimeouts {
         connect: cfg.controller_connect_timeout(),
         keep_alive_interval: cfg.controller_keepalive_interval(),
         keep_alive_timeout: cfg.controller_keepalive_timeout(),
     };
-    let (channel, _) =
-        spur_client::connect_channel_tracked_with_timeouts(endpoints, timeouts).await?;
+    let (channel, _) = crate::connect_channel_tracked_with_timeouts(endpoints, timeouts).await?;
     if plugin_is_spur() {
         return wrap_after_controller_ping(channel).await;
     }
@@ -315,6 +288,7 @@ mod tests {
     /// Both env cases live in ONE test on purpose: the variable is process-global, so two tests
     /// mutating it run concurrently under the default test harness and race each other.
     #[test]
+    #[serial_test::serial(env_injection)]
     fn env_token_is_trimmed_and_blank_is_not_a_credential() {
         // SAFETY: this is the only test that touches TOKEN_ENV, so no other thread reads it here.
         unsafe { std::env::set_var(TOKEN_ENV, "  abc123\n") };
@@ -432,52 +406,6 @@ mod tests {
             let name = User::from_uid(Uid::from_raw(uid)).unwrap().unwrap().name;
             assert_eq!(cred.user, name);
         }
-    }
-
-    /// One test because `$SPUR_AUTH_SOCKET` is process-global; serial because other tests
-    /// clear every `SPUR_*` variable.
-    #[test]
-    #[serial_test::serial(env_injection)]
-    fn ungranted_mounts_of_the_socket_are_refused_at_submission() {
-        let prev = std::env::var_os("SPUR_AUTH_SOCKET");
-        unsafe { std::env::set_var("SPUR_AUTH_SOCKET", "/run/spur/c1/auth.sock") };
-        let mounts = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let refused = refuse_ungranted_socket_mounts(&mounts(&["/run/spur:/run/spur"]), false);
-        let socket_ro =
-            refuse_ungranted_socket_mounts(&mounts(&["/run/spur/c1/auth.sock:/s:ro"]), false);
-        let granted = refuse_ungranted_socket_mounts(&mounts(&["/run/spur:/run/spur"]), true);
-        let unrelated = refuse_ungranted_socket_mounts(&mounts(&["/data:/data"]), false);
-        let second_listed =
-            refuse_ungranted_socket_mounts(&mounts(&["/data:/data, /run/spur : /s"]), false);
-        let sbatch = crate::sbatch::build_sbatch_job_spec(
-            <crate::sbatch::SbatchArgs as clap::Parser>::parse_from([
-                "sbatch",
-                "--container-image=img.sqsh",
-                "--container-mounts=/run/spur:/run/spur",
-                "--wrap=true",
-            ]),
-            None,
-            "sbatch",
-        );
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("SPUR_AUTH_SOCKET", v),
-                None => std::env::remove_var("SPUR_AUTH_SOCKET"),
-            }
-        }
-        assert!(refused
-            .unwrap_err()
-            .to_string()
-            .contains("--container-auth-socket"));
-        assert!(socket_ro.is_err());
-        assert!(granted.is_ok(), "the flag allows the mount");
-        assert!(unrelated.is_ok());
-        let second_listed = second_listed.unwrap_err().to_string();
-        assert!(
-            second_listed.contains("'/run/spur : /s'"),
-            "{second_listed}"
-        );
-        assert!(sbatch.is_err(), "sbatch refuses it before submitting");
     }
 
     #[test]

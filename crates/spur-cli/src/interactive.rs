@@ -34,7 +34,7 @@ const KEEPALIVE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// these pings the controller's InactiveLimit reaper would reclaim a live
 /// allocation.
 pub fn spawn_keepalive(
-    client: SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: SlurmControllerClient<spur_client::auth::AuthChannel>,
     controller: String,
     job_id: u32,
     user: String,
@@ -77,7 +77,7 @@ pub fn spawn_keepalive(
 /// it again would leave every later ping on the same cut-off controller until
 /// the reaper takes a live allocation.
 async fn keepalive_once(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     controller: &str,
     job_id: u32,
     user: &str,
@@ -90,7 +90,7 @@ async fn keepalive_once(
     for endpoint in keepalive_endpoints(controller) {
         let channel = match tokio::time::timeout(
             KEEPALIVE_RPC_TIMEOUT,
-            crate::authclient::connect(&endpoint),
+            spur_client::auth::connect(&endpoint),
         )
         .await
         {
@@ -121,7 +121,7 @@ fn keepalive_endpoints(controller: &str) -> Vec<String> {
 }
 
 async fn ping(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     user: &str,
 ) -> Result<(), String> {
@@ -151,14 +151,14 @@ pub(crate) fn agent_port_or_default(port: u32) -> u32 {
 ///
 /// Native `plugin = "spur"` Pings the agent for audience/epoch, then mints a
 /// matching credential. JWT plugins attach `$SPUR_AUTH_TOKEN` / `~/.spur/token`.
-pub async fn connect_agent(addr: &str) -> Result<SlurmAgentClient<crate::authclient::AuthChannel>> {
+pub async fn connect_agent(addr: &str) -> Result<SlurmAgentClient<spur_client::auth::AuthChannel>> {
     let channel = spur_client::connect_channel(addr)
         .await
         .context("cannot connect to agent")?;
-    let wrapped = if crate::authclient::plugin_is_spur() {
-        crate::authclient::wrap_after_agent_ping(channel).await?
+    let wrapped = if spur_client::auth::plugin_is_spur() {
+        spur_client::auth::wrap_after_agent_ping(channel).await?
     } else {
-        crate::authclient::wrap_with_audience(channel, addr)
+        spur_client::auth::wrap_with_audience(channel, addr)
     };
     Ok(SlurmAgentClient::new(wrapped)
         .max_decoding_message_size(spur_proto::MAX_GRPC_MESSAGE_SIZE)
@@ -180,7 +180,7 @@ pub fn current_user() -> Result<String> {
 /// when `SPUR_JOB_ID` / `SLURM_JOB_ID` matches *job_id*; otherwise use *known_owner*
 /// when the caller already fetched the job, then `GetJob`; fall back to the local login name.
 pub async fn job_caller_user(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     known_owner: Option<&str>,
 ) -> Result<String> {
@@ -219,7 +219,7 @@ fn allocation_env_job_user(job_id: u32) -> Option<String> {
 /// Username for cancel RPCs when submit-time ``whoami`` may differ from the
 /// controller's bound owner (for example after JWT submit).
 pub async fn resolve_job_owner_for_cancel(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     submit_user: &str,
 ) -> String {
@@ -238,7 +238,7 @@ pub async fn resolve_job_owner_for_cancel(
 
 /// Spawn a Ctrl-C handler that cancels `job_id` and exits 130.
 pub fn install_ctrl_c_cancel(
-    client: SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     submit_user: String,
     tool: &'static str,
@@ -268,7 +268,7 @@ pub fn install_ctrl_c_cancel(
 /// Native plugin callers mint from the local socket in the child; copying a
 /// JWT would paper over that and reuse a long-lived bearer.
 pub fn inherit_auth_token(cmd: &mut tokio::process::Command) {
-    if crate::authclient::plugin_is_spur() {
+    if spur_client::auth::plugin_is_spur() {
         cmd.env_remove("SPUR_AUTH_TOKEN");
         return;
     }
@@ -278,7 +278,7 @@ pub fn inherit_auth_token(cmd: &mut tokio::process::Command) {
             return;
         }
     }
-    if let Some(token) = crate::authclient::load_token() {
+    if let Some(token) = spur_client::auth::load_token() {
         cmd.env("SPUR_AUTH_TOKEN", token);
     }
 }
@@ -304,7 +304,7 @@ pub struct InteractiveSessionHandle {
 /// Returns `Err(tonic::Status)` on RPC failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_interactive_session(
-    agent: &mut SlurmAgentClient<crate::authclient::AuthChannel>,
+    agent: &mut SlurmAgentClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     step_id: u32,
     argv: Vec<String>,
@@ -443,7 +443,7 @@ pub async fn drive_interactive_session(handle: InteractiveSessionHandle) -> Resu
 /// Run a full interactive PTY session over the InteractiveSession RPC.
 /// Returns the remote exit code.
 pub async fn run_interactive_session(
-    agent: &mut SlurmAgentClient<crate::authclient::AuthChannel>,
+    agent: &mut SlurmAgentClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     step_id: u32,
     argv: Vec<String>,

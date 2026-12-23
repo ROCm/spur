@@ -61,7 +61,7 @@ fn abbreviates(key: &str, word: &str) -> bool {
 }
 
 pub async fn show(controller: &str, query: &TopologyQuery) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);

@@ -64,7 +64,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         .transpose()?
         .unwrap_or_default();
 
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel.clone());
