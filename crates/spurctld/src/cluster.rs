@@ -29,6 +29,7 @@ use spur_core::job::{
     effective_gpus, effective_memory_mb, ClientEndRefusal, Job, JobId, JobSpec, JobState,
     NodeCompleteError, PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
 };
+use spur_core::job_validate::{self, SpecError};
 use spur_core::k0s::{K0sClusterState, K8sJobCluster};
 use spur_core::node::{Node, NodeEvent, NodeSource, NodeState};
 use spur_core::partition::{requested_partition_names, Partition, PreemptMode};
@@ -474,6 +475,12 @@ impl SubmitError {
 
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
+    }
+}
+
+impl From<SpecError> for SubmitError {
+    fn from(error: SpecError) -> Self {
+        Self::invalid(error.to_string())
     }
 }
 
@@ -1772,13 +1779,7 @@ impl ClusterManager {
         // EnforcePartLimits mirrors Slurm: only a wall-time the user actually
         // requested is subject to submit-time rejection, never one we auto-fill.
         let user_requested_time = spec.time_limit.is_some();
-        if let Some(tl) = spec.time_limit.as_ref() {
-            if tl.num_seconds() < 0 {
-                return Err(SubmitError::invalid(
-                    "requested time limit must not be negative",
-                ));
-            }
-        }
+        job_validate::check_time_limits(&spec)?;
 
         validate_user_account(&spec, &self.association_cache, &config.accounting)?;
         // Default QoS must resolve before the partition ACL, or `allow_qos` sees
@@ -1876,7 +1877,7 @@ impl ClusterManager {
         // The hook may rewrite constraint and GPU fields that were validated above.
         spur_core::constraints::validate(&spec).map_err(SubmitError::invalid)?;
         // After the hook: it may drop the GPU request the per-GPU options need.
-        validate_per_gpu_options(&spec)?;
+        job_validate::check_per_gpu(&spec)?;
 
         // Re-validate partition limits when this filled a value: EnforcePartLimits
         // would otherwise only catch a breach at schedule time.
@@ -15135,42 +15136,6 @@ fn apply_default_cpu_per_gpu(
     let agreed = first.filter(|_| requested.iter().all(|p| p.def_cpu_per_gpu == first));
     spec.cpus_per_gpu = agreed.or(scheduler_default);
     spec.cpus_per_gpu.is_some()
-}
-
-/// The CLI resolves option sources, so these fire only for a genuine double
-/// request or a REST/gRPC client that sets both.
-fn validate_per_gpu_options(spec: &JobSpec) -> Result<(), SubmitError> {
-    let memory_options = [
-        spec.memory_per_node_mb.is_some(),
-        spec.memory_per_cpu_mb.is_some(),
-        spec.memory_per_gpu_mb.is_some(),
-    ];
-    if memory_options.iter().filter(|set| **set).count() > 1 {
-        return Err(SubmitError::invalid(
-            "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive",
-        ));
-    }
-    if spec.cpus_per_gpu == Some(0) {
-        return Err(SubmitError::invalid("--cpus-per-gpu must be at least 1"));
-    }
-    if spec.cpus_per_gpu.is_some() && !spec.cpus_per_task_unset {
-        return Err(SubmitError::invalid(
-            "--cpus-per-gpu cannot be combined with --cpus-per-task (-c)",
-        ));
-    }
-    let has_gpus = !matches!(
-        spur_core::gpu_request::resolve_gpu_demand(spec),
-        Ok(spur_core::gpu_request::GpuDemand::None)
-    );
-    if spec.cpus_per_gpu.is_some() && !has_gpus {
-        return Err(SubmitError::invalid(
-            "--cpus-per-gpu requires a GPU request",
-        ));
-    }
-    if spec.memory_per_gpu_mb.is_some() && !has_gpus {
-        return Err(SubmitError::invalid("--mem-per-gpu requires a GPU request"));
-    }
-    Ok(())
 }
 
 /// Fill in a job's wall-time when none was requested. Each requested partition

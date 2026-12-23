@@ -1,0 +1,233 @@
+// Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Rules a submitted job spec must pass that need no cluster state, whichever client built it.
+//! The controller re-runs them, so a client that skips them gains nothing.
+
+use crate::gpu_request::{resolve_gpu_demand, GpuDemand};
+use crate::job::JobSpec;
+use crate::job_wire::{normalize_mounts, WireError};
+use crate::launch_kind::{LaunchContradiction, LaunchFlags};
+
+/// Why a submitted spec is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SpecError {
+    #[error(transparent)]
+    ContainerMounts(#[from] WireError),
+    #[error(transparent)]
+    Contradiction(#[from] LaunchContradiction),
+    #[error("job script or argv is required")]
+    MissingCommand,
+    #[error("requested time limit must not be negative")]
+    NegativeTimeLimit,
+    #[error("--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive")]
+    MemoryForms,
+    #[error("--cpus-per-gpu must be at least 1")]
+    ZeroCpusPerGpu,
+    #[error("--cpus-per-gpu cannot be combined with --cpus-per-task (-c)")]
+    CpusPerGpuWithCpusPerTask,
+    #[error("{0} requires a GPU request")]
+    NeedsGpus(&'static str),
+}
+
+/// Every rule, in the order the controller applies them: what a client runs before it submits.
+pub fn validate(spec: &JobSpec) -> Result<(), SpecError> {
+    normalize_mounts(&spec.container_mounts)?;
+    check_launch(spec)?;
+    check_time_limits(spec)?;
+    check_per_gpu(spec)
+}
+
+/// The launch flags describe one kind of job, and that kind has something to run.
+pub fn check_launch(spec: &JobSpec) -> Result<(), SpecError> {
+    let flags = LaunchFlags::from(spec);
+    if let Some(contradiction) = flags.contradiction() {
+        return Err(contradiction.into());
+    }
+    if flags.kind().needs_command() && spec.argv.is_empty() {
+        return Err(SpecError::MissingCommand);
+    }
+    Ok(())
+}
+
+pub fn check_time_limits(spec: &JobSpec) -> Result<(), SpecError> {
+    if spec.time_limit.is_some_and(|limit| limit.num_seconds() < 0) {
+        return Err(SpecError::NegativeTimeLimit);
+    }
+    Ok(())
+}
+
+/// The memory forms and per-GPU options against what they exclude and need. The CLI resolves
+/// option sources first, so for its users this fires only on a genuine double request.
+pub fn check_per_gpu(spec: &JobSpec) -> Result<(), SpecError> {
+    let memory_forms = [
+        spec.memory_per_node_mb.is_some(),
+        spec.memory_per_cpu_mb.is_some(),
+        spec.memory_per_gpu_mb.is_some(),
+    ];
+    if memory_forms.iter().filter(|set| **set).count() > 1 {
+        return Err(SpecError::MemoryForms);
+    }
+    if spec.cpus_per_gpu == Some(0) {
+        return Err(SpecError::ZeroCpusPerGpu);
+    }
+    if spec.cpus_per_gpu.is_some() && !spec.cpus_per_task_unset {
+        return Err(SpecError::CpusPerGpuWithCpusPerTask);
+    }
+    if !matches!(resolve_gpu_demand(spec), Ok(GpuDemand::None)) {
+        return Ok(());
+    }
+    if spec.cpus_per_gpu.is_some() {
+        return Err(SpecError::NeedsGpus("--cpus-per-gpu"));
+    }
+    if spec.memory_per_gpu_mb.is_some() {
+        return Err(SpecError::NeedsGpus("--mem-per-gpu"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A script job that passes every rule.
+    fn batch() -> JobSpec {
+        JobSpec {
+            script: Some("#!/bin/bash\ntrue\n".into()),
+            ..Default::default()
+        }
+    }
+
+    fn message(result: Result<(), SpecError>) -> String {
+        result.expect_err("refused").to_string()
+    }
+
+    #[test]
+    fn a_plain_batch_job_passes() {
+        assert_eq!(validate(&batch()), Ok(()));
+    }
+
+    #[test]
+    fn contradictory_flags_are_refused() {
+        let salloc_and_srun = JobSpec {
+            interactive: true,
+            srun_job: true,
+            ..batch()
+        };
+        assert_eq!(
+            validate(&salloc_and_srun),
+            Err(LaunchContradiction::InteractiveWithSrun.into())
+        );
+        let pty_alone = JobSpec {
+            pty: true,
+            ..batch()
+        };
+        assert_eq!(
+            validate(&pty_alone),
+            Err(LaunchContradiction::PtyWithoutSrun.into())
+        );
+    }
+
+    #[test]
+    fn a_workload_needs_argv() {
+        let workload = |argv: &[&str]| JobSpec {
+            script: None,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            ..batch()
+        };
+        assert_eq!(
+            message(validate(&workload(&[]))),
+            "job script or argv is required"
+        );
+        assert_eq!(validate(&workload(&["true"])), Ok(()));
+    }
+
+    #[test]
+    fn a_negative_time_limit_is_refused() {
+        let limited = |seconds| JobSpec {
+            time_limit: Some(chrono::Duration::seconds(seconds)),
+            ..batch()
+        };
+        assert_eq!(
+            message(validate(&limited(-1))),
+            "requested time limit must not be negative"
+        );
+        assert_eq!(validate(&limited(0)), Ok(()));
+    }
+
+    #[test]
+    fn a_malformed_mount_is_refused_with_the_decoders_message() {
+        let spec = JobSpec {
+            container_mounts: vec!["/scratch".into()],
+            ..batch()
+        };
+        let decoder = JobSpec::from_wire(spec.to_wire()).expect_err("the decoder refuses it too");
+        assert_eq!(message(validate(&spec)), decoder.to_string());
+    }
+
+    #[test]
+    fn every_pair_of_memory_forms_is_refused() {
+        let forms: [fn(&mut JobSpec); 3] = [
+            |s| s.memory_per_node_mb = Some(1024),
+            |s| s.memory_per_cpu_mb = Some(512),
+            |s| s.memory_per_gpu_mb = Some(2048),
+        ];
+        let gpu_job = || JobSpec {
+            gres: vec!["gpu:1".into()],
+            ..batch()
+        };
+        for (i, first) in forms.iter().enumerate() {
+            let mut alone = gpu_job();
+            first(&mut alone);
+            assert_eq!(validate(&alone), Ok(()), "form {i}");
+            for second in &forms[i + 1..] {
+                let mut both = alone.clone();
+                second(&mut both);
+                assert_eq!(
+                    message(validate(&both)),
+                    "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpus_per_gpu_must_be_positive_and_excludes_cpus_per_task() {
+        let spec = |cpus_per_gpu, cpus_per_task_unset| JobSpec {
+            gres: vec!["gpu:2".into()],
+            cpus_per_gpu: Some(cpus_per_gpu),
+            cpus_per_task_unset,
+            ..batch()
+        };
+        assert_eq!(validate(&spec(8, true)), Ok(()));
+        assert_eq!(
+            message(validate(&spec(0, true))),
+            "--cpus-per-gpu must be at least 1"
+        );
+        assert_eq!(
+            message(validate(&spec(8, false))),
+            "--cpus-per-gpu cannot be combined with --cpus-per-task (-c)"
+        );
+    }
+
+    #[test]
+    fn per_gpu_options_need_a_gpu_request() {
+        let cpus = JobSpec {
+            cpus_per_gpu: Some(8),
+            cpus_per_task_unset: true,
+            ..batch()
+        };
+        assert_eq!(
+            message(validate(&cpus)),
+            "--cpus-per-gpu requires a GPU request"
+        );
+        let memory = JobSpec {
+            memory_per_gpu_mb: Some(1024),
+            ..batch()
+        };
+        assert_eq!(
+            message(validate(&memory)),
+            "--mem-per-gpu requires a GPU request"
+        );
+    }
+}
