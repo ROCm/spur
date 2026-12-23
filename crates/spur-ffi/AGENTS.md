@@ -33,3 +33,6 @@ address are in `docs/knowledge/common/slurm-compatibility.md`.
 - Return 0 on success, -1 on error (Slurm convention).
 - All RPC-issuing calls block on one lazily initialized tokio runtime (`runtime()`,
   `OnceLock`) shared across FFI calls.
+- Reach the controller through `controller()`, which attaches the caller's credential, never
+  through `spur_client::connect_channel`. Add the new call to
+  `every_call_carries_the_callers_credential`.

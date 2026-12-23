@@ -128,8 +128,9 @@ pub fn load_token() -> Option<String> {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o077;
         if mode != 0 {
-            eprintln!(
-                "warning: ignoring {} because it is readable by other users (chmod 600 it)",
+            // Not printed: this also runs inside programs that load the FFI library.
+            tracing::warn!(
+                "ignoring {} because it is readable by other users (chmod 600 it)",
                 path.display()
             );
             return None;

@@ -20,7 +20,9 @@ The following work without modification:
   variable it injects into a job, so Slurm-aware software (MPI launchers, training
   frameworks) sees the ``SLURM_*`` names it expects.
 - **REST API and C FFI** — the REST surface and the FFI library remain
-  Slurm-compatible.
+  Slurm-compatible. The library connects to the controller the CLI would use, or
+  to ``SLURM_CONTROLLER_ADDR`` if that is set, with the CLI's credential if the
+  user has one.
 
 Configuration Differences
 -------------------------
