@@ -7,8 +7,8 @@ topologies; each is a switch tree, a set of node blocks, or flat (no
 locality).
 
 Agents never read this file. Each controller in a high-availability set loads
-its own copy at startup and on ``scontrol reconfigure``, like the rest of
-``spur.conf``: install the same file on every controller.
+its own copy at startup and when ``scontrol reconfigure`` runs: install the same
+file on every controller.
 
 Configuring the file
 --------------------
@@ -125,8 +125,10 @@ not registered are listed but do not fail validation, since nodes may register
 later. The revision is a digest of the parsed content; comments and whitespace
 do not change it.
 
-``scontrol reconfigure`` parses the file before applying anything. An invalid
-file fails the reconfigure and the running topology stays in place. The
+``scontrol reconfigure`` parses the leader's copy before applying anything. An
+invalid file there fails the reconfigure and the running topology stays in place.
+An invalid copy on another controller is logged, and that controller keeps its
+running topology. The
 controller logs the loaded revision and any warnings.
 
 Placement in a tree topology
@@ -225,13 +227,13 @@ drops. A job submitted to several partitions is placed with the topology of
 whichever partition it runs in.
 
 The partition's topology name is stored in the Raft log, but the topology file
-is not: like the rest of ``spur.conf``, ``reconfigure`` loads it only on the
-leader. A leader that does not define a partition's topology, such as a
-follower that took over without restarting since the file changed, does not
-place that partition's jobs with another topology. They wait, with a pending
-reason naming the partition and the topology, and the leader logs a warning.
-Deploy the same file to every controller and restart followers before relying
-on failover.
+is not: on ``reconfigure`` each controller loads its own copy. A leader that
+does not define a partition's topology, such as a follower whose copy of the
+file was missing or stale when ``reconfigure`` ran, does not place that
+partition's jobs with another topology. They wait, with a pending reason naming
+the partition and the topology, and the leader logs a warning. Deploy the same
+file to every controller before running ``reconfigure``; if one was missed,
+install it there and run ``reconfigure`` again.
 
 Legacy topology configuration
 -----------------------------

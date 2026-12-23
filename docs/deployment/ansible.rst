@@ -493,7 +493,8 @@ For upgrading a live cluster, see :doc:`upgrading`. For tearing a cluster down, 
    ``scontrol reconfigure``. Overwriting re-renders the whole file from the
    template, so hand edits to ``spur.conf`` are lost. The restart alone is not
    enough: once the controller has taken a Raft snapshot, it restores partitions
-   from that snapshot and ignores ``[[partitions]]``. Runtime partition changes
+   from that snapshot and ignores ``[[partitions]]``. The same holds for every
+   other Live field once a ``reconfigure`` has saved the live settings. Runtime partition changes
    made with ``scontrol create/update/delete`` are reset by the next
    ``reconfigure``; see :ref:`runtime-partitions`.
 

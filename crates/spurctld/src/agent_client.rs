@@ -50,11 +50,11 @@ impl Default for AgentChannelTuning {
     }
 }
 
-/// Swapped by `reconfigure`. Read per `connect()`, which builds a fresh channel every call, so a
+/// Swapped whenever live settings are applied. Read per `connect()`, which builds a fresh channel every call, so a
 /// change applies to the next RPC with nothing to invalidate.
 static TUNING: parking_lot::RwLock<Option<AgentChannelTuning>> = parking_lot::RwLock::new(None);
 
-/// Install channel tunables from config. Called at startup and on every reconfigure.
+/// Install channel tunables from config. Called at startup and whenever live settings are applied.
 pub fn set_channel_tuning(controller: &spur_core::config::ControllerConfig) {
     *TUNING.write() = Some(AgentChannelTuning {
         connect_secs: controller.agent_connect_timeout_secs,

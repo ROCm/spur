@@ -554,6 +554,11 @@ pub enum WalOperation {
     NodeInventoryUpdate {
         inventory: crate::config::NodeInventory,
     },
+    /// The live settings of the leader's `spur.conf`, saved by `scontrol reconfigure`.
+    /// Opaque text, so a later config change cannot break replaying this entry.
+    LiveSettingsUpdate {
+        settings: String,
+    },
     /// One node's copy exited in a multi-node run whose script runs on every
     /// node. Not a `JobNodeComplete`, so a controller that predates per-node
     /// endings stops replicating instead of ending the run the old way.
@@ -801,6 +806,7 @@ impl WalOperation {
             | Self::NodeUpdate { .. }
             | Self::NodeLabelsUpdate { .. }
             | Self::NodeInventoryUpdate { .. }
+            | Self::LiveSettingsUpdate { .. }
             | Self::TokenCreate { .. }
             | Self::TokenRevoke { .. }
             | Self::PartitionCreate { .. }
@@ -856,6 +862,7 @@ impl WalOperation {
             | Self::NodeUpdate { .. }
             | Self::NodeLabelsUpdate { .. }
             | Self::NodeInventoryUpdate { .. }
+            | Self::LiveSettingsUpdate { .. }
             | Self::TokenCreate { .. }
             | Self::TokenRevoke { .. }
             | Self::PartitionCreate { .. }
@@ -892,6 +899,17 @@ mod job_state_change_wal_tests {
             inventory.names.clone().unwrap(),
             ["n1".to_string()].into_iter().collect()
         );
+        assert_eq!(serde_json::to_string(&op).unwrap(), FROZEN);
+    }
+
+    #[test]
+    fn live_settings_update_has_a_stable_wire_form() {
+        const FROZEN: &str = r#"{"LiveSettingsUpdate":{"settings":"{\"cluster_name\":\"c\"}"}}"#;
+        let op: super::WalOperation = serde_json::from_str(FROZEN).unwrap();
+        let super::WalOperation::LiveSettingsUpdate { settings } = &op else {
+            panic!("live settings operation");
+        };
+        assert_eq!(settings, r#"{"cluster_name":"c"}"#);
         assert_eq!(serde_json::to_string(&op).unwrap(), FROZEN);
     }
 

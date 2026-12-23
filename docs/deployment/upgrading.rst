@@ -13,6 +13,41 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+``scontrol reconfigure`` applies on every controller
+----------------------------------------------------
+
+``scontrol reconfigure`` now saves the live settings of ``spur.conf`` in the Raft
+log, and every controller applies them, so a leader change no longer reverts
+them. What changes for operators:
+
+- Finish upgrading every controller before the first ``reconfigure``. An older
+  controller cannot read the new log entry and stops applying the log until it
+  is upgraded. With a majority of older controllers the entry could not commit
+  and every later write would wait behind it, so an upgraded leader refuses the
+  first ``reconfigure`` unless it and the controllers that confirm they can read
+  the entry make a majority. The error starts with ``reconfigure refused: too few
+  controllers can read saved live settings``; run it again once the upgrade is
+  done.
+- If ``reconfigure`` reports ``partitions were applied``, the partition changes
+  are in force but the live settings were not saved, or the save timed out and
+  may still complete. Run it again.
+- ``cluster_name`` is a Restart field: ``reconfigure`` no longer changes it.
+- Once a ``reconfigure`` has run, a restarted controller applies the saved
+  settings rather than a newer edit of its file. Editing a Live field and
+  restarting is no longer enough; run ``scontrol reconfigure``. This includes
+  ``deploy.yml`` with ``spur_overwrite_conf=true``: follow it with
+  ``reconfigure``.
+- ``reconfigure`` no longer loads Restart fields at all. A few of them used to
+  take partial effect on the leader (``auth.mode``, ``scheduler.max_jobs_per_cycle``,
+  ``controller.heartbeat_timeout_secs``); they now change only on restart.
+- The ``[auth]`` role lists (``cluster_admins``, ``admin_groups``,
+  ``operator_groups``, ``allow_uid_zero_administrator``) are Live fields: a
+  ``reconfigure`` grants or revokes them on every controller.
+- Do not downgrade a controller after a ``reconfigure`` has run on the new
+  release: the older binary cannot read the saved-settings entry in its log.
+
+See :ref:`the configuration reference <reconfigure-ha>`.
+
 AI NIC physical functions with virtual functions
 ------------------------------------------------
 
@@ -878,9 +913,11 @@ controller **before** upgrading:
 
    ``rolling_upgrade.yml`` and ``deploy.yml`` regenerate ``spur.conf`` from the
    toolkit template, which has no ``[auth]`` section, and restart the controllers.
-   On a toolkit-managed cluster, every job is visible from that restart until you
-   re-add ``private_data`` and restart every controller again. Every later run of
-   either playbook drops it again.
+   On a toolkit-managed cluster that has never run ``scontrol reconfigure``, every
+   job is visible from that restart until you re-add ``private_data`` and run
+   ``scontrol reconfigure``. Once a ``reconfigure`` has saved the setting it
+   survives the restart, but the next ``reconfigure`` on the regenerated file
+   drops it, so re-add it to the file after every run of either playbook.
 
 A request from a User that names another user no longer falls back to the caller's
 own jobs. In v0.14, ``squeue -u bob``, ``sprio -u bob``, and REST
@@ -898,8 +935,8 @@ also hides other users' ``sshare`` and ``sreport`` utilization figures. ``sprio`
 stays with ``"jobs"``. Set the categories only where that narrower view is what
 you want, and upgrade ``spur-cli`` together with ``spurctld``.
 
-``scontrol reconfigure`` applies ``private_data`` on the leader only; restart every
-controller after changing it. During a rolling upgrade, visibility depends on which
+``scontrol reconfigure`` applies ``private_data`` on every controller once all of
+them are upgraded. During a rolling upgrade, visibility depends on which
 controller serves the request, but it is never wider than the new configuration
 allows.
 
@@ -1296,9 +1333,9 @@ margin, ``[cgroup] cleanup_timeout_secs`` and the epilog bound). A node reports
 only after the job is killed and its cgroup cleanup finishes, so a shorter
 ``complete_wait_secs`` force-finishes the job while healthy nodes are still
 working, and every node that has not reported is drained. The controller logs a
-warning on startup and on reconfigure. The warning uses the controller's own
-``[cgroup] cleanup_timeout_secs``, so set it there to the largest value any
-node uses. ``kill_wait_secs`` and ``timeout_kill_wait_secs`` both accept
+warning on startup and on reconfigure. The warning uses the
+``[cgroup] cleanup_timeout_secs`` in the controllers' ``spur.conf``, so set it
+there to the largest value any node uses. ``kill_wait_secs`` and ``timeout_kill_wait_secs`` both accept
 ``0``-``65533``, and a value below 5 acts as 5. See
 :doc:`/admin-guide/configuration` for the fields, including a
 known issue with requeue: a requeued job frees its nodes while the old run is

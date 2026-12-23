@@ -39,10 +39,15 @@ Kind-dependent decisions follow the launch-kind rule in `docs/knowledge/executio
 
 ## Config reload vs restart
 
-- `scontrol reconfigure` swaps `ClusterManager.config`, but these are captured once and restart-only: gRPC listen address, Raft peer list, scheduler tick interval, `max_jobs_per_cycle`, JWT signing key, database pool.
-- `[topology]` is rebuilt from `cluster.config()` in every `PassView::read`, so `scontrol reconfigure` updates it on the leader, unlike `interval_secs` / `max_jobs_per_cycle`.
-- `[topology] file` is parsed by `load_topology_file` at startup and before `reconfigure` swaps the config, so a bad file keeps the running topology. Only the controller loads it; agents read the same `spur.conf` and must never need the file.
-- A `[[nodes]]` change to spec cores or `restricted_cores_per_gpu` is rejected by `reconfigure` (`core_layout::restart_only_node_changes`) so leader and followers cannot recompute isolation unevenly before a failover.
+- `scontrol reconfigure` saves the leader file's live settings as one Raft entry (`LiveSettingsUpdate`); every controller applies it in `install_live_settings` as startup config + saved live keys. The blob is versioned and holds only live keys, so a key it lacks keeps each controller's own value. Tests: `cluster/tests/live_settings.rs`.
+- Apply never fails and the blob is always recorded in `live_settings` (replicated state, carried in snapshots), even when this controller cannot use it. Only the apply and snapshot paths write it. A snapshot that carries it omits `license_pool` to fence older controllers (`docs/knowledge/consensus/raft.md`, rule 6).
+- Apply runs under the Raft store lock, so it reads no file. Topology and block files, the submit-hook check and the `spur.conf` drift check run afterwards in `refresh_local_files` (driven by `run_local_refresh`); until then the running topology stays. The reconfiguring leader hands its already-loaded topology to its own apply.
+- Which fields are live is decided only by the `live_fields!` lists in `spur-core/src/config.rs`: every field of every saved section is named as live or local, so a new one does not compile until it is classified, and a test freezes the field names of the structs saved whole. Keep secrets, per-host fields and anything bound once at startup out of it.
+- The `Reconfigure` handler refuses the first save unless the leader plus the peers that confirm `CAP_LIVE_SETTINGS` make a majority.
+- The swap replaces `ClusterManager.config`, but these are captured once and restart-only: gRPC listen address, Raft peer list, scheduler tick interval, `max_jobs_per_cycle`, JWT signing key, database pool.
+- `[topology]` is rebuilt from `cluster.config()` in every `PassView::read`, so `scontrol reconfigure` updates it live, unlike `interval_secs` / `max_jobs_per_cycle`.
+- `[topology] file` is parsed by `load_topology_file` at startup, by the leader before `reconfigure` saves anything, and by every other controller in `refresh_local_files` after it applies; a bad file keeps the running topology. Only the controller loads it; agents read the same `spur.conf` and must never need the file.
+- A `[[nodes]]` change to spec cores or `restricted_cores_per_gpu` is rejected by `reconfigure` (`core_layout::restart_only_node_changes`) so leader and followers cannot recompute isolation unevenly before a failover. For the same reason a controller whose startup `[[nodes]]` differ from the saved ones in those fields keeps all of its own `[[nodes]]` (`with_saved_live_settings`).
 - `admission.node_names` semantics are in `docs/knowledge/deployment/operations.md`. `reconfigure()` waits for earlier Raft writes before proposing `NodeInventoryUpdate`. Tests: `cluster/tests/node_inventory.rs`.
 
 ## Scheduler

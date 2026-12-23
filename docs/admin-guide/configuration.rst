@@ -107,22 +107,75 @@ the same scope, in a single ``Reload:`` line above the table:
 The restart-only set mirrors Slurm, where ports, ``StateSaveLocation``, ``AuthType``,
 and the plugin set also require a daemon restart.
 
-**Leader-only, in an HA cluster.** ``reconfigure`` is handled by the Raft leader and
-swaps only that controller's in-memory config; no Raft log entry carries the new
-file, so followers keep the config they loaded at startup until they restart (in
-Kubernetes they re-read the same Secret). ``[[partitions]]`` and the optional
-``admission.node_names`` list are exceptions: once saved, their changes replicate
-through the write-ahead log. A partition's ``topology`` name replicates with it,
-but ``[topology] file`` does not, so a follower that becomes leader without the
-named topology keeps that partition's jobs pending until it restarts
-with the same file (see :doc:`topology`). A follower still re-derives node features, weight, and
-resource caps (``cpus`` / ``memory_mb`` / ``reserved_memory_mb``) from its own
-pre-reconfigure ``[[nodes]]`` blocks.
-Allocation-derived node states also reflect each controller's resource caps. In
-particular, a cap you *lower* via ``reconfigure`` is not enforced by a follower that
-has not restarted, so after an immediate failover the new leader may briefly admit
-against the old (higher) cap. Do not rely on other reconfigured state
-surviving an immediate failover; roll the controllers to converge them.
+.. _reconfigure-ha:
+
+**In an HA cluster, live settings apply on every controller.** ``reconfigure`` is
+handled by the Raft leader, which reads its own ``spur.conf`` and saves every
+**Live** field through the write-ahead log. Each controller applies the saved
+settings when the entry commits, so a leader change keeps them in force, including
+node features, weight and resource caps from ``[[nodes]]``. ``[[partitions]]`` and
+the optional ``admission.node_names`` list replicate the same way.
+
+The saved settings then take precedence over the file for Live fields:
+
+- A controller that restarts applies the saved settings, not a newer edit of its
+  file. A controller whose file differs from the saved settings logs a warning,
+  after startup and each time settings are saved. Editing ``spur.conf`` and
+  restarting a controller no longer applies a Live field; run
+  ``scontrol reconfigure``.
+- Before the first ``reconfigure`` nothing is saved and each controller uses its own
+  file, as in earlier releases. The first ``reconfigure`` always saves the settings,
+  even when the leader's file is unchanged, so that followers started on an older
+  file converge.
+- **Restart** fields are never saved, which keeps ``accounting.database_url``,
+  ``auth.jwt_key`` and ``auth.jwt_key_file`` out of the log. Each controller keeps
+  the value it started with; ``reconfigure`` does not load a new one. The same goes
+  for fields only ``spurd`` or the CLI reads, such as ``[hooks] prolog``.
+- Live fields are saved as they are written. A ``[notifications] webhook_url`` or
+  ``smtp_command``, a ``[power]`` command or a health-check command that embeds a
+  credential is stored in the Raft log and snapshots under
+  ``controller.state_dir``, next to the job scripts already kept there. Keep that
+  directory readable by the controller's user only.
+- Saved settings include commands the controllers run and the ``[auth]`` role
+  lists, and every controller applies what the Raft log says. Allow connections
+  to ``controller.raft_listen_addr`` from the other controllers only.
+- The file that is read is the current leader's. Keep ``spur.conf`` identical on
+  every controller, or each one that differs logs the warning above.
+- To undo a change, restore the file on the leader and run ``reconfigure`` again.
+  Nothing clears the saved settings.
+
+What does not travel is the content of files that ``spur.conf`` only names:
+
+- ``[topology] file`` and ``[topology.external] block_file``: each controller loads
+  its own copy when ``reconfigure`` runs. The leader loads its copy before saving;
+  the others load theirs just after they apply the settings, and until then keep
+  the topology they were running. A controller whose copy is missing or invalid
+  keeps its running topology and logs an error (see :doc:`topology`); the
+  ``reconfigure`` itself still succeeds. Fix the file there and run ``reconfigure``
+  again, which makes every controller reload its copy.
+- ``[hooks] job_submit`` and ``job_submit_lua``: only the leader checks the script
+  before applying. A controller without the script logs an error and, once it
+  leads, fails submissions until the script is installed.
+
+Install these files on every controller before running ``reconfigure``.
+
+A ``[[nodes]]`` change to spec cores or ``restricted_cores_per_gpu`` still needs a
+restart of every controller. While controllers differ in those fields, each keeps
+its own ``[[nodes]]`` blocks, Live fields such as ``features`` and ``cpus``
+included, and logs a warning; the other saved settings apply. Run ``reconfigure``
+once every controller has restarted on the new file.
+
+Finish a controller upgrade before running ``reconfigure``: a controller older
+than this feature cannot read the saved-settings entry and stops applying the log
+until it is upgraded. It also refuses a snapshot that carries saved settings,
+rather than dropping them. While a majority of the controllers is that old the
+entry could not commit at all, and every later write, job submissions included,
+would wait behind it. Before the first save the leader therefore asks the other
+controllers, and refuses the ``reconfigure`` unless it and the controllers that
+confirm they can read the entry make a majority. One that does not answer is not
+counted as confirmed. The refusal starts with ``reconfigure refused: too few
+controllers can read saved live settings`` and lists the controllers that are
+older and those that did not answer.
 
 Resource caps are applied by the controller when it stores a node's inventory, so a
 controller that predates cap support stores the raw agent-reported inventory
@@ -155,11 +208,11 @@ Top-level keys
    * - ``cluster_name``
      - string
      - **(required)**
-     - Live
+     - Restart
      - Cluster name. An empty value fails to load with ``missing required field:
        cluster_name``. Reported by ``scontrol show config``, which reads it from
-       the live controller rather than the login node's local config. Changing it
-       live re-labels metrics mid-series; prefer a restart.
+       the live controller rather than the login node's local config. The signing
+       keys are bound to it at startup, so restart every controller to change it.
    * - ``licenses``
      - table<string, integer>
      - ``{}``
@@ -1394,19 +1447,19 @@ caller matching none is a User.
      - Grants
    * - ``cluster_admins``
      - list of strings
-     - Restart
+     - Live
      - Administrator to these usernames, whatever accounting says.
    * - ``admin_groups``
      - list of strings
-     - Restart
+     - Live
      - Administrator to members of these groups. Matched case-insensitively.
    * - ``operator_groups``
      - list of strings
-     - Restart
+     - Live
      - Operator to members of these groups. Matched case-insensitively.
    * - ``allow_uid_zero_administrator``
      - bool
-     - Restart
+     - Live
      - Administrator to a caller the native mint verified as UID 0. Applies to
        ``plugin = "spur"`` only, and is off by default: root on a login node is
        not automatically root on the cluster.
@@ -1566,14 +1619,10 @@ as in Slurm. ``sshare`` still shows the full share tree.
    agents from registering; on a JWT cluster ``private_data`` only hides data
    from users who keep their token set.
 
-``scontrol reconfigure`` applies a change on the leader only, and every read the
-leader serves uses the new value immediately. Controller reads (``squeue``,
-``scontrol show job``/``node``/``reservation``/``assoc_mgr``) forward to the
-leader. Accounting reads (``sacct``, ``sacctmgr show user`` and
-``show account``, ``sshare``, ``sreport``, and ``sprio`` fairshare) are not
-forwarded, so a follower answers them with the ``private_data`` it loaded at
-startup. It does the same for REST, and for controller reads while the leader
-is unreachable. Restart every follower after changing ``private_data``.
+``scontrol reconfigure`` applies a change on every controller (see
+:ref:`live settings in an HA cluster <reconfigure-ha>`), so reads a follower answers itself (accounting reads,
+REST, and controller reads while the leader is unreachable) use the new value
+once that follower has applied the entry.
 Upgrade ``sshare`` together with ``spurctld`` before enabling ``"users"`` or
 ``"accounts"``. An older controller does not set ``scoped_to_user`` on those
 lists, so this ``sshare`` would divide by the filtered weights and print
@@ -1671,9 +1720,8 @@ everyone allowed to submit is already trusted with root on the compute nodes.
 An array of tables — one ``[[partitions]]`` block per partition (queue). Membership
 is the union of the ``nodes`` hostlist pattern and the ``selector`` label match.
 
-**Reload: Live** for every field below. Partitions are the only section that also
-replicates to follower controllers, because ``reconfigure`` applies them through the
-write-ahead log rather than the in-memory config swap. A partition still running
+**Reload: Live** for every field below. ``reconfigure`` applies partitions through
+the write-ahead log, so they replicate to every controller. A partition still running
 jobs is skipped rather than deleted (see :ref:`reload-scope`).
 
 Time values for ``max_time`` and ``default_time`` accept ``minutes``,
@@ -2112,7 +2160,9 @@ an entry that sets ``restricted_cores_per_gpu``, because the layout is part of
 the inventory agent and controller agree on.
 ``scontrol reconfigure`` with such a change is rejected as a whole and applies
 nothing, including unrelated live edits in the same file. Change the settings and
-restart the controllers; agents pick up the new layout when they re-register.
+restart the controllers, then run ``scontrol reconfigure`` so the saved
+``[[nodes]]`` match (see :ref:`live settings in an HA cluster <reconfigure-ha>`);
+agents pick up the new layout when they re-register.
 
 A GPU whose new reserved CPUs are still held by jobs that started before the
 change is not used until those jobs end: queued jobs that need it wait with
@@ -2939,11 +2989,11 @@ statistics.
        network filesystem unmounts), but keep ``[scheduler] complete_wait_secs``
        above the floor described for it in the ``[scheduler]`` table, which includes this
        value, so the agent, not a
-       force-finish, drains the node. The controller's warning checks its own
-       ``[cgroup] cleanup_timeout_secs``, while each agent uses the value in its
-       node's ``spur.conf`` (read at agent start, so ``scontrol reconfigure``
-       does not reach it). Set the controller's value to the largest any node
-       uses.
+       force-finish, drains the node. The controller's warning checks the
+       ``[cgroup] cleanup_timeout_secs`` in the controllers' ``spur.conf``, which
+       ``scontrol reconfigure`` applies on every controller, while each agent uses
+       the value in its node's ``spur.conf`` (read at agent start). Set the
+       controllers' value to the largest any node uses.
    * - ``oom_kill_job``
      - bool
      - ``true``
@@ -3315,9 +3365,11 @@ submitting host on each invocation.
 
 .. note::
 
-   ``reconfigure`` validates ``job_submit`` and ``job_submit_lua`` before swapping
-   the config, so a broken submit hook is rejected rather than applied — the
-   previous configuration stays in place and the command reports an error.
+   ``reconfigure`` validates ``job_submit`` and ``job_submit_lua`` on the leader
+   before saving anything, so a broken submit hook is rejected rather than applied:
+   the previous configuration stays in place and the command reports an error.
+   Other controllers do not get that check; install the script on each of them
+   first (see :ref:`live settings in an HA cluster <reconfigure-ha>`).
 
 .. _prolog-failure:
 

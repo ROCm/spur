@@ -282,8 +282,8 @@ pub enum ScontrolCommand {
         #[arg(long)]
         name: String,
     },
-    /// Re-read spur.conf and apply it live on the leader; followers converge on
-    /// restart. Not every field is reloadable — see docs/admin-guide/configuration.rst,
+    /// Re-read spur.conf and apply its live settings on every controller.
+    /// Not every field is reloadable — see docs/admin-guide/configuration.rst,
     /// "Applying configuration changes", for the per-field reload scope.
     Reconfigure,
     /// Create a reservation
@@ -2451,7 +2451,8 @@ async fn reconfigure(controller: &str) -> Result<()> {
     client.reconfigure(()).await.context("reconfigure failed")?;
 
     println!(
-        "Reconfiguration complete on the leader. Followers converge on restart. \
+        "Reconfiguration complete. Live settings are saved for every controller; one that \
+         cannot apply them says why in its log. \
          Not every setting is reloadable — see the Reload column in \
          docs/admin-guide/configuration.rst for what needs a controller or spurd restart."
     );

@@ -295,6 +295,10 @@ pub const CAP_K8S_JOB_CLUSTER: &str = "k8s-job-cluster";
 /// reservation, so the CLI refuses a reservation partition instead.
 pub const CAP_RESERVATION_PARTITION: &str = "reservation-partition";
 
+/// Controller capability: it reads the `LiveSettingsUpdate` entry `scontrol reconfigure`
+/// saves. A leader checks its peers for it before the first save, which cannot commit otherwise.
+pub const CAP_LIVE_SETTINGS: &str = "live-settings";
+
 /// Agent capability: the agent applies `tmpfs:` container mounts. An older agent binds a
 /// relative `tmpfs` path and fails, or drops a four-field entry, so such jobs are kept off it.
 pub const CAP_CONTAINER_TMPFS: &str = "container-tmpfs";
