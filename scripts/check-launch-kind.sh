@@ -32,7 +32,6 @@ ALLOWED=(
     crates/spur-core/src/launch_contract.rs
     crates/spur-core/src/job_wire.rs
     crates/spurctld/src/server.rs:job_to_proto
-    crates/spur-k8s/src/job_controller.rs:core_job_spec_to_proto
 )
 
 mapfile -t files < <(

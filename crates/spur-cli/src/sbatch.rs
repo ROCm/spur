@@ -1037,7 +1037,7 @@ fn build_sbatch_job_spec_from(
             &gres,
         ),
     )?;
-    // Don't push licenses into gres here — proto_to_job_spec already folds them in.
+    // Don't push licenses into gres here: the controller folds them in as it decodes the spec.
 
     // Not in whole minutes, as salloc and srun send it, so that "0:00:10" stays 10 seconds.
     let time_limit = args
