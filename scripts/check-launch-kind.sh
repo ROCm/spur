@@ -30,6 +30,7 @@ cd "$REPO_ROOT"
 ALLOWED=(
     crates/spur-core/src/launch_kind.rs
     crates/spur-core/src/launch_contract.rs
+    crates/spur-core/src/job_wire.rs
     crates/spurctld/src/server.rs:proto_to_job_spec
     crates/spurctld/src/server.rs:job_to_proto
     crates/spurctld/src/scheduler_loop.rs:dispatch_to_agent
