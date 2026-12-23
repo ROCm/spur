@@ -40,6 +40,36 @@ pub enum PartitionTopology<'a> {
     Unknown(&'a str),
 }
 
+/// How a partition's topology shapes where one job is placed.
+#[derive(Debug, Clone, Copy)]
+pub enum TopologyShape<'a> {
+    /// Placement must stay under one switch of this tree.
+    Enforced(&'a TopologyTree),
+    /// Placement prefers nodes close together in this tree.
+    Hint(&'a TopologyTree),
+    /// Topology does not change where the job goes.
+    Unshaped,
+}
+
+impl<'a> TopologyShape<'a> {
+    pub fn tree(self) -> Option<&'a TopologyTree> {
+        match self {
+            Self::Enforced(tree) | Self::Hint(tree) => Some(tree),
+            Self::Unshaped => None,
+        }
+    }
+
+    fn same_as(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Enforced(a), Self::Enforced(b)) | (Self::Hint(a), Self::Hint(b)) => {
+                std::ptr::eq(a, b)
+            }
+            (Self::Unshaped, Self::Unshaped) => true,
+            (Self::Enforced(_) | Self::Hint(_) | Self::Unshaped, _) => false,
+        }
+    }
+}
+
 /// Cluster state visible to the scheduler.
 pub struct ClusterState<'a> {
     pub nodes: &'a [Node],
@@ -86,47 +116,67 @@ impl<'a> ClusterState<'a> {
         }
     }
 
-    /// Distinct node localities `job` may be placed under: one per candidate
-    /// partition, or the cluster default when no partition matches.
-    pub fn localities_for_job(&self, job: &Job) -> Vec<&'a TopologyTree> {
+    /// How the topology of `partition` shapes the placement of `job`, or
+    /// `None` when the partition names a topology this controller has not
+    /// loaded. A single node has no locality, so only multi-node jobs are
+    /// shaped: by an enforced tree (unless `TopoOptional` exempts the job), or
+    /// by any topology's locality when the job asks for it.
+    pub fn topology_shape(&self, job: &Job, partition: Option<&str>) -> Option<TopologyShape<'a>> {
+        let PartitionTopology::Known(named) = self.topology_for(partition) else {
+            return None;
+        };
+        if job.spec.num_nodes <= 1 {
+            return Some(TopologyShape::Unshaped);
+        }
+        let requests_switches = crate::topology::requests_switches(job);
+        if let Some(tree) = crate::topology::enforced_tree(
+            named,
+            self.topologies.topo_optional(),
+            requests_switches,
+        ) {
+            return Some(TopologyShape::Enforced(tree));
+        }
+        Some(match named.topology.locality() {
+            Some(tree) if wants_locality(job.spec.topology.as_deref()) => TopologyShape::Hint(tree),
+            _ => TopologyShape::Unshaped,
+        })
+    }
+
+    /// Distinct topologies that shape placement of `job` in its candidate
+    /// partitions (or the cluster default when none matches).
+    pub fn placement_topologies(&self, job: &Job) -> Vec<TopologyShape<'a>> {
         let candidates = crate::partition_cap::candidate_partitions(job, self.partitions);
         let names: Vec<Option<&str>> = if candidates.is_empty() {
             vec![None]
         } else {
             candidates.iter().map(|p| Some(p.name.as_str())).collect()
         };
-        let mut localities: Vec<&'a TopologyTree> = Vec::new();
+        let mut shapes: Vec<TopologyShape<'a>> = Vec::new();
         for name in names {
-            if let Some(tree) = self.locality_for(name) {
-                if !localities.iter().any(|seen| std::ptr::eq(*seen, tree)) {
-                    localities.push(tree);
-                }
+            let Some(shape) = self.topology_shape(job, name) else {
+                continue;
+            };
+            let shaped = !matches!(shape, TopologyShape::Unshaped);
+            if shaped && !shapes.iter().any(|seen| seen.same_as(shape)) {
+                shapes.push(shape);
             }
         }
-        localities
-    }
-
-    /// Whether `job` is placed by the topology of the partitions it may run
-    /// in. Only jobs that ask for locality are.
-    pub fn topology_shapes(&self, job: &Job) -> bool {
-        wants_locality(job.spec.topology.as_deref())
+        shapes
     }
 
     /// Whether topology makes `job`'s placement differ between its candidate
-    /// partitions, so each must be planned on its own: a partition selects a
-    /// topology other than the cluster default, or one this controller has
-    /// not loaded, and that topology shapes the job.
+    /// partitions, so each must be planned on its own: a partition shapes the
+    /// job differently from the cluster default, or names a topology this
+    /// controller has not loaded, which fails closed for every job since a
+    /// topology from the file would be enforced.
     pub fn topology_splits_partitions(&self, job: &Job, candidates: &[&Partition]) -> bool {
-        if !self.topology_shapes(job) {
-            return false;
-        }
-        let default = self.topologies.cluster_default();
-        candidates
-            .iter()
-            .any(|p| match self.topology_for(Some(&p.name)) {
-                PartitionTopology::Unknown(_) => true,
-                PartitionTopology::Known(named) => !std::ptr::eq(named, default),
-            })
+        let default = self.topology_shape(job, None);
+        candidates.iter().any(
+            |p| match (self.topology_shape(job, Some(&p.name)), default) {
+                (Some(shape), Some(default)) => !shape.same_as(default),
+                _ => true,
+            },
+        )
     }
 
     /// Whether `job` may use `node`; reservation rules already shaped who owns its handoff.
@@ -299,6 +349,77 @@ mod tests {
         assert_eq!(name(Some("old")), "unknown:gone");
         assert!(state.locality_for(Some("gpu")).is_some());
         assert!(state.locality_for(Some("old")).is_none());
+    }
+
+    #[test]
+    fn only_jobs_a_topology_shapes_are_planned_per_partition() {
+        let tree = TopologyTree::from_switches(&[SwitchConfig {
+            name: "leaf".into(),
+            nodes: Some("n[0-1]".into()),
+            switches: None,
+        }]);
+        let topologies = TopologySet::new(vec![
+            spur_core::topology::NamedTopology {
+                name: "flat".into(),
+                cluster_default: true,
+                topology: Topology::Flat,
+                enforced: true,
+            },
+            spur_core::topology::NamedTopology {
+                name: "rack".into(),
+                cluster_default: false,
+                topology: Topology::Tree(tree),
+                enforced: true,
+            },
+        ])
+        .expect("valid set");
+        let partition = |name: &str, topology: Option<&str>| Partition {
+            name: name.into(),
+            topology: topology.map(str::to_string),
+            ..Default::default()
+        };
+        let partitions = [
+            partition("gpu", Some("rack")),
+            partition("cpu", None),
+            partition("old", Some("gone")),
+        ];
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &[],
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        let job = |num_nodes| {
+            Job::new(
+                1,
+                spur_core::job::JobSpec {
+                    num_nodes,
+                    ..Default::default()
+                },
+            )
+        };
+        let splits = |num_nodes, names: &[&str]| {
+            let candidates: Vec<&Partition> = names
+                .iter()
+                .map(|name| partitions.iter().find(|p| p.name == *name).unwrap())
+                .collect();
+            state.topology_splits_partitions(&job(num_nodes), &candidates)
+        };
+        assert!(
+            !splits(1, &["gpu", "cpu"]),
+            "a tree cannot move a single-node job"
+        );
+        assert!(splits(2, &["gpu", "cpu"]));
+        assert!(
+            splits(1, &["gpu", "old"]),
+            "an unknown topology fails closed"
+        );
     }
 
     #[test]

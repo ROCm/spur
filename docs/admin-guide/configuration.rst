@@ -114,7 +114,7 @@ Kubernetes they re-read the same Secret). ``[[partitions]]`` and the optional
 ``admission.node_names`` list are exceptions: once saved, their changes replicate
 through the write-ahead log. A partition's ``topology`` name replicates with it,
 but ``[topology] file`` does not, so a follower that becomes leader without the
-named topology keeps that partition's locality jobs pending until it restarts
+named topology keeps that partition's jobs pending until it restarts
 with the same file (see :doc:`topology`). A follower still re-derives node features, weight, and
 resource caps (``cpus`` / ``memory_mb`` / ``reserved_memory_mb``) from its own
 pre-reconfigure ``[[nodes]]`` blocks.
@@ -3710,8 +3710,10 @@ and for running a cluster as a job.
    ``--constraint='same(gpu.fabric_domain_id)'``; see :doc:`fabric-observation`.
    ``file`` (absolute path, default unset) loads a Slurm ``topology.yaml`` or
    ``topology.conf`` with named topologies instead; it cannot be combined with
-   ``plugin``, ``switches`` or ``block_size``, and agents never read it. See
-   :doc:`topology`.
+   ``plugin``, ``switches`` or ``block_size``, and agents never read it. Its
+   tree topologies are enforced. ``topology_param`` (list of strings, default
+   empty) accepts ``"TopoOptional"``, which enforces trees only for jobs that
+   request ``--switches``. See :doc:`topology`.
 
 ``[burst_buffer]``
    **Reload: Live.** Burst-buffer capacity. ``total_gb`` (integer, default ``0``)

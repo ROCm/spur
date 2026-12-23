@@ -67,16 +67,30 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   exclusive job blocks the whole node on the timeline.
 - Topology (`--topology=tree|block`) prefers locality only among nodes available by the earliest
   sufficient start: a later node never displaces a set that can start now. Immediate victim
-  trials use the same rule. Additive nodelist pinning still applies after reordering.
+  trials use the same rule. Additive nodelist pinning still applies after reordering. A job an
+  enforced tree holds gets no hint; a multi-node job `TopoOptional` exempts still does.
 - `TopologySet` holds named topologies shaped like Slurm's `topology.yaml`. Legacy `[topology]`
-  maps to one topology named `default` (`DEFAULT_TOPOLOGY`); a `plugin` other than `tree` or
-  `block` (including unset) gives a flat `default`. A partition selects a topology through its own
+  maps to one unenforced topology named `default` (`DEFAULT_TOPOLOGY`); a `plugin` other than
+  `tree` or `block` (including unset) gives a flat `default`. `[topology] file` topologies are
+  enforced (`NamedTopology::enforced`). A partition selects a topology through its own
   `Partition::topology`, resolved per placement by `ClusterState::topology_for`; `TopologySet` keeps
   no partition mapping. A name the running config lacks resolves to `PartitionTopology::Unknown`,
   and placement in that partition fails (`TopologyUnknown`) instead of falling back to the default,
-  because a stale follower holds replicated names without the file. Both that refusal and the split
-  into per-partition plans (`plans_per_partition`, `ClusterState::topology_splits_partitions`)
-  apply only to jobs the topology shapes (`ClusterState::topology_shapes`).
+  because a stale follower holds replicated names without the file. Since a topology from the file
+  is enforced for every job, that refusal applies to every job in the partition.
+- `ClusterState::topology_shape` is the one place that decides how a partition's topology shapes a
+  job: `Enforced` (multi-node job, enforced tree, not exempted by `TopologyParam=TopoOptional`),
+  `Hint` (multi-node job asking for `--topology`), or `Unshaped`. `plan_placement`,
+  `placement_topologies` (immediate-trial cost) and `topology_splits_partitions` (per-partition
+  plans) all read it; a rule added to only one of them makes placement disagree with its cost or
+  its partition split. Trial cost per candidate node is depth² plus the job's node count for a hint,
+  times the most switches above any leaf for an enforced tree, so unshaped jobs pay nothing.
+- An enforced tree routes multi-node placement through `topology::place_in_tree`: one switch, the
+  earliest start, then the lowest level, then the fewest candidates free by that start. Membership
+  follows every parent (`TopologyTree::switches_above`), as Slurm builds a switch's nodes from all
+  its children; `Switch::parent` keeps only the first, for distances. Leaves without a common parent
+  are never combined, and a job no switch can hold reports `TopologyUnavailable` (`Resources` plus a
+  description). Immediate placement shares `plan_placement`, so trials obey it.
 - **Common-window convergence:** per-node earliest starts converge to their max, and the common
   start is revalidated against reservations on every node (shifting forward can enter a
   reservation window on an otherwise-clear node), iterating until stable or a 365-day horizon.

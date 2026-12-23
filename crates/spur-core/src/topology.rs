@@ -153,7 +153,8 @@ impl TopologyTree {
     /// Build a tree from switches in declaration order.
     ///
     /// A switch listed as a child of several parents (redundant fat-tree
-    /// uplinks) keeps the first parent declared; locality only needs one path.
+    /// uplinks) records the first parent declared as `parent`, which distances
+    /// follow; membership follows every parent (`switches_above`).
     pub(crate) fn from_declared(declared: Vec<DeclaredSwitch>) -> Self {
         let mut switches = HashMap::new();
         let mut node_switch = HashMap::new();
@@ -432,6 +433,38 @@ impl TopologyTree {
             .collect()
     }
 
+    /// Each switch mapped to itself and every switch above it through any
+    /// parent, so a switch listed under several parents counts under all of
+    /// them, as Slurm builds each switch's node set from all its children.
+    pub fn switches_above(&self) -> HashMap<&str, Vec<&str>> {
+        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for sw in self.switches.values() {
+            for child in &sw.children {
+                if let Some((child, _)) = self.switches.get_key_value(child.as_str()) {
+                    parents
+                        .entry(child.as_str())
+                        .or_default()
+                        .push(sw.name.as_str());
+                }
+            }
+        }
+        self.switches
+            .keys()
+            .map(|start| {
+                let mut seen = BTreeSet::from([start.as_str()]);
+                let mut stack = vec![start.as_str()];
+                while let Some(name) = stack.pop() {
+                    for &parent in parents.get(name).into_iter().flatten() {
+                        if seen.insert(parent) {
+                            stack.push(parent);
+                        }
+                    }
+                }
+                (start.as_str(), seen.into_iter().collect())
+            })
+            .collect()
+    }
+
     /// Every node attached at or below `switch`, sorted.
     pub fn nodes_under(&self, switch: &str) -> Vec<String> {
         let mut nodes = BTreeSet::new();
@@ -500,12 +533,25 @@ pub struct TopologyConfig {
     pub file: Option<std::path::PathBuf>,
     #[serde(skip)]
     pub loaded_file: Option<std::sync::Arc<TopologyFile>>,
+    /// Slurm `TopologyParam` options. Only `TopoOptional` is supported.
+    #[serde(default)]
+    pub topology_param: Vec<String>,
 }
 
 impl TopologyConfig {
     /// `file` replaces the legacy keys; setting both would leave it unclear
     /// which topology placement follows.
     pub fn check_file_settings(&self) -> Result<(), crate::config::ConfigError> {
+        if let Some(unknown) = self
+            .topology_param
+            .iter()
+            .find(|param| !param.eq_ignore_ascii_case("TopoOptional"))
+        {
+            return Err(crate::config::ConfigError::InvalidValue {
+                field: "topology.topology_param".into(),
+                value: format!("unsupported option {unknown:?}; only TopoOptional is supported"),
+            });
+        }
         let Some(path) = &self.file else {
             return Ok(());
         };
@@ -524,6 +570,12 @@ impl TopologyConfig {
             );
         }
         Ok(())
+    }
+
+    pub fn topo_optional(&self) -> bool {
+        self.topology_param
+            .iter()
+            .any(|param| param.eq_ignore_ascii_case("TopoOptional"))
     }
 
     /// Parse `file`, if set. Controller only: agents never read the topology.
@@ -612,7 +664,7 @@ impl TopologyConfig {
     ) -> TopologySet {
         if let Some(file) = &self.loaded_file {
             match TopologySet::new(file.topologies.clone()) {
-                Ok(set) => return set,
+                Ok(set) => return set.with_topo_optional(self.topo_optional()),
                 Err(error) => tracing::error!(%error, "topology file cannot form a topology set"),
             }
         }
@@ -698,6 +750,7 @@ impl Default for TopologyConfig {
             block_size: None,
             file: None,
             loaded_file: None,
+            topology_param: Vec::new(),
         }
     }
 }
@@ -887,6 +940,22 @@ mod external_config_tests {
     }
 
     #[test]
+    fn topology_param_accepts_only_topo_optional() {
+        let with = |params: &[&str]| TopologyConfig {
+            topology_param: params.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(with(&["TopoOptional"]).check_file_settings().is_ok());
+        assert!(with(&["topooptional"]).topo_optional());
+        assert!(!with(&[]).topo_optional());
+        let error = with(&["Dragonfly"])
+            .check_file_settings()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only TopoOptional"), "{error}");
+    }
+
+    #[test]
     fn loaded_file_drives_the_topology_set() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topology.yaml");
@@ -904,6 +973,7 @@ mod external_config_tests {
             blocks: vec![],
         };
         let set = config.build_set(&[], &view);
+        assert!(!set.topo_optional());
         let default = set.cluster_default();
         assert_eq!(default.name, "b");
         assert!(default.enforced);
