@@ -39,6 +39,7 @@ tokio-stream = { workspace = true }
 backon = { workspace = true }
 
 [dev-dependencies]
+spur-core = { path = "../spur-core", features = ["launch-contract"] }
 tower = { workspace = true, features = ["util"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio = { workspace = true, features = ["test-util"] }

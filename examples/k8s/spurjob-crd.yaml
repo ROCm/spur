@@ -49,10 +49,11 @@ spec:
                   type: string
                 type: array
               cpusPerTask:
-                default: 1
-                description: CPUs per task.
+                description: CPUs per task. Left out, the partition's default CPUs
+                  per GPU size a GPU job, else 1.
                 format: uint32
                 minimum: 0.0
+                nullable: true
                 type: integer
               dependencies:
                 default: []
@@ -81,7 +82,9 @@ spec:
                 properties:
                   count:
                     default: 0
-                    description: Number of GPUs needed.
+                    description: Number of GPUs per node, as `--gpus-per-node`. Unlike
+                      the CLI/REST `--gpus` flag which specifies a job total, this field
+                      is always per-node.
                     format: uint32
                     minimum: 0.0
                     type: integer

@@ -13,6 +13,24 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+SpurJob CPU and GPU requests
+----------------------------
+
+A ``SpurJob`` that leaves out ``cpusPerTask`` is now sized like ``srun`` without
+``-c``: ``def_cpu_per_gpu`` applies to a GPU job, and any other job gets one CPU
+per task. The old CRD filled in ``1``, which counts as an explicit request and
+turned that default off. Reapply the CRD with the operator
+(``kubectl apply -f examples/k8s/spurjob-crd.yaml``); until then the API server
+keeps filling in ``1``. Objects already stored keep their value.
+
+``gpus.count`` now reaches the controller as a per-node GPU request
+(``gpus_per_node``) instead of a ``gpu`` entry in ``gres``, as it does for
+``sbatch --gpus-per-node``. A ``job_submit`` hook that reads a SpurJob's GPUs
+from ``gres`` must read ``gpus_per_node``. It cannot change them there: a hook
+that adds a ``gpu`` entry to ``gres`` makes the submission fail, and one that
+clears ``gres`` leaves the GPUs in place, so a hook that must limit them has to
+reject the job.
+
 Read-only containers over gRPC
 ------------------------------
 

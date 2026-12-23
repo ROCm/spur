@@ -75,8 +75,8 @@ impl JobRequest {
         Ok(spec)
     }
 
-    /// [`Self::into_spec`] without the rules, for a submitter inside the controller: the handler
-    /// it hands the spec to applies them, and audits a refusal.
+    /// [`Self::into_spec`] without the rules, for a submitter that passes on the controller's own
+    /// refusal: REST, whose refused submits are audited there, and the Kubernetes operator.
     pub fn build(self) -> JobSpec {
         let Self {
             work,
