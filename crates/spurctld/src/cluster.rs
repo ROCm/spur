@@ -89,6 +89,45 @@ fn launch_backoff_secs(interval_secs: u32, cap: u64, requeue_count: u32) -> u64 
         .min(spur_core::config::MAX_LAUNCH_BACKOFF_SECS)
 }
 
+/// Resolve `--exclusive=topo` and a partition's `Exclusive=TOPO` at submit.
+/// Like Slurm, only block topologies support it, and it implies whole nodes.
+fn apply_exclusive_topo(
+    spec: &mut JobSpec,
+    partitions: &[Partition],
+    config: &spur_core::config::SlurmConfig,
+) -> Result<(), SubmitError> {
+    let requested = spur_core::partition::requested_partition_names(spec.partition.as_deref())
+        .collect::<Vec<_>>();
+    let candidates: Vec<&Partition> = partitions
+        .iter()
+        .filter(|p| {
+            if requested.is_empty() {
+                p.is_default
+            } else {
+                requested.contains(&p.name.as_str())
+            }
+        })
+        .collect();
+    if candidates.iter().any(|p| p.exclusive_topo) {
+        spec.exclusive_topo = true;
+    }
+    if !spec.exclusive_topo {
+        return Ok(());
+    }
+    let block_partition = |p: &&Partition| {
+        config
+            .file_topology_for(p)
+            .is_some_and(|t| matches!(t.topology, spur_core::topology::Topology::Block(_)))
+    };
+    if candidates.is_empty() || !candidates.iter().all(block_partition) {
+        return Err(SubmitError::invalid(
+            "--exclusive=topo needs a partition with a block topology from [topology] file",
+        ));
+    }
+    spec.exclusive = true;
+    Ok(())
+}
+
 /// A node count larger than the segment size must be a multiple of it, as
 /// Slurm requires at submit for `--segment` and a partition's `DefSegmentSize`.
 fn check_segment_size(spec: &JobSpec, partitions: &[Partition]) -> Result<(), SubmitError> {
@@ -1893,6 +1932,7 @@ impl ClusterManager {
             wall_caps,
         );
         check_segment_size(&spec, &partitions)?;
+        apply_exclusive_topo(&mut spec, &partitions, &config)?;
         // Resolved now so the scheduler, which has no config, reads one number.
         spec.switches = spec
             .switches
@@ -7673,6 +7713,7 @@ impl ClusterManager {
         qos: Option<Option<String>>,
         topology: Option<Option<String>>,
         def_segment_size: Option<Option<u32>>,
+        exclusive_topo: Option<bool>,
     ) -> Result<(), PartitionError> {
         if !self.partitions.read().iter().any(|p| p.name == name) {
             return Err(PartitionError::not_found(format!(
@@ -7738,6 +7779,7 @@ impl ClusterManager {
             qos,
             topology,
             def_segment_size,
+            exclusive_topo,
         })
         .map_err(|e| PartitionError::raft(e.to_string()))?;
         self.warn_partition_cap_overcommits_in(name);
@@ -8073,6 +8115,7 @@ impl ClusterManager {
                     .and_then(spur_core::config::PartitionConfig::topology_update),
                 // Like preempt_exempt_time: only a value the file sets wins.
                 def_segment_size: part.def_segment_size.map(Some),
+                exclusive_topo: Some(part.exclusive_topo),
             })
             .map_err(|e| anyhow::anyhow!("reconfigure: update {}: {e}", part.name))?;
         }
@@ -11659,6 +11702,7 @@ impl ClusterManager {
                 qos,
                 topology,
                 def_segment_size,
+                exclusive_topo,
             } => {
                 {
                     let mut partitions = self.partitions.write();
@@ -11731,6 +11775,9 @@ impl ClusterManager {
                         }
                         if let Some(size) = def_segment_size {
                             part.def_segment_size = *size;
+                        }
+                        if let Some(exclusive) = exclusive_topo {
+                            part.exclusive_topo = *exclusive;
                         }
                         if let Some(limits) = resource_limits.as_ref().and_then(|u| u.merged(part))
                         {
@@ -15487,6 +15534,7 @@ pub(crate) mod tests {
                 def_cpu_per_gpu: None,
                 topology: None,
                 def_segment_size: None,
+                exclusive_topo: Default::default(),
             }],
             nodes: Vec::new(),
             network: Default::default(),
@@ -15974,6 +16022,7 @@ pub(crate) mod tests {
             Some(Some("usercap".into())),
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -16400,6 +16449,7 @@ switches = "leaf0"
                 None,
                 topology,
                 None,
+                None,
             )
         };
         assert!(update(Some(Some("missing".into()))).is_err());
@@ -16456,6 +16506,7 @@ switches = "leaf0"
             None,
             Some(Some("racks".into())),
             None,
+            None,
         )
         .unwrap();
         std::fs::write(&topology_path, "- topology: ib\n  flat: true\n").unwrap();
@@ -16493,6 +16544,7 @@ switches = "leaf0"
             PartitionLimitsUpdate::default(),
             None,
             topology,
+            None,
             None,
         )
         .unwrap();
@@ -16621,6 +16673,43 @@ switches = "leaf0"
             cm.get_job(job_id).unwrap().pending_reason,
             PendingReason::DeadLine
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exclusive_topology_needs_a_block_topology_and_implies_whole_nodes() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &topology_path,
+            "- topology: rack\n  cluster_default: true\n  block:\n    blocks:\n      - block: b0\n        nodes: n[1-2]\n\
+             - topology: flat\n  flat: true\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"blocks\"\nnodes = \"ALL\"\ndefault = true\nexclusive_topo = true\n\
+             [[partitions]]\nname = \"plain\"\nnodes = \"ALL\"\ntopology = \"flat\"\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        register_node(&cm, "n1", 8, 16000);
+
+        let id = cm.submit_job(basic_spec("partition")).unwrap().job_id;
+        let spec = cm.get_job(id).unwrap().spec;
+        assert!(
+            spec.exclusive_topo && spec.exclusive,
+            "the partition's Exclusive=TOPO applies"
+        );
+
+        let mut flat = basic_spec("flat");
+        flat.partition = Some("plain".into());
+        flat.exclusive_topo = true;
+        let error = cm.submit_job(flat).unwrap_err().to_string();
+        assert!(error.contains("block topology"), "{error}");
+
+        let mut plain = basic_spec("plain");
+        plain.partition = Some("plain".into());
+        let id = cm.submit_job(plain).unwrap().job_id;
+        assert!(!cm.get_job(id).unwrap().spec.exclusive_topo);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17792,6 +17881,7 @@ state = "UP"
                 None,
                 None,
                 value,
+                None,
             )
         };
         update(Some(Some(4))).unwrap();
@@ -19449,6 +19539,7 @@ state = "UP"
             def_cpu_per_gpu: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: Default::default(),
         });
         config.hooks.job_submit = Some(write_hook_script(&dir, r#"echo '{"partition":"small"}'"#));
         let cm = test_cluster_with_config(&dir, config).await;
@@ -19827,6 +19918,7 @@ state = "UP"
             def_cpu_per_gpu: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: Default::default(),
         });
         config.hooks.job_submit_lua = Some(write_lua_script(
             &dir,
@@ -48688,6 +48780,7 @@ state = "UP"
                 def_cpu_per_gpu: None,
                 topology: None,
                 def_segment_size: None,
+                exclusive_topo: Default::default(),
             },
             spur_core::config::PartitionConfig {
                 name: "train".into(),
@@ -48719,6 +48812,7 @@ state = "UP"
                 def_cpu_per_gpu: None,
                 topology: None,
                 def_segment_size: None,
+                exclusive_topo: Default::default(),
             },
         ];
         let cm = Arc::new(ClusterManager::new(cfg, dir.path()).unwrap());
@@ -48791,6 +48885,7 @@ state = "UP"
             def_cpu_per_gpu: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: Default::default(),
         }];
         let cm = Arc::new(ClusterManager::new(cfg, dir.path()).unwrap());
         let handle = crate::raft::start_raft(1, &["[::1]:0".into()], dir.path(), cm.clone())
@@ -51116,6 +51211,7 @@ state = "UP"
             resource_limits: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: Default::default(),
         });
 
         let gpu = cm
@@ -51244,6 +51340,7 @@ state = "UP"
             resource_limits: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: Default::default(),
         });
 
         assert_eq!(
@@ -51294,6 +51391,7 @@ state = "UP"
             resource_limits: None,
             topology: None,
             def_segment_size: None,
+            exclusive_topo: Default::default(),
         });
 
         let parts = cm.get_partitions();
@@ -51362,6 +51460,7 @@ state = "UP"
                 None,
                 grace_time,
                 PartitionLimitsUpdate::default(),
+                None,
                 None,
                 None,
                 None,

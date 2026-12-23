@@ -485,6 +485,10 @@ impl PlacementRequest {
             size.text(node)?;
             size.entries(owners.len())?;
         }
+        for node in state.topologies.exclusive_holds().keys() {
+            budget.spend(1)?;
+            size.text(node)?;
+        }
         for (partition, nodes) in state.partition_node_usage {
             size.text(partition)?;
             for (node, charges) in nodes {
@@ -509,8 +513,8 @@ impl PlacementRequest {
             use crate::traits::TopologyShape;
             let (topology, blocks, enforced) = match shape {
                 TopologyShape::Enforced(tree) => (tree, None, true),
-                TopologyShape::EnforcedBlocks(blocks, segments) => {
-                    (&blocks.tree, Some((blocks, segments)), true)
+                TopologyShape::EnforcedBlocks(blocks, options) => {
+                    (&blocks.tree, Some((blocks, options)), true)
                 }
                 TopologyShape::Hint(tree) => (tree, None, false),
                 TopologyShape::Unshaped => continue,
@@ -539,7 +543,8 @@ impl PlacementRequest {
                 depth = depth.max(chain);
             }
             let chain_work = depth.checked_mul(depth)?.checked_add(needed)?;
-            let per_node = if let Some((blocks, segments)) = blocks {
+            let per_node = if let Some((blocks, options)) = blocks {
+                let segments = options.segments;
                 let count = blocks.order.len();
                 let squared = count.checked_mul(count)?;
                 // Each segment picks a block and rescans the remaining nodes.
@@ -551,11 +556,18 @@ impl PlacementRequest {
                     }
                     None => (0, 0),
                 };
+                // Whole blocks: per-block sizes, then a whole-block filter.
+                let whole_work = if options.whole_blocks {
+                    count.checked_mul(2)?
+                } else {
+                    0
+                };
                 block_work = block_work.max(
                     count
                         .checked_mul(needed.checked_add(1)?)?
                         .checked_add(squared)?
-                        .checked_add(segment_work)?,
+                        .checked_add(segment_work)?
+                        .checked_add(whole_work)?,
                 );
                 log.checked_mul(2)?
                     .checked_add(needed)?
@@ -699,6 +711,7 @@ pub fn placement_job(job: &Job) -> Job {
         spread_job: s.spread_job,
         topology: s.topology.clone(),
         switches: s.switches,
+        exclusive_topo: s.exclusive_topo,
         segment_size: s.segment_size,
         spread_segments: s.spread_segments,
         consolidate_segments: s.consolidate_segments,
