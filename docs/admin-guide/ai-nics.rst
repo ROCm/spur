@@ -205,8 +205,10 @@ For the NICs it holds on a node, a job gets:
      - Positional indices of the job's NICs on the node. ``SPUR_JOB_VNICS`` for
        virtual functions.
 
-These replace any value the job sets itself. GPU visibility variables are not
-affected by NICs.
+These replace any value the job sets itself, in a container job too: a
+``--container-env`` entry for one of them is ignored when the job or step holds
+NICs, so it cannot point RCCL at NICs the job was not given. Without NICs the
+job's own values are kept. GPU visibility variables are not affected by NICs.
 
 Isolation
 ---------

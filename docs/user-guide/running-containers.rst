@@ -253,6 +253,11 @@ Later entries win:
 3. ``--container-env KEY=VAL``
 4. admin ``environ.d`` files and hook variables
 
+``--container-env`` cannot change the device variables Spur derives from the
+allocation: a zero-GPU job cannot re-enable GPU visibility through it, and a job
+or step that holds AI NICs keeps Spur's ``NCCL_IB_HCA``, ``PCIDEVICE_AMD_COM_*``
+and ``SPUR_JOB_NICS`` (see :doc:`../admin-guide/ai-nics`).
+
 ``PATH`` and ``LD_LIBRARY_PATH`` are the exception: instead of being replaced,
 the image's entries and the job's are joined, image first, so that the programs
 and libraries shipped in the image stay reachable while additions from the

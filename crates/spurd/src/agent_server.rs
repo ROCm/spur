@@ -200,6 +200,21 @@ fn maybe_deny_gpu_env(env: &mut HashMap<String, String>, allocated_device_ids: &
     }
 }
 
+/// `--container-env` is layered over the launch env, so without this it could
+/// replace the NIC env Spur set from the allocation, which a bare-metal job's own
+/// env cannot. A launch without NICs keeps the user's values, as on bare metal.
+fn keep_allocated_nic_env(
+    container_env: &mut HashMap<String, String>,
+    plan: Option<&spur_devices::inject::ContainerInjectionPlan>,
+) {
+    let Some(plan) = plan else {
+        return;
+    };
+    container_env.retain(|key, _| {
+        !(spur_devices::inject::is_nic_env_key(key) && plan.env.contains_key(key))
+    });
+}
+
 struct StepdLaunchOptions {
     fabric_binding: Option<spur_core::fabric_binding::FabricBinding>,
     gpu_binding: Option<spur_core::gpu_binding::GpuBinding>,
@@ -1539,6 +1554,54 @@ mod gpu_deny_tests {
         let mut env = HashMap::new();
         super::maybe_deny_gpu_env(&mut env, &[0u64, 1]);
         assert!(!env.contains_key("ROCR_VISIBLE_DEVICES"));
+    }
+}
+
+#[cfg(test)]
+mod container_nic_env_tests {
+    use std::collections::HashMap;
+
+    use spur_devices::inject::ContainerInjectionPlan;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn container_env_cannot_override_the_nic_env_of_the_allocation() {
+        let plan = ContainerInjectionPlan {
+            env: env(&[
+                ("NCCL_IB_HCA", "=ionic_0"),
+                ("PCIDEVICE_AMD_COM_NIC", "0000:05:00.0"),
+                ("SPUR_JOB_NICS", "0"),
+            ]),
+            ..Default::default()
+        };
+        let mut container_env = env(&[
+            ("NCCL_IB_HCA", "=ionic_7"),
+            ("PCIDEVICE_AMD_COM_NIC", "0000:99:00.0"),
+            ("SPUR_JOB_NICS", "7"),
+            ("NCCL_IB_GID_INDEX", "3"),
+        ]);
+        super::keep_allocated_nic_env(&mut container_env, Some(&plan));
+        assert_eq!(container_env, env(&[("NCCL_IB_GID_INDEX", "3")]));
+    }
+
+    #[test]
+    fn a_launch_without_nics_keeps_the_users_nic_env() {
+        let gpu_only = ContainerInjectionPlan {
+            env: env(&[("SPUR_JOB_GPUS", "0")]),
+            ..Default::default()
+        };
+        let wanted = env(&[("NCCL_IB_HCA", "=ionic_7")]);
+        for plan in [Some(&gpu_only), None] {
+            let mut container_env = wanted.clone();
+            super::keep_allocated_nic_env(&mut container_env, plan);
+            assert_eq!(container_env, wanted);
+        }
     }
 }
 
@@ -4717,6 +4780,7 @@ fn stage_fresh_container_step(
 > {
     let mut container_env = c.env.clone();
     maybe_deny_gpu_env(&mut container_env, &ctx.gpu_devices);
+    keep_allocated_nic_env(&mut container_env, ctx.device_plan.as_ref());
     let (launch, rootfs_mode) = build_container_launch(
         cluster_id,
         allow_root_jobs,
@@ -8638,6 +8702,7 @@ impl SlurmAgent for AgentService {
             // container_env (user `--container-env`) is layered over environment
             // at launch, so a zero-GPU job could re-enable visibility through it.
             maybe_deny_gpu_env(&mut cfg.container_env, devices.gpus());
+            keep_allocated_nic_env(&mut cfg.container_env, cfg.device_plan.as_ref());
         }
 
         let cpu_ids: Vec<u32> = alloc_result.cpu_ids.clone();
@@ -10922,6 +10987,7 @@ impl SlurmAgent for AgentService {
                 container_env: {
                     let mut ce = c.env.clone();
                     maybe_deny_gpu_env(&mut ce, &gpu_devices);
+                    keep_allocated_nic_env(&mut ce, container_device_plan.as_ref());
                     ce
                 },
                 entrypoint: if c.entrypoint.is_empty() {
