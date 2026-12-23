@@ -108,6 +108,15 @@ impl LaunchKind {
             Self::Batch | Self::Allocation(AllocationOrigin::Salloc) | Self::Workload => false,
         }
     }
+
+    /// Whether submit accepts a Kubernetes cluster request, whose lifecycle starts the work by
+    /// releasing a held launch: an srun allocation has none.
+    pub fn accepts_cluster_request(self) -> bool {
+        match self {
+            Self::Allocation(AllocationOrigin::Srun { .. }) => false,
+            Self::Batch | Self::Allocation(AllocationOrigin::Salloc) | Self::Workload => true,
+        }
+    }
 }
 
 /// The spec fields a [`LaunchKind`] is read from, taken from either form of the spec.
@@ -120,13 +129,13 @@ pub struct LaunchFlags {
 }
 
 impl LaunchFlags {
-    /// salloc wins over srun, and `pty` only refines an srun allocation, so every flag
-    /// combination has exactly one kind.
+    /// srun wins over salloc, as dispatch and completion have always treated a stored spec with
+    /// both, and `pty` only refines an srun allocation, so every flag combination has one kind.
     pub fn kind(self) -> LaunchKind {
-        if self.interactive {
-            LaunchKind::Allocation(AllocationOrigin::Salloc)
-        } else if self.srun_job {
+        if self.srun_job {
             LaunchKind::Allocation(AllocationOrigin::Srun { pty: self.pty })
+        } else if self.interactive {
+            LaunchKind::Allocation(AllocationOrigin::Salloc)
         } else if self.has_script {
             LaunchKind::Batch
         } else {
@@ -248,8 +257,9 @@ mod tests {
     }
 
     #[test]
-    fn salloc_wins_over_srun() {
-        assert_eq!(spec(true, true, true, true).launch_kind(), SALLOC);
+    fn srun_wins_over_salloc() {
+        assert_eq!(spec(true, true, false, true).launch_kind(), SRUN);
+        assert_eq!(spec(true, true, true, true).launch_kind(), SRUN_PTY);
     }
 
     #[test]
@@ -358,6 +368,15 @@ mod tests {
                 assert!(!kind.registers_allocation(all_native), "{kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn only_an_srun_allocation_refuses_a_cluster_request() {
+        let refusing: Vec<_> = LaunchKind::ALL
+            .into_iter()
+            .filter(|kind| !kind.accepts_cluster_request())
+            .collect();
+        assert_eq!(refusing, [SRUN, SRUN_PTY]);
     }
 
     #[test]

@@ -6,6 +6,27 @@ recovers. Crate-local constraints live in `crates/spurd/AGENTS.md` and
 `crates/spur-stepd/AGENTS.md`. Container internals are in `containers-k0s.md`;
 GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
 
+## Launch kind
+
+- How a job launches is its `LaunchKind`, derived from the spec (`JobSpec::launch_kind`,
+  `LaunchFlags::kind`) and never stored, so the Raft log and the wire carry only the flags.
+  Each decision that depends on it is one method with an exhaustive match: on `LaunchKind`
+  when the kind alone decides, and on `Job` when it also depends on how the run was dispatched
+  (`Job.srun_step_dispatch`, read as "dispatched as an allocation"). Callers ask those methods
+  instead of reading `srun_job`, `interactive`, `pty` or `srun_step_dispatch`
+  (`scripts/check-launch-kind.sh` rejects such reads), so a change to one decision reaches
+  every launch path at once. Only srun's fallback dispatch to virtual nodes, in
+  `process_assignment_inner`, tests the kind inline: no other path shares it.
+- A decision that a cluster request changes reads `JobSpec.k8s` where it is made. Neither a
+  method nor the flag check covers those; the contract's cluster columns keep them consistent.
+- What each kind does is stated once, in `launch_contract.rs`. A new kind-dependent behavior
+  adds a `BehaviorId` row there with one owning layer, whose conformance test drives the code
+  that makes the decision for every column; the other layers' tests disclaim it by name. A
+  decision read from the table would pass its own check, so it compiles only for tests: a layer
+  enables spur-core's `launch-contract` feature from `[dev-dependencies]`, never `[dependencies]`.
+- An agent decides a launch's placeholder step from the dispatched flags, not the kind
+  (`crates/spurd/AGENTS.md`).
+
 ## 1. Dispatch and admission
 
 - The controller sends `LaunchJob` to each target `spurd` with the spec, its
@@ -276,9 +297,9 @@ one.
 
 ### Per-node runs (`AllNodes`)
 
-Each copy's exit stands on its own (salloc and native srun allocations run no
-script and are left out). The controller-side apply is
-`ClusterManager::apply_node_exit`.
+Each copy's exit stands on its own when the run executes the job's own script
+(`Job::runs_own_script`): salloc's `sleep infinity` holder and a native srun allocation
+are left out. The controller-side apply is `ClusterManager::apply_node_exit`.
 
 - While such a job spans more than one node and is Running outside a preemption
   grace, a node's exit is proposed as `WalOperation::JobCopyExited`.
@@ -307,8 +328,8 @@ script and are left out). The controller-side apply is
 
 ## 9. Interactive sessions
 
-- `salloc` gets an allocation-only supervisor on `STEP_EXTERN`: no workload,
-  just the held cgroup and allocation. The user's shell runs client-side.
+- `salloc` holds its nodes with a `sleep infinity` script, dispatched like a batch script
+  (`STEP_BATCH`) to every node. The user's shell runs client-side.
 - `srun --pty`: the supervisor opens the pty and the slave becomes the
   workload's controlling terminal. The supervisor holds a dup of the master in
   custody on `<session_dir>/ptyfd.sock` (`SCM_RIGHTS`), so the terminal

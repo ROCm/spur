@@ -26,8 +26,8 @@ use spur_core::config::{EnforcePartLimits, HealthCheck, NodeInventory, SlurmConf
 use spur_core::core_layout::{CoreLayout, NodeCoreSettings};
 use spur_core::end_reason::{Actor, CancelProvenance, LastRequeue, NodeFailure};
 use spur_core::job::{
-    effective_gpus, effective_memory_mb, Job, JobId, JobSpec, JobState, NodeCompleteError,
-    PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
+    effective_gpus, effective_memory_mb, ClientEndRefusal, Job, JobId, JobSpec, JobState,
+    NodeCompleteError, PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
 };
 use spur_core::k0s::{K0sClusterState, K8sJobCluster};
 use spur_core::node::{Node, NodeEvent, NodeSource, NodeState};
@@ -116,7 +116,7 @@ fn load_topology_file(config: &mut spur_core::config::SlurmConfig) -> anyhow::Re
 
 /// A job that may not run again ends when preempted; a requeue would re-pend it. A cluster job is
 /// never suspended either: its cluster runs outside the job, so a suspend would stop nothing.
-fn preemption_mode_for(spec: &JobSpec, mode: PreemptMode) -> PreemptMode {
+pub(crate) fn preemption_mode_for(spec: &JobSpec, mode: PreemptMode) -> PreemptMode {
     match mode {
         PreemptMode::Requeue if !spec.may_run_again_after_start() => PreemptMode::Cancel,
         PreemptMode::Suspend if spec.k8s.is_some() => PreemptMode::Cancel,
@@ -991,8 +991,7 @@ fn epilog_hook_context(job_id: JobId, job: Option<&Job>) -> spur_core::hooks::Ho
 /// run. salloc and native srun allocations run no script of their own.
 fn runs_per_node(job: &Job) -> bool {
     job.script_placement() == spur_core::script_placement::ResolvedPlacement::AllNodes
-        && !job.srun_step_dispatch
-        && !job.spec.interactive
+        && job.runs_own_script()
 }
 
 /// A node's exit that ends only its own copy, reported as `JobCopyExited`. A
@@ -2698,8 +2697,8 @@ impl ClusterManager {
                 .ok_or_else(|| anyhow::anyhow!("job {} not found", job_id))?;
             spur_core::auth::check_job_owner(user, caller_is_admin, &job.spec.user, "requeue")
                 .map_err(anyhow::Error::from)?;
-            // Interactive/srun allocations have no batch script to re-run.
-            if job.spec.interactive || job.spec.srun_job || job.spec.pty {
+            // Allocations have no batch script to re-run.
+            if !job.spec.launch_kind().requeue_allowed() {
                 anyhow::bail!("job {} is interactive and cannot be requeued", job_id);
             }
             if !job.spec.may_run_again_after_start() {
@@ -2800,12 +2799,12 @@ impl ClusterManager {
             let job = jobs
                 .get(&job_id)
                 .ok_or(SrunCompleteError::NotFound(job_id))?;
-            if !job.spec.srun_job {
-                return Err(SrunCompleteError::NotSrunJob(job_id));
-            }
-            if !job.srun_step_dispatch {
-                return Err(SrunCompleteError::NotStepDispatch(job_id));
-            }
+            job.client_ends_run().map_err(|refusal| match refusal {
+                ClientEndRefusal::NotSrun => SrunCompleteError::NotSrunJob(job_id),
+                ClientEndRefusal::NotDispatchedAsAllocation => {
+                    SrunCompleteError::NotStepDispatch(job_id)
+                }
+            })?;
             // Ownership before the terminal check, so a non-owner never learns
             // whether the job finished and never gets a free idempotent Ok.
             Self::check_job_owner_for(user, &job.spec.user, "complete", operates_jobs).map_err(
@@ -26100,18 +26099,15 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
 
-        // Each of the three non-batch markers must be rejected (the check runs
-        // before the state match, so a Pending allocation is enough to exercise
-        // it). srun/salloc/--pty have no batch script to re-run.
+        // Both allocation markers must be rejected (the check runs before the
+        // state match, so a Pending allocation is enough to exercise it).
+        // srun/salloc have no batch script to re-run.
         for (name, apply) in [
             (
                 "srun",
                 (|s: &mut JobSpec| s.srun_job = true) as fn(&mut JobSpec),
             ),
             ("interactive", |s: &mut JobSpec| s.interactive = true),
-            // SubmitJob refuses a pty without srun_job, but an older controller may
-            // have stored one.
-            ("pty", |s: &mut JobSpec| s.pty = true),
         ] {
             let mut spec = basic_spec(name);
             apply(&mut spec);
@@ -26121,6 +26117,22 @@ state = "UP"
                 .expect_err("interactive jobs cannot be requeued");
             assert!(err.to_string().contains("interactive"), "{name}: {err}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn user_requeue_treats_a_stored_pty_spec_without_srun_as_a_batch_job() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        // SubmitJob refuses a pty without srun_job, but an older controller may have stored
+        // one. It classifies as the batch job its script makes it, so only the state refuses it.
+        let mut spec = basic_spec("pty");
+        spec.pty = true;
+        let job_id = submit_and_wait(&cm, spec);
+
+        let err = cm
+            .requeue_job_by_user(job_id, "testuser", false, false)
+            .expect_err("a pending job cannot be requeued");
+        assert!(err.to_string().contains("already pending"), "got: {err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -50578,30 +50590,38 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 4, 8000);
-        // SubmitJob refuses a salloc spec that also carries srun --pty's flags, but an
-        // older controller may have stored one.
-        for srun_pty_flags in [false, true] {
-            let mut spec = basic_spec("salloc");
-            spec.interactive = true;
-            spec.srun_job = srun_pty_flags;
-            spec.pty = srun_pty_flags;
-            let id = submit_and_wait(&cm, spec);
-            start_pty_job(&cm, id, &["n1"], 1);
-            add_shell_step(&cm, id, 0, &["n1"]);
+        let mut spec = basic_spec("salloc");
+        spec.interactive = true;
+        let id = submit_and_wait(&cm, spec);
+        start_pty_job(&cm, id, &["n1"], 1);
+        add_shell_step(&cm, id, 0, &["n1"]);
 
-            assert!(
-                matches!(
-                    finish_pty(&cm, session_exit(id, 0, "n1")),
-                    PtyExitOutcome::Ignored
-                ),
-                "srun_pty_flags={srun_pty_flags}"
-            );
-            assert_eq!(
-                cm.get_job(id).unwrap().state,
-                JobState::Running,
-                "srun_pty_flags={srun_pty_flags}"
-            );
-        }
+        assert!(matches!(
+            finish_pty(&cm, session_exit(id, 0, "n1")),
+            PtyExitOutcome::Ignored
+        ));
+        assert_eq!(cm.get_job(id).unwrap().state, JobState::Running);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_standalone_pty_finishes_a_stored_salloc_spec_with_srun_pty_flags() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        // SubmitJob refuses a salloc spec that also carries srun --pty's flags, but an older
+        // controller may have stored one. It classifies as an srun --pty allocation.
+        let mut spec = srun_pty_spec("stored-salloc-srun-pty");
+        spec.interactive = true;
+        let id = submit_and_wait(&cm, spec);
+        start_pty_job(&cm, id, &["n1"], 1);
+        add_shell_step(&cm, id, 0, &["n1"]);
+
+        let outcome = finish_pty(&cm, session_exit(id, 0, "n1"));
+        assert!(
+            matches!(outcome, PtyExitOutcome::JobFinished(ref job) if job.job_id == id),
+            "its shell exit finishes it, as a standalone srun --pty's"
+        );
+        settle(&cm, id, JobState::Completed);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

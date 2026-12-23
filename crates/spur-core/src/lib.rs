@@ -28,6 +28,8 @@ pub mod hostlist;
 pub mod job;
 pub mod k0s;
 pub mod k8s_job;
+#[cfg(any(test, feature = "launch-contract"))]
+pub mod launch_contract;
 pub mod launch_kind;
 pub mod mpi;
 pub mod native_cred;

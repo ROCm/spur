@@ -1855,7 +1855,8 @@ async fn run_standalone_srun(
         .context("failed to get job after allocation")?
         .into_inner();
 
-    if job.srun_step_dispatch {
+    let registered = job.srun_step_dispatch; // launch-kind-ok: how the controller dispatched it
+    if registered {
         let step_params = StepDispatchParams {
             args,
             explicit_num_nodes: None,

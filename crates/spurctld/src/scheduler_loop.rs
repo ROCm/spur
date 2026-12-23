@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use nix::sys::signal::Signal;
 use tracing::{debug, error, info, warn};
 
-use spur_core::launch_kind::PrologFailure;
+use spur_core::launch_kind::{AllocationOrigin, LaunchKind, PrologFailure};
 use spur_core::node::{Node, NodeSource};
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
 use spur_core::task_launch::batch_dispatched_multi_node_pmix;
@@ -534,14 +534,16 @@ async fn process_assignment_inner(
     let dispatch_nodes = all_nodes.clone();
     let allocated_nodelist = all_nodes.join(",");
 
-    let srun_step_dispatch = spec.srun_job
-        && dispatch_nodes.iter().all(|name| {
-            cluster
-                .get_node(name)
-                .is_some_and(|n| n.source == NodeSource::NativeHost)
-        });
+    let kind = spec.launch_kind();
+    let is_srun = matches!(kind, LaunchKind::Allocation(AllocationOrigin::Srun { .. }));
+    let all_native = dispatch_nodes.iter().all(|name| {
+        cluster
+            .get_node(name)
+            .is_some_and(|n| n.source == NodeSource::NativeHost)
+    });
+    let srun_step_dispatch = kind.registers_allocation(all_native);
 
-    if spec.srun_job && !srun_step_dispatch && spec.script.as_deref().unwrap_or("").is_empty() {
+    if is_srun && !srun_step_dispatch && spec.script.as_deref().unwrap_or("").is_empty() {
         warn!(
             job_id,
             "srun batch fallback requires a script in the job spec"
@@ -673,7 +675,7 @@ async fn process_assignment_inner(
 
     *actual_attempt = Some(run_attempt);
 
-    if spec.srun_job && srun_step_dispatch {
+    if srun_step_dispatch {
         match register_allocation_on_nodes(
             cluster.clone(),
             job_id,
@@ -738,14 +740,14 @@ async fn process_assignment_inner(
     // times on this node (real srun semantics). False for a genuine sbatch
     // batch script, which runs exactly once per node regardless of
     // tasks_per_node, matching Slurm.
-    let (dispatch_spec, task_fanout) = if !spec.srun_job {
-        (Some(spec.clone()), false)
-    } else if !srun_step_dispatch {
+    let (dispatch_spec, task_fanout) = if srun_step_dispatch {
+        (None, false)
+    } else if is_srun {
         let mut batch_spec = spec.clone();
         batch_spec.srun_job = false;
         (Some(batch_spec), true)
     } else {
-        (None, false)
+        (Some(spec.clone()), false)
     };
 
     let dispatched = dispatch_spec.is_some();
@@ -3650,15 +3652,19 @@ fn settle_prolog_failures(
     if !cluster.config().controller.hold_on_prolog_fail {
         return false;
     }
-    if spec.interactive || spec.srun_job {
-        if let Err(e) = cluster.cancel_job_as_system(job_id) {
-            error!(job_id, error = %e, "failed to cancel client-attached job after prolog failure");
+    match spec.launch_kind().on_prolog_failure() {
+        PrologFailure::Cancel => {
+            if let Err(e) = cluster.cancel_job_as_system(job_id) {
+                error!(job_id, error = %e, "failed to cancel client-attached job after prolog failure");
+            }
         }
-        return true;
-    }
-    let reason = launch_failure_held_reason(detail);
-    if let Err(e) = cluster.hold_job_for_launch_failure(job_id, Some(&reason), run_attempt) {
-        error!(job_id, error = %e, "failed to hold job after prolog failure");
+        PrologFailure::Retry => {
+            let reason = launch_failure_held_reason(detail);
+            if let Err(e) = cluster.hold_job_for_launch_failure(job_id, Some(&reason), run_attempt)
+            {
+                error!(job_id, error = %e, "failed to hold job after prolog failure");
+            }
+        }
     }
     true
 }
@@ -4535,8 +4541,6 @@ fn finalize_timed_out_without_nodes(cluster: &ClusterManager, expired: &spur_cor
 /// the way a time limit stops a job: it moves to COMPLETING and gets the
 /// graceful cancel, then ends TIMEOUT. Disabled when `inactive_limit_secs == 0`.
 async fn enforce_inactive_limits(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
-    use spur_core::job::{JobId, JobState};
-
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
 
     // The keepalive map is not tied to a leadership term, so it is reset on a
@@ -4565,36 +4569,45 @@ async fn enforce_inactive_limits(cluster: Arc<ClusterManager>, raft: Arc<RaftHan
 
         let limit_secs = cluster.config().scheduler.inactive_limit_secs;
         let now = Utc::now();
-
-        let running: Vec<_> = cluster
-            .get_jobs(&JobFilter {
-                states: &[JobState::Running],
-                ..Default::default()
-            })
-            .into_iter()
-            .filter(|j| j.spec.interactive || j.spec.srun_job)
-            .collect();
-        let ids: Vec<JobId> = running.iter().map(|j| j.job_id).collect();
-        let keepalive_capable: HashSet<JobId> = running
-            .iter()
-            .filter(|j| j.spec.client_keepalive)
-            .map(|j| j.job_id)
-            .collect();
-
-        // Prunes the keepalive map every tick; returns candidates only when
-        // the limit is enabled and the client is keepalive-capable.
-        let stale = cluster.interactive_reap_candidates(&ids, &keepalive_capable, now, limit_secs);
-
-        let by_id: HashMap<JobId, &spur_core::job::Job> =
-            running.iter().map(|j| (j.job_id, j)).collect();
-
-        for job_id in stale {
-            let Some(job) = by_id.get(&job_id) else {
-                continue;
-            };
-            reap_inactive_job(&cluster, job, limit_secs, now).await;
+        for job in inactive_jobs_to_reap(&cluster, now, limit_secs) {
+            reap_inactive_job(&cluster, &job, limit_secs, now).await;
         }
     }
+}
+
+/// The running jobs whose attached client has been quiet past `limit_secs`.
+fn inactive_jobs_to_reap(
+    cluster: &ClusterManager,
+    now: DateTime<Utc>,
+    limit_secs: u32,
+) -> Vec<spur_core::job::Job> {
+    use spur_core::job::{JobId, JobState};
+
+    let running: Vec<_> = cluster
+        .get_jobs(&JobFilter {
+            states: &[JobState::Running],
+            ..Default::default()
+        })
+        .into_iter()
+        .filter(|j| j.spec.launch_kind().client_attached())
+        .collect();
+    let ids: Vec<JobId> = running.iter().map(|j| j.job_id).collect();
+    let keepalive_capable: HashSet<JobId> = running
+        .iter()
+        .filter(|j| j.spec.client_keepalive)
+        .map(|j| j.job_id)
+        .collect();
+
+    // Prunes the keepalive map every tick; returns candidates only when
+    // the limit is enabled and the client is keepalive-capable.
+    let stale = cluster.interactive_reap_candidates(&ids, &keepalive_capable, now, limit_secs);
+
+    let mut by_id: HashMap<JobId, spur_core::job::Job> =
+        running.into_iter().map(|j| (j.job_id, j)).collect();
+    stale
+        .into_iter()
+        .filter_map(|job_id| by_id.remove(&job_id))
+        .collect()
 }
 
 /// Stop one idle allocation: it leaves Running at once, so it is not a
@@ -8157,6 +8170,8 @@ pub(crate) mod tests {
         use tempfile::TempDir;
         use tonic::transport::server::TcpIncoming;
         use tonic::transport::Server;
+
+        mod launch_contract;
 
         /// Minimal SlurmAgent: counts cancel_job calls, so tests can assert the
         /// controller actually tried to stop the job on nodes that did launch

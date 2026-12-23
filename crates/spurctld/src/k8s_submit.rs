@@ -85,10 +85,10 @@ pub fn k8s_submit_ruling(
     if spec.container_image.is_some() {
         return Err(K8sSubmitDenied::Unsupported("container images"));
     }
-    // An `srun`-dispatched job runs a command, not a held batch script the cluster hands over; the
-    // lifecycle's `still_running`/`cluster_usable` handover does not cover it. A `salloc --k8s`
-    // allocation is interactive without `srun_job`, so this does not block it.
-    if spec.srun_job {
+    // An srun allocation runs a command, not a held batch script the cluster hands over; the
+    // lifecycle's `still_running`/`cluster_usable` handover does not cover it. `salloc --k8s`
+    // dispatches a held script like a batch job, so it is allowed.
+    if !spec.launch_kind().accepts_cluster_request() {
         return Err(K8sSubmitDenied::Srun);
     }
     match name_owner {
