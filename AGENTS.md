@@ -99,6 +99,7 @@ scripts/check-launch-kind.sh                                        # kind-depen
 
 ## Where to look
 
+- Building a job spec, its stateless rules and its wire form: `job_request.rs`, `job_validate.rs`, `job_wire.rs` in `crates/spur-core/src/`
 - Job / node state machines: `crates/spur-core/src/job.rs`, `crates/spur-core/src/node.rs`
 - Raft/WAL operations (`WalOperation`): `crates/spur-core/src/wal.rs`
 - Scheduling algorithm: `crates/spur-sched/src/backfill.rs`

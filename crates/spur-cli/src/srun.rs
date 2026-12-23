@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, Parser};
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
+use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -818,19 +819,19 @@ fn build_srun_job_spec(
     let memory_mb = args
         .mem
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
     let memory_per_cpu_mb = args
         .mem_per_cpu
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
     let memory_per_gpu_mb = args
         .mem_per_gpu
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
 
@@ -856,7 +857,7 @@ fn build_srun_job_spec(
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),
         num_nodes: args.nodes,
-        num_tasks: crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+        num_tasks: effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
         tasks_per_node: args.ntasks_per_node.unwrap_or(0),
         cpus_per_task: args.cpus_per_task.unwrap_or(0),
         memory_per_node_mb: memory_mb,
@@ -980,17 +981,14 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
     )?;
 
     let memory_mb = if cli("mem") {
-        args.mem
-            .as_deref()
-            .map(crate::sbatch::parse_memory_mb)
-            .transpose()?
+        args.mem.as_deref().map(parse_memory_mb).transpose()?
     } else {
         None
     };
     let memory_per_cpu_mb = if cli("mem_per_cpu") {
         args.mem_per_cpu
             .as_deref()
-            .map(crate::sbatch::parse_memory_mb)
+            .map(parse_memory_mb)
             .transpose()?
     } else {
         None
@@ -998,7 +996,7 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
     let memory_per_gpu_mb = if cli("mem_per_gpu") {
         args.mem_per_gpu
             .as_deref()
-            .map(crate::sbatch::parse_memory_mb)
+            .map(parse_memory_mb)
             .transpose()?
     } else {
         None
@@ -1449,7 +1447,7 @@ async fn dispatch_step(
     let work_dir = params.work_dir;
     let io = params.io;
     let step_mpi = params.mpi;
-    let ntasks = crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes);
+    let ntasks = effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes);
     let created = client
         .create_job_step(CreateJobStepRequest {
             job_id,
@@ -4577,7 +4575,7 @@ mod tests {
         assert_eq!(args.nodes, 1);
         assert_eq!(args.ntasks, Some(4));
         assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
             4
         );
     }
@@ -4591,10 +4589,7 @@ mod tests {
         env.set("SLURM_NNODES", "3");
         let args = resolve_from(&["srun", "hostname"]);
         assert_eq!(args.ntasks, None);
-        assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
-            3
-        );
+        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 3);
     }
 
     #[test]
@@ -4619,20 +4614,20 @@ mod tests {
         assert_eq!(args.ntasks, None);
         assert_eq!(args.ntasks_per_node, Some(1));
         assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
             4
         );
 
         let multi = resolve_from(&["srun", "-N", "2", "--ntasks-per-node=8", "hostname"]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(multi.ntasks, multi.ntasks_per_node, multi.nodes),
+            effective_ntasks(multi.ntasks, multi.ntasks_per_node, multi.nodes),
             16
         );
 
         // Zero per-node is treated as unset, so the count falls back to nodes.
         let zero = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=0", "hostname"]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(zero.ntasks, zero.ntasks_per_node, zero.nodes),
+            effective_ntasks(zero.ntasks, zero.ntasks_per_node, zero.nodes),
             4
         );
     }
@@ -4651,7 +4646,7 @@ mod tests {
             "hostname",
         ]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(cli.ntasks, cli.ntasks_per_node, cli.nodes),
+            effective_ntasks(cli.ntasks, cli.ntasks_per_node, cli.nodes),
             3
         );
 
@@ -4660,11 +4655,7 @@ mod tests {
         env.set("SLURM_NTASKS", "5");
         let inherited = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=8", "hostname"]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(
-                inherited.ntasks,
-                inherited.ntasks_per_node,
-                inherited.nodes
-            ),
+            effective_ntasks(inherited.ntasks, inherited.ntasks_per_node, inherited.nodes),
             5
         );
     }

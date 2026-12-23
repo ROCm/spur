@@ -12,6 +12,7 @@ use crate::resource_opts::{
 use anyhow::{bail, Context, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_core::script_placement::ScriptPlacement;
 use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
 
@@ -782,23 +783,6 @@ fn parse_datetime_arg(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     )?)
 }
 
-/// Parse memory string (e.g., "4G", "4096M", "4096") into MB.
-pub(crate) fn parse_memory_mb(s: &str) -> Result<u64> {
-    let s = s.trim();
-    if let Some(gb) = s.strip_suffix('G').or_else(|| s.strip_suffix('g')) {
-        let val: f64 = gb.parse().context("invalid memory value")?;
-        Ok((val * 1024.0) as u64)
-    } else if let Some(mb) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
-        Ok(mb.parse().context("invalid memory value")?)
-    } else if let Some(kb) = s.strip_suffix('K').or_else(|| s.strip_suffix('k')) {
-        let val: u64 = kb.parse().context("invalid memory value")?;
-        Ok(val / 1024)
-    } else {
-        // Default: MB
-        Ok(s.parse().context("invalid memory value")?)
-    }
-}
-
 /// Parse a GPU flag value ("4" or "mi300x:4") into a proto GpuRequest.
 pub(crate) fn parse_gpu_flag(value: Option<&str>) -> Result<Option<spur_proto::proto::GpuRequest>> {
     match value {
@@ -900,25 +884,6 @@ fn candidate_script_path(cli_args: &[String]) -> Option<String> {
         return None;
     }
     pre.script
-}
-
-/// Slurm allocates one task per node unless `-n` is given, so the default
-/// scales with `-N` instead of being a fixed 1. `--ntasks-per-node=K` raises
-/// that default to `nodes * K`, keeping `SLURM_NTASKS` and accounting in step
-/// with the number of tasks actually launched.
-pub(crate) fn effective_ntasks(
-    ntasks: Option<u32>,
-    ntasks_per_node: Option<u32>,
-    nodes: u32,
-) -> u32 {
-    if let Some(n) = ntasks {
-        return n;
-    }
-    // Zero tasks-per-node means "unset" everywhere downstream.
-    match ntasks_per_node.filter(|&k| k > 0) {
-        Some(k) => nodes.saturating_mul(k),
-        None => nodes,
-    }
 }
 
 /// Default job name: explicit `-J`, else `"wrap"` for wrap-mode, else the
@@ -1521,14 +1486,6 @@ echo "hello world"
                 "--gres=gpu:mi300x:8"
             ]
         );
-    }
-
-    #[test]
-    fn test_parse_memory() {
-        assert_eq!(parse_memory_mb("4G").unwrap(), 4096);
-        assert_eq!(parse_memory_mb("4096M").unwrap(), 4096);
-        assert_eq!(parse_memory_mb("4096").unwrap(), 4096);
-        assert_eq!(parse_memory_mb("1024K").unwrap(), 1);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::env_defaults::{
 use crate::resource_opts::{option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT};
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_core::spur_env::SpurEnv;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
@@ -435,13 +436,13 @@ fn build_salloc_job_spec(
     let memory_mb = args
         .mem
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
     let memory_per_gpu_mb = args
         .mem_per_gpu
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
 
@@ -457,7 +458,7 @@ fn build_salloc_job_spec(
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),
         num_nodes: args.nodes,
-        num_tasks: crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
+        num_tasks: effective_ntasks(args.ntasks, None, args.nodes),
         cpus_per_task: args.cpus_per_task.unwrap_or(0),
         memory_per_node_mb: memory_mb,
         cpus_per_gpu: args.cpus_per_gpu,
@@ -504,7 +505,7 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     let layout = crate::k8s_job_opts::Layout::new(
         args.nodes,
-        crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
+        effective_ntasks(args.ntasks, None, args.nodes),
         None,
     );
     args.k8s_job
@@ -824,20 +825,14 @@ mod tests {
     fn ntasks_defaults_to_node_count() {
         let args = SallocArgs::try_parse_from(["salloc", "-N", "4"]).expect("parse failed");
         assert_eq!(args.ntasks, None);
-        assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
-            4
-        );
+        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 4);
     }
 
     #[test]
     fn explicit_ntasks_overrides_node_default() {
         let args =
             SallocArgs::try_parse_from(["salloc", "-N", "4", "-n", "2"]).expect("parse failed");
-        assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
-            2
-        );
+        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 2);
     }
 
     #[test]
