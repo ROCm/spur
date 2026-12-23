@@ -3444,6 +3444,13 @@ dependencies = [
 name = "spur-client"
 version = "0.17.0"
 dependencies = [
+ "anyhow",
+ "nix",
+ "serde_json",
+ "serial_test",
+ "spur-core",
+ "spur-proto",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",

@@ -1,6 +1,10 @@
 # AGENTS.md -- spur-client
 
-Service-agnostic dialing: returns a `tonic::transport::Channel`; callers wrap it in the generated client they need.
+Client-side connections to the daemons:
+
+- The crate root dials: service-agnostic, returns a `tonic::transport::Channel`, and attaches nothing.
+- `auth` attaches the caller's credential to every RPC of a dialed channel. A first-party client calls `auth::connect`; a daemon with a credential of its own (spurd) dials without it.
+- `spur_config` reads the client's `spur.conf` (`$SPUR_CONF`), which decides the auth plugin and the timeouts.
 
 ## Pitfalls
 
@@ -11,8 +15,16 @@ Service-agnostic dialing: returns a `tonic::transport::Channel`; callers wrap it
   - zero `keep_alive_interval`: keepalive disabled, no pings sent.
   - zero `keep_alive_timeout`: not set on the channel, so the tonic/hyper default applies. It does not disable keepalive.
 - `endpoint_list` never returns empty, so empty input yields a transport error rather than a silent no-op. Preserve this.
-- No TLS, mTLS, or token injection happens here. `https://` is passed through but nothing configures TLS.
+- No TLS or mTLS. `https://` is passed through but nothing configures TLS.
+- `load_spur_config` falls back to a default config (`cluster_name = "spur"`) instead of erroring, so a client works with no config file.
+- Native `plugin = "spur"` cannot mint before a `Ping`: the audience and boot epoch come from its reply. `wrap_with_audience` on such a channel therefore fails every RPC; use `wrap_after_controller_ping` or `wrap_after_agent_ping`.
+- The interceptor mints on every RPC and blocks while it does, because tonic interceptors are synchronous.
+
+## Security
+
+- A JWT token file (`~/.spur/token`) with any group/other permission bit is skipped with a warning, and the client continues without a credential.
 
 ## Testing
 
+- `auth` tests change process-global `SPUR_*` variables: use `#[serial(env_injection)]`, as spur-cli does.
 - The stuck-peer keepalive test relies on `#[tokio::test(start_paused = true)]` for determinism; keepalive tests need paused tokio time.

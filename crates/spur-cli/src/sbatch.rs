@@ -936,7 +936,7 @@ fn build_sbatch_job_spec_from(
              writable despite the flag. Omit it rather than rely on a read-only rootfs."
         );
     }
-    crate::authclient::refuse_ungranted_socket_mounts(
+    crate::socket_mounts::refuse_ungranted_socket_mounts(
         &args.container_mounts,
         args.container_auth_socket,
     )?;
@@ -1151,7 +1151,7 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
     let nodelist = crate::nodelist::resolve(args.nodelist.take(), args.nodefile.take())?;
 
     if args.mpi == "list" {
-        let plugin_dir = crate::spur_config::load_spur_config().mpi.plugin_dir;
+        let plugin_dir = spur_client::spur_config::load_spur_config().mpi.plugin_dir;
         for line in spur_core::mpi::mpi_list_lines(&plugin_dir) {
             println!("{line}");
         }
@@ -1168,7 +1168,7 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
     let submit_user = job_spec.user.clone();
 
     // Submit to controller
-    let channel = crate::authclient::connect(&controller)
+    let channel = spur_client::auth::connect(&controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -1219,7 +1219,7 @@ fn terminal_exit_code(state: JobState, exit_code: i32) -> i32 {
 /// Poll `GetJob` until the job reaches a terminal state, cancelling on Ctrl-C.
 async fn wait_for_job(
     client: &mut spur_proto::proto::slurm_controller_client::SlurmControllerClient<
-        crate::authclient::AuthChannel,
+        spur_client::auth::AuthChannel,
     >,
     job_id: u32,
     submit_user: &str,

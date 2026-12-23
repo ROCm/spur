@@ -6,7 +6,8 @@ and one gRPC path. The `--version` split and Slurm behavioral differences
 (`-h` is `--noheader`, `--noconvert` no-op, `--gres` last-wins, exit codes)
 live in `docs/knowledge/common/slurm-compatibility.md`; the symlink mapping is
 in `docs/user-guide/slurm-compatibility.rst`.
-Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`.
+Auth plugin mechanics live in `docs/knowledge/security/auth-model.md`; the client that attaches the
+credential, and the client config it reads, are in `crates/spur-client`.
 Kind-dependent decisions follow the launch-kind rule in
 `docs/knowledge/execution/job-execution.md` ("Launch kind").
 
@@ -19,8 +20,6 @@ Kind-dependent decisions follow the launch-kind rule in
   `SPUR_CONTROLLER_ADDR`, so subcommands only see the config-file address
   through clap's `env` attribute. Priority: `--controller` > env >
   `[controller] hosts` > localhost default.
-- `spur_config.rs` falls back to a default config (`cluster_name = "spur"`)
-  instead of erroring, so the CLI works with no config file.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `resource_opts.rs` implements Slurm's option-source rule for
@@ -86,8 +85,6 @@ General CLI > env > defaults ordering is in
 
 ## Security
 
-- JWT token file (`~/.spur/token`) with any group/other permission bit is skipped with a
-  warning, and the CLI continues without a credential.
 - `privilege.rs` (root or `sudo`/`wheel` for reservations) is a UX check only;
   enforcement is server-side.
 - Without a credential (auth disabled or permissive), the server trusts the

@@ -94,7 +94,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         .and_then(parse_time_arg)
         .map(datetime_to_proto);
 
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to controller")?;
     let mut client = spur_proto::accounting_client(channel);
@@ -169,7 +169,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     }
 }
 
-type AcctClient = SlurmAccountingClient<crate::authclient::AuthChannel>;
+type AcctClient = SlurmAccountingClient<spur_client::auth::AuthChannel>;
 
 fn preemption_report_error(error: tonic::Status) -> anyhow::Error {
     if error.code() == tonic::Code::Unimplemented {

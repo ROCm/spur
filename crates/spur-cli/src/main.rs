@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod auth_keys;
-mod authclient;
 mod boolean;
 mod clap_exit;
 mod env_defaults;
@@ -40,8 +39,8 @@ mod sdiag;
 mod self_update;
 mod sinfo;
 mod smd;
+mod socket_mounts;
 mod sprio;
-mod spur_config;
 mod squeue;
 mod sreport;
 mod srun;

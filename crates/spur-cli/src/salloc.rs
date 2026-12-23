@@ -157,7 +157,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let controller = args.controller.clone();
     let interactive_step = use_interactive_step(
         &args,
-        crate::spur_config::load_spur_config()
+        spur_client::spur_config::load_spur_config()
             .salloc
             .use_interactive_step,
         std::io::stdin().is_terminal(),
@@ -173,7 +173,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let job_spec = build_salloc_job_spec(&args, nodelist, &submit_line, submission)?;
     let submit_user = job_spec.user.clone();
 
-    let channel = crate::authclient::connect(&controller)
+    let channel = spur_client::auth::connect(&controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -324,7 +324,7 @@ fn use_interactive_step(args: &SallocArgs, configured: bool, stdin_is_tty: bool)
 /// controller's pick for an untargeted step. A session that never runs exits
 /// 1, so the caller still releases the allocation.
 async fn run_shell_on_node(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     owner: &str,
     shell: &str,

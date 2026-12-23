@@ -295,7 +295,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     }
 
     resolve_srun_env(&matches, &mut args)?;
-    crate::authclient::refuse_ungranted_socket_mounts(
+    crate::socket_mounts::refuse_ungranted_socket_mounts(
         &args.container_mounts,
         args.container_auth_socket,
     )?;
@@ -335,7 +335,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
                 eprintln!("{warning}");
             }
             let node = first_node(args.nodelist.as_deref().unwrap_or_default());
-            let channel = crate::authclient::connect(&args.controller)
+            let channel = spur_client::auth::connect(&args.controller)
                 .await
                 .context("cannot connect to controller")?;
             let mut ctrl = spur_proto::controller_client(channel);
@@ -1135,7 +1135,7 @@ fn refuse_typed_jobid_attach(args: &SrunArgs, matches: &ArgMatches) -> Result<()
 /// that carries them; an older controller would accept the request and
 /// silently ignore the carve-out.
 async fn require_step_resources_capability(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     resources: &StepResources,
 ) -> Result<()> {
     crate::resource_opts::require_controller_capability(
@@ -1156,7 +1156,7 @@ async fn require_step_resources_capability(
 }
 
 fn install_ctrl_c_cancel(
-    client: SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     submit_user: String,
 ) -> tokio::task::JoinHandle<()> {
@@ -1169,7 +1169,7 @@ struct RunningAllocation {
 }
 
 async fn wait_for_job_running(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
 ) -> Result<RunningAllocation> {
     let mut poll_interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
@@ -1422,7 +1422,7 @@ fn busy_step_delay(wait: &mut BusyStepWait) -> std::time::Duration {
 /// Closes a step srun gives up on before it ran. A step the controller already
 /// ended is a no-op there, so failures are not worth reporting.
 async fn abandon_step(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     step_id: u32,
     user: &str,
@@ -1439,7 +1439,7 @@ async fn abandon_step(
 }
 
 async fn dispatch_step(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     params: &StepDispatchParams<'_>,
 ) -> Result<StepDispatchResult> {
@@ -1610,7 +1610,7 @@ fn is_transient_error(status: &tonic::Status) -> bool {
 }
 
 async fn run_step_with_retry(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     req: RunStepRequest,
     controller_addr: &str,
 ) -> Result<spur_proto::proto::RunStepResponse, tonic::Status> {
@@ -1618,7 +1618,7 @@ async fn run_step_with_retry(
     for attempt in 0..RUN_STEP_RETRY_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(run_step_retry_backoff()).await;
-            match crate::authclient::connect(controller_addr).await {
+            match spur_client::auth::connect(controller_addr).await {
                 Ok(channel) => {
                     *client = spur_proto::controller_client(channel);
                 }
@@ -1659,7 +1659,7 @@ async fn run_step_with_retry(
 const TERMINAL_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn release_srun_allocation(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     user: &str,
     exit_code: i32,
@@ -1692,7 +1692,7 @@ async fn release_srun_allocation(
 /// Job-level counterpart to `run_interactive_pty`'s step completion: `Ok`
 /// releases via `CompleteJob` like a non-pty step; `Err` still cancels.
 async fn conclude_pty_session(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     owner: &str,
     result: &Result<i32>,
@@ -1743,7 +1743,7 @@ async fn terminating_signal() -> Result<i32> {
 }
 
 async fn dispatch_step_cancellable(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     params: &StepDispatchParams<'_>,
     cancel_job_on_interrupt: bool,
@@ -1780,7 +1780,7 @@ async fn run_standalone_srun(
     resolve_job_option_conflicts(matches, args)?;
     let args: &SrunArgs = args;
     let io = resolve_io_paths(args);
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = SlurmControllerClient::new(channel);
@@ -1956,7 +1956,7 @@ fn first_node(nodelist: &str) -> String {
 }
 
 async fn try_stream_output(
-    controller: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    controller: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     nodelist: &str,
     job_id: u32,
     user: &str,
@@ -2122,7 +2122,7 @@ async fn tail_step_stream(
 /// buffered output. Runs concurrently with the blocking RunStep and ends when
 /// the step leaves the agent's active_steps.
 async fn stream_step_output_live(
-    controller: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    controller: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     node: &str,
     job_id: u32,
     step_id: u32,
@@ -2149,7 +2149,7 @@ async fn stream_step_output_live(
 /// skipped: a multi-node step (its output is aggregated in the response) or an
 /// allocation whose nodelist cannot be read.
 async fn single_step_node(
-    controller: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    controller: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
 ) -> Option<String> {
     let job = controller
@@ -2164,7 +2164,7 @@ async fn single_step_node(
 }
 
 async fn poll_for_completion(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     work_dir: &str,
     stdout_path: &str,
@@ -2327,7 +2327,7 @@ fn interactive_exit_code(outcome: &Result<i32>) -> i32 {
 /// Report a PTY step's exit code. `RunStep` records its own steps controller-side;
 /// an interactive session streams client-to-agent, so nothing else closes this one.
 async fn complete_interactive_step(
-    ctrl: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    ctrl: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     step_id: u32,
     exit_code: i32,
@@ -2390,7 +2390,7 @@ pub(crate) enum PtySession {
 }
 
 pub(crate) async fn run_interactive_pty(
-    ctrl: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    ctrl: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     command: Vec<String>,
     node: String,
@@ -2710,7 +2710,7 @@ async fn run_as_step(
         eprintln!("{warning}");
     }
 
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -2784,11 +2784,11 @@ async fn run_as_step(
 }
 
 fn load_hooks_config() -> HooksConfig {
-    crate::spur_config::load_spur_config().hooks
+    spur_client::spur_config::load_spur_config().hooks
 }
 
 fn load_mpi_config() -> spur_core::config::MpiConfig {
-    crate::spur_config::load_spur_config().mpi
+    spur_client::spur_config::load_spur_config().mpi
 }
 
 fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::HookContext {
@@ -4692,7 +4692,7 @@ mod tests {
     }
 
     async fn dispatch_with(
-        client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+        client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
         cli: &[&str],
     ) -> Result<StepDispatchResult> {
         let matches = SrunArgs::command()
