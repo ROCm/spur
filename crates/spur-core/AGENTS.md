@@ -33,7 +33,7 @@ Shared types for every other crate. General WAL schema rules are in root
 
 ## Wire form (`job_wire.rs`)
 
-- `JobSpec::from_wire` and `to_wire` are the only conversions between the core and the proto spec. A new field needs both: the round-trip fixture is a full literal, so it does not compile without the field, and `the_round_trip_fixture_sets_every_field_the_wire_carries` fails if it is left at its default.
+- `JobSpec::from_wire` and `to_wire` are the only conversions between the core and the proto spec. A new field needs both: the round-trip fixture is a full literal, so it does not compile without the field, and `the_round_trip_fixture_sets_every_field_the_wire_carries` fails if it is left at its default. Write a new flag into `each_flag_is_sent_and_read_as_itself` too: the fixture sets every flag, so it cannot tell two apart.
 - An agent launches `to_agent_wire`, not `to_wire`. When a field means something else on a node (the allocated nodelist, this node's GPUs, the resolved `cpus_per_task`) or must not reach it (`k8s`), override it there.
 - The wire has no "not given" for a plain scalar, so its default stands for one. `cpus_per_task` 0 decodes as 1 with `cpus_per_task_unset`; `submit_job` clears that flag once `def_cpu_per_gpu` has been applied, so no stored spec has it.
 

@@ -364,7 +364,7 @@ fn is_format_char(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use super::*;
     use crate::launch_contract::Column;
@@ -480,22 +480,202 @@ mod tests {
         assert_eq!(json(&decoded(spec.to_wire())), json(&spec));
     }
 
+    /// Each field's `Debug` text. JSON has no key for an unset field marked `skip_serializing_if`,
+    /// so a fixture that forgot one would go unnoticed.
+    fn fields(spec: &JobSpec) -> BTreeMap<String, String> {
+        let is_name = |text: &str| text.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let mut fields: BTreeMap<String, String> = BTreeMap::new();
+        let mut field = None;
+        for line in format!("{spec:#?}").lines() {
+            let name = line
+                .strip_prefix("    ")
+                .and_then(|line| line.split_once(": "))
+                .map(|(name, _)| name)
+                .filter(|name| is_name(name));
+            field = name.map(str::to_owned).or(field);
+            if let Some(field) = &field {
+                fields.entry(field.clone()).or_default().push_str(line);
+            }
+        }
+        fields
+    }
+
     #[test]
     fn the_round_trip_fixture_sets_every_field_the_wire_carries() {
-        let fixture = json(&every_wire_field_set());
-        let default = json(&JobSpec::default());
-        let unset: Vec<&String> = fixture
-            .as_object()
-            .expect("a map")
-            .iter()
-            .filter(|(field, value)| default.get(field.as_str()) == Some(value))
+        let default = fields(&JobSpec::default());
+        let unset: Vec<String> = fields(&every_wire_field_set())
+            .into_iter()
+            .filter(|(field, text)| default.get(field) == Some(text))
             .map(|(field, _)| field)
             .collect();
-        // The controller assigns these when it expands an array.
+        // Not on the wire: the controller sets them, or for `cpus_per_task_unset`, a 0 stands for it.
         assert_eq!(
             unset,
-            ["array_job_id", "array_max_concurrent", "array_task_id"]
+            [
+                "array_job_id",
+                "array_max_concurrent",
+                "array_task_id",
+                "cpus_per_task_unset",
+                "submitted_at"
+            ]
         );
+    }
+
+    /// The fixture as it is sent, written out: a round trip does not notice two fields swapped in
+    /// both directions.
+    #[test]
+    fn every_field_is_sent_under_its_own_name() {
+        let duration = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+        let time = |seconds| {
+            Some(prost_types::Timestamp {
+                seconds,
+                nanos: 250_000_000,
+            })
+        };
+        let gpus = |count, gpu_type: &str| {
+            Some(proto::GpuRequest {
+                count,
+                gpu_type: gpu_type.into(),
+            })
+        };
+        let expected = proto::JobSpec {
+            name: "train".into(),
+            partition: "gpu".into(),
+            account: "research".into(),
+            user: "alice".into(),
+            uid: 1001,
+            gid: 1002,
+            num_nodes: 2,
+            num_tasks: 8,
+            tasks_per_node: 4,
+            cpus_per_task: 3,
+            memory_per_node_mb: 1024,
+            memory_per_cpu_mb: 512,
+            memory_per_gpu_mb: 2048,
+            cpus_per_gpu: Some(6),
+            gres: vec!["nic:1".into()],
+            licenses: vec!["matlab:1".into()],
+            gpus: gpus(4, "mi300x"),
+            gpus_per_node: gpus(2, ""),
+            gpus_per_task: gpus(1, ""),
+            script: "#!/bin/bash\ntrue\n".into(),
+            argv: vec!["true".into()],
+            script_args: vec!["one".into()],
+            work_dir: "/scratch".into(),
+            stdout_path: "out".into(),
+            stderr_path: "err".into(),
+            stdin_path: "in".into(),
+            environment: map("PATH"),
+            time_limit: duration(90),
+            time_min: duration(30),
+            qos: "high".into(),
+            priority: 7,
+            reservation: "maint".into(),
+            dependency: vec!["afterok:1".into()],
+            nodelist: "n[1-2]".into(),
+            exclude: "n3".into(),
+            constraint: "mi300x".into(),
+            mpi: "pmix".into(),
+            distribution: "cyclic".into(),
+            het_group: 1,
+            array_spec: "0-9".into(),
+            requeue: true,
+            exclusive: true,
+            hold: true,
+            interactive: true,
+            srun_job: true,
+            mail_type: vec!["END".into()],
+            mail_user: "alice@example.com".into(),
+            comment: "a comment".into(),
+            wckey: "key".into(),
+            container_image: "img.sqsh".into(),
+            container_mounts: vec!["/data:/data:ro".into()],
+            container_workdir: "/work".into(),
+            container_name: "named".into(),
+            container_readonly: true,
+            container_mount_home: true,
+            container_env: map("INSIDE"),
+            container_entrypoint: "setup".into(),
+            container_remap_root: true,
+            container_auth_socket: true,
+            burst_buffer: "stage_in:cp".into(),
+            begin_time: time(1_700_000_000),
+            deadline: time(1_700_009_000),
+            spread_job: true,
+            topology: "tree".into(),
+            host_network: true,
+            privileged: true,
+            host_ipc: true,
+            shm_size: "64Gi".into(),
+            extra_resources: map("rdma/devices"),
+            open_mode: "append".into(),
+            pty: true,
+            initial_winsize: None,
+            submit_line: "sbatch job.sh".into(),
+            client_keepalive: true,
+            script_placement: "batch-host".into(),
+            k8s: Some(proto::K8sClusterSpec {
+                name: "dev".into(),
+                distro: "k0s".into(),
+                control_plane: 3,
+            }),
+        };
+        assert_eq!(every_wire_field_set().to_wire(), expected);
+    }
+
+    /// The fixture sets every flag, so it cannot tell one from another.
+    #[test]
+    fn each_flag_is_sent_and_read_as_itself() {
+        type Flag = (fn(&mut JobSpec) -> &mut bool, fn(&proto::JobSpec) -> bool);
+        let flags: [Flag; 15] = [
+            (|spec| &mut spec.requeue, |wire| wire.requeue),
+            (|spec| &mut spec.exclusive, |wire| wire.exclusive),
+            (|spec| &mut spec.hold, |wire| wire.hold),
+            (|spec| &mut spec.interactive, |wire| wire.interactive),
+            (|spec| &mut spec.srun_job, |wire| wire.srun_job),
+            (|spec| &mut spec.pty, |wire| wire.pty),
+            (
+                |spec| &mut spec.client_keepalive,
+                |wire| wire.client_keepalive,
+            ),
+            (|spec| &mut spec.spread_job, |wire| wire.spread_job),
+            (|spec| &mut spec.host_network, |wire| wire.host_network),
+            (|spec| &mut spec.host_ipc, |wire| wire.host_ipc),
+            (|spec| &mut spec.privileged, |wire| wire.privileged),
+            (
+                |spec| &mut spec.container_readonly,
+                |wire| wire.container_readonly,
+            ),
+            (
+                |spec| &mut spec.container_mount_home,
+                |wire| wire.container_mount_home,
+            ),
+            (
+                |spec| &mut spec.container_remap_root,
+                |wire| wire.container_remap_root,
+            ),
+            (
+                |spec| &mut spec.container_auth_socket,
+                |wire| wire.container_auth_socket,
+            ),
+        ];
+        for (set, (field, _)) in flags.iter().enumerate() {
+            let mut spec = JobSpec::default();
+            for (field, _) in &flags {
+                *field(&mut spec) = false;
+            }
+            *field(&mut spec) = true;
+
+            let wire = spec.to_wire();
+            for (other, (_, sent)) in flags.iter().enumerate() {
+                assert_eq!(
+                    sent(&wire),
+                    other == set,
+                    "flag {other} with flag {set} set"
+                );
+            }
+            assert_eq!(json(&decoded(wire)), json(&spec), "flag {set}");
+        }
     }
 
     #[test]
