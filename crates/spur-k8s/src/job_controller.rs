@@ -1416,7 +1416,7 @@ mod tests {
                 gpus: Default::default(),
                 num_nodes: 1,
                 tasks_per_node: 1,
-                cpus_per_task: 1,
+                cpus_per_task: Some(1),
                 memory_per_node: None,
                 time_limit: None,
                 command: vec![],
