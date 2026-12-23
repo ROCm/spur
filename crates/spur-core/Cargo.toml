@@ -14,6 +14,7 @@ serde-saphyr = { workspace = true }
 toml = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+prost-types = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 regex = { workspace = true }

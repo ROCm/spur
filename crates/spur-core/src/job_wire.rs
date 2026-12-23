@@ -1,0 +1,823 @@
+// Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The only conversion between a core [`JobSpec`] and its wire form, for submits, federation
+//! forwards and agent launches alike.
+
+use chrono::{DateTime, Utc};
+use spur_proto::proto;
+
+use crate::gpu_request::{resolve_gpu_demand, GpuRequest};
+use crate::job::JobSpec;
+use crate::k8s_job::{K8sDistro, K8sJobSpec};
+use crate::script_placement::ScriptPlacement;
+
+/// Marks a license in `JobSpec::gres`; the wire has a field of its own for licenses.
+const LICENSE_GRES_PREFIX: &str = "license:";
+
+/// Client-asserted, replicated in every Raft entry, and printed to a terminal,
+/// so it is bounded in bytes and stripped of terminal-controlling characters.
+const MAX_SUBMIT_LINE_BYTES: usize = 1024;
+
+/// Why a submitted spec cannot be decoded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WireError {
+    #[error("--container-mounts: {0}")]
+    ContainerMounts(String),
+    #[error("{0}")]
+    ScriptPlacement(String),
+    #[error("unsupported Kubernetes distribution {0:?}; the only accepted value is k0s")]
+    K8sDistro(String),
+    #[error("{0} is out of range")]
+    TimeOutOfRange(&'static str),
+}
+
+/// What only the dispatching controller knows about one node's copy of a spec.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentCopy<'a> {
+    /// The run's allocated nodes, in place of the requested `nodelist`.
+    pub allocated_nodelist: &'a str,
+    /// GPUs placed on this node. A `--gpus` total may be uneven across nodes.
+    pub node_gpu_count: u32,
+}
+
+impl JobSpec {
+    /// Decode a submitted spec. GPU demand is not checked: the controller does that once the node
+    /// count is final, so `-N4 -n1 --gpus=2` is not judged against four nodes.
+    pub fn from_wire(spec: proto::JobSpec) -> Result<Self, WireError> {
+        let container_mounts = normalize_mounts(&spec.container_mounts)?;
+        let script_placement = ScriptPlacement::from_wire(&spec.script_placement)
+            .map_err(WireError::ScriptPlacement)?;
+        let k8s = spec.k8s.map(k8s_from_wire).transpose()?;
+        let time_limit = duration_from_wire(spec.time_limit, "the time limit")?;
+        let time_min = duration_from_wire(spec.time_min, "the minimum time")?;
+
+        let mut gres = spec.gres;
+        gres.extend(
+            spec.licenses
+                .iter()
+                .map(|license| format!("{LICENSE_GRES_PREFIX}{license}")),
+        );
+
+        Ok(Self {
+            submitted_at: None,
+            name: spec.name,
+            partition: given(spec.partition),
+            account: given(spec.account),
+            user: spec.user,
+            uid: spec.uid,
+            gid: spec.gid,
+            num_nodes: spec.num_nodes.max(1),
+            // Unset means one task per node (Slurm's default), so it scales with the node count.
+            num_tasks: given(spec.num_tasks).unwrap_or(spec.num_nodes.max(1)),
+            tasks_per_node: given(spec.tasks_per_node),
+            cpus_per_task: spec.cpus_per_task.max(1),
+            cpus_per_task_unset: spec.cpus_per_task == 0,
+            memory_per_node_mb: given(spec.memory_per_node_mb),
+            memory_per_cpu_mb: given(spec.memory_per_cpu_mb),
+            memory_per_gpu_mb: given(spec.memory_per_gpu_mb),
+            cpus_per_gpu: spec.cpus_per_gpu,
+            gres,
+            gpus: GpuRequest::from_proto(spec.gpus),
+            gpus_per_node: GpuRequest::from_proto(spec.gpus_per_node),
+            gpus_per_task: GpuRequest::from_proto(spec.gpus_per_task),
+            script: given(spec.script),
+            argv: spec.argv,
+            script_args: spec.script_args,
+            // Left empty rather than defaulted to a shared "/tmp", where relative output paths
+            // would collide: the agent gives such a job a scratch directory of its own.
+            work_dir: spec.work_dir,
+            stdout_path: given(spec.stdout_path),
+            stderr_path: given(spec.stderr_path),
+            stdin_path: given(spec.stdin_path),
+            environment: spec.environment,
+            time_limit,
+            time_min,
+            qos: given(spec.qos),
+            priority: given(spec.priority),
+            reservation: given(spec.reservation),
+            dependency: spec.dependency,
+            nodelist: given(spec.nodelist),
+            exclude: given(spec.exclude),
+            constraint: given(spec.constraint),
+            mpi: given(spec.mpi),
+            distribution: given(spec.distribution),
+            het_group: given(spec.het_group),
+            array_spec: given(spec.array_spec),
+            array_job_id: None,
+            array_task_id: None,
+            array_max_concurrent: None,
+            requeue: spec.requeue,
+            exclusive: spec.exclusive,
+            hold: spec.hold,
+            interactive: spec.interactive,
+            srun_job: spec.srun_job,
+            mail_type: spec.mail_type,
+            mail_user: given(spec.mail_user),
+            comment: given(spec.comment),
+            wckey: given(spec.wckey),
+            container_image: given(spec.container_image),
+            container_mounts,
+            container_workdir: given(spec.container_workdir),
+            container_name: given(spec.container_name),
+            container_readonly: spec.container_readonly,
+            container_mount_home: spec.container_mount_home,
+            container_env: spec.container_env,
+            container_entrypoint: given(spec.container_entrypoint),
+            container_remap_root: spec.container_remap_root,
+            container_auth_socket: spec.container_auth_socket,
+            burst_buffer: given(spec.burst_buffer),
+            begin_time: spec.begin_time.map(time_from_wire),
+            deadline: spec.deadline.map(time_from_wire),
+            spread_job: spec.spread_job,
+            topology: given(spec.topology),
+            host_network: spec.host_network,
+            privileged: spec.privileged,
+            host_ipc: spec.host_ipc,
+            shm_size: given(spec.shm_size),
+            extra_resources: spec.extra_resources,
+            open_mode: given(spec.open_mode),
+            pty: spec.pty,
+            submit_line: sanitize_submit_line(&spec.submit_line),
+            client_keepalive: spec.client_keepalive,
+            script_placement,
+            k8s,
+        })
+    }
+
+    /// Encode the spec for a submit, by a client or to a federation peer.
+    pub fn to_wire(&self) -> proto::JobSpec {
+        let (licenses, gres): (Vec<&String>, Vec<&String>) = self
+            .gres
+            .iter()
+            .partition(|entry| entry.starts_with(LICENSE_GRES_PREFIX));
+
+        proto::JobSpec {
+            name: self.name.clone(),
+            partition: self.partition.clone().unwrap_or_default(),
+            account: self.account.clone().unwrap_or_default(),
+            user: self.user.clone(),
+            uid: self.uid,
+            gid: self.gid,
+            num_nodes: self.num_nodes,
+            num_tasks: self.num_tasks,
+            tasks_per_node: self.tasks_per_node.unwrap_or_default(),
+            cpus_per_task: if self.cpus_per_task_unset {
+                0
+            } else {
+                self.cpus_per_task
+            },
+            memory_per_node_mb: self.memory_per_node_mb.unwrap_or_default(),
+            memory_per_cpu_mb: self.memory_per_cpu_mb.unwrap_or_default(),
+            memory_per_gpu_mb: self.memory_per_gpu_mb.unwrap_or_default(),
+            cpus_per_gpu: self.cpus_per_gpu,
+            gres: gres.into_iter().cloned().collect(),
+            gpus: self.gpus.as_ref().map(Into::into),
+            gpus_per_node: self.gpus_per_node.as_ref().map(Into::into),
+            gpus_per_task: self.gpus_per_task.as_ref().map(Into::into),
+            licenses: licenses
+                .into_iter()
+                .map(|entry| entry[LICENSE_GRES_PREFIX.len()..].to_owned())
+                .collect(),
+            script: self.script.clone().unwrap_or_default(),
+            argv: self.argv.clone(),
+            script_args: self.script_args.clone(),
+            work_dir: self.work_dir.clone(),
+            stdout_path: self.stdout_path.clone().unwrap_or_default(),
+            stderr_path: self.stderr_path.clone().unwrap_or_default(),
+            stdin_path: self.stdin_path.clone().unwrap_or_default(),
+            environment: self.environment.clone(),
+            time_limit: self.time_limit.map(duration_to_wire),
+            time_min: self.time_min.map(duration_to_wire),
+            qos: self.qos.clone().unwrap_or_default(),
+            // 0 encodes "unset", which `Job::new` resolves to the default, not a base of zero.
+            priority: self.priority.unwrap_or_default(),
+            reservation: self.reservation.clone().unwrap_or_default(),
+            dependency: self.dependency.clone(),
+            nodelist: self.nodelist.clone().unwrap_or_default(),
+            exclude: self.exclude.clone().unwrap_or_default(),
+            constraint: self.constraint.clone().unwrap_or_default(),
+            mpi: self.mpi.clone().unwrap_or_default(),
+            distribution: self.distribution.clone().unwrap_or_default(),
+            het_group: self.het_group.unwrap_or_default(),
+            array_spec: self.array_spec.clone().unwrap_or_default(),
+            requeue: self.requeue,
+            exclusive: self.exclusive,
+            hold: self.hold,
+            interactive: self.interactive,
+            srun_job: self.srun_job,
+            mail_type: self.mail_type.clone(),
+            mail_user: self.mail_user.clone().unwrap_or_default(),
+            comment: self.comment.clone().unwrap_or_default(),
+            wckey: self.wckey.clone().unwrap_or_default(),
+            container_image: self.container_image.clone().unwrap_or_default(),
+            container_mounts: self.container_mounts.clone(),
+            container_workdir: self.container_workdir.clone().unwrap_or_default(),
+            container_name: self.container_name.clone().unwrap_or_default(),
+            container_readonly: self.container_readonly,
+            container_mount_home: self.container_mount_home,
+            container_env: self.container_env.clone(),
+            container_entrypoint: self.container_entrypoint.clone().unwrap_or_default(),
+            container_remap_root: self.container_remap_root,
+            container_auth_socket: self.container_auth_socket,
+            burst_buffer: self.burst_buffer.clone().unwrap_or_default(),
+            begin_time: self.begin_time.map(time_to_wire),
+            deadline: self.deadline.map(time_to_wire),
+            spread_job: self.spread_job,
+            topology: self.topology.clone().unwrap_or_default(),
+            host_network: self.host_network,
+            privileged: self.privileged,
+            host_ipc: self.host_ipc,
+            shm_size: self.shm_size.clone().unwrap_or_default(),
+            extra_resources: self.extra_resources.clone(),
+            open_mode: self.open_mode.clone().unwrap_or_default(),
+            pty: self.pty,
+            // Terminal state of the submitting client, which no stored spec keeps.
+            initial_winsize: None,
+            submit_line: self.submit_line.clone().unwrap_or_default(),
+            client_keepalive: self.client_keepalive,
+            script_placement: ScriptPlacement::to_wire(self.script_placement),
+            k8s: self.k8s.as_ref().map(k8s_to_wire),
+        }
+    }
+
+    /// Encode the copy one node's agent launches.
+    pub fn to_agent_wire(&self, copy: &AgentCopy<'_>) -> proto::JobSpec {
+        let wire = self.to_wire();
+        let mut gres = wire.gres;
+        gres.retain(|entry| entry != "gpu" && !entry.starts_with("gpu:"));
+        if copy.node_gpu_count > 0 {
+            let demand = resolve_gpu_demand(self).ok();
+            gres.push(match demand.as_ref().and_then(|d| d.gpu_type()) {
+                Some(gpu_type) => format!("gpu:{gpu_type}:{}", copy.node_gpu_count),
+                None => format!("gpu:{}", copy.node_gpu_count),
+            });
+        }
+
+        proto::JobSpec {
+            // The agent exports the count the job runs with, never "not given".
+            cpus_per_task: self.cpus_per_task,
+            nodelist: copy.allocated_nodelist.to_owned(),
+            // `gres` carries this node's share; the request itself is a scheduling input.
+            gres,
+            gpus: None,
+            gpus_per_node: None,
+            gpus_per_task: None,
+            // The agent runs the job's script; the controller alone drives the cluster.
+            k8s: None,
+            ..wire
+        }
+    }
+}
+
+/// Checked whether or not there is an image: the Kubernetes agent runs an image-less job in a
+/// default image and applies its mounts.
+pub fn normalize_mounts(mounts: &[String]) -> Result<Vec<String>, WireError> {
+    crate::container_mount::normalize(mounts).map_err(|e| WireError::ContainerMounts(e.to_string()))
+}
+
+/// The wire cannot leave a plain scalar out, so its default stands for "not given".
+fn given<T: Default + PartialEq>(value: T) -> Option<T> {
+    (value != T::default()).then_some(value)
+}
+
+/// Refused rather than handed to `chrono::Duration::seconds`, which panics out of range.
+fn duration_from_wire(
+    duration: Option<prost_types::Duration>,
+    what: &'static str,
+) -> Result<Option<chrono::Duration>, WireError> {
+    duration
+        .map(|d| chrono::Duration::try_seconds(d.seconds).ok_or(WireError::TimeOutOfRange(what)))
+        .transpose()
+}
+
+fn duration_to_wire(duration: chrono::Duration) -> prost_types::Duration {
+    prost_types::Duration {
+        seconds: duration.num_seconds(),
+        nanos: 0,
+    }
+}
+
+fn time_from_wire(time: prost_types::Timestamp) -> DateTime<Utc> {
+    DateTime::from_timestamp(time.seconds, time.nanos as u32).unwrap_or_else(Utc::now)
+}
+
+fn time_to_wire(time: DateTime<Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: time.timestamp(),
+        nanos: time.timestamp_subsec_nanos() as i32,
+    }
+}
+
+fn k8s_from_wire(spec: proto::K8sClusterSpec) -> Result<K8sJobSpec, WireError> {
+    let distro = match spec.distro.as_str() {
+        "" | "k0s" => K8sDistro::K0s,
+        _ => return Err(WireError::K8sDistro(spec.distro)),
+    };
+    Ok(K8sJobSpec {
+        name: spec.name,
+        distro,
+        control_plane: spec.control_plane.max(1),
+        // Only the controller may set it, so it has no wire field and no client can claim it.
+        submit_grant_unverifiable: false,
+    })
+}
+
+fn k8s_to_wire(spec: &K8sJobSpec) -> proto::K8sClusterSpec {
+    proto::K8sClusterSpec {
+        name: spec.name.clone(),
+        distro: spec.distro.as_str().to_owned(),
+        control_plane: spec.control_plane,
+    }
+}
+
+/// Neutralize characters that would rewrite an operator's terminal or reorder
+/// the rendered text, and bound the length. Controls become spaces rather than
+/// vanishing, so `--wrap $'a\nb'` cannot silently render as one token.
+fn sanitize_submit_line(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    for c in raw.chars() {
+        let c = if c.is_control() || is_format_char(c) {
+            ' '
+        } else {
+            c
+        };
+        if cleaned.len() + c.len_utf8() > MAX_SUBMIT_LINE_BYTES {
+            cleaned.push('…');
+            break;
+        }
+        cleaned.push(c);
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Unicode `Cf`: bidi overrides and zero-width joiners render deceptively but
+/// are not `char::is_control`.
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}')
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::launch_contract::Column;
+    use crate::launch_kind::LaunchKind;
+
+    fn json(spec: &JobSpec) -> serde_json::Value {
+        serde_json::to_value(spec).expect("JobSpec serializes")
+    }
+
+    fn decoded(spec: proto::JobSpec) -> JobSpec {
+        JobSpec::from_wire(spec).expect("a valid spec")
+    }
+
+    fn map(key: &str) -> HashMap<String, String> {
+        [(key.to_string(), "value".to_string())].into()
+    }
+
+    /// Every field the wire carries, set to something other than its default. A literal with no
+    /// `..Default::default()`: a new field does not compile until it is placed here.
+    fn every_wire_field_set() -> JobSpec {
+        let time = |seconds| DateTime::from_timestamp(seconds, 250_000_000);
+        JobSpec {
+            submitted_at: None,
+            name: "train".into(),
+            partition: Some("gpu".into()),
+            account: Some("research".into()),
+            user: "alice".into(),
+            uid: 1001,
+            gid: 1002,
+            num_nodes: 2,
+            num_tasks: 8,
+            tasks_per_node: Some(4),
+            cpus_per_task: 3,
+            memory_per_node_mb: Some(1024),
+            memory_per_cpu_mb: Some(512),
+            memory_per_gpu_mb: Some(2048),
+            cpus_per_gpu: Some(6),
+            cpus_per_task_unset: false,
+            gres: vec!["nic:1".into(), "license:matlab:1".into()],
+            gpus: Some(GpuRequest::new(4, Some("mi300x".into()))),
+            gpus_per_node: Some(GpuRequest::new(2, None)),
+            gpus_per_task: Some(GpuRequest::new(1, None)),
+            script: Some("#!/bin/bash\ntrue\n".into()),
+            argv: vec!["true".into()],
+            script_args: vec!["one".into()],
+            work_dir: "/scratch".into(),
+            stdout_path: Some("out".into()),
+            stderr_path: Some("err".into()),
+            stdin_path: Some("in".into()),
+            environment: map("PATH"),
+            time_limit: Some(chrono::Duration::seconds(90)),
+            time_min: Some(chrono::Duration::seconds(30)),
+            qos: Some("high".into()),
+            priority: Some(7),
+            reservation: Some("maint".into()),
+            dependency: vec!["afterok:1".into()],
+            nodelist: Some("n[1-2]".into()),
+            exclude: Some("n3".into()),
+            constraint: Some("mi300x".into()),
+            mpi: Some("pmix".into()),
+            distribution: Some("cyclic".into()),
+            het_group: Some(1),
+            array_spec: Some("0-9".into()),
+            array_job_id: None,
+            array_task_id: None,
+            array_max_concurrent: None,
+            requeue: true,
+            exclusive: true,
+            hold: true,
+            interactive: true,
+            srun_job: true,
+            mail_type: vec!["END".into()],
+            mail_user: Some("alice@example.com".into()),
+            comment: Some("a comment".into()),
+            wckey: Some("key".into()),
+            container_image: Some("img.sqsh".into()),
+            container_mounts: vec!["/data:/data:ro".into()],
+            container_workdir: Some("/work".into()),
+            container_name: Some("named".into()),
+            container_readonly: true,
+            container_mount_home: true,
+            container_env: map("INSIDE"),
+            container_entrypoint: Some("setup".into()),
+            container_remap_root: true,
+            container_auth_socket: true,
+            burst_buffer: Some("stage_in:cp".into()),
+            begin_time: time(1_700_000_000),
+            deadline: time(1_700_009_000),
+            spread_job: true,
+            topology: Some("tree".into()),
+            host_network: true,
+            privileged: true,
+            host_ipc: true,
+            shm_size: Some("64Gi".into()),
+            extra_resources: map("rdma/devices"),
+            open_mode: Some("append".into()),
+            pty: true,
+            submit_line: Some("sbatch job.sh".into()),
+            client_keepalive: true,
+            script_placement: Some(ScriptPlacement::BatchHost),
+            k8s: Some(K8sJobSpec {
+                name: "dev".into(),
+                distro: K8sDistro::K0s,
+                control_plane: 3,
+                submit_grant_unverifiable: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_spec_survives_the_wire() {
+        let spec = every_wire_field_set();
+        assert_eq!(json(&decoded(spec.to_wire())), json(&spec));
+    }
+
+    #[test]
+    fn the_round_trip_fixture_sets_every_field_the_wire_carries() {
+        let fixture = json(&every_wire_field_set());
+        let default = json(&JobSpec::default());
+        let unset: Vec<&String> = fixture
+            .as_object()
+            .expect("a map")
+            .iter()
+            .filter(|(field, value)| default.get(field.as_str()) == Some(value))
+            .map(|(field, _)| field)
+            .collect();
+        // The controller assigns these when it expands an array.
+        assert_eq!(
+            unset,
+            ["array_job_id", "array_max_concurrent", "array_task_id"]
+        );
+    }
+
+    #[test]
+    fn a_default_spec_survives_the_wire() {
+        let spec = JobSpec::default();
+        assert_eq!(json(&decoded(spec.to_wire())), json(&spec));
+    }
+
+    #[test]
+    fn the_cluster_grant_flag_never_crosses_the_wire() {
+        let mut spec = Column {
+            kind: LaunchKind::Batch,
+            cluster: true,
+        }
+        .reference_spec();
+        spec.k8s
+            .as_mut()
+            .expect("a cluster column")
+            .submit_grant_unverifiable = true;
+        let back = decoded(spec.to_wire());
+        assert!(
+            !back
+                .k8s
+                .expect("still a cluster job")
+                .submit_grant_unverifiable
+        );
+    }
+
+    #[test]
+    fn licenses_travel_in_their_own_field() {
+        let spec = JobSpec {
+            gres: vec!["license:matlab:1".into(), "gpu:2".into()],
+            ..Default::default()
+        };
+        let wire = spec.to_wire();
+        assert_eq!(wire.gres, ["gpu:2"]);
+        assert_eq!(wire.licenses, ["matlab:1"]);
+        assert_eq!(decoded(wire).gres, ["gpu:2", "license:matlab:1"]);
+    }
+
+    #[test]
+    fn an_unset_cpus_per_task_encodes_as_zero() {
+        let spec = JobSpec {
+            cpus_per_task_unset: true,
+            ..Default::default()
+        };
+        let wire = spec.to_wire();
+        assert_eq!(wire.cpus_per_task, 0);
+        assert!(decoded(wire).cpus_per_task_unset);
+    }
+
+    #[test]
+    fn a_zero_cpus_per_task_reads_as_not_given() {
+        let spec = |cpus_per_task| proto::JobSpec {
+            cpus_per_task,
+            ..Default::default()
+        };
+        let unset = decoded(spec(0));
+        assert_eq!(unset.cpus_per_task, 1);
+        assert!(unset.cpus_per_task_unset);
+        let explicit = decoded(spec(1));
+        assert_eq!(explicit.cpus_per_task, 1);
+        assert!(
+            !explicit.cpus_per_task_unset,
+            "an old client's 1 is explicit"
+        );
+    }
+
+    #[test]
+    fn an_absent_task_count_means_one_task_per_node() {
+        let core = decoded(proto::JobSpec {
+            num_nodes: 4,
+            num_tasks: 0,
+            ..Default::default()
+        });
+        assert_eq!(core.num_tasks, 4);
+        assert_eq!(core.effective_num_nodes(), 4);
+    }
+
+    #[test]
+    fn an_explicit_single_task_is_kept() {
+        let core = decoded(proto::JobSpec {
+            num_nodes: 4,
+            num_tasks: 1,
+            ..Default::default()
+        });
+        assert_eq!(core.num_tasks, 1);
+        assert_eq!(core.effective_num_nodes(), 1);
+    }
+
+    #[test]
+    fn gpu_demand_is_not_judged_before_the_node_count_is_final() {
+        let spec = proto::JobSpec {
+            num_nodes: 4,
+            num_tasks: 1,
+            gpus: Some(proto::GpuRequest {
+                count: 2,
+                gpu_type: String::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(JobSpec::from_wire(spec).is_ok());
+    }
+
+    #[test]
+    fn an_out_of_range_time_is_refused_instead_of_panicking() {
+        let duration = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+        for seconds in [i64::MAX, i64::MIN] {
+            assert_eq!(
+                JobSpec::from_wire(proto::JobSpec {
+                    time_limit: duration(seconds),
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .to_string(),
+                "the time limit is out of range"
+            );
+            assert_eq!(
+                JobSpec::from_wire(proto::JobSpec {
+                    time_min: duration(seconds),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+                WireError::TimeOutOfRange("the minimum time")
+            );
+        }
+    }
+
+    #[test]
+    fn a_comma_mount_list_becomes_separate_mounts() {
+        let core = decoded(proto::JobSpec {
+            container_image: "img.sqsh".into(),
+            container_mounts: vec!["/data:/data,/models:/models:ro".into(), "tmpfs:/c".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            core.container_mounts,
+            ["/data:/data", "/models:/models:ro", "tmpfs:/c"]
+        );
+    }
+
+    #[test]
+    fn a_malformed_mount_is_named_with_or_without_an_image() {
+        for image in ["img.sqsh", ""] {
+            let message = JobSpec::from_wire(proto::JobSpec {
+                container_image: image.into(),
+                container_mounts: vec!["/data:/data,/scratch".into()],
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                message.starts_with("--container-mounts: ") && message.contains("'/scratch'"),
+                "{message}"
+            );
+        }
+        let imageless = decoded(proto::JobSpec {
+            container_mounts: vec!["tmpfs :/c:size=1M".into()],
+            ..Default::default()
+        });
+        assert_eq!(imageless.container_mounts, ["tmpfs:/c:size=1M"]);
+    }
+
+    #[test]
+    fn the_requested_script_placement_is_decoded() {
+        let spec = |script_placement: &str| proto::JobSpec {
+            script_placement: script_placement.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decoded(spec("")).script_placement,
+            None,
+            "unset leaves it to the cluster default"
+        );
+        for placement in ScriptPlacement::ALL {
+            assert_eq!(
+                decoded(spec(placement.as_str())).script_placement,
+                Some(placement)
+            );
+        }
+        let err = JobSpec::from_wire(spec("bogus")).unwrap_err();
+        assert!(matches!(err, WireError::ScriptPlacement(_)), "{err:?}");
+        assert!(err.to_string().contains("batch-host"), "{err}");
+    }
+
+    fn cluster_spec(distro: &str, control_plane: u32) -> proto::JobSpec {
+        proto::JobSpec {
+            k8s: Some(proto::K8sClusterSpec {
+                name: "dev".into(),
+                distro: distro.into(),
+                control_plane,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_cluster_request_fills_in_what_the_client_left_out() {
+        let k8s = |distro, control_plane| decoded(cluster_spec(distro, control_plane)).k8s;
+        assert_eq!(k8s("", 3), k8s("k0s", 3));
+        assert_eq!(k8s("k0s", 0).map(|k| k.control_plane), Some(1));
+        assert_eq!(decoded(proto::JobSpec::default()).k8s, None);
+    }
+
+    #[test]
+    fn an_unknown_distribution_is_refused_in_the_clis_words() {
+        assert_eq!(
+            JobSpec::from_wire(cluster_spec("k3s", 1))
+                .unwrap_err()
+                .to_string(),
+            "unsupported Kubernetes distribution \"k3s\"; the only accepted value is k0s"
+        );
+    }
+
+    fn agent_copy(spec: &JobSpec, node_gpu_count: u32) -> proto::JobSpec {
+        spec.to_agent_wire(&AgentCopy {
+            allocated_nodelist: "n7,n8",
+            node_gpu_count,
+        })
+    }
+
+    #[test]
+    fn an_agent_copy_carries_no_cluster_request() {
+        let spec = every_wire_field_set();
+        assert!(spec.to_wire().k8s.is_some());
+        assert!(agent_copy(&spec, 0).k8s.is_none());
+    }
+
+    #[test]
+    fn an_agent_copy_names_the_allocation_and_this_nodes_gpus() {
+        let spec = JobSpec {
+            nodelist: Some("n[1-9]".into()),
+            gres: vec!["nic:1".into(), "license:matlab:1".into()],
+            gpus_per_node: Some(GpuRequest::new(4, Some("mi300x".into()))),
+            ..Default::default()
+        };
+        let wire = agent_copy(&spec, 2);
+        assert_eq!(wire.nodelist, "n7,n8");
+        assert_eq!(wire.gres, ["nic:1", "gpu:mi300x:2"]);
+        assert_eq!(
+            (wire.gpus, wire.gpus_per_node, wire.gpus_per_task),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn an_agent_copy_replaces_a_requested_gpu_gres_entry() {
+        let spec = |gres: &str| JobSpec {
+            gres: vec![gres.into()],
+            ..Default::default()
+        };
+        assert_eq!(agent_copy(&spec("gpu:mi300x:8"), 3).gres, ["gpu:mi300x:3"]);
+        assert_eq!(agent_copy(&spec("gpu"), 1).gres, ["gpu:1"]);
+        assert!(agent_copy(&spec("gpu:2"), 0).gres.is_empty());
+    }
+
+    #[test]
+    fn an_agent_copy_carries_the_cpus_per_task_the_job_runs_with() {
+        let spec = JobSpec {
+            cpus_per_task_unset: true,
+            ..Default::default()
+        };
+        assert_eq!(agent_copy(&spec, 0).cpus_per_task, 1);
+    }
+
+    #[test]
+    fn a_submit_line_is_sanitized_as_it_is_decoded() {
+        let stored = |line: &str| {
+            decoded(proto::JobSpec {
+                submit_line: line.into(),
+                ..Default::default()
+            })
+            .submit_line
+        };
+        assert_eq!(stored(""), None);
+        assert_eq!(stored("sbatch job.sh").as_deref(), Some("sbatch job.sh"));
+        // The escape must be neutralized on the way in, not just by the printer.
+        assert_eq!(
+            stored("sbatch \u{1b}[2Kjob.sh").as_deref(),
+            Some("sbatch  [2Kjob.sh")
+        );
+    }
+
+    #[test]
+    fn sanitize_submit_line_neutralizes_terminal_control_characters() {
+        // A client-asserted field printed straight to an operator's terminal.
+        assert_eq!(
+            sanitize_submit_line("sbatch \u{1b}[2Kjob.sh"),
+            Some("sbatch  [2Kjob.sh".to_string())
+        );
+        // Bidi override renders deceptively but is not char::is_control.
+        assert_eq!(
+            sanitize_submit_line("sbatch \u{202e}job.sh"),
+            Some("sbatch  job.sh".to_string())
+        );
+        assert_eq!(sanitize_submit_line("\u{1b}\u{7}"), None);
+    }
+
+    #[test]
+    fn sanitize_submit_line_replaces_controls_rather_than_joining_tokens() {
+        // Deleting the newline would render `a b` as the single token `ab`.
+        assert_eq!(
+            sanitize_submit_line("sbatch --wrap 'a\nb'"),
+            Some("sbatch --wrap 'a b'".to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_submit_line_bounds_bytes_not_chars() {
+        let ascii = "x".repeat(MAX_SUBMIT_LINE_BYTES * 2);
+        let out = sanitize_submit_line(&ascii).unwrap();
+        assert!(out.len() <= MAX_SUBMIT_LINE_BYTES + '\u{2026}'.len_utf8());
+        assert!(out.ends_with('\u{2026}'), "truncation must be visible");
+
+        // Multibyte input is where a char-based bound silently stores ~4x the
+        // budget into every Raft entry.
+        let wide = "\u{4e16}".repeat(MAX_SUBMIT_LINE_BYTES);
+        let out = sanitize_submit_line(&wide).unwrap();
+        assert!(
+            out.len() <= MAX_SUBMIT_LINE_BYTES + '\u{2026}'.len_utf8(),
+            "bounded in bytes, got {}",
+            out.len()
+        );
+    }
+}
