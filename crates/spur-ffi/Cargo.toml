@@ -10,10 +10,16 @@ name = "spur_compat"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
+spur-core = { path = "../spur-core" }
 spur-proto = { path = "../spur-proto" }
 spur-client = { path = "../spur-client" }
+chrono = { workspace = true }
 tokio = { workspace = true }
-prost-types = { workspace = true }
+
+[dev-dependencies]
+spur-core = { path = "../spur-core", features = ["launch-contract"] }
+serde_json = { workspace = true }
+tonic = { workspace = true }
 
 [lints]
 workspace = true

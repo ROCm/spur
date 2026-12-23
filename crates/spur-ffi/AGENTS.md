@@ -15,8 +15,9 @@ address are in `docs/knowledge/common/slurm-compatibility.md`.
   because they are safe (hence `#[allow(clippy::not_unsafe_ptr_arg_deref)]`).
   They null-check pointers but cannot detect dangling, misaligned, or
   undersized ones. Not a security boundary.
-- `NO_VAL` (`u32::MAX`) means "field not set". `num_tasks = NO_VAL` must map to
-  proto 0 so the controller defaults to one task per node.
+- `job_request` is the only place a descriptor becomes a job spec, and `given` decides what
+  "not set" means for every numeric field in it. Read a new field through `given`, or a caller's
+  `NO_VAL` goes out as a request for four billion of something.
 
 ## Memory ownership
 
