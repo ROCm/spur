@@ -7875,7 +7875,14 @@ program = "/bin/true"
         );
         assert_eq!(
             keys(&full["topology"]),
-            ["block_size", "external", "file", "plugin", "switches"]
+            [
+                "block_size",
+                "external",
+                "file",
+                "plugin",
+                "switches",
+                "topology_param"
+            ]
         );
         assert_eq!(
             keys(&full["topology"]["switches"][0]),
