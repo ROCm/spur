@@ -509,7 +509,9 @@ impl PlacementRequest {
             use crate::traits::TopologyShape;
             let (topology, blocks, enforced) = match shape {
                 TopologyShape::Enforced(tree) => (tree, None, true),
-                TopologyShape::EnforcedBlocks(blocks) => (&blocks.tree, Some(blocks), true),
+                TopologyShape::EnforcedBlocks(blocks, segments) => {
+                    (&blocks.tree, Some((blocks, segments)), true)
+                }
                 TopologyShape::Hint(tree) => (tree, None, false),
                 TopologyShape::Unshaped => continue,
             };
@@ -537,14 +539,28 @@ impl PlacementRequest {
                 depth = depth.max(chain);
             }
             let chain_work = depth.checked_mul(depth)?.checked_add(needed)?;
-            let per_node = if let Some(blocks) = blocks {
+            let per_node = if let Some((blocks, segments)) = blocks {
                 let count = blocks.order.len();
+                let squared = count.checked_mul(count)?;
+                // Each segment picks a block and rescans the remaining nodes.
+                let (segment_work, segment_scans) = match segments {
+                    Some(plan) => {
+                        let segments = needed / plan.size.max(1);
+                        let work = count.checked_add(squared)?.checked_mul(segments)?;
+                        (count.checked_add(work)?, needed.checked_mul(2)?)
+                    }
+                    None => (0, 0),
+                };
                 block_work = block_work.max(
                     count
                         .checked_mul(needed.checked_add(1)?)?
-                        .checked_add(count.checked_mul(count)?)?,
+                        .checked_add(squared)?
+                        .checked_add(segment_work)?,
                 );
-                log.checked_mul(2)?.checked_add(needed)?.checked_add(2)?
+                log.checked_mul(2)?
+                    .checked_add(needed)?
+                    .checked_add(2)?
+                    .checked_add(segment_scans)?
             } else if enforced {
                 let above = topology.switches_above().values().map(Vec::len).max();
                 let above = above.unwrap_or(1);
@@ -683,6 +699,9 @@ pub fn placement_job(job: &Job) -> Job {
         spread_job: s.spread_job,
         topology: s.topology.clone(),
         switches: s.switches,
+        segment_size: s.segment_size,
+        spread_segments: s.spread_segments,
+        consolidate_segments: s.consolidate_segments,
         requeue: s.requeue,
         begin_time: s.begin_time,
         deadline: s.deadline,

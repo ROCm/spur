@@ -1913,8 +1913,8 @@ impl BackfillScheduler {
                     limit.is_some() && nth_start(&placed, needed_nodes) > unconstrained;
                 placed
             }
-            TopologyShape::EnforcedBlocks(blocks) => {
-                place_in_blocks(node_starts, needed_nodes, blocks, listed, name_of)
+            TopologyShape::EnforcedBlocks(blocks, segments) => {
+                place_in_blocks(node_starts, needed_nodes, blocks, segments, listed, name_of)
                     .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?
             }
             TopologyShape::Hint(tree) => order_by_locality(
@@ -2055,7 +2055,8 @@ fn switch_limit(job: &Job, now: chrono::DateTime<Utc>) -> Option<usize> {
 }
 
 /// Placement is planned per candidate partition when one caps or reshapes the
-/// request, or its topology shapes this job; otherwise one plan covers them all.
+/// request, or its topology (segment default included) shapes this job;
+/// otherwise one plan covers them all.
 fn plans_per_partition(job: &Job, candidates: &[&Partition], cluster: &ClusterState) -> bool {
     candidates
         .iter()
@@ -4785,6 +4786,105 @@ mod tests {
             );
             assert!(work * 8 < crate::immediate::MAX_WORK, "{work}");
         }
+    }
+
+    #[test]
+    fn immediate_placement_honors_segments() {
+        let nodes = make_nodes(4);
+        let blocks = block_topologies(
+            "BlockName=b0 Nodes=node[001-002]\nBlockName=b1 Nodes=node[003-004]\nBlockSizes=2\n",
+            false,
+        );
+        let mut job = make_job(1, 2, 1);
+        job.spec.segment_size = Some(1);
+        job.spec.spread_segments = true;
+        let placed = placed_now(&nodes, &blocks, &job).expect("room now");
+        assert!(
+            placed.contains(&"node001".to_string()) != placed.contains(&"node002".to_string()),
+            "spread segments use one node per block: {placed:?}"
+        );
+    }
+
+    #[test]
+    fn segment_trials_charge_each_segment() {
+        let nodes = make_nodes(512);
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let conf: String = (0..8)
+            .map(|b| {
+                format!(
+                    "BlockName=b{b} Nodes=node[{:03}-{:03}]\n",
+                    b * 64 + 1,
+                    b * 64 + 64
+                )
+            })
+            .collect();
+        let blocks = block_topologies(&conf, false);
+        let cluster = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &blocks,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
+        };
+        let trial_work = |job: &Job| {
+            crate::immediate::PlacementRequest::new(
+                job,
+                &cluster,
+                &mut crate::immediate::SearchBudget::default(),
+            )
+            .expect("bounded inputs")
+            .trial_work
+        };
+        let plain = make_job(1, 64, 1);
+        let mut segmented = make_job(2, 64, 1);
+        segmented.spec.segment_size = Some(8);
+        let surcharge = trial_work(&segmented) - trial_work(&plain);
+        assert!(surcharge >= 512 * 2 * 64, "{surcharge}");
+        assert!(trial_work(&segmented) * 8 < crate::immediate::MAX_WORK);
+    }
+
+    #[test]
+    fn def_segment_size_splits_only_block_shaped_jobs() {
+        let nodes = make_nodes(4);
+        let partitions = vec![
+            Partition {
+                name: "a".into(),
+                def_segment_size: Some(1),
+                ..Default::default()
+            },
+            Partition {
+                name: "b".into(),
+                ..Default::default()
+            },
+        ];
+        let candidates: Vec<&Partition> = partitions.iter().collect();
+        let tree = large_tree_topologies(true, false);
+        let blocks = block_topologies("BlockName=b0 Nodes=node[001-004]\n", false);
+        let mut job = make_job(1, 2, 1);
+        job.spec.partition = Some("a,b".into());
+        let splits = |topologies: &spur_core::topology::TopologySet| {
+            let cluster = ClusterState {
+                nodes: &nodes,
+                partitions: &partitions,
+                reservations: &[],
+                topologies,
+                fabric: None,
+                busy_until: &HashMap::new(),
+                preemption_handoffs: &HashMap::new(),
+                partition_node_usage: &Default::default(),
+                script_placement_default: Default::default(),
+            };
+            plans_per_partition(&job, &candidates, &cluster)
+        };
+        assert!(!splits(&tree), "trees ignore segments");
+        assert!(splits(&blocks));
     }
 
     #[test]

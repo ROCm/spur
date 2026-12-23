@@ -462,6 +462,12 @@ pub enum WalOperation {
             skip_serializing_if = "Option::is_none"
         )]
         topology: Option<Option<String>>,
+        #[serde(
+            default,
+            deserialize_with = "clear_or_set",
+            skip_serializing_if = "Option::is_none"
+        )]
+        def_segment_size: Option<Option<u32>>,
     },
     PartitionDelete {
         name: String,
@@ -1985,6 +1991,7 @@ mod deregistration_wal_tests {
             resource_limits: None,
             qos: None,
             topology: None,
+            def_segment_size: None,
         }
     }
 
@@ -2008,10 +2015,28 @@ mod deregistration_wal_tests {
                 _ => panic!("wrong variant"),
             }
         }
+        let mut op = partition_update_with_grace(None);
+        if let WalOperation::PartitionUpdate {
+            def_segment_size, ..
+        } = &mut op
+        {
+            *def_segment_size = Some(None);
+        }
+        match serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap() {
+            WalOperation::PartitionUpdate {
+                def_segment_size, ..
+            } => assert_eq!(def_segment_size, Some(None), "a clear survives the log"),
+            _ => panic!("wrong variant"),
+        }
         const PRE_TOPOLOGY: &str = r#"{"PartitionUpdate":{"name":"gpu","nodes":null,"selector":null,"state":null,"max_time_minutes":null,"default_time_minutes":null,"max_nodes":null,"min_nodes":null,"allow_accounts":null,"allow_groups":null,"deny_accounts":null,"deny_qos":null,"allow_qos":null,"priority_tier":null,"preempt_mode":null,"is_default":null,"preempt_exempt_time":null,"qos":"normal"}}"#;
         match serde_json::from_str(PRE_TOPOLOGY).expect("must deserialize") {
-            WalOperation::PartitionUpdate { topology, .. } => {
-                assert_eq!(topology, None, "an absent key leaves it unchanged")
+            WalOperation::PartitionUpdate {
+                topology,
+                def_segment_size,
+                ..
+            } => {
+                assert_eq!(topology, None, "an absent key leaves it unchanged");
+                assert_eq!(def_segment_size, None);
             }
             _ => panic!("wrong variant"),
         }
