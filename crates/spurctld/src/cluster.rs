@@ -5476,9 +5476,35 @@ impl ClusterManager {
         self.nodes.read().values().cloned().collect()
     }
 
+    /// The topology set `config` describes. The node inventory and fabric view
+    /// are read only when the configuration uses them, from one snapshot.
+    pub fn topology_set(&self, config: &SlurmConfig) -> spur_core::topology::TopologySet {
+        let Some(topology) = config.topology.as_ref() else {
+            return spur_core::topology::TopologySet::default();
+        };
+        let reads_fabric = topology.reads_fabric();
+        let nodes = if reads_fabric || topology.reads_nodes() {
+            self.get_nodes()
+        } else {
+            Vec::new()
+        };
+        let view = if reads_fabric {
+            Self::fabric_view_of(config, &nodes, Utc::now())
+        } else {
+            spur_core::fabric::FabricView::empty(&config.cluster_name)
+        };
+        topology.build_set(&nodes, &view)
+    }
+
     pub fn fabric_view(&self, now: DateTime<Utc>) -> spur_core::fabric::FabricView {
-        let config = self.config();
-        let nodes = self.get_nodes();
+        Self::fabric_view_of(&self.config(), &self.get_nodes(), now)
+    }
+
+    fn fabric_view_of(
+        config: &SlurmConfig,
+        nodes: &[Node],
+        now: DateTime<Utc>,
+    ) -> spur_core::fabric::FabricView {
         let timeout = config.controller.heartbeat_timeout_secs.unwrap_or(90);
         let definition = config
             .topology
@@ -5486,13 +5512,10 @@ impl ClusterManager {
             .and_then(|t| t.external.as_ref())
             .and_then(|e| e.loaded_block_file.as_ref());
         match definition {
-            Some(file) => file.view(&config.cluster_name, &nodes, now, timeout, true),
-            None => spur_core::fabric::FabricView::from_nodes(
-                &config.cluster_name,
-                &nodes,
-                now,
-                timeout,
-            ),
+            Some(file) => file.view(&config.cluster_name, nodes, now, timeout, true),
+            None => {
+                spur_core::fabric::FabricView::from_nodes(&config.cluster_name, nodes, now, timeout)
+            }
         }
     }
 
@@ -16673,6 +16696,35 @@ switches = "leaf0"
             cm.get_job(job_id).unwrap().pending_reason,
             PendingReason::DeadLine
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topology_set_serves_declared_and_discovered_entries() {
+        let dir = TempDir::new().unwrap();
+        let topology_path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &topology_path,
+            "- topology: rack\n  cluster_default: true\n  block:\n    blocks:\n      - block: b0\n        nodes: n[1-2]\n\
+             - topology: fabric\n  block:\n    source: discovered\n",
+        )
+        .unwrap();
+        let conf = format!(
+            "cluster_name = \"test\"\n[topology]\nfile = {topology_path:?}\n\
+             [[partitions]]\nname = \"default\"\nnodes = \"ALL\"\ndefault = true\n"
+        );
+        let (cm, _conf_path) = test_cluster_with_conf_file(&dir, &conf).await;
+        register_node(&cm, "n1", 8, 16000);
+        let set = cm.topology_set(&cm.config());
+        let spur_core::topology::Topology::Block(rack) = &set.cluster_default().topology else {
+            panic!("expected the declared block topology");
+        };
+        assert_eq!(rack.order, ["b0"]);
+        let Some(spur_core::topology::Topology::Block(fabric)) =
+            set.get("fabric").map(|t| &t.topology)
+        else {
+            panic!("expected the discovered block topology");
+        };
+        assert!(fabric.order.is_empty(), "no fabric is reported");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
