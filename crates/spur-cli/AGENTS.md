@@ -73,7 +73,8 @@ General CLI > env > defaults ordering is in
   creation temporarily disabled" message, not surfaced as failure. Ctrl-C
   during the wait ends the step `CANCELLED` instead of launching it.
 - `--container-readonly` is rejected at submission because the runtime does
-  not enforce it; accepting it would give a false sense of isolation.
+  not enforce it; accepting it would give a false sense of isolation. The
+  controller refuses it too (`job_validate::SpecError::ReadOnlyContainer`).
 - Older-controller compat: `scontrol show node` omits
   `Sockets=/CoresPerSocket=/ThreadsPerCore=` (`node_cpu_line`), GPU
   `ReservedCPUs=/AffinityCPUs=`, and `Capabilities=` when the controller sent
