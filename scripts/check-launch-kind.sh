@@ -31,10 +31,7 @@ ALLOWED=(
     crates/spur-core/src/launch_kind.rs
     crates/spur-core/src/launch_contract.rs
     crates/spur-core/src/job_wire.rs
-    crates/spurctld/src/server.rs:proto_to_job_spec
     crates/spurctld/src/server.rs:job_to_proto
-    crates/spurctld/src/scheduler_loop.rs:dispatch_to_agent
-    crates/spurctld/src/scheduler_loop.rs:core_spec_to_proto
     crates/spur-k8s/src/job_controller.rs:core_job_spec_to_proto
 )
 

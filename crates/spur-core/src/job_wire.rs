@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use spur_proto::proto;
 
 use crate::gpu_request::{resolve_gpu_demand, GpuRequest};
-use crate::job::JobSpec;
+use crate::job::{JobSpec, SwitchRequest};
 use crate::k8s_job::{K8sDistro, K8sJobSpec};
 use crate::script_placement::ScriptPlacement;
 
@@ -28,8 +28,6 @@ pub enum WireError {
     ScriptPlacement(String),
     #[error("unsupported Kubernetes distribution {0:?}; the only accepted value is k0s")]
     K8sDistro(String),
-    #[error("{0} is out of range")]
-    TimeOutOfRange(&'static str),
 }
 
 /// What only the dispatching controller knows about one node's copy of a spec.
@@ -49,8 +47,6 @@ impl JobSpec {
         let script_placement = ScriptPlacement::from_wire(&spec.script_placement)
             .map_err(WireError::ScriptPlacement)?;
         let k8s = spec.k8s.map(k8s_from_wire).transpose()?;
-        let time_limit = duration_from_wire(spec.time_limit, "the time limit")?;
-        let time_min = duration_from_wire(spec.time_min, "the minimum time")?;
 
         let mut gres = spec.gres;
         gres.extend(
@@ -91,8 +87,8 @@ impl JobSpec {
             stderr_path: given(spec.stderr_path),
             stdin_path: given(spec.stdin_path),
             environment: spec.environment,
-            time_limit,
-            time_min,
+            time_limit: spec.time_limit.map(duration_from_wire),
+            time_min: spec.time_min.map(duration_from_wire),
             qos: given(spec.qos),
             priority: given(spec.priority),
             reservation: given(spec.reservation),
@@ -131,6 +127,10 @@ impl JobSpec {
             deadline: spec.deadline.map(time_from_wire),
             spread_job: spec.spread_job,
             topology: given(spec.topology),
+            switches: given(spec.req_switch).map(|count| SwitchRequest {
+                count,
+                max_wait_secs: spec.wait4switch,
+            }),
             host_network: spec.host_network,
             privileged: spec.privileged,
             host_ipc: spec.host_ipc,
@@ -225,6 +225,8 @@ impl JobSpec {
             deadline: self.deadline.map(time_to_wire),
             spread_job: self.spread_job,
             topology: self.topology.clone().unwrap_or_default(),
+            req_switch: self.switches.map_or(0, |switches| switches.count),
+            wait4switch: self.switches.and_then(|switches| switches.max_wait_secs),
             host_network: self.host_network,
             privileged: self.privileged,
             host_ipc: self.host_ipc,
@@ -281,14 +283,15 @@ fn given<T: Default + PartialEq>(value: T) -> Option<T> {
     (value != T::default()).then_some(value)
 }
 
-/// Refused rather than handed to `chrono::Duration::seconds`, which panics out of range.
-fn duration_from_wire(
-    duration: Option<prost_types::Duration>,
-    what: &'static str,
-) -> Result<Option<chrono::Duration>, WireError> {
-    duration
-        .map(|d| chrono::Duration::try_seconds(d.seconds).ok_or(WireError::TimeOutOfRange(what)))
-        .transpose()
+/// Saturates where `Duration::seconds` panics, so `check_time_limit` refuses such a limit like any
+/// other that is out of range.
+pub fn duration_from_wire(duration: prost_types::Duration) -> chrono::Duration {
+    let out_of_range = if duration.seconds < 0 {
+        chrono::Duration::MIN
+    } else {
+        chrono::Duration::MAX
+    };
+    chrono::Duration::try_seconds(duration.seconds).unwrap_or(out_of_range)
 }
 
 fn duration_to_wire(duration: chrono::Duration) -> prost_types::Duration {
@@ -369,6 +372,7 @@ mod tests {
     use super::*;
     use crate::launch_contract::Column;
     use crate::launch_kind::LaunchKind;
+    use crate::time_limit::{check_time_limit, TimeLimitError};
 
     fn json(spec: &JobSpec) -> serde_json::Value {
         serde_json::to_value(spec).expect("JobSpec serializes")
@@ -455,6 +459,10 @@ mod tests {
             deadline: time(1_700_009_000),
             spread_job: true,
             topology: Some("tree".into()),
+            switches: Some(SwitchRequest {
+                count: 2,
+                max_wait_secs: Some(90),
+            }),
             host_network: true,
             privileged: true,
             host_ipc: true,
@@ -601,26 +609,20 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_range_time_is_refused_instead_of_panicking() {
-        let duration = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
-        for seconds in [i64::MAX, i64::MIN] {
-            assert_eq!(
-                JobSpec::from_wire(proto::JobSpec {
-                    time_limit: duration(seconds),
-                    ..Default::default()
-                })
-                .unwrap_err()
-                .to_string(),
-                "the time limit is out of range"
-            );
-            assert_eq!(
-                JobSpec::from_wire(proto::JobSpec {
-                    time_min: duration(seconds),
-                    ..Default::default()
-                })
-                .unwrap_err(),
-                WireError::TimeOutOfRange("the minimum time")
-            );
+    fn a_limit_no_duration_can_hold_is_decoded_for_the_check_to_refuse() {
+        for (seconds, refusal) in [
+            (i64::MAX, TimeLimitError::TooLong),
+            (i64::MIN, TimeLimitError::Negative),
+        ] {
+            let sent = Some(prost_types::Duration { seconds, nanos: 0 });
+            let core = decoded(proto::JobSpec {
+                time_limit: sent,
+                time_min: sent,
+                ..Default::default()
+            });
+            for limit in [core.time_limit, core.time_min] {
+                assert_eq!(limit.map(check_time_limit), Some(Err(refusal)));
+            }
         }
     }
 
