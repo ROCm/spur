@@ -51,6 +51,11 @@ the CLI would (``SPUR_CONTROLLER_ADDR``, then ``[controller] hosts`` in
 sent instead of dropped, and a call that has no answer after 60 seconds returns
 ``-1``.
 
+``slurm_init_job_desc_msg`` now marks an unset ``num_tasks`` with Slurm's own
+``NO_VAL`` (``0xfffffffe``); it used to write ``0xffffffff``. A submission treats
+both as not set, so only a program that compares the field with its own copy of
+the old value has to change.
+
 Read-only containers over gRPC
 ------------------------------
 
