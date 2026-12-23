@@ -4,7 +4,9 @@
 //! Rules a submitted job spec must pass that need no cluster state, whichever client built it.
 //! The controller re-runs them, so a client that skips them gains nothing.
 
-use crate::gpu_request::{resolve_gpu_demand, GpuDemand};
+use spur_proto::proto::ContainerSpec;
+
+use crate::gpu_request::{check_single_form, resolve_gpu_demand, GpuDemand, GpuRequestError};
 use crate::job::JobSpec;
 use crate::job_wire::{normalize_mounts, WireError};
 use crate::launch_kind::{LaunchContradiction, LaunchFlags};
@@ -18,6 +20,13 @@ pub enum SpecError {
     Contradiction(#[from] LaunchContradiction),
     #[error("job script or argv is required")]
     MissingCommand,
+    #[error(
+        "--container-readonly is not yet implemented; the container root would be \
+         writable despite the flag. Omit it rather than rely on a read-only rootfs."
+    )]
+    ReadOnlyContainer,
+    #[error(transparent)]
+    GpuRequest(#[from] GpuRequestError),
     #[error("requested time limit must not be negative")]
     NegativeTimeLimit,
     #[error("--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive")]
@@ -34,7 +43,9 @@ pub enum SpecError {
 pub fn validate(spec: &JobSpec) -> Result<(), SpecError> {
     normalize_mounts(&spec.container_mounts)?;
     check_launch(spec)?;
+    check_container(spec)?;
     check_time_limits(spec)?;
+    check_single_form(spec)?;
     check_per_gpu(spec)
 }
 
@@ -46,6 +57,23 @@ pub fn check_launch(spec: &JobSpec) -> Result<(), SpecError> {
     }
     if flags.kind().needs_command() && spec.argv.is_empty() {
         return Err(SpecError::MissingCommand);
+    }
+    Ok(())
+}
+
+/// Refuse what the runtime would silently not enforce.
+pub fn check_container(spec: &JobSpec) -> Result<(), SpecError> {
+    refuse_read_only(spec.container_readonly)
+}
+
+/// [`check_container`] for a container a step asks for itself.
+pub fn check_step_container(container: &ContainerSpec) -> Result<(), SpecError> {
+    refuse_read_only(container.readonly)
+}
+
+fn refuse_read_only(read_only: bool) -> Result<(), SpecError> {
+    if read_only {
+        return Err(SpecError::ReadOnlyContainer);
     }
     Ok(())
 }
@@ -163,6 +191,57 @@ mod tests {
         };
         let decoder = JobSpec::from_wire(spec.to_wire()).expect_err("the decoder refuses it too");
         assert_eq!(message(validate(&spec)), decoder.to_string());
+    }
+
+    #[test]
+    fn a_read_only_container_is_refused_for_a_job_and_for_a_step() {
+        let job = JobSpec {
+            container_readonly: true,
+            ..batch()
+        };
+        let step = |readonly| ContainerSpec {
+            readonly,
+            ..Default::default()
+        };
+        assert_eq!(validate(&job), Err(SpecError::ReadOnlyContainer));
+        assert_eq!(
+            check_step_container(&step(true)),
+            Err(SpecError::ReadOnlyContainer)
+        );
+        assert_eq!(check_step_container(&step(false)), Ok(()));
+    }
+
+    #[test]
+    fn every_pair_of_gpu_forms_is_refused() {
+        use crate::gpu_request::GpuRequest;
+
+        let forms: [fn(&mut JobSpec); 4] = [
+            |s| s.gpus = Some(GpuRequest::new(2, None)),
+            |s| s.gpus_per_node = Some(GpuRequest::new(2, None)),
+            |s| s.gpus_per_task = Some(GpuRequest::new(2, None)),
+            |s| s.gres = vec!["gpu:2".into()],
+        ];
+        for (i, first) in forms.iter().enumerate() {
+            let mut alone = batch();
+            first(&mut alone);
+            assert_eq!(validate(&alone), Ok(()), "form {i}");
+            for second in &forms[i + 1..] {
+                let mut both = alone.clone();
+                second(&mut both);
+                assert_eq!(validate(&both), Err(GpuRequestError::Conflict.into()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_gpu_count_is_not_judged_before_the_node_count_is_final() {
+        let spec = JobSpec {
+            num_nodes: 4,
+            num_tasks: 1,
+            gpus: Some(crate::gpu_request::GpuRequest::new(2, None)),
+            ..batch()
+        };
+        assert_eq!(validate(&spec), Ok(()));
     }
 
     #[test]

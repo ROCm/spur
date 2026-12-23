@@ -288,10 +288,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     }
 
     if args.container_readonly {
-        anyhow::bail!(
-            "--container-readonly is not yet implemented; the container root would be \
-             writable despite the flag. Omit it rather than rely on a read-only rootfs."
-        );
+        return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
 
     resolve_srun_env(&matches, &mut args)?;

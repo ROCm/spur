@@ -931,10 +931,7 @@ fn build_sbatch_job_spec_from(
         bail!("sbatch: script arguments may not be used with --wrap");
     }
     if args.container_readonly {
-        bail!(
-            "--container-readonly is not yet implemented; the container root would be \
-             writable despite the flag. Omit it rather than rely on a read-only rootfs."
-        );
+        return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
     crate::socket_mounts::refuse_ungranted_socket_mounts(
         &args.container_mounts,

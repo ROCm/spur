@@ -13,6 +13,15 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+Read-only containers over gRPC
+------------------------------
+
+``SubmitJob``, ``CreateJobStep`` and ``RunStep`` now refuse a request that asks
+for a read-only container (``container_readonly``, or ``readonly`` in a step's
+container), as the CLI refuses ``--container-readonly``. Spur does not support
+one, and such a job used to run with a writable root filesystem without saying
+so.
+
 ``scontrol reconfigure`` applies on every controller
 ----------------------------------------------------
 

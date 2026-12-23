@@ -12,6 +12,7 @@ use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, warn};
 
 use spur_core::job::NodeCompleteError;
+use spur_core::job_validate;
 use spur_core::k8s_job::K8sJobSpec;
 use spur_core::mpi::MPI_PMIX;
 use spur_core::reservation::Reservation;
@@ -2278,8 +2279,8 @@ impl SlurmController for ControllerService {
             .ok_or_else(|| Status::invalid_argument("missing job spec"))?;
 
         let mut core_spec = spur_core::job::JobSpec::from_wire(spec).map_err(undecodable)?;
-        spur_core::job_validate::check_launch(&core_spec)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        job_validate::check_launch(&core_spec).map_err(refused)?;
+        job_validate::check_container(&core_spec).map_err(refused)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
         self.authorize_k8s_cluster_job(&mut core_spec, identity.as_ref())
             .await?;
@@ -3960,7 +3961,7 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        normalize_step_mounts(req.container.as_mut())?;
+        admit_step_container(req.container.as_mut())?;
 
         if job.state != spur_core::job::JobState::Running {
             return Err(Status::failed_precondition(format!(
@@ -4697,7 +4698,7 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        normalize_step_mounts(req.container.as_mut())?;
+        admit_step_container(req.container.as_mut())?;
 
         // Not allocated_nodes: a node that already reported has finished its part
         // of the job, and may already belong to another one.
@@ -6349,12 +6350,17 @@ fn undecodable(error: spur_core::job_wire::WireError) -> Status {
     Status::invalid_argument(error.to_string())
 }
 
-/// Refuses a step's mounts at the controller, so the step is never recorded and the
-/// agent is never the first to find the list invalid.
-fn normalize_step_mounts(container: Option<&mut ContainerSpec>) -> Result<(), Status> {
+fn refused(error: job_validate::SpecError) -> Status {
+    Status::invalid_argument(error.to_string())
+}
+
+/// Refuses a step's container at the controller, so the step is never recorded and the
+/// agent is never the first to find it invalid.
+fn admit_step_container(container: Option<&mut ContainerSpec>) -> Result<(), Status> {
     let Some(container) = container else {
         return Ok(());
     };
+    job_validate::check_step_container(container).map_err(refused)?;
     container.mounts =
         spur_core::job_wire::normalize_mounts(&container.mounts).map_err(undecodable)?;
     Ok(())
@@ -8939,6 +8945,54 @@ mod tests {
             assert_eq!(status.code(), Code::InvalidArgument, "{status}");
         }
         assert!(service.cluster.get_job(1).is_none());
+    }
+
+    /// The runtime does not enforce it, so a client that skips the CLI's check must be told too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_a_read_only_container() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(spur_proto::proto::JobSpec {
+                    name: "read-only".into(),
+                    user: "testuser".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    container_image: "img.sqsh".into(),
+                    container_readonly: true,
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .expect_err("a read-only root is not enforced, so the job must be refused");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("--container-readonly"));
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_two_gpu_request_forms() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let gpus = spur_proto::proto::GpuRequest {
+            count: 2,
+            gpu_type: String::new(),
+        };
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(spur_proto::proto::JobSpec {
+                    name: "two-forms".into(),
+                    user: "testuser".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    gres: vec!["gpu:2".into()],
+                    gpus: Some(gpus),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .expect_err("gpus and a gpu gres entry are two requests");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("only one GPU request form"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21937,6 +21991,47 @@ mod tests {
 
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("'/b:/b:z'"), "{}", err.message());
+        assert_eq!(svc.cluster.get_steps(job_id).len(), steps_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_in_a_read_only_container_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let steps_before = svc.cluster.get_steps(job_id).len();
+        let container = Some(ContainerSpec {
+            image: "img.sqsh".into(),
+            readonly: true,
+            ..Default::default()
+        });
+
+        let created = svc
+            .create_job_step(Request::new(CreateJobStepRequest {
+                job_id,
+                command: vec!["true".into()],
+                num_tasks: 1,
+                user: "ubuntu".into(),
+                container: container.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("the step must not be created");
+        let run = svc
+            .run_step(Request::new(RunStepRequest {
+                job_id,
+                command: vec!["true".into()],
+                user: "ubuntu".into(),
+                container,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("the step must not run");
+
+        for err in [created, run] {
+            assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+            assert!(err.message().contains("--container-readonly"), "{err}");
+        }
         assert_eq!(svc.cluster.get_steps(job_id).len(), steps_before);
     }
 
