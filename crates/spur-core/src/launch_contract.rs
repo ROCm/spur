@@ -197,26 +197,7 @@ impl Column {
 
     /// [`Self::reference_spec`] in its wire form, as a submit or a launch carries it.
     pub fn reference_proto_spec(self) -> spur_proto::proto::JobSpec {
-        let spec = self.reference_spec();
-        spur_proto::proto::JobSpec {
-            name: spec.name,
-            num_nodes: spec.num_nodes,
-            num_tasks: spec.num_tasks,
-            cpus_per_task: spec.cpus_per_task,
-            work_dir: spec.work_dir,
-            script: spec.script.unwrap_or_default(),
-            argv: spec.argv,
-            interactive: spec.interactive,
-            srun_job: spec.srun_job,
-            pty: spec.pty,
-            exclusive: spec.exclusive,
-            k8s: spec.k8s.map(|k8s| spur_proto::proto::K8sClusterSpec {
-                name: k8s.name,
-                distro: k8s.distro.as_str().into(),
-                control_plane: k8s.control_plane,
-            }),
-            ..Default::default()
-        }
+        self.reference_spec().to_wire()
     }
 }
 

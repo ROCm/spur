@@ -59,9 +59,9 @@ runs inside the container.
    * - ``--container-name <name>``
      - Persist the container across jobs. Required for ``spur image export``.
    * - ``--container-readonly``
-     - Not yet implemented — rejected at submission. (A read-only container
-       root is not enforced yet; the flag is refused rather than silently
-       ignored.)
+     - Not yet implemented — rejected at submission, by the commands and by the
+       controller for any other client. (A read-only container root is not
+       enforced yet; the flag is refused rather than silently ignored.)
    * - ``--container-mount-home``
      - Mount your home directory into the container.
    * - ``--container-env KEY=VAL``

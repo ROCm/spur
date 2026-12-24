@@ -12,7 +12,8 @@ use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, warn};
 
 use spur_core::job::NodeCompleteError;
-use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
+use spur_core::job_validate;
+use spur_core::k8s_job::K8sJobSpec;
 use spur_core::mpi::MPI_PMIX;
 use spur_core::reservation::Reservation;
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
@@ -2277,15 +2278,8 @@ impl SlurmController for ControllerService {
             .spec
             .ok_or_else(|| Status::invalid_argument("missing job spec"))?;
 
-        let flags = spur_core::launch_kind::LaunchFlags::from(&spec);
-        if let Some(reason) = flags.contradiction() {
-            return Err(Status::invalid_argument(reason.to_string()));
-        }
-        if flags.kind().needs_command() && spec.argv.is_empty() {
-            return Err(Status::invalid_argument("job script or argv is required"));
-        }
-
-        let mut core_spec = proto_to_job_spec(spec)?;
+        let mut core_spec = spur_core::job::JobSpec::from_wire(spec).map_err(undecodable)?;
+        job_validate::check_submitted(&core_spec).map_err(refused)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
         self.authorize_k8s_cluster_job(&mut core_spec, identity.as_ref())
             .await?;
@@ -3966,7 +3960,7 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        normalize_step_mounts(req.container.as_mut())?;
+        admit_step_container(req.container.as_mut())?;
 
         if job.state != spur_core::job::JobState::Running {
             return Err(Status::failed_precondition(format!(
@@ -4703,7 +4697,7 @@ impl SlurmController for ControllerService {
         )
         .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        normalize_step_mounts(req.container.as_mut())?;
+        admit_step_container(req.container.as_mut())?;
 
         // Not allocated_nodes: a node that already reported has finished its part
         // of the job, and may already belong to another one.
@@ -6351,20 +6345,23 @@ fn finish_failed_step(
     }))
 }
 
-/// Checked whether or not there is an image: the Kubernetes agent runs an image-less
-/// job in a default image and applies its mounts.
-fn container_mounts_for(mounts: &[String]) -> Result<Vec<String>, Status> {
-    spur_core::container_mount::normalize(mounts)
-        .map_err(|e| Status::invalid_argument(format!("--container-mounts: {e}")))
+fn undecodable(error: spur_core::job_wire::WireError) -> Status {
+    Status::invalid_argument(error.to_string())
 }
 
-/// Refuses a step's mounts at the controller, so the step is never recorded and the
-/// agent is never the first to find the list invalid.
-fn normalize_step_mounts(container: Option<&mut ContainerSpec>) -> Result<(), Status> {
+fn refused(error: job_validate::SpecError) -> Status {
+    Status::invalid_argument(error.to_string())
+}
+
+/// Refuses a step's container at the controller, so the step is never recorded and the
+/// agent is never the first to find it invalid.
+fn admit_step_container(container: Option<&mut ContainerSpec>) -> Result<(), Status> {
     let Some(container) = container else {
         return Ok(());
     };
-    container.mounts = container_mounts_for(&container.mounts)?;
+    job_validate::check_step_container(container).map_err(refused)?;
+    container.mounts =
+        spur_core::job_wire::normalize_mounts(&container.mounts).map_err(undecodable)?;
     Ok(())
 }
 
@@ -6382,246 +6379,6 @@ fn refuse_tmpfs_on_old_agent(
     Err(Status::failed_precondition(format!(
         "a tmpfs mount needs a newer spurd than the one on {node_name}: upgrade spurd on {node_name}"
     )))
-}
-
-fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
-    let mut gres = spec.gres;
-    for lic in &spec.licenses {
-        gres.push(format!("license:{}", lic));
-    }
-    let container_mounts = container_mounts_for(&spec.container_mounts)?;
-
-    let gpus = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus);
-    let gpus_per_node = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_node);
-    let gpus_per_task = spur_core::gpu_request::GpuRequest::from_proto(spec.gpus_per_task);
-    let script_placement =
-        ScriptPlacement::from_wire(&spec.script_placement).map_err(Status::invalid_argument)?;
-    let k8s = spec.k8s.map(k8s_spec_from_proto).transpose()?;
-
-    let job_spec = spur_core::job::JobSpec {
-        submitted_at: None,
-        name: spec.name,
-        partition: if spec.partition.is_empty() {
-            None
-        } else {
-            Some(spec.partition)
-        },
-        account: if spec.account.is_empty() {
-            None
-        } else {
-            Some(spec.account)
-        },
-        user: spec.user,
-        uid: spec.uid,
-        gid: spec.gid,
-        num_nodes: spec.num_nodes.max(1),
-        // 0 means the caller did not set ntasks: default to one task per node
-        // (Slurm's default) so it scales with num_nodes rather than collapsing.
-        num_tasks: if spec.num_tasks > 0 {
-            spec.num_tasks
-        } else {
-            spec.num_nodes.max(1)
-        },
-        tasks_per_node: if spec.tasks_per_node > 0 {
-            Some(spec.tasks_per_node)
-        } else {
-            None
-        },
-        cpus_per_task: spec.cpus_per_task.max(1),
-        cpus_per_task_unset: spec.cpus_per_task == 0,
-        memory_per_node_mb: if spec.memory_per_node_mb > 0 {
-            Some(spec.memory_per_node_mb)
-        } else {
-            None
-        },
-        memory_per_cpu_mb: if spec.memory_per_cpu_mb > 0 {
-            Some(spec.memory_per_cpu_mb)
-        } else {
-            None
-        },
-        memory_per_gpu_mb: (spec.memory_per_gpu_mb > 0).then_some(spec.memory_per_gpu_mb),
-        gres,
-        gpus,
-        gpus_per_node,
-        gpus_per_task,
-        script: if spec.script.is_empty() {
-            None
-        } else {
-            Some(spec.script)
-        },
-        argv: spec.argv,
-        script_args: spec.script_args,
-        // Left empty rather than defaulted here: a flat, shared "/tmp" bakes a
-        // collision-prone anchor for relative output paths into every
-        // work_dir-less job. The agent resolves an empty work_dir into a
-        // per-job scratch directory once the job's actual run_attempt is known.
-        work_dir: spec.work_dir,
-        stdout_path: if spec.stdout_path.is_empty() {
-            None
-        } else {
-            Some(spec.stdout_path)
-        },
-        stderr_path: if spec.stderr_path.is_empty() {
-            None
-        } else {
-            Some(spec.stderr_path)
-        },
-        stdin_path: if spec.stdin_path.is_empty() {
-            None
-        } else {
-            Some(spec.stdin_path)
-        },
-        environment: spec.environment,
-        time_limit: spec
-            .time_limit
-            .map(|d| chrono::Duration::seconds(d.seconds)),
-        time_min: spec.time_min.map(|d| chrono::Duration::seconds(d.seconds)),
-        qos: if spec.qos.is_empty() {
-            None
-        } else {
-            Some(spec.qos)
-        },
-        priority: if spec.priority > 0 {
-            Some(spec.priority)
-        } else {
-            None
-        },
-        reservation: if spec.reservation.is_empty() {
-            None
-        } else {
-            Some(spec.reservation)
-        },
-        dependency: spec.dependency,
-        nodelist: if spec.nodelist.is_empty() {
-            None
-        } else {
-            Some(spec.nodelist)
-        },
-        exclude: if spec.exclude.is_empty() {
-            None
-        } else {
-            Some(spec.exclude)
-        },
-        constraint: if spec.constraint.is_empty() {
-            None
-        } else {
-            Some(spec.constraint.clone())
-        },
-        mpi: if spec.mpi.is_empty() {
-            None
-        } else {
-            Some(spec.mpi)
-        },
-        distribution: if spec.distribution.is_empty() {
-            None
-        } else {
-            Some(spec.distribution)
-        },
-        het_group: if spec.het_group > 0 {
-            Some(spec.het_group)
-        } else {
-            None
-        },
-        array_spec: if spec.array_spec.is_empty() {
-            None
-        } else {
-            Some(spec.array_spec)
-        },
-        array_job_id: None,
-        array_task_id: None,
-        array_max_concurrent: None,
-        requeue: spec.requeue,
-        exclusive: spec.exclusive,
-        hold: spec.hold,
-        interactive: spec.interactive,
-        srun_job: spec.srun_job,
-        mail_type: spec.mail_type,
-        mail_user: if spec.mail_user.is_empty() {
-            None
-        } else {
-            Some(spec.mail_user)
-        },
-        comment: if spec.comment.is_empty() {
-            None
-        } else {
-            Some(spec.comment)
-        },
-        wckey: if spec.wckey.is_empty() {
-            None
-        } else {
-            Some(spec.wckey)
-        },
-        container_image: if spec.container_image.is_empty() {
-            None
-        } else {
-            Some(spec.container_image)
-        },
-        container_mounts,
-        container_workdir: if spec.container_workdir.is_empty() {
-            None
-        } else {
-            Some(spec.container_workdir)
-        },
-        container_name: if spec.container_name.is_empty() {
-            None
-        } else {
-            Some(spec.container_name)
-        },
-        container_readonly: spec.container_readonly,
-        container_mount_home: spec.container_mount_home,
-        container_env: spec.container_env,
-        container_entrypoint: if spec.container_entrypoint.is_empty() {
-            None
-        } else {
-            Some(spec.container_entrypoint)
-        },
-        container_remap_root: spec.container_remap_root,
-        container_auth_socket: spec.container_auth_socket,
-        burst_buffer: if spec.burst_buffer.is_empty() {
-            None
-        } else {
-            Some(spec.burst_buffer)
-        },
-        begin_time: spec.begin_time.map(|ts| {
-            chrono::DateTime::from_timestamp(ts.seconds, ts.nanos as u32)
-                .unwrap_or_else(chrono::Utc::now)
-        }),
-        deadline: spec.deadline.map(|ts| {
-            chrono::DateTime::from_timestamp(ts.seconds, ts.nanos as u32)
-                .unwrap_or_else(chrono::Utc::now)
-        }),
-        spread_job: spec.spread_job,
-        topology: if spec.topology.is_empty() {
-            None
-        } else {
-            Some(spec.topology)
-        },
-        host_network: spec.host_network,
-        privileged: spec.privileged,
-        host_ipc: spec.host_ipc,
-        shm_size: if spec.shm_size.is_empty() {
-            None
-        } else {
-            Some(spec.shm_size)
-        },
-        extra_resources: spec.extra_resources,
-        open_mode: if spec.open_mode.is_empty() {
-            None
-        } else {
-            Some(spec.open_mode)
-        },
-        pty: spec.pty,
-        submit_line: sanitize_submit_line(&spec.submit_line),
-        client_keepalive: spec.client_keepalive,
-        cpus_per_gpu: spec.cpus_per_gpu,
-        script_placement,
-        k8s,
-    };
-
-    // GPU demand is validated in `Cluster::submit_job` after node-count
-    // normalization, so `-N4 -n1 --gpus=2` (valid once reduced to one node)
-    // is not rejected against the pre-normalization node count.
-    Ok(job_spec)
 }
 
 fn proto_to_resource_set(r: spur_proto::proto::ResourceSet) -> spur_core::resource::ResourceSet {
@@ -6736,31 +6493,6 @@ fn assoc_mgr_user_filter(scope: &spur_core::rbac::ReadScope, requested: &str) ->
         spur_core::rbac::ReadScope::All => (!requested.is_empty()).then(|| requested.to_string()),
         spur_core::rbac::ReadScope::Caller(user)
         | spur_core::rbac::ReadScope::Coordinated { user, .. } => Some(user.clone()),
-    }
-}
-
-fn k8s_spec_from_proto(spec: spur_proto::proto::K8sClusterSpec) -> Result<K8sJobSpec, Status> {
-    let distro = match spec.distro.as_str() {
-        "" | "k0s" => K8sDistro::K0s,
-        other => {
-            return Err(Status::invalid_argument(format!(
-                "unsupported Kubernetes distribution {other:?}; the only accepted value is k0s"
-            )))
-        }
-    };
-    Ok(K8sJobSpec {
-        name: spec.name,
-        distro,
-        control_plane: spec.control_plane.max(1),
-        submit_grant_unverifiable: false,
-    })
-}
-
-pub(crate) fn k8s_spec_to_proto(spec: &K8sJobSpec) -> spur_proto::proto::K8sClusterSpec {
-    spur_proto::proto::K8sClusterSpec {
-        name: spec.name.clone(),
-        distro: spec.distro.as_str().to_string(),
-        control_plane: spec.control_plane,
     }
 }
 
@@ -6940,41 +6672,6 @@ fn job_to_proto(job: &spur_core::job::Job) -> JobInfo {
         },
         k8s: job.spec.k8s.as_ref().map(k8s_info_from_spec),
     }
-}
-
-/// Client-asserted, replicated in every Raft entry, and printed to a terminal,
-/// so it is bounded in bytes and stripped of terminal-controlling characters.
-const MAX_SUBMIT_LINE_BYTES: usize = 1024;
-
-/// Neutralize characters that would rewrite an operator's terminal or reorder
-/// the rendered text, and bound the length. Controls become spaces rather than
-/// vanishing, so `--wrap $'a\nb'` cannot silently render as one token.
-fn sanitize_submit_line(raw: &str) -> Option<String> {
-    let mut cleaned = String::new();
-    for c in raw.chars() {
-        let c = if c.is_control() || is_format_char(c) {
-            ' '
-        } else {
-            c
-        };
-        if cleaned.len() + c.len_utf8() > MAX_SUBMIT_LINE_BYTES {
-            cleaned.push('…');
-            break;
-        }
-        cleaned.push(c);
-    }
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-/// Unicode `Cf`: bidi overrides and zero-width joiners render deceptively but
-/// are not `char::is_control`.
-fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
-        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
-        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// Tasks landing on one node, for the per-node minima Slurm reports. Nothing
@@ -8215,6 +7912,7 @@ mod tests {
     use super::*;
     use chrono::Duration;
     use spur_core::job::{JobState, NodeCompleteError};
+    use spur_core::k8s_job::K8sDistro;
     use spur_core::reservation::ReservationFlags;
     use tonic::Code;
 
@@ -9210,6 +8908,191 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_a_spec_it_cannot_decode() {
+        use spur_proto::proto::JobSpec;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let batch = || JobSpec {
+            name: "undecodable".into(),
+            user: "testuser".into(),
+            script: "#!/bin/bash\ntrue\n".into(),
+            ..Default::default()
+        };
+        let malformed = [
+            JobSpec {
+                container_mounts: vec!["/scratch".into()],
+                ..batch()
+            },
+            JobSpec {
+                script_placement: "bogus".into(),
+                ..batch()
+            },
+            JobSpec {
+                time_limit: Some(prost_types::Duration {
+                    seconds: i64::MAX,
+                    nanos: 0,
+                }),
+                ..batch()
+            },
+        ];
+        for spec in malformed {
+            let status = service
+                .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
+                .await
+                .expect_err("an undecodable spec must not be admitted");
+            assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+        }
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
+    /// The stored spec keeps the default CPUs per GPU beside the count that `-c` defaults to, and a
+    /// peer refuses a request for both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_federation_peer_accepts_a_job_sized_per_gpu() {
+        let peer_dir = tempfile::TempDir::new().unwrap();
+        let peer = test_service(&peer_dir).await;
+        let peer_cluster = peer.cluster.clone();
+        let incoming =
+            tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = format!("http://{}", incoming.local_addr().unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(spur_proto::controller_server(peer))
+                .serve_with_incoming(incoming),
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = step_test_config();
+        config.scheduler.def_cpu_per_gpu = Some(8);
+        config.federation.clusters = vec![spur_core::config::ClusterPeer {
+            name: "peer".into(),
+            address,
+        }];
+        let origin = test_service_with(&dir, config).await;
+        let spec = spur_proto::proto::JobSpec {
+            name: "sized-per-gpu".into(),
+            user: "testuser".into(),
+            script: "#!/bin/sh\ntrue\n".into(),
+            gpus_per_node: Some(spur_proto::proto::GpuRequest {
+                count: 2,
+                gpu_type: String::new(),
+            }),
+            ..Default::default()
+        };
+        let job_id = origin
+            .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
+            .await
+            .unwrap()
+            .into_inner()
+            .job_id;
+        let job = origin.cluster.get_job(job_id).unwrap();
+        assert_eq!(job.spec.cpus_per_gpu, Some(8));
+
+        crate::scheduler_loop::forward_to_federation(&origin.cluster, &[job]).await;
+
+        let forwarded = peer_cluster.get_job(1).expect("the peer has the job");
+        assert_eq!(forwarded.spec.name, "sized-per-gpu");
+        assert_eq!(forwarded.spec.cpus_per_gpu, Some(8));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_a_negative_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let spec = spur_proto::proto::JobSpec {
+            name: "negative".into(),
+            script: "#!/bin/sh\ntrue\n".into(),
+            time_limit: Some(prost_types::Duration {
+                seconds: -1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
+            .await
+            .expect_err("a job cannot end before it starts");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "requested time limit must not be negative"
+        );
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
+    /// The runtime does not enforce it, so a client that skips the CLI's check must be told too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_a_read_only_container() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(spur_proto::proto::JobSpec {
+                    name: "read-only".into(),
+                    user: "testuser".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    container_image: "img.sqsh".into(),
+                    container_readonly: true,
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .expect_err("a read-only root is not enforced, so the job must be refused");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("--container-readonly"));
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_two_gpu_request_forms() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let gpus = spur_proto::proto::GpuRequest {
+            count: 2,
+            gpu_type: String::new(),
+        };
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(spur_proto::proto::JobSpec {
+                    name: "two-forms".into(),
+                    user: "testuser".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    gres: vec!["gpu:2".into()],
+                    gpus: Some(gpus),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .expect_err("gpus and a gpu gres entry are two requests");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("only one GPU request form"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_job_no_longer_says_its_cpus_per_task_was_not_given() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let id = service
+            .submit_job(Request::new(SubmitJobRequest {
+                spec: Some(spur_proto::proto::JobSpec {
+                    name: "unsized".into(),
+                    user: "testuser".into(),
+                    script: "#!/bin/bash\ntrue\n".into(),
+                    cpus_per_task: 0,
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .expect("a job without -c is valid")
+            .into_inner()
+            .job_id;
+        let stored = service.cluster.get_job(id).expect("stored").spec;
+        assert!(!stored.cpus_per_task_unset);
+        assert_eq!(stored.to_wire().cpus_per_task, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_job_accepts_allocation_only_srun() {
         let dir = tempfile::TempDir::new().unwrap();
         let service = test_service(&dir).await;
@@ -9436,7 +9319,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_cannot_set_the_unverifiable_grant_flag() {
         let proto = k8s_submit_spec("dev");
-        let core = proto_to_job_spec(proto.clone()).expect("a valid spec");
+        let core = spur_core::job::JobSpec::from_wire(proto.clone()).expect("a valid spec");
         assert_eq!(
             core.k8s.map(|k8s| k8s.submit_grant_unverifiable),
             Some(false)
@@ -20464,23 +20347,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unknown_distribution_is_refused_in_the_clis_words() {
-        let spec = |distro: &str| spur_proto::proto::K8sClusterSpec {
-            name: "dev".into(),
-            distro: distro.into(),
-            ..Default::default()
-        };
-        assert!(k8s_spec_from_proto(spec("")).is_ok());
-        assert!(k8s_spec_from_proto(spec("k0s")).is_ok());
-        let err = k8s_spec_from_proto(spec("k3s")).unwrap_err();
-        assert_eq!(err.code(), Code::InvalidArgument);
-        assert_eq!(
-            err.message(),
-            "unsupported Kubernetes distribution \"k3s\"; the only accepted value is k0s"
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hidden_job_cluster_without_a_record_is_not_found() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -20978,29 +20844,6 @@ mod tests {
     }
 
     #[test]
-    fn proto_to_job_spec_sanitizes_the_submit_line_it_stores() {
-        let spec = |submit_line: &str| spur_proto::proto::JobSpec {
-            name: "j".into(),
-            submit_line: submit_line.into(),
-            ..Default::default()
-        };
-
-        let stored = |line: &str| {
-            proto_to_job_spec(spec(line))
-                .expect("valid spec")
-                .submit_line
-        };
-
-        assert_eq!(stored(""), None);
-        assert_eq!(stored("sbatch job.sh"), Some("sbatch job.sh".to_string()));
-        // The escape must be neutralized on the way in, not just by the printer.
-        assert_eq!(
-            stored("sbatch \u{1b}[2Kjob.sh"),
-            Some("sbatch  [2Kjob.sh".to_string())
-        );
-    }
-
-    #[test]
     fn node_to_proto_shows_the_reserved_cores_per_gpu() {
         use spur_core::core_layout::{CoreLayout, GpuReservedCpus};
         use spur_core::cpu_topology::{CpuRecord, CpuTopology};
@@ -21231,102 +21074,6 @@ mod tests {
     }
 
     #[test]
-    fn proto_to_job_spec_reads_a_zero_cpus_per_task_as_not_given() {
-        let spec = |cpus_per_task| spur_proto::proto::JobSpec {
-            name: "j".into(),
-            cpus_per_task,
-            ..Default::default()
-        };
-        let unset = proto_to_job_spec(spec(0)).expect("valid");
-        assert_eq!(unset.cpus_per_task, 1);
-        assert!(unset.cpus_per_task_unset);
-        let explicit = proto_to_job_spec(spec(1)).expect("valid");
-        assert_eq!(explicit.cpus_per_task, 1);
-        assert!(
-            !explicit.cpus_per_task_unset,
-            "an old client's 1 is explicit"
-        );
-    }
-
-    #[test]
-    fn proto_to_job_spec_maps_the_per_gpu_options() {
-        let spec = |cpus_per_gpu, memory_per_gpu_mb| spur_proto::proto::JobSpec {
-            name: "j".into(),
-            cpus_per_gpu,
-            memory_per_gpu_mb,
-            ..Default::default()
-        };
-        let set = proto_to_job_spec(spec(Some(8), 32_000)).expect("valid");
-        assert_eq!(set.cpus_per_gpu, Some(8));
-        assert_eq!(set.memory_per_gpu_mb, Some(32_000));
-        let unset = proto_to_job_spec(spec(None, 0)).expect("valid");
-        assert_eq!(unset.cpus_per_gpu, None);
-        assert_eq!(unset.memory_per_gpu_mb, None);
-    }
-
-    #[test]
-    fn proto_to_job_spec_carries_the_keepalive_opt_in() {
-        let spec = |client_keepalive| spur_proto::proto::JobSpec {
-            name: "j".into(),
-            client_keepalive,
-            ..Default::default()
-        };
-        assert!(
-            proto_to_job_spec(spec(true))
-                .expect("valid")
-                .client_keepalive
-        );
-        // An old client never sets the field, which must decode as exempt.
-        assert!(
-            !proto_to_job_spec(spec(false))
-                .expect("valid")
-                .client_keepalive
-        );
-    }
-
-    #[test]
-    fn sanitize_submit_line_neutralizes_terminal_control_characters() {
-        // A client-asserted field printed straight to an operator's terminal.
-        assert_eq!(
-            sanitize_submit_line("sbatch \u{1b}[2Kjob.sh"),
-            Some("sbatch  [2Kjob.sh".to_string())
-        );
-        // Bidi override renders deceptively but is not char::is_control.
-        assert_eq!(
-            sanitize_submit_line("sbatch \u{202e}job.sh"),
-            Some("sbatch  job.sh".to_string())
-        );
-        assert_eq!(sanitize_submit_line("\u{1b}\u{7}"), None);
-    }
-
-    #[test]
-    fn sanitize_submit_line_replaces_controls_rather_than_joining_tokens() {
-        // Deleting the newline would render `a b` as the single token `ab`.
-        assert_eq!(
-            sanitize_submit_line("sbatch --wrap 'a\nb'"),
-            Some("sbatch --wrap 'a b'".to_string())
-        );
-    }
-
-    #[test]
-    fn sanitize_submit_line_bounds_bytes_not_chars() {
-        let ascii = "x".repeat(MAX_SUBMIT_LINE_BYTES * 2);
-        let out = sanitize_submit_line(&ascii).unwrap();
-        assert!(out.len() <= MAX_SUBMIT_LINE_BYTES + '\u{2026}'.len_utf8());
-        assert!(out.ends_with('\u{2026}'), "truncation must be visible");
-
-        // Multibyte input is where a char-based bound silently stores ~4x the
-        // budget into every Raft entry.
-        let wide = "\u{4e16}".repeat(MAX_SUBMIT_LINE_BYTES);
-        let out = sanitize_submit_line(&wide).unwrap();
-        assert!(
-            out.len() <= MAX_SUBMIT_LINE_BYTES + '\u{2026}'.len_utf8(),
-            "bounded in bytes, got {}",
-            out.len()
-        );
-    }
-
-    #[test]
     fn annotate_jobs_fills_only_pending_jobs_from_the_planned_map() {
         use std::collections::HashMap;
 
@@ -21383,31 +21130,6 @@ mod tests {
     }
 
     #[test]
-    fn proto_to_job_spec_carries_the_requested_script_placement() {
-        use spur_core::script_placement::ScriptPlacement;
-
-        let spec = |script_placement: &str| spur_proto::proto::JobSpec {
-            name: "j".into(),
-            script_placement: script_placement.into(),
-            ..Default::default()
-        };
-        let stored = |value: &str| {
-            proto_to_job_spec(spec(value))
-                .expect("valid spec")
-                .script_placement
-        };
-
-        assert_eq!(stored(""), None, "unset leaves it to the cluster default");
-        assert_eq!(stored("auto"), Some(ScriptPlacement::Auto));
-        assert_eq!(stored("batch-host"), Some(ScriptPlacement::BatchHost));
-        assert_eq!(stored("all-nodes"), Some(ScriptPlacement::AllNodes));
-
-        let err = proto_to_job_spec(spec("bogus")).unwrap_err();
-        assert_eq!(err.code(), Code::InvalidArgument);
-        assert!(err.message().contains("batch-host"), "{}", err.message());
-    }
-
-    #[test]
     fn job_to_proto_reports_the_batch_host_and_both_placements() {
         use spur_core::job::{Job, JobSpec};
         use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
@@ -21442,55 +21164,6 @@ mod tests {
             "all-nodes",
             "a run an older controller started follows its script"
         );
-    }
-
-    fn k8s_proto_spec(distro: &str, control_plane: u32) -> spur_proto::proto::JobSpec {
-        spur_proto::proto::JobSpec {
-            name: "cluster".into(),
-            k8s: Some(spur_proto::proto::K8sClusterSpec {
-                name: "dev".into(),
-                distro: distro.into(),
-                control_plane,
-            }),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn proto_job_spec_round_trips_k8s() {
-        let core = proto_to_job_spec(k8s_proto_spec("k0s", 3)).expect("valid");
-        assert_eq!(
-            core.k8s,
-            Some(K8sJobSpec {
-                name: "dev".into(),
-                distro: K8sDistro::K0s,
-                control_plane: 3,
-                submit_grant_unverifiable: false,
-            })
-        );
-        let empty_distro = proto_to_job_spec(k8s_proto_spec("", 3)).expect("valid");
-        assert_eq!(empty_distro.k8s, core.k8s);
-        let wire = core.k8s.as_ref().map(k8s_spec_to_proto);
-        assert_eq!(wire, k8s_proto_spec("k0s", 3).k8s);
-    }
-
-    #[test]
-    fn proto_job_spec_without_k8s_maps_to_none() {
-        let core = proto_to_job_spec(spur_proto::proto::JobSpec::default()).expect("valid");
-        assert_eq!(core.k8s, None);
-    }
-
-    #[test]
-    fn proto_job_spec_unknown_distro_is_rejected() {
-        let err = proto_to_job_spec(k8s_proto_spec("k3s", 1)).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("k0s"), "{}", err.message());
-    }
-
-    #[test]
-    fn proto_job_spec_zero_control_plane_defaults_to_one() {
-        let core = proto_to_job_spec(k8s_proto_spec("k0s", 0)).expect("valid");
-        assert_eq!(core.k8s.map(|k| k.control_plane), Some(1));
     }
 
     #[test]
@@ -22366,72 +22039,6 @@ mod tests {
         assert_eq!(requested_gpus_detail(&spec), "gpu:4/node");
     }
 
-    #[test]
-    fn proto_to_job_spec_defaults_absent_ntasks_to_nodes() {
-        // num_tasks=0 (unset over the wire) defaults to one task per node,
-        // not 1, so the node count is not silently collapsed.
-        let spec = spur_proto::proto::JobSpec {
-            num_nodes: 4,
-            num_tasks: 0,
-            ..Default::default()
-        };
-        let core = proto_to_job_spec(spec).unwrap();
-        assert_eq!(core.num_tasks, 4);
-        assert_eq!(core.effective_num_nodes(), 4);
-    }
-
-    #[test]
-    fn proto_to_job_spec_stores_a_comma_mount_list_as_separate_mounts() {
-        let spec = spur_proto::proto::JobSpec {
-            container_image: "img.sqsh".into(),
-            container_mounts: vec!["/data:/data,/models:/models:ro".into(), "tmpfs:/c".into()],
-            ..Default::default()
-        };
-        let core = proto_to_job_spec(spec).unwrap();
-        assert_eq!(
-            core.container_mounts,
-            vec!["/data:/data", "/models:/models:ro", "tmpfs:/c"]
-        );
-    }
-
-    #[test]
-    fn proto_to_job_spec_rejects_a_mount_it_cannot_parse_and_names_it() {
-        let spec = spur_proto::proto::JobSpec {
-            container_image: "img.sqsh".into(),
-            container_mounts: vec!["/data:/data,/scratch".into()],
-            ..Default::default()
-        };
-        let status = proto_to_job_spec(spec).unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert!(
-            status.message().starts_with("--container-mounts: ")
-                && status.message().contains("'/scratch'"),
-            "{}",
-            status.message()
-        );
-    }
-
-    #[test]
-    fn proto_to_job_spec_checks_the_mounts_of_a_job_without_an_image() {
-        let imageless = |mounts: &str| spur_proto::proto::JobSpec {
-            container_mounts: vec![mounts.into()],
-            ..Default::default()
-        };
-        let status = proto_to_job_spec(imageless("/data:/data,/scratch")).unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert!(
-            status.message().contains("'/scratch'"),
-            "{}",
-            status.message()
-        );
-        assert_eq!(
-            proto_to_job_spec(imageless("tmpfs :/c:size=1M"))
-                .unwrap()
-                .container_mounts,
-            vec!["tmpfs:/c:size=1M"]
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_job_step_refuses_a_bad_mount_before_the_step_exists() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -22458,6 +22065,47 @@ mod tests {
 
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("'/b:/b:z'"), "{}", err.message());
+        assert_eq!(svc.cluster.get_steps(job_id).len(), steps_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_in_a_read_only_container_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        let steps_before = svc.cluster.get_steps(job_id).len();
+        let container = Some(ContainerSpec {
+            image: "img.sqsh".into(),
+            readonly: true,
+            ..Default::default()
+        });
+
+        let created = svc
+            .create_job_step(Request::new(CreateJobStepRequest {
+                job_id,
+                command: vec!["true".into()],
+                num_tasks: 1,
+                user: "ubuntu".into(),
+                container: container.clone(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("the step must not be created");
+        let run = svc
+            .run_step(Request::new(RunStepRequest {
+                job_id,
+                command: vec!["true".into()],
+                user: "ubuntu".into(),
+                container,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("the step must not run");
+
+        for err in [created, run] {
+            assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+            assert!(err.message().contains("--container-readonly"), "{err}");
+        }
         assert_eq!(svc.cluster.get_steps(job_id).len(), steps_before);
     }
 
@@ -22508,35 +22156,6 @@ mod tests {
         assert!(refuse_tmpfs_on_old_agent(Some(&tmpfs), &current, "n2").is_ok());
         assert!(refuse_tmpfs_on_old_agent(Some(&container(&["/a:/a"])), &old, "n1").is_ok());
         assert!(refuse_tmpfs_on_old_agent(None, &old, "n1").is_ok());
-    }
-
-    #[test]
-    fn proto_to_job_spec_respects_explicit_single_task() {
-        // An explicit --ntasks=1 is preserved and reduces the job to one node.
-        let spec = spur_proto::proto::JobSpec {
-            num_nodes: 4,
-            num_tasks: 1,
-            ..Default::default()
-        };
-        let core = proto_to_job_spec(spec).unwrap();
-        assert_eq!(core.num_tasks, 1);
-        assert_eq!(core.effective_num_nodes(), 1);
-    }
-
-    #[test]
-    fn proto_to_job_spec_defers_gpu_validation() {
-        // `proto_to_job_spec` does not reject -N4 -n1 --gpus=2. GPU demand
-        // is validated in submit_job against the normalized (1) node count.
-        let spec = spur_proto::proto::JobSpec {
-            num_nodes: 4,
-            num_tasks: 1,
-            gpus: Some(spur_proto::proto::GpuRequest {
-                count: 2,
-                gpu_type: String::new(),
-            }),
-            ..Default::default()
-        };
-        assert!(proto_to_job_spec(spec).is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4,6 +4,9 @@
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use spur_core::gpu_request::GpuRequest;
+use spur_core::job::JobSpec;
+use spur_core::job_request::{JobRequest, Memory, Sizing, Work};
 
 /// SpurJob CRD spec — Kubernetes-native way to submit GPU jobs to Spur.
 ///
@@ -39,9 +42,9 @@ pub struct SpurJobSpec {
     #[serde(default = "default_one")]
     pub tasks_per_node: u32,
 
-    /// CPUs per task.
-    #[serde(default = "default_one")]
-    pub cpus_per_task: u32,
+    /// CPUs per task. Left out, the partition's default CPUs per GPU size a GPU job, else 1.
+    #[serde(default)]
+    pub cpus_per_task: Option<u32>,
 
     /// Memory per node (K8s quantity string, e.g. "256Gi").
     #[serde(default)]
@@ -137,7 +140,7 @@ fn default_one() -> u32 {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuRequirement {
-    /// Number of GPUs per node (maps to a gres entry). Unlike the CLI/REST
+    /// Number of GPUs per node, as `--gpus-per-node`. Unlike the CLI/REST
     /// `--gpus` flag which specifies a job total, this field is always per-node.
     #[serde(default)]
     pub count: u32,
@@ -182,48 +185,35 @@ pub struct SpurJobStatus {
     pub message: Option<String>,
 }
 
-/// Convert a SpurJobSpec into a spur-core JobSpec for submission to spurctld.
-pub fn to_core_job_spec(spec: &SpurJobSpec, user: &str) -> spur_core::job::JobSpec {
-    let mut gres = Vec::new();
-    if spec.gpus.count > 0 {
-        gres.push(crate::agent::gpu_request_to_gres(
-            spec.gpus.count,
-            spec.gpus.gpu_type.as_deref(),
-        ));
-    }
-
-    let memory_per_node_mb = spec
+/// Convert a SpurJobSpec into a spur-core JobSpec for submission to spurctld. The rules are left
+/// to the controller, whose refusal becomes the SpurJob's failed status.
+pub fn to_core_job_spec(spec: &SpurJobSpec, user: &str) -> JobSpec {
+    let mut request = JobRequest::new(Work::Workload {
+        argv: spec.command.iter().chain(&spec.args).cloned().collect(),
+    });
+    request.sizing = Sizing {
+        nodes: Some(spec.num_nodes),
+        ntasks: None,
+        ntasks_per_node: Some(spec.tasks_per_node),
+        cpus_per_task: spec.cpus_per_task,
+    };
+    request.memory = spec
         .memory_per_node
         .as_deref()
-        .and_then(parse_k8s_memory_to_mb);
-
-    let time_limit = spec.time_limit.as_deref().and_then(parse_duration_string);
-
-    // Combine container_mounts from CRD volumes field
-    let container_mounts = spec.volumes.clone();
-
-    spur_core::job::JobSpec {
+        .and_then(parse_k8s_memory_to_mb)
+        .map(Memory::PerNode);
+    request.spec = JobSpec {
         name: spec.name.clone(),
         partition: spec.partition.clone(),
         account: spec.account.clone(),
         user: user.to_string(),
-        num_nodes: spec.num_nodes,
-        num_tasks: spec.num_nodes * spec.tasks_per_node,
-        tasks_per_node: Some(spec.tasks_per_node),
-        cpus_per_task: spec.cpus_per_task,
-        memory_per_node_mb,
-        gres,
+        gpus_per_node: gpu_request(&spec.gpus),
         container_image: Some(spec.image.clone()),
-        container_mounts,
-        argv: if spec.command.is_empty() {
-            spec.args.clone()
-        } else {
-            let mut v = spec.command.clone();
-            v.extend(spec.args.iter().cloned());
-            v
-        },
+        container_mounts: spec.volumes.clone(),
+        // The virtual agent starts the Pod here, not in the image's own directory.
+        work_dir: "/tmp".into(),
         environment: spec.env.clone(),
-        time_limit,
+        time_limit: spec.time_limit.as_deref().and_then(parse_duration_string),
         dependency: spec.dependencies.clone(),
         array_spec: spec.array_spec.clone(),
         host_network: spec.host_network,
@@ -232,7 +222,13 @@ pub fn to_core_job_spec(spec: &SpurJobSpec, user: &str) -> spur_core::job::JobSp
         shm_size: spec.shm_size.clone(),
         extra_resources: spec.extra_resources.clone(),
         ..Default::default()
-    }
+    };
+    request.build()
+}
+
+fn gpu_request(gpus: &GpuRequirement) -> Option<GpuRequest> {
+    let gpu_type = gpus.gpu_type.clone().filter(|t| !t.is_empty());
+    (gpus.count > 0).then(|| GpuRequest::new(gpus.count, gpu_type))
 }
 
 /// Parse K8s memory quantity (e.g., "256Gi", "1024Mi", "4096") to megabytes.
@@ -304,7 +300,7 @@ mod tests {
             gpus: Default::default(),
             num_nodes: 1,
             tasks_per_node: 1,
-            cpus_per_task: 1,
+            cpus_per_task: Some(1),
             memory_per_node: None,
             time_limit: None,
             command: vec![],
@@ -440,7 +436,7 @@ mod tests {
             },
             num_nodes: 4,
             tasks_per_node: 8,
-            cpus_per_task: 16,
+            cpus_per_task: Some(16),
             memory_per_node: Some("256Gi".into()),
             time_limit: Some("4h".into()),
             command: vec!["torchrun".into(), "--nproc_per_node=8".into()],
@@ -468,7 +464,11 @@ mod tests {
         assert_eq!(core.num_nodes, 4);
         assert_eq!(core.num_tasks, 32); // 4 * 8
         assert_eq!(core.cpus_per_task, 16);
-        assert_eq!(core.gres, vec!["gpu:mi300x:8"]);
+        assert_eq!(
+            core.gpus_per_node,
+            Some(GpuRequest::new(8, Some("mi300x".into())))
+        );
+        assert!(core.gres.is_empty());
         assert_eq!(core.memory_per_node_mb, Some(262144));
         assert_eq!(
             core.container_image,
@@ -483,21 +483,105 @@ mod tests {
     }
 
     #[test]
-    fn test_gpu_to_gres() {
-        let mut spec = minimal_spec();
-        spec.gpus = GpuRequirement {
-            count: 4,
-            gpu_type: None,
+    fn a_spurjobs_gpu_count_is_a_per_node_request() {
+        let gpus = |count, gpu_type: Option<&str>| {
+            let mut spec = minimal_spec();
+            spec.gpus = GpuRequirement {
+                count,
+                gpu_type: gpu_type.map(String::from),
+            };
+            let core = to_core_job_spec(&spec, "user");
+            assert!(core.gres.is_empty());
+            core.gpus_per_node
         };
-        let core = to_core_job_spec(&spec, "user");
-        assert_eq!(core.gres, vec!["gpu:any:4"]);
+        assert_eq!(
+            gpus(4, Some("mi300x")),
+            Some(GpuRequest::new(4, Some("mi300x".into())))
+        );
+        assert_eq!(gpus(4, None), Some(GpuRequest::new(4, None)));
+        assert_eq!(gpus(4, Some("")), Some(GpuRequest::new(4, None)));
+        assert_eq!(gpus(0, None), None);
+    }
+
+    /// Clusters install the file, not the type. A default left in it would come back unnoticed: the
+    /// API server fills one in before the operator sees the job.
+    #[test]
+    fn the_shipped_crd_matches_the_type() {
+        use kube::CustomResourceExt;
+
+        /// Without the line breaks of descriptions and the empty lists that only one side writes.
+        fn comparable(value: serde_json::Value) -> serde_json::Value {
+            use serde_json::Value;
+            match value {
+                Value::Object(fields) => fields
+                    .into_iter()
+                    .filter(|(_, value)| value.as_array().is_none_or(|list| !list.is_empty()))
+                    .map(|(name, value)| match value {
+                        Value::String(text) if name == "description" => {
+                            let words: Vec<&str> = text.split_whitespace().collect();
+                            (name, Value::String(words.join(" ")))
+                        }
+                        other => (name, comparable(other)),
+                    })
+                    .collect(),
+                Value::Array(list) => list.into_iter().map(comparable).collect(),
+                other => other,
+            }
+        }
+
+        let shipped = include_str!("../../../examples/k8s/spurjob-crd.yaml");
+        let shipped: serde_json::Value = serde_saphyr::from_str(shipped).unwrap();
+        let generated = serde_json::to_value(SpurJob::crd()).unwrap();
+        assert_eq!(
+            comparable(shipped),
+            comparable(generated),
+            "`cargo run -p spur-k8s --example export-crd` prints what the file has to say"
+        );
     }
 
     #[test]
-    fn test_no_gpus_no_gres() {
-        let spec = minimal_spec();
-        let core = to_core_job_spec(&spec, "user");
-        assert!(core.gres.is_empty());
+    fn a_spurjob_without_cpus_per_task_leaves_the_controller_to_size_it() {
+        let sized = |cpus_per_task| {
+            let mut spec = minimal_spec();
+            spec.cpus_per_task = cpus_per_task;
+            to_core_job_spec(&spec, "user").to_wire().cpus_per_task
+        };
+        assert_eq!(sized(None), 0);
+        assert_eq!(sized(Some(0)), 0);
+        assert_eq!(sized(Some(1)), 1, "an object stored with the old default");
+    }
+
+    #[test]
+    fn a_spurjob_builds_the_reference_request() {
+        let mut spec = minimal_spec();
+        spec.name = "reference".into();
+        spec.partition = Some("batch".into());
+        spec.account = Some("research".into());
+        spec.num_nodes = 2;
+        spec.tasks_per_node = 2;
+        spec.cpus_per_task = Some(2);
+        spec.memory_per_node = Some("8Gi".into());
+        spec.time_limit = Some("90m".into());
+        spec.command = vec!["true".into()];
+
+        let mut reference = spur_core::job_request::reference_request(Work::Workload {
+            argv: vec!["true".into()],
+        });
+        // A SpurJob counts tasks per node, and always has a user and an image.
+        reference.sizing.ntasks = None;
+        reference.sizing.ntasks_per_node = Some(2);
+        reference.spec.user = "user".into();
+        reference.spec.container_image = Some(spec.image.clone());
+        assert_eq!(
+            serde_json::to_value(to_core_job_spec(&spec, "user")).unwrap(),
+            serde_json::to_value(reference.build()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_spurjobs_pod_starts_in_tmp() {
+        let core = to_core_job_spec(&minimal_spec(), "user");
+        assert_eq!(core.work_dir, "/tmp");
     }
 
     #[test]
@@ -631,7 +715,7 @@ mod tests {
             },
             num_nodes: 2,
             tasks_per_node: 2,
-            cpus_per_task: 4,
+            cpus_per_task: Some(4),
             memory_per_node: Some("128Gi".into()),
             time_limit: Some("2h".into()),
             command: vec!["bash".into()],
@@ -694,7 +778,7 @@ mod tests {
             },
             num_nodes: 2,
             tasks_per_node: 8,
-            cpus_per_task: 16,
+            cpus_per_task: Some(16),
             memory_per_node: Some("512Gi".into()),
             time_limit: Some("12h".into()),
             command: vec!["torchrun".into(), "--nproc_per_node=8".into()],
@@ -733,7 +817,11 @@ mod tests {
         let core = to_core_job_spec(&spec, "researcher");
         assert_eq!(core.name, "rocm-training");
         assert_eq!(core.user, "researcher");
-        assert_eq!(core.gres, vec!["gpu:mi300x:8"]);
+        assert_eq!(
+            core.gpus_per_node,
+            Some(GpuRequest::new(8, Some("mi300x".into())))
+        );
+        assert!(core.gres.is_empty());
         assert_eq!(core.num_nodes, 2);
         assert_eq!(core.num_tasks, 16); // 2 * 8
         assert_eq!(core.memory_per_node_mb, Some(524288)); // 512Gi
@@ -760,7 +848,7 @@ mod tests {
         assert_eq!(spec.image, "busybox");
         assert_eq!(spec.num_nodes, 1);
         assert_eq!(spec.tasks_per_node, 1);
-        assert_eq!(spec.cpus_per_task, 1);
+        assert_eq!(spec.cpus_per_task, None);
         assert_eq!(spec.gpus.count, 0);
         assert!(spec.gpus.gpu_type.is_none());
         assert!(!spec.host_network);

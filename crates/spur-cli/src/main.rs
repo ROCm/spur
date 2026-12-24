@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod auth_keys;
-mod authclient;
 mod boolean;
 mod clap_exit;
 mod env_defaults;
@@ -40,8 +39,8 @@ mod sdiag;
 mod self_update;
 mod sinfo;
 mod smd;
+mod socket_mounts;
 mod sprio;
-mod spur_config;
 mod squeue;
 mod sreport;
 mod srun;
@@ -66,21 +65,8 @@ fn load_controller_addr_from_config() {
     if std::env::var("SPUR_CONTROLLER_ADDR").is_ok() {
         return; // User already set it explicitly
     }
-
-    // Check SPUR_CONF for custom config path, then /etc/spur/spur.conf
-    let config_path = std::env::var("SPUR_CONF")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/etc/spur/spur.conf"));
-
-    if !config_path.exists() {
-        return;
-    }
-
-    if let Ok(config) = spur_core::config::SlurmConfig::load_from_file(&config_path) {
-        let endpoints = config.controller.endpoints();
-        if !endpoints.is_empty() {
-            std::env::set_var("SPUR_CONTROLLER_ADDR", endpoints.join(","));
-        }
+    if let Some(endpoints) = spur_client::spur_config::controller_endpoints() {
+        std::env::set_var("SPUR_CONTROLLER_ADDR", endpoints.list);
     }
 }
 
@@ -90,8 +76,7 @@ fn load_controller_addr_from_config() {
 /// dropped, so failures the CLI recovers from would be invisible. Warnings and
 /// above are shown by default; `RUST_LOG` opts into more.
 fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let filter = log_filter(std::env::var("RUST_LOG").ok());
 
     // Timestamps and targets are noise next to the CLI's own stderr messages.
     let _ = tracing_subscriber::fmt()
@@ -100,6 +85,15 @@ fn init_logging() {
         .without_time()
         .with_target(false)
         .try_init();
+}
+
+/// What `RUST_LOG` asks for, else warnings. Naming other crates in it does not silence the client,
+/// whose warning is the only sign that a command runs without the user's credential.
+fn log_filter(rust_log: Option<String>) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    rust_log
+        .and_then(|directives| EnvFilter::try_new(format!("spur_client=warn,{directives}")).ok())
+        .unwrap_or_else(|| EnvFilter::new("warn"))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -392,6 +386,37 @@ fn write_usage<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The client warns when it ignores the user's token, and the command then runs as nobody.
+    #[test]
+    fn rust_log_cannot_hide_a_warning_about_the_credential() {
+        for rust_log in [None, Some(""), Some("some_crate=debug"), Some("off")] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(super::log_filter(rust_log.map(Into::into)))
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!(target: "spur_client::auth", "ignoring the token");
+            });
+            let written = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(written.contains("ignoring the token"), "{rust_log:?}");
+        }
+    }
 
     // Every command owns its own parser, so nothing builds them all until a user runs
     // one. A malformed definition (a short option claimed twice, say) is caught only

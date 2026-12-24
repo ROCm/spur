@@ -418,7 +418,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         ScontrolCommand::Requeue { job_id } => requeue(&args.controller, job_id, false).await,
         ScontrolCommand::RequeueHold { job_id } => requeue(&args.controller, job_id, true).await,
         ScontrolCommand::Suspend { job_id } => {
-            let channel = crate::authclient::connect(&args.controller)
+            let channel = spur_client::auth::connect(&args.controller)
                 .await
                 .context("failed to connect to spurctld")?;
             let mut client = spur_proto::controller_client(channel);
@@ -433,7 +433,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         ScontrolCommand::Resume { job_id } => {
-            let channel = crate::authclient::connect(&args.controller)
+            let channel = spur_client::auth::connect(&args.controller)
                 .await
                 .context("failed to connect to spurctld")?;
             let mut client = spur_proto::controller_client(channel);
@@ -610,7 +610,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             // resolves to 0, which the controller treats as "leave duration
             // unchanged"; there is no zero-length reservation to set.
             let duration = parse_reservation_duration(&duration)?;
-            let channel = crate::authclient::connect(&args.controller)
+            let channel = spur_client::auth::connect(&args.controller)
                 .await
                 .context("failed to connect to spurctld")?;
             let mut client = spur_proto::controller_client(channel);
@@ -730,7 +730,7 @@ async fn show(controller: &str, entity: &str, name: Option<&str>, oneliner: bool
         _ => Vec::new(),
     };
 
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -973,7 +973,7 @@ fn format_node_detail(node: &spur_proto::proto::NodeInfo) -> String {
 }
 
 async fn ping(controller: &str) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -1430,7 +1430,7 @@ fn planned_reservation_line(node: &spur_proto::proto::NodeInfo) -> Option<String
 }
 
 async fn requeue(controller: &str, job_id: u32, hold: bool) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -1460,7 +1460,7 @@ async fn requeue(controller: &str, job_id: u32, hold: bool) -> Result<()> {
 async fn send_job_update(controller: &str, req: spur_proto::proto::UpdateJobRequest) -> Result<()> {
     let hold = req.hold;
     let job_id = req.job_id;
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -1902,7 +1902,7 @@ async fn update_nodes(
     state: Option<i32>,
     reason: Option<String>,
 ) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -1935,7 +1935,7 @@ pub(crate) fn is_all_node_pattern(pattern: &str) -> bool {
 /// Supports Slurm-compatible hostlist expressions (`node[1-3]`),
 /// comma-separated lists (`node1,node2`), and the `ALL` keyword.
 pub(crate) async fn resolve_node_names(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     pattern: &str,
 ) -> Result<Vec<String>> {
     if is_all_node_pattern(pattern) {
@@ -2272,7 +2272,7 @@ fn normalize_tres_key(key: &str) -> String {
 
 /// Update a node's state via the controller.
 async fn update_node(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     name: &str,
     state: Option<i32>,
     reason: Option<String>,
@@ -2358,7 +2358,7 @@ async fn create_partition(
     topology: &str,
     limits: PartitionLimitArgs,
 ) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -2408,7 +2408,7 @@ async fn update_partition(
     controller: &str,
     req: spur_proto::proto::UpdatePartitionRequest,
 ) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -2425,7 +2425,7 @@ async fn update_partition(
 
 /// Delete a partition via the controller.
 async fn delete_partition(controller: &str, name: &str) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -2443,7 +2443,7 @@ async fn delete_partition(controller: &str, name: &str) -> Result<()> {
 
 /// Reload spur.conf and reconcile partition state to match it.
 async fn reconfigure(controller: &str) -> Result<()> {
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -2494,7 +2494,7 @@ async fn create_reservation(controller: &str, p: &ReservationCreateParams) -> Re
         bail!("reservation duration must be positive; e.g. --duration=01:00:00 or Duration=30-00:00:00");
     }
 
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -2525,7 +2525,7 @@ async fn create_reservation(controller: &str, p: &ReservationCreateParams) -> Re
 async fn delete_reservation(controller: &str, name: &str) -> Result<()> {
     crate::privilege::require_privileged("manage reservations")?;
 
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);

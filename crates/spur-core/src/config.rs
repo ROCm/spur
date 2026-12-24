@@ -3085,6 +3085,27 @@ impl SlurmConfig {
         Ok(config)
     }
 
+    /// Load from a TOML file without opening `auth.jwt_key_file`. Only the controller's account can
+    /// read that key, and any user's client has to be able to load the config.
+    pub fn load_for_client(path: &Path) -> Result<Self, ConfigError> {
+        let content = std::fs::read_to_string(path)?;
+        let config: Self = toml::from_str(&content)?;
+        config.validate_with(false)?;
+        Ok(config)
+    }
+
+    /// Whether the file sets `[controller] hosts` itself. Loaded, a file that leaves it out looks
+    /// like one that says localhost.
+    pub fn names_controllers(path: &Path) -> bool {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str::<toml::Table>(&content).ok())
+            .is_some_and(|config| {
+                let controller = config.get("controller");
+                controller.is_some_and(|section| section.get("hosts").is_some())
+            })
+    }
+
     /// Load from a TOML string.
     pub fn load_from_str(s: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(s)?;

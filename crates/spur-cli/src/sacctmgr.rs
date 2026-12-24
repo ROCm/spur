@@ -321,8 +321,8 @@ fn reject_unknown_keys(
     Ok(())
 }
 
-async fn connect(addr: &str) -> Result<SlurmAccountingClient<crate::authclient::AuthChannel>> {
-    let channel = crate::authclient::connect(addr)
+async fn connect(addr: &str) -> Result<SlurmAccountingClient<spur_client::auth::AuthChannel>> {
+    let channel = spur_client::auth::connect(addr)
         .await
         .context("failed to connect to controller")?;
     Ok(spur_proto::accounting_client(channel))
@@ -1661,7 +1661,7 @@ fn append_coords_column(fields: &mut Vec<format_engine::FormatToken>) {
 }
 
 async fn load_association_accounts(
-    client: &mut SlurmAccountingClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmAccountingClient<spur_client::auth::AuthChannel>,
     account_filter: &str,
 ) -> Result<Vec<AccountInfo>> {
     let mut request = tonic::Request::new(ListAccountsRequest { shares: false });
@@ -1698,7 +1698,7 @@ fn visible_association_accounts(
 /// who is denied the coordinator list gets empty columns rather than a failed
 /// `show user`; they coordinate nothing, and other assignments stay hidden.
 async fn load_coordinator_columns(
-    client: &mut SlurmAccountingClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmAccountingClient<spur_client::auth::AuthChannel>,
 ) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
     match client
         .list_coordinators(ListCoordinatorsRequest {

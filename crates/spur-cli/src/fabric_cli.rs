@@ -120,7 +120,7 @@ async fn run_fabric(controller: &str, request: FabricRequest) -> Result<()> {
         ),
         _ => None,
     };
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -192,7 +192,7 @@ async fn run_fabric(controller: &str, request: FabricRequest) -> Result<()> {
 
 async fn validate_slurm_file(controller: &str, path: &Path) -> Result<()> {
     let file = TopologyFile::read(path).map_err(anyhow::Error::msg)?;
-    let channel = crate::authclient::connect(controller)
+    let channel = spur_client::auth::connect(controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);

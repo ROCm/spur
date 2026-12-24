@@ -16,7 +16,7 @@ cargo build
 - **spurd**: node agent on each compute node. Registers, heartbeats, and receives launch/cancel via `SlurmAgent` gRPC on port 6818 by default.
 - **spurstepd** (`crates/spur-stepd`): per-job (and per numbered `srun` step) supervisor spawned by `spurd`; survives `spurd` restart/upgrade. A separate binary, not a subcommand, so the process beside a job never runs `spurd`'s network-facing RPC or k0s admin code (different trust boundary). It still links the whole `spurd` lib crate, so this is runtime isolation, not link-time. Talks to `spurd` only over a local, versioned Unix-socket protocol (`spurd::stepd`), never the network.
 - **spur-cli**: multi-call binary (`spur <command>` or Slurm symlinks like `sbatch`, `squeue`). Talks to `spurctld` (6817) for scheduling/admin/accounting and to `spurd` (`SlurmAgent`, 6818) for `srun` step I/O and `sattach`.
-- **spurauthd**: native credential mint, only when `[auth] plugin = "spur"`. Runs on every login and compute node on a local Unix socket, not the network. CLI and `spurd` request a short-lived credential before each RPC; caller identity comes from `SO_PEERCRED`. `spurctld` and `spurd` verify credentials but do not mint them.
+- **spurauthd**: native credential mint, only when `[auth] plugin = "spur"`. Runs on every login and compute node on a local Unix socket, not the network. CLI, FFI library and `spurd` request a short-lived credential before each RPC; caller identity comes from `SO_PEERCRED`. `spurctld` and `spurd` verify credentials but do not mint them.
 - **spur-k8s-operator** (`crates/spur-k8s`): watches `SpurJob` CRDs and submits them to `spurctld`, registers K8s nodes, and serves a virtual-agent gRPC surface (6818) that launches jobs as pods.
 - **No separate accounting or REST daemons** (Slurm's `slurmdbd`/`slurmrestd`): `spurctld` serves accounting and the Axum REST API directly, avoiding another network-facing daemon and inter-daemon networking. `spurstepd` is separate for a different reason: privilege/fault isolation of a local per-job supervisor.
 - **Proto**: `proto/slurm.proto` is the public API surface FFI and REST depend on. `proto/raft_internal.proto` is internal controller-to-controller plumbing only.
@@ -26,7 +26,7 @@ Each crate has an `AGENTS.md` with crate-local rules. Read it before editing tha
 
 ## Conventions
 
-- Proto conversion helpers live in the same file as the gRPC server (e.g. `server.rs` has `proto_to_job_spec`, `job_to_proto`).
+- Proto conversion helpers live in the same file as the gRPC server (e.g. `server.rs` has `job_to_proto`). `JobSpec` is the exception: its only conversions are in `crates/spur-core/src/job_wire.rs`, shared by submits, forwards and agent launches.
 - When designing, implementing, or updating RPC calls, avoid unbounded requests: set a clear timeout unless there is a specific, justified reason not to.
 - Write idiomatic Rust. Keep control flow flat: early returns and `?` instead of deep nesting. Prefer small, focused, independently testable functions.
 - Slurm compatibility is a migration bridge, not a design constraint. Only user-facing surfaces (CLI, REST API, FFI) need to stay compatible. Internals should prefer simple, modern defaults; do not inherit legacy complexity.
@@ -99,6 +99,7 @@ scripts/check-launch-kind.sh                                        # kind-depen
 
 ## Where to look
 
+- Building a job spec, its stateless rules and its wire form: `job_request.rs`, `job_validate.rs`, `job_wire.rs` in `crates/spur-core/src/`
 - Job / node state machines: `crates/spur-core/src/job.rs`, `crates/spur-core/src/node.rs`
 - Raft/WAL operations (`WalOperation`): `crates/spur-core/src/wal.rs`
 - Scheduling algorithm: `crates/spur-sched/src/backfill.rs`

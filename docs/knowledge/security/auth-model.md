@@ -18,7 +18,7 @@ page covers trust boundaries and the invariants behind them.
   `none` with `mode = "required"` is rejected at config validation, since no
   credential could ever verify.
 - `munge` is recognized but rejected at startup, never silently ignored.
-- `SPUR_AUTH_PLUGIN` overrides the config file for `spur-cli`. For `spurd`
+- `SPUR_AUTH_PLUGIN` overrides the config file for `spur-cli` and the FFI library. For `spurd`
   (its outbound controller calls) and `spur-k8s` it applies only when no config
   file is present. `spurctld` reads the config file only.
 

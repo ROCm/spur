@@ -725,8 +725,7 @@ example ``sacct -n -s FAILED,NODE_FAIL --format=Reason`` piped through
      - CANCELLED
      - Spur cancelled it: a dependency that can never be met, an ended
        reservation, a failed prolog on an interactive or ``srun`` job, or an
-       in-cluster daemon (including an FFI ``slurm_kill_job`` call made
-       without credentials).
+       in-cluster daemon.
    * - ``Cancelled``
      - CANCELLED
      - Cancelled, but who did it was not recorded: the job was cancelled

@@ -111,7 +111,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     filter.apply_respond_flags(args.dead, args.responding);
     let nodes_req = build_get_nodes_request(&args, &filter);
 
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);

@@ -365,7 +365,7 @@ message JobSpec {
   repeated string container_mounts = 71;  // "/src:/dst[:ro]", "tmpfs:/dst[:size=N]", "pvc:claim:/dst"; an entry may hold a comma list
   string container_workdir = 72;   // Workdir inside container
   string container_name = 73;      // Named container (persists across jobs)
-  bool container_readonly = 74;    // Read-only rootfs
+  bool container_readonly = 74;    // Read-only rootfs; not supported, so SubmitJob rejects it
   bool container_mount_home = 75;  // Bind-mount user home directory
   map<string, string> container_env = 76; // Extra env vars for container
   string container_entrypoint = 77; // Override entrypoint
@@ -1617,7 +1617,7 @@ message ContainerSpec {
   repeated string mounts = 2;       // Same forms as JobSpec.container_mounts
   string workdir = 3;               // Working directory inside the container
   string name = 4;                  // Named container (persists across jobs)
-  bool readonly = 5;                // Read-only rootfs
+  bool readonly = 5;                // Read-only rootfs; not supported, so spurctld rejects the step
   bool mount_home = 6;              // Bind-mount the user's home directory
   map<string, string> env = 7;      // Extra env vars inside the container
   string entrypoint = 8;            // Override the container entrypoint

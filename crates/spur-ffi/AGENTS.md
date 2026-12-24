@@ -15,8 +15,9 @@ address are in `docs/knowledge/common/slurm-compatibility.md`.
   because they are safe (hence `#[allow(clippy::not_unsafe_ptr_arg_deref)]`).
   They null-check pointers but cannot detect dangling, misaligned, or
   undersized ones. Not a security boundary.
-- `NO_VAL` (`u32::MAX`) means "field not set". `num_tasks = NO_VAL` must map to
-  proto 0 so the controller defaults to one task per node.
+- `job_request` is the only place a descriptor becomes a job spec, and `given` decides what
+  "not set" means for every numeric field in it. Read a new field through `given`, or a caller's
+  `NO_VAL` goes out as a request for four billion of something.
 
 ## Memory ownership
 
@@ -30,5 +31,12 @@ address are in `docs/knowledge/common/slurm-compatibility.md`.
 ## Conventions
 
 - Return 0 on success, -1 on error (Slurm convention).
-- All RPC-issuing calls block on one lazily initialized tokio runtime (`runtime()`,
-  `OnceLock`) shared across FFI calls.
+- All RPC-issuing calls run on one lazily initialized tokio runtime (`runtime()`, `OnceLock`)
+  shared across FFI calls. The C thread waits for them outside it (`within`), since a blocking mint
+  can stall the runtime's own timers.
+- Reach the controller through `call()`, which finds it, attaches the caller's credential and
+  enforces `CALL_DEADLINE`, never through `spur_client` directly. Add the new call to
+  `every_call_carries_the_callers_credential`.
+- Name the user in every request that acts for one, such as submit and cancel (`Caller`). The
+  controller takes a cancel with neither a credential nor a name for one of the cluster's daemons,
+  which may cancel any job. The user in a query such as `GetJobs` is a filter, so leave it empty.

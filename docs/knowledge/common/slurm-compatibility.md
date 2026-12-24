@@ -81,9 +81,22 @@ REST-specific invariants are in `crates/spurctld/AGENTS.md`.
   Spur-specific. Pitfalls and memory ownership are in `crates/spur-ffi/AGENTS.md`.
 - `slurm_init_job_desc_msg` does not zero the descriptor; it applies
   `SlurmJobDescMsg::default()` (`min_nodes`/`max_nodes` 1, `cpus_per_task` 1,
-  `num_tasks = NO_VAL` so the controller defaults to one task per node).
-- Controller address comes from `SLURM_CONTROLLER_ADDR` (not
-  `SPUR_CONTROLLER_ADDR`), default `http://localhost:6817`.
+  `num_tasks = NO_VAL` for one task per node).
+- `slurm_submit_batch_job` sends every descriptor field except `max_nodes`, since Spur has
+  no node ranges. In a numeric field, 0, `NO_VAL` and `INFINITE` (slurm.h's values) all mean
+  not set, and in `cpus_per_task`, 16 bits wide there, so do `NO_VAL16` and `INFINITE16`. So
+  `priority = 0` does not hold the job as it does in Slurm, and an `INFINITE` time limit
+  takes the partition's default, as `--time=UNLIMITED` does.
+- It builds the job through `JobRequest` (`../execution/job-execution.md`, "Launch kind"). A
+  request the shared rules refuse returns -1 without a call to the controller.
+- The controller address is `SLURM_CONTROLLER_ADDR`, else the CLI's (`SPUR_CONTROLLER_ADDR`,
+  then `[controller] hosts`), else `http://localhost:6817`. Only a controller that one of these
+  names gets the user's credential: on an assumed localhost, any local user may be listening. A
+  config that sets no `hosts` names none, although it loads as localhost.
+- Calls authenticate as the user running the process, through the same client as the CLI
+  (`spur_client::auth::connect`): a credential minted on the host under `plugin = "spur"`,
+  else the user's JWT. Requests also name that user, which is what a controller goes by when a
+  call has no credential.
 - To use it in place of libslurm, symlink `libslurm.so` to `libspur_compat.so`
   or relink the consumer; `LD_LIBRARY_PATH` alone does not make `-lslurm`
   resolve to the compat library.

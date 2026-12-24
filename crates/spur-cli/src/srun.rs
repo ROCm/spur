@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, Parser};
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
+use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -287,14 +288,11 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     }
 
     if args.container_readonly {
-        anyhow::bail!(
-            "--container-readonly is not yet implemented; the container root would be \
-             writable despite the flag. Omit it rather than rely on a read-only rootfs."
-        );
+        return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
 
     resolve_srun_env(&matches, &mut args)?;
-    crate::authclient::refuse_ungranted_socket_mounts(
+    crate::socket_mounts::refuse_ungranted_socket_mounts(
         &args.container_mounts,
         args.container_auth_socket,
     )?;
@@ -334,7 +332,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
                 eprintln!("{warning}");
             }
             let node = first_node(args.nodelist.as_deref().unwrap_or_default());
-            let channel = crate::authclient::connect(&args.controller)
+            let channel = spur_client::auth::connect(&args.controller)
                 .await
                 .context("cannot connect to controller")?;
             let mut ctrl = spur_proto::controller_client(channel);
@@ -818,19 +816,19 @@ fn build_srun_job_spec(
     let memory_mb = args
         .mem
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
     let memory_per_cpu_mb = args
         .mem_per_cpu
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
     let memory_per_gpu_mb = args
         .mem_per_gpu
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
 
@@ -856,7 +854,7 @@ fn build_srun_job_spec(
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),
         num_nodes: args.nodes,
-        num_tasks: crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+        num_tasks: effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
         tasks_per_node: args.ntasks_per_node.unwrap_or(0),
         cpus_per_task: args.cpus_per_task.unwrap_or(0),
         memory_per_node_mb: memory_mb,
@@ -980,17 +978,14 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
     )?;
 
     let memory_mb = if cli("mem") {
-        args.mem
-            .as_deref()
-            .map(crate::sbatch::parse_memory_mb)
-            .transpose()?
+        args.mem.as_deref().map(parse_memory_mb).transpose()?
     } else {
         None
     };
     let memory_per_cpu_mb = if cli("mem_per_cpu") {
         args.mem_per_cpu
             .as_deref()
-            .map(crate::sbatch::parse_memory_mb)
+            .map(parse_memory_mb)
             .transpose()?
     } else {
         None
@@ -998,7 +993,7 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
     let memory_per_gpu_mb = if cli("mem_per_gpu") {
         args.mem_per_gpu
             .as_deref()
-            .map(crate::sbatch::parse_memory_mb)
+            .map(parse_memory_mb)
             .transpose()?
     } else {
         None
@@ -1137,7 +1132,7 @@ fn refuse_typed_jobid_attach(args: &SrunArgs, matches: &ArgMatches) -> Result<()
 /// that carries them; an older controller would accept the request and
 /// silently ignore the carve-out.
 async fn require_step_resources_capability(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     resources: &StepResources,
 ) -> Result<()> {
     crate::resource_opts::require_controller_capability(
@@ -1158,7 +1153,7 @@ async fn require_step_resources_capability(
 }
 
 fn install_ctrl_c_cancel(
-    client: SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     submit_user: String,
 ) -> tokio::task::JoinHandle<()> {
@@ -1171,7 +1166,7 @@ struct RunningAllocation {
 }
 
 async fn wait_for_job_running(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
 ) -> Result<RunningAllocation> {
     let mut poll_interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
@@ -1424,7 +1419,7 @@ fn busy_step_delay(wait: &mut BusyStepWait) -> std::time::Duration {
 /// Closes a step srun gives up on before it ran. A step the controller already
 /// ended is a no-op there, so failures are not worth reporting.
 async fn abandon_step(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     step_id: u32,
     user: &str,
@@ -1441,7 +1436,7 @@ async fn abandon_step(
 }
 
 async fn dispatch_step(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     params: &StepDispatchParams<'_>,
 ) -> Result<StepDispatchResult> {
@@ -1449,7 +1444,7 @@ async fn dispatch_step(
     let work_dir = params.work_dir;
     let io = params.io;
     let step_mpi = params.mpi;
-    let ntasks = crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes);
+    let ntasks = effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes);
     let created = client
         .create_job_step(CreateJobStepRequest {
             job_id,
@@ -1612,7 +1607,7 @@ fn is_transient_error(status: &tonic::Status) -> bool {
 }
 
 async fn run_step_with_retry(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     req: RunStepRequest,
     controller_addr: &str,
 ) -> Result<spur_proto::proto::RunStepResponse, tonic::Status> {
@@ -1620,7 +1615,7 @@ async fn run_step_with_retry(
     for attempt in 0..RUN_STEP_RETRY_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(run_step_retry_backoff()).await;
-            match crate::authclient::connect(controller_addr).await {
+            match spur_client::auth::connect(controller_addr).await {
                 Ok(channel) => {
                     *client = spur_proto::controller_client(channel);
                 }
@@ -1661,7 +1656,7 @@ async fn run_step_with_retry(
 const TERMINAL_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn release_srun_allocation(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     user: &str,
     exit_code: i32,
@@ -1694,7 +1689,7 @@ async fn release_srun_allocation(
 /// Job-level counterpart to `run_interactive_pty`'s step completion: `Ok`
 /// releases via `CompleteJob` like a non-pty step; `Err` still cancels.
 async fn conclude_pty_session(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     owner: &str,
     result: &Result<i32>,
@@ -1745,7 +1740,7 @@ async fn terminating_signal() -> Result<i32> {
 }
 
 async fn dispatch_step_cancellable(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     params: &StepDispatchParams<'_>,
     cancel_job_on_interrupt: bool,
@@ -1782,7 +1777,7 @@ async fn run_standalone_srun(
     resolve_job_option_conflicts(matches, args)?;
     let args: &SrunArgs = args;
     let io = resolve_io_paths(args);
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = SlurmControllerClient::new(channel);
@@ -1958,7 +1953,7 @@ fn first_node(nodelist: &str) -> String {
 }
 
 async fn try_stream_output(
-    controller: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    controller: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     nodelist: &str,
     job_id: u32,
     user: &str,
@@ -2124,7 +2119,7 @@ async fn tail_step_stream(
 /// buffered output. Runs concurrently with the blocking RunStep and ends when
 /// the step leaves the agent's active_steps.
 async fn stream_step_output_live(
-    controller: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    controller: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     node: &str,
     job_id: u32,
     step_id: u32,
@@ -2151,7 +2146,7 @@ async fn stream_step_output_live(
 /// skipped: a multi-node step (its output is aggregated in the response) or an
 /// allocation whose nodelist cannot be read.
 async fn single_step_node(
-    controller: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    controller: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
 ) -> Option<String> {
     let job = controller
@@ -2166,7 +2161,7 @@ async fn single_step_node(
 }
 
 async fn poll_for_completion(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     work_dir: &str,
     stdout_path: &str,
@@ -2329,7 +2324,7 @@ fn interactive_exit_code(outcome: &Result<i32>) -> i32 {
 /// Report a PTY step's exit code. `RunStep` records its own steps controller-side;
 /// an interactive session streams client-to-agent, so nothing else closes this one.
 async fn complete_interactive_step(
-    ctrl: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    ctrl: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     step_id: u32,
     exit_code: i32,
@@ -2392,7 +2387,7 @@ pub(crate) enum PtySession {
 }
 
 pub(crate) async fn run_interactive_pty(
-    ctrl: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    ctrl: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     command: Vec<String>,
     node: String,
@@ -2712,7 +2707,7 @@ async fn run_as_step(
         eprintln!("{warning}");
     }
 
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -2786,11 +2781,11 @@ async fn run_as_step(
 }
 
 fn load_hooks_config() -> HooksConfig {
-    crate::spur_config::load_spur_config().hooks
+    spur_client::spur_config::load_spur_config().hooks
 }
 
 fn load_mpi_config() -> spur_core::config::MpiConfig {
-    crate::spur_config::load_spur_config().mpi
+    spur_client::spur_config::load_spur_config().mpi
 }
 
 fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::HookContext {
@@ -4577,7 +4572,7 @@ mod tests {
         assert_eq!(args.nodes, 1);
         assert_eq!(args.ntasks, Some(4));
         assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
             4
         );
     }
@@ -4591,10 +4586,7 @@ mod tests {
         env.set("SLURM_NNODES", "3");
         let args = resolve_from(&["srun", "hostname"]);
         assert_eq!(args.ntasks, None);
-        assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
-            3
-        );
+        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 3);
     }
 
     #[test]
@@ -4619,20 +4611,20 @@ mod tests {
         assert_eq!(args.ntasks, None);
         assert_eq!(args.ntasks_per_node, Some(1));
         assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
             4
         );
 
         let multi = resolve_from(&["srun", "-N", "2", "--ntasks-per-node=8", "hostname"]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(multi.ntasks, multi.ntasks_per_node, multi.nodes),
+            effective_ntasks(multi.ntasks, multi.ntasks_per_node, multi.nodes),
             16
         );
 
         // Zero per-node is treated as unset, so the count falls back to nodes.
         let zero = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=0", "hostname"]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(zero.ntasks, zero.ntasks_per_node, zero.nodes),
+            effective_ntasks(zero.ntasks, zero.ntasks_per_node, zero.nodes),
             4
         );
     }
@@ -4651,7 +4643,7 @@ mod tests {
             "hostname",
         ]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(cli.ntasks, cli.ntasks_per_node, cli.nodes),
+            effective_ntasks(cli.ntasks, cli.ntasks_per_node, cli.nodes),
             3
         );
 
@@ -4660,11 +4652,7 @@ mod tests {
         env.set("SLURM_NTASKS", "5");
         let inherited = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=8", "hostname"]);
         assert_eq!(
-            crate::sbatch::effective_ntasks(
-                inherited.ntasks,
-                inherited.ntasks_per_node,
-                inherited.nodes
-            ),
+            effective_ntasks(inherited.ntasks, inherited.ntasks_per_node, inherited.nodes),
             5
         );
     }
@@ -4701,7 +4689,7 @@ mod tests {
     }
 
     async fn dispatch_with(
-        client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+        client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
         cli: &[&str],
     ) -> Result<StepDispatchResult> {
         let matches = SrunArgs::command()

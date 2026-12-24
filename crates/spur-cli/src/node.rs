@@ -109,7 +109,7 @@ fn parse_label_args(label_args: &[String]) -> Result<(HashMap<String, String>, V
 async fn cmd_label(controller: &str, node_pattern: String, label_args: Vec<String>) -> Result<()> {
     let (set_labels, remove_labels) = parse_label_args(&label_args)?;
     let nodes = expand_node_pattern(&node_pattern)?;
-    let mut client = spur_proto::controller_client(crate::authclient::connect(controller).await?);
+    let mut client = spur_proto::controller_client(spur_client::auth::connect(controller).await?);
     let nodes = if let Some(nodes) = nodes {
         nodes
     } else {
@@ -156,7 +156,7 @@ async fn cmd_label(controller: &str, node_pattern: String, label_args: Vec<Strin
 
 async fn cmd_drain(controller: &str, node_pattern: String, reason: Option<String>) -> Result<()> {
     let nodes = expand_node_pattern(&node_pattern)?;
-    let mut client = spur_proto::controller_client(crate::authclient::connect(controller).await?);
+    let mut client = spur_proto::controller_client(spur_client::auth::connect(controller).await?);
     let nodes = if let Some(nodes) = nodes {
         nodes
     } else {
@@ -215,7 +215,7 @@ pub(crate) async fn remove_nodes(
     if nodes.as_ref().is_some_and(Vec::is_empty) {
         bail!("invalid node name pattern: no nodes specified");
     }
-    let mut client = spur_proto::controller_client(crate::authclient::connect(controller).await?);
+    let mut client = spur_proto::controller_client(spur_client::auth::connect(controller).await?);
     let mut nodes = if let Some(nodes) = nodes {
         nodes
     } else {

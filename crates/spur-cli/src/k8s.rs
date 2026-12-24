@@ -246,7 +246,7 @@ async fn cmd_up(
     selector: Vec<(String, String)>,
 ) -> Result<()> {
     let selector = selector_map(selector)?;
-    let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
+    let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let resp = client
         .cluster_up(ClusterUpRequest {
             control_plane_node,
@@ -277,7 +277,7 @@ async fn cmd_add_nodes(
     selector: Vec<(String, String)>,
 ) -> Result<()> {
     let selector = selector_map(selector)?;
-    let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
+    let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let resp = client
         .cluster_add_nodes(ClusterAddNodesRequest {
             nodes: nodes.unwrap_or_default(),
@@ -304,7 +304,7 @@ async fn cmd_remove_nodes(
     drain_timeout: Option<u32>,
     force: bool,
 ) -> Result<()> {
-    let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
+    let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let resp = client
         .cluster_remove_nodes(ClusterRemoveNodesRequest {
             nodes,
@@ -326,7 +326,7 @@ async fn cmd_remove_nodes(
 }
 
 async fn cmd_down(controller: &str, reset: bool) -> Result<()> {
-    let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
+    let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let resp = client
         .cluster_down(ClusterDownRequest {
             reset,
@@ -428,7 +428,7 @@ fn kubeconfig_request(
 
 async fn cmd_status(controller: &str, target: Option<&ClusterTarget>) -> Result<()> {
     let request = status_request(target);
-    let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
+    let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
     crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
     let resp = bounded(
@@ -474,7 +474,7 @@ async fn cmd_kubeconfig(
     admin: bool,
 ) -> Result<()> {
     let request = kubeconfig_request(target, user, admin);
-    let mut client = SlurmControllerClient::new(crate::authclient::connect(controller).await?);
+    let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
     crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
     let resp = bounded(
