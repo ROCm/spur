@@ -1757,8 +1757,8 @@ mod tests {
         assert!(parse_submit_changes(r#"{"time_limit_minutes": -1}"#).is_err());
         assert!(parse_submit_changes(r#"{"time_limit_minutes": 9223372036854775807}"#).is_err());
         // One minute more than a job may have, although a `Duration` holds it.
-        assert!(parse_submit_changes(r#"{"time_limit_minutes": 4294967296}"#).is_err());
-        for accepted in [60, 4_294_967_295] {
+        assert!(parse_submit_changes(r#"{"time_limit_minutes": 35791395}"#).is_err());
+        for accepted in [60, 35_791_394] {
             let json = format!(r#"{{"time_limit_minutes": {accepted}}}"#);
             let c = parse_submit_changes(&json).unwrap();
             assert_eq!(c.time_limit_minutes, Some(accepted));

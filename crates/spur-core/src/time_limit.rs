@@ -6,9 +6,9 @@
 use chrono::Duration;
 use serde::{Deserialize, Deserializer};
 
-/// The longest time limit a job may have: the most minutes a partition's `max_time` can hold.
+/// The longest time limit a job may have, about 68 years: a 32-bit number of seconds, as in Slurm.
 /// The scheduler adds limits to dates, and `chrono` panics when a sum is out of range.
-pub const MAX_TIME_LIMIT: Duration = Duration::minutes(u32::MAX as i64);
+pub const MAX_TIME_LIMIT: Duration = Duration::seconds(i32::MAX as i64);
 
 /// Why a requested time limit is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
