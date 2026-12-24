@@ -260,36 +260,35 @@ pub fn parse_k8s_memory_to_mb(s: &str) -> Option<u64> {
 /// Parse a duration string like "4h", "30m", "1h30m" into chrono::Duration.
 fn parse_duration_string(s: &str) -> Option<chrono::Duration> {
     let s = s.trim();
+    // Saturating, so that a limit too large to hold is still refused as too long.
     let mut total_secs: i64 = 0;
     let mut num_buf = String::new();
+    let count = |digits: &str| (!digits.is_empty()).then(|| digits.parse().unwrap_or(i64::MAX));
 
     for ch in s.chars() {
         if ch.is_ascii_digit() {
             num_buf.push(ch);
         } else {
-            let val: i64 = num_buf.parse().ok()?;
+            let val: i64 = count(&num_buf)?;
             num_buf.clear();
-            match ch {
-                'h' | 'H' => total_secs += val * 3600,
-                'm' | 'M' => total_secs += val * 60,
-                's' | 'S' => total_secs += val,
-                'd' | 'D' => total_secs += val * 86400,
+            let unit_secs = match ch {
+                'h' | 'H' => 3600,
+                'm' | 'M' => 60,
+                's' | 'S' => 1,
+                'd' | 'D' => 86400,
                 _ => return None,
-            }
+            };
+            total_secs = total_secs.saturating_add(val.saturating_mul(unit_secs));
         }
     }
 
     // Trailing number with no unit = minutes (Slurm convention)
-    if !num_buf.is_empty() {
-        let val: i64 = num_buf.parse().ok()?;
-        total_secs += val * 60;
+    if let Some(val) = count(&num_buf) {
+        total_secs = total_secs.saturating_add(val.saturating_mul(60));
     }
 
-    if total_secs > 0 {
-        Some(chrono::Duration::seconds(total_secs))
-    } else {
-        None
-    }
+    (total_secs > 0)
+        .then(|| chrono::Duration::try_seconds(total_secs).unwrap_or(chrono::Duration::MAX))
 }
 
 #[cfg(test)]
@@ -412,6 +411,27 @@ mod tests {
     fn test_parse_duration_zero() {
         assert_eq!(parse_duration_string("0"), None);
         assert_eq!(parse_duration_string("0h"), None);
+    }
+
+    /// Not `None`, which would run the job without a limit. The controller refuses a limit that is
+    /// too long, and the reason becomes the SpurJob's status.
+    #[test]
+    fn a_huge_time_limit_is_sent_as_too_long() {
+        use spur_core::time_limit::{check_time_limit, TimeLimitError};
+
+        for limit in [
+            "99999999999999999",
+            "9999999999999999h",
+            "9223372036854775807s1s",
+            "99999999999999999999d",
+        ] {
+            let parsed = parse_duration_string(limit).expect(limit);
+            assert_eq!(
+                check_time_limit(parsed),
+                Err(TimeLimitError::TooLong),
+                "{limit}"
+            );
+        }
     }
 
     #[test]
