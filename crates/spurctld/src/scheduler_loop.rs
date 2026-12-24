@@ -2991,7 +2991,7 @@ pub(crate) fn preempt_overlaps_pending_nodes(
 ///
 /// Tries each peer in order; stops forwarding a job as soon as one peer accepts it.
 /// Failed peer connections are logged as warnings and skipped.
-async fn forward_to_federation(cluster: &ClusterManager, jobs: &[spur_core::job::Job]) {
+pub(crate) async fn forward_to_federation(cluster: &ClusterManager, jobs: &[spur_core::job::Job]) {
     let config = cluster.config();
     let peers = &config.federation.clusters;
     for job in jobs {
@@ -3004,7 +3004,7 @@ async fn forward_to_federation(cluster: &ClusterManager, jobs: &[spur_core::job:
                 }) {
                 Ok(mut client) => {
                     let req = SubmitJobRequest {
-                        spec: Some(job.spec.to_wire()),
+                        spec: Some(job.spec.to_peer_wire()),
                     };
                     match client.submit_job(req).await {
                         Ok(resp) => {

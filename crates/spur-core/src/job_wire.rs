@@ -12,7 +12,7 @@ use crate::job::JobSpec;
 use crate::k8s_job::{K8sDistro, K8sJobSpec};
 use crate::script_placement::ScriptPlacement;
 
-/// Marks a license in `JobSpec::gres`; the wire has a field of its own for licenses.
+/// Marks a license in `JobSpec::gres`. A client may name licenses in a field of their own instead.
 const LICENSE_GRES_PREFIX: &str = "license:";
 
 /// Client-asserted, replicated in every Raft entry, and printed to a terminal,
@@ -147,11 +147,6 @@ impl JobSpec {
 
     /// Encode the spec for a submit, by a client or to a federation peer.
     pub fn to_wire(&self) -> proto::JobSpec {
-        let (licenses, gres): (Vec<&String>, Vec<&String>) = self
-            .gres
-            .iter()
-            .partition(|entry| entry.starts_with(LICENSE_GRES_PREFIX));
-
         proto::JobSpec {
             name: self.name.clone(),
             partition: self.partition.clone().unwrap_or_default(),
@@ -171,14 +166,12 @@ impl JobSpec {
             memory_per_cpu_mb: self.memory_per_cpu_mb.unwrap_or_default(),
             memory_per_gpu_mb: self.memory_per_gpu_mb.unwrap_or_default(),
             cpus_per_gpu: self.cpus_per_gpu,
-            gres: gres.into_iter().cloned().collect(),
+            // Licenses included: moving them to their own field would change the order.
+            gres: self.gres.clone(),
             gpus: self.gpus.as_ref().map(Into::into),
             gpus_per_node: self.gpus_per_node.as_ref().map(Into::into),
             gpus_per_task: self.gpus_per_task.as_ref().map(Into::into),
-            licenses: licenses
-                .into_iter()
-                .map(|entry| entry[LICENSE_GRES_PREFIX.len()..].to_owned())
-                .collect(),
+            licenses: Vec::new(),
             script: self.script.clone().unwrap_or_default(),
             argv: self.argv.clone(),
             script_args: self.script_args.clone(),
@@ -239,6 +232,17 @@ impl JobSpec {
             script_placement: ScriptPlacement::to_wire(self.script_placement),
             k8s: self.k8s.as_ref().map(k8s_to_wire),
         }
+    }
+
+    /// Encode the copy another cluster's controller receives. It applies its own rules to it, as to
+    /// any submission, so a count this controller settled must not look like the user's.
+    pub fn to_peer_wire(&self) -> proto::JobSpec {
+        let mut wire = self.to_wire();
+        // A job gets CPUs per GPU only when it gave no `-c`: the two exclude each other.
+        if self.cpus_per_gpu.is_some() {
+            wire.cpus_per_task = 0;
+        }
+        wire
     }
 
     /// Encode the copy one node's agent launches.
@@ -553,8 +557,8 @@ mod tests {
             memory_per_cpu_mb: 512,
             memory_per_gpu_mb: 2048,
             cpus_per_gpu: Some(6),
-            gres: vec!["nic:1".into()],
-            licenses: vec!["matlab:1".into()],
+            gres: vec!["nic:1".into(), "license:matlab:1".into()],
+            licenses: Vec::new(),
             gpus: gpus(4, "mi300x"),
             gpus_per_node: gpus(2, ""),
             gpus_per_task: gpus(1, ""),
@@ -705,15 +709,36 @@ mod tests {
     }
 
     #[test]
-    fn licenses_travel_in_their_own_field() {
-        let spec = JobSpec {
-            gres: vec!["license:matlab:1".into(), "gpu:2".into()],
+    fn a_clients_licenses_join_its_gres_entries() {
+        let core = decoded(proto::JobSpec {
+            gres: vec!["gpu:2".into()],
+            licenses: vec!["matlab:1".into()],
+            ..Default::default()
+        });
+        assert_eq!(core.gres, ["gpu:2", "license:matlab:1"]);
+    }
+
+    #[test]
+    fn a_peer_gets_a_cpu_count_only_if_the_user_gave_one() {
+        let job = |cpus_per_task, cpus_per_gpu| JobSpec {
+            cpus_per_task,
+            cpus_per_gpu,
             ..Default::default()
         };
-        let wire = spec.to_wire();
-        assert_eq!(wire.gres, ["gpu:2"]);
-        assert_eq!(wire.licenses, ["matlab:1"]);
-        assert_eq!(decoded(wire).gres, ["gpu:2", "license:matlab:1"]);
+        assert_eq!(job(1, Some(8)).to_peer_wire().cpus_per_task, 0);
+        assert_eq!(job(4, None).to_peer_wire().cpus_per_task, 4);
+    }
+
+    /// REST encodes a request before the controller decodes it, and a `job_submit` hook sees the
+    /// order the user wrote.
+    #[test]
+    fn gres_entries_keep_their_order_on_the_wire() {
+        let gres = ["license:matlab:1", "gpu:2", "license:fluent:3", "nic:1"].map(String::from);
+        let spec = JobSpec {
+            gres: gres.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(decoded(spec.to_wire()).gres, gres);
     }
 
     #[test]
@@ -914,7 +939,7 @@ mod tests {
         };
         let wire = agent_copy(&spec, 2);
         assert_eq!(wire.nodelist, "n7,n8");
-        assert_eq!(wire.gres, ["nic:1", "gpu:mi300x:2"]);
+        assert_eq!(wire.gres, ["nic:1", "license:matlab:1", "gpu:mi300x:2"]);
         assert_eq!(
             (wire.gpus, wire.gpus_per_node, wire.gpus_per_task),
             (None, None, None)

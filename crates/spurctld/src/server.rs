@@ -8947,6 +8947,56 @@ mod tests {
     }
 
     /// The runtime does not enforce it, so a client that skips the CLI's check must be told too.
+    /// The stored spec keeps the default CPUs per GPU beside the count that `-c` defaults to, and a
+    /// peer refuses a request for both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_federation_peer_accepts_a_job_sized_per_gpu() {
+        let peer_dir = tempfile::TempDir::new().unwrap();
+        let peer = test_service(&peer_dir).await;
+        let peer_cluster = peer.cluster.clone();
+        let incoming =
+            tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = format!("http://{}", incoming.local_addr().unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(spur_proto::controller_server(peer))
+                .serve_with_incoming(incoming),
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = step_test_config();
+        config.scheduler.def_cpu_per_gpu = Some(8);
+        config.federation.clusters = vec![spur_core::config::ClusterPeer {
+            name: "peer".into(),
+            address,
+        }];
+        let origin = test_service_with(&dir, config).await;
+        let spec = spur_proto::proto::JobSpec {
+            name: "sized-per-gpu".into(),
+            user: "testuser".into(),
+            script: "#!/bin/sh\ntrue\n".into(),
+            gpus_per_node: Some(spur_proto::proto::GpuRequest {
+                count: 2,
+                gpu_type: String::new(),
+            }),
+            ..Default::default()
+        };
+        let job_id = origin
+            .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
+            .await
+            .unwrap()
+            .into_inner()
+            .job_id;
+        let job = origin.cluster.get_job(job_id).unwrap();
+        assert_eq!(job.spec.cpus_per_gpu, Some(8));
+
+        crate::scheduler_loop::forward_to_federation(&origin.cluster, &[job]).await;
+
+        let forwarded = peer_cluster.get_job(1).expect("the peer has the job");
+        assert_eq!(forwarded.spec.name, "sized-per-gpu");
+        assert_eq!(forwarded.spec.cpus_per_gpu, Some(8));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_refuses_a_negative_time_limit() {
         let dir = tempfile::TempDir::new().unwrap();
