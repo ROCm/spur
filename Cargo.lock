@@ -3435,6 +3435,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tracing",
  "tracing-subscriber",
  "whoami",
  "zstd",

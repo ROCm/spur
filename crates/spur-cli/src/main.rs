@@ -76,8 +76,7 @@ fn load_controller_addr_from_config() {
 /// dropped, so failures the CLI recovers from would be invisible. Warnings and
 /// above are shown by default; `RUST_LOG` opts into more.
 fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let filter = log_filter(std::env::var("RUST_LOG").ok());
 
     // Timestamps and targets are noise next to the CLI's own stderr messages.
     let _ = tracing_subscriber::fmt()
@@ -86,6 +85,15 @@ fn init_logging() {
         .without_time()
         .with_target(false)
         .try_init();
+}
+
+/// What `RUST_LOG` asks for, else warnings. Naming other crates in it does not silence the client,
+/// whose warning is the only sign that a command runs without the user's credential.
+fn log_filter(rust_log: Option<String>) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    rust_log
+        .and_then(|directives| EnvFilter::try_new(format!("spur_client=warn,{directives}")).ok())
+        .unwrap_or_else(|| EnvFilter::new("warn"))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -383,6 +391,37 @@ mod tests {
     // one. A malformed definition (a short option claimed twice, say) is caught only
     // when its parser is constructed, so each one is listed here by hand and a new
     // command must be added alongside it.
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The client warns when it ignores the user's token, and the command then runs as nobody.
+    #[test]
+    fn rust_log_cannot_hide_a_warning_about_the_credential() {
+        for rust_log in [None, Some(""), Some("some_crate=debug"), Some("off")] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(super::log_filter(rust_log.map(Into::into)))
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!(target: "spur_client::auth", "ignoring the token");
+            });
+            let written = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(written.contains("ignoring the token"), "{rust_log:?}");
+        }
+    }
+
     #[test]
     fn every_command_parser_is_well_formed() {
         crate::exec::ExecArgs::command().debug_assert();

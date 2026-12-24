@@ -24,6 +24,8 @@ Client-side connections to the daemons:
 ## Security
 
 - A JWT token file (`~/.spur/token`) with any group/other permission bit is skipped with a warning, and the client continues without a credential.
+- A token that no header can hold fails every call instead of being dropped, which would send the call as nobody's.
+- `plugin = "none"` sends no token: such a controller refuses one when it has no key to check it with.
 
 ## Testing
 
