@@ -214,6 +214,14 @@ spurd-local constraints.
   drops every key `spur_devices::inject::is_nic_env_key` matches; otherwise a withheld kind
   keeps the job's `NCCL_IB_HCA`/`PCIDEVICE_*`/`SPUR_JOB_NICS` and points RCCL at NICs it
   cannot open. A new key in `apply_nic_env` must match `is_nic_env_key` (a test pins this).
+- `--container-env` is layered over the launch env when the container starts, after Spur's
+  device env. Every place that builds a `container_env` runs `maybe_deny_gpu_env` and
+  `keep_allocated_nic_env` on it (the batch launch, `stage_fresh_container_step`, and the
+  `run_command` step path); a new container launch path must do both, or a user can re-enable
+  GPUs or replace the NIC env of the allocation. `keep_allocated_nic_env` takes `narrows_nics`
+  (`StepLimits.nics.is_some()`, carried on `FreshContainerContext`): a narrowed step drops every
+  `is_nic_env_key` key, the same rule as `step_inherited_env`; other launches drop only the keys
+  their plan sets.
 - Exception to "refused rather than silently sharing": with `constrain_rdma_devices = false`
   (or a job started before its gated RDMA list was recorded) a NIC step is still held apart and
   its env narrowed, but its device filter leaves every `uverbs` node open, as for the job.

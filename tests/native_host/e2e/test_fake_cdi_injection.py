@@ -10,23 +10,12 @@ runtime environment for both kinds, and that the cgroup device filter lets a
 job and its steps open only the devices allocated to it.
 """
 
-import json
 import re
 import shlex
 
-import pytest
-
 from cluster import parse_job_id, wait_job, wait_job_state
+from fake_cdi import ALL_NODES, GPUS, NICS, start_with_fake_devices
 
-GPUS = [  # (stand-in node, PCI address)
-    ("/dev/vfio/vfio", "0000:11:00.0"),
-    ("/dev/rfkill", "0000:12:00.0"),
-]
-NICS = [  # (stand-in node, RDMA device, PCI address)
-    ("/dev/net/tun", "ionic_0", "0000:05:00.0"),
-    ("/dev/vsock", "ionic_1", "0000:85:00.0"),
-]
-ALL_NODES = [path for path, _ in GPUS] + [path for path, _, _ in NICS]
 ENV_VARS = [
     "ROCR_VISIBLE_DEVICES",
     "SPUR_JOB_GPUS",
@@ -34,48 +23,6 @@ ENV_VARS = [
     "NCCL_IB_HCA",
     "PCIDEVICE_AMD_COM_NIC",
 ]
-
-
-def _device(name: str, path: str, annotations: dict) -> dict:
-    return {
-        "name": name,
-        "annotations": annotations,
-        "containerEdits": {"deviceNodes": [{"path": path}]},
-    }
-
-
-def _gpu_spec() -> dict:
-    return {
-        "cdiVersion": "0.6.0",
-        "kind": "amd.com/gpu",
-        "devices": [
-            _device(
-                str(i),
-                path,
-                {"spur.amd.com/gpu-type": "mi300x", "spur.amd.com/pci-bdf": bdf},
-            )
-            for i, (path, bdf) in enumerate(GPUS)
-        ],
-    }
-
-
-def _nic_spec() -> dict:
-    return {
-        "cdiVersion": "0.6.0",
-        "kind": "amd.com/nic",
-        "devices": [
-            _device(
-                str(i),
-                path,
-                {
-                    "spur.amd.com/device-type": "pollara400",
-                    "spur.amd.com/rdma-device": rdma,
-                    "spur.amd.com/pci-bdf": bdf,
-                },
-            )
-            for i, (path, rdma, bdf) in enumerate(NICS)
-        ],
-    }
 
 
 _REPORT = """\
@@ -101,23 +48,6 @@ def _probe_script(with_step: bool) -> str:
     if with_step:
         body += "srun -N 1 -n 1 bash -c " + shlex.quote(_REPORT + "report step:") + "\n"
     return body + "echo PROBE_DONE\n"
-
-
-def _start(cluster) -> None:
-    node = cluster.nodes[0]
-    for path in ALL_NODES:
-        if "OPEN" not in node.exec_allow_fail(f": < {path} 2>/dev/null && echo OPEN"):
-            pytest.skip(f"{path} is not openable by the test user on node 0")
-    cdi_dir = f"{cluster.remote_dir}/cdi"
-    for i, spec in enumerate([_gpu_spec(), _nic_spec()]):
-        cluster.write_file(f"cdi/fake-{i}.json", json.dumps(spec), all_nodes=True,
-                           executable=False)
-    cluster.root_agent_preflight()
-    cluster.start(
-        {"devices": {"auto_detect": True, "cdi_spec_dirs": [cdi_dir]}},
-        agent_as_root=True,
-    )
-    assert cluster.spurd_agent_user(0) == "root", "the device filter needs a rootful agent"
 
 
 def _submit(cluster, name: str, script: str, gres: str | None) -> int:
@@ -156,7 +86,7 @@ def _assert_holds(seen: dict, prefix: str, gpu: int, nic: int) -> None:
 class TestFakeCdiInjection:
     def test_gpus_and_nics_from_static_cdi_specs(self, unstarted_cluster):
         cluster = unstarted_cluster
-        _start(cluster)
+        start_with_fake_devices(cluster)
 
         show = cluster.scontrol_show_node(cluster.node_names[0])
         assert "Gres=gpu:mi300x:2,nic:pollara400:2" in show, show
