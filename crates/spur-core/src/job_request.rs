@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The one way a new job spec is built: what a submitter asked for, the defaults every submitter
-//! shares, and the stateless validator.
+//! Builds a new job spec from what a submitter asked for, with the defaults every submitter shares
+//! and the stateless validator.
 
 use crate::job::JobSpec;
 use crate::job_validate::{validate, SpecError};
@@ -10,8 +10,8 @@ use crate::job_validate::{validate, SpecError};
 /// The `sleep infinity` holder a salloc allocation runs on its nodes.
 pub const SALLOC_HOLD_SCRIPT: &str = "#!/bin/bash\nsleep infinity\n";
 
-/// What a submission runs. The only writer of a new spec's launch flags, so a spec built from it
-/// always classifies as the kind its work says.
+/// What a submission runs. It sets every launch flag of the spec, so the spec always classifies as
+/// the kind its work says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Work {
     /// A script the nodes run. An empty one is no script, and the job is refused.
