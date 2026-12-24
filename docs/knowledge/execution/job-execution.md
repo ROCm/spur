@@ -28,7 +28,8 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
   (`spur-core/src/job_request.rs`), which sets the launch flags from the job's `Work` and
   applies the shared defaults. sbatch, salloc and srun set the flags on the wire spec they
   build themselves. A test in each `JobRequest` submitter builds `reference_request` from its
-  own input format, so a field that one of them maps differently fails there.
+  own input format, which catches a field of that request mapped differently. The request has no
+  identity, GPUs or priority, so those need tests of their own.
 - An agent decides a launch's placeholder step from the dispatched flags, not the kind
   (`crates/spurd/AGENTS.md`).
 

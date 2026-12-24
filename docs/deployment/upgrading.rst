@@ -23,6 +23,11 @@ turned that default off. Reapply the CRD with the operator
 (``kubectl apply -f examples/k8s/spurjob-crd.yaml``); until then the API server
 keeps filling in ``1``. Objects already stored keep their value.
 
+The Pod requests the CPUs its job gets. A job for every GPU of a node can now ask
+for all of the node's CPUs, and the kubelet rejects a Pod that does not fit beside
+the others on the node. Leave room for those in ``def_cpu_per_gpu``, or set
+``cpusPerTask`` on such jobs.
+
 ``gpus.count`` now reaches the controller as a per-node GPU request
 (``gpus_per_node``) instead of a ``gpu`` entry in ``gres``, as it does for
 ``sbatch --gpus-per-node``. A ``job_submit`` hook that reads a SpurJob's GPUs
@@ -35,26 +40,46 @@ C FFI library
 -------------
 
 Calls through ``libspur_compat.so`` now carry the credential the CLI would use,
-so the library works under ``[auth] mode = "required"``. They used to be
-anonymous. Where there is a credential:
+so the library works under ``[auth] mode = "required"``. They also name the user
+running the program, which counts where no credential is needed. They used to be
+anonymous. What changes for programs:
 
-- Jobs submitted through the library belong to the user running the program.
-- ``slurm_kill_job`` cancels only what that user may cancel, and
-  ``slurm_load_jobs`` returns only what that user may see.
+- Jobs submitted through the library belong to that user and run as that user.
+  They used to be submitted as uid 0, which agents refuse by default.
+- ``slurm_kill_job`` cancels only what that user may cancel. Without a credential
+  it used to cancel any job.
+- With a credential, ``slurm_load_jobs`` returns only what that user may see.
 - A call that cannot authenticate returns ``-1``: the token is invalid or
   expired, or ``plugin = "spur"`` is set and ``spurauthd`` is not running on the
-  host.
+  host. So does submitting or cancelling under a uid that has no user name.
 
 A program that does not set ``SLURM_CONTROLLER_ADDR`` now reaches the controller
 the CLI would (``SPUR_CONTROLLER_ADDR``, then ``[controller] hosts`` in
-``spur.conf``) instead of always ``localhost``. The descriptor's ``priority`` is
-sent instead of dropped, and a call that has no answer after 60 seconds returns
-``-1``.
+``spur.conf``) instead of always ``localhost``. If none of these names one, it
+still tries ``localhost``, but without the credential.
+
+The descriptor's ``priority`` is sent instead of dropped. ``NO_VAL`` and
+``INFINITE`` mean "not set" in every numeric field, so a job whose ``time_limit``
+is ``INFINITE`` now gets the partition's default. It used to ask for about 8,000
+years, which in practice was no limit.
+
+A call that has no answer after 60 seconds returns ``-1``. A submission that
+times out may still have been accepted, so look for the job before submitting it
+again.
 
 ``slurm_init_job_desc_msg`` now marks an unset ``num_tasks`` with Slurm's own
 ``NO_VAL`` (``0xfffffffe``); it used to write ``0xffffffff``. A submission treats
 both as not set, so only a program that compares the field with its own copy of
 the old value has to change.
+
+Client commands and ``jwt_key_file``
+------------------------------------
+
+On a cluster that sets ``[auth] jwt_key_file``, commands run by ordinary users
+ignored ``spur.conf``: loading it opened the key, which only the controller's
+account can read. They now load it without the key, so the client settings in it
+apply to them, such as ``[controller] hosts`` and the ``srun`` hooks. An
+unreadable ``spur.conf`` is still ignored.
 
 Read-only containers over gRPC
 ------------------------------
