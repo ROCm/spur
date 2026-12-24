@@ -15,6 +15,7 @@ use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
 use spur_client::auth::{self, AuthChannel};
+use spur_client::spur_config::ControllerEndpoints;
 use spur_core::job_request::{JobRequest, Sizing, Work};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 
@@ -37,16 +38,26 @@ impl Controller {
     /// `SLURM_CONTROLLER_ADDR`, else the controller the CLI would use, else localhost.
     fn find(
         env: impl Fn(&str) -> Option<String>,
-        configured: impl FnOnce() -> Option<String>,
+        configured: impl FnOnce() -> Option<ControllerEndpoints>,
     ) -> Self {
         let set = |name| env(name).filter(|addr| !addr.trim().is_empty());
-        let named = set("SLURM_CONTROLLER_ADDR")
+        let named = |endpoints| Self {
+            endpoints,
+            named: true,
+        };
+        set("SLURM_CONTROLLER_ADDR")
             .or_else(|| set("SPUR_CONTROLLER_ADDR"))
-            .or_else(configured);
-        Self {
-            named: named.is_some(),
-            endpoints: named.unwrap_or_else(|| "http://localhost:6817".into()),
-        }
+            .map(named)
+            .or_else(|| {
+                configured().map(|config| Self {
+                    endpoints: config.list,
+                    named: config.named,
+                })
+            })
+            .unwrap_or_else(|| Self {
+                endpoints: "http://localhost:6817".into(),
+                named: false,
+            })
     }
 
     /// The user's credential goes only to a named controller: on an assumed localhost, any local
@@ -103,11 +114,13 @@ struct Caller {
 }
 
 impl Caller {
+    /// A uid without an account goes by its number, as in a container that runs as any uid. Asking
+    /// for the name may block, on LDAP for one, so do it within the call's deadline.
     fn current() -> Option<Self> {
         let uid = nix::unistd::getuid();
-        let user = nix::unistd::User::from_uid(uid).ok()??;
+        let account = nix::unistd::User::from_uid(uid).ok()?;
         Some(Self {
-            user: user.name,
+            user: account.map_or_else(|| uid.to_string(), |account| account.name),
             uid: uid.as_raw(),
             gid: nix::unistd::getgid().as_raw(),
         })
@@ -153,15 +166,14 @@ pub extern "C" fn slurm_submit_batch_job(
         return -1;
     }
 
-    let Some(caller) = Caller::current() else {
-        return -1;
-    };
-    let Ok(spec) = job_request(unsafe { &*desc }, caller).into_spec() else {
+    let Ok(mut spec) = job_request(unsafe { &*desc }).into_spec() else {
         return -1;
     };
     let result = call(move |mut client| async move {
         use spur_proto::proto::SubmitJobRequest;
 
+        let caller = Caller::current()?;
+        (spec.user, spec.uid, spec.gid) = (caller.user, caller.uid, caller.gid);
         let resp = client
             .submit_job(SubmitJobRequest {
                 spec: Some(spec.to_wire()),
@@ -359,9 +371,6 @@ pub extern "C" fn slurm_load_partitions(
 /// Kill (cancel) a job.
 #[no_mangle]
 pub extern "C" fn slurm_kill_job(job_id: c_uint, signal: u16, _flags: u16) -> c_int {
-    let Some(caller) = Caller::current() else {
-        return -1;
-    };
     let result = call(move |mut client| async move {
         use spur_proto::proto::CancelJobRequest;
 
@@ -369,7 +378,7 @@ pub extern "C" fn slurm_kill_job(job_id: c_uint, signal: u16, _flags: u16) -> c_
             .cancel_job(CancelJobRequest {
                 job_id,
                 signal: signal as i32,
-                user: caller.user,
+                user: Caller::current()?.user,
             })
             .await
             .ok()?;
@@ -462,8 +471,8 @@ fn c_str_to_string(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
-/// The job a descriptor asks for, as `caller`. `max_nodes` is left out: Spur has no node ranges.
-fn job_request(desc: &SlurmJobDescMsg, caller: Caller) -> JobRequest {
+/// The job a descriptor asks for. `max_nodes` is left out: Spur has no node ranges.
+fn job_request(desc: &SlurmJobDescMsg) -> JobRequest {
     let text = |ptr| Some(c_str_to_string(ptr)).filter(|text| !text.is_empty());
     let mut request = JobRequest::new(Work::Batch {
         script: c_str_to_string(desc.script),
@@ -476,9 +485,6 @@ fn job_request(desc: &SlurmJobDescMsg, caller: Caller) -> JobRequest {
         cpus_per_task: given(desc.cpus_per_task)
             .filter(|cpus| !matches!(*cpus, NO_VAL16 | INFINITE16)),
     };
-    request.spec.user = caller.user;
-    request.spec.uid = caller.uid;
-    request.spec.gid = caller.gid;
     request.spec.name = c_str_to_string(desc.name);
     request.spec.partition = text(desc.partition);
     request.spec.account = text(desc.account);
@@ -533,13 +539,7 @@ mod tests {
 
     /// The spec the controller reads from what a descriptor sends.
     fn submitted(desc: &SlurmJobDescMsg) -> JobSpec {
-        let caller = Caller {
-            user: "alice".into(),
-            uid: 1001,
-            gid: 1002,
-        };
-        let spec = job_request(desc, caller).into_spec().unwrap();
-        JobSpec::from_wire(spec.to_wire()).unwrap()
+        JobSpec::from_wire(job_request(desc).into_spec().unwrap().to_wire()).unwrap()
     }
 
     const TOKEN: &str = "ffi-test-token";
@@ -655,26 +655,35 @@ mod tests {
 
     #[test]
     fn localhost_is_assumed_only_when_no_controller_is_named() {
-        let find = |env: &[(&str, &str)], configured: Option<&str>| {
+        let find = |env: &[(&str, &str)], configured: Option<(&str, bool)>| {
             let found = Controller::find(
                 |name| {
                     let set = env.iter().find(|(key, _)| *key == name);
                     set.map(|(_, addr)| addr.to_string())
                 },
-                || configured.map(Into::into),
+                || {
+                    configured.map(|(list, named)| ControllerEndpoints {
+                        list: list.into(),
+                        named,
+                    })
+                },
             );
             (found.endpoints, found.named)
         };
         let named = |endpoints: &str| (endpoints.to_string(), true);
         let slurm = ("SLURM_CONTROLLER_ADDR", "http://slurm:6817");
         let spur = ("SPUR_CONTROLLER_ADDR", "http://spur:6817");
-        let configured = "http://ctl-1:6817,http://ctl-2:6817";
+        let hosts = "http://ctl-1:6817,http://ctl-2:6817";
+        let configured = (hosts, true);
 
         assert_eq!(find(&[slurm, spur], Some(configured)), named(slurm.1));
         assert_eq!(find(&[spur], Some(configured)), named(spur.1));
-        assert_eq!(find(&[], Some(configured)), named(configured));
+        assert_eq!(find(&[], Some(configured)), named(hosts));
         let blank = [("SLURM_CONTROLLER_ADDR", ""), ("SPUR_CONTROLLER_ADDR", " ")];
-        assert_eq!(find(&blank, Some(configured)), named(configured));
+        assert_eq!(find(&blank, Some(configured)), named(hosts));
+        // A config that sets no hosts, on a port of its own.
+        let unset = "http://localhost:7000";
+        assert_eq!(find(&[], Some((unset, false))), (unset.to_string(), false));
         assert_eq!(
             find(&[], None),
             ("http://localhost:6817".to_string(), false)
@@ -768,7 +777,8 @@ mod tests {
     fn a_request_names_the_user_running_the_program() {
         let controller = StubController::exclusive();
         let uid = nix::unistd::getuid();
-        let user = nix::unistd::User::from_uid(uid).unwrap().unwrap();
+        let account = nix::unistd::User::from_uid(uid).unwrap();
+        let user = account.map_or_else(|| uid.to_string(), |account| account.name);
 
         slurm_submit_batch_job(&batch_desc(), &mut 0);
         slurm_kill_job(7, 9, 0);
@@ -777,15 +787,11 @@ mod tests {
         let submitted = calls[0].request::<SubmitJobRequest>().spec.unwrap();
         assert_eq!(
             (submitted.user, submitted.uid, submitted.gid),
-            (
-                user.name.clone(),
-                uid.as_raw(),
-                nix::unistd::getgid().as_raw()
-            )
+            (user.clone(), uid.as_raw(), nix::unistd::getgid().as_raw())
         );
         let cancel = calls[1].request::<CancelJobRequest>();
         assert_eq!((cancel.job_id, cancel.signal), (7, 9));
-        assert_eq!(cancel.user, user.name);
+        assert_eq!(cancel.user, user);
     }
 
     #[test]
@@ -869,16 +875,14 @@ mod tests {
             time_limit: 90,
             ..Default::default()
         });
-        // The descriptor has no memory field, and the reference no caller.
-        let mut reference = JobRequest {
+        // The descriptor has no memory field.
+        let reference = JobRequest {
             memory: None,
             ..reference_request(Work::Batch {
                 script: script.to_str().unwrap().into(),
                 args: Vec::new(),
             })
         };
-        reference.spec.user = "alice".into();
-        (reference.spec.uid, reference.spec.gid) = (1001, 1002);
         assert_eq!(
             serde_json::to_value(spec).unwrap(),
             serde_json::to_value(reference.into_spec().unwrap()).unwrap()

@@ -8946,7 +8946,6 @@ mod tests {
         assert!(service.cluster.get_job(1).is_none());
     }
 
-    /// The runtime does not enforce it, so a client that skips the CLI's check must be told too.
     /// The stored spec keeps the default CPUs per GPU beside the count that `-c` defaults to, and a
     /// peer refuses a request for both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9022,6 +9021,7 @@ mod tests {
         assert!(service.cluster.get_job(1).is_none());
     }
 
+    /// The runtime does not enforce it, so a client that skips the CLI's check must be told too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_refuses_a_read_only_container() {
         let dir = tempfile::TempDir::new().unwrap();

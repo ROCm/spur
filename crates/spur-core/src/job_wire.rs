@@ -235,10 +235,10 @@ impl JobSpec {
     }
 
     /// Encode the copy another cluster's controller receives. It applies its own rules to it, as to
-    /// any submission, so a count this controller settled must not look like the user's.
+    /// any submission, and refuses `-c` beside CPUs per GPU.
     pub fn to_peer_wire(&self) -> proto::JobSpec {
         let mut wire = self.to_wire();
-        // A job gets CPUs per GPU only when it gave no `-c`: the two exclude each other.
+        // A stored job has both only because this controller filled in what `-c` defaults to.
         if self.cpus_per_gpu.is_some() {
             wire.cpus_per_task = 0;
         }

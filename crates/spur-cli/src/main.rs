@@ -66,7 +66,7 @@ fn load_controller_addr_from_config() {
         return; // User already set it explicitly
     }
     if let Some(endpoints) = spur_client::spur_config::controller_endpoints() {
-        std::env::set_var("SPUR_CONTROLLER_ADDR", endpoints);
+        std::env::set_var("SPUR_CONTROLLER_ADDR", endpoints.list);
     }
 }
 
@@ -387,10 +387,6 @@ fn write_usage<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
 mod tests {
     use clap::CommandFactory;
 
-    // Every command owns its own parser, so nothing builds them all until a user runs
-    // one. A malformed definition (a short option claimed twice, say) is caught only
-    // when its parser is constructed, so each one is listed here by hand and a new
-    // command must be added alongside it.
     #[derive(Clone, Default)]
     struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -422,6 +418,10 @@ mod tests {
         }
     }
 
+    // Every command owns its own parser, so nothing builds them all until a user runs
+    // one. A malformed definition (a short option claimed twice, say) is caught only
+    // when its parser is constructed, so each one is listed here by hand and a new
+    // command must be added alongside it.
     #[test]
     fn every_command_parser_is_well_formed() {
         crate::exec::ExecArgs::command().debug_assert();

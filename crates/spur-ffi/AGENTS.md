@@ -37,5 +37,6 @@ address are in `docs/knowledge/common/slurm-compatibility.md`.
 - Reach the controller through `call()`, which finds it, attaches the caller's credential and
   enforces `CALL_DEADLINE`, never through `spur_client` directly. Add the new call to
   `every_call_carries_the_callers_credential`.
-- Name the user in every request that has a field for it (`Caller`). The controller takes a cancel
-  with neither a credential nor a name for one of the cluster's daemons, which may cancel any job.
+- Name the user in every request that acts for one, such as submit and cancel (`Caller`). The
+  controller takes a cancel with neither a credential nor a name for one of the cluster's daemons,
+  which may cancel any job. The user in a query such as `GetJobs` is a filter, so leave it empty.
