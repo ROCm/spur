@@ -38,6 +38,8 @@ enum CredAttach {
     None,
     Static(MetadataValue<tonic::metadata::Ascii>),
     Native(NativeMintParams),
+    /// A token that no header can hold. Dropping it would make the call nobody's.
+    Unusable,
     /// Native plugin on a channel that never Pinged; minting with epoch 0 would fail closed later.
     NativeNeedsPing,
 }
@@ -76,6 +78,12 @@ impl tonic::service::Interceptor for AuthInterceptor {
                     Status::unauthenticated("minted credential is not valid metadata")
                 })?;
                 request.metadata_mut().insert("authorization", value);
+            }
+            CredAttach::Unusable => {
+                return Err(Status::unauthenticated(format!(
+                    "the token in {TOKEN_ENV} or ~/{TOKEN_FILE} cannot be sent: it contains a \
+                     control character, such as a line break"
+                )));
             }
             CredAttach::NativeNeedsPing => {
                 return Err(Status::unauthenticated(
@@ -160,15 +168,16 @@ pub fn plugin_is_spur() -> bool {
 }
 
 fn interceptor(_audience: &str) -> AuthInterceptor {
-    if plugin_is_spur() {
-        return AuthInterceptor {
-            attach: CredAttach::NativeNeedsPing,
-        };
-    }
-    let header = load_token().and_then(|t| MetadataValue::try_from(format!("Bearer {t}")).ok());
-    AuthInterceptor {
-        attach: header.map(CredAttach::Static).unwrap_or(CredAttach::None),
-    }
+    let attach = match auth_plugin().as_str() {
+        "spur" => CredAttach::NativeNeedsPing,
+        // Such a controller verifies nothing, and refuses a token it has no key for.
+        "none" => CredAttach::None,
+        _ => load_token().map_or(CredAttach::None, |token| {
+            MetadataValue::try_from(format!("Bearer {token}"))
+                .map_or(CredAttach::Unusable, CredAttach::Static)
+        }),
+    };
+    AuthInterceptor { attach }
 }
 
 /// The cluster whose credential mint this host uses.
@@ -305,6 +314,40 @@ mod tests {
             blank.as_deref() != Some(""),
             "a blank env value must not become an empty credential"
         );
+    }
+
+    /// What a call through a channel for `plugin` does with `token`.
+    fn call_with(plugin: &str, token: &str) -> Result<Request<()>, Status> {
+        // SAFETY: tests that touch these variables take turns.
+        unsafe {
+            std::env::set_var(PLUGIN_ENV, plugin);
+            std::env::set_var(TOKEN_ENV, token);
+        }
+        let result = interceptor("").call(Request::new(()));
+        unsafe {
+            std::env::remove_var(PLUGIN_ENV);
+            std::env::remove_var(TOKEN_ENV);
+        }
+        result
+    }
+
+    #[test]
+    #[serial_test::serial(env_injection)]
+    fn a_token_is_sent_only_to_a_controller_that_verifies_one() {
+        let sent = |plugin| {
+            let request = call_with(plugin, "abc123").unwrap();
+            request.metadata().get("authorization").cloned()
+        };
+        assert_eq!(sent("jwt").unwrap(), "Bearer abc123");
+        assert_eq!(sent("none"), None);
+    }
+
+    #[test]
+    #[serial_test::serial(env_injection)]
+    fn a_token_that_cannot_be_sent_fails_the_call() {
+        let status = call_with("jwt", "two\nlines").expect_err("not sent as nobody's call");
+        assert_eq!(status.code(), Code::Unauthenticated);
+        assert!(status.message().contains(TOKEN_ENV), "{status}");
     }
 
     #[test]
