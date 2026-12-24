@@ -22,7 +22,9 @@ The following work without modification:
 - **REST API and C FFI** — the REST surface and the FFI library remain
   Slurm-compatible. The library connects to the controller the CLI would use, or
   to ``SLURM_CONTROLLER_ADDR`` if that is set, with the CLI's credential if the
-  user has one.
+  user has one. In a job descriptor, ``0``, ``NO_VAL`` and ``INFINITE`` all mean
+  "not set": a ``priority`` of ``0`` does not hold the job, and an ``INFINITE``
+  time limit takes the partition's default.
 
 Configuration Differences
 -------------------------
