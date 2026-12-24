@@ -9251,7 +9251,7 @@ mod tests {
                 assert_eq!(status.code(), Code::InvalidArgument, "{seconds}");
                 assert_eq!(
                     status.message(),
-                    "requested time limit must be at most 4294967295 minutes"
+                    "requested time limit must be at most 35791394 minutes"
                 );
             }
         }

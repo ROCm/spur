@@ -312,7 +312,7 @@ message JobSpec {
   map<string, string> environment = 25;
   string stdin_path = 26;
 
-  // Time limits, each at most 4294967295 minutes
+  // Time limits, each at most 2147483647 seconds (about 68 years)
   google.protobuf.Duration time_limit = 30;
   google.protobuf.Duration time_min = 31;
 

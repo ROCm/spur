@@ -15222,7 +15222,9 @@ fn apply_default_time_limit(
         }
     }
     if let Some(minutes) = chosen {
-        spec.time_limit = Some(chrono::Duration::minutes(i64::from(minutes)));
+        // Set after `check_time_limit` has run, so the limit is kept in range here.
+        let limit = chrono::Duration::minutes(i64::from(minutes));
+        spec.time_limit = Some(limit.min(MAX_TIME_LIMIT));
     }
 }
 
@@ -46484,6 +46486,21 @@ state = "UP"
         }];
         default_time_limit(&mut spec, &partitions, 0);
         assert_eq!(spec.time_limit, Some(chrono::Duration::minutes(30)));
+    }
+
+    /// A default is filled in after the check a requested limit gets.
+    #[test]
+    fn a_default_cannot_be_an_overlong_time_limit() {
+        let mut spec = basic_spec("j");
+        spec.partition = Some("gpu".into());
+        spec.time_limit = None;
+        let partitions = vec![Partition {
+            name: "gpu".into(),
+            default_time_minutes: Some(u32::MAX),
+            ..Default::default()
+        }];
+        default_time_limit(&mut spec, &partitions, 0);
+        assert_eq!(spec.time_limit, Some(MAX_TIME_LIMIT));
     }
 
     #[test]
