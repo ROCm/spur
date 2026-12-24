@@ -51,12 +51,14 @@ anonymous. What changes for programs:
 - With a credential, ``slurm_load_jobs`` returns only what that user may see.
 - A call that cannot authenticate returns ``-1``: the token is invalid or
   expired, or ``plugin = "spur"`` is set and ``spurauthd`` is not running on the
-  host. So does submitting or cancelling under a uid that has no user name.
+  host.
 
 A program that does not set ``SLURM_CONTROLLER_ADDR`` now reaches the controller
 the CLI would (``SPUR_CONTROLLER_ADDR``, then ``[controller] hosts`` in
-``spur.conf``) instead of always ``localhost``. If none of these names one, it
-still tries ``localhost``, but without the credential.
+``spur.conf``) instead of always ``localhost``. If none of these is set, it still
+tries ``localhost``, but without the credential, because any user of the host may
+be listening there. On a single-node cluster that requires authentication, set
+``hosts = ["localhost"]``.
 
 The descriptor's ``priority`` is sent instead of dropped. ``NO_VAL`` and
 ``INFINITE`` mean "not set" in every numeric field, so a job whose ``time_limit``
@@ -72,14 +74,17 @@ again.
 both as not set, so only a program that compares the field with its own copy of
 the old value has to change.
 
-Client commands and ``jwt_key_file``
-------------------------------------
+Client configuration and tokens
+-------------------------------
 
 On a cluster that sets ``[auth] jwt_key_file``, commands run by ordinary users
 ignored ``spur.conf``: loading it opened the key, which only the controller's
 account can read. They now load it without the key, so the client settings in it
 apply to them, such as ``[controller] hosts`` and the ``srun`` hooks. An
 unreadable ``spur.conf`` is still ignored.
+
+A token that contains a line break or another control character now makes a
+command fail. It used to be dropped, and the command ran without a credential.
 
 Read-only containers over gRPC
 ------------------------------

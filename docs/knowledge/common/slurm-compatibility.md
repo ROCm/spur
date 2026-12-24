@@ -91,7 +91,8 @@ REST-specific invariants are in `crates/spurctld/AGENTS.md`.
   request the shared rules refuse returns -1 without a call to the controller.
 - The controller address is `SLURM_CONTROLLER_ADDR`, else the CLI's (`SPUR_CONTROLLER_ADDR`,
   then `[controller] hosts`), else `http://localhost:6817`. Only a controller that one of these
-  names gets the user's credential: on an assumed localhost, any local user may be listening.
+  names gets the user's credential: on an assumed localhost, any local user may be listening. A
+  config that sets no `hosts` names none, although it loads as localhost.
 - Calls authenticate as the user running the process, through the same client as the CLI
   (`spur_client::auth::connect`): a credential minted on the host under `plugin = "spur"`,
   else the user's JWT. Requests also name that user, which is what a controller goes by when a
