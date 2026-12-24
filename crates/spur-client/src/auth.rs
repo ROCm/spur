@@ -173,9 +173,7 @@ fn interceptor(_audience: &str) -> AuthInterceptor {
 
 /// The cluster whose credential mint this host uses.
 pub fn native_cluster_name() -> anyhow::Result<String> {
-    let path_str = std::env::var("SPUR_CONF").unwrap_or_else(|_| "/etc/spur/spur.conf".to_string());
-    if let Ok(cfg) = spur_core::config::SlurmConfig::load_from_file(std::path::Path::new(&path_str))
-    {
+    if let Some(cfg) = crate::spur_config::loaded_config() {
         return Ok(cfg.cluster_name);
     }
     std::env::var(CLUSTER_ENV)

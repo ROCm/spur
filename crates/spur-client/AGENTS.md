@@ -17,6 +17,7 @@ Client-side connections to the daemons:
 - `endpoint_list` never returns empty, so empty input yields a transport error rather than a silent no-op. Preserve this.
 - No TLS or mTLS. `https://` is passed through but nothing configures TLS.
 - `load_spur_config` falls back to a default config (`cluster_name = "spur"`) instead of erroring, so a client works with no config file.
+- Load the config with `SlurmConfig::load_for_client`, never `load_from_file`: the latter opens `auth.jwt_key_file`, which only the controller's account can read, so for any other user the whole config would be ignored.
 - Native `plugin = "spur"` cannot mint before a `Ping`: the audience and boot epoch come from its reply. `wrap_with_audience` on such a channel therefore fails every RPC; use `wrap_after_controller_ping` or `wrap_after_agent_ping`.
 - The interceptor mints on every RPC and blocks while it does, because tonic interceptors are synchronous.
 
