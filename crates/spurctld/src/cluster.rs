@@ -42,6 +42,7 @@ use spur_core::qos::{
 use spur_core::reservation::{self, normalize_node_list, running_jobs_overlap_start, Reservation};
 use spur_core::resource::{AllocatedDevice, ResourceAllocations, ResourceSet};
 use spur_core::step::{JobStep, StepState, STEP_BATCH};
+use spur_core::time_limit::{check_time_limit, MAX_TIME_LIMIT};
 use spur_core::wal::WalOperation;
 use spur_metrics::job::JobMetricsSnapshot;
 use spur_metrics::node::NodeMetricsSnapshot;
@@ -1772,12 +1773,8 @@ impl ClusterManager {
         // EnforcePartLimits mirrors Slurm: only a wall-time the user actually
         // requested is subject to submit-time rejection, never one we auto-fill.
         let user_requested_time = spec.time_limit.is_some();
-        if let Some(tl) = spec.time_limit.as_ref() {
-            if tl.num_seconds() < 0 {
-                return Err(SubmitError::invalid(
-                    "requested time limit must not be negative",
-                ));
-            }
+        for limit in [spec.time_limit, spec.time_min].into_iter().flatten() {
+            check_time_limit(limit).map_err(|e| SubmitError::invalid(e.to_string()))?;
         }
 
         validate_user_account(&spec, &self.association_cache, &config.accounting)?;
@@ -4362,7 +4359,12 @@ impl ClusterManager {
             exclusive: true,
             nodelist: Some(node.name.clone()),
             argv: vec![check.program.clone()],
-            time_limit: Some(chrono::Duration::seconds(check.timeout_secs.max(1) as i64)),
+            // This skips `check_time_limit`, so the limit is kept in range here.
+            time_limit: Some(chrono::Duration::seconds(
+                check
+                    .timeout_secs
+                    .clamp(1, MAX_TIME_LIMIT.num_seconds() as u64) as i64,
+            )),
             ..Default::default()
         };
         // Trusted internal submit: bypass the user-facing validation pipeline
@@ -5755,6 +5757,10 @@ impl ClusterManager {
         may_raise_time_limit: bool,
     ) -> anyhow::Result<()> {
         let exclude = exclude.map(parse_exclude_update).transpose()?;
+        if let Some(limit) = time_limit {
+            check_time_limit(limit)
+                .map_err(|e| JobUpdateRefusal::InvalidArgument(e.to_string()))?;
+        }
         let (job_user, job_account, job_state, placed) = {
             let jobs = self.jobs.read();
             let job = jobs
@@ -15216,7 +15222,9 @@ fn apply_default_time_limit(
         }
     }
     if let Some(minutes) = chosen {
-        spec.time_limit = Some(chrono::Duration::minutes(i64::from(minutes)));
+        // Set after `check_time_limit` has run, so the limit is kept in range here.
+        let limit = chrono::Duration::minutes(i64::from(minutes));
+        spec.time_limit = Some(limit.min(MAX_TIME_LIMIT));
     }
 }
 
@@ -17629,6 +17637,30 @@ state = "UP"
         // No matching [[nodes]] entry -> detected values used verbatim (today's behavior).
         assert_eq!(node.total_resources.cpus, 192);
         assert_eq!(node.total_resources.memory_mb, 256_000);
+    }
+
+    /// Its limit comes from the config and skips the checks a submission gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_health_check_cannot_have_an_overlong_time_limit() {
+        for timeout_secs in [12_000_000_000_000, u64::MAX] {
+            let dir = TempDir::new().unwrap();
+            let check = HealthCheck {
+                timeout_secs,
+                ..health_check("/opt/nhc.sh", 300)
+            };
+            let cm = test_cluster_with_config(&dir, config_with_checks(vec![check])).await;
+            register_node(&cm, "n1", 8, 16000);
+
+            cm.run_node_health_pass();
+            wait_for("health job submitted", || {
+                !cm.get_jobs(&JobFilter::default()).is_empty()
+            });
+            assert_eq!(
+                cm.get_jobs(&JobFilter::default())[0].spec.time_limit,
+                Some(MAX_TIME_LIMIT),
+                "{timeout_secs}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -34013,6 +34045,60 @@ state = "UP"
         );
     }
 
+    /// An older controller stored any limit, so the log this one replays may hold a job whose
+    /// limit no date can have added to it, at either end of the range.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_time_limit_out_of_range_does_not_stop_scheduling() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        register_node(&cm, "n2", 8, 16000);
+        let now = chrono::Utc::now();
+        cm.create_reservation(Reservation {
+            name: "r1".into(),
+            start_time: now - chrono::Duration::minutes(5),
+            end_time: now + chrono::Duration::hours(2),
+            nodes: vec!["n1".into()],
+            accounts: Vec::new(),
+            users: vec!["alice".into()],
+            flags: Default::default(),
+            owner: String::new(),
+            partition: None,
+        })
+        .unwrap();
+
+        let overlong = 12_000_000_000_000;
+        let replay = |job_id: JobId, nodelist: Option<&str>, limit_secs: i64| {
+            let entry = serde_json::to_string(&WalOperation::JobSubmit {
+                job_id,
+                spec: Box::new(JobSpec {
+                    nodelist: nodelist.map(Into::into),
+                    time_limit: Some(chrono::Duration::seconds(limit_secs)),
+                    ..basic_spec("out-of-range")
+                }),
+            })
+            .unwrap();
+            cm.apply_operation(&serde_json::from_str(&entry).unwrap());
+        };
+        let (startable, negative, fenced) = (901, 902, 903);
+        replay(startable, None, overlong);
+        replay(negative, None, -overlong);
+        replay(fenced, Some("n1"), overlong);
+        let other = submit_and_wait(&cm, basic_spec("other"));
+
+        let mut pass = crate::scheduler_loop::test_pass(&cm);
+        let started: HashSet<JobId> = pass.assignments.iter().map(|a| a.job_id).collect();
+        assert_eq!(started, HashSet::from([startable, negative, other]));
+
+        // Naming why the fenced job waits compares its limit with the reservation, and the guard
+        // around the pass does not cover that.
+        pass.after_placement(&cm).await;
+        assert_eq!(
+            cm.get_job(fenced).unwrap().pending_reason,
+            PendingReason::ReqNodeNotAvail
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reservation_fence_reason_requires_all_candidates_blocked() {
         let dir = TempDir::new().unwrap();
@@ -46402,6 +46488,21 @@ state = "UP"
         }];
         default_time_limit(&mut spec, &partitions, 0);
         assert_eq!(spec.time_limit, Some(chrono::Duration::minutes(30)));
+    }
+
+    /// A default is filled in after the check a requested limit gets.
+    #[test]
+    fn a_default_cannot_be_an_overlong_time_limit() {
+        let mut spec = basic_spec("j");
+        spec.partition = Some("gpu".into());
+        spec.time_limit = None;
+        let partitions = vec![Partition {
+            name: "gpu".into(),
+            default_time_minutes: Some(u32::MAX),
+            ..Default::default()
+        }];
+        default_time_limit(&mut spec, &partitions, 0);
+        assert_eq!(spec.time_limit, Some(MAX_TIME_LIMIT));
     }
 
     #[test]
