@@ -290,7 +290,7 @@ urllib3==2.8.0
     # via
     #   pygithub
     #   requests
-wcmatch==11.2
+wcmatch==13.0
     # via pyspelling
 wcwidth==0.8.2
     # via prompt-toolkit
