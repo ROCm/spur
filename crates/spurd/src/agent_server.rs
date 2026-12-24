@@ -201,12 +201,19 @@ fn maybe_deny_gpu_env(env: &mut HashMap<String, String>, allocated_device_ids: &
 }
 
 /// `--container-env` is layered over the launch env, so without this it could
-/// replace the NIC env Spur set from the allocation, which a bare-metal job's own
-/// env cannot. A launch without NICs keeps the user's values, as on bare metal.
+/// replace the NIC env Spur set from the allocation, which a bare-metal launch's
+/// inherited env cannot. A step whose NICs are narrowed (`narrows_nics`) drops every
+/// NIC key, as `step_inherited_env` does; any other launch drops the keys its plan
+/// sets, so one without NICs keeps the user's values.
 fn keep_allocated_nic_env(
     container_env: &mut HashMap<String, String>,
     plan: Option<&spur_devices::inject::ContainerInjectionPlan>,
+    narrows_nics: bool,
 ) {
+    if narrows_nics {
+        container_env.retain(|key, _| !spur_devices::inject::is_nic_env_key(key));
+        return;
+    }
     let Some(plan) = plan else {
         return;
     };
@@ -1586,7 +1593,7 @@ mod container_nic_env_tests {
             ("SPUR_JOB_NICS", "7"),
             ("NCCL_IB_GID_INDEX", "3"),
         ]);
-        super::keep_allocated_nic_env(&mut container_env, Some(&plan));
+        super::keep_allocated_nic_env(&mut container_env, Some(&plan), false);
         assert_eq!(container_env, env(&[("NCCL_IB_GID_INDEX", "3")]));
     }
 
@@ -1599,9 +1606,43 @@ mod container_nic_env_tests {
         let wanted = env(&[("NCCL_IB_HCA", "=ionic_7")]);
         for plan in [Some(&gpu_only), None] {
             let mut container_env = wanted.clone();
-            super::keep_allocated_nic_env(&mut container_env, plan);
+            super::keep_allocated_nic_env(&mut container_env, plan, false);
             assert_eq!(container_env, wanted);
         }
+    }
+
+    #[test]
+    fn a_step_given_no_nics_keeps_no_nic_env_from_container_env() {
+        let gpu_only = ContainerInjectionPlan {
+            env: env(&[("SPUR_JOB_GPUS", "0")]),
+            ..Default::default()
+        };
+        let mut container_env = env(&[
+            ("NCCL_IB_HCA", "=ionic_0"),
+            ("PCIDEVICE_AMD_COM_NIC", "0000:05:00.0"),
+            ("SPUR_JOB_NICS", "0"),
+            ("NCCL_IB_GID_INDEX", "3"),
+        ]);
+        super::keep_allocated_nic_env(&mut container_env, Some(&gpu_only), true);
+        assert_eq!(container_env, env(&[("NCCL_IB_GID_INDEX", "3")]));
+    }
+
+    #[test]
+    fn a_step_given_vnics_keeps_no_pf_env_from_container_env() {
+        let vnic_only = ContainerInjectionPlan {
+            env: env(&[
+                ("NCCL_IB_HCA", "=ionic_2"),
+                ("PCIDEVICE_AMD_COM_VNIC", "0000:05:00.1"),
+                ("SPUR_JOB_VNICS", "0"),
+            ]),
+            ..Default::default()
+        };
+        let mut container_env = env(&[
+            ("PCIDEVICE_AMD_COM_NIC", "0000:05:00.0"),
+            ("SPUR_JOB_NICS", "0"),
+        ]);
+        super::keep_allocated_nic_env(&mut container_env, Some(&vnic_only), true);
+        assert!(container_env.is_empty(), "{container_env:?}");
     }
 }
 
@@ -4751,6 +4792,8 @@ fn build_container_launch(
 struct FreshContainerContext {
     gpu_devices: Vec<u64>,
     device_plan: Option<spur_devices::inject::ContainerInjectionPlan>,
+    /// The step holds only the NICs its own limits name, or none.
+    narrows_nics: bool,
     uid: u32,
     gid: u32,
     username: String,
@@ -4780,7 +4823,11 @@ fn stage_fresh_container_step(
 > {
     let mut container_env = c.env.clone();
     maybe_deny_gpu_env(&mut container_env, &ctx.gpu_devices);
-    keep_allocated_nic_env(&mut container_env, ctx.device_plan.as_ref());
+    keep_allocated_nic_env(
+        &mut container_env,
+        ctx.device_plan.as_ref(),
+        ctx.narrows_nics,
+    );
     let (launch, rootfs_mode) = build_container_launch(
         cluster_id,
         allow_root_jobs,
@@ -8702,7 +8749,7 @@ impl SlurmAgent for AgentService {
             // container_env (user `--container-env`) is layered over environment
             // at launch, so a zero-GPU job could re-enable visibility through it.
             maybe_deny_gpu_env(&mut cfg.container_env, devices.gpus());
-            keep_allocated_nic_env(&mut cfg.container_env, cfg.device_plan.as_ref());
+            keep_allocated_nic_env(&mut cfg.container_env, cfg.device_plan.as_ref(), false);
         }
 
         let cpu_ids: Vec<u32> = alloc_result.cpu_ids.clone();
@@ -10412,6 +10459,7 @@ impl SlurmAgent for AgentService {
             }
         };
         let launch_devices = step_launch_devices(&job_devices, &step_limits);
+        let narrows_nics = step_limits.nics.is_some();
         let launch_gpus = launch_devices.gpus().to_vec();
         let (mut gpu_env, host_device_plan, container_device_plan) = if launch_devices.is_empty() {
             (HashMap::new(), None, None)
@@ -10749,6 +10797,7 @@ impl SlurmAgent for AgentService {
                         FreshContainerContext {
                             gpu_devices: launch_gpus.clone(),
                             device_plan: container_device_plan.clone(),
+                            narrows_nics,
                             uid: req.uid,
                             gid: req.gid,
                             username,
@@ -10987,7 +11036,7 @@ impl SlurmAgent for AgentService {
                 container_env: {
                     let mut ce = c.env.clone();
                     maybe_deny_gpu_env(&mut ce, &gpu_devices);
-                    keep_allocated_nic_env(&mut ce, container_device_plan.as_ref());
+                    keep_allocated_nic_env(&mut ce, container_device_plan.as_ref(), narrows_nics);
                     ce
                 },
                 entrypoint: if c.entrypoint.is_empty() {
@@ -11825,6 +11874,7 @@ impl SlurmAgent for AgentService {
                                 FreshContainerContext {
                                     gpu_devices: job_devices.gpus().to_vec(),
                                     device_plan: container_device_plan,
+                                    narrows_nics: false,
                                     uid: entry.uid,
                                     gid: entry.gid,
                                     username,

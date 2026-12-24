@@ -10,6 +10,7 @@ and its NIC env must name only what it holds, whatever ``--container-env`` says.
 """
 
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -24,12 +25,19 @@ OVERRIDES = [
     "--container-env=SPUR_JOB_NICS=9",
 ]
 
-_REPORT = "".join(f'echo "{var}=${{{var}-unset}}"; ' for var in NIC_ENV) + "".join(
-    f'if [ ! -e {path} ]; then echo "{path}=MISSING"; '
-    f'elif {{ : < {path}; }} 2>/dev/null; then echo "{path}=OPEN"; '
-    f'else echo "{path}=DENIED"; fi; '
-    for path, _, _ in NICS
-) + "echo PROBE_DONE"
+
+def _report(prefix: str = "") -> str:
+    return "".join(
+        f'echo "{prefix}{var}=${{{var}-unset}}"; ' for var in NIC_ENV
+    ) + "".join(
+        f'if [ ! -e {path} ]; then echo "{prefix}{path}=MISSING"; '
+        f'elif {{ : < {path}; }} 2>/dev/null; then echo "{prefix}{path}=OPEN"; '
+        f'else echo "{prefix}{path}=DENIED"; fi; '
+        for path, _, _ in NICS
+    )
+
+
+_REPORT = _report() + "echo PROBE_DONE"
 
 
 def _build_image(tmp_path: Path, cluster) -> str:
@@ -84,6 +92,31 @@ def _sbatch(cluster, name: str, gres: str, extra: list[str]) -> dict:
     return _parse(out)
 
 
+def _steps_in_allocation(cluster, name: str, job_gres: str, steps: dict) -> dict:
+    """Run container steps inside a non-container batch job; their reports by name."""
+    body = "#!/bin/bash\n"
+    for prefix, step_args in steps.items():
+        args = ["srun", "-N", "1", "-n", "1",
+                f"--container-image={cluster.nic_container_image}"]
+        args += step_args + OVERRIDES + ["bash", "-c", _report(f"{prefix}:")]
+        body += " ".join(shlex.quote(a) for a in args) + "\n"
+    script = cluster.write_file(f"{name}.sh", body + "echo PROBE_DONE\n")
+    out_path = f"{cluster.remote_dir}/{name}.out"
+    job_id = parse_job_id(cluster.sbatch(
+        ["-J", name, "-N", "1", "-w", cluster.node_names[0], "-o", out_path,
+         f"--gres={job_gres}", script]
+    ))
+    assert job_id is not None, f"sbatch {name} failed"
+    wait_job(cluster, job_id, timeout=180)
+    out = cluster.wait_output(out_path, "PROBE_DONE")
+    seen = _parse(out)
+    return {
+        prefix: {k.removeprefix(f"{prefix}:"): v for k, v in seen.items()
+                 if k.startswith(f"{prefix}:")}
+        for prefix in steps
+    }
+
+
 def _assert_holds_only_one_nic(seen: dict) -> None:
     """The NIC the container can open is the one it holds; its env must name it."""
     reachable = [i for i, (path, _, _) in enumerate(NICS) if seen[path] == "OPEN"]
@@ -114,3 +147,29 @@ class TestNicContainer:
     def test_container_env_reaches_a_step_without_nics(self, nic_container_cluster):
         seen = _srun(nic_container_cluster, None, [OVERRIDES[0]])
         assert seen["NCCL_IB_HCA"] == "=ionic_9", seen
+
+    def test_container_steps_in_an_allocation_keep_their_own_nic_env(
+        self, nic_container_cluster
+    ):
+        """A typed step keeps only the NIC env it holds, as on bare metal; an
+        untyped step shares the job's NICs. --container-env changes neither."""
+        steps = _steps_in_allocation(
+            nic_container_cluster, "nic-ctr-steps", "gpu:1,nic:2",
+            {"gpu": ["--gres=gpu:1"], "nic": ["--gres=nic:1"], "all": []},
+        )
+        gpu = steps["gpu"]
+        for var in NIC_ENV:
+            assert gpu[var] == "unset", f"a step given no NICs: {gpu}"
+        for path, _, _ in NICS:
+            assert gpu[path] != "OPEN", f"{path} reachable from a step given no NICs: {gpu}"
+        _assert_holds_only_one_nic(steps["nic"])
+        shared = steps["all"]
+        for path, _, _ in NICS:
+            assert shared[path] == "OPEN", f"an untyped step lost {path}: {shared}"
+        assert sorted(shared["NCCL_IB_HCA"].lstrip("=").split(",")) == [
+            rdma for _, rdma, _ in NICS
+        ], shared
+        assert sorted(shared["PCIDEVICE_AMD_COM_NIC"].split(",")) == sorted(
+            bdf for _, _, bdf in NICS
+        ), shared
+        assert sorted(shared["SPUR_JOB_NICS"].split(",")) == ["0", "1"], shared

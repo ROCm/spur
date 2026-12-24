@@ -207,8 +207,10 @@ For the NICs it holds on a node, a job gets:
 
 These replace any value the job sets itself, in a container job too: a
 ``--container-env`` entry for one of them is ignored when the job or step holds
-NICs, so it cannot point RCCL at NICs the job was not given. Without NICs the
-job's own values are kept. GPU visibility variables are not affected by NICs.
+NICs, and in a step given its own NICs or none (``srun --gres=gpu:1`` inside a
+NIC allocation), so it cannot point RCCL at NICs the job or step was not given.
+A job or untyped step without NICs keeps its own values. GPU visibility
+variables are not affected by NICs.
 
 Isolation
 ---------
