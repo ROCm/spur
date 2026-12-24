@@ -402,16 +402,66 @@ pub fn step_rootfs_base(job_id: u32, step_id: u32) -> String {
     format!("step_{job_id}_{step_id}")
 }
 
+/// A named container's directory; automatic names are refused because job teardown removes them.
+fn named_rootfs_entry(name: &str) -> anyhow::Result<String> {
+    let entry = spur_net::oci::sanitize_name(name);
+    // Hidden names would collide with the container directory's own bookkeeping files.
+    if entry.is_empty() || entry.starts_with('.') {
+        bail!("invalid --container-name '{name}': it must name a directory and not start with '.'");
+    }
+    if crate::spool_fs::canonical_rootfs_job_id(std::ffi::OsStr::new(&entry)).is_some() {
+        bail!("invalid --container-name '{name}': job_<id> and step_<id>_<step> are reserved for unnamed containers");
+    }
+    Ok(entry)
+}
+
+/// Checked before any image work, so a bad name fails the launch with its own reason.
+pub fn validate_container_name(name: Option<&str>) -> anyhow::Result<()> {
+    name.map(named_rootfs_entry).transpose().map(drop)
+}
+
+pub(crate) fn unmark_automatic(cdir: &Path, base: impl AsRef<std::ffi::OsStr>) {
+    let base = base.as_ref();
+    if let Err(error) = crate::spool_fs::unmark_automatic_rootfs(cdir, base) {
+        // Runs at every job end; startup reports an unusable marker directory and prunes leftovers.
+        debug!(root = %cdir.display(), name = ?base, %error, "failed to remove automatic rootfs marker");
+    }
+}
+
+/// Whether this launch created and recorded the directory; one that already existed stays
+/// unrecorded, so startup keeps it while normal teardown still removes it.
+fn claim_automatic(cdir: &Path, base: &str) -> bool {
+    match crate::spool_fs::create_automatic_rootfs(cdir, base.as_ref()) {
+        Ok(created) => {
+            if !created {
+                debug!(root = %cdir.display(), base, "container rootfs directory already exists");
+            }
+            created
+        }
+        Err(error) => {
+            warn!(root = %cdir.display(), base, %error, "could not record automatic rootfs; startup cleanup will keep it");
+            false
+        }
+    }
+}
+
 pub fn setup_rootfs(
     image_path: &Path,
     base: &str,
     name: Option<&str>,
 ) -> anyhow::Result<(PathBuf, RootfsMode)> {
-    let cdir = container_dir();
-    let base_dir = if let Some(name) = name {
-        cdir.join(spur_net::oci::sanitize_name(name))
-    } else {
-        cdir.join(base)
+    setup_rootfs_under(&container_dir(), image_path, base, name)
+}
+
+fn setup_rootfs_under(
+    cdir: &Path,
+    image_path: &Path,
+    base: &str,
+    name: Option<&str>,
+) -> anyhow::Result<(PathBuf, RootfsMode)> {
+    let (base_dir, fresh) = match name {
+        Some(name) => (cdir.join(named_rootfs_entry(name)?), false),
+        None => (cdir.join(base), claim_automatic(cdir, base)),
     };
 
     // If named container already exists, reuse it
@@ -420,12 +470,13 @@ pub fn setup_rootfs(
         return Ok((base_dir, RootfsMode::Extracted));
     }
 
-    // Try overlayfs mount first (unnamed containers only, requires root)
-    if name.is_none() && nix::unistd::geteuid().is_root() {
+    // Overlay needs root, and its rollback removes the directory, so only one this launch created.
+    if fresh && nix::unistd::geteuid().is_root() {
         if let Ok(merged) = setup_rootfs_overlay(image_path, &base_dir) {
             return Ok((merged, RootfsMode::Overlay));
         }
         debug!("overlayfs mount failed, falling back to extraction");
+        claim_automatic(cdir, base);
     }
 
     // Fallback: extract with unsquashfs
@@ -582,8 +633,16 @@ pub fn cleanup_rootfs(base: &str, mode: &RootfsMode) {
 
 pub(crate) fn cleanup_rootfs_under(cdir: &Path, base: &str, mode: &RootfsMode) {
     let base_dir = cdir.join(base);
-    if !base_dir.exists() {
-        return;
+    match std::fs::symlink_metadata(&base_dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            unmark_automatic(cdir, base);
+            return;
+        }
+        Err(error) => {
+            warn!(path = %base_dir.display(), %error, "kept container rootfs: could not inspect it");
+            return;
+        }
     }
 
     if *mode == RootfsMode::Overlay {
@@ -605,6 +664,7 @@ pub(crate) fn cleanup_rootfs_under(cdir: &Path, base: &str, mode: &RootfsMode) {
             "failed to clean up container rootfs"
         );
     } else {
+        unmark_automatic(cdir, base);
         debug!(path = %base_dir.display(), "container rootfs cleaned up");
     }
 }
@@ -1575,6 +1635,145 @@ pub fn container_init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_containers_cannot_take_automatic_rootfs_names() {
+        for name in ["job_7", "step_7_0", "docker://job_7"] {
+            let error = validate_container_name(Some(name)).unwrap_err().to_string();
+            assert!(
+                error.contains("reserved for unnamed containers"),
+                "{name}: {error}"
+            );
+        }
+        for name in ["", ".", "..", "docker://", ".spur_write_test", ".hidden"] {
+            let error = validate_container_name(Some(name)).unwrap_err().to_string();
+            assert!(error.contains("must name a directory"), "{name:?}: {error}");
+        }
+        for name in ["job_07", "job7", "step_7", "my-image", "job_7_1"] {
+            assert_eq!(named_rootfs_entry(name).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn automatic_rootfs_names_round_trip_through_cleanup_parsing() {
+        for job_id in [1, 7, u32::MAX] {
+            for base in [
+                job_rootfs_base(job_id),
+                step_rootfs_base(job_id, 0),
+                step_rootfs_base(job_id, u32::MAX),
+            ] {
+                assert_eq!(
+                    crate::spool_fs::canonical_rootfs_job_id(std::ffi::OsStr::new(&base)),
+                    Some(job_id),
+                    "{base}"
+                );
+                assert!(validate_container_name(Some(&base)).is_err(), "{base}");
+            }
+        }
+    }
+
+    #[test]
+    fn setup_marks_only_unnamed_rootfs_before_populating_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let cdir = directory.path().join("containers");
+        let image = directory.path().join("missing.sqsh");
+        let markers = cdir.join(crate::spool_fs::AUTOMATIC_MARKERS);
+        assert!(setup_rootfs_under(&cdir, &image, "job_7", None).is_err());
+        assert!(
+            markers.join("job_7").is_file(),
+            "marked even when extraction fails"
+        );
+        assert!(setup_rootfs_under(&cdir, &image, "job_8", Some("my-image")).is_err());
+        assert!(!markers.join("my-image").exists() && !markers.join("job_8").exists());
+        assert!(setup_rootfs_under(&cdir, &image, "job_9", Some("job_7")).is_err());
+        assert!(!markers.join("job_9").exists());
+    }
+
+    #[test]
+    fn a_failed_setup_never_marks_a_directory_that_already_existed() {
+        let directory = tempfile::tempdir().unwrap();
+        let cdir = directory.path().join("containers");
+        let existing = cdir.join("job_7");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("sentinel"), "keep").unwrap();
+        let image = directory.path().join("missing.sqsh");
+        assert!(setup_rootfs_under(&cdir, &image, "job_7", None).is_err());
+        assert!(existing.join("sentinel").is_file());
+        let marker = cdir.join(crate::spool_fs::AUTOMATIC_MARKERS).join("job_7");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_marker_names_the_inode_of_the_directory_setup_created() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let cdir = directory.path().join("containers");
+        let image = directory.path().join("missing.sqsh");
+        assert!(setup_rootfs_under(&cdir, &image, "job_7", None).is_err());
+        let marker = cdir.join(crate::spool_fs::AUTOMATIC_MARKERS).join("job_7");
+        let inode = std::fs::metadata(cdir.join("job_7")).unwrap().ino();
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), inode.to_string());
+    }
+
+    #[test]
+    fn a_marker_directory_with_the_wrong_mode_does_not_block_setup() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let cdir = directory.path().join("containers");
+        let markers = cdir.join(crate::spool_fs::AUTOMATIC_MARKERS);
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::set_permissions(&markers, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error =
+            setup_rootfs_under(&cdir, &directory.path().join("missing.sqsh"), "job_7", None)
+                .unwrap_err();
+        assert!(!format!("{error:#}").contains("mark"), "{error:#}");
+        assert!(!markers.join("job_7").exists());
+    }
+
+    #[test]
+    fn an_unnamed_rootfs_is_marked_even_when_the_container_dir_is_new() {
+        let directory = tempfile::tempdir().unwrap();
+        let cdir = directory.path().join("not-yet/containers");
+        let created =
+            crate::spool_fs::create_automatic_rootfs(&cdir, std::ffi::OsStr::new("job_7"));
+        assert!(created.unwrap());
+        assert!(cdir
+            .join(crate::spool_fs::AUTOMATIC_MARKERS)
+            .join("job_7")
+            .is_file());
+    }
+
+    #[test]
+    fn teardown_removes_the_marker_even_when_the_rootfs_is_already_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let cdir = directory.path();
+        let markers = cdir.join(crate::spool_fs::AUTOMATIC_MARKERS);
+        for name in ["job_1", "job_2"] {
+            let created =
+                crate::spool_fs::create_automatic_rootfs(cdir, std::ffi::OsStr::new(name));
+            assert!(created.unwrap());
+        }
+        std::fs::remove_dir(cdir.join("job_2")).unwrap();
+        cleanup_rootfs_under(cdir, "job_1", &RootfsMode::Extracted);
+        cleanup_rootfs_under(cdir, "job_2", &RootfsMode::Extracted);
+        assert!(!cdir.join("job_1").exists());
+        assert!(!markers.join("job_1").exists() && !markers.join("job_2").exists());
+    }
+
+    #[test]
+    fn a_linked_marker_directory_is_never_written_through() {
+        let directory = tempfile::tempdir().unwrap();
+        let cdir = directory.path().join("containers");
+        let elsewhere = directory.path().join("elsewhere");
+        std::fs::create_dir_all(&cdir).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, cdir.join(crate::spool_fs::AUTOMATIC_MARKERS))
+            .unwrap();
+        assert!(
+            crate::spool_fs::create_automatic_rootfs(&cdir, std::ffi::OsStr::new("job_7")).is_err()
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
 
     #[test]
     fn an_entry_script_lands_where_the_container_runs_it() {

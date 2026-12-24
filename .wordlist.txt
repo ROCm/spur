@@ -142,6 +142,7 @@ hyperconverged
 idempotency
 InfiniBand
 init
+inode
 injectable
 InternalIPs
 IPIP
@@ -377,6 +378,7 @@ subnet
 subtree
 sudo
 symlink
+symlinked
 symlinks
 sysfs
 systemd
@@ -413,6 +415,7 @@ uninstall
 uninstallation
 unioned
 unlaunched
+unmount
 unoptimized
 Unplaceable
 unschedulable
