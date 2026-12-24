@@ -1779,7 +1779,6 @@ impl ClusterManager {
         // EnforcePartLimits mirrors Slurm: only a wall-time the user actually
         // requested is subject to submit-time rejection, never one we auto-fill.
         let user_requested_time = spec.time_limit.is_some();
-        job_validate::check_time_limits(&spec)?;
 
         validate_user_account(&spec, &self.association_cache, &config.accounting)?;
         // Default QoS must resolve before the partition ACL, or `allow_qos` sees
@@ -29700,20 +29699,6 @@ state = "UP"
         spec.partition = Some("default,small".into());
         spec.time_limit = None;
         assert!(cm.submit_job(spec).is_ok());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn submit_rejects_negative_time_limit() {
-        let dir = TempDir::new().unwrap();
-        let cm = test_cluster_with_config(&dir, test_config()).await;
-
-        let mut spec = basic_spec("neg");
-        spec.time_limit = Some(chrono::Duration::minutes(-5));
-        let err = cm.submit_job(spec).unwrap_err();
-        let SubmitError::InvalidArgument(msg) = err else {
-            panic!("expected InvalidArgument, got {err:?}");
-        };
-        assert!(msg.contains("negative"), "got: {msg}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

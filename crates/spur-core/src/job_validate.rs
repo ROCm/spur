@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Rules a submitted job spec must pass that need no cluster state, whichever client built it.
-//! The controller re-runs them, so a client that skips them gains nothing.
+//! The controller re-runs them, so a client that skips them gains nothing, and has more of its
+//! own, such as the syntax of dependencies and arrays.
 
 use spur_proto::proto::ContainerSpec;
 
@@ -39,18 +40,24 @@ pub enum SpecError {
     NeedsGpus(&'static str),
 }
 
-/// Every rule, in the order the controller applies them: what a client runs before it submits.
+/// Every rule here: what a client runs before it submits.
 pub fn validate(spec: &JobSpec) -> Result<(), SpecError> {
+    check_submitted(spec)?;
+    check_per_gpu(spec)
+}
+
+/// The rules for a spec as it was submitted, which the controller runs before anything else. A new
+/// rule goes here, or into [`check_per_gpu`] if a `job_submit` hook can break it.
+pub fn check_submitted(spec: &JobSpec) -> Result<(), SpecError> {
     normalize_mounts(&spec.container_mounts)?;
     check_launch(spec)?;
     check_container(spec)?;
     check_time_limits(spec)?;
-    check_single_form(spec)?;
-    check_per_gpu(spec)
+    Ok(check_single_form(spec)?)
 }
 
 /// The launch flags describe one kind of job, and that kind has something to run.
-pub fn check_launch(spec: &JobSpec) -> Result<(), SpecError> {
+fn check_launch(spec: &JobSpec) -> Result<(), SpecError> {
     let flags = LaunchFlags::from(spec);
     if let Some(contradiction) = flags.contradiction() {
         return Err(contradiction.into());
@@ -62,7 +69,7 @@ pub fn check_launch(spec: &JobSpec) -> Result<(), SpecError> {
 }
 
 /// Refuse what the runtime would silently not enforce.
-pub fn check_container(spec: &JobSpec) -> Result<(), SpecError> {
+fn check_container(spec: &JobSpec) -> Result<(), SpecError> {
     refuse_read_only(spec.container_readonly)
 }
 
@@ -78,15 +85,15 @@ fn refuse_read_only(read_only: bool) -> Result<(), SpecError> {
     Ok(())
 }
 
-pub fn check_time_limits(spec: &JobSpec) -> Result<(), SpecError> {
+fn check_time_limits(spec: &JobSpec) -> Result<(), SpecError> {
     if spec.time_limit.is_some_and(|limit| limit.num_seconds() < 0) {
         return Err(SpecError::NegativeTimeLimit);
     }
     Ok(())
 }
 
-/// The memory forms and per-GPU options against what they exclude and need. The CLI resolves
-/// option sources first, so for its users this fires only on a genuine double request.
+/// The memory forms and per-GPU options against what they exclude and need. The controller runs
+/// this after the `job_submit` hook, which may drop the GPUs that the per-GPU options need.
 pub fn check_per_gpu(spec: &JobSpec) -> Result<(), SpecError> {
     let memory_forms = [
         spec.memory_per_node_mb.is_some(),

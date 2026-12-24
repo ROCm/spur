@@ -2279,8 +2279,7 @@ impl SlurmController for ControllerService {
             .ok_or_else(|| Status::invalid_argument("missing job spec"))?;
 
         let mut core_spec = spur_core::job::JobSpec::from_wire(spec).map_err(undecodable)?;
-        job_validate::check_launch(&core_spec).map_err(refused)?;
-        job_validate::check_container(&core_spec).map_err(refused)?;
+        job_validate::check_submitted(&core_spec).map_err(refused)?;
         Self::bind_spec_to_identity(&mut core_spec, identity.as_ref())?;
         self.authorize_k8s_cluster_job(&mut core_spec, identity.as_ref())
             .await?;
@@ -8948,6 +8947,31 @@ mod tests {
     }
 
     /// The runtime does not enforce it, so a client that skips the CLI's check must be told too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_a_negative_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let spec = spur_proto::proto::JobSpec {
+            name: "negative".into(),
+            script: "#!/bin/sh\ntrue\n".into(),
+            time_limit: Some(prost_types::Duration {
+                seconds: -1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        let status = service
+            .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
+            .await
+            .expect_err("a job cannot end before it starts");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "requested time limit must not be negative"
+        );
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_refuses_a_read_only_container() {
         let dir = tempfile::TempDir::new().unwrap();
