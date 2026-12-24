@@ -29,14 +29,14 @@ pub fn check_time_limit(limit: Duration) -> Result<(), TimeLimitError> {
     Ok(())
 }
 
-/// Reads a stored limit, shortened to [`MAX_TIME_LIMIT`]: older controllers stored any limit, and
-/// a job that is already queued cannot be refused.
+/// Reads a stored limit, brought into the range a job may have: older controllers stored any
+/// limit, and a job that is already queued cannot be refused.
 pub(crate) fn deserialize_stored<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let limit = Option::<Duration>::deserialize(deserializer)?;
-    Ok(limit.map(|limit| limit.min(MAX_TIME_LIMIT)))
+    Ok(limit.map(|limit| limit.clamp(Duration::zero(), MAX_TIME_LIMIT)))
 }
 
 #[cfg(test)]
@@ -66,8 +66,10 @@ mod tests {
             .time_limit
     }
 
+    /// An update could store a negative limit as well as an overlong one, and either can take a
+    /// deadline out of range.
     #[test]
-    fn a_stored_limit_over_the_maximum_loads_as_the_maximum() {
+    fn a_stored_limit_out_of_range_loads_as_the_nearest_allowed() {
         let with_limit = |time_limit: Option<Duration>| {
             loaded(
                 serde_json::to_value(JobSpec {
@@ -77,11 +79,15 @@ mod tests {
                 .expect("JobSpec serializes"),
             )
         };
-        let longer = Duration::seconds(12_000_000_000_000);
-        assert_eq!(with_limit(Some(longer)), Some(MAX_TIME_LIMIT));
-        assert_eq!(with_limit(Some(Duration::MAX)), Some(MAX_TIME_LIMIT));
-
-        for kept in [None, Some(Duration::hours(1)), Some(MAX_TIME_LIMIT)] {
+        let huge = Duration::seconds(12_000_000_000_000);
+        for overlong in [huge, Duration::MAX] {
+            assert_eq!(with_limit(Some(overlong)), Some(MAX_TIME_LIMIT));
+        }
+        for negative in [Duration::seconds(-1), -huge, Duration::MIN] {
+            assert_eq!(with_limit(Some(negative)), Some(Duration::zero()));
+        }
+        let in_range = [Duration::zero(), Duration::hours(1), MAX_TIME_LIMIT].map(Some);
+        for kept in in_range.into_iter().chain([None]) {
             assert_eq!(with_limit(kept), kept);
         }
     }

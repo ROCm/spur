@@ -34046,9 +34046,9 @@ state = "UP"
     }
 
     /// An older controller stored any limit, so the log this one replays may hold a job whose
-    /// limit no date can have added to it.
+    /// limit no date can have added to it, at either end of the range.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_stored_overlong_time_limit_does_not_stop_scheduling() {
+    async fn a_stored_time_limit_out_of_range_does_not_stop_scheduling() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 8, 16000);
@@ -34067,26 +34067,28 @@ state = "UP"
         })
         .unwrap();
 
-        let replay = |job_id: JobId, nodelist: Option<&str>| {
+        let overlong = 12_000_000_000_000;
+        let replay = |job_id: JobId, nodelist: Option<&str>, limit_secs: i64| {
             let entry = serde_json::to_string(&WalOperation::JobSubmit {
                 job_id,
                 spec: Box::new(JobSpec {
                     nodelist: nodelist.map(Into::into),
-                    time_limit: Some(chrono::Duration::seconds(12_000_000_000_000)),
-                    ..basic_spec("overlong")
+                    time_limit: Some(chrono::Duration::seconds(limit_secs)),
+                    ..basic_spec("out-of-range")
                 }),
             })
             .unwrap();
             cm.apply_operation(&serde_json::from_str(&entry).unwrap());
         };
-        let (startable, fenced) = (901, 902);
-        replay(startable, None);
-        replay(fenced, Some("n1"));
+        let (startable, negative, fenced) = (901, 902, 903);
+        replay(startable, None, overlong);
+        replay(negative, None, -overlong);
+        replay(fenced, Some("n1"), overlong);
         let other = submit_and_wait(&cm, basic_spec("other"));
 
         let mut pass = crate::scheduler_loop::test_pass(&cm);
         let started: HashSet<JobId> = pass.assignments.iter().map(|a| a.job_id).collect();
-        assert_eq!(started, HashSet::from([startable, other]));
+        assert_eq!(started, HashSet::from([startable, negative, other]));
 
         // Naming why the fenced job waits compares its limit with the reservation, and the guard
         // around the pass does not cover that.
