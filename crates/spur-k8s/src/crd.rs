@@ -4,6 +4,7 @@
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use spur_core::time_limit::MAX_TIME_LIMIT;
 
 /// SpurJob CRD spec — Kubernetes-native way to submit GPU jobs to Spur.
 ///
@@ -260,7 +261,7 @@ pub fn parse_k8s_memory_to_mb(s: &str) -> Option<u64> {
 /// Parse a duration string like "4h", "30m", "1h30m" into chrono::Duration.
 fn parse_duration_string(s: &str) -> Option<chrono::Duration> {
     let s = s.trim();
-    // Saturating, so that a limit too large to hold is still refused as too long.
+    // Saturating, so that a limit too large to hold still counts as too long.
     let mut total_secs: i64 = 0;
     let mut num_buf = String::new();
     let count = |digits: &str| (!digits.is_empty()).then(|| digits.parse().unwrap_or(i64::MAX));
@@ -287,8 +288,10 @@ fn parse_duration_string(s: &str) -> Option<chrono::Duration> {
         total_secs = total_secs.saturating_add(val.saturating_mul(60));
     }
 
-    (total_secs > 0)
-        .then(|| chrono::Duration::try_seconds(total_secs).unwrap_or(chrono::Duration::MAX))
+    // The controller refuses this. One that is not upgraded yet accepts any limit, and could not
+    // schedule a longer one.
+    let too_long = MAX_TIME_LIMIT.num_seconds() + 1;
+    (total_secs > 0).then(|| chrono::Duration::seconds(total_secs.min(too_long)))
 }
 
 #[cfg(test)]
@@ -420,6 +423,7 @@ mod tests {
         use spur_core::time_limit::{check_time_limit, TimeLimitError};
 
         for limit in [
+            "200000000000",
             "99999999999999999",
             "9999999999999999h",
             "9223372036854775807s1s",
@@ -431,6 +435,8 @@ mod tests {
                 Err(TimeLimitError::TooLong),
                 "{limit}"
             );
+            // A controller from before the check accepts it, and must still be able to schedule.
+            assert!(parsed <= MAX_TIME_LIMIT + chrono::Duration::seconds(1));
         }
     }
 
