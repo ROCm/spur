@@ -170,8 +170,7 @@ pub fn plugin_is_spur() -> bool {
 fn interceptor(_audience: &str) -> AuthInterceptor {
     let attach = match auth_plugin().as_str() {
         "spur" => CredAttach::NativeNeedsPing,
-        // Such a controller verifies nothing, and refuses a token it has no key for.
-        "none" => CredAttach::None,
+        // "none" as well: a permissive controller verifies a token it is sent even then.
         _ => load_token().map_or(CredAttach::None, |token| {
             MetadataValue::try_from(format!("Bearer {token}"))
                 .map_or(CredAttach::Unusable, CredAttach::Static)
@@ -344,13 +343,12 @@ mod tests {
 
     #[test]
     #[serial_test::serial(env_injection)]
-    fn a_token_is_sent_only_to_a_controller_that_verifies_one() {
-        let sent = |plugin| {
+    fn a_token_is_sent_under_every_plugin_that_may_verify_it() {
+        for plugin in ["jwt", "none"] {
             let request = call_with(plugin, "abc123").unwrap();
-            request.metadata().get("authorization").cloned()
-        };
-        assert_eq!(sent("jwt").unwrap(), "Bearer abc123");
-        assert_eq!(sent("none"), None);
+            let sent = request.metadata().get("authorization");
+            assert_eq!(sent.unwrap(), "Bearer abc123", "{plugin}");
+        }
     }
 
     #[test]
