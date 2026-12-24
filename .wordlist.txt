@@ -36,6 +36,7 @@ CIDR
 CIDRs
 CLI
 clippy
+CLI's
 CLIs
 ClusterIP
 CNI
@@ -76,6 +77,7 @@ DefMemPerGPU
 deployer
 deprovision
 Deregister
+descriptor's
 deserialize
 deserializes
 dev
@@ -348,6 +350,7 @@ spurauthd
 spurctld
 spurd
 SpurJob
+SpurJob's
 SpurJobs
 Spur's
 spurstepd
