@@ -921,6 +921,30 @@ fn health_job_target_node(name: &str) -> Option<&str> {
         .map(|(_, node)| node)
 }
 
+/// Whether the health system drained `node` to make room for its pending check.
+fn is_health_force_drained(node: &Node) -> bool {
+    matches!(node.state, NodeState::Drain | NodeState::Draining)
+        && node
+            .state_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(HEALTH_FORCE_DRAIN_PREFIX))
+}
+
+/// Why a pending health check can never run, or `None` if it still can. `node`
+/// is its target, `None` once removed.
+fn stuck_health_job_reason(job: &Job, node: Option<&Node>) -> Option<&'static str> {
+    if job.pending_reason == PendingReason::JobHoldMaxRequeue {
+        return Some("held at the requeue limit");
+    }
+    match node {
+        None => Some("node removed"),
+        Some(n) if n.state.is_unavailable() && !is_health_force_drained(n) => {
+            Some("node out of service")
+        }
+        Some(_) => None,
+    }
+}
+
 /// Whether two GPU stable_id lists hold the same set, ignoring order and
 /// duplicates. Used to skip a heartbeat reconcile whose reported set already
 /// matches the recorded slice.
@@ -4204,6 +4228,7 @@ impl ClusterManager {
         let now = std::time::Instant::now();
         let now_utc = Utc::now();
         let nodes = self.get_nodes();
+        self.cancel_stuck_health_jobs(&nodes);
 
         // Bound how many *distinct nodes* are in health activity at once so a
         // restart, failover, or first enable can't set off a fleet-wide check —
@@ -4223,16 +4248,10 @@ impl ClusterManager {
             }
             let interval = std::time::Duration::from_secs(check.interval_secs.max(1));
             for node in &nodes {
-                let force_draining = matches!(node.state, NodeState::Drain | NodeState::Draining)
-                    && node
-                        .state_reason
-                        .as_deref()
-                        .is_some_and(|r| r.starts_with(HEALTH_FORCE_DRAIN_PREFIX));
-
                 // A node we drained to make room for a starved check: resume it
                 // the moment it empties so the pending check dispatches. Driven
                 // off the durable drain reason, so it holds across a failover.
-                if force_draining {
+                if is_health_force_drained(node) {
                     if !self.node_has_running_jobs(&node.name) {
                         if let Err(e) =
                             self.update_node_state(&node.name, NodeState::Idle, None, None)
@@ -4292,6 +4311,31 @@ impl ClusterManager {
                             warn!(node = %node.name, check = %check.program, error = %e, "failed to submit health-check job")
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// End pending checks that cannot run. A check has no owner to release or
+    /// cancel it, and while it exists it holds a `max_unavailable` slot.
+    fn cancel_stuck_health_jobs(&self, nodes: &[Node]) {
+        let stuck: Vec<(JobId, String, &str)> = self
+            .jobs
+            .read()
+            .values()
+            .filter(|j| j.state == JobState::Pending)
+            .filter_map(|j| {
+                let target = health_job_target_node(&j.spec.name)?;
+                let node = nodes.iter().find(|n| n.name == target);
+                let why = stuck_health_job_reason(j, node)?;
+                Some((j.job_id, target.to_owned(), why))
+            })
+            .collect();
+        for (job_id, node, why) in stuck {
+            match self.cancel_job_as_system(job_id) {
+                Ok(()) => warn!(job_id, node = %node, why, "cancelled stuck health-check job"),
+                Err(e) => {
+                    warn!(job_id, node = %node, error = %e, "failed to cancel stuck health-check job")
                 }
             }
         }
@@ -19088,6 +19132,141 @@ state = "UP"
             4,
             "a dispatch still on the wire must not be treated as abandoned"
         );
+    }
+
+    /// A check that spent its automatic requeues on `node`, as the dispatch path leaves it.
+    fn health_job_held_at_max_requeue(cm: &ClusterManager, node: &str) -> JobId {
+        let job_id = pending_health_check(cm, node);
+        cm.hold_job_at_max_requeue(job_id, None).unwrap();
+        wait_for("check held at max requeue", || {
+            cm.get_job(job_id)
+                .is_some_and(|j| j.pending_reason == PendingReason::JobHoldMaxRequeue)
+        });
+        job_id
+    }
+
+    fn pending_health_check(cm: &ClusterManager, node: &str) -> JobId {
+        let check = cm.config().health.checks[0].clone();
+        let job_id = cm
+            .submit_health_job(0, &check, &cm.get_node(node).unwrap())
+            .unwrap();
+        wait_for("check pending", || {
+            cm.get_job(job_id)
+                .is_some_and(|j| j.state == JobState::Pending)
+        });
+        job_id
+    }
+
+    async fn health_cluster_checking_one_node_at_a_time(
+        dir: &TempDir,
+        nodes: &[&str],
+    ) -> Arc<ClusterManager> {
+        let mut cfg = config_with_checks(vec![health_check("/opt/nhc.sh", 300)]);
+        cfg.health.max_unavailable = "1".into();
+        let cm = test_cluster_with_config(dir, cfg).await;
+        for node in nodes {
+            register_node(&cm, node, 8, 16000);
+        }
+        cm
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_check_held_at_max_requeue_frees_its_slot() {
+        let dir = TempDir::new().unwrap();
+        let cm = health_cluster_checking_one_node_at_a_time(&dir, &["n1", "n2"]).await;
+        let held = health_job_held_at_max_requeue(&cm, "n1");
+
+        cm.run_node_health_pass();
+
+        assert_eq!(cm.get_job(held).unwrap().state, JobState::Cancelled);
+        assert!(
+            cm.pending_health_job(0, "n2").is_some(),
+            "the freed slot must go to the next node"
+        );
+        assert_eq!(
+            cm.get_node("n1").unwrap().state,
+            NodeState::Idle,
+            "a check that never ran says nothing about the node"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_health_check_ends_when_its_node_leaves_service() {
+        for state in [NodeState::Down, NodeState::Drain] {
+            let dir = TempDir::new().unwrap();
+            let cm = health_cluster_checking_one_node_at_a_time(&dir, &["n1", "n2"]).await;
+            let stuck = pending_health_check(&cm, "n1");
+            cm.update_node_state("n1", state, Some("maintenance".into()), None)
+                .unwrap();
+            wait_for("n1 out of service", || {
+                cm.get_node("n1").is_some_and(|n| n.state == state)
+            });
+
+            cm.run_node_health_pass();
+
+            assert_eq!(
+                cm.get_job(stuck).unwrap().state,
+                JobState::Cancelled,
+                "node {state:?}"
+            );
+            assert!(cm.pending_health_job(0, "n2").is_some(), "node {state:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_health_check_ends_when_its_node_is_gone() {
+        let dir = TempDir::new().unwrap();
+        let cm = health_cluster_checking_one_node_at_a_time(&dir, &["n1", "n2"]).await;
+        let stuck = pending_health_check(&cm, "n1");
+        cm.nodes.write().remove("n1");
+
+        cm.run_node_health_pass();
+
+        assert_eq!(cm.get_job(stuck).unwrap().state, JobState::Cancelled);
+        assert!(cm.pending_health_job(0, "n2").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_pass_keeps_checks_that_can_still_run() {
+        let dir = TempDir::new().unwrap();
+        let cm = health_cluster_checking_one_node_at_a_time(&dir, &["n1", "n2", "n3", "n4"]).await;
+        let waiting = pending_health_check(&cm, "n1");
+        let operator_held = pending_health_check(&cm, "n2");
+        cm.hold_job(operator_held).unwrap();
+        let making_room = pending_health_check(&cm, "n3");
+        cm.update_node_state(
+            "n3",
+            NodeState::Drain,
+            Some(format!("{HEALTH_FORCE_DRAIN_PREFIX}running overdue check")),
+            None,
+        )
+        .unwrap();
+        let running = pending_health_check(&cm, "n4");
+        let res = scalar_alloc(1, 1000);
+        cm.start_job(
+            running,
+            vec!["n4".into()],
+            res.clone(),
+            per_node_for(&["n4"], res),
+        )
+        .unwrap();
+        wait_for("setup applied", || {
+            cm.get_job(operator_held)
+                .is_some_and(|j| j.pending_reason == PendingReason::Held)
+                && cm
+                    .get_node("n3")
+                    .is_some_and(|n| n.state == NodeState::Drain)
+                && cm
+                    .get_job(running)
+                    .is_some_and(|j| j.state == JobState::Running)
+        });
+
+        cm.run_node_health_pass();
+
+        for job_id in [waiting, operator_held, making_room] {
+            assert_eq!(cm.get_job(job_id).unwrap().state, JobState::Pending);
+        }
+        assert_eq!(cm.get_job(running).unwrap().state, JobState::Running);
     }
 
     /// Submit a health check via the pass and drive it to Running on `node`,

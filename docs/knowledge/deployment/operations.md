@@ -79,6 +79,10 @@ they share the WAL schema.
 - Only responding nodes in `Idle`, `Allocated`, or `Mixed` are checked
   (`node_off_limits_for_health`); down, drained, and not-responding nodes are
   skipped.
+- Every non-terminal check job holds a `max_unavailable` slot, so each pass
+  first cancels pending checks that cannot run (`cancel_stuck_health_jobs`):
+  held at `JobHoldMaxRequeue`, or on a node that is removed or out of service.
+  A node drained to make room for its check keeps it.
 
 ## K8s operator deployment
 
