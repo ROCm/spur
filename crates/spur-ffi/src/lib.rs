@@ -78,14 +78,7 @@ pub extern "C" fn slurm_submit_batch_job(
             num_nodes: desc.min_nodes,
             num_tasks: desc_num_tasks(desc.num_tasks),
             cpus_per_task: desc.cpus_per_task,
-            time_limit: if desc.time_limit > 0 {
-                Some(prost_types::Duration {
-                    seconds: desc.time_limit as i64 * 60,
-                    nanos: 0,
-                })
-            } else {
-                None
-            },
+            time_limit: desc_time_limit(desc.time_limit),
             ..Default::default()
         };
 
@@ -420,9 +413,30 @@ fn free_c_str(ptr: *mut c_char) {
     }
 }
 
+/// Map a descriptor's time limit to the proto field. Slurm's `NO_VAL` and `INFINITE`, its two
+/// highest values, ask for no limit as 0 does: sent as minutes, they would be refused as too long.
+fn desc_time_limit(raw: c_uint) -> Option<prost_types::Duration> {
+    match raw {
+        0 | 0xffff_fffe | 0xffff_ffff => None,
+        minutes => Some(prost_types::Duration {
+            seconds: i64::from(minutes) * 60,
+            nanos: 0,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desc_time_limit_maps_every_way_to_ask_for_none_to_unset() {
+        // Slurm's NO_VAL and INFINITE; the latter is also this library's NO_VAL.
+        for none in [0, 0xffff_fffe, 0xffff_ffff] {
+            assert_eq!(desc_time_limit(none), None, "{none:#x}");
+        }
+        assert_eq!(desc_time_limit(90).map(|limit| limit.seconds), Some(5400));
+    }
 
     #[test]
     fn desc_num_tasks_maps_no_val_to_unset() {
