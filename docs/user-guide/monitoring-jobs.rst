@@ -458,6 +458,11 @@ to a name, or a node whose reason predates provenance tracking, renders as
 ``Reason=<text> [<user>@<timestamp>]`` when a set-time is recorded, and the REST
 node object carries ``reason_uid`` and ``reason_time`` fields.
 
+``scontrol show node`` prints Slurm's ``NodeAddr=`` and ``NodeHostName=`` after
+``NodeName=``: the address the node's agent registered (else the node name) and the
+node's OS hostname (else the node name). Tools that reach a job on its node, such as
+port forwarding or SSH into the job, read ``NodeAddr``.
+
 ``scontrol show node`` ends its ``CPUTot=`` line with Slurm's ``Sockets=``,
 ``CoresPerSocket=`` and ``ThreadsPerCore=``, derived from the CPU topology the
 node's agent reported: cores and threads are divided evenly as ``slurmd`` does,
