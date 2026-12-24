@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::job::JobSpec;
 use crate::spur_env::SpurEnv;
+use crate::time_limit::MAX_TIME_LIMIT;
 
 pub type JobId = u32;
 
@@ -786,13 +787,13 @@ fn take_i64(key: &str, value: &serde_json::Value) -> anyhow::Result<i64> {
 }
 
 /// Fail closed on a walltime a hook must not set: negative (would slip past the
-/// partition max-time cap) or so large it overflows `Duration::try_minutes`.
+/// partition max-time cap) or longer than a job may have.
 fn take_time_limit_minutes(value: &serde_json::Value) -> anyhow::Result<i64> {
     let minutes = take_i64("time_limit_minutes", value)?;
     if minutes < 0 {
         anyhow::bail!("job_submit field `time_limit_minutes` must not be negative");
     }
-    if chrono::Duration::try_minutes(minutes).is_none() {
+    if minutes > MAX_TIME_LIMIT.num_minutes() {
         anyhow::bail!("job_submit field `time_limit_minutes` is out of range");
     }
     Ok(minutes)
@@ -1755,9 +1756,13 @@ mod tests {
     fn time_limit_minutes_rejects_negative_and_huge() {
         assert!(parse_submit_changes(r#"{"time_limit_minutes": -1}"#).is_err());
         assert!(parse_submit_changes(r#"{"time_limit_minutes": 9223372036854775807}"#).is_err());
-        // A sane positive value is still accepted.
-        let c = parse_submit_changes(r#"{"time_limit_minutes": 60}"#).unwrap();
-        assert_eq!(c.time_limit_minutes, Some(60));
+        // One minute more than a job may have, although a `Duration` holds it.
+        assert!(parse_submit_changes(r#"{"time_limit_minutes": 4294967296}"#).is_err());
+        for accepted in [60, 4_294_967_295] {
+            let json = format!(r#"{{"time_limit_minutes": {accepted}}}"#);
+            let c = parse_submit_changes(&json).unwrap();
+            assert_eq!(c.time_limit_minutes, Some(accepted));
+        }
     }
 
     #[test]
