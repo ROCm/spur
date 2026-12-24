@@ -251,8 +251,16 @@ pub struct SbatchArgs {
     pub container_readonly: bool,
 
     /// Mount user home directory in container
-    #[arg(long, overrides_with = "container_mount_home")]
+    #[arg(long, overrides_with_all = ["container_mount_home", "no_container_mount_home"])]
     pub container_mount_home: bool,
+
+    /// Do not mount the home directory: the default, spelled as in pyxis
+    #[arg(long, overrides_with_all = ["container_mount_home", "no_container_mount_home"])]
+    pub no_container_mount_home: bool,
+
+    /// Accepted for pyxis compatibility (hidden no-op): the container root is already writable
+    #[arg(long, hide = true)]
+    pub container_writable: bool,
 
     /// Set environment variable inside container (KEY=VAL)
     #[arg(long)]
@@ -618,6 +626,18 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
         };
     }
 
+    // Two spellings of one choice (`--requeue`/`--no-requeue`, a node list inline or from
+    // a file): an explicit command-line answer in either spelling wins, so the pair moves
+    // together. The clap ids are the field names.
+    macro_rules! fallback_pair {
+        ($a:ident, $b:ident) => {
+            if is_default(cli_matches, stringify!($a)) && is_default(cli_matches, stringify!($b)) {
+                out.$a = dir.$a;
+                out.$b = dir.$b;
+            }
+        };
+    }
+
     fallback!(job_name, "job_name");
     fallback!(partition, "partition");
     fallback!(account, "account");
@@ -639,10 +659,7 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(error, "error");
     fallback!(qos, "qos");
     fallback!(dependency, "dependency");
-    if is_default(cli_matches, "nodelist") && is_default(cli_matches, "nodefile") {
-        out.nodelist = dir.nodelist;
-        out.nodefile = dir.nodefile;
-    }
+    fallback_pair!(nodelist, nodefile);
     fallback!(exclude, "exclude");
     fallback!(constraint, "constraint");
     fallback!(reservation, "reservation");
@@ -657,12 +674,7 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(open_mode, "open_mode");
     fallback!(mpi, "mpi");
     fallback!(script_placement, "script_placement");
-    // `--requeue` and `--no-requeue` are two spellings of one choice, same as
-    // nodelist/nodefile: an explicit command-line answer of either spelling wins.
-    if is_default(cli_matches, "requeue") && is_default(cli_matches, "no_requeue") {
-        out.requeue = dir.requeue;
-        out.no_requeue = dir.no_requeue;
-    }
+    fallback_pair!(requeue, no_requeue);
     fallback!(exclusive, "exclusive");
     fallback!(hold, "hold");
     fallback!(comment, "comment");
@@ -673,7 +685,7 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(container_workdir, "container_workdir");
     fallback!(container_name, "container_name");
     fallback!(container_readonly, "container_readonly");
-    fallback!(container_mount_home, "container_mount_home");
+    fallback_pair!(container_mount_home, no_container_mount_home);
     fallback!(container_entrypoint, "container_entrypoint");
     fallback!(container_remap_root, "container_remap_root");
     fallback!(container_auth_socket, "container_auth_socket");
@@ -1553,6 +1565,23 @@ echo "hello world"
         let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
         let cli: Vec<String> = cli.iter().map(|s| s.to_string()).collect();
         resolve_sbatch_args(&directives, &cli).expect("parse failed")
+    }
+
+    #[test]
+    fn pyxis_container_flags_are_accepted() {
+        let args = parse_merged(
+            &["--container-mount-home", "--container-writable"],
+            &["sbatch", "--no-container-mount-home"],
+        );
+        assert!(
+            !args.container_mount_home,
+            "CLI --no-container-mount-home wins"
+        );
+        let args = parse_merged(
+            &["--no-container-mount-home"],
+            &["sbatch", "--container-mount-home"],
+        );
+        assert!(args.container_mount_home);
     }
 
     #[test]
