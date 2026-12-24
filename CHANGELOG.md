@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.18.0](https://github.com/ROCm/spur/compare/v0.17.0...v0.18.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **spurctld:** apply reconfigured settings on every controller ([#1484](https://github.com/ROCm/spur/issues/1484))
+* **spurd:** give typed srun steps their own NICs ([#1481](https://github.com/ROCm/spur/issues/1481))
+* **spur-devices:** stop scheduling an AI NIC's physical function while its virtual functions are enabled ([#1476](https://github.com/ROCm/spur/issues/1476))
+* **spur-cli:** scontrol show topology no longer prints the GPU fabric membership view; use scontrol topology show or spur control topology show.
+* **accounting:** select sacct history by window overlap as in Slurm ([#1409](https://github.com/ROCm/spur/issues/1409))
+
+### Features
+
+* **spur-cli:** print scontrol show topology in slurm format ([#1439](https://github.com/ROCm/spur/issues/1439)) ([3b1d4f8](https://github.com/ROCm/spur/commit/3b1d4f89beb935b06377cbc01a09def7676b437b))
+* **spur-core:** parse slurm topology.yaml and topology.conf ([#1436](https://github.com/ROCm/spur/issues/1436)) ([736edea](https://github.com/ROCm/spur/commit/736edea370c823a7363c03a63aa747067ac08fd4))
+* **spur-core:** place a job's AI NICs next to its GPUs ([#1451](https://github.com/ROCm/spur/issues/1451)) ([50beefc](https://github.com/ROCm/spur/commit/50beefca42518cba9dec0b16d5c06f036f03f2f5))
+* **spur-devices:** report each AI NIC's PCIe root ([#1450](https://github.com/ROCm/spur/issues/1450)) ([85d1ce1](https://github.com/ROCm/spur/commit/85d1ce166edfef41b3c0bc677aafde11ee84b5cf))
+* **spur-sched:** enforce tree topologies from the topology file ([#1440](https://github.com/ROCm/spur/issues/1440)) ([c454838](https://github.com/ROCm/spur/commit/c454838f2da9f383c64c214a7ebe1083eab31111))
+* **spurctld:** load named topologies from a topology file ([#1437](https://github.com/ROCm/spur/issues/1437)) ([ba14858](https://github.com/ROCm/spur/commit/ba1485866b393140ed415936d83980849b3524ca))
+* **spurctld:** select a topology per partition ([#1438](https://github.com/ROCm/spur/issues/1438)) ([8a21e18](https://github.com/ROCm/spur/commit/8a21e18e9b53d9b139a0629cd8aadb65dcc48fc1))
+* **spurd:** give the node prolog the PCI addresses of a job's AI NICs ([#1458](https://github.com/ROCm/spur/issues/1458)) ([282b6cd](https://github.com/ROCm/spur/commit/282b6cd5cb0845718c944a0e7390b2ab61801bda))
+* **spurd:** give typed srun steps their own NICs ([#1481](https://github.com/ROCm/spur/issues/1481)) ([3e2177b](https://github.com/ROCm/spur/commit/3e2177bec317b2cdfbb35172e7371a59ef17260b))
+
+
+### Bug Fixes
+
+* **accounting:** select sacct history by window overlap as in Slurm ([#1409](https://github.com/ROCm/spur/issues/1409)) ([1738e90](https://github.com/ROCm/spur/commit/1738e90c6468eeecf3256d62e7c17e530fddbaac))
+* **spur-devices:** stop scheduling an AI NIC's physical function while its virtual functions are enabled ([#1476](https://github.com/ROCm/spur/issues/1476)) ([a540bab](https://github.com/ROCm/spur/commit/a540bab8aec3c8b037ae2b1dd9145292e7487da0))
+* **spur-proto:** keep request bytes out of the default decode-failure log ([#1431](https://github.com/ROCm/spur/issues/1431)) ([4b5ddcd](https://github.com/ROCm/spur/commit/4b5ddcda8a33235f12b03db4939328acdd4d2d93))
+* **spurctld:** apply reconfigured settings on every controller ([#1484](https://github.com/ROCm/spur/issues/1484)) ([1c29ce9](https://github.com/ROCm/spur/commit/1c29ce974ab6fd5a523047a7c4fc47e175561a58))
+* **spurctld:** cancel a standalone srun when PrologSlurmctld fails ([#1473](https://github.com/ROCm/spur/issues/1473)) ([c456c4f](https://github.com/ROCm/spur/commit/c456c4f31e6a8f05719314472feac8ba00cc6782))
+* **spurctld:** do not charge a node for a job that already ended ([#1223](https://github.com/ROCm/spur/issues/1223)) ([96f2f7d](https://github.com/ROCm/spur/commit/96f2f7ddd6fdf75e6584b6766e2a9e7c33f389d4))
+* **spurctld:** keep a reclaimed job off the capacity freed for its reclaimer ([#988](https://github.com/ROCm/spur/issues/988)) ([4949437](https://github.com/ROCm/spur/commit/494943725457e2a00ca53aa6be2abe8a0968b7ca))
+* **spurctld:** keep karma counters across failed leadership confirmations ([#1475](https://github.com/ROCm/spur/issues/1475)) ([7e736b8](https://github.com/ROCm/spur/commit/7e736b8ce83220c88325f7e6e134c742c641a044))
+* **spurctld:** log the decode-failure warning when the status is percent-encoded ([#1432](https://github.com/ROCm/spur/issues/1432)) ([92aff86](https://github.com/ROCm/spur/commit/92aff866f74db8a0248d81a1387d183d949882ab))
+* **spurctld:** reject contradictory launch flags at submit ([#1466](https://github.com/ROCm/spur/issues/1466)) ([24bb99c](https://github.com/ROCm/spur/commit/24bb99c596aca2d3003b70d641e9320dfe50f0f8))
+* **spurctld:** stop warning when a forwarded read misses on the leader ([#1478](https://github.com/ROCm/spur/issues/1478)) ([1653ec6](https://github.com/ROCm/spur/commit/1653ec6a68e492144587c70d595e1a4b01e366af))
+* **spurd:** clean orphan job spools during startup ([#1278](https://github.com/ROCm/spur/issues/1278)) ([b7200db](https://github.com/ROCm/spur/commit/b7200dbdff9abea76c0d3d919f6d2dcbda6be14d))
+* **spurd:** deregister when stopped during startup ([#1472](https://github.com/ROCm/spur/issues/1472)) ([c1f2345](https://github.com/ROCm/spur/commit/c1f2345b014d6440e74e2f50e63f87d3b697f8ae))
+* **spurd:** keep job command lines out of the default agent log ([#1433](https://github.com/ROCm/spur/issues/1433)) ([19be21c](https://github.com/ROCm/spur/commit/19be21c013f434949a7a8bf8257d9194b94e68f2))
+* **spurd:** keep the allocation's NIC env in container jobs ([#1486](https://github.com/ROCm/spur/issues/1486)) ([f0ea9c8](https://github.com/ROCm/spur/commit/f0ea9c859122ac32ee1616c58a7bdf9e22cc060b))
+
 ## [0.17.0](https://github.com/ROCm/spur/compare/v0.16.0...v0.17.0) (2026-12-09)
 
 
