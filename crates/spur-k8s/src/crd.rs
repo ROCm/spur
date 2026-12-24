@@ -503,6 +503,42 @@ mod tests {
         assert_eq!(gpus(0, None), None);
     }
 
+    /// Clusters install the file, not the type. A default left in it would come back unnoticed: the
+    /// API server fills one in before the operator sees the job.
+    #[test]
+    fn the_shipped_crd_matches_the_type() {
+        use kube::CustomResourceExt;
+
+        /// Without the line breaks of descriptions and the empty lists that only one side writes.
+        fn comparable(value: serde_json::Value) -> serde_json::Value {
+            use serde_json::Value;
+            match value {
+                Value::Object(fields) => fields
+                    .into_iter()
+                    .filter(|(_, value)| value.as_array().is_none_or(|list| !list.is_empty()))
+                    .map(|(name, value)| match value {
+                        Value::String(text) if name == "description" => {
+                            let words: Vec<&str> = text.split_whitespace().collect();
+                            (name, Value::String(words.join(" ")))
+                        }
+                        other => (name, comparable(other)),
+                    })
+                    .collect(),
+                Value::Array(list) => list.into_iter().map(comparable).collect(),
+                other => other,
+            }
+        }
+
+        let shipped = include_str!("../../../examples/k8s/spurjob-crd.yaml");
+        let shipped: serde_json::Value = serde_saphyr::from_str(shipped).unwrap();
+        let generated = serde_json::to_value(SpurJob::crd()).unwrap();
+        assert_eq!(
+            comparable(shipped),
+            comparable(generated),
+            "`cargo run -p spur-k8s --example export-crd` prints what the file has to say"
+        );
+    }
+
     #[test]
     fn a_spurjob_without_cpus_per_task_leaves_the_controller_to_size_it() {
         let sized = |cpus_per_task| {

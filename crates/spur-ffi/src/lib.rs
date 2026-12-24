@@ -719,6 +719,16 @@ mod tests {
     }
 
     #[test]
+    fn a_program_may_call_from_a_runtime_of_its_own() {
+        let controller = StubController::exclusive();
+        let own = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        own.block_on(async { slurm_kill_job(1, 0, 0) });
+        assert_eq!(controller.take_calls().len(), 1);
+    }
+
+    #[test]
     fn a_call_that_panics_fails() {
         let call = async { panic!("not across the C boundary") };
         assert_eq!(within::<()>(CALL_DEADLINE, call), None);

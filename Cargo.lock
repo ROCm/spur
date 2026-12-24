@@ -3535,6 +3535,7 @@ dependencies = [
  "prost-types",
  "schemars",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "spur-core",
  "spur-proto",
