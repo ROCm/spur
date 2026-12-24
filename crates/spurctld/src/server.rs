@@ -2773,7 +2773,7 @@ impl SlurmController for ControllerService {
             self.cluster.config().scheduler.max_user_priority,
         );
 
-        let time_limit = req.time_limit.map(|d| chrono::Duration::seconds(d.seconds));
+        let time_limit = req.time_limit.map(duration_from_proto);
         let may_raise_time_limit =
             caller_is_privileged || self.caller_is_operator(__identity.as_ref());
         self.cluster
@@ -6384,6 +6384,17 @@ fn refuse_tmpfs_on_old_agent(
     )))
 }
 
+/// Saturates where `Duration::seconds` panics, so `check_time_limit` refuses such a limit like any
+/// other that is out of range.
+fn duration_from_proto(duration: prost_types::Duration) -> chrono::Duration {
+    let out_of_range = if duration.seconds < 0 {
+        chrono::Duration::MIN
+    } else {
+        chrono::Duration::MAX
+    };
+    chrono::Duration::try_seconds(duration.seconds).unwrap_or(out_of_range)
+}
+
 fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
     let mut gres = spec.gres;
     for lic in &spec.licenses {
@@ -6472,10 +6483,8 @@ fn proto_to_job_spec(spec: JobSpec) -> Result<spur_core::job::JobSpec, Status> {
             Some(spec.stdin_path)
         },
         environment: spec.environment,
-        time_limit: spec
-            .time_limit
-            .map(|d| chrono::Duration::seconds(d.seconds)),
-        time_min: spec.time_min.map(|d| chrono::Duration::seconds(d.seconds)),
+        time_limit: spec.time_limit.map(duration_from_proto),
+        time_min: spec.time_min.map(duration_from_proto),
         qos: if spec.qos.is_empty() {
             None
         } else {
@@ -9206,6 +9215,46 @@ mod tests {
             .expect_err("empty batch must not be admitted");
         assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(status.message(), "job script or argv is required");
+        assert!(service.cluster.get_job(1).is_none());
+    }
+
+    /// Limits in seconds that a `Duration` cannot hold, and that no date can have added to it.
+    const OVERLONG_TIME_LIMITS: [i64; 2] = [i64::MAX, 12_000_000_000_000];
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_job_refuses_an_overlong_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let spec = spur_proto::proto::JobSpec {
+            name: "overlong".into(),
+            user: "testuser".into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            script: "#!/bin/sh\ntrue\n".into(),
+            ..Default::default()
+        };
+        for seconds in OVERLONG_TIME_LIMITS {
+            let overlong = Some(prost_types::Duration { seconds, nanos: 0 });
+            let with_limit = spur_proto::proto::JobSpec {
+                time_limit: overlong,
+                ..spec.clone()
+            };
+            let with_minimum = spur_proto::proto::JobSpec {
+                time_min: overlong,
+                ..spec.clone()
+            };
+            for spec in [with_limit, with_minimum] {
+                let status = service
+                    .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
+                    .await
+                    .expect_err("a limit no date can have added to it must not be admitted");
+                assert_eq!(status.code(), Code::InvalidArgument, "{seconds}");
+                assert_eq!(
+                    status.message(),
+                    "requested time limit must be at most 4294967295 minutes"
+                );
+            }
+        }
         assert!(service.cluster.get_job(1).is_none());
     }
 
@@ -16777,6 +16826,29 @@ mod tests {
             None,
             "a denied update must not mutate the job"
         );
+    }
+
+    /// The job has no limit yet, so setting one is not a raise and its owner may do it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_job_refuses_an_overlong_time_limit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let job_id = running_job_owned_by(&svc, "ubuntu").await;
+        assert_eq!(svc.cluster.get_job(job_id).unwrap().spec.time_limit, None);
+
+        for seconds in OVERLONG_TIME_LIMITS {
+            let status = svc
+                .update_job(Request::new(UpdateJobRequest {
+                    job_id,
+                    time_limit: Some(prost_types::Duration { seconds, nanos: 0 }),
+                    user: "ubuntu".into(),
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a limit no date can have added to it must not be set");
+            assert_eq!(status.code(), Code::InvalidArgument, "{seconds}");
+            assert_eq!(svc.cluster.get_job(job_id).unwrap().spec.time_limit, None);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

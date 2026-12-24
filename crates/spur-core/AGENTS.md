@@ -15,6 +15,7 @@ Shared types for every other crate. General WAL schema rules are in root
 - `#[serde(skip)]` fields are leader-local or per-pass and must stay unpersisted: `Job::preferred_nodes`, `Job::last_sched_eval` (replicating it would be a Raft write storm), `Node::layout_blocked_cpus` (from heartbeats).
 - `Node::reserved_picks` is snapshot-persisted because `core_layout` is not, so every replica and replay recomputes sticky per-GPU picks from the same history.
 - `truncate_step_name()` must be applied before proposing, never in apply/restore.
+- `JobSpec.time_limit` is at most `MAX_TIME_LIMIT` (`time_limit.rs`), so code may add it to a date; a longer one overflows `chrono`, which panics. `check_time_limit` refuses it in `submit_job` and `update_job`, `take_time_limit_minutes` refuses it from a `job_submit` hook, `submit_health_job` shortens the configured timeout, and deserializing shortens one an older controller stored. Any new way to set a limit needs the same bound.
 
 ## Job state pitfalls
 

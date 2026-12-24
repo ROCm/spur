@@ -717,6 +717,8 @@ pub struct JobSpec {
     pub environment: HashMap<String, String>,
 
     // Time
+    /// At most [`MAX_TIME_LIMIT`](crate::time_limit::MAX_TIME_LIMIT), so a date can have it added.
+    #[serde(default, deserialize_with = "crate::time_limit::deserialize_stored")]
     pub time_limit: Option<chrono::Duration>,
     pub time_min: Option<chrono::Duration>,
 
