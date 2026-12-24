@@ -123,6 +123,10 @@ pub struct SallocArgs {
     #[arg(long)]
     pub exclusive: bool,
 
+    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
+    #[arg(long)]
+    pub switches: Option<String>,
+
     /// Start the shell as an interactive step on the first allocated node
     /// (overrides `[salloc] use_interactive_step`)
     #[arg(long, overrides_with = "no_interactive_step")]
@@ -445,7 +449,11 @@ fn build_salloc_job_spec(
         .transpose()?
         .unwrap_or(0);
 
+    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
+
     Ok(JobSpec {
+        req_switch,
+        wait4switch,
         name: args
             .job_name
             .clone()
@@ -523,6 +531,12 @@ fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
 /// Applies `SALLOC_*`/`SPUR_*` env defaults to any flag not set on the
 /// command line (see crate AGENTS.md "Environment variable precedence").
 fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::error::Result<()> {
+    crate::switches::apply_env(
+        matches,
+        &mut args.switches,
+        &["SALLOC_REQ_SWITCH"],
+        &["SALLOC_WAIT4SWITCH"],
+    );
     apply_str(
         matches,
         "partition",

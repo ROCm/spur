@@ -473,6 +473,8 @@ pub const SPEC_K8S_CLUSTER: char = '@';
 pub const SPEC_K8S_PHASE: char = '^';
 pub const SPEC_K8S_CONTROL_PLANE: char = '&';
 pub const SPEC_K8S_API: char = '~';
+pub const SPEC_REQ_SWITCH: char = '<';
+pub const SPEC_WAIT4SWITCH: char = '>';
 
 /// Header names for squeue format specifiers.
 pub fn squeue_header(spec: char) -> &'static str {
@@ -511,6 +513,8 @@ pub fn squeue_header(spec: char) -> &'static str {
         SPEC_K8S_PHASE => "K8S_PHASE",
         SPEC_K8S_CONTROL_PLANE => "K8S_CONTROL_PLANE",
         SPEC_K8S_API => "K8S_API",
+        SPEC_REQ_SWITCH => "REQ_SWITCH",
+        SPEC_WAIT4SWITCH => "WAIT4SWITCH",
         _ => "?",
     }
 }

@@ -84,13 +84,20 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   `placement_topologies` (immediate-trial cost) and `topology_splits_partitions` (per-partition
   plans) all read it; a rule added to only one of them makes placement disagree with its cost or
   its partition split. Trial cost per candidate node is depth² plus the job's node count for a hint,
-  times the most switches above any leaf for an enforced tree, so unshaped jobs pay nothing.
+  times the most switches above any leaf for an enforced tree, plus (switches above + 2) · log n
+  for a job with a switch count; unshaped jobs pay nothing. These bounds assume an immediate trial
+  sees one start time (it keeps only nodes free now); trials over future starts must revisit them.
 - An enforced tree routes multi-node placement through `topology::place_in_tree`: one switch, the
   earliest start, then the lowest level, then the fewest candidates free by that start. Membership
   follows every parent (`TopologyTree::switches_above`), as Slurm builds a switch's nodes from all
   its children; `Switch::parent` keeps only the first, for distances. Leaves without a common parent
   are never combined, and a job no switch can hold reports `TopologyUnavailable` (`Resources` plus a
   description). Immediate placement shares `plan_placement`, so trials obey it.
+- `--switches` (`JobSpec::switches`) caps the leaves while `SwitchRequest::still_waiting`, counted
+  from the later of submit and begin time; failures there are `SwitchesUnavailable`. The wait is
+  resolved against `max_switch_wait_secs` at submit, because the scheduler has no config. A switch
+  request also opts a job into the tree under `TopoOptional` (`topology::requests_switches`, read by
+  `topology_shape`).
 - **Common-window convergence:** per-node earliest starts converge to their max, and the common
   start is revalidated against reservations on every node (shifting forward can enter a
   reservation window on an otherwise-clear node), iterating until stable or a 365-day horizon.
