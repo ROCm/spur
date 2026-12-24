@@ -14,12 +14,13 @@ spur-core = { path = "../spur-core" }
 spur-proto = { path = "../spur-proto" }
 spur-client = { path = "../spur-client" }
 chrono = { workspace = true }
+nix = { workspace = true, features = ["user"] }
 tokio = { workspace = true }
 
 [dev-dependencies]
 spur-core = { path = "../spur-core", features = ["launch-contract"] }
+prost = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
 tonic = { workspace = true }
 
 [lints]

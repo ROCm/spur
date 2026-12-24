@@ -90,11 +90,12 @@ REST-specific invariants are in `crates/spurctld/AGENTS.md`.
 - It builds the job through `JobRequest` (`../execution/job-execution.md`, "Launch kind"). A
   request the shared rules refuse returns -1 without a call to the controller.
 - The controller address is `SLURM_CONTROLLER_ADDR`, else the CLI's (`SPUR_CONTROLLER_ADDR`,
-  then `[controller] hosts`), else `http://localhost:6817`. Calls carry the user's credential,
-  so localhost must never win over a configured controller.
+  then `[controller] hosts`), else `http://localhost:6817`. Only a controller that one of these
+  names gets the user's credential: on an assumed localhost, any local user may be listening.
 - Calls authenticate as the user running the process, through the same client as the CLI
   (`spur_client::auth::connect`): a credential minted on the host under `plugin = "spur"`,
-  else the user's JWT. Without a JWT the call goes out anonymous.
+  else the user's JWT. Requests also name that user, which is what a controller goes by when a
+  call has no credential.
 - To use it in place of libslurm, symlink `libslurm.so` to `libspur_compat.so`
   or relink the consumer; `LD_LIBRARY_PATH` alone does not make `-lslurm`
   resolve to the compat library.

@@ -230,6 +230,20 @@ pub fn wrap_with_audience(channel: Channel, audience: &str) -> AuthChannel {
 /// Native `plugin = "spur"` first calls unauthenticated Ping to learn the
 /// verifier's audience and boot epoch, then mints against those values.
 pub async fn connect(endpoints: &str) -> anyhow::Result<AuthChannel> {
+    let channel = dial(endpoints).await?;
+    if plugin_is_spur() {
+        return wrap_after_controller_ping(channel).await;
+    }
+    Ok(InterceptedService::new(channel, interceptor(endpoints)))
+}
+
+/// [`connect`] without a credential, for an address nobody vouches for.
+pub async fn connect_anonymous(endpoints: &str) -> anyhow::Result<AuthChannel> {
+    let channel = dial(endpoints).await?;
+    Ok(InterceptedService::new(channel, AuthInterceptor::default()))
+}
+
+async fn dial(endpoints: &str) -> anyhow::Result<Channel> {
     let cfg = spurd_config();
     let timeouts = crate::ChannelTimeouts {
         connect: cfg.controller_connect_timeout(),
@@ -237,10 +251,7 @@ pub async fn connect(endpoints: &str) -> anyhow::Result<AuthChannel> {
         keep_alive_timeout: cfg.controller_keepalive_timeout(),
     };
     let (channel, _) = crate::connect_channel_tracked_with_timeouts(endpoints, timeouts).await?;
-    if plugin_is_spur() {
-        return wrap_after_controller_ping(channel).await;
-    }
-    Ok(InterceptedService::new(channel, interceptor(endpoints)))
+    Ok(channel)
 }
 
 pub async fn wrap_after_controller_ping(channel: Channel) -> anyhow::Result<AuthChannel> {

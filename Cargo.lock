@@ -3508,6 +3508,8 @@ name = "spur-ffi"
 version = "0.17.0"
 dependencies = [
  "chrono",
+ "nix",
+ "prost",
  "serde_json",
  "spur-client",
  "spur-core",

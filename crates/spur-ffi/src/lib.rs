@@ -11,10 +11,10 @@ mod types;
 use std::ffi::{CStr, CString};
 use std::future::Future;
 use std::os::raw::{c_char, c_int, c_uint};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
-use spur_client::auth::AuthChannel;
+use spur_client::auth::{self, AuthChannel};
 use spur_core::job_request::{JobRequest, Sizing, Work};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 
@@ -24,42 +24,94 @@ use types::*;
 /// hook may run, so that a submission the controller is still working on is not reported as failed.
 const CALL_DEADLINE: Duration = Duration::from_secs(60);
 
-/// Global controller address, resolved on the first call.
-static CONTROLLER_ADDR: OnceLock<String> = OnceLock::new();
+/// The controller every call goes to, found on the first one.
+static CONTROLLER: OnceLock<Controller> = OnceLock::new();
 
-fn controller_addr() -> &'static str {
-    CONTROLLER_ADDR.get_or_init(|| {
-        let env = |name: &str| std::env::var(name).ok();
-        resolve_controller_addr(env, spur_client::spur_config::controller_endpoints)
+struct Controller {
+    endpoints: String,
+    /// Whether the user or the config names it, rather than the library assuming it.
+    named: bool,
+}
+
+impl Controller {
+    /// `SLURM_CONTROLLER_ADDR`, else the controller the CLI would use, else localhost.
+    fn find(
+        env: impl Fn(&str) -> Option<String>,
+        configured: impl FnOnce() -> Option<String>,
+    ) -> Self {
+        let set = |name| env(name).filter(|addr| !addr.trim().is_empty());
+        let named = set("SLURM_CONTROLLER_ADDR")
+            .or_else(|| set("SPUR_CONTROLLER_ADDR"))
+            .or_else(configured);
+        Self {
+            named: named.is_some(),
+            endpoints: named.unwrap_or_else(|| "http://localhost:6817".into()),
+        }
+    }
+
+    /// The user's credential goes only to a named controller: on an assumed localhost, any local
+    /// user may be the one listening.
+    async fn client(&self) -> Option<SlurmControllerClient<AuthChannel>> {
+        let channel = if self.named {
+            auth::connect(&self.endpoints).await
+        } else {
+            auth::connect_anonymous(&self.endpoints).await
+        };
+        Some(spur_proto::controller_client(channel.ok()?))
+    }
+}
+
+/// Make one call to the controller. Every exported function that needs one goes through here, so
+/// that none is without the user's credential or a deadline.
+fn call<T, Reply>(
+    rpc: impl FnOnce(SlurmControllerClient<AuthChannel>) -> Reply + Send + 'static,
+) -> Option<T>
+where
+    T: Send + 'static,
+    Reply: Future<Output = Option<T>> + Send,
+{
+    within(CALL_DEADLINE, async {
+        let controller = CONTROLLER.get_or_init(|| {
+            let env = |name: &str| std::env::var(name).ok();
+            Controller::find(env, spur_client::spur_config::controller_endpoints)
+        });
+        rpc(controller.client().await?).await
     })
 }
 
-/// `SLURM_CONTROLLER_ADDR`, else the controller the CLI would use. Localhost is the last resort:
-/// calls carry the user's credential, and there any local user may be the one listening.
-fn resolve_controller_addr(
-    env: impl Fn(&str) -> Option<String>,
-    configured: impl FnOnce() -> Option<String>,
-) -> String {
-    let set = |name| env(name).filter(|addr| !addr.trim().is_empty());
-    set("SLURM_CONTROLLER_ADDR")
-        .or_else(|| set("SPUR_CONTROLLER_ADDR"))
-        .or_else(configured)
-        .unwrap_or_else(|| "http://localhost:6817".into())
+/// Wait for `call` until `deadline`, because a C caller has no way to give up on it. One of the
+/// runtime's timers would not do: minting a credential blocks a thread that may be driving them.
+fn within<T: Send + 'static>(
+    deadline: Duration,
+    call: impl Future<Output = Option<T>> + Send + 'static,
+) -> Option<T> {
+    let (done, outcome) = mpsc::sync_channel(1);
+    let task = runtime().spawn(async move {
+        let _ = done.send(call.await);
+    });
+    let outcome = outcome.recv_timeout(deadline);
+    task.abort();
+    outcome.ok().flatten()
 }
 
-/// A client whose calls carry the calling user's credential. Dial only through it: a call without
-/// one is anonymous, and refused under `[auth] mode = "required"`.
-async fn controller() -> Option<SlurmControllerClient<AuthChannel>> {
-    let channel = spur_client::auth::connect(controller_addr()).await.ok()?;
-    Some(spur_proto::controller_client(channel))
+/// The user running this program, named in requests as the CLI does. A controller that verifies a
+/// credential goes by that instead.
+struct Caller {
+    user: String,
+    uid: u32,
+    gid: u32,
 }
 
-/// `None` as well when the controller takes too long: a C caller has no way to give up on a call.
-async fn within_deadline<T>(call: impl Future<Output = Option<T>>) -> Option<T> {
-    tokio::time::timeout(CALL_DEADLINE, call)
-        .await
-        .ok()
-        .flatten()
+impl Caller {
+    fn current() -> Option<Self> {
+        let uid = nix::unistd::getuid();
+        let user = nix::unistd::User::from_uid(uid).ok()??;
+        Some(Self {
+            user: user.name,
+            uid: uid.as_raw(),
+            gid: nix::unistd::getgid().as_raw(),
+        })
+    }
 }
 
 /// Global tokio runtime for async operations.
@@ -101,13 +153,14 @@ pub extern "C" fn slurm_submit_batch_job(
         return -1;
     }
 
-    let Ok(spec) = job_request(unsafe { &*desc }).into_spec() else {
+    let Some(caller) = Caller::current() else {
         return -1;
     };
-    let result = runtime().block_on(within_deadline(async {
+    let Ok(spec) = job_request(unsafe { &*desc }, caller).into_spec() else {
+        return -1;
+    };
+    let result = call(move |mut client| async move {
         use spur_proto::proto::SubmitJobRequest;
-
-        let mut client = controller().await?;
 
         let resp = client
             .submit_job(SubmitJobRequest {
@@ -117,7 +170,7 @@ pub extern "C" fn slurm_submit_batch_job(
             .ok()?;
 
         Some(resp.into_inner().job_id)
-    }));
+    });
 
     match result {
         Some(id) => {
@@ -142,15 +195,13 @@ pub extern "C" fn slurm_load_jobs(
         return -1;
     }
 
-    let result = runtime().block_on(within_deadline(async {
+    let result = call(|mut client| async move {
         use spur_proto::proto::GetJobsRequest;
-
-        let mut client = controller().await?;
 
         let resp = client.get_jobs(GetJobsRequest::default()).await.ok()?;
 
         Some(resp.into_inner().jobs)
-    }));
+    });
 
     match result {
         Some(jobs) => {
@@ -217,15 +268,13 @@ pub extern "C" fn slurm_load_node(
         return -1;
     }
 
-    let result = runtime().block_on(within_deadline(async {
+    let result = call(|mut client| async move {
         use spur_proto::proto::GetNodesRequest;
-
-        let mut client = controller().await?;
 
         let resp = client.get_nodes(GetNodesRequest::default()).await.ok()?;
 
         Some(resp.into_inner().nodes)
-    }));
+    });
 
     match result {
         Some(nodes) => {
@@ -268,10 +317,8 @@ pub extern "C" fn slurm_load_partitions(
         return -1;
     }
 
-    let result = runtime().block_on(within_deadline(async {
+    let result = call(|mut client| async move {
         use spur_proto::proto::GetPartitionsRequest;
-
-        let mut client = controller().await?;
 
         let resp = client
             .get_partitions(GetPartitionsRequest::default())
@@ -279,7 +326,7 @@ pub extern "C" fn slurm_load_partitions(
             .ok()?;
 
         Some(resp.into_inner().partitions)
-    }));
+    });
 
     match result {
         Some(parts) => {
@@ -312,22 +359,23 @@ pub extern "C" fn slurm_load_partitions(
 /// Kill (cancel) a job.
 #[no_mangle]
 pub extern "C" fn slurm_kill_job(job_id: c_uint, signal: u16, _flags: u16) -> c_int {
-    let result = runtime().block_on(within_deadline(async {
+    let Some(caller) = Caller::current() else {
+        return -1;
+    };
+    let result = call(move |mut client| async move {
         use spur_proto::proto::CancelJobRequest;
-
-        let mut client = controller().await?;
 
         client
             .cancel_job(CancelJobRequest {
                 job_id,
                 signal: signal as i32,
-                user: String::new(),
+                user: caller.user,
             })
             .await
             .ok()?;
 
         Some(())
-    }));
+    });
 
     match result {
         Some(()) => 0,
@@ -414,8 +462,8 @@ fn c_str_to_string(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
-/// The job a descriptor asks for. `max_nodes` is left out: Spur has no node ranges.
-fn job_request(desc: &SlurmJobDescMsg) -> JobRequest {
+/// The job a descriptor asks for, as `caller`. `max_nodes` is left out: Spur has no node ranges.
+fn job_request(desc: &SlurmJobDescMsg, caller: Caller) -> JobRequest {
     let text = |ptr| Some(c_str_to_string(ptr)).filter(|text| !text.is_empty());
     let mut request = JobRequest::new(Work::Batch {
         script: c_str_to_string(desc.script),
@@ -428,6 +476,9 @@ fn job_request(desc: &SlurmJobDescMsg) -> JobRequest {
         cpus_per_task: given(desc.cpus_per_task)
             .filter(|cpus| !matches!(*cpus, NO_VAL16 | INFINITE16)),
     };
+    request.spec.user = caller.user;
+    request.spec.uid = caller.uid;
+    request.spec.gid = caller.gid;
     request.spec.name = c_str_to_string(desc.name);
     request.spec.partition = text(desc.partition);
     request.spec.account = text(desc.account);
@@ -460,10 +511,13 @@ fn free_c_str(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
     use spur_core::job::JobSpec;
     use spur_core::job_request::reference_request;
+    use spur_proto::proto::{CancelJobRequest, SubmitJobRequest};
+    use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tonic::codegen::{http, Service};
+    use tonic::codegen::{http, Body, Service};
     use tonic::transport::server::TcpIncoming;
 
     /// `NO_VAL` and `INFINITE` as slurm.h defines them: what a C caller writes.
@@ -479,15 +533,28 @@ mod tests {
 
     /// The spec the controller reads from what a descriptor sends.
     fn submitted(desc: &SlurmJobDescMsg) -> JobSpec {
-        JobSpec::from_wire(job_request(desc).into_spec().unwrap().to_wire()).unwrap()
+        let caller = Caller {
+            user: "alice".into(),
+            uid: 1001,
+            gid: 1002,
+        };
+        let spec = job_request(desc, caller).into_spec().unwrap();
+        JobSpec::from_wire(spec.to_wire()).unwrap()
     }
 
     const TOKEN: &str = "ffi-test-token";
 
-    #[derive(Debug, PartialEq)]
     struct Call {
         method: String,
         authorization: Option<String>,
+        body: Vec<u8>,
+    }
+
+    impl Call {
+        fn request<T: Message + Default>(&self) -> T {
+            // gRPC puts a flag and a length before the message.
+            T::decode(&self.body[5..]).unwrap()
+        }
     }
 
     /// A controller that records every call and implements none.
@@ -501,9 +568,10 @@ mod tests {
         /// process, so tests share one and take turns by holding the guard.
         fn exclusive() -> std::sync::MutexGuard<'static, Self> {
             static STUB: OnceLock<Mutex<StubController>> = OnceLock::new();
-            STUB.get_or_init(|| Mutex::new(Self::start()))
-                .lock()
-                .unwrap()
+            let stub = STUB.get_or_init(|| Mutex::new(Self::start())).lock();
+            let stub = stub.unwrap_or_else(|failed_test| failed_test.into_inner());
+            stub.take_calls();
+            stub
         }
 
         fn start() -> Self {
@@ -525,7 +593,11 @@ mod tests {
                 );
                 addr
             });
-            CONTROLLER_ADDR.set(format!("http://{addr}")).unwrap();
+            let controller = Controller {
+                endpoints: format!("http://{addr}"),
+                named: true,
+            };
+            assert!(CONTROLLER.set(controller).is_ok(), "found once per process");
             stub
         }
 
@@ -541,19 +613,30 @@ mod tests {
     impl Service<http::Request<tonic::body::Body>> for StubController {
         type Response = http::Response<tonic::body::Body>;
         type Error = std::convert::Infallible;
-        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
         fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
 
         fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
-            let header = request.headers().get("authorization");
-            self.calls.lock().unwrap().push(Call {
-                method: request.uri().path().rsplit('/').next().unwrap().into(),
-                authorization: header.map(|value| value.to_str().unwrap().into()),
-            });
-            std::future::ready(Ok(tonic::Status::unimplemented("stub").into_http()))
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                let header = request.headers().get("authorization");
+                let mut call = Call {
+                    method: request.uri().path().rsplit('/').next().unwrap().into(),
+                    authorization: header.map(|value| value.to_str().unwrap().into()),
+                    body: Vec::new(),
+                };
+                let mut body = request.into_body();
+                while let Some(Ok(frame)) =
+                    std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+                {
+                    call.body.extend(frame.into_data().unwrap_or_default());
+                }
+                calls.lock().unwrap().push(call);
+                Ok(tonic::Status::unimplemented("stub").into_http())
+            })
         }
     }
 
@@ -571,35 +654,74 @@ mod tests {
     }
 
     #[test]
-    fn localhost_is_dialed_only_when_no_controller_is_configured() {
-        let resolve = |env: &[(&str, &str)], configured: Option<&str>| {
-            resolve_controller_addr(
+    fn localhost_is_assumed_only_when_no_controller_is_named() {
+        let find = |env: &[(&str, &str)], configured: Option<&str>| {
+            let found = Controller::find(
                 |name| {
                     let set = env.iter().find(|(key, _)| *key == name);
                     set.map(|(_, addr)| addr.to_string())
                 },
                 || configured.map(Into::into),
-            )
+            );
+            (found.endpoints, found.named)
         };
+        let named = |endpoints: &str| (endpoints.to_string(), true);
         let slurm = ("SLURM_CONTROLLER_ADDR", "http://slurm:6817");
         let spur = ("SPUR_CONTROLLER_ADDR", "http://spur:6817");
         let configured = "http://ctl-1:6817,http://ctl-2:6817";
 
-        assert_eq!(resolve(&[slurm, spur], Some(configured)), slurm.1);
-        assert_eq!(resolve(&[spur], Some(configured)), spur.1);
-        assert_eq!(resolve(&[], Some(configured)), configured);
+        assert_eq!(find(&[slurm, spur], Some(configured)), named(slurm.1));
+        assert_eq!(find(&[spur], Some(configured)), named(spur.1));
+        assert_eq!(find(&[], Some(configured)), named(configured));
         let blank = [("SLURM_CONTROLLER_ADDR", ""), ("SPUR_CONTROLLER_ADDR", " ")];
-        assert_eq!(resolve(&blank, Some(configured)), configured);
-        assert_eq!(resolve(&[], None), "http://localhost:6817");
+        assert_eq!(find(&blank, Some(configured)), named(configured));
+        assert_eq!(
+            find(&[], None),
+            ("http://localhost:6817".to_string(), false)
+        );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_call_that_gets_no_answer_fails() {
-        assert_eq!(
-            within_deadline(std::future::pending::<Option<()>>()).await,
-            None
-        );
-        assert_eq!(within_deadline(async { Some(7) }).await, Some(7));
+    #[test]
+    fn an_assumed_controller_gets_no_credential() {
+        let controller = StubController::exclusive();
+        let assumed = Controller {
+            endpoints: CONTROLLER.get().unwrap().endpoints.clone(),
+            named: false,
+        };
+        runtime().block_on(async {
+            let mut client = assumed.client().await.unwrap();
+            let request = spur_proto::proto::GetNodesRequest::default();
+            client.get_nodes(request).await.unwrap_err();
+        });
+        let calls = controller.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].authorization, None);
+    }
+
+    #[test]
+    fn a_call_that_gets_no_answer_fails() {
+        let soon = Duration::from_millis(10);
+        assert_eq!(within(soon, std::future::pending::<Option<()>>()), None);
+        assert_eq!(within(CALL_DEADLINE, async { Some(7) }), Some(7));
+    }
+
+    /// As minting a credential does when the mint hangs. Every thread of the runtime is blocked.
+    #[test]
+    fn a_call_that_blocks_its_thread_fails_at_the_deadline() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = std::sync::Arc::new(Mutex::new(blocked));
+        for _ in 0..=runtime().metrics().num_workers() {
+            let blocked = blocked.clone();
+            let call = async move { blocked.lock().unwrap().recv().ok() };
+            assert_eq!(within(Duration::from_millis(10), call), None);
+        }
+        drop(release);
+    }
+
+    #[test]
+    fn a_call_that_panics_fails() {
+        let call = async { panic!("not across the C boundary") };
+        assert_eq!(within::<()>(CALL_DEADLINE, call), None);
     }
 
     #[test]
@@ -612,20 +734,48 @@ mod tests {
         slurm_load_partitions(0, &mut std::ptr::null_mut(), 0);
         slurm_kill_job(1, 0, 0);
 
-        let methods = [
-            "SubmitJob",
-            "GetJobs",
-            "GetNodes",
-            "GetPartitions",
-            "CancelJob",
-        ];
+        let calls = controller.take_calls();
+        let methods: Vec<&str> = calls.iter().map(|call| call.method.as_str()).collect();
         assert_eq!(
-            controller.take_calls(),
-            methods.map(|method| Call {
-                method: method.into(),
-                authorization: Some(format!("Bearer {TOKEN}")),
-            })
+            methods,
+            [
+                "SubmitJob",
+                "GetJobs",
+                "GetNodes",
+                "GetPartitions",
+                "CancelJob"
+            ]
         );
+        for call in &calls {
+            let bearer = format!("Bearer {TOKEN}");
+            assert_eq!(call.authorization, Some(bearer), "{}", call.method);
+        }
+    }
+
+    /// Without a credential the controller goes by the name in the request, and takes a call that
+    /// has none for one of the cluster's own daemons, which may cancel any job.
+    #[test]
+    fn a_request_names_the_user_running_the_program() {
+        let controller = StubController::exclusive();
+        let uid = nix::unistd::getuid();
+        let user = nix::unistd::User::from_uid(uid).unwrap().unwrap();
+
+        slurm_submit_batch_job(&batch_desc(), &mut 0);
+        slurm_kill_job(7, 9, 0);
+
+        let calls = controller.take_calls();
+        let submitted = calls[0].request::<SubmitJobRequest>().spec.unwrap();
+        assert_eq!(
+            (submitted.user, submitted.uid, submitted.gid),
+            (
+                user.name.clone(),
+                uid.as_raw(),
+                nix::unistd::getgid().as_raw()
+            )
+        );
+        let cancel = calls[1].request::<CancelJobRequest>();
+        assert_eq!((cancel.job_id, cancel.signal), (7, 9));
+        assert_eq!(cancel.user, user.name);
     }
 
     #[test]
@@ -709,14 +859,16 @@ mod tests {
             time_limit: 90,
             ..Default::default()
         });
-        // The descriptor has no memory field.
-        let reference = JobRequest {
+        // The descriptor has no memory field, and the reference no caller.
+        let mut reference = JobRequest {
             memory: None,
             ..reference_request(Work::Batch {
                 script: script.to_str().unwrap().into(),
                 args: Vec::new(),
             })
         };
+        reference.spec.user = "alice".into();
+        (reference.spec.uid, reference.spec.gid) = (1001, 1002);
         assert_eq!(
             serde_json::to_value(spec).unwrap(),
             serde_json::to_value(reference.into_spec().unwrap()).unwrap()

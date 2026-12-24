@@ -31,8 +31,11 @@ address are in `docs/knowledge/common/slurm-compatibility.md`.
 ## Conventions
 
 - Return 0 on success, -1 on error (Slurm convention).
-- All RPC-issuing calls block on one lazily initialized tokio runtime (`runtime()`,
-  `OnceLock`) shared across FFI calls.
-- Reach the controller through `controller()`, which attaches the caller's credential, never
-  through `spur_client::connect_channel`. Add the new call to
+- All RPC-issuing calls run on one lazily initialized tokio runtime (`runtime()`, `OnceLock`)
+  shared across FFI calls. The C thread waits for them outside it (`within`), since a blocking mint
+  can stall the runtime's own timers.
+- Reach the controller through `call()`, which finds it, attaches the caller's credential and
+  enforces `CALL_DEADLINE`, never through `spur_client` directly. Add the new call to
   `every_call_carries_the_callers_credential`.
+- Name the user in every request that has a field for it (`Caller`). The controller takes a cancel
+  with neither a credential nor a name for one of the cluster's daemons, which may cancel any job.
