@@ -88,12 +88,15 @@ fn init_logging() {
         .try_init();
 }
 
-/// What `RUST_LOG` asks for, else warnings. Naming other crates in it does not silence the client,
-/// whose warning is the only sign that a command runs without the user's credential.
+/// What `RUST_LOG` asks for, else warnings. Naming other crates in it does not silence
+/// `spur_client::auth`, whose warning is the only sign that a command runs without the user's
+/// credential.
 fn log_filter(rust_log: Option<String>) -> tracing_subscriber::EnvFilter {
     use tracing_subscriber::EnvFilter;
     rust_log
-        .and_then(|directives| EnvFilter::try_new(format!("spur_client=warn,{directives}")).ok())
+        .and_then(|directives| {
+            EnvFilter::try_new(format!("spur_client::auth=warn,{directives}")).ok()
+        })
         .unwrap_or_else(|| EnvFilter::new("warn"))
 }
 
@@ -401,21 +404,37 @@ mod tests {
         }
     }
 
+    /// What the CLI writes of the events in `emit` under this `RUST_LOG`.
+    fn logged(rust_log: Option<&str>, emit: impl FnOnce()) -> String {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(super::log_filter(rust_log.map(Into::into)))
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let written = log.0.lock().unwrap().clone();
+        String::from_utf8(written).unwrap()
+    }
+
     /// The client warns when it ignores the user's token, and the command then runs as nobody.
     #[test]
     fn rust_log_cannot_hide_a_warning_about_the_credential() {
         for rust_log in [None, Some(""), Some("some_crate=debug"), Some("off")] {
-            let log = Log::default();
-            let writer = log.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_env_filter(super::log_filter(rust_log.map(Into::into)))
-                .with_writer(move || writer.clone())
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
+            let written = logged(rust_log, || {
                 tracing::warn!(target: "spur_client::auth", "ignoring the token");
             });
-            let written = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
             assert!(written.contains("ignoring the token"), "{rust_log:?}");
+        }
+    }
+
+    #[test]
+    fn rust_log_can_ask_for_the_clients_debug_messages() {
+        for rust_log in ["debug", "trace", "spur_client=debug"] {
+            let written = logged(Some(rust_log), || {
+                tracing::debug!(target: "spur_client", "trying the next controller");
+            });
+            assert!(written.contains("trying the next"), "{rust_log}");
         }
     }
 
