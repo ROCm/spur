@@ -25849,6 +25849,9 @@ mod tests {
             .with_max_level(level)
             .with_ansi(false)
             .finish();
+        // While only one subscriber exists, a log line first reached on another
+        // thread is switched off for the whole process; a second one prevents that.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let _trace_guard = tracing::subscriber::set_default(subscriber);
         run.await;
         let captured = log.0.lock().unwrap().clone();
