@@ -4,6 +4,7 @@
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use spur_core::config::{parse_time_limit, ConfigError};
 use spur_core::time_limit::MAX_TIME_LIMIT;
 
 /// SpurJob CRD spec — Kubernetes-native way to submit GPU jobs to Spur.
@@ -184,7 +185,10 @@ pub struct SpurJobStatus {
 }
 
 /// Convert a SpurJobSpec into a spur-core JobSpec for submission to spurctld.
-pub fn to_core_job_spec(spec: &SpurJobSpec, user: &str) -> spur_core::job::JobSpec {
+pub fn to_core_job_spec(
+    spec: &SpurJobSpec,
+    user: &str,
+) -> Result<spur_core::job::JobSpec, ConfigError> {
     let mut gres = Vec::new();
     if spec.gpus.count > 0 {
         gres.push(crate::agent::gpu_request_to_gres(
@@ -198,12 +202,19 @@ pub fn to_core_job_spec(spec: &SpurJobSpec, user: &str) -> spur_core::job::JobSp
         .as_deref()
         .and_then(parse_k8s_memory_to_mb);
 
-    let time_limit = spec.time_limit.as_deref().and_then(parse_duration_string);
+    let time_limit = spec
+        .time_limit
+        .as_deref()
+        .map(|limit| parse_time_limit("timeLimit", limit, parse_duration_string))
+        .transpose()?
+        .flatten()
+        // Zero and blank ask for no limit.
+        .filter(|limit| !limit.is_zero());
 
     // Combine container_mounts from CRD volumes field
     let container_mounts = spec.volumes.clone();
 
-    spur_core::job::JobSpec {
+    Ok(spur_core::job::JobSpec {
         name: spec.name.clone(),
         partition: spec.partition.clone(),
         account: spec.account.clone(),
@@ -233,7 +244,7 @@ pub fn to_core_job_spec(spec: &SpurJobSpec, user: &str) -> spur_core::job::JobSp
         shm_size: spec.shm_size.clone(),
         extra_resources: spec.extra_resources.clone(),
         ..Default::default()
-    }
+    })
 }
 
 /// Parse K8s memory quantity (e.g., "256Gi", "1024Mi", "4096") to megabytes.
@@ -258,7 +269,8 @@ pub fn parse_k8s_memory_to_mb(s: &str) -> Option<u64> {
     }
 }
 
-/// Parse a duration string like "4h", "30m", "1h30m" into chrono::Duration.
+/// Parse a duration string like "4h", "30m", "1h30m" into chrono::Duration, or `None` if it is not
+/// one.
 fn parse_duration_string(s: &str) -> Option<chrono::Duration> {
     let s = s.trim();
     // Saturating, so that a limit too large to hold still counts as too long.
@@ -291,7 +303,7 @@ fn parse_duration_string(s: &str) -> Option<chrono::Duration> {
     // The controller refuses this. One that is not upgraded yet accepts any limit, and could not
     // schedule a longer one.
     let too_long = MAX_TIME_LIMIT.num_seconds() + 1;
-    (total_secs > 0).then(|| chrono::Duration::seconds(total_secs.min(too_long)))
+    Some(chrono::Duration::seconds(total_secs.min(too_long)))
 }
 
 #[cfg(test)]
@@ -412,8 +424,9 @@ mod tests {
 
     #[test]
     fn test_parse_duration_zero() {
-        assert_eq!(parse_duration_string("0"), None);
-        assert_eq!(parse_duration_string("0h"), None);
+        for zero in ["0", "0h", ""] {
+            assert_eq!(parse_duration_string(zero), Some(chrono::Duration::zero()));
+        }
     }
 
     /// Not `None`, which would run the job without a limit. The controller refuses a limit that is
@@ -438,6 +451,26 @@ mod tests {
             // A controller from before the check accepts it, and must still be able to schedule.
             assert!(parsed <= MAX_TIME_LIMIT + chrono::Duration::seconds(1));
         }
+    }
+
+    /// Submitted without one instead, it would run without the limit its author counts on.
+    #[test]
+    fn a_time_limit_that_cannot_be_read_is_refused() {
+        let time_limit = |limit: &str| {
+            let mut spec = minimal_spec();
+            spec.time_limit = Some(limit.into());
+            to_core_job_spec(&spec, "alice")
+                .map(|core| core.time_limit)
+                .map_err(|e| e.to_string())
+        };
+        for unreadable in ["4:00:00", "1 hour"] {
+            let refusal = format!("invalid value for timeLimit: {unreadable}");
+            assert_eq!(time_limit(unreadable), Err(refusal));
+        }
+        for unlimited in ["0", "", "UNLIMITED"] {
+            assert_eq!(time_limit(unlimited), Ok(None), "{unlimited:?}");
+        }
+        assert_eq!(time_limit("4h"), Ok(Some(chrono::Duration::hours(4))));
     }
 
     #[test]
@@ -489,7 +522,7 @@ mod tests {
             dependencies: vec![],
         };
 
-        let core = to_core_job_spec(&spec, "testuser");
+        let core = to_core_job_spec(&spec, "testuser").unwrap();
         assert_eq!(core.name, "training-run");
         assert_eq!(core.num_nodes, 4);
         assert_eq!(core.num_tasks, 32); // 4 * 8
@@ -515,21 +548,21 @@ mod tests {
             count: 4,
             gpu_type: None,
         };
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.gres, vec!["gpu:any:4"]);
     }
 
     #[test]
     fn test_no_gpus_no_gres() {
         let spec = minimal_spec();
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert!(core.gres.is_empty());
     }
 
     #[test]
     fn test_user_passthrough() {
         let spec = minimal_spec();
-        let core = to_core_job_spec(&spec, "alice");
+        let core = to_core_job_spec(&spec, "alice").unwrap();
         assert_eq!(core.user, "alice");
     }
 
@@ -538,7 +571,7 @@ mod tests {
         let mut spec = minimal_spec();
         spec.command = vec![];
         spec.args = vec!["run.sh".into(), "--flag".into()];
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.argv, vec!["run.sh", "--flag"]);
     }
 
@@ -547,7 +580,7 @@ mod tests {
         let mut spec = minimal_spec();
         spec.command = vec!["python".into()];
         spec.args = vec!["train.py".into(), "--epochs=10".into()];
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.argv, vec!["python", "train.py", "--epochs=10"]);
     }
 
@@ -556,7 +589,7 @@ mod tests {
         let mut spec = minimal_spec();
         spec.partition = Some("gpu-a100".into());
         spec.account = Some("research-lab".into());
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.partition, Some("gpu-a100".into()));
         assert_eq!(core.account, Some("research-lab".into()));
     }
@@ -568,7 +601,7 @@ mod tests {
             "/data:/mnt/data:ro".into(),
             "pvc:my-claim:/checkpoints".into(),
         ];
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.container_mounts.len(), 2);
         assert_eq!(core.container_mounts[0], "/data:/mnt/data:ro");
         assert_eq!(core.container_mounts[1], "pvc:my-claim:/checkpoints");
@@ -578,7 +611,7 @@ mod tests {
     fn test_dependencies_mapped() {
         let mut spec = minimal_spec();
         spec.dependencies = vec!["afterok:100".into(), "afterany:200".into()];
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.dependency, vec!["afterok:100", "afterany:200"]);
     }
 
@@ -586,7 +619,7 @@ mod tests {
     fn test_array_spec_mapped() {
         let mut spec = minimal_spec();
         spec.array_spec = Some("0-99%10".into());
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.array_spec, Some("0-99%10".into()));
     }
 
@@ -595,7 +628,7 @@ mod tests {
         let mut spec = minimal_spec();
         spec.num_nodes = 3;
         spec.tasks_per_node = 4;
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.num_tasks, 12); // 3 * 4
     }
 
@@ -604,7 +637,7 @@ mod tests {
         let mut spec = minimal_spec();
         spec.env.insert("NCCL_DEBUG".into(), "INFO".into());
         spec.env.insert("CUDA_VISIBLE_DEVICES".into(), "0,1".into());
-        let core = to_core_job_spec(&spec, "user");
+        let core = to_core_job_spec(&spec, "user").unwrap();
         assert_eq!(core.environment.get("NCCL_DEBUG").unwrap(), "INFO");
         assert_eq!(core.environment.get("CUDA_VISIBLE_DEVICES").unwrap(), "0,1");
     }
@@ -756,7 +789,7 @@ mod tests {
             dependencies: vec![],
         };
 
-        let core = to_core_job_spec(&spec, "researcher");
+        let core = to_core_job_spec(&spec, "researcher").unwrap();
         assert_eq!(core.name, "rocm-training");
         assert_eq!(core.user, "researcher");
         assert_eq!(core.gres, vec!["gpu:mi300x:8"]);
