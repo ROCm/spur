@@ -6896,9 +6896,10 @@ mod tests {
             [(false, false), (true, false), (false, true), (true, true)]
         {
             let cgroup = tempfile::tempdir().expect("tempdir");
-            let mut stand_in = NsenterStandIn::spawn(
-                "trap \"exit 7\" USR1; echo ready $$; while :; do sleep 0.05; done",
-            );
+            // No `sleep` in the loop: a stop that lands while the shell is starting
+            // one leaves the shell unable to stop, and this test waits for that.
+            let mut stand_in =
+                NsenterStandIn::spawn("trap \"exit 7\" USR1; echo ready $$; while :; do :; done");
             let session = Stepd::new(
                 RunningJob::Forked {
                     pid: stand_in.launcher,
