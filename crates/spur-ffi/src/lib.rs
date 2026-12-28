@@ -431,8 +431,8 @@ mod tests {
 
     #[test]
     fn desc_time_limit_maps_every_way_to_ask_for_none_to_unset() {
-        use crate::types::{NO_VAL, SLURM_INFINITE, SLURM_NO_VAL};
-        for none in [0, NO_VAL, SLURM_NO_VAL, SLURM_INFINITE] {
+        // As a C caller writes them: Slurm's NO_VAL and INFINITE, and this library's NO_VAL.
+        for none in [0, 0xffff_fffe, 0xffff_ffff, crate::types::NO_VAL] {
             assert_eq!(desc_time_limit(none), None, "{none:#x}");
         }
         assert_eq!(desc_time_limit(90).map(|limit| limit.seconds), Some(5400));
