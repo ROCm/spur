@@ -28,6 +28,8 @@ pub enum WireError {
     ScriptPlacement(String),
     #[error("unsupported Kubernetes distribution {0:?}; the only accepted value is k0s")]
     K8sDistro(String),
+    #[error("{0} is out of range")]
+    TimeOutOfRange(&'static str),
 }
 
 /// What only the dispatching controller knows about one node's copy of a spec.
@@ -123,8 +125,8 @@ impl JobSpec {
             container_remap_root: spec.container_remap_root,
             container_auth_socket: spec.container_auth_socket,
             burst_buffer: given(spec.burst_buffer),
-            begin_time: spec.begin_time.map(time_from_wire),
-            deadline: spec.deadline.map(time_from_wire),
+            begin_time: time_from_wire(spec.begin_time, "the begin time")?,
+            deadline: time_from_wire(spec.deadline, "the deadline")?,
             spread_job: spec.spread_job,
             topology: given(spec.topology),
             switches: given(spec.req_switch).map(|count| SwitchRequest {
@@ -305,8 +307,14 @@ fn duration_to_wire(duration: chrono::Duration) -> prost_types::Duration {
     }
 }
 
-fn time_from_wire(time: prost_types::Timestamp) -> DateTime<Utc> {
-    DateTime::from_timestamp(time.seconds, time.nanos as u32).unwrap_or_else(Utc::now)
+fn time_from_wire(
+    time: Option<prost_types::Timestamp>,
+    what: &'static str,
+) -> Result<Option<DateTime<Utc>>, WireError> {
+    time.map(|t| {
+        DateTime::from_timestamp(t.seconds, t.nanos as u32).ok_or(WireError::TimeOutOfRange(what))
+    })
+    .transpose()
 }
 
 fn time_to_wire(time: DateTime<Utc>) -> prost_types::Timestamp {
@@ -830,6 +838,30 @@ mod tests {
             for limit in [core.time_limit, core.time_min] {
                 assert_eq!(limit.map(check_time_limit), Some(Err(refusal)));
             }
+        }
+    }
+
+    /// Read as now, the one would start the job at once and the other end it at once.
+    #[test]
+    fn an_out_of_range_date_is_refused_instead_of_read_as_now() {
+        let date = |seconds, nanos| Some(prost_types::Timestamp { seconds, nanos });
+        for date in [date(i64::MAX, 0), date(i64::MIN, 0), date(0, -1)] {
+            let begin = JobSpec::from_wire(proto::JobSpec {
+                begin_time: date,
+                ..Default::default()
+            });
+            assert_eq!(
+                begin.unwrap_err(),
+                WireError::TimeOutOfRange("the begin time")
+            );
+            let deadline = JobSpec::from_wire(proto::JobSpec {
+                deadline: date,
+                ..Default::default()
+            });
+            assert_eq!(
+                deadline.unwrap_err(),
+                WireError::TimeOutOfRange("the deadline")
+            );
         }
     }
 
