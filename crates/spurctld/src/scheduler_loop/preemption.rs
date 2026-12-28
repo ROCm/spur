@@ -9,8 +9,8 @@ use spur_core::node::Node;
 use spur_core::resource::ResourceAllocations;
 use spur_sched::backfill::{job_resource_request, BackfillScheduler};
 use spur_sched::immediate::{
-    consumable_allocation, job_work, placement_job, placement_node, InputSize, PlacementProjection,
-    SearchBudget, MAX_NODES, MAX_TRIALS, MAX_VICTIMS,
+    check_allocation, consumable_allocation, job_work, placement_job, placement_node, InputSize,
+    PlacementProjection, SearchBudget, SearchLimit,
 };
 use spur_sched::partition_cap::{job_typed_gpu, PartitionNodeUsage, RunningCharge, TresCharge};
 use spur_sched::traits::{Assignment, ClusterState};
@@ -20,6 +20,11 @@ use crate::victim_order::VictimOrder;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) struct Snapshot {
     pub nodes: Vec<Node>,
@@ -35,18 +40,13 @@ impl Snapshot {
         state: &ClusterState<'_>,
         assigned: &[Assignment],
         now: DateTime<Utc>,
-        budget: &mut SearchBudget,
     ) -> Option<Self> {
-        if state.nodes.len() > MAX_NODES {
-            return None;
-        }
+        #[cfg(test)]
+        CAPTURES.set(CAPTURES.get() + 1);
         cluster.with_allocation_records(|jobs, live_nodes| {
-            let mut size = InputSize::default();
             for node in state.nodes {
-                budget.spend(1)?;
                 let live = live_nodes.get(&node.name)?;
-                size.node(live)?;
-                size.inventory(&node.total_resources)?;
+                check_allocation(&live.alloc_resources)?;
                 let current = &live.total_resources;
                 let observed = &node.total_resources;
                 if current.cpus != observed.cpus
@@ -67,37 +67,14 @@ impl Snapshot {
                 }
             }
             let holds = |job: &&Job| job.holds_allocation();
-            for job in jobs.values() {
-                budget.spend(job.allocated_nodes.len().checked_add(1)?)?;
-                if !holds(&job) {
-                    continue;
-                }
-                budget.spend(job_work(job)?)?;
-                size.job(job)?;
-                size.strings(&job.allocated_nodes)?;
-                budget.spend(held_allocation_work(job)?)?;
-                size.strings(
-                    [&job.effective_partition, &job.preempt_mode]
-                        .into_iter()
-                        .flatten(),
-                )?;
-                for (node, allocation) in &job.per_node_alloc {
-                    budget.spend(1)?;
-                    size.text(node)?;
-                    size.allocation(allocation)?;
-                }
+            for job in jobs.values().filter(holds) {
+                job.per_node_alloc.values().try_for_each(check_allocation)?;
             }
             for assignment in assigned {
-                budget.spend(1)?;
-                let job = jobs.get(&assignment.job_id)?;
-                budget.spend(job_work(job)?)?;
-                size.job(job)?;
-                size.strings(&assignment.nodes)?;
-                size.strings([&assignment.partition].into_iter().flatten())?;
-                for (node, allocation) in &assignment.per_node_alloc {
-                    size.text(node)?;
-                    size.allocation(allocation)?;
-                }
+                assignment
+                    .per_node_alloc
+                    .values()
+                    .try_for_each(check_allocation)?;
             }
             let mut nodes = Vec::new();
             nodes.try_reserve_exact(state.nodes.len()).ok()?;
@@ -143,18 +120,16 @@ impl Snapshot {
                 now,
                 ReleaseWaits::of(&cluster.config().scheduler),
             );
-            budget.spend(state.nodes.len())?;
             let node_index: HashMap<_, _> = state
                 .nodes
                 .iter()
                 .enumerate()
                 .map(|(index, node)| (node.name.as_str(), index))
                 .collect();
+            let holder_index: HashMap<_, _> = holders.iter().map(|job| (job.job_id, job)).collect();
             for assignment in assigned {
-                budget.spend(holders.len().checked_add(assignment.nodes.len())?)?;
                 let job = jobs.get(&assignment.job_id)?;
-                if let Some(holder) = holders.iter().find(|job| job.job_id == assignment.job_id) {
-                    budget.spend(held_allocation_work(holder)?)?;
+                if let Some(holder) = holder_index.get(&assignment.job_id) {
                     let held_nodes: HashSet<_> = holder.allocated_nodes.iter().collect();
                     if !matches!(holder.state, JobState::Pending | JobState::Running)
                         || holder.allocated_nodes.len() != assignment.nodes.len()
@@ -177,7 +152,6 @@ impl Snapshot {
                     let index = *node_index.get(node.as_str())?;
                     let alloc = assignment.per_node_alloc.get(node)?;
                     let held = &mut nodes[index].alloc_resources;
-                    budget.spend(allocation_merge_work(held, alloc)?)?;
                     add_checked(held, alloc)?;
                     if let Some(partition) = assignment.partition.as_ref() {
                         usage
@@ -606,8 +580,9 @@ pub(super) fn satisfiable_victim_set(
     let selected = select_victims(reclaimer, pool, state, now, budget).ok_or(SelectionDeferred)?;
     if selected
         .as_ref()
-        .is_some_and(|victims| victims.len() > MAX_VICTIMS)
+        .is_some_and(|victims| victims.len() > budget.limits.max_victims)
     {
+        budget.exhausted = Some(SearchLimit::Victims);
         return Err(SelectionDeferred);
     }
     Ok(selected)
@@ -744,12 +719,7 @@ fn select_victims(
             !preferred.contains(&job.job_id),
         )
     });
-    let mut calls = 0usize;
     let mut fits = |selected: &HashSet<JobId>| -> Option<bool> {
-        calls = calls.checked_add(1)?;
-        if calls > MAX_TRIALS {
-            return None;
-        }
         budget.spend(pool.holders.len().checked_add(state.nodes.len())?)?;
         projection.reset();
         for job in ordered.iter().filter(|job| selected.contains(&job.job_id)) {

@@ -38,8 +38,10 @@ them. What changes for operators:
   ``deploy.yml`` with ``spur_overwrite_conf=true``: follow it with
   ``reconfigure``.
 - ``reconfigure`` no longer loads Restart fields at all. A few of them used to
-  take partial effect on the leader (``auth.mode``, ``scheduler.max_jobs_per_cycle``,
+  take partial effect on the leader (``auth.mode``,
   ``controller.heartbeat_timeout_secs``); they now change only on restart.
+- ``scheduler.interval_secs`` and ``scheduler.max_jobs_per_cycle`` are now Live
+  fields: ``reconfigure`` applies them without a restart.
 - The ``[auth]`` role lists (``cluster_admins``, ``admin_groups``,
   ``operator_groups``, ``allow_uid_zero_administrator``) are Live fields: a
   ``reconfigure`` grants or revokes them on every controller.
@@ -47,6 +49,29 @@ them. What changes for operators:
   release: the older binary cannot read the saved-settings entry in its log.
 
 See :ref:`the configuration reference <reconfigure-ha>`.
+
+Victim search limits
+--------------------
+
+The search for jobs to preempt or reclaim is now bounded for each pending job. Before,
+all pending jobs shared one amount per pass, so jobs at the front of the queue could use
+it up on every pass and a preemptor behind them never evicted. On a busy cluster, expect
+preemptions that did not happen before. Clusters of more than 4096 nodes, where nothing
+was preempted, are now supported.
+
+The limits are now settings in ``[scheduler]``: ``victim_search_effort``,
+``victim_search_pass_ms`` and ``victim_search_max_victims``. The defaults suit most
+clusters. A pass may now spend longer on the search; lower ``victim_search_pass_ms`` if
+scheduling passes become too long.
+
+Update log alerts that match the old warnings:
+
+- ``preemption request deferred`` and ``preemption selection deferred`` are now
+  ``preemption search deferred``.
+- ``reclaim selection deferred`` is now ``reclaim search deferred``.
+- ``preemption pass stopped`` and ``reclaim pass stopped`` are new.
+
+See :ref:`search limits <victim-search-limits>`.
 
 AI NIC physical functions with virtual functions
 ------------------------------------------------

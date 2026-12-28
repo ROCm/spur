@@ -353,6 +353,8 @@ L0 REPEAT EACH SCHEDULER CYCLE
     |
     |   Remaining verified victims -> step 6.
     |   Any work/input/search limit reached -> defer X; no eviction.
+    |   Pass out of time before X -> stop; X and the jobs behind it get
+    |   turns in the next passes, between those at the queue front.
     |
     +-- 6. ACTUAL PREEMPTION [verified nonempty set only]
     |   |

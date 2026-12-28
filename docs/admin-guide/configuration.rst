@@ -634,15 +634,18 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
    * - ``interval_secs``
      - integer
      - ``1``
-     - Restart
-     - How often (seconds) the scheduler runs. The loop cadence and the
-       interval term of the requeue hold (``2 x interval_secs + 3``) are fixed at
-       startup; the launch-backoff base does re-read this value live.
+     - Live
+     - How long, in seconds, the scheduler sleeps before it runs again when nothing
+       wakes it. A job submission or a ``scontrol reconfigure`` wakes it at once. It
+       does not bound how long a pass takes: after a longer pass, the next one
+       starts right away. Also used for the requeue hold
+       (``2 x interval_secs + 3``) and the launch backoff.
    * - ``max_jobs_per_cycle``
      - integer
      - ``10000``
-     - Restart
-     - Maximum number of jobs evaluated per scheduling cycle.
+     - Live
+     - Maximum number of pending jobs a pass tries to place, in priority order.
+       Applies from the next pass.
    * - ``fairshare_halflife_days``
      - integer
      - ``14``
@@ -816,6 +819,31 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        node). Node name breaks any remaining tie, and ``[]`` ranks by node name alone. The keys only
        rank jobs that are already eligible. A key may be listed once. Also applies to
        idle-fill reclaim. See :doc:`accounting`.
+   * - ``victim_search_effort``
+     - integer
+     - ``50000``
+     - Live
+     - How hard the controller searches, for each pending job, for running jobs to
+       evict, in QOS preemption and in idle-fill reclaim. The effort allowed is
+       this value times the number of nodes and running jobs, so it grows with the
+       cluster. A job whose search needs more evicts nothing in that pass, and the
+       controller logs a warning. Must be at least ``1``. See
+       :ref:`search limits <victim-search-limits>`.
+   * - ``victim_search_pass_ms``
+     - integer
+     - ``2000``
+     - Live
+     - Time, in milliseconds, after which a scheduling pass starts no further
+       search. Most passes need far less. The jobs not reached get turns in the next
+       passes. A search that has started is always finished, and a pass always makes
+       at least two, so a pass can take longer. Jobs placed in the same pass start
+       after the search. QOS preemption and idle-fill reclaim each have their own
+       limit. Must be at least ``1``.
+   * - ``victim_search_max_victims``
+     - integer
+     - ``1024``
+     - Live
+     - Most jobs one pending job may evict at once. Must be at least ``1``.
    * - ``idle_fill_enabled``
      - boolean
      - ``false``

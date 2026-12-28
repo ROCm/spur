@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::scheduler_loop::SearchTurns;
 use spur_core::device::Device;
 use spur_core::gpu_request::GpuRequest;
 use spur_core::job::JobSpec;
 use spur_core::node::NodeState;
 use spur_core::resource::ResourceSet;
-use spur_sched::immediate::PlacementRequest;
+use spur_sched::immediate::{PlacementRequest, SearchLimits};
 
 struct Fixture {
     nodes: Vec<Node>,
@@ -278,7 +279,7 @@ fn oversized_core_layout_defers_before_trial_copying() {
         .core_layout
         .as_mut()
         .expect("layout")
-        .general_cpus = vec![0; spur_sched::immediate::MAX_ENTRIES + 1];
+        .general_cpus = vec![0; SearchLimits::default().job_work + 1];
     assert!(
         PlacementRequest::new(&request(1, 1), &f.state(), &mut SearchBudget::default()).is_none()
     );
@@ -838,21 +839,16 @@ fn another_preemptors_handoff_and_additive_required_node_block_eviction() {
 }
 
 #[test]
-fn input_work_and_call_limits_return_no_victims() {
+fn input_and_work_limits_return_no_victims() {
     let mut f = Fixture::new(4);
     f.hold(1, 4, 0, &[], true);
     let mut budget = SearchBudget {
-        calls_left: 0,
-        work_left: 2_000_000,
-    };
-    assert_eq!(f.select(&request(1, 0), &mut budget), None);
-    let mut budget = SearchBudget {
-        calls_left: 256,
         work_left: 1,
+        ..Default::default()
     };
     assert_eq!(f.select(&request(1, 0), &mut budget), None);
     let mut job = request(1, 0);
-    job.spec.constraint = Some("x".repeat(spur_sched::immediate::MAX_TEXT + 1));
+    job.spec.constraint = Some("x".repeat(SearchLimits::default().job_work + 1));
     assert_eq!(selected(&f, &job), None);
     job.spec.constraint = None;
     job.spec.nodelist = Some("n[1-999999999]".into());
@@ -870,47 +866,48 @@ fn direct_selection_handles_many_necessary_victims() {
 }
 
 #[test]
-fn a_cycle_budget_is_shared_across_requests() {
+fn a_search_budget_is_shared_by_the_requests_given_it() {
     let mut f = Fixture::new(4);
     f.hold(1, 4, 0, &[], true);
-    let mut budget = SearchBudget {
-        calls_left: 1,
-        work_left: 2_000_000,
-    };
+    let mut budget = SearchBudget::default();
+    let once = |f: &Fixture, budget: &mut SearchBudget| f.select(&request(1, 0), budget);
+    assert_eq!(once(&f, &mut budget), Some(HashSet::from([1])));
+    budget.work_left = SearchLimits::default().job_work - budget.work_left;
+    assert_eq!(once(&f, &mut budget), Some(HashSet::from([1])));
     assert_eq!(
-        f.select(&request(1, 0), &mut budget),
-        Some(HashSet::from([1]))
+        (once(&f, &mut budget), budget.exhausted),
+        (None, Some(SearchLimit::Work))
     );
-    assert_eq!(f.select(&request(1, 0), &mut budget), None);
 }
 
 #[test]
 fn irrelevant_eligible_ids_do_not_block_a_sufficient_victim() {
     let mut f = Fixture::new(4);
     f.hold(1, 4, 0, &[], true);
-    f.eligible.extend(1..=MAX_VICTIMS as u32 + 1);
+    f.eligible
+        .extend(1..=SearchLimits::default().max_victims as u32 + 1);
     assert_eq!(selected(&f, &request(1, 0)), Some(HashSet::from([1])));
 }
 
 #[test]
-fn oversized_node_domain_defers() {
+fn oversized_node_request_defers() {
     let mut f = Fixture::new(4);
     f.hold(1, 4, 0, &[], true);
     let mut job = request(1, 0);
-    job.spec.num_nodes = MAX_NODES as u32 + 1;
+    job.spec.num_nodes = u32::MAX;
     assert_eq!(selected(&f, &job), None);
 }
 
 #[test]
 fn large_candidate_pool_selects_only_the_shortfall() {
     for fallback in [false, true] {
-        let mut f = Fixture::new(MAX_VICTIMS as u32 + 2);
+        let mut f = Fixture::new(SearchLimits::default().max_victims as u32 + 2);
         f.hold(10_000, 1, 0, &[], false);
-        for id in 1..=MAX_VICTIMS as u32 + 1 {
+        for id in 1..=SearchLimits::default().max_victims as u32 + 1 {
             f.hold(id, 1, 0, &[], true);
             f.priorities.insert(id, 1);
         }
-        let cheapest = MAX_VICTIMS as u32 + 1;
+        let cheapest = SearchLimits::default().max_victims as u32 + 1;
         f.priorities.insert(cheapest, 0);
         if fallback {
             f.nodes[0].partitions = vec!["default".into()];
@@ -925,14 +922,17 @@ fn large_candidate_pool_selects_only_the_shortfall() {
             selected(&f, &request(1, 0)),
             Some(HashSet::from([cheapest]))
         );
-        assert_eq!(f.nodes[0].alloc_resources.cpus, MAX_VICTIMS as u32 + 2);
+        assert_eq!(
+            f.nodes[0].alloc_resources.cpus,
+            SearchLimits::default().max_victims as u32 + 2
+        );
         assert!(f.holders.iter().all(|job| job.state == JobState::Running));
     }
 }
 
 #[test]
 fn selected_victim_limit_still_defers_without_eviction() {
-    let count = MAX_VICTIMS as u32 + 1;
+    let count = SearchLimits::default().max_victims as u32 + 1;
     let mut f = Fixture::new(count);
     for id in 1..=count {
         f.hold(id, 1, 0, &[], true);
@@ -1129,7 +1129,7 @@ fn profile_mixed_workload(needed: u32) {
         times.push(start.elapsed().as_micros());
         victims = chosen.len();
         assert!(chosen.is_subset(&f.eligible));
-        calls.push(SearchBudget::default().calls_left - budget.calls_left);
+        calls.push(budget.trials);
         work.push(SearchBudget::default().work_left - budget.work_left);
     }
     times.sort_unstable();
@@ -1175,25 +1175,29 @@ fn overlap_handles_additive_ranges_and_exclusions() {
     assert!(super::super::preempt_overlaps_pending_nodes(
         &incoming,
         &f.holders[0],
-        &f.nodes
+        &f.nodes,
+        SearchLimits::default()
     ));
     incoming.spec.num_nodes = 1;
     assert!(!super::super::preempt_overlaps_pending_nodes(
         &incoming,
         &f.holders[0],
-        &f.nodes
+        &f.nodes,
+        SearchLimits::default()
     ));
     incoming.spec.nodelist = Some("n[1-2]".into());
     assert!(super::super::preempt_overlaps_pending_nodes(
         &incoming,
         &f.holders[0],
-        &f.nodes
+        &f.nodes,
+        SearchLimits::default()
     ));
     incoming.spec.exclude = Some("n[2-3]".into());
     assert!(!super::super::preempt_overlaps_pending_nodes(
         &incoming,
         &f.holders[0],
-        &f.nodes
+        &f.nodes,
+        SearchLimits::default()
     ));
 }
 
@@ -1244,8 +1248,8 @@ fn prepared_overlap_reuses_ranges_and_honors_preferred_nodes_and_partitions() {
     assert!(overlaps(&prepared, "n2"));
     assert!(!overlaps(&prepared, "n3"));
     let mut overlap_budget = SearchBudget {
-        calls_left: 0,
         work_left: 16,
+        ..Default::default()
     };
     assert_eq!(
         prepared
@@ -1276,10 +1280,10 @@ fn immediate_trial_rechecks_changed_input_and_restores_scheduler_mode() {
     let mut budget = SearchBudget::default();
     let prepared =
         PlacementRequest::new(&incoming, &f.state(), &mut budget).expect("bounded request");
-    let mut expanded = f.nodes.clone();
-    expanded.resize(MAX_NODES + 1, f.nodes[0].clone());
+    let mut unsized_node = f.nodes[0].clone();
+    unsized_node.name = "x".repeat(SearchLimits::default().job_work);
     let changed = ClusterState {
-        nodes: &expanded,
+        nodes: &[unsized_node],
         ..f.state()
     };
     let mut scheduler = BackfillScheduler::new(1);
@@ -1326,16 +1330,14 @@ fn snapshot_preserves_live_node_responsiveness() {
         std::time::Instant::now(),
     );
 
-    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now, &mut SearchBudget::default())
-        .expect("silent snapshot");
+    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now).expect("silent snapshot");
     assert!(snapshot.nodes[0].state.is_up());
     assert!(snapshot.nodes[0].not_responding);
     assert!(!snapshot.nodes[0].is_up_for_work());
 
     cluster.clear_not_responding();
     f.nodes[0].not_responding = true;
-    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now, &mut SearchBudget::default())
-        .expect("responding snapshot");
+    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now).expect("responding snapshot");
     assert!(!snapshot.nodes[0].not_responding);
     assert!(snapshot.nodes[0].is_up_for_work());
 }
@@ -1373,14 +1375,8 @@ fn snapshot_charges_typed_same_cycle_assignments_and_checks_reserved_slices() {
         memory_adjustment: None,
     };
     let now = DateTime::from_timestamp(1_800_000_000, 0).expect("time");
-    let snapshot = Snapshot::capture(
-        &cluster,
-        &f.state(),
-        &[assignment.clone()],
-        now,
-        &mut SearchBudget::default(),
-    )
-    .expect("snapshot");
+    let snapshot =
+        Snapshot::capture(&cluster, &f.state(), &[assignment.clone()], now).expect("snapshot");
     assert_eq!(
         snapshot.nodes[0].alloc_resources.total_device_count("gpu"),
         1
@@ -1389,28 +1385,15 @@ fn snapshot_charges_typed_same_cycle_assignments_and_checks_reserved_slices() {
     apply(
         serde_json::json!({"JobStart": {"job_id": 999, "nodes": ["n1"], "resources": alloc, "per_node_alloc": assignment.per_node_alloc, "effective_partition": "p"}}),
     );
-    let reserved = Snapshot::capture(
-        &cluster,
-        &f.state(),
-        &[assignment.clone()],
-        now,
-        &mut SearchBudget::default(),
-    )
-    .expect("reserved snapshot");
+    let reserved = Snapshot::capture(&cluster, &f.state(), &[assignment.clone()], now)
+        .expect("reserved snapshot");
     assert_eq!(
         reserved.nodes[0].alloc_resources.total_device_count("gpu"),
         1
     );
     assert_eq!(reserved.holders.len(), 1);
     assignment.per_node_alloc.get_mut("n1").expect("slice").cpus = 1;
-    assert!(Snapshot::capture(
-        &cluster,
-        &f.state(),
-        &[assignment],
-        now,
-        &mut SearchBudget::default()
-    )
-    .is_none());
+    assert!(Snapshot::capture(&cluster, &f.state(), &[assignment], now).is_none());
 }
 
 #[test]
@@ -1452,12 +1435,10 @@ fn snapshot_preserves_suspension_timing_for_controller_grace() {
         "job_id": 1, "old_state": JobState::Pending, "new_state": JobState::Running, "at": start
     }}));
     apply(serde_json::json!({"JobSuspend": {"job_id": 1, "at": suspended_at}}));
-    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now, &mut SearchBudget::default())
-        .expect("suspended snapshot");
+    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now).expect("suspended snapshot");
     assert_eq!(snapshot.holders[0].suspended_at, Some(suspended_at));
     apply(serde_json::json!({"JobResume": {"job_id": 1, "at": resumed_at}}));
-    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now, &mut SearchBudget::default())
-        .expect("resumed snapshot");
+    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now).expect("resumed snapshot");
     let holder = &snapshot.holders[0];
     assert_eq!(holder.suspended_at, None);
     assert_eq!(holder.suspended_secs, 600);
@@ -1498,7 +1479,7 @@ fn malformed_injectable_gpu_counts_defer_before_victim_selection() {
         incoming.spec.gpus_per_node = Some(GpuRequest::new(2, None));
         let mut budget = SearchBudget::default();
         assert_eq!(f.select(&incoming, &mut budget), None);
-        assert_eq!(budget.calls_left, SearchBudget::default().calls_left);
+        assert_eq!(budget.trials, 0);
         assert_eq!(f.nodes[0].alloc_resources.cpus, 4);
         assert!(
             PlacementRequest::new(&incoming, &f.state(), &mut SearchBudget::default()).is_none()
@@ -1513,7 +1494,7 @@ fn expanded_gpu_type_text_defers_before_placeholder_allocation() {
     for form in ["total", "per_node", "per_task", "gres"] {
         for long_type in [false, true] {
             let gpu_type = if long_type {
-                "x".repeat(spur_sched::immediate::MAX_TEXT / 2)
+                "x".repeat(SearchLimits::default().job_work / 2)
             } else {
                 "a".into()
             };
@@ -1532,7 +1513,7 @@ fn expanded_gpu_type_text_defers_before_placeholder_allocation() {
                 long_type,
                 "{form}, long_type={long_type}"
             );
-            assert_eq!(budget.calls_left, SearchBudget::default().calls_left);
+            assert_eq!(budget.trials, 0);
             if long_type {
                 assert_eq!(selected(&f, &incoming), None);
                 assert_eq!(f.nodes[0].alloc_resources.cpus, 4);
@@ -1613,7 +1594,7 @@ fn oversized_topology_parent_defers_before_ancestor_cloning() {
                 name: "s".into(),
                 nodes: vec!["n1".into()],
                 children: Vec::new(),
-                parent: Some("x".repeat(spur_sched::immediate::MAX_TEXT + 1)),
+                parent: Some("x".repeat(SearchLimits::default().job_work + 1)),
                 depth: 0,
                 link_speed: 1,
             },
@@ -1648,7 +1629,7 @@ fn overflowing_device_totals_defer_without_placement() {
 
 #[test]
 fn many_node_victims_need_one_placement_verification() {
-    for (nodes, per_node) in [(5, 12), (16, 64), (1, MAX_VICTIMS)] {
+    for (nodes, per_node) in [(5, 12), (16, 64), (1, SearchLimits::default().max_victims)] {
         let mut f = Fixture::new(per_node as u32 + 1);
         let template = f.nodes[0].clone();
         f.nodes = (0..nodes)
@@ -1679,7 +1660,7 @@ fn many_node_victims_need_one_placement_verification() {
         incoming.spec.num_tasks = nodes as u32;
         let mut budget = SearchBudget::default();
         assert_eq!(f.select(&incoming, &mut budget), Some(f.eligible.clone()));
-        assert_eq!(budget.calls_left, SearchBudget::default().calls_left - 1);
+        assert_eq!(budget.trials, 1);
         f.partitions.push(spur_core::partition::Partition {
             name: "default".into(),
             is_default: true,
@@ -1700,12 +1681,13 @@ fn many_node_victims_need_one_placement_verification() {
         );
         let mut budget = SearchBudget::default();
         assert_eq!(f.select(&incoming, &mut budget), Some(f.eligible.clone()));
-        assert_eq!(budget.calls_left, SearchBudget::default().calls_left - 1);
+        assert_eq!(budget.trials, 1);
     }
 }
 
 #[test]
-fn full_gpu_cluster_fits_snapshot_and_selection_limits() {
+fn a_cluster_of_any_size_is_searched() {
+    const NODES: usize = 5000;
     use crate::raft::StateMachineApply;
     use spur_core::wal::WalOperation;
     let dir = tempfile::TempDir::new().expect("state directory");
@@ -1730,7 +1712,7 @@ fn full_gpu_cluster_fits_snapshot_and_selection_limits() {
             gpu
         })
         .collect();
-    f.nodes = (0..MAX_NODES)
+    f.nodes = (0..NODES)
         .map(|i| {
             let mut node = template.clone();
             node.name = format!("node{i:04}");
@@ -1744,12 +1726,17 @@ fn full_gpu_cluster_fits_snapshot_and_selection_limits() {
         })
         .collect();
     let now = DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
-    let mut budget = SearchBudget::default();
-    let snapshot =
-        Snapshot::capture(&cluster, &f.state(), &[], now, &mut budget).expect("full snapshot");
-    assert_eq!(snapshot.nodes.len(), MAX_NODES);
+    // Low enough that a limit fixed at a mid-sized cluster's would not cover one trial.
+    let sched = spur_core::config::SchedulerConfig {
+        victim_search_effort: 1000,
+        ..Default::default()
+    };
+    let limits = SearchLimits::new(&sched, NODES, NODES);
+    let mut budget = SearchBudget::new(limits);
+    let snapshot = Snapshot::capture(&cluster, &f.state(), &[], now).expect("full snapshot");
+    assert_eq!(snapshot.nodes.len(), NODES);
     f.nodes = snapshot.nodes;
-    for i in 0..MAX_NODES {
+    for i in 0..NODES {
         f.hold_on(
             i,
             i as u32 + 1,
@@ -1761,6 +1748,52 @@ fn full_gpu_cluster_fits_snapshot_and_selection_limits() {
         f.select(&request(1, 0), &mut budget),
         Some(HashSet::from([1]))
     );
+}
+
+#[test]
+fn a_wide_job_finishes_its_search_beside_a_multi_node_victim() {
+    const NODES: usize = 262;
+    let mut f = Fixture::new(236);
+    let devices = |name: &str| -> Vec<_> {
+        (0..8)
+            .map(|i| Device::new(name, "model", u64::from(i) + 1, i))
+            .collect()
+    };
+    let mut template = f.nodes[0].clone();
+    template.total_resources.devices = [devices("gpu"), devices("vnic")].concat();
+    f.nodes = (0..NODES)
+        .map(|i| {
+            let mut node = template.clone();
+            node.name = format!("production-node-{i:03}");
+            node
+        })
+        .collect();
+    let mut whole = ResourceAllocations::with_scalar(236, 100);
+    for name in ["gpu", "vnic"] {
+        whole.add(&ResourceAllocations::from_device_ids(
+            name,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+        ));
+    }
+    for i in 0..NODES {
+        f.hold_on(i, i as u32 + 1, whole.clone(), i < 63);
+    }
+    // The first victim also holds the nodes of the next two.
+    for _ in 0..2 {
+        let other = f.holders.remove(1);
+        f.eligible.remove(&other.job_id);
+        f.holders[0].allocated_nodes.extend(other.allocated_nodes);
+        f.holders[0].per_node_alloc.extend(other.per_node_alloc);
+    }
+    let mut incoming = request(236, 100);
+    incoming.spec.num_nodes = 16;
+    incoming.spec.num_tasks = 16;
+    incoming.spec.gres = vec!["gpu:8".into()];
+
+    let limits = SearchLimits::new(&Default::default(), NODES, f.holders.len());
+    let mut budget = SearchBudget::new(limits);
+    let victims = f.select(&incoming, &mut budget).expect("a finished search");
+    assert!((14..=16).contains(&victims.len()), "{victims:?}");
 }
 
 #[test]
@@ -1794,8 +1827,8 @@ fn selection_deferral_is_distinct_from_insufficient_capacity() {
             &f.state(),
             now,
             &mut SearchBudget {
-                calls_left: 0,
-                work_left: 0
+                work_left: 0,
+                ..Default::default()
             }
         ),
         Err(SelectionDeferred)
@@ -1896,7 +1929,7 @@ max_tres_per_node = { cpu = 2 }
             std::slice::from_ref(&assignment)
         };
         let mut budget = SearchBudget::default();
-        let snapshot = Snapshot::capture(&cluster, &f.state(), assigned, now, &mut budget)
+        let snapshot = Snapshot::capture(&cluster, &f.state(), assigned, now)
             .expect("wide holder snapshot fits the default budget");
         let wide = snapshot
             .holders
@@ -1955,7 +1988,7 @@ async fn reclaim_without_borrowers_skips_snapshot_work() {
     .expect("registration");
     cluster.apply_operation(&register);
     let incoming = request(1, 0);
-    let mut budget = SearchBudget::default();
+    let captures = CAPTURES.get();
     assert!(super::super::reclaim_for_unplaced(
         &cluster,
         &[&incoming],
@@ -1963,11 +1996,10 @@ async fn reclaim_without_borrowers_skips_snapshot_work() {
         &f.state(),
         &Default::default(),
         &[],
-        &mut budget,
+        &mut SearchTurns::default(),
         |_| true,
     )
     .await
     .is_none());
-    assert_eq!(budget.work_left, SearchBudget::default().work_left);
-    assert_eq!(budget.calls_left, SearchBudget::default().calls_left);
+    assert_eq!(CAPTURES.get(), captures);
 }

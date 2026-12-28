@@ -741,7 +741,6 @@ pub struct ClusterManager {
     /// which is sized to that cadence — must read this pinned value, not the
     /// live `config()`, or the hold window would drift after `reconfigure`
     /// while the loop keeps ticking at the old rate.
-    scheduler_interval_secs: u32,
     /// Path to the spur.conf file, re-read by `reconfigure()`. spur.conf is
     /// never written back — the Raft WAL is the sole source of runtime truth.
     /// None when running without a config file (e.g. in tests).
@@ -1388,7 +1387,6 @@ impl ClusterManager {
         let burst_buffer_total_gb = config.burst_buffer.total_gb;
         let fairshare_cache = Arc::new(FairshareCache::new());
         let first_job_id = config.controller.first_job_id;
-        let scheduler_interval_secs = config.scheduler.interval_secs;
         let qos_cache = Arc::new(QosCache::new());
         let grp_wall_cache = Arc::new(GrpWallCache::new());
         let association_cache = Arc::new(AssociationCache::new());
@@ -1419,7 +1417,6 @@ impl ClusterManager {
             local_refresh_notify: tokio::sync::Notify::new(),
             reconfigure_topology: parking_lot::Mutex::new(None),
             config: RwLock::new(config),
-            scheduler_interval_secs,
             config_path,
             jobs: RwLock::new(HashMap::new()),
             preemption_usage: RwLock::new(Default::default()),
@@ -3924,10 +3921,8 @@ impl ClusterManager {
 
     /// Seconds a requeued job stays ineligible after its old run is cancelled.
     pub(crate) fn requeue_hold_secs(&self) -> i64 {
-        requeue_hold_secs(
-            self.scheduler_interval_secs,
-            self.config().scheduler.effective_kill_wait_secs(),
-        )
+        let sched = &self.config().scheduler;
+        requeue_hold_secs(sched.interval_secs, sched.effective_kill_wait_secs())
     }
 
     /// Record that a run exhausted its time limit and move it to Completing in one
@@ -6955,6 +6950,11 @@ impl ClusterManager {
                 let node_list: Vec<Node> = self.nodes.read().values().cloned().collect();
                 let nodes_by_name: HashMap<_, _> =
                     node_list.iter().map(|n| (n.name.as_str(), n)).collect();
+                let search_limits = spur_sched::immediate::SearchLimits::new(
+                    &self.config().scheduler,
+                    node_list.len(),
+                    0,
+                );
                 candidates
                     .iter()
                     .filter(|candidate| {
@@ -6965,6 +6965,7 @@ impl ClusterManager {
                                     &candidate.job,
                                     victim,
                                     &node_list,
+                                    search_limits,
                                 )
                             })
                         });
@@ -8253,6 +8254,8 @@ impl ClusterManager {
         // Agent channels are built per call, so new tunables apply to the next RPC.
         crate::agent_client::set_channel_tuning(&config.controller);
         *self.config.write() = Arc::new(config);
+        // The loop may be asleep for the rest of a longer interval.
+        self.scheduler_notify.notify_one();
     }
 
     /// Whether this controller's `spur.conf`, as it is on disk now, sets the saved live
@@ -30860,6 +30863,205 @@ state = "UP"
             job.end_reason(JobState::Cancelled).0,
             EndReason::SystemCancel
         );
+    }
+
+    const SEARCH_NODES: usize = 12;
+    const SEARCH_EVICTABLE: usize = 4;
+
+    /// Every node is held whole; the first [`SEARCH_EVICTABLE`] by jobs "high" may evict.
+    async fn full_cluster(
+        dir: &TempDir,
+        config: spur_core::config::SlurmConfig,
+    ) -> Arc<ClusterManager> {
+        let cm = test_cluster_with_config(dir, config).await;
+        insert_preempting_qos_pair(&cm, "low", "high");
+        cm.qos_cache().insert(Qos {
+            name: "harmless".into(),
+            priority: 10_000,
+            ..Default::default()
+        });
+        for i in 0..SEARCH_NODES {
+            let node = format!("n{i}");
+            register_node(&cm, &node, 8, 16000);
+            let mut spec = basic_spec(&node);
+            spec.qos = (i < SEARCH_EVICTABLE).then(|| "low".to_string());
+            spec.exclusive = true;
+            let id = submit_and_wait(&cm, spec);
+            let res = scalar_alloc(8, 16000);
+            let per_node = per_node_for(&[&node], res.clone());
+            cm.start_job(id, vec![node], res, per_node).unwrap();
+            settle(&cm, id, JobState::Running);
+        }
+        cm
+    }
+
+    fn pend_exclusive(cm: &ClusterManager, qos: &str, nodes: u32, priority: u32) -> JobId {
+        let mut spec = basic_spec("pending");
+        spec.qos = Some(qos.into());
+        spec.num_nodes = nodes;
+        spec.num_tasks = nodes;
+        spec.exclusive = true;
+        spec.priority = Some(priority);
+        submit_and_wait(cm, spec)
+    }
+
+    /// Passes until `preemptor` evicts, giving up after `limit`.
+    async fn passes_until_evicts(
+        cm: &Arc<ClusterManager>,
+        preemptor: JobId,
+        limit: usize,
+    ) -> Option<usize> {
+        let mut memory = crate::scheduler_loop::PassMemory::default();
+        for pass in 1..=limit {
+            let mut running = crate::scheduler_loop::test_pass(cm);
+            assert!(running.started().is_empty());
+            running.after_placement_with(cm, &mut memory).await;
+            let jobs = cm.get_jobs(&Default::default());
+            if jobs.iter().any(|job| job.preempted_by == Some(preemptor)) {
+                return Some(pass);
+            }
+        }
+        None
+    }
+
+    /// One node more than may be emptied, so its search is long and finds nothing.
+    const HOPELESS_NODES: u32 = SEARCH_EVICTABLE as u32 + 1;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jobs_eviction_cannot_help_do_not_spend_a_later_jobs_search() {
+        let dir = TempDir::new().unwrap();
+        let mut config = preempting_config();
+        config.scheduler.victim_search_pass_ms = u64::MAX;
+        let cm = full_cluster(&dir, config).await;
+        for _ in 0..20 {
+            pend_exclusive(&cm, "high", HOPELESS_NODES, 50_000);
+        }
+        let narrow = pend_exclusive(&cm, "high", 1, 10_000);
+        assert_eq!(passes_until_evicts(&cm, narrow, 1).await, Some(1));
+    }
+
+    /// No time at all, which leaves a pass its two guaranteed turns.
+    fn tight_search_limits(config: &mut spur_core::config::SlurmConfig) {
+        config.scheduler.victim_search_pass_ms = 0;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn passes_at_their_time_limit_reach_every_job_in_turn() {
+        let dir = TempDir::new().unwrap();
+        let mut config = preempting_config();
+        tight_search_limits(&mut config);
+        let cm = full_cluster(&dir, config).await;
+        for _ in 0..20 {
+            pend_exclusive(&cm, "high", HOPELESS_NODES, 50_000);
+        }
+        let narrow: Vec<_> = (0..3)
+            .map(|_| pend_exclusive(&cm, "high", 1, 10_000))
+            .collect();
+
+        let mut memory = crate::scheduler_loop::PassMemory::default();
+        let mut evicted_in = Vec::new();
+        for pass in 1..=40 {
+            crate::scheduler_loop::test_pass(&cm)
+                .after_placement_with(&cm, &mut memory)
+                .await;
+            let jobs = cm.get_jobs(&Default::default());
+            let done = narrow
+                .iter()
+                .filter(|id| jobs.iter().any(|job| job.preempted_by == Some(**id)))
+                .count();
+            evicted_in.resize(done, pass);
+        }
+        let [first, second, third] = evicted_in[..] else {
+            panic!("evictions in passes {evicted_in:?}");
+        };
+        assert!(first > 2, "the front was not costly enough: {evicted_in:?}");
+        assert!(
+            third - first < first && second - first < first,
+            "an eviction sent the queue back to its front: {evicted_in:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reclaim_passes_at_their_time_limit_reach_every_job_in_turn() {
+        let dir = TempDir::new().unwrap();
+        let mut config = test_config();
+        config.scheduler.idle_fill_enabled = true;
+        config.scheduler.idle_fill_exempt_secs = 0;
+        tight_search_limits(&mut config);
+        let cm = full_cluster(&dir, config).await;
+        cm.qos_cache().insert(Qos {
+            name: "low".into(),
+            priority: 100,
+            idle_fill_preemptable: true,
+            ..Default::default()
+        });
+        for _ in 0..20 {
+            pend_exclusive(&cm, "high", HOPELESS_NODES, 50_000);
+        }
+        pend_exclusive(&cm, "high", 1, 10_000);
+
+        let mut memory = crate::scheduler_loop::PassMemory::default();
+        let reclaimed = |jobs: Vec<Job>| jobs.iter().any(|job| job.preempt_requeue_count > 0);
+        let mut passes = 0;
+        while !reclaimed(cm.get_jobs(&Default::default())) {
+            passes += 1;
+            assert!(passes <= 21, "nothing was reclaimed");
+            crate::scheduler_loop::test_pass(&cm)
+                .after_placement_with(&cm, &mut memory)
+                .await;
+        }
+        assert!(passes > 2, "the front was not costly enough: {passes}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jobs_that_may_evict_nobody_cost_the_pass_nothing() {
+        let dir = TempDir::new().unwrap();
+        let mut config = preempting_config();
+        tight_search_limits(&mut config);
+        let cm = full_cluster(&dir, config).await;
+        for _ in 0..50 {
+            pend_exclusive(&cm, "harmless", 1, 50_000);
+        }
+        let narrow = pend_exclusive(&cm, "high", 1, 10_000);
+        assert_eq!(passes_until_evicts(&cm, narrow, 1).await, Some(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconfigure_applies_the_victim_search_limits_to_the_next_pass() {
+        let dir = TempDir::new().unwrap();
+        let conf = |extra: &str| {
+            format!(
+                "cluster_name = \"test\"\n[scheduler]\npreempt_type = \"qos_priority\"\n{extra}\n\
+                 [[partitions]]\nname = \"default\"\ndefault = true\nnodes = \"ALL\"\n\
+                 preempt_mode = \"cancel\"\n"
+            )
+        };
+        let (cm, conf_path) =
+            test_cluster_with_conf_file(&dir, &conf("victim_search_effort = 1")).await;
+        insert_preempting_qos_pair(&cm, "low", "high");
+        register_node(&cm, "n0", 8, 16000);
+        let mut spec = basic_spec("victim");
+        spec.qos = Some("low".into());
+        let id = submit_and_wait(&cm, spec);
+        let res = scalar_alloc(8, 16000);
+        cm.start_job(
+            id,
+            vec!["n0".into()],
+            res.clone(),
+            per_node_for(&["n0"], res),
+        )
+        .unwrap();
+        settle(&cm, id, JobState::Running);
+        let preemptor = pend_exclusive(&cm, "high", 1, 10_000);
+        assert_eq!(passes_until_evicts(&cm, preemptor, 3).await, None);
+
+        std::fs::write(&conf_path, conf("")).unwrap();
+        let reloading = cm.clone();
+        tokio::task::spawn_blocking(move || reloading.reconfigure())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(passes_until_evicts(&cm, preemptor, 1).await, Some(1));
     }
 
     /// Config with the preemption engine on and a cancel-mode partition.

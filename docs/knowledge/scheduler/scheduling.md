@@ -234,11 +234,23 @@ under scheduler heuristics, so every accepted set has its own placement proof.
 - `BackfillScheduler::place_releasing` reuses prepared sizing and production partition/allocation
   helpers, without future convergence. Trial timelines are reused, so more trials do not mean
   more simultaneous snapshots.
-- Bounds live in `spur_sched::immediate` (`MAX_NODES`, `MAX_VICTIMS`, `MAX_ENTRIES`, `MAX_TEXT`,
-  `MAX_TRIALS`, `MAX_WORK`, `MAX_HOSTS`, `MAX_NAME`). `MAX_VICTIMS` bounds the selected set, not
-  the candidate pool. The input limits bound aggregate metadata, not RSS.
-- Each reclaim pass and each QOS-preemption pass has its own `SearchBudget`; requests within one
-  pass share it.
+- Bounds come from `[scheduler] victim_search_*`. `spur_sched::immediate::SearchLimits` scales a
+  job's work with nodes and running jobs, because a fixed amount is a hidden cluster size limit:
+  above some size not even one trial fits. Copied metadata and expanded hostlists are charged as
+  work, so they need no limits of their own.
+- A victim on several nodes sends the search to the fallback, which needs many more trials. The
+  default effort is sized for that case; `a_wide_job_finishes_its_search_beside_a_multi_node_victim`
+  guards it.
+- Work bounds one job and time bounds the pass. Work keeps a job's outcome independent of machine
+  load; the clock is read between jobs only, so no search is cut short.
+- When the time runs out, `SearchTurns` keeps the jobs not reached. Later passes alternate between
+  the queue and those jobs, always starting with the queue front, and every pass gives at least two
+  turns, or a slow controller would never get past the front. Jobs that skip for free use no turn.
+  The list is the leader's own and is dropped with leadership.
+- `PreemptionSearch::may_evict_for` skips a job before it costs anything. It must stay a superset
+  of `victims_for`: rejecting a job there that could evict silently disables its preemption.
+- QOS preemption still runs in a pass where reclaim ran out, so it can evict in-quota work for a
+  job that reclaim did not reach.
 - `SelectionDeferred` distinguishes an incomplete search from a proven no-op. An incomplete search
   evicts nothing, even if pruning had found a sufficient intermediate set. Het jobs and GPU
   property requests always defer.

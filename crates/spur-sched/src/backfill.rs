@@ -362,6 +362,11 @@ impl BackfillScheduler {
         }
     }
 
+    /// How many pending jobs the next pass evaluates.
+    pub fn set_max_jobs(&mut self, max_jobs: usize) {
+        self.max_jobs = max_jobs;
+    }
+
     /// A scheduler for a placement dry run: same limits, its own state, no logging.
     pub fn for_trial(&self) -> Self {
         Self {
@@ -4549,7 +4554,7 @@ mod tests {
         let multi_work = trial_work(&enforced, &multi);
         assert!(multi_work > trial_work(&flat, &multi));
         assert!(
-            multi_work * 8 < crate::immediate::MAX_WORK,
+            multi_work * 8 < crate::immediate::SearchLimits::default().job_work,
             "a shallow tree costs far less than the 64-level worst case: {multi_work}"
         );
         assert!(trial_work(&hint, &wants_tree) > trial_work(&flat, &wants_tree));
@@ -4942,7 +4947,10 @@ mod tests {
         let leaf_search = 512 * (2 + 1) * 10;
         let surcharge = trial_work(&enforced, &limited) - trial_work(&enforced, &plain);
         assert!(surcharge >= leaf_search, "{surcharge}");
-        assert!(trial_work(&enforced, &limited) * 8 < crate::immediate::MAX_WORK);
+        assert!(
+            trial_work(&enforced, &limited) * 8
+                < crate::immediate::SearchLimits::default().job_work
+        );
         assert!(
             trial_work(&optional, &limited) > trial_work(&optional, &plain),
             "a switch request opts into the optional tree"
