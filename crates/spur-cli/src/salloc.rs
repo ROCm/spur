@@ -7,8 +7,8 @@ use crate::env_defaults::{
 use crate::resource_opts::{option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT};
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
-use spur_core::config::{parse_time_limit, parse_time_minutes};
 use spur_core::spur_env::SpurEnv;
+use spur_core::time_limit::{parse_requested, whole_minutes};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
 use std::collections::HashMap;
@@ -431,11 +431,9 @@ fn build_salloc_job_spec(
         ),
     )?;
 
-    let time_limit = parse_time_limit("--time", &args.time, parse_time_minutes)?.map(|mins| {
-        prost_types::Duration {
-            seconds: mins as i64 * 60,
-            nanos: 0,
-        }
+    let time_limit = parse_requested("--time", &args.time)?.map(|limit| prost_types::Duration {
+        seconds: whole_minutes(limit).num_seconds(),
+        nanos: 0,
     });
 
     let memory_mb = args
@@ -688,10 +686,9 @@ mod tests {
             spec_from(&SallocArgs::parse_from(argv), "salloc")
                 .map(|spec| spec.time_limit.map(|limit| limit.seconds))
         };
-        for unreadable in ["--time=1 hour", "--time=5000000000"] {
-            let err = time_limit(&["salloc", unreadable]).expect_err(unreadable);
-            assert!(err.to_string().contains("--time"), "{err}");
-        }
+        let refusal = |time| time_limit(&["salloc", time]).expect_err(time).to_string();
+        assert_eq!(refusal("--time=1 hour"), "invalid value for --time: 1 hour");
+        assert!(refusal("--time=5000000000").contains("at most 35791394 minutes"));
         assert_eq!(time_limit(&["salloc", "--time=UNLIMITED"]).unwrap(), None);
         assert_eq!(time_limit(&["salloc"]).unwrap(), Some(3600));
     }

@@ -6,6 +6,8 @@
 use chrono::Duration;
 use serde::{Deserialize, Deserializer};
 
+use crate::config::{parse_time_limit, parse_time_seconds, ConfigError};
+
 /// The longest time limit a job may have, about 68 years: a 32-bit number of seconds, as in Slurm.
 /// The scheduler adds limits to dates, and `chrono` panics when a sum is out of range.
 pub const MAX_TIME_LIMIT: Duration = Duration::seconds(i32::MAX as i64);
@@ -27,6 +29,34 @@ pub fn check_time_limit(limit: Duration) -> Result<(), TimeLimitError> {
         return Err(TimeLimitError::TooLong);
     }
     Ok(())
+}
+
+/// Reads the limit that a user asks for in `field`: `None` for no limit, which Slurm also writes
+/// as -1. One that is too long is refused before it is sent, because a controller older than
+/// [`check_time_limit`] would accept it, and could then schedule nothing.
+pub fn parse_requested(field: &str, text: &str) -> Result<Option<Duration>, ConfigError> {
+    if text.trim() == "-1" {
+        return Ok(None);
+    }
+    let Some(seconds) = parse_time_limit(field, text, parse_time_seconds)? else {
+        return Ok(None);
+    };
+    let limit = i64::try_from(seconds).ok().and_then(Duration::try_seconds);
+    match limit.filter(|limit| *limit <= MAX_TIME_LIMIT) {
+        Some(limit) => Ok(Some(limit)),
+        None => Err(ConfigError::InvalidValue {
+            field: field.into(),
+            value: format!(
+                "{text} (must be at most {} minutes)",
+                MAX_TIME_LIMIT.num_minutes()
+            ),
+        }),
+    }
+}
+
+/// `limit` rounded up to a whole minute, the finest that srun, salloc and REST ask for.
+pub fn whole_minutes(limit: Duration) -> Duration {
+    Duration::minutes((limit.num_seconds() + 59) / 60)
 }
 
 /// Reads a stored limit, brought into the range a job may have: older controllers stored any
@@ -58,6 +88,34 @@ mod tests {
             check_time_limit(Duration::seconds(-1)),
             Err(TimeLimitError::Negative)
         );
+    }
+
+    #[test]
+    fn a_requested_limit_is_read_or_refused() {
+        let read = |text| parse_requested("--time", text).map_err(|e| e.to_string());
+        assert_eq!(read("0:30"), Ok(Some(Duration::seconds(30))));
+        assert_eq!(read("35791394"), Ok(Some(Duration::minutes(35_791_394))));
+        for unlimited in ["UNLIMITED", "infinite", "-1"] {
+            assert_eq!(read(unlimited), Ok(None), "{unlimited}");
+        }
+        assert_eq!(
+            read("1 hour"),
+            Err("invalid value for --time: 1 hour".into())
+        );
+        // The second is a number of seconds that an i64 cannot hold.
+        for too_long in ["35791395", "200000000000000000"] {
+            let refusal =
+                format!("invalid value for --time: {too_long} (must be at most 35791394 minutes)");
+            assert_eq!(read(too_long), Err(refusal));
+        }
+    }
+
+    #[test]
+    fn a_limit_rounds_up_to_whole_minutes() {
+        for (seconds, minutes) in [(0, 0), (1, 1), (60, 1), (61, 2)] {
+            let rounded = whole_minutes(Duration::seconds(seconds));
+            assert_eq!(rounded, Duration::minutes(minutes), "{seconds}");
+        }
     }
 
     fn loaded(stored: serde_json::Value) -> Option<Duration> {

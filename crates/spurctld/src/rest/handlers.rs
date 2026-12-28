@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::response::Json;
 use axum::Extension;
-use spur_core::config::{parse_time_limit, parse_time_minutes};
+use spur_core::time_limit::{parse_requested, whole_minutes};
 
 use super::convert::{job_to_json, node_to_json, parse_states_query, partition_to_json};
 use super::types::*;
@@ -231,10 +231,10 @@ fn proto_time_limit(value: Option<&str>) -> Result<Option<prost_types::Duration>
     let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
         return Ok(None);
     };
-    let minutes = parse_time_limit("time_limit", value, parse_time_minutes)
-        .map_err(|e| bad_request_response(&e.to_string()))?;
-    Ok(minutes.map(|minutes| prost_types::Duration {
-        seconds: i64::from(minutes) * 60,
+    let limit =
+        parse_requested("time_limit", value).map_err(|e| bad_request_response(&e.to_string()))?;
+    Ok(limit.map(|limit| prost_types::Duration {
+        seconds: whole_minutes(limit).num_seconds(),
         nanos: 0,
     }))
 }
@@ -493,6 +493,19 @@ mod tests {
         for readable in ["1:00:00", "UNLIMITED", ""] {
             let status = submit(readable).await;
             assert_ne!(status, StatusCode::BAD_REQUEST, "{readable:?}");
+        }
+    }
+
+    #[test]
+    fn a_time_limit_is_sent_in_whole_minutes() {
+        let seconds = |value| {
+            let limit = proto_time_limit(value).ok().expect("a readable limit");
+            limit.map(|limit| limit.seconds)
+        };
+        assert_eq!(seconds(Some("0:30")), Some(60));
+        assert_eq!(seconds(Some("90")), Some(5400));
+        for unlimited in [None, Some(" "), Some("UNLIMITED"), Some("-1")] {
+            assert_eq!(seconds(unlimited), None, "{unlimited:?}");
         }
     }
 

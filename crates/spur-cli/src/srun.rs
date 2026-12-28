@@ -10,8 +10,9 @@ use crate::resource_opts::{
 };
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, Parser};
-use spur_core::config::{parse_time_limit, parse_time_minutes, HooksConfig};
+use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
+use spur_core::time_limit::{parse_requested, whole_minutes};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -817,11 +818,11 @@ fn build_srun_job_spec(
     let time_limit = args
         .time
         .as_deref()
-        .map(|t| parse_time_limit("--time", t, parse_time_minutes))
+        .map(|time| parse_requested("--time", time))
         .transpose()?
         .flatten()
-        .map(|mins| prost_types::Duration {
-            seconds: mins as i64 * 60,
+        .map(|limit| prost_types::Duration {
+            seconds: whole_minutes(limit).num_seconds(),
             nanos: 0,
         });
 
@@ -3828,10 +3829,15 @@ mod tests {
             build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test")
                 .map(|spec| spec.time_limit.map(|limit| limit.seconds))
         };
-        for unreadable in ["--time=1 hour", "--time=5000000000", "--time="] {
+        for unreadable in ["--time=1 hour", "--time="] {
             let err = time_limit(unreadable).expect_err(unreadable);
             assert!(err.to_string().contains("--time"), "{err}");
         }
+        let err = time_limit("--time=5000000000").expect_err("too long");
+        assert_eq!(
+            err.to_string(),
+            "invalid value for --time: 5000000000 (must be at most 35791394 minutes)"
+        );
         for unlimited in ["--time=UNLIMITED", "--time=infinite", "--time=-1"] {
             assert_eq!(time_limit(unlimited).unwrap(), None, "{unlimited}");
         }

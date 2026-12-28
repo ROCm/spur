@@ -3986,21 +3986,15 @@ pub fn parse_partition_time(field: &str, s: &str) -> Result<Option<u32>, ConfigE
     parse_time_limit(field, s, parse_time_minutes)
 }
 
-/// Read a time limit with `parse`, distinguishing UNLIMITED from a parse error:
-/// `INFINITE`/`UNLIMITED`, or Slurm's `-1` -> `Ok(None)`, a valid duration -> `Ok(Some(_))`,
-/// anything else -> `Err`. Unlike `parse` alone, a typo like `"1 hour"` fails loudly
-/// instead of collapsing to UNLIMITED.
+/// Read a time limit with `parse`, distinguishing UNLIMITED from a parse error: unlike with
+/// `parse` alone, a typo like `"1 hour"` fails loudly instead of collapsing to `Ok(None)`.
 pub fn parse_time_limit<T>(
     field: &str,
     s: &str,
     parse: fn(&str) -> Option<T>,
 ) -> Result<Option<T>, ConfigError> {
     let trimmed = s.trim();
-    let unlimited = ["INFINITE", "UNLIMITED", "-1"];
-    if unlimited
-        .iter()
-        .any(|none| trimmed.eq_ignore_ascii_case(none))
-    {
+    if trimmed.eq_ignore_ascii_case("INFINITE") || trimmed.eq_ignore_ascii_case("UNLIMITED") {
         return Ok(None);
     }
     match parse(trimmed) {
@@ -5786,7 +5780,7 @@ memory_mb = 1024000
     #[test]
     fn parse_time_limit_keeps_no_limit_apart_from_a_parse_error() {
         let seconds = |s| parse_time_limit("--time", s, parse_time_seconds).ok();
-        for unlimited in ["UNLIMITED", "infinite", " Unlimited ", "-1"] {
+        for unlimited in ["UNLIMITED", "infinite", " Unlimited "] {
             assert_eq!(seconds(unlimited), Some(None), "{unlimited:?}");
         }
         assert_eq!(seconds("0:30"), Some(Some(30)));

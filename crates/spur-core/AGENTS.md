@@ -16,7 +16,7 @@ Shared types for every other crate. General WAL schema rules are in root
 - `Node::reserved_picks` is snapshot-persisted because `core_layout` is not, so every replica and replay recomputes sticky per-GPU picks from the same history.
 - `truncate_step_name()` must be applied before proposing, never in apply/restore.
 - `JobSpec.time_limit` is between zero and `MAX_TIME_LIMIT` (`time_limit.rs`), so code may add it to a date; one far outside that range overflows `chrono`, which panics. `check_time_limit` refuses it in `submit_job` and `update_job`, `take_time_limit_minutes` refuses it from a `job_submit` hook, `apply_default_time_limit` and `submit_health_job` shorten a configured one, and deserializing brings one an older controller stored into range. Any new way to set a limit needs the same bound.
-- Read a limit that a user wrote with `config::parse_time_limit`. `parse_time_minutes` and `parse_time_seconds` return `None` both for "no limit" and for text they cannot read, so on their own a typo runs the job without its limit.
+- Read a limit that a user wrote with `time_limit::parse_requested`, or with `config::parse_time_limit` if it has a format of its own. `parse_time_minutes` and `parse_time_seconds` return `None` both for "no limit" and for text they cannot read, so on their own a typo runs the job without its limit.
 
 ## Job state pitfalls
 
