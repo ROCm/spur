@@ -400,36 +400,35 @@ use std::sync::Mutex;
 
 static LAST_ERRNO: Mutex<c_int> = Mutex::new(0);
 
-static ERROR_STRINGS: &[&str] = &[
-    "Success",                           // 0
-    "Unspecified error",                 // -1
-    "Invalid job id",                    // -2
-    "Invalid job id specified",          // -3
-    "Invalid node name specified",       // -4
-    "Invalid partition name specified",  // -5
-    "Job already completed",             // -6
-    "Job already completing",            // -7
-    "Communication failure",             // -8
-    "Out of memory",                     // -9
-    "Permission denied",                 // -10
-    "Node not available",                // -11
-    "Already done",                      // -12
-    "Requested node config unavailable", // -13
-    "Job pending",                       // -14
+static ERROR_STRINGS: &[&CStr] = &[
+    c"Success",                           // 0
+    c"Unspecified error",                 // -1
+    c"Invalid job id",                    // -2
+    c"Invalid job id specified",          // -3
+    c"Invalid node name specified",       // -4
+    c"Invalid partition name specified",  // -5
+    c"Job already completed",             // -6
+    c"Job already completing",            // -7
+    c"Communication failure",             // -8
+    c"Out of memory",                     // -9
+    c"Permission denied",                 // -10
+    c"Node not available",                // -11
+    c"Already done",                      // -12
+    c"Requested node config unavailable", // -13
+    c"Job pending",                       // -14
 ];
+
+fn error_text(errnum: c_int) -> &'static CStr {
+    usize::try_from(-i64::from(errnum))
+        .ok()
+        .and_then(|index| ERROR_STRINGS.get(index).copied())
+        .unwrap_or(c"Unspecified error")
+}
 
 /// Get a human-readable error string for a Slurm error code.
 #[no_mangle]
 pub extern "C" fn slurm_strerror(errnum: c_int) -> *const c_char {
-    let idx = if errnum == 0 {
-        0
-    } else if errnum < 0 && (-errnum as usize) < ERROR_STRINGS.len() {
-        (-errnum) as usize
-    } else {
-        1 // "Unspecified error"
-    };
-    // These are static strings, safe to return as pointers
-    ERROR_STRINGS[idx].as_ptr() as *const c_char
+    error_text(errnum).as_ptr()
 }
 
 /// Get the last Slurm error code.
@@ -449,15 +448,8 @@ pub extern "C" fn slurm_seterrno(errnum: c_int) {
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn slurm_perror(msg: *const c_char) {
     let prefix = c_str_to_string(msg);
-    let errno = slurm_get_errno();
-    let idx = if errno == 0 {
-        0
-    } else if errno < 0 && (-errno as usize) < ERROR_STRINGS.len() {
-        (-errno) as usize
-    } else {
-        1
-    };
-    eprintln!("{}: {}", prefix, ERROR_STRINGS[idx]);
+    let text = error_text(slurm_get_errno()).to_string_lossy();
+    eprintln!("{prefix}: {text}");
 }
 
 // ============================================================
@@ -887,5 +879,16 @@ mod tests {
             serde_json::to_value(spec).unwrap(),
             serde_json::to_value(reference.into_spec().unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn an_error_text_ends_where_c_expects_it_to() {
+        let text = |errnum| unsafe { CStr::from_ptr(slurm_strerror(errnum)) };
+        assert_eq!(text(0), c"Success");
+        assert_eq!(text(-8), c"Communication failure");
+        assert_eq!(text(-14), c"Job pending");
+        for unknown in [1, -15, c_int::MIN] {
+            assert_eq!(text(unknown), c"Unspecified error", "{unknown}");
+        }
     }
 }
