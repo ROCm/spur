@@ -413,11 +413,11 @@ fn free_c_str(ptr: *mut c_char) {
     }
 }
 
-/// Map a descriptor's time limit to the proto field. Slurm's `NO_VAL` and `INFINITE`, its two
-/// highest values, ask for no limit as 0 does: sent as minutes, they would be refused as too long.
+/// Map a descriptor's time limit to the proto field. Slurm's `NO_VAL` and `INFINITE` ask for no
+/// limit as 0 does: sent as minutes, they would be refused as too long.
 fn desc_time_limit(raw: c_uint) -> Option<prost_types::Duration> {
     match raw {
-        0 | 0xffff_fffe | 0xffff_ffff => None,
+        0 | crate::types::SLURM_NO_VAL | crate::types::SLURM_INFINITE => None,
         minutes => Some(prost_types::Duration {
             seconds: i64::from(minutes) * 60,
             nanos: 0,
@@ -431,8 +431,8 @@ mod tests {
 
     #[test]
     fn desc_time_limit_maps_every_way_to_ask_for_none_to_unset() {
-        // Slurm's NO_VAL and INFINITE; the latter is also this library's NO_VAL.
-        for none in [0, 0xffff_fffe, 0xffff_ffff] {
+        use crate::types::{NO_VAL, SLURM_INFINITE, SLURM_NO_VAL};
+        for none in [0, NO_VAL, SLURM_NO_VAL, SLURM_INFINITE] {
             assert_eq!(desc_time_limit(none), None, "{none:#x}");
         }
         assert_eq!(desc_time_limit(90).map(|limit| limit.seconds), Some(5400));

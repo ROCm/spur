@@ -9,6 +9,10 @@ use std::os::raw::{c_char, c_uint};
 /// means the caller did not specify it, so the controller applies its default.
 pub const NO_VAL: c_uint = u32::MAX;
 
+/// What slurm.h calls `NO_VAL` and `INFINITE`. This library's [`NO_VAL`] is the second.
+pub const SLURM_NO_VAL: c_uint = 0xffff_fffe;
+pub const SLURM_INFINITE: c_uint = 0xffff_ffff;
+
 /// Job submission descriptor (simplified).
 #[repr(C)]
 pub struct SlurmJobDescMsg {
