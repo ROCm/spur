@@ -1943,6 +1943,23 @@ it can be slower than it was.
 Rolling back needs no database change: an older controller leaves the index in
 place and lists the jobs that started inside the window again.
 
+Maximum time limit
+~~~~~~~~~~~~~~~~~~
+
+A job's time limit can be at most 35791394 minutes (about 68 years). A longer
+one is refused at submission and by ``scontrol update``, and a SpurJob that asks
+for one fails. A script that uses a huge ``--time`` to mean "no limit" should
+pass ``--time=UNLIMITED`` instead, which gives the partition's default, or no
+limit if it has none.
+
+Jobs already queued or running with a longer limit are kept, with the limit
+shortened to the maximum. A limit that a job takes from a partition, QOS or
+cluster default is shortened in the same way.
+
+``sbatch``, ``srun``, ``salloc`` and the REST API now also refuse a time limit
+that they cannot read, such as ``--time="1 hour"``. They used to ignore it, so
+the job ran with the partition's default or without a limit.
+
 See Also
 --------
 
