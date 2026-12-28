@@ -15,6 +15,9 @@ Kind-dependent decisions follow the launch-kind rule in
 - Native dispatch rewrites argv so each subcommand sees its own name as
   `args[0]` (each calls `try_parse_from(args)`), and sets `SPUR_ARGV0_OVERRIDE`.
   `spur show ...` injects the implicit `show` so it maps to `scontrol show`.
+- `#SBATCH` lines may not set `--controller`, `--wrap` or a script path
+  (`refuse_client_side_directives`): they pick where the caller's credential goes and what
+  body is submitted, and a script can come from anywhere (`curl ... | sbatch`).
 - `load_controller_addr_from_config()` runs once in `main()` and exports
   `SPUR_CONTROLLER_ADDR`, so subcommands only see the config-file address
   through clap's `env` attribute. Priority: `--controller` > env >
@@ -38,8 +41,9 @@ Kind-dependent decisions follow the launch-kind rule in
   A bare `status`/`kubeconfig` skips the check and makes no extra RPC.
 - `sbatch --k8s` picks its body in `choose_body_source` order: `--wrap`, then a script file,
   then piped stdin, then, with no script on a terminal, the built-in `WAIT_SCRIPT`; empty
-  stdin also becomes the wait script. `#SBATCH --k8s*` directives are read only from a script
-  file, never from stdin. `--k8s` takes its value only as `--k8s=k0s` (`require_equals`) so that
+  stdin also becomes the wait script. `#SBATCH` directives (`--k8s*` included) are read
+  from a script file or a piped script; `directive_script` reads a piped script once, before
+  directives resolve, and the same text becomes the body. `--k8s` takes its value only as `--k8s=k0s` (`require_equals`) so that
   `--k8s job.sh` does not swallow the script; the consequence is that `--k8s k0s` reads `k0s`
   as the script.
 
