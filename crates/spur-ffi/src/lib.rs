@@ -8,6 +8,7 @@
 
 mod types;
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::future::Future;
 use std::os::raw::{c_char, c_int, c_uint};
@@ -18,6 +19,7 @@ use spur_client::auth::{self, AuthChannel};
 use spur_client::spur_config::ControllerEndpoints;
 use spur_core::job_request::{JobRequest, Sizing, Work};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
+use tonic::{Code, Status};
 
 use types::*;
 
@@ -62,39 +64,52 @@ impl Controller {
 
     /// The user's credential goes only to a named controller: on an assumed localhost, any local
     /// user may be the one listening.
-    async fn client(&self) -> Option<SlurmControllerClient<AuthChannel>> {
+    async fn client(&self) -> Result<SlurmControllerClient<AuthChannel>, Status> {
         let channel = if self.named {
             auth::connect(&self.endpoints).await
         } else {
             auth::connect_anonymous(&self.endpoints).await
         };
-        Some(spur_proto::controller_client(channel.ok()?))
+        let channel = channel.map_err(|error| {
+            if error.is::<tonic::transport::Error>() {
+                Status::unavailable(error.to_string())
+            } else {
+                // The handshake that comes before minting a credential.
+                Status::unauthenticated(error.to_string())
+            }
+        })?;
+        Ok(spur_proto::controller_client(channel))
     }
 }
 
-/// Make one call to the controller. Every exported function that needs one goes through here, so
-/// that none is without the user's credential or a deadline.
+/// Make one call to the controller, or return the error code it failed with. Every exported
+/// function that needs one goes through here, so that none is without the user's credential or a
+/// deadline.
 fn call<T, Reply>(
     rpc: impl FnOnce(SlurmControllerClient<AuthChannel>) -> Reply + Send + 'static,
-) -> Option<T>
+) -> Result<T, c_int>
 where
     T: Send + 'static,
-    Reply: Future<Output = Option<T>> + Send,
+    Reply: Future<Output = Result<T, Status>> + Send,
 {
-    within(CALL_DEADLINE, async {
+    let reply = within(CALL_DEADLINE, async {
         let controller = CONTROLLER.get_or_init(|| {
             let env = |name: &str| std::env::var(name).ok();
             Controller::find(env, spur_client::spur_config::controller_endpoints)
         });
         rpc(controller.client().await?).await
-    })
+    });
+    match reply {
+        Some(reply) => reply.map_err(|status| errnum(&status)),
+        None => Err(COMMUNICATION_FAILURE),
+    }
 }
 
 /// Wait for `call` until `deadline`, because a C caller has no way to give up on it. One of the
 /// runtime's timers would not do: minting a credential blocks a thread that may be driving them.
 fn within<T: Send + 'static>(
     deadline: Duration,
-    call: impl Future<Output = Option<T>> + Send + 'static,
+    call: impl Future<Output = T> + Send + 'static,
 ) -> Option<T> {
     let (done, outcome) = mpsc::sync_channel(1);
     let task = runtime().spawn(async move {
@@ -102,7 +117,7 @@ fn within<T: Send + 'static>(
     });
     let outcome = outcome.recv_timeout(deadline);
     task.abort();
-    outcome.ok().flatten()
+    outcome.ok()
 }
 
 /// The user running this program, named in requests as the CLI does. A controller that verifies a
@@ -116,10 +131,12 @@ struct Caller {
 impl Caller {
     /// A uid without an account goes by its number, as in a container that runs as any uid. Asking
     /// for the name may block, on LDAP for one, so do it within the call's deadline.
-    fn current() -> Option<Self> {
+    #[allow(clippy::result_large_err)]
+    fn current() -> Result<Self, Status> {
         let uid = nix::unistd::getuid();
-        let account = nix::unistd::User::from_uid(uid).ok()?;
-        Some(Self {
+        let account = nix::unistd::User::from_uid(uid)
+            .map_err(|error| Status::failed_precondition(format!("name of uid {uid}: {error}")))?;
+        Ok(Self {
             user: account.map_or_else(|| uid.to_string(), |account| account.name),
             uid: uid.as_raw(),
             gid: nix::unistd::getgid().as_raw(),
@@ -154,7 +171,8 @@ pub extern "C" fn slurm_init_job_desc_msg(desc: *mut SlurmJobDescMsg) {
 
 /// Submit a batch job.
 ///
-/// Returns 0 on success, -1 on error, including a request refused before it is sent.
+/// Returns 0 on success, -1 on error, including a request refused before it is sent. After an
+/// error, `slurm_get_errno` tells whether the job may have been accepted all the same.
 /// On success, *job_id is set to the assigned job ID.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -163,11 +181,11 @@ pub extern "C" fn slurm_submit_batch_job(
     job_id: *mut c_uint,
 ) -> c_int {
     if desc.is_null() || job_id.is_null() {
-        return -1;
+        return fail(UNSPECIFIED);
     }
 
     let Ok(mut spec) = job_request(unsafe { &*desc }).into_spec() else {
-        return -1;
+        return fail(UNSPECIFIED);
     };
     let result = call(move |mut client| async move {
         use spur_proto::proto::SubmitJobRequest;
@@ -178,18 +196,17 @@ pub extern "C" fn slurm_submit_batch_job(
             .submit_job(SubmitJobRequest {
                 spec: Some(spec.to_wire()),
             })
-            .await
-            .ok()?;
+            .await?;
 
-        Some(resp.into_inner().job_id)
+        Ok(resp.into_inner().job_id)
     });
 
     match result {
-        Some(id) => {
+        Ok(id) => {
             unsafe { *job_id = id };
             0
         }
-        None => -1,
+        Err(errnum) => fail(errnum),
     }
 }
 
@@ -204,19 +221,19 @@ pub extern "C" fn slurm_load_jobs(
     _show_flags: c_uint,
 ) -> c_int {
     if job_info_msg.is_null() {
-        return -1;
+        return fail(UNSPECIFIED);
     }
 
     let result = call(|mut client| async move {
         use spur_proto::proto::GetJobsRequest;
 
-        let resp = client.get_jobs(GetJobsRequest::default()).await.ok()?;
+        let resp = client.get_jobs(GetJobsRequest::default()).await?;
 
-        Some(resp.into_inner().jobs)
+        Ok(resp.into_inner().jobs)
     });
 
     match result {
-        Some(jobs) => {
+        Ok(jobs) => {
             let count = jobs.len();
             let mut c_jobs: Vec<SlurmJobInfo> = jobs
                 .iter()
@@ -245,7 +262,7 @@ pub extern "C" fn slurm_load_jobs(
             }
             0
         }
-        None => -1,
+        Err(errnum) => fail(errnum),
     }
 }
 
@@ -277,19 +294,19 @@ pub extern "C" fn slurm_load_node(
     _show_flags: c_uint,
 ) -> c_int {
     if node_info_msg.is_null() {
-        return -1;
+        return fail(UNSPECIFIED);
     }
 
     let result = call(|mut client| async move {
         use spur_proto::proto::GetNodesRequest;
 
-        let resp = client.get_nodes(GetNodesRequest::default()).await.ok()?;
+        let resp = client.get_nodes(GetNodesRequest::default()).await?;
 
-        Some(resp.into_inner().nodes)
+        Ok(resp.into_inner().nodes)
     });
 
     match result {
-        Some(nodes) => {
+        Ok(nodes) => {
             let count = nodes.len();
             let mut c_nodes: Vec<SlurmNodeInfo> = nodes
                 .iter()
@@ -313,7 +330,7 @@ pub extern "C" fn slurm_load_node(
             }
             0
         }
-        None => -1,
+        Err(errnum) => fail(errnum),
     }
 }
 
@@ -326,7 +343,7 @@ pub extern "C" fn slurm_load_partitions(
     _show_flags: c_uint,
 ) -> c_int {
     if part_info_msg.is_null() {
-        return -1;
+        return fail(UNSPECIFIED);
     }
 
     let result = call(|mut client| async move {
@@ -334,14 +351,13 @@ pub extern "C" fn slurm_load_partitions(
 
         let resp = client
             .get_partitions(GetPartitionsRequest::default())
-            .await
-            .ok()?;
+            .await?;
 
-        Some(resp.into_inner().partitions)
+        Ok(resp.into_inner().partitions)
     });
 
     match result {
-        Some(parts) => {
+        Ok(parts) => {
             let count = parts.len();
             let mut c_parts: Vec<SlurmPartInfo> = parts
                 .iter()
@@ -364,7 +380,7 @@ pub extern "C" fn slurm_load_partitions(
             }
             0
         }
-        None => -1,
+        Err(errnum) => fail(errnum),
     }
 }
 
@@ -380,15 +396,14 @@ pub extern "C" fn slurm_kill_job(job_id: c_uint, signal: u16, _flags: u16) -> c_
                 signal: signal as i32,
                 user: Caller::current()?.user,
             })
-            .await
-            .ok()?;
+            .await?;
 
-        Some(())
+        Ok(())
     });
 
     match result {
-        Some(()) => 0,
-        None => -1,
+        Ok(()) => 0,
+        Err(errnum) => fail(errnum),
     }
 }
 
@@ -396,9 +411,31 @@ pub extern "C" fn slurm_kill_job(job_id: c_uint, signal: u16, _flags: u16) -> c_
 // Error Handling
 // ============================================================
 
-use std::sync::Mutex;
+thread_local! {
+    /// Per thread, as `errno` is: a call on another thread must not change why this one's failed.
+    static LAST_ERRNO: Cell<c_int> = const { Cell::new(0) };
+}
 
-static LAST_ERRNO: Mutex<c_int> = Mutex::new(0);
+/// Refused, or given up before anything was sent.
+const UNSPECIFIED: c_int = -1;
+/// No definite answer, so the controller may still have done what it was asked.
+const COMMUNICATION_FAILURE: c_int = -8;
+const PERMISSION_DENIED: c_int = -10;
+
+/// What an exported function returns when it fails. `slurm_get_errno` gives the reason.
+fn fail(errnum: c_int) -> c_int {
+    slurm_seterrno(errnum);
+    -1
+}
+
+fn errnum(status: &Status) -> c_int {
+    match status.code() {
+        Code::Unauthenticated | Code::PermissionDenied => PERMISSION_DENIED,
+        // Some of these the controller sends itself, when it gave up on a write that may yet apply.
+        _ if spur_proto::controller_rpc_retryable(status) => COMMUNICATION_FAILURE,
+        _ => UNSPECIFIED,
+    }
+}
 
 static ERROR_STRINGS: &[&CStr] = &[
     c"Success",                           // 0
@@ -431,16 +468,16 @@ pub extern "C" fn slurm_strerror(errnum: c_int) -> *const c_char {
     error_text(errnum).as_ptr()
 }
 
-/// Get the last Slurm error code.
+/// Get why the last call that failed on this thread did. A call that succeeds leaves it as it was.
 #[no_mangle]
 pub extern "C" fn slurm_get_errno() -> c_int {
-    *LAST_ERRNO.lock().unwrap_or_else(|e| e.into_inner())
+    LAST_ERRNO.get()
 }
 
-/// Set the Slurm error code.
+/// Set the Slurm error code of this thread.
 #[no_mangle]
 pub extern "C" fn slurm_seterrno(errnum: c_int) {
-    *LAST_ERRNO.lock().unwrap_or_else(|e| e.into_inner()) = errnum;
+    LAST_ERRNO.set(errnum);
 }
 
 /// Print a Slurm error message to stderr.
@@ -514,6 +551,7 @@ mod tests {
     use spur_core::job_request::reference_request;
     use spur_proto::proto::{CancelJobRequest, SubmitJobRequest};
     use std::pin::Pin;
+    use std::sync::Mutex;
     use std::task::{Context, Poll};
     use tonic::codegen::{http, Body, Service};
     use tonic::transport::server::TcpIncoming;
@@ -549,10 +587,12 @@ mod tests {
         }
     }
 
-    /// A controller that records every call and implements none.
+    /// A controller that records every call and fails it, as one that implements none unless told
+    /// otherwise.
     #[derive(Clone, Default)]
     struct StubController {
         calls: std::sync::Arc<Mutex<Vec<Call>>>,
+        answer: std::sync::Arc<Mutex<Option<tonic::Code>>>,
     }
 
     impl StubController {
@@ -563,7 +603,12 @@ mod tests {
             let stub = STUB.get_or_init(|| Mutex::new(Self::start())).lock();
             let stub = stub.unwrap_or_else(|failed_test| failed_test.into_inner());
             stub.take_calls();
+            *stub.answer.lock().unwrap() = None;
             stub
+        }
+
+        fn answer_with(&self, code: tonic::Code) {
+            *self.answer.lock().unwrap() = Some(code);
         }
 
         fn start() -> Self {
@@ -613,6 +658,8 @@ mod tests {
 
         fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
             let calls = self.calls.clone();
+            let answer = self.answer.lock().unwrap();
+            let answer = answer.unwrap_or(tonic::Code::Unimplemented);
             Box::pin(async move {
                 let header = request.headers().get("authorization");
                 let mut call = Call {
@@ -627,9 +674,76 @@ mod tests {
                     call.body.extend(frame.into_data().unwrap_or_default());
                 }
                 calls.lock().unwrap().push(call);
-                Ok(tonic::Status::unimplemented("stub").into_http())
+                Ok(tonic::Status::new(answer, "stub").into_http())
             })
         }
+    }
+
+    /// A program has to know whether a job it could not submit may exist all the same.
+    #[test]
+    fn a_failed_submission_tells_a_refusal_from_no_answer() {
+        let controller = StubController::exclusive();
+        for (answer, errnum) in [
+            (tonic::Code::InvalidArgument, -1),
+            (tonic::Code::FailedPrecondition, -1),
+            (tonic::Code::Unauthenticated, -10),
+            (tonic::Code::PermissionDenied, -10),
+            (tonic::Code::Unavailable, -8),
+            // The controller answers this when it gave up on a write that may still be applied.
+            (tonic::Code::Internal, -8),
+        ] {
+            controller.answer_with(answer);
+            assert_eq!(slurm_submit_batch_job(&batch_desc(), &mut 0), -1);
+            assert_eq!(slurm_get_errno(), errnum, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn every_function_that_fails_says_why() {
+        use std::ptr::{null, null_mut};
+
+        let controller = StubController::exclusive();
+        controller.answer_with(tonic::Code::PermissionDenied);
+        let no_script = SlurmJobDescMsg::default();
+        let denied = -10;
+        let refused = -1;
+        let failures: [(c_int, &dyn Fn() -> c_int); 11] = [
+            (denied, &|| slurm_submit_batch_job(&batch_desc(), &mut 0)),
+            (denied, &|| slurm_load_jobs(0, &mut null_mut(), 0)),
+            (denied, &|| slurm_load_node(0, &mut null_mut(), 0)),
+            (denied, &|| slurm_load_partitions(0, &mut null_mut(), 0)),
+            (denied, &|| slurm_kill_job(1, 0, 0)),
+            (refused, &|| slurm_submit_batch_job(&no_script, &mut 0)),
+            (refused, &|| slurm_submit_batch_job(null(), &mut 0)),
+            (refused, &|| {
+                slurm_submit_batch_job(&batch_desc(), null_mut())
+            }),
+            (refused, &|| slurm_load_jobs(0, null_mut(), 0)),
+            (refused, &|| slurm_load_node(0, null_mut(), 0)),
+            (refused, &|| slurm_load_partitions(0, null_mut(), 0)),
+        ];
+        for (index, (errnum, fails)) in failures.iter().enumerate() {
+            slurm_seterrno(0);
+            assert_eq!(fails(), -1, "failure {index}");
+            assert_eq!(slurm_get_errno(), *errnum, "failure {index}");
+        }
+    }
+
+    #[test]
+    fn a_failure_on_another_thread_does_not_change_the_reason() {
+        slurm_seterrno(-8);
+        std::thread::spawn(|| slurm_seterrno(-1)).join().unwrap();
+        assert_eq!(slurm_get_errno(), -8);
+    }
+
+    #[test]
+    fn an_unreachable_controller_is_a_communication_failure() {
+        let unreachable = Controller {
+            endpoints: "http://127.0.0.1:1".into(),
+            named: false,
+        };
+        let failure = runtime().block_on(unreachable.client()).err().unwrap();
+        assert_eq!(errnum(&failure), -8);
     }
 
     #[test]
@@ -702,8 +816,8 @@ mod tests {
     #[test]
     fn a_call_that_gets_no_answer_fails() {
         let soon = Duration::from_millis(10);
-        assert_eq!(within(soon, std::future::pending::<Option<()>>()), None);
-        assert_eq!(within(CALL_DEADLINE, async { Some(7) }), Some(7));
+        assert_eq!(within(soon, std::future::pending::<()>()), None);
+        assert_eq!(within(CALL_DEADLINE, async { 7 }), Some(7));
     }
 
     /// As minting a credential does when the mint hangs. Every thread of the runtime is blocked.
@@ -729,10 +843,12 @@ mod tests {
         assert_eq!(controller.take_calls().len(), 1);
     }
 
+    /// Like one that runs into the deadline, it may have reached the controller.
     #[test]
-    fn a_call_that_panics_fails() {
-        let call = async { panic!("not across the C boundary") };
-        assert_eq!(within::<()>(CALL_DEADLINE, call), None);
+    fn a_call_that_panics_fails_without_an_answer() {
+        let _controller = StubController::exclusive();
+        let outcome = call::<(), _>(|_| async { panic!("not across the C boundary") });
+        assert_eq!(outcome, Err(-8));
     }
 
     #[test]

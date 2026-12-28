@@ -65,9 +65,15 @@ The descriptor's ``priority`` is sent instead of dropped. ``NO_VAL`` and
 is ``INFINITE`` now gets the partition's default. It used to ask for about 8,000
 years, which in practice was no limit.
 
-A call that has no answer after 60 seconds returns ``-1``. A submission that
-times out may still have been accepted, so look for the job before submitting it
-again.
+A call that has no answer after 60 seconds returns ``-1``. ``slurm_get_errno``
+now tells why the last call that failed on the same thread did; it used to return
+``0`` after every failure. The codes are the library's own, not those of Slurm:
+
+- ``-8``: there was no definite answer, for example because the controller could
+  not be reached or the 60 seconds ran out. A submission may still have been
+  accepted, so look for the job before submitting it again.
+- ``-10``: the user could not be authenticated, or may not do this.
+- ``-1``: the request was refused, or never sent.
 
 ``slurm_init_job_desc_msg`` now marks an unset ``num_tasks`` with Slurm's own
 ``NO_VAL`` (``0xfffffffe``); it used to write ``0xffffffff``. A submission treats

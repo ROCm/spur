@@ -30,7 +30,10 @@ address are in `docs/knowledge/common/slurm-compatibility.md`.
 
 ## Conventions
 
-- Return 0 on success, -1 on error (Slurm convention).
+- Return 0 on success, and on error `fail(code)`: -1 (Slurm convention), with the reason kept for
+  `slurm_get_errno`. `errnum` picks the code of a call that failed. It must not make a refusal of
+  one that the controller may have carried out, or a program submits the same job twice. Add a new
+  function to `every_function_that_fails_says_why`.
 - All RPC-issuing calls run on one lazily initialized tokio runtime (`runtime()`, `OnceLock`)
   shared across FFI calls. The C thread waits for them outside it (`within`), since a blocking mint
   can stall the runtime's own timers.

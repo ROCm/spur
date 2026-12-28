@@ -97,6 +97,10 @@ REST-specific invariants are in `crates/spurctld/AGENTS.md`.
   (`spur_client::auth::connect`): a credential minted on the host under `plugin = "spur"`,
   else the user's JWT. Requests also name that user, which is what a controller goes by when a
   call has no credential.
+- A function that fails returns -1 and sets `slurm_get_errno` for its thread, to a code of
+  `ERROR_STRINGS` rather than of Slurm. -8 means no definite answer, so the job of a failed
+  submission may exist. That covers `Internal` too, which `SubmitJob` answers when a Raft write
+  outlives `PROPOSE_TIMEOUT` and may yet apply.
 - To use it in place of libslurm, symlink `libslurm.so` to `libspur_compat.so`
   or relink the consumer; `LD_LIBRARY_PATH` alone does not make `-lslurm`
   resolve to the compat library.
