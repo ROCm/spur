@@ -3981,17 +3981,30 @@ impl SlurmConfig {
     }
 }
 
-/// Parse a partition time field, distinguishing UNLIMITED from a parse error:
-/// `INFINITE`/`UNLIMITED` -> `Ok(None)`, a valid duration -> `Ok(Some(minutes))`,
-/// anything else -> `Err`. Unlike [`parse_time_minutes`], a typo like `"1 hour"`
-/// fails loudly instead of collapsing to UNLIMITED.
+/// [`parse_time_limit`] for a partition's time fields, in minutes.
 pub fn parse_partition_time(field: &str, s: &str) -> Result<Option<u32>, ConfigError> {
+    parse_time_limit(field, s, parse_time_minutes)
+}
+
+/// Read a time limit with `parse`, distinguishing UNLIMITED from a parse error:
+/// `INFINITE`/`UNLIMITED`, or Slurm's `-1` -> `Ok(None)`, a valid duration -> `Ok(Some(_))`,
+/// anything else -> `Err`. Unlike `parse` alone, a typo like `"1 hour"` fails loudly
+/// instead of collapsing to UNLIMITED.
+pub fn parse_time_limit<T>(
+    field: &str,
+    s: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>, ConfigError> {
     let trimmed = s.trim();
-    if trimmed.eq_ignore_ascii_case("INFINITE") || trimmed.eq_ignore_ascii_case("UNLIMITED") {
+    let unlimited = ["INFINITE", "UNLIMITED", "-1"];
+    if unlimited
+        .iter()
+        .any(|none| trimmed.eq_ignore_ascii_case(none))
+    {
         return Ok(None);
     }
-    match parse_time_minutes(trimmed) {
-        Some(minutes) => Ok(Some(minutes)),
+    match parse(trimmed) {
+        Some(limit) => Ok(Some(limit)),
         None => Err(ConfigError::InvalidValue {
             field: field.into(),
             value: s.into(),
@@ -5768,6 +5781,20 @@ memory_mb = 1024000
         assert_eq!(parse_time_seconds("213503982334602-00:00:00"), None);
         // The largest non-overflowing value is still accepted unchanged.
         assert_eq!(parse_time_minutes("2982616-00:00:00"), Some(4_294_967_040));
+    }
+
+    #[test]
+    fn parse_time_limit_keeps_no_limit_apart_from_a_parse_error() {
+        let seconds = |s| parse_time_limit("--time", s, parse_time_seconds).ok();
+        for unlimited in ["UNLIMITED", "infinite", " Unlimited ", "-1"] {
+            assert_eq!(seconds(unlimited), Some(None), "{unlimited:?}");
+        }
+        assert_eq!(seconds("0:30"), Some(Some(30)));
+        for unreadable in ["", "1 hour", "-2", "99999999999999999999"] {
+            assert_eq!(seconds(unreadable), None, "{unreadable:?}");
+        }
+        let err = parse_time_limit("--time", "1 hour", parse_time_minutes).unwrap_err();
+        assert_eq!(err.to_string(), "invalid value for --time: 1 hour");
     }
 
     #[test]

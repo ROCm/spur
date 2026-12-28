@@ -12,6 +12,7 @@ use crate::resource_opts::{
 use anyhow::{bail, Context, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use spur_core::config::{parse_time_limit, parse_time_seconds};
 use spur_core::script_placement::ScriptPlacement;
 use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
 
@@ -1043,10 +1044,13 @@ fn build_sbatch_job_spec_from(
     // being rounded up to the nearest minute.
     let time_limit = args
         .time
-        .as_ref()
-        .and_then(|t| spur_core::config::parse_time_seconds(t))
+        .as_deref()
+        .map(|t| parse_time_limit("--time", t, parse_time_seconds))
+        .transpose()?
+        .flatten()
         .map(|secs| prost_types::Duration {
-            seconds: secs as i64,
+            // Not wrapped to a negative number: the controller refuses it as too long.
+            seconds: i64::try_from(secs).unwrap_or(i64::MAX),
             nanos: 0,
         });
 
@@ -1366,6 +1370,26 @@ mod tests {
         let err = build_sbatch_job_spec(args, None, &crate::submitline::render(&argv))
             .expect_err("empty script must not be submitted");
         assert!(err.to_string().contains("Batch script is empty!"));
+    }
+
+    #[test]
+    fn a_time_limit_that_cannot_be_read_is_refused() {
+        let time_limit = |time: &str| {
+            let argv = ["sbatch", time, "--wrap", "hostname"].map(String::from);
+            let args = resolve_sbatch_args(&[], &argv).expect("args");
+            build_sbatch_job_spec(args, None, "sbatch --test")
+                .map(|spec| spec.time_limit.map(|limit| limit.seconds))
+        };
+        // The number is one that no 64-bit count of seconds can hold.
+        for unreadable in ["--time=1 hour", "--time=400000000000000000"] {
+            let err = time_limit(unreadable).expect_err(unreadable);
+            assert!(err.to_string().contains("--time"), "{err}");
+        }
+        assert_eq!(time_limit("--time=UNLIMITED").unwrap(), None);
+        assert_eq!(time_limit("--time=0:30").unwrap(), Some(30));
+        // Too long for the wire, but not negative: the controller has to see that it is too long.
+        let too_long = time_limit("--time=200000000000000000").unwrap();
+        assert_eq!(too_long, Some(i64::MAX));
     }
 
     #[test]
