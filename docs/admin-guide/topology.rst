@@ -155,6 +155,17 @@ job only uses nodes the topology lists. Nodes named with an additive
 effect on a job the tree holds; a job ``TopoOptional`` exempts still uses it as
 a locality hint.
 
+A job submitted with ``--switches=count[@time]`` is placed on at most
+``count`` leaf switches while its wait lasts. After that it may use any leaves
+under one switch, like other multi-node jobs in the tree (with ``TopoOptional``
+too, since the switch request is what holds it to the tree). The
+wait is capped by ``[scheduler] max_switch_wait_secs`` (300 seconds by
+default) and starts when the scheduler first considers the job; a requeue
+(other than after a failed launch) starts it over. While waiting, the job reserves a placement
+within the tree for the end of its wait, and a job that could start now on more
+leaves never preempts or reclaims nodes for its switch count. See
+:doc:`/user-guide/submitting-jobs`.
+
 ``topology_param = ["TopoOptional"]`` in ``[topology]`` matches Slurm's
 ``TopologyParam=TopoOptional``: jobs are held to the tree only when they
 request a switch count with ``--switches``; other jobs are placed without it.

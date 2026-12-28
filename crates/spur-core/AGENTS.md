@@ -12,7 +12,7 @@ Shared types for every other crate. General WAL schema rules are in root
 - Never rename or remove a variant of `WalOperation`, `JobState`, `PendingReason`, `NodeState`, or any type nested in them: the variant name is the JSON discriminant. `grp_wall_reason_has_a_frozen_wire_name` pins a `PendingReason` wire name; add one for any new variant with a non-obvious name. Removing a `JobState` variant also breaks `job_state_proto_discriminants_match_core`.
 - `PendingReason` display strings are byte-exact Slurm output (scraped by monitoring tools). Add a new variant together with its enforcement logic, never ahead of it, so dead variants do not accrete in the snapshot contract.
 - Ops that date something a user reads back carry `at`, stamped by the proposing leader in `stamp_occurred_at()`. Followers and replays use it, never their own clock. Its exhaustive match makes a new dateable variant that omits `at` a compile error.
-- `#[serde(skip)]` fields are leader-local or per-pass and must stay unpersisted: `Job::preferred_nodes`, `Job::last_sched_eval` (replicating it would be a Raft write storm), `Node::layout_blocked_cpus` (from heartbeats).
+- `#[serde(skip)]` fields are leader-local or per-pass and must stay unpersisted: `Job::preferred_nodes`, `Job::last_sched_eval` (replicating it would be a Raft write storm), `Job::switch_wait_since` (stamped every pass for the same reason), `Node::layout_blocked_cpus` (from heartbeats).
 - `Node::reserved_picks` is snapshot-persisted because `core_layout` is not, so every replica and replay recomputes sticky per-GPU picks from the same history.
 - `truncate_step_name()` must be applied before proposing, never in apply/restore.
 

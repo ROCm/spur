@@ -1902,6 +1902,10 @@ impl ClusterManager {
             config.scheduler.default_time_limit_minutes,
             wall_caps,
         );
+        // Resolved now so the scheduler, which has no config, reads one number.
+        spec.switches = spec
+            .switches
+            .map(|switches| switches.capped(config.scheduler.max_switch_wait_secs));
 
         // Reject unknown/malformed dependency types up front so users get a
         // clear error instead of a silently-deadlocked job (e.g. `expand:N`).
@@ -6811,6 +6815,22 @@ impl ClusterManager {
         self.apply_pending_reason_updates(limits.refusals());
     }
 
+    /// Start the `--switches` wait of the jobs a placement pass reached. Jobs
+    /// classification blocks (holds, dependencies) or the pass's depth limit
+    /// leaves out are not here, so that time does not count.
+    pub(crate) fn start_switch_waits(&self, job_ids: &[JobId]) {
+        if job_ids.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let mut jobs = self.jobs.write();
+        for id in job_ids {
+            if let Some(job) = jobs.get_mut(id).filter(|j| j.state == JobState::Pending) {
+                job.switch_wait_since.get_or_insert(now);
+            }
+        }
+    }
+
     /// Record that this cycle considered these jobs, for `LastSchedEval`. Keyed
     /// by id rather than scanning every job, to bound the write lock.
     fn mark_scheduler_evaluated(&self, job_ids: &[JobId]) {
@@ -8981,6 +9001,37 @@ impl ClusterManager {
         }
     }
 
+    /// Explain jobs still waiting for a placement within their `--switches`
+    /// count; once the wait runs out they are placed without it.
+    pub fn annotate_switches_pending(&self, ids: &[JobId]) {
+        let now = Utc::now();
+        let mut jobs = self.jobs.write();
+        for id in ids {
+            let Some(job) = jobs.get_mut(id) else {
+                continue;
+            };
+            let Some(switches) = job.spec.switches else {
+                continue;
+            };
+            if job.state != JobState::Pending
+                || job.pending_reason.is_scheduling_hold()
+                || job.reason_explains_begin_hold(now)
+            {
+                continue;
+            }
+            let until = switches
+                .wait_ends(job.switch_wait_since.unwrap_or(now))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            job.set_pending_reason_desc(
+                PendingReason::Resources,
+                format!(
+                    "Resources: waiting until {until} for nodes on at most {} leaf switch(es)",
+                    switches.count
+                ),
+            );
+        }
+    }
+
     /// Name the partition cap that keeps these jobs from starting now, with
     /// the numbers on the node closest to fitting.
     pub fn annotate_partition_cap_pending(
@@ -10225,6 +10276,7 @@ impl ClusterManager {
     /// signal and must never contribute to the `max_batch_requeue` hold.
     fn reset_job_for_preempt_requeue(job: &mut Job) {
         job.preempt_requeue_count += 1;
+        job.switch_wait_since = None;
         Self::clear_run_state_for_requeue(job);
         job.last_requeue = Some(LastRequeue {
             kind: "Preempt".into(),
@@ -10237,6 +10289,7 @@ impl ClusterManager {
     /// must never contribute to the `max_batch_requeue` hold.
     fn reset_job_for_user_requeue(job: &mut Job, by: Option<Actor>) {
         job.user_requeue_count += 1;
+        job.switch_wait_since = None;
         Self::clear_run_state_for_requeue(job);
         job.last_requeue = Some(LastRequeue {
             kind: "Admin".into(),
@@ -10537,6 +10590,11 @@ impl ClusterManager {
                             Self::clear_run_state_for_requeue(job);
                         }
                         let reason = pending_reason.clone().unwrap_or(PendingReason::None);
+                        // A launch failure never ran the job, so its wait goes on;
+                        // any other return to Pending starts a new one.
+                        if reason != PendingReason::JobLaunchFailure {
+                            job.switch_wait_since = None;
+                        }
                         match pending_reason_desc {
                             Some(desc) => job.set_pending_reason_desc(reason, desc.clone()),
                             None => job.set_pending_reason(reason),
@@ -17036,7 +17094,7 @@ state = "UP"
 
         std::fs::write(
             &conf_path,
-            "cluster_name = \"test\"\n[scheduler]\nresv_overrun_minutes = 45\ncomplete_wait_secs = 90\n",
+            "cluster_name = \"test\"\n[scheduler]\nresv_overrun_minutes = 45\ncomplete_wait_secs = 90\nmax_switch_wait_secs = 60\n",
         )
         .unwrap();
         let reloading = cm.clone();
@@ -17048,6 +17106,7 @@ state = "UP"
         let cfg = cm.config();
         assert_eq!(cfg.scheduler.resv_overrun_minutes, 45);
         assert_eq!(cfg.scheduler.complete_wait_secs, 90);
+        assert_eq!(cfg.scheduler.max_switch_wait_secs, 60);
     }
 
     #[tokio::test]
@@ -17858,6 +17917,30 @@ state = "UP"
         assert_eq!(cm.live_k8s_cluster_job("dev"), Some(first));
         cm.jobs.write().get_mut(&first).unwrap().state = JobState::Completed;
         assert_eq!(cm.live_k8s_cluster_job("dev"), Some(later));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_resolves_the_switch_wait_against_max_switch_wait() {
+        let dir = TempDir::new().unwrap();
+        let mut config = test_config();
+        config.scheduler.max_switch_wait_secs = 120;
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        let submit = |switches: spur_core::job::SwitchRequest| {
+            let mut spec = basic_spec("switches");
+            spec.switches = Some(switches);
+            let id = cm.submit_job(spec).unwrap().job_id;
+            cm.get_job(id).unwrap().spec.switches.unwrap()
+        };
+        let request = |max_wait_secs| spur_core::job::SwitchRequest {
+            count: 1,
+            max_wait_secs,
+        };
+        assert_eq!(submit(request(None)).max_wait_secs, Some(120));
+        assert_eq!(submit(request(Some(600))).max_wait_secs, Some(120));
+        assert_eq!(submit(request(Some(30))).max_wait_secs, Some(30));
+        let id = cm.submit_job(basic_spec("plain")).unwrap().job_id;
+        assert_eq!(cm.get_job(id).unwrap().spec.switches, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24199,6 +24282,151 @@ state = "UP"
                 kind: "Admin".into(),
                 by: Some(ops),
             })
+        );
+    }
+
+    fn switch_spec(name: &str) -> JobSpec {
+        let mut spec = basic_spec(name);
+        spec.switches = Some(spur_core::job::SwitchRequest {
+            count: 1,
+            max_wait_secs: Some(60),
+        });
+        spec
+    }
+
+    fn switch_wait_since(cm: &ClusterManager, job_id: JobId) -> Option<DateTime<Utc>> {
+        cm.jobs
+            .read()
+            .get(&job_id)
+            .and_then(|job| job.switch_wait_since)
+    }
+
+    fn start_switch_wait(cm: &ClusterManager, job_id: JobId, since: DateTime<Utc>) {
+        if let Some(job) = cm.jobs.write().get_mut(&job_id) {
+            job.switch_wait_since = Some(since);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switch_wait_starts_when_the_job_is_first_scheduled() {
+        let dir = TempDir::new().unwrap();
+        let mut config = test_config();
+        config.scheduler.max_jobs_per_cycle = 2;
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "worker1", 1, 16000);
+        run_on(&cm, basic_spec("busy"), "worker1");
+
+        let mut held = switch_spec("held");
+        held.hold = true;
+        let held = submit_and_wait(&cm, held);
+        let parent = submit_and_wait(&cm, {
+            let mut spec = basic_spec("parent");
+            spec.hold = true;
+            spec
+        });
+        let mut blocked = switch_spec("blocked");
+        blocked.dependency = vec![format!("afterok:{parent}")];
+        let blocked = submit_and_wait(&cm, blocked);
+        let ready = submit_and_wait(&cm, switch_spec("ready"));
+        let plain = submit_and_wait(&cm, basic_spec("plain"));
+        let deep = submit_and_wait(&cm, switch_spec("deep"));
+
+        let before = Utc::now();
+        let _pass = one_pass(&cm);
+
+        assert_eq!(
+            switch_wait_since(&cm, held),
+            None,
+            "a held job is not waiting"
+        );
+        assert_eq!(
+            switch_wait_since(&cm, blocked),
+            None,
+            "nor is a blocked one"
+        );
+        assert_eq!(
+            switch_wait_since(&cm, plain),
+            None,
+            "no --switches, no wait"
+        );
+        assert_eq!(
+            switch_wait_since(&cm, deep),
+            None,
+            "nor is one past the pass's depth limit"
+        );
+        let since = switch_wait_since(&cm, ready).expect("the wait starts at placement");
+        assert!(since >= before);
+
+        let _pass = one_pass(&cm);
+        assert_eq!(
+            switch_wait_since(&cm, ready),
+            Some(since),
+            "a later pass keeps it"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn launch_failure_keeps_the_switch_wait() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        let job_id = run_job_on(&cm, "launch-fail", "worker1");
+        let since = Utc::now() - chrono::Duration::seconds(30);
+        start_switch_wait(&cm, job_id, since);
+
+        cm.requeue_job(job_id).unwrap();
+        settle(&cm, job_id, JobState::Pending);
+
+        assert_eq!(
+            cm.get_job(job_id).unwrap().pending_reason,
+            PendingReason::JobLaunchFailure
+        );
+        assert_eq!(switch_wait_since(&cm, job_id), Some(since));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requeue_restarts_the_switch_wait() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "worker1", 8, 16000);
+        let since = Utc::now() - chrono::Duration::seconds(30);
+
+        let preempted = run_job_on(&cm, "preempted", "worker1");
+        start_switch_wait(&cm, preempted, since);
+        cm.apply_operation(&WalOperation::JobPreemptRequeue {
+            preemption_claim: None,
+            handoff: false,
+            job_id: preempted,
+            begin_time: Utc::now(),
+            preempted_by: Some(preempted + 1),
+            preempt_qos: None,
+            at: None,
+            run_attempt: None,
+        });
+        assert_eq!(cm.get_job(preempted).unwrap().state, JobState::Pending);
+        assert_eq!(switch_wait_since(&cm, preempted), None);
+
+        let requeued = run_job_on(&cm, "requeued", "worker1");
+        start_switch_wait(&cm, requeued, since);
+        cm.requeue_job_by_user(requeued, "testuser", false, false)
+            .unwrap();
+        settle(&cm, requeued, JobState::Pending);
+        assert_eq!(switch_wait_since(&cm, requeued), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switch_pending_reason_shows_the_deadline() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let job = submit_and_wait(&cm, switch_spec("waiter"));
+        let since = "2026-01-02T03:04:05Z".parse().unwrap();
+        start_switch_wait(&cm, job, since);
+
+        cm.annotate_switches_pending(&[job]);
+
+        assert_eq!(
+            cm.get_job(job).unwrap().pending_reason_desc.as_deref(),
+            Some("Resources: waiting until 2026-01-02T03:05:05Z for nodes on at most 1 leaf switch(es)")
         );
     }
 

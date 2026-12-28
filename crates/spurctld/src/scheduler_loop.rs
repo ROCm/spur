@@ -1044,6 +1044,7 @@ pub(crate) fn plan_pass_with(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| place(scheduler, limits)));
     match placed {
         Ok(assignments) => {
+            cluster.start_switch_waits(scheduler.switch_jobs_considered());
             cluster.set_planned_reservations(scheduler.planned_starts());
             cluster.set_planned_job_starts(scheduler.planned_job_starts());
             cluster.stage_in_and_report_refusals(stage_in, limits);
@@ -1084,6 +1085,7 @@ pub(crate) fn report_unscheduled(
     cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
     cluster.annotate_topology_unknown_pending(&scheduler.topology_unknown_jobs());
     cluster.annotate_topology_pending(&scheduler.topology_unavailable_jobs());
+    cluster.annotate_switches_pending(&scheduler.switches_unavailable_jobs());
 }
 
 /// A pass's `assignments` for `pending`, whose `borrowers` are its idle-fill candidates.
@@ -1131,7 +1133,12 @@ impl Placement<'_> {
         if !unscheduled.is_empty() {
             report_unscheduled(cluster, &unscheduled, limits, &state, scheduler);
         }
-        unscheduled.retain(|job| !view.fabric.requires_binding(job));
+        // A job holding out for fewer leaf switches could start now, so it has
+        // no claim on anyone else's nodes or a peer cluster.
+        let switch_waits = scheduler.switch_waiting_jobs();
+        unscheduled.retain(|job| {
+            !view.fabric.requires_binding(job) && !switch_waits.contains(&job.job_id)
+        });
         let handoffs = without_released(&view.handoffs, scheduler.released_handoffs());
         let state = ClusterState {
             preemption_handoffs: &handoffs,
@@ -1147,6 +1154,7 @@ impl Placement<'_> {
                 reclaim_in_flight,
                 limits,
                 &view.fabric,
+                switch_waits,
             );
             if let Some(reclaim) = reclaim_for_unplaced(
                 cluster,
@@ -2442,13 +2450,14 @@ pub(crate) struct Reclaim {
 
 /// The jobs in `pending` the pass didn't start that idle-fill reclaim may free nodes
 /// for. Nodes can't help a job its limits refused: freeing them would evict a
-/// borrowed run for nothing.
+/// borrowed run for nothing. Nor do `switch_waits` need them: they could start now.
 fn reclaimers<'j>(
     pending: &'j [spur_core::job::Job],
     assignments: &[Assignment],
     in_flight: &HashMap<spur_core::job::JobId, ReclaimInFlight>,
     limits: &LimitAdmission<'_>,
     fabric: &spur_sched::traits::FabricSchedulingContext,
+    switch_waits: &[spur_core::job::JobId],
 ) -> Vec<&'j spur_core::job::Job> {
     pending
         .iter()
@@ -2456,6 +2465,7 @@ fn reclaimers<'j>(
         .filter(|j| !in_flight.contains_key(&j.job_id))
         .filter(|j| !limits.refused(j.job_id))
         .filter(|job| !fabric.requires_binding(job))
+        .filter(|job| !switch_waits.contains(&job.job_id))
         .collect()
 }
 
@@ -3129,6 +3139,8 @@ fn core_spec_to_proto(s: &spur_core::job::JobSpec) -> ProtoJobSpec {
         }),
         spread_job: s.spread_job,
         topology: s.topology.clone().unwrap_or_default(),
+        req_switch: s.switches.map_or(0, |switches| switches.count),
+        wait4switch: s.switches.and_then(|switches| switches.max_wait_secs),
         host_network: s.host_network,
         privileged: s.privileged,
         host_ipc: s.host_ipc,
@@ -3423,6 +3435,8 @@ async fn dispatch_to_agent(
         }),
         spread_job: spec.spread_job,
         topology: spec.topology.clone().unwrap_or_default(),
+        req_switch: spec.switches.map_or(0, |switches| switches.count),
+        wait4switch: spec.switches.and_then(|switches| switches.max_wait_secs),
         host_network: spec.host_network,
         privileged: spec.privileged,
         host_ipc: spec.host_ipc,
@@ -13433,6 +13447,70 @@ pub(crate) mod tests {
                     claim_node_for_cluster_job(cm, job, node);
                 }
                 job
+            }
+
+            /// Leaves `{node1, node2}` and `{node3, node4}`, with a low-QOS run on
+            /// node2 and node4, and a high-QOS exclusive job on `nodes` nodes that
+            /// asks for `leaves` leaf switches. Returns the runs after one pass.
+            async fn preempt_for_a_switch_job(nodes: u32, leaves: u32) -> Vec<Job> {
+                let mut config = preempting_config("cancel");
+                let dir = TempDir::new().unwrap();
+                let tree = dir.path().join("topology.yaml");
+                std::fs::write(
+                    &tree,
+                    "- topology: ib\n  tree:\n    switches:\n      - switch: spine\n        children: leaf[0-1]\n      - switch: leaf0\n        nodes: node[1-2]\n      - switch: leaf1\n        nodes: node[3-4]\n",
+                )
+                .unwrap();
+                config.topology = Some(spur_core::topology::TopologyConfig {
+                    file: Some(tree),
+                    ..Default::default()
+                });
+                let cm = test_cluster_with_config(&dir, config).await;
+                let (addr, _c, _s) = spawn_mock_agent_recording_requests().await;
+                for node in ["node1", "node2", "node3", "node4"] {
+                    register_node_at(&cm, node, addr);
+                }
+                insert_qos_pair(&cm, 0);
+                let runs = [
+                    run_victim(&cm, "victim-a", "node2", None),
+                    run_victim(&cm, "victim-b", "node4", None),
+                ];
+                submit_and_wait(
+                    &cm,
+                    JobSpec {
+                        name: "switch-job".into(),
+                        user: "testuser".into(),
+                        work_dir: "/tmp".into(),
+                        qos: Some("high".into()),
+                        exclusive: true,
+                        num_nodes: nodes,
+                        num_tasks: nodes,
+                        switches: Some(spur_core::job::SwitchRequest {
+                            count: leaves,
+                            max_wait_secs: Some(600),
+                        }),
+                        ..Default::default()
+                    },
+                );
+                evict_in_pass(&cm).await;
+                runs.iter()
+                    .map(|run| cm.get_job(run.job_id).unwrap())
+                    .collect()
+            }
+
+            /// node1 and node3 are free now, so the job only waits to land on one
+            /// leaf, and must not evict anyone for that preference.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn voluntary_switch_wait_does_not_preempt() {
+                for run in preempt_for_a_switch_job(2, 1).await {
+                    assert_eq!(run.preempted_by, None);
+                }
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_switch_job_short_of_nodes_still_preempts() {
+                let runs = preempt_for_a_switch_job(3, 2).await;
+                assert!(runs.iter().any(|run| run.preempted_by.is_some()));
             }
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

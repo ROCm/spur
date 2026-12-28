@@ -423,6 +423,44 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_request_opts_into_an_optional_tree() {
+        let tree = TopologyTree::from_switches(&[SwitchConfig {
+            name: "leaf".into(),
+            nodes: Some("n[0-1]".into()),
+            switches: None,
+        }]);
+        let topologies = TopologySet::new(vec![spur_core::topology::NamedTopology {
+            name: "rack".into(),
+            cluster_default: true,
+            topology: Topology::Tree(tree),
+            enforced: true,
+        }])
+        .expect("valid set")
+        .with_topo_optional(true);
+        with_state(&topologies, |state| {
+            let mut job = Job::new(
+                1,
+                spur_core::job::JobSpec {
+                    num_nodes: 2,
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(
+                state.topology_shape(&job, None),
+                Some(TopologyShape::Unshaped)
+            ));
+            job.spec.switches = Some(spur_core::job::SwitchRequest {
+                count: 1,
+                max_wait_secs: None,
+            });
+            assert!(matches!(
+                state.topology_shape(&job, None),
+                Some(TopologyShape::Enforced(_))
+            ));
+        });
+    }
+
+    #[test]
     fn flat_default_gives_no_locality() {
         with_state(&TopologySet::default(), |state| {
             assert!(state.locality_for(None).is_none());

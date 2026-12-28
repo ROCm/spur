@@ -123,6 +123,10 @@ pub struct SallocArgs {
     #[arg(long)]
     pub exclusive: bool,
 
+    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
+    #[arg(long)]
+    pub switches: Option<String>,
+
     /// Start the shell as an interactive step on the first allocated node
     /// (overrides `[salloc] use_interactive_step`)
     #[arg(long, overrides_with = "no_interactive_step")]
@@ -445,7 +449,11 @@ fn build_salloc_job_spec(
         .transpose()?
         .unwrap_or(0);
 
+    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
+
     Ok(JobSpec {
+        req_switch,
+        wait4switch,
         name: args
             .job_name
             .clone()
@@ -523,6 +531,12 @@ fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
 /// Applies `SALLOC_*`/`SPUR_*` env defaults to any flag not set on the
 /// command line (see crate AGENTS.md "Environment variable precedence").
 fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::error::Result<()> {
+    crate::switches::apply_env(
+        matches,
+        &mut args.switches,
+        &["SPUR_REQ_SWITCH", "SALLOC_REQ_SWITCH"],
+        &["SPUR_WAIT4SWITCH", "SALLOC_WAIT4SWITCH"],
+    );
     apply_str(
         matches,
         "partition",
@@ -866,6 +880,28 @@ mod tests {
         let mut args = SallocArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
         resolve_salloc_env(&matches, &mut args).expect("env resolution failed");
         args
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn switches_take_each_field_from_the_command_line_then_env() {
+        let env = EnvGuard::new();
+        let switches = |cli: &[&str]| resolve_from(cli).switches;
+        env.set("SALLOC_WAIT4SWITCH", "1:00");
+        assert_eq!(switches(&["salloc"]), None, "a wait needs a count");
+        assert_eq!(
+            switches(&["salloc", "--switches=2"]).as_deref(),
+            Some("2@1:00")
+        );
+        assert_eq!(
+            switches(&["salloc", "--switches=2@5:00"]).as_deref(),
+            Some("2@5:00")
+        );
+        env.set("SALLOC_REQ_SWITCH", "3");
+        assert_eq!(switches(&["salloc"]).as_deref(), Some("3@1:00"));
+        env.set("SPUR_REQ_SWITCH", "4");
+        env.set("SPUR_WAIT4SWITCH", "2:00");
+        assert_eq!(switches(&["salloc"]).as_deref(), Some("4@2:00"));
     }
 
     fn resolve(cli: &[&str]) -> Result<SallocArgs> {

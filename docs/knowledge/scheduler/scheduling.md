@@ -84,13 +84,38 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   `placement_topologies` (immediate-trial cost) and `topology_splits_partitions` (per-partition
   plans) all read it; a rule added to only one of them makes placement disagree with its cost or
   its partition split. Trial cost per candidate node is depth² plus the job's node count for a hint,
-  times the most switches above any leaf for an enforced tree, so unshaped jobs pay nothing.
+  times the most switches above any leaf for an enforced tree, plus (switches above + 1) · log n
+  for a job with a switch count; unshaped jobs pay nothing. These bounds assume an immediate trial
+  sees one start time (it keeps only nodes free now); trials over future starts must revisit them.
 - An enforced tree routes multi-node placement through `topology::place_in_tree`: one switch, the
   earliest start, then the lowest level, then the fewest candidates free by that start. Membership
   follows every parent (`TopologyTree::switches_above`), as Slurm builds a switch's nodes from all
   its children; `Switch::parent` keeps only the first, for distances. Leaves without a common parent
   are never combined, and a job no switch can hold reports `TopologyUnavailable` (`Resources` plus a
   description). Immediate placement shares `plan_placement`, so trials obey it.
+- `--switches` (`JobSpec::switches`) caps the leaves until `switch_deadline`, the wait's end
+  counted from `Job::switch_wait_since`. The wait is resolved against `max_switch_wait_secs` at
+  submit, because the scheduler has no config. A switch request also opts a job into the tree under
+  `TopoOptional` (`topology::requests_switches`, read by `topology_shape`).
+- Backfill plans a waiting switch job three ways, each converged before comparing starts: within
+  the count (kept only if it starts before the deadline), without it from current starts (failure
+  is `TopologyUnavailable`), and without it from node starts recomputed at the deadline (never
+  clamped: a node free now may be reserved then). Immediate trials plan only within the count, so a
+  waiting job never preempts or reclaims to span leaves; failures there are `SwitchesUnavailable`.
+  `pick_on_few_leaves` binary-searches the distinct starts, which is sound only while feasibility
+  stays monotone in time.
+- `PlacementPlan::voluntary_switch_wait` marks a job that could start now on more leaves;
+  `BackfillScheduler::switch_waiting_jobs` feeds them to `resolve_unstarted`, which drops them from
+  preemption, reclaim and federation. `waits_for_switches` (any start later than the unlimited
+  plan's) selects the `SwitchesUnavailable` reason.
+- `Job::switch_wait_since` is in memory (`serde(skip)`): a leader that never stamped a job restarts
+  its wait. `plan_pass_with` stamps it (`start_switch_waits`) for the jobs the pass reached
+  (`BackfillScheduler::switch_jobs_considered`, within `max_jobs_per_cycle`), as Slurm starts the
+  clock in job selection; until then every planner counts the wait from its own `now`. Time held,
+  blocked or beyond the depth limit before the first stamp does not count; a later hold does. It is cleared by
+  `reset_job_for_preempt_requeue`, `reset_job_for_user_requeue` and a `JobStateChange` to Pending
+  for any reason but `JobLaunchFailure`. Projections of a job for placement (`placement_job`) must
+  copy it.
 - **Common-window convergence:** per-node earliest starts converge to their max, and the common
   start is revalidated against reservations on every node (shifting forward can enter a
   reservation window on an otherwise-clear node), iterating until stable or a 365-day horizon.
