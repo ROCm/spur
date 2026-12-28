@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Hermetic image for building and linting the Spur documentation.
-# Mirrors the Read the Docs environment (Python 3.12 + rocm-docs-core) and adds
+# Mirrors the Read the Docs environment (Python 3.13 + rocm-docs-core) and adds
 # the ROCm doc linters (markdownlint-cli2 + pyspelling/aspell) so one image runs
 # build + lint identically on a laptop and in CI.
 #
@@ -14,7 +14,7 @@
 # Lint:
 #   docker run --rm -v "$PWD:/work" -w /work spur-docs markdownlint-cli2 "docs/**/*.md"
 #   docker run --rm -v "$PWD:/work" -w /work spur-docs pyspelling -c .spellcheck.yaml
-FROM python:3.12-slim-bookworm
+FROM python:3.13-slim-bookworm
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \

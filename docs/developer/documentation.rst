@@ -13,7 +13,7 @@ and also runs the linters).
 Build with a Virtual Environment
 --------------------------------
 
-Prerequisites: Python 3.10+ and ``pip``. Run all commands from the repository
+Prerequisites: Python 3.13+ and ``pip``. Run all commands from the repository
 root.
 
 1. Create a virtual environment (optional, but recommended):
