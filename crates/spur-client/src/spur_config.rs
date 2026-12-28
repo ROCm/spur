@@ -1,17 +1,20 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use spur_core::config::SlurmConfig;
 
-fn config_path() -> PathBuf {
-    std::env::var_os("SPUR_CONF").map_or_else(|| "/etc/spur/spur.conf".into(), PathBuf::from)
+/// The text of the config file, if there is one this user can read.
+fn config_text() -> Option<String> {
+    let path =
+        std::env::var_os("SPUR_CONF").map_or_else(|| "/etc/spur/spur.conf".into(), PathBuf::from);
+    std::fs::read_to_string(path).ok()
 }
 
 /// The config file, if there is one this user can load.
 pub(crate) fn loaded_config() -> Option<SlurmConfig> {
-    SlurmConfig::load_for_client(&config_path()).ok()
+    SlurmConfig::parse_for_client(&config_text()?).ok()
 }
 
 /// Where a config file puts the controllers.
@@ -25,11 +28,13 @@ pub struct ControllerEndpoints {
 
 /// The configured controllers, if there is a config file to read them from.
 pub fn controller_endpoints() -> Option<ControllerEndpoints> {
-    endpoints_in(&config_path())
+    endpoints_in(&config_text()?)
 }
 
-fn endpoints_in(config: &Path) -> Option<ControllerEndpoints> {
-    let controller = SlurmConfig::load_for_client(config).ok()?.controller;
+/// Both answers come from one reading of the file: `named` decides whether the credential is sent
+/// to `list`, so it must not describe a later version.
+fn endpoints_in(config: &str) -> Option<ControllerEndpoints> {
+    let controller = SlurmConfig::parse_for_client(config).ok()?.controller;
     let list = controller.endpoints().join(",");
     (!list.is_empty()).then(|| ControllerEndpoints {
         list,
@@ -82,16 +87,10 @@ mod tests {
     /// The key file is the controller's own: here it is missing, elsewhere a user cannot read it.
     #[test]
     fn a_client_needs_no_access_to_the_signing_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("spur.conf");
-        std::fs::write(
-            &config,
-            "cluster_name = \"test\"\n[controller]\nhosts = [\"ctl-1\"]\n\
-             [auth]\nplugin = \"jwt\"\nmode = \"required\"\n\
-             jwt_key_file = \"/nonexistent/jwt.key\"\n",
-        )
-        .unwrap();
-        assert_eq!(endpoints_in(&config), found("http://ctl-1:6817", true));
+        let config = "cluster_name = \"test\"\n[controller]\nhosts = [\"ctl-1\"]\n\
+                      [auth]\nplugin = \"jwt\"\nmode = \"required\"\n\
+                      jwt_key_file = \"/nonexistent/jwt.key\"\n";
+        assert_eq!(endpoints_in(config), found("http://ctl-1:6817", true));
     }
 
     fn found(list: &str, named: bool) -> Option<ControllerEndpoints> {
@@ -103,14 +102,10 @@ mod tests {
 
     #[test]
     fn a_config_names_the_controllers_only_if_it_sets_hosts() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("spur.conf");
-        assert_eq!(endpoints_in(&config), None, "no file");
-
         let endpoints = |controller: &str| {
-            let text = format!("cluster_name = \"test\"\n[controller]\n{controller}\n");
-            std::fs::write(&config, text).unwrap();
-            endpoints_in(&config)
+            endpoints_in(&format!(
+                "cluster_name = \"test\"\n[controller]\n{controller}\n"
+            ))
         };
         assert_eq!(
             endpoints("hosts = [\"ctl-1\", \"ctl-2\"]"),
