@@ -9252,7 +9252,7 @@ mod tests {
                 time_min: overlong,
                 ..spec.clone()
             };
-            for spec in [with_limit, with_minimum] {
+            for (field, spec) in [("", with_limit), ("time_min: ", with_minimum)] {
                 let status = service
                     .submit_job(Request::new(SubmitJobRequest { spec: Some(spec) }))
                     .await
@@ -9260,7 +9260,7 @@ mod tests {
                 assert_eq!(status.code(), Code::InvalidArgument, "{seconds}");
                 assert_eq!(
                     status.message(),
-                    "requested time limit must be at most 35791394 minutes"
+                    format!("{field}requested time limit must be at most 35791394 minutes")
                 );
             }
         }

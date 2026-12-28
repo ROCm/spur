@@ -1773,8 +1773,12 @@ impl ClusterManager {
         // EnforcePartLimits mirrors Slurm: only a wall-time the user actually
         // requested is subject to submit-time rejection, never one we auto-fill.
         let user_requested_time = spec.time_limit.is_some();
-        for limit in [spec.time_limit, spec.time_min].into_iter().flatten() {
+        if let Some(limit) = spec.time_limit {
             check_time_limit(limit).map_err(|e| SubmitError::invalid(e.to_string()))?;
+        }
+        if let Some(minimum) = spec.time_min {
+            check_time_limit(minimum)
+                .map_err(|e| SubmitError::invalid(format!("time_min: {e}")))?;
         }
 
         validate_user_account(&spec, &self.association_cache, &config.accounting)?;

@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::job::JobSpec;
 use crate::spur_env::SpurEnv;
-use crate::time_limit::MAX_TIME_LIMIT;
+use crate::time_limit::check_time_limit;
 
 pub type JobId = u32;
 
@@ -793,8 +793,9 @@ fn take_time_limit_minutes(value: &serde_json::Value) -> anyhow::Result<i64> {
     if minutes < 0 {
         anyhow::bail!("job_submit field `time_limit_minutes` must not be negative");
     }
-    if minutes > MAX_TIME_LIMIT.num_minutes() {
-        anyhow::bail!("job_submit field `time_limit_minutes` is out of range");
+    let limit = chrono::Duration::try_minutes(minutes).unwrap_or(chrono::Duration::MAX);
+    if let Err(e) = check_time_limit(limit) {
+        anyhow::bail!("job_submit field `time_limit_minutes`: {e}");
     }
     Ok(minutes)
 }
@@ -1757,7 +1758,12 @@ mod tests {
         assert!(parse_submit_changes(r#"{"time_limit_minutes": -1}"#).is_err());
         assert!(parse_submit_changes(r#"{"time_limit_minutes": 9223372036854775807}"#).is_err());
         // One minute more than a job may have, although a `Duration` holds it.
-        assert!(parse_submit_changes(r#"{"time_limit_minutes": 35791395}"#).is_err());
+        let err = parse_submit_changes(r#"{"time_limit_minutes": 35791395}"#).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "job_submit field `time_limit_minutes`: requested time limit must be at most \
+             35791394 minutes"
+        );
         for accepted in [60, 35_791_394] {
             let json = format!(r#"{{"time_limit_minutes": {accepted}}}"#);
             let c = parse_submit_changes(&json).unwrap();
