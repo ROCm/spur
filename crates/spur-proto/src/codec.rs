@@ -432,7 +432,10 @@ mod tests {
         }
     }
 
-    fn decode_failure_log(level: tracing::Level, bytes: &[u8]) -> String {
+    /// Tests must reach `describe_decode_failure` through here: tracing caches
+    /// callsite interest process-wide, so a call without a subscriber can silence
+    /// a capture running in parallel.
+    fn capture_decode_failure(level: tracing::Level, bytes: &[u8]) -> (Status, String) {
         let err = SubmitJobRequest::decode(bytes).expect_err("the frame fails to decode");
         let log = CapturingWriter::default();
         let subscriber = tracing_subscriber::fmt()
@@ -440,11 +443,11 @@ mod tests {
             .with_max_level(level)
             .with_ansi(false)
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let status = tracing::subscriber::with_default(subscriber, || {
             describe_decode_failure::<SubmitJobRequest>(bytes, &err)
         });
         let captured = log.0.lock().unwrap().clone();
-        String::from_utf8(captured).unwrap()
+        (status, String::from_utf8(captured).unwrap())
     }
 
     #[test]
@@ -461,7 +464,7 @@ mod tests {
         bytes[at] = 0xff;
         let secret_hex = to_hex(secret);
 
-        let info = decode_failure_log(tracing::Level::INFO, &bytes);
+        let (_, info) = capture_decode_failure(tracing::Level::INFO, &bytes);
         assert!(
             info.contains(&format!("candidate_offset={at}")),
             "the warning still locates the candidate: {info}"
@@ -471,7 +474,7 @@ mod tests {
             "request bytes reached the default log: {info}"
         );
 
-        let debug = decode_failure_log(tracing::Level::DEBUG, &bytes);
+        let (_, debug) = capture_decode_failure(tracing::Level::DEBUG, &bytes);
         assert!(
             debug.contains(&secret_hex),
             "debug level still carries the byte window: {debug}"
@@ -494,9 +497,8 @@ mod tests {
         let err =
             SubmitJobRequest::decode(bytes.as_slice()).expect_err("invalid UTF-8 fails decode");
         let err_text = err.to_string();
-        let message = describe_decode_failure::<SubmitJobRequest>(&bytes, &err)
-            .message()
-            .to_string();
+        let (status, _) = capture_decode_failure(tracing::Level::INFO, &bytes);
+        let message = status.message();
         assert!(
             message.contains(&err_text),
             "status keeps prost's error: {message}"
