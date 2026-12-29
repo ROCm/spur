@@ -4,7 +4,6 @@
 //! `--switches=count[@time]` for sbatch, salloc and srun.
 
 use anyhow::{Context, Result};
-use clap::ArgMatches;
 use spur_core::job::SwitchRequest;
 
 /// One source's `--switches` fields. Slurm keeps the count and the wait as
@@ -48,31 +47,20 @@ impl Fields {
     }
 }
 
-/// `upper`'s `--switches` over `lower`'s, field by field.
-pub fn merge(upper: Option<&str>, lower: Option<&str>) -> Option<String> {
-    Fields::of(upper).or(Fields::of(lower)).render()
-}
-
-/// Resolve `--switches` field by field: the command line, then the
-/// `*_REQ_SWITCH` / `*_WAIT4SWITCH` variables, then what `target` already
-/// holds from a lower source (sbatch's script directives).
-pub fn apply_env(
-    matches: &ArgMatches,
-    target: &mut Option<String>,
+/// Resolve `--switches` field by field: the command line, then the `*_REQ_SWITCH` and
+/// `*_WAIT4SWITCH` variables, then a script's directive. All at once, because a wait that one
+/// source sets can go with the count of another.
+pub fn resolve(
+    cli: Option<&str>,
     count_vars: &[&str],
     wait_vars: &[&str],
-) {
-    let cli = crate::env_defaults::was_cli_set(matches, "switches")
-        .then(|| matches.get_one::<String>("switches"))
-        .flatten();
+    directive: Option<&str>,
+) -> Option<String> {
     let env = Fields {
         count: crate::env_defaults::env_first(count_vars),
         wait: crate::env_defaults::env_first(wait_vars),
     };
-    *target = Fields::of(cli.map(String::as_str))
-        .or(env)
-        .or(Fields::of(target.as_deref()))
-        .render();
+    Fields::of(cli).or(env).or(Fields::of(directive)).render()
 }
 
 /// The proto `req_switch` and `wait4switch` fields for a `--switches` value.

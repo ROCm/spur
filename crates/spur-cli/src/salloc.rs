@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::env_defaults::{apply_csv, apply_flag, apply_num_opt_nonzero, apply_str, was_cli_set};
+use crate::env_defaults::{apply_csv, apply_flag, apply_num_opt_nonzero, apply_str};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
-use crate::resource_opts::{option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT};
+use crate::opt_source::{self, Sources};
+use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT};
 use anyhow::{Context, Result};
-use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use clap::Parser;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_core::spur_env::SpurEnv;
 use spur_core::time_limit::{parse_requested, whole_minutes};
@@ -429,10 +430,9 @@ const MEM_ENV_CONFLICT: &str = "SALLOC_MEM_PER_NODE and SALLOC_MEM_PER_GPU are m
 /// per-GPU/memory option-source conflict rule. Mirrors `resolve_sbatch_args`,
 /// minus directive merging (salloc has no directive source).
 pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<SallocArgs> {
-    let matches = SallocArgs::command().try_get_matches_from(cli_args)?;
-    let mut args = SallocArgs::from_arg_matches(&matches)?;
-    resolve_salloc_env(&matches, &mut args)?;
-    resolve_option_conflicts(&matches, &mut args)
+    let (mut args, mut sources) = opt_source::parse::<SallocArgs>(cli_args)?;
+    resolve_salloc_env(&mut sources, &mut args)?;
+    resolve_option_conflicts(&sources, &mut args)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     let layout = crate::k8s_job_opts::Layout::new(
         args.resources.nodes,
@@ -454,34 +454,34 @@ fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
 
 /// Applies `SALLOC_*`/`SPUR_*` env defaults to any flag not set on the
 /// command line (see crate AGENTS.md "Environment variable precedence").
-fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::error::Result<()> {
-    crate::switches::apply_env(
-        matches,
-        &mut args.placement.switches,
+fn resolve_salloc_env(sources: &mut Sources, args: &mut SallocArgs) -> clap::error::Result<()> {
+    args.placement.switches = crate::switches::resolve(
+        args.placement.switches.as_deref(),
         &["SPUR_REQ_SWITCH", "SALLOC_REQ_SWITCH"],
         &["SPUR_WAIT4SWITCH", "SALLOC_WAIT4SWITCH"],
+        None,
     );
     apply_str(
-        matches,
+        sources,
         "partition",
         &["SPUR_PARTITION", "SALLOC_PARTITION"],
         &mut args.job.partition,
     );
     apply_str(
-        matches,
+        sources,
         "account",
         &["SPUR_ACCOUNT", "SALLOC_ACCOUNT"],
         &mut args.job.account,
     );
     apply_str(
-        matches,
+        sources,
         "qos",
         &["SPUR_QOS", "SALLOC_QOS"],
         &mut args.job.qos,
     );
-    apply_str(matches, "mem", MEM_ENV, &mut args.resources.mem);
+    apply_str(sources, "mem", MEM_ENV, &mut args.resources.mem);
     apply_num_opt_nonzero(
-        matches,
+        sources,
         "cpus_per_gpu",
         CPUS_PER_GPU_ENV,
         "--cpus-per-gpu",
@@ -489,55 +489,55 @@ fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::erro
     )
     .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
     apply_str(
-        matches,
+        sources,
         "mem_per_gpu",
         MEM_PER_GPU_ENV,
         &mut args.resources.mem_per_gpu,
     );
     apply_str(
-        matches,
+        sources,
         "time",
         &["SPUR_TIMELIMIT", "SALLOC_TIMELIMIT"],
         &mut args.job.time,
     );
     apply_csv(
-        matches,
+        sources,
         "gres",
         &["SPUR_GRES", "SALLOC_GRES"],
         &mut args.resources.gres,
     );
     apply_str(
-        matches,
+        sources,
         "gpus",
         &["SPUR_GPUS", "SALLOC_GPUS"],
         &mut args.resources.gpus,
     );
     apply_str(
-        matches,
+        sources,
         "gpus_per_node",
         &["SPUR_GPUS_PER_NODE", "SALLOC_GPUS_PER_NODE"],
         &mut args.resources.gpus_per_node,
     );
     apply_str(
-        matches,
+        sources,
         "gpus_per_task",
         &["SPUR_GPUS_PER_TASK", "SALLOC_GPUS_PER_TASK"],
         &mut args.resources.gpus_per_task,
     );
     apply_str(
-        matches,
+        sources,
         "constraint",
         &["SPUR_CONSTRAINT", "SALLOC_CONSTRAINT"],
         &mut args.placement.constraint,
     );
     apply_str(
-        matches,
+        sources,
         "reservation",
         &["SPUR_RESERVATION", "SALLOC_RESERVATION"],
         &mut args.job.reservation,
     );
     apply_flag(
-        matches,
+        sources,
         "exclusive",
         &["SPUR_EXCLUSIVE", "SALLOC_EXCLUSIVE"],
         &mut args.resources.exclusive,
@@ -545,24 +545,14 @@ fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::erro
     Ok(())
 }
 
-/// Resolve the CPU and memory per-GPU conflict groups with Slurm's
-/// option-source rule. salloc has no `-c` input env (`src` passes `&[]` for
-/// `cpus_per_task`) and no `--mem-per-cpu`, so the memory group has two members.
-fn resolve_option_conflicts(matches: &ArgMatches, args: &mut SallocArgs) -> Result<()> {
-    let src = |id: &str, env: &[&str], set: bool| option_source(was_cli_set(matches, id), env, set);
+/// Resolve the CPU and memory per-GPU conflict groups with Slurm's option-source rule. salloc
+/// has no `--mem-per-cpu`, so the memory group has two members.
+fn resolve_option_conflicts(sources: &Sources, args: &mut SallocArgs) -> Result<()> {
+    let of = |id: &str| sources.get(id);
 
-    // `cpus_per_task` has no input env var here (only `cpus_per_gpu` does), so
-    // an env-vs-env conflict in this group can never fire; `CPU_CONFLICT`
-    // covers both arguments.
+    // `cpus_per_task` has no input env var here, so two env sources cannot meet.
     let keep = surviving(
-        &[
-            src("cpus_per_task", &[], args.resources.cpus_per_task.is_some()),
-            src(
-                "cpus_per_gpu",
-                CPUS_PER_GPU_ENV,
-                args.resources.cpus_per_gpu.is_some(),
-            ),
-        ],
+        &[of("cpus_per_task"), of("cpus_per_gpu")],
         CPU_CONFLICT,
         CPU_CONFLICT,
     )?;
@@ -574,14 +564,7 @@ fn resolve_option_conflicts(matches: &ArgMatches, args: &mut SallocArgs) -> Resu
     }
 
     let keep = surviving(
-        &[
-            src("mem", MEM_ENV, args.resources.mem.is_some()),
-            src(
-                "mem_per_gpu",
-                MEM_PER_GPU_ENV,
-                args.resources.mem_per_gpu.is_some(),
-            ),
-        ],
+        &[of("mem"), of("mem_per_gpu")],
         MEM_CONFLICT,
         MEM_ENV_CONFLICT,
     )?;
@@ -601,7 +584,7 @@ mod tests {
 
     #[test]
     fn explicit_c_zero_is_rejected_by_clap() {
-        let err = SallocArgs::command().try_get_matches_from(["salloc", "-c", "0"]);
+        let err = SallocArgs::try_parse_from(["salloc", "-c", "0"]);
         assert!(err.is_err(), "-c 0 must be a clap parse error");
     }
 
@@ -829,11 +812,8 @@ mod tests {
     use serial_test::serial;
 
     fn resolve_from(cli: &[&str]) -> SallocArgs {
-        let matches = SallocArgs::command()
-            .try_get_matches_from(cli)
-            .expect("parse failed");
-        let mut args = SallocArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_salloc_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = opt_source::parse::<SallocArgs>(cli).expect("parse failed");
+        resolve_salloc_env(&mut sources, &mut args).expect("env resolution failed");
         args
     }
 

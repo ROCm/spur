@@ -27,6 +27,7 @@ mod mock_controller;
 mod net;
 mod node;
 mod nodelist;
+mod opt_source;
 mod privilege;
 mod reason;
 mod resource_opts;

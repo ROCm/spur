@@ -2,13 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Slurm's option-source conflict rule for per-GPU/memory resource flags:
-//! whether a merged option came from the command line (or a directive), an
-//! input environment variable, or neither, and which of several mutually
-//! exclusive options survive.
+//! which of several mutually exclusive options survive, given where each came
+//! from.
 
 use anyhow::{bail, Context, Result};
 
-use crate::env_defaults::env_first;
+use crate::opt_source::Source;
 
 /// Bounds a `Ping` used only to check a capability before deciding whether to
 /// refuse — not worth the user's full patience if the controller is wedged.
@@ -75,39 +74,21 @@ pub(crate) async fn require_k8s_job_capability(
     .await
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OptionSource {
-    Unset,
-    Explicit,
-    Env,
-}
-
-/// Source of a merged option: the command line or a directive is explicit;
-/// a set input variable that was not overridden by the command line is env.
-pub(crate) fn option_source(cli_set: bool, env_names: &[&str], is_set: bool) -> OptionSource {
-    if cli_set {
-        return OptionSource::Explicit;
-    }
-    if env_first(env_names).is_some() {
-        return OptionSource::Env;
-    }
-    if is_set {
-        return OptionSource::Explicit;
-    }
-    OptionSource::Unset
-}
-
-/// Slurm's rule for one conflict group: two explicit, or two from env, is an
-/// error; an explicit one drops the env ones. Returns which members survive.
+/// Slurm's rule for one conflict group: two explicit (typed, or in a `#SBATCH` line), or two
+/// from env, is an error; an explicit one drops the env ones. Returns which members survive.
 /// `explicit_conflict` and `env_conflict` are separate messages so each names
 /// what the user actually set (a flag, or the env vars behind it).
 pub(crate) fn surviving(
-    sources: &[OptionSource],
+    sources: &[Source],
     explicit_conflict: &str,
     env_conflict: &str,
 ) -> Result<Vec<bool>> {
-    let count = |s| sources.iter().filter(|x| **x == s).count();
-    let (explicit, env) = (count(OptionSource::Explicit), count(OptionSource::Env));
+    let is_explicit = |source: &Source| matches!(source, Source::Cli | Source::Directive);
+    let explicit = sources.iter().filter(|source| is_explicit(source)).count();
+    let env = sources
+        .iter()
+        .filter(|source| **source == Source::Env)
+        .count();
     if explicit > 1 {
         bail!("{explicit_conflict}");
     }
@@ -116,10 +97,10 @@ pub(crate) fn surviving(
     }
     Ok(sources
         .iter()
-        .map(|s| match s {
-            OptionSource::Unset => false,
-            OptionSource::Explicit => true,
-            OptionSource::Env => explicit == 0,
+        .map(|source| match source {
+            Source::Default => false,
+            Source::Cli | Source::Directive => true,
+            Source::Env => explicit == 0,
         })
         .collect())
 }
@@ -159,15 +140,14 @@ pub(crate) fn requests_gpus(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
-    use OptionSource::*;
+    use Source::*;
 
     const ENV_CONFLICT: &str = "env conflict";
 
     #[test]
     fn both_explicit_is_an_error() {
         assert_eq!(
-            surviving(&[Explicit, Explicit], CPU_CONFLICT, ENV_CONFLICT)
+            surviving(&[Cli, Directive], CPU_CONFLICT, ENV_CONFLICT)
                 .unwrap_err()
                 .to_string(),
             CPU_CONFLICT
@@ -176,7 +156,7 @@ mod tests {
     #[test]
     fn both_from_env_is_an_error() {
         assert_eq!(
-            surviving(&[Unset, Env, Env], MEM_CONFLICT, ENV_CONFLICT)
+            surviving(&[Default, Env, Env], MEM_CONFLICT, ENV_CONFLICT)
                 .unwrap_err()
                 .to_string(),
             ENV_CONFLICT
@@ -185,36 +165,20 @@ mod tests {
     #[test]
     fn explicit_drops_env() {
         assert_eq!(
-            surviving(&[Env, Explicit], CPU_CONFLICT, ENV_CONFLICT).unwrap(),
+            surviving(&[Env, Directive], CPU_CONFLICT, ENV_CONFLICT).unwrap(),
             [false, true]
         );
         assert_eq!(
-            surviving(&[Explicit, Unset, Env], MEM_CONFLICT, ENV_CONFLICT).unwrap(),
+            surviving(&[Cli, Default, Env], MEM_CONFLICT, ENV_CONFLICT).unwrap(),
             [true, false, false]
         );
     }
     #[test]
     fn a_single_option_survives_whatever_its_source() {
         assert_eq!(
-            surviving(&[Env, Unset], CPU_CONFLICT, ENV_CONFLICT).unwrap(),
+            surviving(&[Env, Default], CPU_CONFLICT, ENV_CONFLICT).unwrap(),
             [true, false]
         );
-    }
-    #[test]
-    #[serial(env_injection)]
-    fn source_prefers_cli_then_env_then_directive() {
-        let env = crate::env_defaults::EnvGuard::new();
-        env.set("SBATCH_CPUS_PER_GPU", "4");
-        assert_eq!(
-            option_source(true, &["SBATCH_CPUS_PER_GPU"], true),
-            Explicit
-        );
-        assert_eq!(option_source(false, &["SBATCH_CPUS_PER_GPU"], true), Env);
-        assert_eq!(
-            option_source(false, &["SBATCH_MEM_PER_GPU"], true),
-            Explicit
-        );
-        assert_eq!(option_source(false, &["SBATCH_MEM_PER_GPU"], false), Unset);
     }
     #[test]
     fn per_gpu_options_need_gpus() {

@@ -10,9 +10,8 @@
 //! candidate variables and write it into the parsed args, but only when the
 //! flag was not set on the command line so that CLI always overrides env.
 
+use crate::opt_source::{Source, Sources};
 use anyhow::{anyhow, Result};
-use clap::parser::ValueSource;
-use clap::ArgMatches;
 use std::fmt::Display;
 use std::str::FromStr;
 
@@ -86,30 +85,28 @@ pub fn env_flag(names: &[&str]) -> Option<bool> {
     None
 }
 
-/// True when the argument identified by `id` was provided on the command line
-/// (as opposed to a default or being absent). Env is applied only when this is
-/// false, giving CLI > env precedence.
-pub fn was_cli_set(matches: &ArgMatches, id: &str) -> bool {
-    matches.value_source(id) == Some(ValueSource::CommandLine)
+/// What the environment says for option `id`, unless the command line set it. The variable is not
+/// even read then, so that a malformed one is no error when it does not matter.
+fn unless_typed<T>(sources: &mut Sources, id: &str, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    if sources.get(id) >= Source::Env {
+        return None;
+    }
+    let value = read()?;
+    sources.offer(id, Source::Env);
+    Some(value)
 }
 
 /// Apply an env default to an `Option<String>` flag when it was not set on the
 /// command line.
-pub fn apply_str(matches: &ArgMatches, id: &str, names: &[&str], target: &mut Option<String>) {
-    if was_cli_set(matches, id) {
-        return;
-    }
-    if let Some(v) = env_first(names) {
+pub fn apply_str(sources: &mut Sources, id: &str, names: &[&str], target: &mut Option<String>) {
+    if let Some(v) = unless_typed(sources, id, || env_first(names)) {
         *target = Some(v);
     }
 }
 
 /// Apply an env default to a plain `String` flag (one carrying a default value).
-pub fn apply_string(matches: &ArgMatches, id: &str, names: &[&str], target: &mut String) {
-    if was_cli_set(matches, id) {
-        return;
-    }
-    if let Some(v) = env_first(names) {
+pub fn apply_string(sources: &mut Sources, id: &str, names: &[&str], target: &mut String) {
+    if let Some(v) = unless_typed(sources, id, || env_first(names)) {
         *target = v;
     }
 }
@@ -117,11 +114,8 @@ pub fn apply_string(matches: &ArgMatches, id: &str, names: &[&str], target: &mut
 /// Apply a comma-separated env default to a `Vec<String>` flag. The env value
 /// replaces (rather than appends to) the target, matching how a repeated flag
 /// with `value_delimiter` behaves.
-pub fn apply_csv(matches: &ArgMatches, id: &str, names: &[&str], target: &mut Vec<String>) {
-    if was_cli_set(matches, id) {
-        return;
-    }
-    if let Some(v) = env_first(names) {
+pub fn apply_csv(sources: &mut Sources, id: &str, names: &[&str], target: &mut Vec<String>) {
+    if let Some(v) = unless_typed(sources, id, || env_first(names)) {
         // Trim and drop empties so a padded or trailing-comma list stays clean.
         *target = v
             .split(',')
@@ -133,11 +127,8 @@ pub fn apply_csv(matches: &ArgMatches, id: &str, names: &[&str], target: &mut Ve
 }
 
 /// Apply a boolean-flag env default using Slurm's flag semantics.
-pub fn apply_flag(matches: &ArgMatches, id: &str, names: &[&str], target: &mut bool) {
-    if was_cli_set(matches, id) {
-        return;
-    }
-    if let Some(b) = env_flag(names) {
+pub fn apply_flag(sources: &mut Sources, id: &str, names: &[&str], target: &mut bool) {
+    if let Some(b) = unless_typed(sources, id, || env_flag(names)) {
         *target = b;
     }
 }
@@ -174,15 +165,13 @@ where
 }
 
 /// Apply a numeric env default to a flag carrying a clap default value.
-pub fn apply_num<T>(matches: &ArgMatches, id: &str, names: &[&str], target: &mut T) -> Result<()>
+pub fn apply_num<T>(sources: &mut Sources, id: &str, names: &[&str], target: &mut T) -> Result<()>
 where
     T: FromStr,
     T::Err: Display,
 {
-    if was_cli_set(matches, id) {
-        return Ok(());
-    }
-    if let Some(v) = parse_first_num(names)? {
+    let read = || parse_first_num(names).transpose();
+    if let Some(v) = unless_typed(sources, id, read).transpose()? {
         *target = v;
     }
     Ok(())
@@ -191,7 +180,7 @@ where
 /// Apply a parsed env default to an `Option<T>` flag, i.e. one with no clap
 /// default where staying unset carries meaning.
 pub fn apply_parsed_opt<T>(
-    matches: &ArgMatches,
+    sources: &mut Sources,
     id: &str,
     names: &[&str],
     target: &mut Option<T>,
@@ -200,10 +189,8 @@ where
     T: FromStr,
     T::Err: Display,
 {
-    if was_cli_set(matches, id) {
-        return Ok(());
-    }
-    if let Some(v) = parse_first_num(names)? {
+    let read = || parse_first_num(names).transpose();
+    if let Some(v) = unless_typed(sources, id, read).transpose()? {
         *target = Some(v);
     }
     Ok(())
@@ -213,16 +200,14 @@ where
 /// variable that supplied it. `FromStr` has no notion of range, so this
 /// mirrors clap's CLI-side `value_parser!(u32).range(1..)` for the env path.
 pub fn apply_num_opt_nonzero(
-    matches: &ArgMatches,
+    sources: &mut Sources,
     id: &str,
     names: &[&str],
     flag: &str,
     target: &mut Option<u32>,
 ) -> Result<()> {
-    if was_cli_set(matches, id) {
-        return Ok(());
-    }
-    let Some((name, parsed)) = parse_first_num_named(names)? else {
+    let read = || parse_first_num_named(names).transpose();
+    let Some((name, parsed)) = unless_typed(sources, id, read).transpose()? else {
         return Ok(());
     };
     if parsed == 0 {

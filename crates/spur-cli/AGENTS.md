@@ -30,8 +30,11 @@ Kind-dependent decisions follow the launch-kind rule in
   `--cpus-per-gpu` vs `-c` and the `--mem*` forms: two explicit sources (or two
   env sources) is an error, explicit beats env silently. Per-GPU options
   without a GPU request are rejected client-side.
-- Env-backed flags must go through the `env_defaults.rs` `apply_*` helpers so
-  `was_cli_set()` keeps CLI values winning.
+- `opt_source::Sources` records where each option of sbatch, salloc and srun came from. Set
+  one from the environment only through the `env_defaults.rs` `apply_*` helpers, or from a
+  directive after `Sources::offer`, so that a stronger source keeps it and the conflict
+  rule above sees the right one. `--switches` is resolved apart (`switches::resolve`),
+  because its count and its wait can come from different sources.
 - The `--k8s*` flags (`k8s_job_opts.rs`, shared by sbatch and salloc) are validated once by
   `K8sJobArgs::resolve` before any RPC, and `K8sJobArgs::spec` fails rather than submit
   unresolved flags as an ordinary job. A controller that predates cluster jobs would run

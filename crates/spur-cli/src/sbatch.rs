@@ -3,16 +3,13 @@
 
 use crate::env_defaults::{
     apply_csv, apply_num_opt_nonzero, apply_parsed_opt, apply_str, apply_string, env_first,
-    was_cli_set,
 };
 use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
 use crate::k8s_job_opts::K8sFlagError;
-use crate::resource_opts::{
-    option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT,
-};
+use crate::opt_source::{self, Source, Sources};
+use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT};
 use anyhow::{bail, Context, Result};
-use clap::parser::ValueSource;
-use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use clap::Parser;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_core::script_placement::ScriptPlacement;
 use spur_core::time_limit::parse_requested;
@@ -238,26 +235,28 @@ pub fn parse_sbatch_directives(script: &str) -> Vec<String> {
 /// Resolve `SbatchArgs` with Slurm precedence: CLI > env > #SBATCH directive >
 /// default.
 ///
-/// Directives fed as argv are tagged `CommandLine` and so cannot be
-/// distinguished from real CLI args in a single parse. We therefore parse CLI
-/// and directives separately and merge per field, keeping the CLI value when
-/// set, else the directive. Env is applied last over that merge, but only to
-/// fields the CLI did not set — which lands each field on exactly one of
-/// CLI, env, directive, in that order.
+/// Directives fed as argv look typed, so they cannot be told from real CLI args in a single
+/// parse. We therefore parse the two separately and let each source fill what no stronger one
+/// has set.
 pub fn resolve_sbatch_args(
     directives: &[String],
     cli_args: &[String],
 ) -> clap::error::Result<SbatchArgs> {
-    let cli_matches = SbatchArgs::command().try_get_matches_from(cli_args)?;
-    let cli = SbatchArgs::from_arg_matches(&cli_matches)?;
+    let (mut resolved, mut sources) = opt_source::parse::<SbatchArgs>(cli_args)?;
 
     let mut directive_argv = vec!["sbatch".to_string()];
     directive_argv.extend(directives.iter().cloned());
-    let dir = SbatchArgs::try_parse_from(&directive_argv)?;
+    let (script, in_script) = opt_source::parse::<SbatchArgs>(&directive_argv)?;
 
-    let mut resolved = merge_resolved(&cli_matches, cli, dir);
-    resolve_sbatch_env(&cli_matches, &mut resolved)?;
-    resolve_option_conflicts(&cli_matches, &mut resolved)
+    resolved.placement.switches = crate::switches::resolve(
+        resolved.placement.switches.as_deref(),
+        &["SPUR_REQ_SWITCH", "SBATCH_REQ_SWITCH"],
+        &["SPUR_WAIT4SWITCH", "SBATCH_WAIT4SWITCH"],
+        script.placement.switches.as_deref(),
+    );
+    merge_directives(&mut resolved, &mut sources, script, &in_script);
+    resolve_sbatch_env(&mut sources, &mut resolved)?;
+    resolve_option_conflicts(&sources, &mut resolved)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     let layout = crate::k8s_job_opts::Layout::new(
         resolved.resources.nodes,
@@ -292,40 +291,34 @@ const MEM_ENV_CONFLICT: &str =
 
 /// Apply `SBATCH_*`/`SPUR_*` env-var defaults, after the directive merge, to any
 /// flag not set on the command line (see crate AGENTS.md for the output-twin exclusions).
-fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::error::Result<()> {
-    crate::switches::apply_env(
-        matches,
-        &mut args.placement.switches,
-        &["SPUR_REQ_SWITCH", "SBATCH_REQ_SWITCH"],
-        &["SPUR_WAIT4SWITCH", "SBATCH_WAIT4SWITCH"],
-    );
+fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> clap::error::Result<()> {
     apply_str(
-        matches,
+        sources,
         "job_name",
         &["SBATCH_JOB_NAME"],
         &mut args.job.job_name,
     );
     apply_str(
-        matches,
+        sources,
         "partition",
         &["SPUR_PARTITION", "SBATCH_PARTITION"],
         &mut args.job.partition,
     );
     apply_str(
-        matches,
+        sources,
         "account",
         &["SPUR_ACCOUNT", "SBATCH_ACCOUNT"],
         &mut args.job.account,
     );
-    apply_str(matches, "mem", MEM_ENV, &mut args.resources.mem);
+    apply_str(sources, "mem", MEM_ENV, &mut args.resources.mem);
     apply_str(
-        matches,
+        sources,
         "mem_per_cpu",
         MEM_PER_CPU_ENV,
         &mut args.mem_per_cpu,
     );
     apply_num_opt_nonzero(
-        matches,
+        sources,
         "cpus_per_gpu",
         CPUS_PER_GPU_ENV,
         "--cpus-per-gpu",
@@ -333,73 +326,73 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
     )
     .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
     apply_str(
-        matches,
+        sources,
         "mem_per_gpu",
         MEM_PER_GPU_ENV,
         &mut args.resources.mem_per_gpu,
     );
     apply_csv(
-        matches,
+        sources,
         "gres",
         &["SPUR_GRES", "SBATCH_GRES"],
         &mut args.resources.gres,
     );
     apply_str(
-        matches,
+        sources,
         "time",
         &["SPUR_TIMELIMIT", "SBATCH_TIMELIMIT"],
         &mut args.job.time,
     );
     apply_str(
-        matches,
+        sources,
         "output",
         &["SPUR_OUTPUT", "SBATCH_OUTPUT"],
         &mut args.process.output,
     );
     apply_str(
-        matches,
+        sources,
         "error",
         &["SPUR_ERROR", "SBATCH_ERROR"],
         &mut args.process.error,
     );
     apply_str(
-        matches,
+        sources,
         "qos",
         &["SPUR_QOS", "SBATCH_QOS"],
         &mut args.job.qos,
     );
     apply_str(
-        matches,
+        sources,
         "exclude",
         &["SPUR_EXCLUDE", "SBATCH_EXCLUDE"],
         &mut args.placement.exclude,
     );
     apply_str(
-        matches,
+        sources,
         "constraint",
         &["SPUR_CONSTRAINT", "SBATCH_CONSTRAINT"],
         &mut args.placement.constraint,
     );
     apply_str(
-        matches,
+        sources,
         "reservation",
         &["SPUR_RESERVATION", "SBATCH_RESERVATION"],
         &mut args.job.reservation,
     );
     apply_str(
-        matches,
+        sources,
         "distribution",
         &["SPUR_DISTRIBUTION", "SBATCH_DISTRIBUTION"],
         &mut args.distribution,
     );
     apply_string(
-        matches,
+        sources,
         "export",
         &["SPUR_EXPORT", "SBATCH_EXPORT"],
         &mut args.process.export,
     );
     apply_parsed_opt(
-        matches,
+        sources,
         "script_placement",
         &["SPUR_SCRIPT_PLACEMENT", "SBATCH_SCRIPT_PLACEMENT"],
         &mut args.script_placement,
@@ -409,8 +402,8 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
     // --nodelist and --nodefile are two spellings of one choice, so the env
     // nodelist has to displace a directive nodefile to actually take effect,
     // and must stay out of the way when either spelling came from the CLI.
-    if !was_cli_set(matches, "nodelist") && !was_cli_set(matches, "nodefile") {
-        if let Some(nodelist) = env_first(&["SBATCH_NODELIST"]) {
+    if let Some(nodelist) = env_first(&["SBATCH_NODELIST"]) {
+        if sources.offer_either(&["nodelist", "nodefile"], Source::Env) {
             args.placement.nodelist = Some(nodelist);
             args.placement.nodefile = None;
         }
@@ -422,21 +415,12 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
 /// Resolve the CPU and memory per-GPU conflict groups with Slurm's
 /// option-source rule: two explicit (CLI/directive) or two env sources in the
 /// same group is an error; one explicit source silently drops any env ones.
-fn resolve_option_conflicts(matches: &ArgMatches, args: &mut SbatchArgs) -> Result<()> {
-    let src = |id: &str, env: &[&str], set: bool| option_source(was_cli_set(matches, id), env, set);
+fn resolve_option_conflicts(sources: &Sources, args: &mut SbatchArgs) -> Result<()> {
+    let of = |id: &str| sources.get(id);
 
-    // `cpus_per_task` has no input env var here (only `cpus_per_gpu` does), so
-    // an env-vs-env conflict in this group can never fire; `CPU_CONFLICT`
-    // covers both arguments.
+    // `cpus_per_task` has no input env var here, so two env sources cannot meet.
     let keep = surviving(
-        &[
-            src("cpus_per_task", &[], args.resources.cpus_per_task.is_some()),
-            src(
-                "cpus_per_gpu",
-                CPUS_PER_GPU_ENV,
-                args.resources.cpus_per_gpu.is_some(),
-            ),
-        ],
+        &[of("cpus_per_task"), of("cpus_per_gpu")],
         CPU_CONFLICT,
         CPU_CONFLICT,
     )?;
@@ -448,15 +432,7 @@ fn resolve_option_conflicts(matches: &ArgMatches, args: &mut SbatchArgs) -> Resu
     }
 
     let keep = surviving(
-        &[
-            src("mem", MEM_ENV, args.resources.mem.is_some()),
-            src("mem_per_cpu", MEM_PER_CPU_ENV, args.mem_per_cpu.is_some()),
-            src(
-                "mem_per_gpu",
-                MEM_PER_GPU_ENV,
-                args.resources.mem_per_gpu.is_some(),
-            ),
-        ],
+        &[of("mem"), of("mem_per_cpu"), of("mem_per_gpu")],
         MEM_CONFLICT,
         MEM_ENV_CONFLICT,
     )?;
@@ -473,27 +449,17 @@ fn resolve_option_conflicts(matches: &ArgMatches, args: &mut SbatchArgs) -> Resu
     Ok(())
 }
 
-/// True when neither the CLI nor an env var set the field. `value_source` is
-/// `None` for absent args with no default, which counts the same as a default.
-///
-/// `--controller` is the one flag clap still resolves from the environment
-/// itself, so the `EnvVariable` arm keeps `SPUR_CONTROLLER_ADDR` ahead of a
-/// `#SBATCH` directive.
-fn is_default(matches: &clap::ArgMatches, id: &str) -> bool {
-    !matches!(
-        matches.value_source(id),
-        Some(ValueSource::CommandLine) | Some(ValueSource::EnvVariable)
-    )
-}
-
-/// Merge CLI over directive values. `resolve_sbatch_env` then layers env
-/// between the two, so the merge only has to prefer the CLI value when present.
-fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchArgs) -> SbatchArgs {
-    let mut out = cli;
-
+/// Takes from the script's `#SBATCH` lines what no stronger source has set. `--switches` is not
+/// here: `switches::resolve` has already combined every source of it.
+fn merge_directives(
+    out: &mut SbatchArgs,
+    sources: &mut Sources,
+    dir: SbatchArgs,
+    in_script: &Sources,
+) {
     macro_rules! fallback {
         ($($field:ident).+, $id:literal) => {
-            if is_default(cli_matches, $id) {
+            if in_script.is_cli($id) && sources.offer($id, Source::Directive) {
                 out.$($field).+ = dir.$($field).+;
             }
         };
@@ -520,7 +486,10 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(process.error, "error");
     fallback!(job.qos, "qos");
     fallback!(dependency, "dependency");
-    if is_default(cli_matches, "nodelist") && is_default(cli_matches, "nodefile") {
+    // `--nodelist` and `--nodefile` spell one choice, as do `--requeue` and `--no-requeue`.
+    if (in_script.is_cli("nodelist") || in_script.is_cli("nodefile"))
+        && sources.offer_either(&["nodelist", "nodefile"], Source::Directive)
+    {
         out.placement.nodelist = dir.placement.nodelist;
         out.placement.nodefile = dir.placement.nodefile;
     }
@@ -535,19 +504,12 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(deadline, "deadline");
     fallback!(spread_job, "spread_job");
     fallback!(topology, "topology");
-    let cli_switches = out
-        .placement
-        .switches
-        .take()
-        .filter(|_| !is_default(cli_matches, "switches"));
-    out.placement.switches =
-        crate::switches::merge(cli_switches.as_deref(), dir.placement.switches.as_deref());
     fallback!(open_mode, "open_mode");
     fallback!(mpi, "mpi");
     fallback!(script_placement, "script_placement");
-    // `--requeue` and `--no-requeue` are two spellings of one choice, same as
-    // nodelist/nodefile: an explicit command-line answer of either spelling wins.
-    if is_default(cli_matches, "requeue") && is_default(cli_matches, "no_requeue") {
+    if (in_script.is_cli("requeue") || in_script.is_cli("no_requeue"))
+        && sources.offer_either(&["requeue", "no_requeue"], Source::Directive)
+    {
         out.requeue = dir.requeue;
         out.no_requeue = dir.no_requeue;
     }
@@ -569,7 +531,7 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(controller, "controller");
     fallback!(script, "script");
     out.k8s_job
-        .merge_under(|id| !is_default(cli_matches, id), dir.k8s_job);
+        .merge_under(|id| sources.get(id) > Source::Directive, dir.k8s_job);
     // gres replaces rather than accumulates, so it merges like the scalars.
     fallback!(resources.gres, "gres");
 
@@ -583,8 +545,6 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
         dir.container.container_env,
         std::mem::take(&mut out.container.container_env),
     );
-
-    out
 }
 
 fn concat_vec(mut directive: Vec<String>, mut cli: Vec<String>) -> Vec<String> {
@@ -1208,7 +1168,7 @@ mod tests {
 
     #[test]
     fn explicit_c_zero_is_rejected_by_clap() {
-        let err = SbatchArgs::command().try_get_matches_from(["sbatch", "-c", "0", "job.sh"]);
+        let err = SbatchArgs::try_parse_from(["sbatch", "-c", "0", "job.sh"]);
         assert!(err.is_err(), "-c 0 must be a clap parse error");
     }
 
