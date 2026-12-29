@@ -31044,6 +31044,54 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_freed_while_the_search_runs_calls_the_eviction_off() {
+        for (reclaim, frees) in [(false, true), (false, false), (true, true), (true, false)] {
+            let dir = TempDir::new().unwrap();
+            let mut config = preempting_config();
+            if reclaim {
+                config = test_config();
+                config.scheduler.idle_fill_enabled = true;
+                config.scheduler.idle_fill_exempt_secs = 0;
+            }
+            let cm = full_cluster(&dir, config).await;
+            if reclaim {
+                cm.qos_cache().insert(Qos {
+                    name: "low".into(),
+                    priority: 100,
+                    idle_fill_preemptable: true,
+                    ..Default::default()
+                });
+            }
+            pend_exclusive(&cm, "high", 1, 10_000);
+            let mut pass = crate::scheduler_loop::test_pass(&cm);
+            let protected = format!("n{}", SEARCH_NODES - 1);
+            let leaving = cm
+                .get_jobs(&Default::default())
+                .into_iter()
+                .find(|job| job.allocated_nodes == [protected.clone()])
+                .unwrap()
+                .job_id;
+            let cluster = cm.clone();
+            crate::scheduler_loop::DURING_SEARCH.set(Some(Box::new(move || {
+                if frees {
+                    cluster
+                        .complete_job(leaving, 0, JobState::Completed)
+                        .unwrap();
+                    settle(&cluster, leaving, JobState::Completed);
+                }
+            })));
+            pass.after_placement(&cm).await;
+            let jobs = cm.get_jobs(&Default::default());
+            let evicted = |job: &Job| job.preempted_by.is_some() || job.preempt_requeue_count > 0;
+            assert_eq!(
+                jobs.iter().any(evicted),
+                !frees,
+                "reclaim={reclaim} frees={frees}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jobs_that_may_evict_nobody_cost_the_pass_nothing() {
         let dir = TempDir::new().unwrap();
         let mut config = preempting_config();

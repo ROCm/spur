@@ -251,8 +251,9 @@ under scheduler heuristics, so every accepted set has its own placement proof.
   The list is the leader's own and is dropped with leadership.
 - Each search runs under `block_in_place` (`off_the_runtime`): it can take seconds, and Raft
   heartbeats and RPCs share the worker thread. After it, the clock is read again for the victim's
-  grace, and the job is checked again (`still_wants_nodes`) because it may have been cancelled,
-  held or started meanwhile.
+  grace, and the job is checked again (`still_needs_eviction`): it may have been cancelled or
+  held, or nodes freed meanwhile may fit it, which a fresh snapshot and one placement trial tell.
+  A partial free that would let fewer victims do is not noticed; that needs a new search.
 - A search that finds nothing is not remembered, so a hopeless job is searched for on every pass.
 - `PreemptionSearch::may_evict_for` skips a job before it costs anything. It must stay a superset
   of `victims_for`: rejecting a job there that could evict silently disables its preemption.

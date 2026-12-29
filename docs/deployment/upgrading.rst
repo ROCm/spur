@@ -66,7 +66,9 @@ The limits are now settings in ``[scheduler]``: ``preempt_search_per_job_effort`
 ``preempt_search_per_pass_ms`` and ``preempt_max_victims_per_job``. The defaults suit most
 clusters. A pass may now spend longer on the search: by default up to about 2 seconds
 each for reclaim and for QOS preemption, plus the search in progress, and at least two
-searches each. Lower ``preempt_search_per_pass_ms`` if scheduling passes become too long.
+searches each. Lower ``preempt_search_per_pass_ms`` if scheduling passes become too long. If
+a single search takes too long, lower ``preempt_search_per_job_effort``. Jobs that need more
+effort then evict nothing.
 
 Update log alerts that match the old warnings:
 

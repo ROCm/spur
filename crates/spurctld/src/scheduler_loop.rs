@@ -35,7 +35,7 @@ use crate::victim_order::{victim_facts, RankKey, VictimFacts, VictimOrder};
 mod preemption;
 mod search_turns;
 use preemption::{
-    awaits_cluster_teardown, satisfiable_victim_set, SelectionDeferred,
+    awaits_cluster_teardown, fits_unaided, satisfiable_victim_set, SelectionDeferred,
     Snapshot as PreemptionSnapshot, VictimPool,
 };
 use search_turns::{PassTurns, SearchTurns};
@@ -1857,8 +1857,9 @@ async fn try_preempt_with_handoffs<'j>(
         let mut budget = SearchBudget::new(limits);
         let found = off_the_runtime(|| search.victims_for(preemptor, pending_qos, &mut budget));
         let victims = match found {
-            // The search can take seconds, in which the job may be cancelled, held or started.
-            Ok(Some(_)) if !still_wants_nodes(cluster, preemptor.job_id) => continue,
+            Ok(Some(_)) if !still_needs_eviction(cluster, state, assigned, preemptor, limits) => {
+                continue
+            }
             Ok(Some(victims)) => victims,
             Ok(None) => continue,
             Err(SelectionDeferred) => {
@@ -2596,8 +2597,35 @@ pub(crate) fn hold_for_reclaims_in_flight(
     }
 }
 
-/// Whether a job the pass could not place is still waiting for nodes, so that evicting
-/// for it is still wanted.
+/// Whether a finished search's victims should still go. A search can take seconds, in
+/// which the job may be cancelled or held, or enough nodes may free up to place it.
+fn still_needs_eviction(
+    cluster: &ClusterManager,
+    state: &ClusterState<'_>,
+    assigned: &[Assignment],
+    job: &spur_core::job::Job,
+    limits: SearchLimits,
+) -> bool {
+    if !still_wants_nodes(cluster, job.job_id) {
+        return false;
+    }
+    let now = Utc::now();
+    let Some(fresh) = PreemptionSnapshot::capture(cluster, state, assigned, now) else {
+        return false;
+    };
+    let mut budget = SearchBudget::new(limits);
+    let fits = off_the_runtime(|| fits_unaided(job, &fresh.state(state), now, &mut budget));
+    if fits != Some(false) {
+        info!(
+            job_id = job.job_id,
+            ?fits,
+            "eviction called off: the cluster changed during the search"
+        );
+    }
+    fits == Some(false)
+}
+
+/// Whether a job the pass could not place is still waiting for nodes.
 fn still_wants_nodes(cluster: &ClusterManager, id: spur_core::job::JobId) -> bool {
     cluster
         .get_job(id)
@@ -2612,10 +2640,22 @@ fn awaits_start(job: &spur_core::job::Job) -> bool {
 /// worker thread, Raft among them. A current-thread runtime has no other worker to free.
 fn off_the_runtime<T>(search: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
-    match Handle::current().runtime_flavor() {
+    let found = match Handle::current().runtime_flavor() {
         RuntimeFlavor::CurrentThread => search(),
         _ => tokio::task::block_in_place(search),
+    };
+    #[cfg(test)]
+    if let Some(change) = DURING_SEARCH.take() {
+        change();
     }
+    found
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the cluster does while this thread's next search runs.
+    pub(crate) static DURING_SEARCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn job_is_pending(cluster: &ClusterManager, id: spur_core::job::JobId) -> bool {
@@ -2744,6 +2784,7 @@ pub(crate) async fn reclaim_for_unplaced(
         return None;
     };
     let snapshot_state = snapshot.state(cluster_state);
+    let pass_state = cluster_state;
     let cluster_state = &snapshot_state;
     let holders = &snapshot.holders;
     let limits = SearchLimits::new(sched, snapshot.nodes.len(), holders.len());
@@ -2848,7 +2889,11 @@ pub(crate) async fn reclaim_for_unplaced(
             satisfiable_victim_set(reclaimer, &pool, cluster_state, now, &mut budget)
         });
         let victims = match found {
-            Ok(Some(_)) if !still_wants_nodes(cluster, reclaimer.job_id) => continue,
+            Ok(Some(_))
+                if !still_needs_eviction(cluster, pass_state, assigned, reclaimer, limits) =>
+            {
+                continue
+            }
             Ok(Some(victims)) => victims,
             Ok(None) => continue,
             Err(SelectionDeferred) => {

@@ -588,6 +588,19 @@ pub(super) fn satisfiable_victim_set(
     Ok(selected)
 }
 
+/// Whether `job` can be placed with nobody evicted; `None` when that cannot be told.
+pub(super) fn fits_unaided(
+    job: &Job,
+    state: &ClusterState<'_>,
+    now: DateTime<Utc>,
+    budget: &mut SearchBudget,
+) -> Option<bool> {
+    let projection = PlacementProjection::new(job, state, budget, InputSize::default())?;
+    BackfillScheduler::new(1)
+        .place_releasing(&projection, now, budget)
+        .map(|assignment| assignment.is_some())
+}
+
 /// Nodes whose k0s role belongs to a candidate victim that is a cluster job: removing that job
 /// ends the claim. A legacy cluster's nodes (no owner) and other jobs' clusters are not listed.
 fn k0s_nodes_of<'a>(victims: &[&Job], state: &'a ClusterState<'_>) -> HashMap<JobId, Vec<&'a str>> {

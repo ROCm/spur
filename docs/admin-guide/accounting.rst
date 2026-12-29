@@ -1384,13 +1384,19 @@ that prunes unnecessary victims. Neither path guarantees a globally cheapest set
 - ``preempt_max_victims_per_job`` bounds the number of jobs evicted at once. A job
   that would need more evicts none.
 
+Only the effort bounds how long one search takes; the time per pass does not cut a
+search short. When a search ends, the job is checked again: if it was cancelled or
+held, or nodes freed in the meantime now fit it, nobody is evicted.
+
 Reclaim and QOS preemption each get their own time per pass. A search that reaches
 its limit evicts nothing. The controller then logs one of these warnings, which
 start with ``preemption`` or ``reclaim``:
 
 - ``search deferred: search limit reached``: this job's search was not completed.
   With ``limit=Work``, raise ``preempt_search_per_job_effort``. With ``limit=Victims``,
-  raise ``preempt_max_victims_per_job``.
+  raise ``preempt_max_victims_per_job``. The search is repeated on every pass, and on
+  a large cluster one search can take seconds, so if the job should not preempt at
+  that cost, lower the effort instead.
 - ``search deferred: unsupported or inconsistent input``: preemption does not support
   this kind of job, such as a heterogeneous job or a request for GPU properties, or
   the job and node records did not match.
