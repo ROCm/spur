@@ -9,6 +9,8 @@ mod exec;
 mod exit_fmt;
 mod export_env;
 mod fabric_cli;
+#[cfg(test)]
+mod flag_inventory;
 mod format_engine;
 mod gres_fmt;
 mod image;
@@ -39,6 +41,8 @@ mod sdiag;
 mod self_update;
 mod sinfo;
 mod smd;
+#[cfg(test)]
+mod snapshot;
 mod socket_mounts;
 mod sprio;
 mod squeue;
