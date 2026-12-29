@@ -10,7 +10,8 @@
 use std::collections::HashMap;
 
 /// What Spur itself writes into the environment of a job or a hook, without the `SPUR_` or `SLURM_`
-/// prefix. sbatch and salloc must not read any of it as an option.
+/// prefix. sbatch and salloc must not read any of it as an option. [`SpurEnv`] asserts that its
+/// names are here; code that writes a variable without it has to add the name by hand.
 const WRITTEN_BY_SPUR: &[&str] = &[
     "ARRAY_JOB_ID",
     "ARRAY_TASK_ID",
@@ -19,7 +20,12 @@ const WRITTEN_BY_SPUR: &[&str] = &[
     "CPUS_ON_NODE",
     "CPUS_PER_GPU",
     "CPUS_PER_TASK",
+    "CPU_BIND",
     "EXPORT_ENV",
+    "GPU_BIND",
+    "HOOK_ENVIRON",
+    "HOOK_GROUP_TOKEN",
+    "IN_CONTAINER",
     "JOBID",
     "JOB_ACCOUNT",
     "JOB_GID",
@@ -27,13 +33,17 @@ const WRITTEN_BY_SPUR: &[&str] = &[
     "JOB_ID",
     "JOB_MEMORY_MB",
     "JOB_NAME",
+    "JOB_NICS",
     "JOB_NODELIST",
     "JOB_NUM_NODES",
     "JOB_PARTITION",
     "JOB_QOS",
     "JOB_UID",
     "JOB_USER",
+    "JOB_VNICS",
     "JOB_WORK_DIR",
+    "K8S_API",
+    "K8S_NAME",
     "LABEL",
     "LOCALID",
     "LOCAL_GPUS",

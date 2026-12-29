@@ -55,9 +55,10 @@ not here.
   `SPUR_TASK_OFFSET`, `SPUR_JOB_GPUS`, `SPUR_NODE_RANK`, `SPUR_PEER_NODES`,
   `SPUR_TARGET_NODE`, `SPUR_BURST_BUFFER`). Not every `SPUR_*` variable has a
   `SLURM_*` twin.
-- Every variable Spur writes into a job or hook is listed in `WRITTEN_BY_SPUR`
-  (`spur_env.rs`): `SpurEnv` asserts it in debug builds, and `sbatch` and `salloc` may not
-  read any of them.
+- `WRITTEN_BY_SPUR` (`spur_env.rs`) lists the variables Spur writes into jobs and hooks;
+  `crates/spur-cli/AGENTS.md` says why. `SpurEnv` asserts it in debug builds. Code that
+  writes without `SpurEnv` has to add its names by hand: `srun_dispatch_environment`,
+  `apply_k8s_job_env`, `apply_nic_env`, and the hooks and containers of `spurd`.
 - Credential variables are stripped from the job environment
   (`SpurEnv::into_map`).
 
