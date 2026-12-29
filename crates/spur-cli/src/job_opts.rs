@@ -13,7 +13,6 @@ use spur_core::job_request::{effective_ntasks, parse_memory_mb, JobRequest, Memo
 use spur_core::resource::parse_gres;
 use spur_core::time_limit::parse_requested;
 
-use crate::image::resolve_submit_image;
 use crate::input_env::InputNames;
 use crate::k8s_job_opts::Layout;
 use crate::opt_source::{Source, Sources};
@@ -352,15 +351,15 @@ pub struct ContainerOpts {
 }
 
 impl ContainerOpts {
-    pub(crate) fn image(&self) -> Option<String> {
+    /// `resolve` is how the command names an image to a node.
+    pub(crate) fn image(&self, resolve: fn(&str) -> String) -> Option<String> {
         let image = self.container_image.as_deref();
-        let image = image.filter(|image| !image.is_empty())?;
-        Some(resolve_submit_image(image))
+        image.filter(|image| !image.is_empty()).map(resolve)
     }
 
-    pub(crate) fn apply(&self, request: &mut JobRequest) {
+    pub(crate) fn apply(&self, request: &mut JobRequest, resolve: fn(&str) -> String) {
         let spec = &mut request.spec;
-        spec.container_image = self.image();
+        spec.container_image = self.image(resolve);
         spec.container_mounts.clone_from(&self.container_mounts);
         spec.container_workdir.clone_from(&self.container_workdir);
         spec.container_name.clone_from(&self.container_name);

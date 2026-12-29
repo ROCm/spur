@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::env_defaults::{apply_flag, apply_str};
+use crate::image::resolve_srun_image;
 use crate::input_env::{self, SRUN};
 use crate::job_opts::{
     license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
@@ -407,7 +408,7 @@ fn build_srun_job_spec(
     args.placement.apply(&mut request)?;
     args.resources.apply(&mut request)?;
     if !args.pty {
-        args.container.apply(&mut request);
+        args.container.apply(&mut request, resolve_srun_image);
     }
 
     let spec = &mut request.spec;
@@ -439,7 +440,7 @@ pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec
 /// config (or runs on the host). srun does not surface name/readonly/entrypoint.
 fn container_spec_from_srun_args(args: &SrunArgs) -> Option<ContainerSpec> {
     Some(ContainerSpec {
-        image: args.container.image()?,
+        image: args.container.image(resolve_srun_image)?,
         mounts: args.container.container_mounts.clone(),
         workdir: args.container.container_workdir.clone().unwrap_or_default(),
         name: args.container.container_name.clone().unwrap_or_default(),

@@ -342,11 +342,10 @@ fn find_image(image: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     files.find(|file| file.exists())
 }
 
-/// Whether two image references name the same image: the same reference, or
-/// references that resolve to the same squashfs file for this user. An
-/// unresolvable reference matches only an identical one.
+/// Whether two image references name the same image: the same reference, a name and a path to the
+/// file it is stored as, or references that resolve to the same squashfs file for this user.
 pub fn same_image(a: &str, b: &str, uid: u32) -> bool {
-    if a == b {
+    if a == b || is_stored_as(a, b) || is_stored_as(b, a) {
         return true;
     }
     let canonical = |image: &str| {
@@ -355,6 +354,16 @@ pub fn same_image(a: &str, b: &str, uid: u32) -> bool {
             .and_then(|path| path.canonicalize().ok())
     };
     matches!((canonical(a), canonical(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Whether an import stores the image `name` in a file called like `path`, whatever the directory.
+fn is_stored_as(name: &str, path: &str) -> bool {
+    let is_path = |image: &str| Path::new(image).is_absolute();
+    if is_path(name) || !is_path(path) {
+        return false;
+    }
+    let file = format!("{}.sqsh", spur_net::oci::image_file_stem(name));
+    Path::new(path).file_name() == Some(file.as_ref())
 }
 
 /// How the rootfs was set up — determines cleanup strategy.
@@ -1665,6 +1674,23 @@ mod tests {
     #[test]
     fn different_unresolvable_references_are_different_images() {
         assert!(!same_image("docker://alpine", "docker://ubuntu", 1000));
+    }
+
+    /// sbatch sends the path, and an srun in its script, which may not see that directory, the name.
+    #[test]
+    fn an_image_is_the_same_by_its_name_and_by_its_file() {
+        let file = format!("{}.sqsh", spur_net::oci::image_file_stem("busybox"));
+        let path = format!("/nonexistent/shared/{file}");
+        for name in ["busybox", "docker://busybox:latest"] {
+            assert!(same_image(&path, name, 1000), "{name}");
+            assert!(same_image(name, &path, 1000), "{name}");
+        }
+        assert!(!same_image(&path, "busybox:1.36", 1000));
+        assert!(!same_image(
+            "/nonexistent/v1/app.sqsh",
+            "/nonexistent/v2/app.sqsh",
+            1000
+        ));
     }
 
     #[test]

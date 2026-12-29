@@ -32,11 +32,12 @@ List, export, and remove imported images:
 
 Images are stored in the first of these directories that is usable:
 ``$SPUR_IMAGE_DIR``, then ``/var/spool/spur/images``, then ``~/.spur/images``.
-``sbatch`` and ``srun`` replace an image name (e.g. ``busybox``) with the path of
-its ``.sqsh`` file when they find it in these directories, so every node that
-shares the filesystem uses that file. A node without that path looks for the same
-file in its own image directories, including your ``~/.spur/images`` there. A name
-that is not found at submission is left for the node to resolve.
+``sbatch`` replaces an image name (e.g. ``busybox``) with the path of its
+``.sqsh`` file when it finds it in these directories, so every node that shares
+the filesystem uses that file. ``srun`` does so for ``$SPUR_IMAGE_DIR`` only;
+nodes look in the other two themselves. A node without that path looks for the
+same file in its own image directories, including your ``~/.spur/images`` there.
+A name that is not found at submission is left for the node to resolve.
 
 Running a Container Job
 -----------------------
@@ -288,8 +289,9 @@ flags above apply to a step's ``srun`` and behave as follows:
   which is what multi-node launchers rely on. Naming the job's own image on the step
   (``srun --container-image`` with the same image, including one inherited from
   ``SRUN_CONTAINER`` or ``SPUR_CONTAINER``) also enters it. Two references are the
-  same image when they are identical or resolve to the same squashfs file. A step cannot use a
-  different image: ``srun --container-image`` naming one fails with an error
+  same image when they are identical, when one is the path of the file that the
+  other is stored as, or when they resolve to the same squashfs file. A step cannot
+  use a different image: ``srun --container-image`` naming one fails with an error
   rather than run in the wrong image.
   A nested ``srun`` there can authenticate only if the ``sbatch`` (or
   ``salloc``) was submitted with ``--container-auth-socket``.

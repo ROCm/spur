@@ -408,21 +408,32 @@ fn cmd_export(name: &str, output: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The image to ask a node for: the path of its file here if there is one, since a node that
-/// shares the filesystem finds that wherever it keeps its own images.
-pub(crate) fn resolve_submit_image(image: &str) -> String {
+/// What sbatch asks a node for: the path of the image's file if this host has one, since a node
+/// that shares the filesystem finds that wherever it keeps its own images. `image` otherwise.
+pub(crate) fn resolve_batch_image(image: &str) -> String {
+    let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".spur/images"));
+    let dirs = [user_image_dir(), Some(SYSTEM_IMAGE_DIR.into()), home];
+    path_in(dirs.into_iter().flatten(), image)
+}
+
+/// What srun asks a node for: a path only for `$SPUR_IMAGE_DIR`, which nodes do not know. They
+/// find the rest by name, and inside a job srun may see another copy than its job runs in.
+pub(crate) fn resolve_srun_image(image: &str) -> String {
+    path_in(user_image_dir(), image)
+}
+
+fn user_image_dir() -> Option<PathBuf> {
+    env_first(&["SPUR_IMAGE_DIR"]).map(PathBuf::from)
+}
+
+fn path_in(dirs: impl IntoIterator<Item = PathBuf>, image: &str) -> String {
     if image.starts_with('/') {
         return image.to_owned();
     }
     let file = format!("{}.sqsh", spur_net::oci::image_file_stem(image));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let dirs = [
-        env_first(&["SPUR_IMAGE_DIR"]).map(PathBuf::from),
-        Some(PathBuf::from(SYSTEM_IMAGE_DIR)),
-        home.map(|home| home.join(".spur/images")),
-    ];
-    let mut files = dirs.into_iter().flatten().map(|dir| dir.join(&file));
-    match files.find(|file| file.exists()) {
+    let mut files = dirs.into_iter().map(|dir| dir.join(&file));
+    let found = files.find(|file| file.exists());
+    match found.and_then(|file| std::path::absolute(file).ok()) {
         Some(file) => file.to_string_lossy().into_owned(),
         None => image.to_owned(),
     }
@@ -436,10 +447,8 @@ pub(crate) fn resolve_submit_image(image: &str) -> String {
 /// 3. `~/.spur/images/` as user-local fallback
 fn resolve_image_dir() -> std::path::PathBuf {
     // 1. Explicit env var
-    if let Ok(dir) = std::env::var("SPUR_IMAGE_DIR") {
-        if !dir.is_empty() {
-            return std::path::PathBuf::from(dir);
-        }
+    if let Some(dir) = user_image_dir() {
+        return dir;
     }
 
     // 2. System-wide default
@@ -492,7 +501,7 @@ mod tests {
 
     #[test]
     #[serial(env_injection)]
-    fn an_imported_image_is_submitted_by_its_path() {
+    fn an_image_in_the_users_directory_goes_by_its_path() {
         let dir = tempfile::tempdir().unwrap();
         let env = EnvGuard::new();
         env.set("SPUR_IMAGE_DIR", dir.path().to_str().unwrap());
@@ -500,11 +509,14 @@ mod tests {
         let file = dir.path().join(format!("{stem}.sqsh"));
         std::fs::write(&file, b"fake squashfs").unwrap();
 
-        let submitted = resolve_submit_image("busybox");
-        assert_eq!(Path::new(&submitted), file, "any form of the reference");
-        for image in ["/images/busybox.sqsh", "registry.invalid/other:1"] {
-            assert_eq!(resolve_submit_image(image), image);
+        for resolve in [resolve_batch_image, resolve_srun_image] {
+            assert_eq!(Path::new(&resolve("busybox")), file, "any form of the name");
+            for image in ["/images/busybox.sqsh", "registry.invalid/other:1"] {
+                assert_eq!(resolve(image), image);
+            }
         }
+        env.set("SPUR_IMAGE_DIR", "");
+        assert_eq!(resolve_srun_image("busybox"), "busybox");
     }
 
     fn tar_files(files: &[(&str, &[u8])]) -> Vec<u8> {

@@ -50,10 +50,10 @@ image, not only its ``srun`` steps, and the image may have no ``srun``. Export
 Container images of srun
 ------------------------
 
-``srun --container-image`` now looks for an imported image where you run it, as
-``sbatch`` does, and sends the path of its file. An image in a shared
-``$SPUR_IMAGE_DIR`` used to work for ``sbatch`` only. If that host and the node
-have different files for the same name, the step now gets the first one, provided
+``srun --container-image`` now finds an imported image in the
+``$SPUR_IMAGE_DIR`` of the shell where you run it, as ``sbatch`` does. Unless the
+nodes had the same setting, such an image used to work for ``sbatch`` only. If a
+node has a file of its own for the same name, the step now gets yours, provided
 the node can read it.
 
 SpurJob CPU and GPU requests

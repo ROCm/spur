@@ -586,7 +586,8 @@ fn build_sbatch_job_spec_from(
     args.job.apply(&mut request, name)?;
     args.placement.apply(&mut request)?;
     args.resources.apply(&mut request)?;
-    args.container.apply(&mut request);
+    args.container
+        .apply(&mut request, crate::image::resolve_batch_image);
 
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
