@@ -22,6 +22,7 @@ const SHARED: &[&str] = &[
     "-t 20 --time-min=0:30",
     "-N2 -n8 -c4 --mem=8G",
     "-n3",
+    "-N2 --ntasks-per-node=4 --mem-per-cpu=512M",
     "--gpus=mi300x:8",
     "-N2 --gpus-per-node=4 --cpus-per-gpu=8 --mem-per-gpu=16G",
     "-n2 --gpus-per-task=1",
@@ -30,7 +31,6 @@ const SHARED: &[&str] = &[
 ];
 
 const SBATCH_AND_SRUN: &[&str] = &[
-    "-N2 --ntasks-per-node=4 --mem-per-cpu=512M",
     "-L matlab:1 -L fluent:2 --gres=nic:1 --mpi=pmix",
     "-D /scratch -o out.%j -e err.%j",
     "--export=NONE",

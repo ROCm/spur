@@ -54,14 +54,6 @@ pub struct SrunArgs {
     #[command(flatten)]
     pub container: ContainerOpts,
 
-    /// Tasks per node
-    #[arg(long)]
-    pub ntasks_per_node: Option<u32>,
-
-    /// Memory per CPU
-    #[arg(long)]
-    pub mem_per_cpu: Option<String>,
-
     /// Licenses (e.g., "fluent:5", "matlab:1")
     #[arg(short = 'L', long)]
     pub licenses: Vec<String>,
@@ -313,14 +305,6 @@ fn resolve_srun_mpi(args: &SrunArgs, step_mode: bool) -> Result<String> {
         .expect("list handled above"))
 }
 
-// Both members here have a real input env var, so (unlike sbatch/salloc) an
-// env-vs-env conflict is reachable; name the `SLURM_*` vars the allocation
-// actually exported.
-const CPU_ENV_CONFLICT: &str = "SLURM_CPUS_PER_TASK and SLURM_CPUS_PER_GPU are mutually exclusive";
-// Matches Slurm's own wording (src/common/slurm_opt.c's env-conflict fatal()).
-const MEM_ENV_CONFLICT: &str =
-    "SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU, and SLURM_MEM_PER_NODE are mutually exclusive";
-
 /// Sets from the environment what was not typed.
 fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
     args.placement.switches = crate::switches::resolve(
@@ -337,12 +321,6 @@ fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
         &mut args.resources,
     )?;
     input_env::apply_process(&SRUN, sources, &mut args.process, &mut args.container);
-    apply_str(
-        sources,
-        "mem_per_cpu",
-        SRUN.mem_per_cpu,
-        &mut args.mem_per_cpu,
-    );
     apply_str(sources, "cpu_bind", SRUN.cpu_bind, &mut args.cpu_bind);
     apply_str(sources, "gpu_bind", SRUN.gpu_bind, &mut args.gpu_bind);
     apply_str(sources, "mpi", SRUN.mpi, &mut args.mpi);
@@ -350,43 +328,6 @@ fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
     apply_str(sources, "input", SRUN.input, &mut args.input);
     apply_str(sources, "prolog", SRUN.prolog, &mut args.prolog);
     apply_str(sources, "epilog", SRUN.epilog, &mut args.epilog);
-    Ok(())
-}
-
-/// Resolve the CPU and memory per-GPU conflict groups with Slurm's
-/// option-source rule, for a standalone srun submitting a new job. Never
-/// called in step mode: a step inherits the allocation's own
-/// `SLURM_CPUS_PER_TASK`/`SLURM_CPUS_PER_GPU` pair, which must not conflict.
-fn resolve_job_option_conflicts(sources: &Sources, args: &mut SrunArgs) -> Result<()> {
-    let of = |id: &str| sources.get(id);
-
-    let keep = surviving(
-        &[of("cpus_per_task"), of("cpus_per_gpu")],
-        CPU_CONFLICT,
-        CPU_ENV_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.resources.cpus_per_task = None;
-    }
-    if !keep[1] {
-        args.resources.cpus_per_gpu = None;
-    }
-
-    let keep = surviving(
-        &[of("mem"), of("mem_per_cpu"), of("mem_per_gpu")],
-        MEM_CONFLICT,
-        MEM_ENV_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.resources.mem = None;
-    }
-    if !keep[1] {
-        args.mem_per_cpu = None;
-    }
-    if !keep[2] {
-        args.resources.mem_per_gpu = None;
-    }
-
     Ok(())
 }
 
@@ -462,9 +403,7 @@ fn build_srun_job_spec(
     let name = args.command.first().cloned().unwrap_or_default();
     args.job.apply(&mut request, name)?;
     args.placement.apply(&mut request)?;
-    let mem_per_cpu = args.mem_per_cpu.as_deref();
-    args.resources
-        .apply(&mut request, args.ntasks_per_node, mem_per_cpu)?;
+    args.resources.apply(&mut request)?;
     if !args.pty {
         args.container.apply(&mut request);
     }
@@ -484,7 +423,7 @@ fn build_srun_job_spec(
 pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec> {
     let (mut args, mut sources) = crate::opt_source::parse::<SrunArgs>(argv)?;
     resolve_srun_env(&mut sources, &mut args)?;
-    resolve_job_option_conflicts(&sources, &mut args)?;
+    args.resources.settle_conflicts(&sources, &SRUN)?;
     let mpi = resolve_srun_mpi(&args, false)?;
     let io = resolve_io_paths(&args);
     let current = submitter.work_dir;
@@ -560,7 +499,8 @@ fn step_resources_from_cli(args: &SrunArgs, sources: &Sources) -> Result<Option<
         None
     };
     let memory_per_cpu_mb = if cli("mem_per_cpu") {
-        args.mem_per_cpu
+        args.resources
+            .mem_per_cpu
             .as_deref()
             .map(parse_memory_mb)
             .transpose()?
@@ -1027,7 +967,7 @@ async fn dispatch_step(
     let step_mpi = params.mpi;
     let ntasks = effective_ntasks(
         args.resources.ntasks,
-        args.ntasks_per_node,
+        args.resources.ntasks_per_node,
         args.resources.nodes,
     );
     let created = client
@@ -1359,7 +1299,9 @@ async fn run_standalone_srun(
     mpi: &str,
     submit_line: &str,
 ) -> Result<()> {
-    resolve_job_option_conflicts(sources, args)?;
+    // Not for a step: it inherits both SLURM_CPUS_PER_TASK and SLURM_CPUS_PER_GPU from an
+    // allocation that has them, and those must not conflict.
+    args.resources.settle_conflicts(sources, &SRUN)?;
     let args: &SrunArgs = args;
     let io = resolve_io_paths(args);
     let channel = spur_client::auth::connect(&args.controller)
@@ -3473,14 +3415,14 @@ mod tests {
     fn parses_ntasks_per_node() {
         let eq = SrunArgs::try_parse_from(["srun", "--ntasks-per-node=1", "hostname"])
             .expect("parse --ntasks-per-node=N");
-        assert_eq!(eq.ntasks_per_node, Some(1));
+        assert_eq!(eq.resources.ntasks_per_node, Some(1));
 
         let spaced = SrunArgs::try_parse_from(["srun", "--ntasks-per-node", "8", "hostname"])
             .expect("parse --ntasks-per-node N");
-        assert_eq!(spaced.ntasks_per_node, Some(8));
+        assert_eq!(spaced.resources.ntasks_per_node, Some(8));
 
         let absent = SrunArgs::try_parse_from(["srun", "hostname"]).expect("parse");
-        assert!(absent.ntasks_per_node.is_none());
+        assert!(absent.resources.ntasks_per_node.is_none());
     }
 
     #[test]
@@ -3636,7 +3578,9 @@ mod tests {
     fn resolve_standalone(argv: &[&str]) -> SrunArgs {
         let (mut args, mut sources) = parse_srun(argv);
         resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
-        resolve_job_option_conflicts(&sources, &mut args).expect("conflict resolution failed");
+        args.resources
+            .settle_conflicts(&sources, &SRUN)
+            .expect("conflict resolution failed");
         args
     }
 
@@ -3710,8 +3654,11 @@ mod tests {
 
         let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
         resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
-        let err = resolve_job_option_conflicts(&sources, &mut args).unwrap_err();
-        assert!(err.to_string().contains(CPU_ENV_CONFLICT), "got: {err}");
+        let err = args
+            .resources
+            .settle_conflicts(&sources, &SRUN)
+            .unwrap_err();
+        assert!(err.to_string().contains(SRUN.cpu_conflict), "got: {err}");
     }
 
     /// No flag was typed, so the message must name the env vars the user
@@ -3725,8 +3672,11 @@ mod tests {
 
         let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
         resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
-        let err = resolve_job_option_conflicts(&sources, &mut args).unwrap_err();
-        assert!(err.to_string().contains(MEM_ENV_CONFLICT), "got: {err}");
+        let err = args
+            .resources
+            .settle_conflicts(&sources, &SRUN)
+            .unwrap_err();
+        assert!(err.to_string().contains(SRUN.mem_conflict), "got: {err}");
     }
 
     #[test]
@@ -4192,7 +4142,7 @@ mod tests {
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             4
@@ -4231,11 +4181,11 @@ mod tests {
         let _env = EnvGuard::new();
         let args = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=1", "hostname"]);
         assert_eq!(args.resources.ntasks, None);
-        assert_eq!(args.ntasks_per_node, Some(1));
+        assert_eq!(args.resources.ntasks_per_node, Some(1));
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             4
@@ -4245,7 +4195,7 @@ mod tests {
         assert_eq!(
             effective_ntasks(
                 multi.resources.ntasks,
-                multi.ntasks_per_node,
+                multi.resources.ntasks_per_node,
                 multi.resources.nodes
             ),
             16
@@ -4256,7 +4206,7 @@ mod tests {
         assert_eq!(
             effective_ntasks(
                 zero.resources.ntasks,
-                zero.ntasks_per_node,
+                zero.resources.ntasks_per_node,
                 zero.resources.nodes
             ),
             4
@@ -4279,7 +4229,7 @@ mod tests {
         assert_eq!(
             effective_ntasks(
                 cli.resources.ntasks,
-                cli.ntasks_per_node,
+                cli.resources.ntasks_per_node,
                 cli.resources.nodes
             ),
             3
@@ -4292,7 +4242,7 @@ mod tests {
         assert_eq!(
             effective_ntasks(
                 inherited.resources.ntasks,
-                inherited.ntasks_per_node,
+                inherited.resources.ntasks_per_node,
                 inherited.resources.nodes
             ),
             5

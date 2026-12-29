@@ -8,11 +8,10 @@ use crate::job_opts::{
 };
 use crate::k8s_job_opts::K8sFlagError;
 use crate::opt_source::{self, Source, Sources};
-use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
 use crate::submitter::{self, Submitter};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use spur_core::job_request::{effective_ntasks, Work};
+use spur_core::job_request::Work;
 use spur_core::script_placement::ScriptPlacement;
 use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
 
@@ -44,14 +43,6 @@ pub struct SbatchArgs {
 
     #[command(flatten)]
     pub container: ContainerOpts,
-
-    /// Tasks per node
-    #[arg(long)]
-    pub ntasks_per_node: Option<u32>,
-
-    /// Memory per CPU
-    #[arg(long)]
-    pub mem_per_cpu: Option<String>,
 
     /// Licenses (e.g., "fluent:5", "matlab:1")
     #[arg(short = 'L', long)]
@@ -254,20 +245,13 @@ pub fn resolve_sbatch_args(
     merge_directives(&mut resolved, &mut sources, script, &in_script);
     resolve_sbatch_env(&mut sources, &mut resolved)
         .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
-    resolve_option_conflicts(&sources, &mut resolved)
+    resolved
+        .resources
+        .settle_conflicts(&sources, &SBATCH)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
-    let layout = crate::k8s_job_opts::Layout::new(
-        resolved.resources.nodes,
-        effective_ntasks(
-            resolved.resources.ntasks,
-            resolved.ntasks_per_node,
-            resolved.resources.nodes,
-        ),
-        resolved.ntasks_per_node,
-    );
     resolved
         .k8s_job
-        .resolve(layout)
+        .resolve(resolved.resources.layout())
         .map_err(K8sFlagError::into_clap)?;
     Ok(resolved)
 }
@@ -278,9 +262,6 @@ pub fn resolve_sbatch_args(
 fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
     clap::Error::raw(kind, format!("{e}\n"))
 }
-
-const MEM_ENV_CONFLICT: &str =
-    "SBATCH_MEM, SBATCH_MEM_PER_CPU, and SBATCH_MEM_PER_GPU are mutually exclusive";
 
 /// Sets from the environment what was not typed. Runs after `merge_directives`, so that a variable
 /// beats the script.
@@ -293,8 +274,6 @@ fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> Result<()
         &mut args.resources,
     )?;
     input_env::apply_process(&SBATCH, sources, &mut args.process, &mut args.container);
-    let mem_per_cpu = &mut args.mem_per_cpu;
-    apply_str(sources, "mem_per_cpu", SBATCH.mem_per_cpu, mem_per_cpu);
     let distribution = &mut args.distribution;
     apply_str(sources, "distribution", SBATCH.distribution, distribution);
     let placement = &mut args.script_placement;
@@ -304,43 +283,6 @@ fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> Result<()
         SBATCH.script_placement,
         placement,
     )
-}
-
-/// Resolve the CPU and memory per-GPU conflict groups with Slurm's
-/// option-source rule: two explicit (CLI/directive) or two env sources in the
-/// same group is an error; one explicit source silently drops any env ones.
-fn resolve_option_conflicts(sources: &Sources, args: &mut SbatchArgs) -> Result<()> {
-    let of = |id: &str| sources.get(id);
-
-    // `cpus_per_task` has no input env var here, so two env sources cannot meet.
-    let keep = surviving(
-        &[of("cpus_per_task"), of("cpus_per_gpu")],
-        CPU_CONFLICT,
-        CPU_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.resources.cpus_per_task = None;
-    }
-    if !keep[1] {
-        args.resources.cpus_per_gpu = None;
-    }
-
-    let keep = surviving(
-        &[of("mem"), of("mem_per_cpu"), of("mem_per_gpu")],
-        MEM_CONFLICT,
-        MEM_ENV_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.resources.mem = None;
-    }
-    if !keep[1] {
-        args.mem_per_cpu = None;
-    }
-    if !keep[2] {
-        args.resources.mem_per_gpu = None;
-    }
-
-    Ok(())
 }
 
 /// Takes from the script's `#SBATCH` lines what no stronger source has set. `--switches` is not
@@ -364,10 +306,10 @@ fn merge_directives(
     fallback!(job.account, "account");
     fallback!(resources.nodes, "nodes");
     fallback!(resources.ntasks, "ntasks");
-    fallback!(ntasks_per_node, "ntasks_per_node");
+    fallback!(resources.ntasks_per_node, "ntasks_per_node");
     fallback!(resources.cpus_per_task, "cpus_per_task");
     fallback!(resources.mem, "mem");
-    fallback!(mem_per_cpu, "mem_per_cpu");
+    fallback!(resources.mem_per_cpu, "mem_per_cpu");
     fallback!(resources.cpus_per_gpu, "cpus_per_gpu");
     fallback!(resources.mem_per_gpu, "mem_per_gpu");
     fallback!(resources.gpus, "gpus");
@@ -670,9 +612,7 @@ fn build_sbatch_job_spec_from(
     let name = default_job_name(args.script.as_deref(), is_wrap);
     args.job.apply(&mut request, name)?;
     args.placement.apply(&mut request)?;
-    let mem_per_cpu = args.mem_per_cpu.as_deref();
-    args.resources
-        .apply(&mut request, args.ntasks_per_node, mem_per_cpu)?;
+    args.resources.apply(&mut request)?;
     args.container.apply(&mut request);
 
     let spec = &mut request.spec;
@@ -884,6 +824,8 @@ async fn wait_for_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource_opts::{CPU_CONFLICT, MEM_CONFLICT};
+    use spur_core::job_request::effective_ntasks;
 
     #[test]
     fn explicit_c_zero_is_rejected_by_clap() {
@@ -1234,7 +1176,7 @@ echo "hello world"
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             4
@@ -1247,7 +1189,7 @@ echo "hello world"
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             2
@@ -1260,7 +1202,7 @@ echo "hello world"
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             8
@@ -1274,7 +1216,7 @@ echo "hello world"
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             8
@@ -1290,7 +1232,7 @@ echo "hello world"
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             3
@@ -1306,7 +1248,7 @@ echo "hello world"
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             3
@@ -1319,7 +1261,7 @@ echo "hello world"
         assert_eq!(
             effective_ntasks(
                 args.resources.ntasks,
-                args.ntasks_per_node,
+                args.resources.ntasks_per_node,
                 args.resources.nodes
             ),
             8
@@ -1647,7 +1589,7 @@ echo "hello world"
         env.set("SBATCH_MEM_PER_CPU", "512M");
         let argv = ["sbatch", "--gres=gpu:1"].map(String::from);
         let err = resolve_sbatch_args(&[], &argv).unwrap_err();
-        assert!(err.to_string().contains(MEM_ENV_CONFLICT), "got: {err}");
+        assert!(err.to_string().contains(SBATCH.mem_conflict), "got: {err}");
     }
 
     #[test]
@@ -1877,7 +1819,7 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SPUR_MEM_PER_CPU", "512M");
         let args = parse_merged(&[], &["sbatch"]);
-        assert_eq!(args.mem_per_cpu.as_deref(), Some("512M"));
+        assert_eq!(args.resources.mem_per_cpu.as_deref(), Some("512M"));
     }
 
     #[test]

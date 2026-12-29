@@ -32,6 +32,11 @@ srun
     num_tasks: 8
 -n3
     num_tasks: 3
+-N2 --ntasks-per-node=4 --mem-per-cpu=512M
+    memory_per_cpu_mb: 512
+    num_nodes: 2
+    num_tasks: 8
+    tasks_per_node: 4
 --gpus=mi300x:8
     gpus: Some( GpuRequest { count: 8, gpu_type: "mi300x", }, )
 -N2 --gpus-per-node=4 --cpus-per-gpu=8 --mem-per-gpu=16G
@@ -54,11 +59,6 @@ srun
     num_tasks: 2
     req_switch: 2
     wait4switch: Some( 600, )
--N2 --ntasks-per-node=4 --mem-per-cpu=512M
-    memory_per_cpu_mb: 512
-    num_nodes: 2
-    num_tasks: 8
-    tasks_per_node: 4
 -L matlab:1 -L fluent:2 --gres=nic:1 --mpi=pmix
     gres: [ "nic:1", "license:matlab:1", "license:fluent:2", ]
     mpi: "pmix"

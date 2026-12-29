@@ -33,6 +33,11 @@ salloc
     num_tasks: 8
 -n3
     num_tasks: 3
+-N2 --ntasks-per-node=4 --mem-per-cpu=512M
+    memory_per_cpu_mb: 512
+    num_nodes: 2
+    num_tasks: 8
+    tasks_per_node: 4
 --gpus=mi300x:8
     gpus: Some( GpuRequest { count: 8, gpu_type: "mi300x", }, )
 -N2 --gpus-per-node=4 --cpus-per-gpu=8 --mem-per-gpu=16G

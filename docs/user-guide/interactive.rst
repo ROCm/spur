@@ -334,12 +334,12 @@ A step that names NICs also needs a controller that supports them:
 
 The ``-N``/``-n`` defaults of 1 apply when ``srun`` submits a **new** job, not
 when it runs as a step inside ``salloc``/``sbatch``. Common options: ``--nodes``/
-``-N``, ``--ntasks``/``-n``, ``--cpus-per-task``/``-c``, ``--cpus-per-gpu``,
-``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``, ``--time``/``-t``,
-``--time-min``, ``--gres``,
-``--gpus``/``-G``, typed GPU requests (``--gpus-per-node``, ``--gpus-per-task``),
-``--partition``/``-p``, ``--constraint``/``-C``, ``--nodelist``/``-w``,
-``--exclude``/``-x``, ``--reservation``, and ``--exclusive``.
+``-N``, ``--ntasks``/``-n``, ``--ntasks-per-node``, ``--cpus-per-task``/``-c``,
+``--cpus-per-gpu``, ``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``,
+``--time``/``-t``, ``--time-min``, ``--gres``, ``--gpus``/``-G``, typed GPU
+requests (``--gpus-per-node``, ``--gpus-per-task``), ``--partition``/``-p``,
+``--constraint``/``-C``, ``--nodelist``/``-w``, ``--exclude``/``-x``,
+``--reservation``, and ``--exclusive``.
 
 Examples:
 

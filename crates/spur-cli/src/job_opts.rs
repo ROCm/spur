@@ -9,8 +9,13 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use clap::Args;
 use spur_core::gpu_request::GpuRequest;
-use spur_core::job_request::{parse_memory_mb, JobRequest, Memory, Sizing};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb, JobRequest, Memory, Sizing};
 use spur_core::time_limit::parse_requested;
+
+use crate::input_env::InputNames;
+use crate::k8s_job_opts::Layout;
+use crate::opt_source::Sources;
+use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
 
 /// What the job is called, whom it is charged to and how long it may run.
 #[derive(Args, Debug, Clone)]
@@ -116,6 +121,10 @@ pub struct ResourceOpts {
     #[arg(short = 'n', long)]
     pub ntasks: Option<u32>,
 
+    /// Tasks per node
+    #[arg(long)]
+    pub ntasks_per_node: Option<u32>,
+
     /// CPUs per task
     #[arg(short = 'c', long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus_per_task: Option<u32>,
@@ -123,6 +132,10 @@ pub struct ResourceOpts {
     /// Memory per node (e.g., "4G", "4096M", "4096")
     #[arg(long)]
     pub mem: Option<String>,
+
+    /// Memory per CPU
+    #[arg(long)]
+    pub mem_per_cpu: Option<String>,
 
     /// CPUs per allocated GPU
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
@@ -156,19 +169,41 @@ pub struct ResourceOpts {
 }
 
 impl ResourceOpts {
-    pub(crate) fn apply(
-        &self,
-        request: &mut JobRequest,
-        ntasks_per_node: Option<u32>,
-        mem_per_cpu: Option<&str>,
-    ) -> Result<()> {
+    /// Resolves the options that exclude each other with Slurm's option-source rule: of `-c` and
+    /// `--cpus-per-gpu`, and of the `--mem*` forms, one at most is left.
+    pub(crate) fn settle_conflicts(&mut self, sources: &Sources, names: &InputNames) -> Result<()> {
+        let of = |id| sources.get(id);
+
+        let cpus = [of("cpus_per_task"), of("cpus_per_gpu")];
+        let keep = surviving(&cpus, CPU_CONFLICT, names.cpu_conflict)?;
+        self.cpus_per_task = self.cpus_per_task.filter(|_| keep[0]);
+        self.cpus_per_gpu = self.cpus_per_gpu.filter(|_| keep[1]);
+
+        let memory = [of("mem"), of("mem_per_cpu"), of("mem_per_gpu")];
+        let keep = surviving(&memory, MEM_CONFLICT, names.mem_conflict)?;
+        let forms = [&mut self.mem, &mut self.mem_per_cpu, &mut self.mem_per_gpu];
+        for (form, keep) in forms.into_iter().zip(keep) {
+            if !keep {
+                *form = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a cluster job's flags are validated against.
+    pub(crate) fn layout(&self) -> Layout {
+        let tasks = effective_ntasks(self.ntasks, self.ntasks_per_node, self.nodes);
+        Layout::new(self.nodes, tasks, self.ntasks_per_node)
+    }
+
+    pub(crate) fn apply(&self, request: &mut JobRequest) -> Result<()> {
         request.sizing = Sizing {
             nodes: Some(self.nodes),
             ntasks: self.ntasks,
-            ntasks_per_node,
+            ntasks_per_node: self.ntasks_per_node,
             cpus_per_task: self.cpus_per_task,
         };
-        request.memory = self.memory(mem_per_cpu)?;
+        request.memory = self.memory()?;
         let spec = &mut request.spec;
         spec.cpus_per_gpu = self.cpus_per_gpu;
         spec.exclusive = self.exclusive;
@@ -181,18 +216,16 @@ impl ResourceOpts {
         Ok(())
     }
 
-    /// The one memory form that the commands' conflict rule leaves.
-    fn memory(&self, mem_per_cpu: Option<&str>) -> Result<Option<Memory>> {
-        let (form, value): (fn(u64) -> Memory, _) = if let Some(mem) = self.mem.as_deref() {
-            (Memory::PerNode, mem)
-        } else if let Some(mem) = mem_per_cpu {
-            (Memory::PerCpu, mem)
-        } else if let Some(mem) = self.mem_per_gpu.as_deref() {
-            (Memory::PerGpu, mem)
-        } else {
-            return Ok(None);
-        };
-        Ok(Some(form(parse_memory_mb(value)?)))
+    /// The one memory form that `settle_conflicts` leaves.
+    fn memory(&self) -> Result<Option<Memory>> {
+        let mb = |value: &Option<String>| value.as_deref().map(parse_memory_mb).transpose();
+        if let Some(mb) = mb(&self.mem)? {
+            return Ok(Some(Memory::PerNode(mb)));
+        }
+        if let Some(mb) = mb(&self.mem_per_cpu)? {
+            return Ok(Some(Memory::PerCpu(mb)));
+        }
+        Ok(mb(&self.mem_per_gpu)?.map(Memory::PerGpu))
     }
 }
 

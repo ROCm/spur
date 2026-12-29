@@ -11,6 +11,7 @@ use crate::env_defaults::{
 };
 use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
 use crate::opt_source::{Source, Sources};
+use crate::resource_opts::CPU_CONFLICT;
 
 type Names = &'static [&'static str];
 
@@ -36,6 +37,9 @@ pub(crate) struct InputNames {
     pub(crate) mem_per_cpu: Names,
     pub(crate) cpus_per_gpu: Names,
     pub(crate) mem_per_gpu: Names,
+    /// What to say when the environment sets `-c` and `--cpus-per-gpu`, or two memory forms.
+    pub(crate) cpu_conflict: &'static str,
+    pub(crate) mem_conflict: &'static str,
     pub(crate) gres: Names,
     pub(crate) gpus: Names,
     pub(crate) gpus_per_node: Names,
@@ -76,6 +80,9 @@ pub(crate) const SBATCH: InputNames = InputNames {
     mem_per_cpu: &["SPUR_MEM_PER_CPU", "SBATCH_MEM_PER_CPU"],
     cpus_per_gpu: &["SBATCH_CPUS_PER_GPU"],
     mem_per_gpu: &["SBATCH_MEM_PER_GPU"],
+    // `-c` has no variable here, so this one is never said.
+    cpu_conflict: CPU_CONFLICT,
+    mem_conflict: "SBATCH_MEM, SBATCH_MEM_PER_CPU, and SBATCH_MEM_PER_GPU are mutually exclusive",
     gres: &["SPUR_GRES", "SBATCH_GRES"],
     gpus: &[],
     gpus_per_node: &[],
@@ -113,9 +120,12 @@ pub(crate) const SALLOC: InputNames = InputNames {
     ntasks: &[],
     cpus_per_task: &[],
     mem: &["SPUR_MEM_PER_NODE", "SALLOC_MEM_PER_NODE"],
-    mem_per_cpu: &[],
+    mem_per_cpu: &["SPUR_MEM_PER_CPU", "SALLOC_MEM_PER_CPU"],
     cpus_per_gpu: &["SALLOC_CPUS_PER_GPU"],
     mem_per_gpu: &["SALLOC_MEM_PER_GPU"],
+    cpu_conflict: CPU_CONFLICT,
+    mem_conflict: "SALLOC_MEM_PER_CPU, SALLOC_MEM_PER_GPU, and SALLOC_MEM_PER_NODE are mutually \
+                   exclusive",
     gres: &["SPUR_GRES", "SALLOC_GRES"],
     gpus: &["SPUR_GPUS", "SALLOC_GPUS"],
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SALLOC_GPUS_PER_NODE"],
@@ -173,6 +183,10 @@ pub(crate) const SRUN: InputNames = InputNames {
     mem_per_cpu: &["SPUR_MEM_PER_CPU", "SLURM_MEM_PER_CPU"],
     cpus_per_gpu: &["SPUR_CPUS_PER_GPU", "SLURM_CPUS_PER_GPU"],
     mem_per_gpu: &["SPUR_MEM_PER_GPU", "SLURM_MEM_PER_GPU"],
+    cpu_conflict: "SLURM_CPUS_PER_TASK and SLURM_CPUS_PER_GPU are mutually exclusive",
+    // Slurm's own wording (`src/common/slurm_opt.c`).
+    mem_conflict: "SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU, and SLURM_MEM_PER_NODE are mutually \
+                   exclusive",
     gres: &["SPUR_GRES", "SLURM_GRES"],
     gpus: &["SPUR_GPUS", "SLURM_GPUS"],
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SLURM_GPUS_PER_NODE"],
@@ -240,6 +254,8 @@ pub(crate) fn apply(
         &mut res.cpus_per_task,
     )?;
     apply_str(sources, "mem", names.mem, &mut res.mem);
+    let mem_per_cpu = &mut res.mem_per_cpu;
+    apply_str(sources, "mem_per_cpu", names.mem_per_cpu, mem_per_cpu);
     apply_num_opt_nonzero(
         sources,
         "cpus_per_gpu",
@@ -324,6 +340,8 @@ mod tests {
                 mem_per_cpu,
                 cpus_per_gpu,
                 mem_per_gpu,
+                cpu_conflict: _,
+                mem_conflict: _,
                 gres,
                 gpus,
                 gpus_per_node,

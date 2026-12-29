@@ -4,11 +4,10 @@
 use crate::input_env::{self, SALLOC};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
 use crate::opt_source::{self, Sources};
-use crate::resource_opts::{surviving, CPU_CONFLICT};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::Parser;
-use spur_core::job_request::{effective_ntasks, Work};
+use spur_core::job_request::Work;
 use spur_core::spur_env::SpurEnv;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
@@ -314,7 +313,7 @@ fn build_salloc_job_spec(
     let mut request = submitter.request(Work::Salloc);
     args.job.apply(&mut request, "interactive".into())?;
     args.placement.apply(&mut request)?;
-    args.resources.apply(&mut request, None, None)?;
+    args.resources.apply(&mut request)?;
 
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
@@ -322,11 +321,6 @@ fn build_salloc_job_spec(
     spec.k8s = args.k8s_job.spec()?;
     Ok(request.into_spec()?.to_wire())
 }
-
-// salloc has no `--mem-per-cpu` flag, so its own messages name only its two
-// real members instead of reusing sbatch/srun's three-flag `MEM_CONFLICT`.
-const MEM_CONFLICT: &str = "--mem and --mem-per-gpu are mutually exclusive";
-const MEM_ENV_CONFLICT: &str = "SALLOC_MEM_PER_NODE and SALLOC_MEM_PER_GPU are mutually exclusive";
 
 /// What `main_with_args` submits for `argv`.
 #[cfg(test)]
@@ -344,15 +338,11 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
     let (mut args, mut sources) = opt_source::parse::<SallocArgs>(cli_args)?;
     resolve_salloc_env(&mut sources, &mut args)
         .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
-    resolve_option_conflicts(&sources, &mut args)
+    args.resources
+        .settle_conflicts(&sources, &SALLOC)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
-    let layout = crate::k8s_job_opts::Layout::new(
-        args.resources.nodes,
-        effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
-        None,
-    );
     args.k8s_job
-        .resolve(layout)
+        .resolve(args.resources.layout())
         .map_err(crate::k8s_job_opts::K8sFlagError::into_clap)?;
     Ok(args)
 }
@@ -381,42 +371,11 @@ fn resolve_salloc_env(sources: &mut Sources, args: &mut SallocArgs) -> Result<()
     )
 }
 
-/// Resolve the CPU and memory per-GPU conflict groups with Slurm's option-source rule. salloc
-/// has no `--mem-per-cpu`, so the memory group has two members.
-fn resolve_option_conflicts(sources: &Sources, args: &mut SallocArgs) -> Result<()> {
-    let of = |id: &str| sources.get(id);
-
-    // `cpus_per_task` has no input env var here, so two env sources cannot meet.
-    let keep = surviving(
-        &[of("cpus_per_task"), of("cpus_per_gpu")],
-        CPU_CONFLICT,
-        CPU_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.resources.cpus_per_task = None;
-    }
-    if !keep[1] {
-        args.resources.cpus_per_gpu = None;
-    }
-
-    let keep = surviving(
-        &[of("mem"), of("mem_per_gpu")],
-        MEM_CONFLICT,
-        MEM_ENV_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.resources.mem = None;
-    }
-    if !keep[1] {
-        args.resources.mem_per_gpu = None;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource_opts::{CPU_CONFLICT, MEM_CONFLICT};
+    use spur_core::job_request::effective_ntasks;
 
     #[test]
     fn explicit_c_zero_is_rejected_by_clap() {
@@ -904,7 +863,7 @@ mod tests {
         env.set("SALLOC_MEM_PER_NODE", "4G");
         env.set("SALLOC_MEM_PER_GPU", "1G");
         let err = resolve(&["salloc"]).unwrap_err();
-        assert!(err.to_string().contains(MEM_ENV_CONFLICT), "got: {err}");
+        assert!(err.to_string().contains(SALLOC.mem_conflict), "got: {err}");
     }
 
     #[test]
@@ -1057,5 +1016,36 @@ mod tests {
             err.to_string().contains("--k8s-name requires --k8s"),
             "{err}"
         );
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn mem_per_cpu_is_a_memory_form_like_the_others() {
+        let env = EnvGuard::new();
+        let refusal = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+            resolve_salloc_args(&argv).unwrap_err().to_string()
+        };
+        assert_eq!(
+            refusal(&["salloc", "--mem=1G", "--mem-per-cpu=1G"]).trim(),
+            "error: --mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive"
+        );
+        env.set("SALLOC_MEM_PER_CPU", "1G");
+        env.set("SALLOC_MEM_PER_NODE", "8G");
+        assert_eq!(
+            refusal(&["salloc"]).trim(),
+            "error: SALLOC_MEM_PER_CPU, SALLOC_MEM_PER_GPU, and SALLOC_MEM_PER_NODE are \
+             mutually exclusive"
+        );
+    }
+
+    /// The nodes a cluster job gets follow from its tasks, however they were counted.
+    #[test]
+    #[serial(env_injection)]
+    fn a_cluster_allocation_counts_the_tasks_per_node() {
+        let _env = EnvGuard::new();
+        let argv = "salloc -N3 --ntasks-per-node=2 --exclusive --k8s --k8s-name=dev";
+        let argv: Vec<String> = argv.split(' ').map(String::from).collect();
+        assert!(resolve_salloc_args(&argv).is_ok());
     }
 }
