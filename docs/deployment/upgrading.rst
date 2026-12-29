@@ -13,6 +13,13 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+Time limits of sbatch
+---------------------
+
+``sbatch`` now rounds ``--time`` up to a whole minute, as Slurm, ``srun`` and
+``salloc`` do. ``--time=0:30`` used to give a job 30 seconds and now gives it a
+minute, so a job that counts on a shorter limit to end it runs longer.
+
 SpurJob CPU and GPU requests
 ----------------------------
 

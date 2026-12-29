@@ -78,8 +78,8 @@ class TestTimeLimitAccounting:
             f"expected time_limit_secs=600 in postgres, got {out.strip()!r}"
         )
 
-    def test_sub_minute_limit_preserved(self, accounting_cluster):
-        """--time=0:00:30 must store 30 seconds, not truncate to 0."""
+    def test_sub_minute_limit_rounds_up(self, accounting_cluster):
+        """--time=0:00:30 must store a minute, as in Slurm, not truncate to 0."""
         c = accounting_cluster
         script = c.write_file(
             "karma-sub-min.sh", "#!/bin/bash\nsleep 2\n"
@@ -96,6 +96,6 @@ class TestTimeLimitAccounting:
         out = c.psql(
             f"SELECT time_limit_secs FROM jobs WHERE job_id = {job_id}"  # nosec B608
         )
-        assert out.strip() == "30", (
-            f"expected time_limit_secs=30 for --time=0:00:30, got {out.strip()!r}"
+        assert out.strip() == "60", (
+            f"expected time_limit_secs=60 for --time=0:00:30, got {out.strip()!r}"
         )

@@ -80,7 +80,7 @@ Common options:
      - Partition to run in.
    * - ``--time``
      - ``-t``
-     - Wall-clock limit.
+     - Wall-clock limit, rounded up to a whole minute.
    * - ``--time-min``
      -
      - Shortest limit the job could do with. Recorded only, as for ``sbatch``

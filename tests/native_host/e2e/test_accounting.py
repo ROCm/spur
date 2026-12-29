@@ -152,7 +152,7 @@ class TestSacctUnstartedMetadata:
         job_id = _submit(
             c, "pending-metadata", "exit 0", "--hold", f"--account={account}",
             "--partition=default", "--ntasks=3", "--cpus-per-task=2",
-            "--mem=128", "--time=0:01:30",
+            "--mem=128", "--time=0:02:00",
         )
         submitted = c.scontrol("show", "job", str(job_id))
         submit_time = re.search(r"SubmitTime=(\S+)", submitted).group(1)
@@ -169,7 +169,7 @@ class TestSacctUnstartedMetadata:
         ).strip().split("|")
         assert row == [
             "pending-metadata", owner, account, "default", "CANCELLED", "1", "3",
-            "2", "128", "t", "UserCancel", "f", "90", submit_time,
+            "2", "128", "t", "UserCancel", "f", "120", submit_time,
         ], row
         assert _sacct_field(c.cli, job_id, "Start", 30) == "Unknown"
         assert _sacct_field(c.cli, job_id, "Submit", 30) == submit_time

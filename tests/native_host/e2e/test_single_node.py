@@ -231,11 +231,11 @@ class TestJobLifecycle:
             "walltime.sh",
             "#!/bin/bash\necho WALLTIME_STARTED\nsleep 300\necho WALLTIME_SHOULD_NOT_REACH\n",
         )
-        sb = cluster.sbatch(["-J", "walltime", "-N", "1", "-o", out_path, "-t", "0:00:10", script])
+        sb = cluster.sbatch(["-J", "walltime", "-N", "1", "-o", out_path, "-t", "1", script])
         job_id = parse_job_id(sb)
         assert job_id is not None
 
-        state = wait_job(cluster, job_id, timeout=45)
+        state = wait_job(cluster, job_id, timeout=100)
         assert state in ("CA", "F", "TO", "GONE"), f"job should be killed, got {state}"
 
         content = cluster.read_output_on_any_node(out_path)

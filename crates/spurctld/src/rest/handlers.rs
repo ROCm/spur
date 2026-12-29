@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::Json;
 use axum::Extension;
 use spur_core::job_request::{JobRequest, Memory, Sizing, Work};
-use spur_core::time_limit::{parse_requested, whole_minutes};
+use spur_core::time_limit::parse_requested;
 
 use super::convert::{job_to_json, node_to_json, parse_states_query, partition_to_json};
 use super::types::*;
@@ -212,15 +212,13 @@ fn parse_rest_gpu(
     }
 }
 
-/// Parse a REST time limit in whole minutes. Blank is not given, as in the other text fields.
+/// Parse a REST time limit. Blank is not given, as in the other text fields.
 #[allow(clippy::result_large_err)]
 fn parse_rest_time_limit(value: Option<&str>) -> Result<Option<chrono::Duration>, RestError> {
     let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
         return Ok(None);
     };
-    let limit =
-        parse_requested("time_limit", value).map_err(|e| bad_request_response(&e.to_string()))?;
-    Ok(limit.map(whole_minutes))
+    parse_requested("time_limit", value).map_err(|e| bad_request_response(&e.to_string()))
 }
 
 /// Mutations run through the controller handlers, which speak gRPC codes.

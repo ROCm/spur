@@ -287,7 +287,8 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
    * - ``--time``
      - ``-t``
      - Wall-clock limit, e.g. ``12:00:00`` or ``1-00:00:00`` (day-hours), at
-       most 35791394 minutes (about 68 years). The job is killed when reached.
+       most 35791394 minutes (about 68 years). Seconds are rounded up to a whole
+       minute, as in Slurm. The job is killed when reached.
    * - ``--time-min``
      -
      - Shortest limit the job could do with, at most ``--time``. Spur records it

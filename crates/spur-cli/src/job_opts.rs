@@ -9,9 +9,8 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use clap::Args;
 use spur_core::gpu_request::GpuRequest;
-use spur_core::job::JobSpec;
 use spur_core::job_request::{parse_memory_mb, JobRequest, Memory, Sizing};
-use spur_core::time_limit::{parse_requested, whole_minutes};
+use spur_core::time_limit::parse_requested;
 
 /// What the job is called, whom it is charged to and how long it may run.
 #[derive(Args, Debug, Clone)]
@@ -63,13 +62,6 @@ impl JobOpts {
 fn time_limit(option: &str, value: Option<&str>) -> Result<Option<chrono::Duration>> {
     let limit = value.map(|value| parse_requested(option, value));
     Ok(limit.transpose()?.flatten())
-}
-
-/// Rounds the job's limits up to a minute. sbatch keeps the seconds.
-pub(crate) fn round_time_limits(spec: &mut JobSpec) {
-    for limit in [&mut spec.time_limit, &mut spec.time_min] {
-        *limit = limit.map(whole_minutes);
-    }
 }
 
 /// Which nodes the job may use.

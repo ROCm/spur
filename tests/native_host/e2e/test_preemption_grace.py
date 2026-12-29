@@ -769,12 +769,12 @@ class TestTimeLimitKillWait:
             "kill-wait-stubborn.sh",
             "#!/bin/bash\ntrap '' TERM\nsleep 300\n",
         )
-        job_id = parse_job_id(cluster.sbatch(["-J", "kill-wait-tl", "--time=00:00:20", script]))
+        job_id = parse_job_id(cluster.sbatch(["-J", "kill-wait-tl", "--time=1", script]))
         assert job_id is not None
 
         try:
-            # The watchdog runs on a tick, so allow for it on top of the 20 s limit.
-            wait_job_state(cluster, job_id, "CG", timeout=_SLACK_SECS + 20)
+            # The watchdog runs on a tick, so allow for it on top of the 60 s limit.
+            wait_job_state(cluster, job_id, "CG", timeout=_SLACK_SECS + 60)
             in_completing_since = time.time()
 
             # kill_wait_secs stays at its 5 s default, and the 30 s default of

@@ -4,8 +4,7 @@
 use crate::env_defaults::{apply_flag, apply_str};
 use crate::input_env::{self, SRUN};
 use crate::job_opts::{
-    license_gres, round_time_limits, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts,
-    ResourceOpts,
+    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
 };
 use crate::opt_source::{Source, Sources};
 use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
@@ -472,7 +471,6 @@ fn build_srun_job_spec(
 
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
-    round_time_limits(spec);
     spec.gres.extend(license_gres(&args.licenses));
     spec.stdout_path = Some(io.stdout.clone());
     spec.stderr_path = Some(io.stderr.clone());

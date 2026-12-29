@@ -920,7 +920,7 @@ mod tests {
             assert!(err.to_string().contains("--time"), "{err}");
         }
         assert_eq!(time_limit("--time=UNLIMITED").unwrap(), None);
-        assert_eq!(time_limit("--time=0:30").unwrap(), Some(30));
+        assert_eq!(time_limit("--time=0:30").unwrap(), Some(60));
         // The last is a number of seconds that would turn negative on the wire.
         for too_long in ["--time=99999999", "--time=200000000000000000"] {
             let err = time_limit(too_long).expect_err(too_long);

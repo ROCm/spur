@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::input_env::{self, SALLOC};
-use crate::job_opts::{round_time_limits, JobOpts, PlacementOpts, ResourceOpts};
+use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
 use crate::opt_source::{self, Sources};
 use crate::resource_opts::{surviving, CPU_CONFLICT};
 use crate::submitter::{self, Submitter};
@@ -318,7 +318,6 @@ fn build_salloc_job_spec(
 
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
-    round_time_limits(spec);
     spec.container_auth_socket = args.container_auth_socket;
     spec.k8s = args.k8s_job.spec()?;
     Ok(request.into_spec()?.to_wire())
