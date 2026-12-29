@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::env_defaults::{apply_parsed_opt, apply_str};
+use crate::env_defaults::{apply_flag, apply_parsed_opt, apply_str, env_flag};
 use crate::input_env::{self, SBATCH};
 use crate::job_opts::{
     license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
@@ -276,6 +276,16 @@ fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> Result<()
     input_env::apply_process(&SBATCH, sources, &mut args.process, &mut args.container);
     let distribution = &mut args.distribution;
     apply_str(sources, "distribution", SBATCH.distribution, distribution);
+    apply_str(sources, "array", SBATCH.array, &mut args.array);
+    apply_str(sources, "open_mode", SBATCH.open_mode, &mut args.open_mode);
+    apply_flag(
+        sources,
+        "spread_job",
+        SBATCH.spread_job,
+        &mut args.spread_job,
+    );
+    apply_flag(sources, "wait", SBATCH.wait, &mut args.wait);
+    apply_requeue(sources, args);
     let placement = &mut args.script_placement;
     apply_parsed_opt(
         sources,
@@ -283,6 +293,20 @@ fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> Result<()
         SBATCH.script_placement,
         placement,
     )
+}
+
+/// `--requeue` and `--no-requeue` spell one choice. SBATCH_REQUEUE decides it when both variables
+/// are set, as in Slurm.
+fn apply_requeue(sources: &mut Sources, args: &mut SbatchArgs) {
+    let requeue = match (env_flag(SBATCH.requeue), env_flag(SBATCH.no_requeue)) {
+        (Some(requeue), _) => requeue,
+        (None, Some(true)) => false,
+        (None, _) => return,
+    };
+    if sources.offer_either(&["requeue", "no_requeue"], Source::Env) {
+        args.requeue = requeue;
+        args.no_requeue = !requeue;
+    }
 }
 
 /// Takes from the script's `#SBATCH` lines what no stronger source has set. `--switches` is not
@@ -1545,6 +1569,49 @@ echo "hello world"
         env.set("SBATCH_CPUS_PER_GPU", "8");
         let args = parse_merged(&["--cpus-per-gpu=4", "--gres=gpu:1"], &["sbatch"]);
         assert_eq!(args.resources.cpus_per_gpu, Some(8));
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn env_gpus_dropped_when_the_script_asks_for_gpus() {
+        let env = EnvGuard::new();
+        env.set("SBATCH_GPUS", "1");
+        let args = parse_merged(&["--gres=gpu:8"], &["sbatch"]);
+        assert_eq!(args.resources.gpus, None);
+        assert_eq!(args.resources.gres, ["gpu:8"]);
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn sbatch_wait_variable_makes_sbatch_wait() {
+        let env = EnvGuard::new();
+        env.set("SBATCH_WAIT", "1");
+        assert!(parse_merged(&[], &["sbatch"]).wait);
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn the_requeue_variables_are_one_choice() {
+        let requeue = |variables: &[(&str, &str)], directives: &[&str], typed: &[&str]| {
+            let env = EnvGuard::new();
+            variables
+                .iter()
+                .for_each(|(name, value)| env.set(name, value));
+            parse_merged(directives, &[&["sbatch"], typed].concat()).requeue
+        };
+        let on = ("SBATCH_REQUEUE", "1");
+        let off = ("SBATCH_NO_REQUEUE", "1");
+        assert!(requeue(&[on], &[], &[]));
+        assert!(
+            requeue(&[on, off], &[], &[]),
+            "Slurm applies SBATCH_REQUEUE last"
+        );
+        assert!(requeue(&[on], &["--no-requeue"], &[]));
+        assert!(!requeue(&[off], &["--requeue"], &[]));
+        assert!(!requeue(&[on], &[], &["--no-requeue"]));
+        assert!(requeue(&[off], &[], &["--requeue"]));
+        assert!(!requeue(&[("SBATCH_REQUEUE", "0")], &["--requeue"], &[]));
+        assert!(requeue(&[("SBATCH_NO_REQUEUE", "0")], &["--requeue"], &[]));
     }
 
     #[test]

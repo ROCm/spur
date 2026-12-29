@@ -6,11 +6,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
+use clap::CommandFactory;
 use serial_test::serial;
 use spur_core::job_request::{reference_request, Work};
 use spur_proto::proto::JobSpec;
 
 use crate::env_defaults::EnvGuard;
+use crate::input_env::{self, InputNames};
 use crate::snapshot;
 use crate::submitter::Submitter;
 
@@ -61,35 +63,39 @@ const SRUN: &[&str] = &[
 type SpecOf = fn(&[&str], Submitter) -> Result<JobSpec>;
 
 struct Command {
-    file: &'static str,
     name: &'static str,
     /// What to run, after the options.
     job: &'static [&'static str],
     options: Vec<&'static str>,
+    variables: InputNames,
+    clap: fn() -> clap::Command,
     spec_of: SpecOf,
 }
 
 fn commands() -> [Command; 3] {
     [
         Command {
-            file: "sbatch.specs",
             name: "sbatch",
             job: &["--wrap", "hostname"],
             options: [SHARED, SBATCH_AND_SRUN, K8S, SBATCH].concat(),
+            variables: input_env::SBATCH,
+            clap: crate::sbatch::SbatchArgs::command,
             spec_of: crate::sbatch::spec_of,
         },
         Command {
-            file: "salloc.specs",
             name: "salloc",
             job: &[],
             options: [SHARED, K8S, SALLOC].concat(),
+            variables: input_env::SALLOC,
+            clap: crate::salloc::SallocArgs::command,
             spec_of: crate::salloc::spec_of,
         },
         Command {
-            file: "srun.specs",
             name: "srun",
             job: &["hostname"],
             options: [SHARED, SBATCH_AND_SRUN, SRUN].concat(),
+            variables: input_env::SRUN,
+            clap: crate::srun::SrunArgs::command,
             spec_of: crate::srun::spec_of,
         },
     ]
@@ -160,6 +166,111 @@ fn fields(mut spec: JobSpec) -> BTreeMap<String, String> {
     fields
 }
 
+/// What each input variable of the command changes about its job, one variable at a time.
+fn variables(command: &Command) -> String {
+    let mut text = String::new();
+    for (option, names) in command.variables.rows() {
+        let (value, needs) = sample(option);
+        let argv = [&[command.name], needs, command.job].concat();
+        let read = |variable: Option<&str>| {
+            let env = EnvGuard::new();
+            variable.inspect(|name| env.set(name, value));
+            fields((command.spec_of)(&argv, Submitter::alice()).expect("a valid value"))
+        };
+        let without = read(None);
+        for name in names {
+            let with = read(Some(name));
+            let changed = with
+                .iter()
+                .filter(|(name, value)| without.get(*name) != Some(value));
+            let changed: Vec<_> = changed
+                .map(|(name, value)| format!("{name}: {value}"))
+                .collect();
+            let effect = match &changed[..] {
+                [] => "no change to the job".into(),
+                changed => changed.join("; "),
+            };
+            text += &format!("{name}={value} | {effect}\n");
+        }
+    }
+    text
+}
+
+/// A value for the option, and what else has to be on the command line for it to count.
+fn sample(option: &str) -> (&'static str, &'static [&'static str]) {
+    match option {
+        "nodes" | "ntasks" | "ntasks_per_node" | "cpus_per_task" | "req_switch" => ("3", &[]),
+        "wait4switch" => ("1:00", &["--switches=2"]),
+        "mem" | "mem_per_cpu" => ("1G", &[]),
+        "cpus_per_gpu" => ("3", &["--gres=gpu:1"]),
+        "mem_per_gpu" => ("1G", &["--gres=gpu:1"]),
+        "gres" => ("gpu:3", &[]),
+        "gpus" | "gpus_per_node" | "gpus_per_task" => ("3", &[]),
+        "exclusive" | "label" | "overlap" | "spread_job" | "wait" => ("1", &[]),
+        "no_requeue" | "requeue" => ("1", &[]),
+        "time" => ("5", &[]),
+        "export" => ("NONE", &[]),
+        "chdir" => ("/scratch", &[]),
+        "container_image" => ("/images/img.sqsh", &[]),
+        "array" => ("0-3", &[]),
+        "open_mode" => ("append", &[]),
+        "script_placement" => ("all-nodes", &[]),
+        "mpi" => ("pmix", &[]),
+        _ => ("some", &[]),
+    }
+}
+
+#[test]
+#[serial(env_injection)]
+fn a_typed_option_beats_its_variables() {
+    for command in commands() {
+        let rows = command.variables.rows().into_iter();
+        for (option, names) in rows.filter(|(_, names)| !names.is_empty()) {
+            let typed = typed(&command, option);
+            let typed = typed.iter().map(String::as_str);
+            let argv: Vec<&str> = [command.name].into_iter().chain(typed).collect();
+            let argv = [&argv, command.job].concat();
+            let read = |value: Option<&str>| {
+                let env = EnvGuard::new();
+                names
+                    .iter()
+                    .zip(value.into_iter().cycle())
+                    .for_each(|(name, value)| env.set(name, value));
+                fields((command.spec_of)(&argv, Submitter::alice()).expect("a valid command line"))
+            };
+            let without = read(None);
+            for value in ["none-such", "0"] {
+                assert_eq!(
+                    read(Some(value)),
+                    without,
+                    "{argv:?} with {names:?} set to {value:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The option on the command line, with its [`sample`] value and what it needs.
+fn typed(command: &Command, option: &str) -> Vec<String> {
+    let (value, needs) = sample(option);
+    let typed = match option {
+        "req_switch" | "wait4switch" => "--switches=2@1:00".into(),
+        _ => {
+            let clap = (command.clap)();
+            let mut args = clap.get_arguments();
+            let arg = args.find(|arg| arg.get_id() == option).expect("an option");
+            let long = arg.get_long().expect("a long name");
+            if arg.get_action().takes_values() {
+                format!("--{long}={value}")
+            } else {
+                format!("--{long}")
+            }
+        }
+    };
+    let needs = needs.iter().map(ToString::to_string);
+    needs.chain([typed]).collect()
+}
+
 /// As every other submitter's test does from its own form of input.
 #[test]
 #[serial(env_injection)]
@@ -207,18 +318,26 @@ fn each_command_builds_the_reference_request() {
 #[test]
 #[serial(env_injection)]
 fn specs_are_pinned() {
-    let _env = EnvGuard::new();
     for command in commands() {
-        snapshot::check(command.file, &inventory(&command));
+        let specs = {
+            let _env = EnvGuard::new();
+            inventory(&command)
+        };
+        snapshot::check(&format!("{}.specs", command.name), &specs);
+        snapshot::check(&format!("{}.env", command.name), &variables(&command));
     }
 }
 
 #[test]
 #[serial(env_injection)]
-#[ignore = "rewrites testdata/*.specs"]
+#[ignore = "rewrites testdata/*.specs and *.env"]
 fn bless_specs() {
-    let _env = EnvGuard::new();
     for command in commands() {
-        snapshot::bless(command.file, &inventory(&command));
+        let specs = {
+            let _env = EnvGuard::new();
+            inventory(&command)
+        };
+        snapshot::bless(&format!("{}.specs", command.name), &specs);
+        snapshot::bless(&format!("{}.env", command.name), &variables(&command));
     }
 }

@@ -54,7 +54,8 @@ When the same option is set in more than one place, Spur resolves it in this
 order (highest wins), matching Slurm:
 
 1. A command-line flag.
-2. An ``SBATCH_*`` environment variable (e.g. ``SBATCH_PARTITION``).
+2. An environment variable, such as ``SBATCH_PARTITION`` (see
+   :ref:`submit-input-variables`).
 3. A ``#SBATCH`` directive in the script header.
 4. The built-in default, or for ``--script-placement`` the cluster's default.
 
@@ -69,14 +70,8 @@ When an option is given more than once in the same place, the last one wins:
 Two option groups conflict by *source* rather than per flag, matching Slurm:
 ``-c``/``--cpus-per-task`` vs. ``--cpus-per-gpu``, and ``--mem`` vs.
 ``--mem-per-cpu`` vs. ``--mem-per-gpu``. A command-line flag or a ``#SBATCH``
-directive counts as **explicit**; an ``SPUR_*``/``SBATCH_*`` environment
-variable counts as **env**. ``--cpus-per-gpu`` and ``--mem-per-gpu`` are the
-exception: for ``sbatch`` they read only
-``SBATCH_CPUS_PER_GPU``/``SBATCH_MEM_PER_GPU`` (``salloc`` reads its own
-``SALLOC_CPUS_PER_GPU``/``SALLOC_MEM_PER_GPU``), not an ``SPUR_*`` twin —
-spurd exports that twin into every running job, and reading it back would
-make a nested ``sbatch``/``salloc`` inherit the enclosing job's per-GPU
-sizing. Within a group, two explicit values (or two env values) are
+directive counts as **explicit**; an environment variable counts as **env**.
+Within a group, two explicit values (or two env values) are
 rejected; one explicit and one env value is not an error — the env value is
 silently dropped and the explicit one is used:
 
@@ -95,6 +90,88 @@ neither ``-c`` nor ``--cpus-per-gpu`` survives this rule, a GPU job may still
 get a default CPUs-per-GPU count from the partition's (or ``[scheduler]``'s)
 ``def_cpu_per_gpu``. ``--cpus-per-gpu=0`` (from the CLI, ``SBATCH_CPUS_PER_GPU``,
 or the equivalent ``srun``/``salloc`` env variable) is rejected, matching Slurm.
+
+A job takes only one GPU request: ``--gpus``, ``--gpus-per-node``,
+``--gpus-per-task`` or a ``gpu`` entry in ``--gres``. The same rule applies, so
+``SBATCH_GPUS=1`` gives way to ``--gres=gpu:8`` in the script.
+
+.. _submit-input-variables:
+
+Options from the Environment
+----------------------------
+
+Export a variable to set an option for everything you submit from a shell:
+
+.. code-block:: bash
+
+   export SBATCH_PARTITION=gpu SALLOC_PARTITION=gpu SBATCH_REQUEUE=1
+
+======================  =======================================  ========================  ============================================
+Option                  ``sbatch``                               ``salloc``                ``srun``
+======================  =======================================  ========================  ============================================
+``--account``           ``SBATCH_ACCOUNT``                       ``SALLOC_ACCOUNT``        ``SLURM_ACCOUNT``, ``SLURM_JOB_ACCOUNT``
+``--array``             ``SBATCH_ARRAY_INX``                     \                         \
+``--chdir``             \                                        \                         ``SLURM_REMOTE_CWD``, ``SLURM_WORKING_DIR``
+``--constraint``        ``SBATCH_CONSTRAINT``                    ``SALLOC_CONSTRAINT``     ``SLURM_CONSTRAINT``
+``--container-image``   ``SBATCH_CONTAINER``                     \                         ``SRUN_CONTAINER``
+``--cpu-bind``          \                                        \                         ``SLURM_CPU_BIND``
+``--cpus-per-gpu``      ``SBATCH_CPUS_PER_GPU``                  ``SALLOC_CPUS_PER_GPU``   ``SLURM_CPUS_PER_GPU``
+``--cpus-per-task``     \                                        \                         ``SLURM_CPUS_PER_TASK``
+``--distribution``      ``SBATCH_DISTRIBUTION``                  \                         \
+``--epilog``            \                                        \                         ``SLURM_EPILOG``
+``--error``             ``SBATCH_ERROR``                         \                         ``SRUN_ERROR``
+``--exclude``           ``SBATCH_EXCLUDE``                       \                         \
+``--exclusive``         ``SBATCH_EXCLUSIVE``                     ``SALLOC_EXCLUSIVE``      ``SLURM_EXCLUSIVE``
+``--export``            ``SBATCH_EXPORT``                        \                         ``SRUN_EXPORT_ENV``, ``SLURM_EXPORT_ENV``
+``--gpu-bind``          \                                        \                         ``SLURM_GPU_BIND``
+``--gpus``              ``SBATCH_GPUS``                          ``SALLOC_GPUS``           ``SLURM_GPUS``
+``--gpus-per-node``     ``SBATCH_GPUS_PER_NODE``                 ``SALLOC_GPUS_PER_NODE``  ``SLURM_GPUS_PER_NODE``
+``--gpus-per-task``     ``SBATCH_GPUS_PER_TASK``                 ``SALLOC_GPUS_PER_TASK``  ``SLURM_GPUS_PER_TASK``
+``--gres``              ``SBATCH_GRES``                          ``SALLOC_GRES``           ``SLURM_GRES``
+``--input``             \                                        \                         ``SRUN_INPUT``
+``--job-name``          ``SBATCH_JOB_NAME``                      \                         ``SLURM_JOB_NAME``
+``--label``             \                                        \                         ``SLURM_LABELIO``
+``--mem``               ``SBATCH_MEM``, ``SBATCH_MEM_PER_NODE``  ``SALLOC_MEM_PER_NODE``   ``SLURM_MEM_PER_NODE``
+``--mem-per-cpu``       ``SBATCH_MEM_PER_CPU``                   ``SALLOC_MEM_PER_CPU``    ``SLURM_MEM_PER_CPU``
+``--mem-per-gpu``       ``SBATCH_MEM_PER_GPU``                   ``SALLOC_MEM_PER_GPU``    ``SLURM_MEM_PER_GPU``
+``--mpi``               \                                        \                         ``SLURM_MPI_TYPE``
+``--no-requeue``        ``SBATCH_NO_REQUEUE``                    \                         \
+``--nodelist``          ``SBATCH_NODELIST``                      \                         \
+``--nodes``             \                                        \                         ``SLURM_NNODES``, ``SLURM_JOB_NUM_NODES``
+``--ntasks``            \                                        \                         ``SLURM_NTASKS``, ``SLURM_NPROCS``
+``--ntasks-per-node``   \                                        \                         ``SLURM_NTASKS_PER_NODE``
+``--open-mode``         ``SBATCH_OPEN_MODE``                     \                         \
+``--output``            ``SBATCH_OUTPUT``                        \                         ``SRUN_OUTPUT``
+``--overlap``           \                                        \                         ``SLURM_OVERLAP``
+``--partition``         ``SBATCH_PARTITION``                     ``SALLOC_PARTITION``      ``SLURM_PARTITION``, ``SLURM_JOB_PARTITION``
+``--prolog``            \                                        \                         ``SLURM_PROLOG``
+``--qos``               ``SBATCH_QOS``                           ``SALLOC_QOS``            ``SLURM_QOS``, ``SLURM_JOB_QOS``
+``--requeue``           ``SBATCH_REQUEUE``                       \                         \
+``--reservation``       ``SBATCH_RESERVATION``                   ``SALLOC_RESERVATION``    ``SLURM_RESERVATION``
+``--script-placement``  ``SBATCH_SCRIPT_PLACEMENT``              \                         \
+``--spread-job``        ``SBATCH_SPREAD_JOB``                    \                         \
+``--switches`` (count)  ``SBATCH_REQ_SWITCH``                    ``SALLOC_REQ_SWITCH``     ``SLURM_REQ_SWITCH``
+``--switches`` (wait)   ``SBATCH_WAIT4SWITCH``                   ``SALLOC_WAIT4SWITCH``    ``SLURM_WAIT4SWITCH``
+``--time``              ``SBATCH_TIMELIMIT``                     ``SALLOC_TIMELIMIT``      ``SLURM_TIMELIMIT``
+``--wait``              ``SBATCH_WAIT``                          \                         \
+======================  =======================================  ========================  ============================================
+
+The same name with ``SPUR_`` in front works too and wins over the names above:
+``SPUR_PARTITION`` sets the partition for all three commands. These have no such
+name:
+
+- ``--job-name``, ``--nodelist``, ``--cpus-per-gpu`` and ``--mem-per-gpu`` in
+  ``sbatch`` and ``salloc``. Every job carries ``SPUR_JOB_NAME`` and the like, so
+  a job submitted from inside another would copy them.
+- ``--array``, ``--open-mode``, ``--requeue``, ``--no-requeue``,
+  ``--spread-job`` and ``--wait``.
+- ``SBATCH_MEM``: use ``SPUR_MEM_PER_NODE``.
+
+An option without a value is set by ``1``, ``yes`` or an empty variable. ``0``
+turns it off, even if the script asks for it. Anything else is ignored.
+
+Inside an allocation, ``srun`` also finds the variables Spur sets for the job, so
+a step takes the job's size (see :doc:`interactive`).
 
 A Sample Batch Script
 ---------------------

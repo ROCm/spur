@@ -20,6 +20,26 @@ Time limits of sbatch
 ``salloc`` do. ``--time=0:30`` used to give a job 30 seconds and now gives it a
 minute, so a job that counts on a shorter limit to end it runs longer.
 
+Input environment variables of sbatch and srun
+----------------------------------------------
+
+``sbatch`` and ``srun`` now read more of the variables that Slurm documents. One
+that a login script or a CI job already exports used to do nothing. It now applies
+to every submission that does not set the option on the command line, and it beats
+a ``#SBATCH`` line:
+
+- ``sbatch``: ``SBATCH_ARRAY_INX``, ``SBATCH_CONTAINER``, ``SBATCH_EXCLUSIVE``,
+  ``SBATCH_GPUS``, ``SBATCH_GPUS_PER_NODE``, ``SBATCH_GPUS_PER_TASK``,
+  ``SBATCH_MEM_PER_NODE``, ``SBATCH_NO_REQUEUE``, ``SBATCH_OPEN_MODE``,
+  ``SBATCH_REQUEUE``, ``SBATCH_SPREAD_JOB`` and ``SBATCH_WAIT``. Also
+  ``SPUR_CONTAINER``, ``SPUR_EXCLUSIVE``, ``SPUR_GPUS``, ``SPUR_GPUS_PER_NODE``
+  and ``SPUR_GPUS_PER_TASK``, which ``srun`` or ``salloc`` already read.
+- ``srun``: ``SLURM_EXCLUSIVE``, ``SLURM_NTASKS_PER_NODE`` and ``SLURM_OVERLAP``,
+  and the same names with ``SPUR_``.
+
+Unset the ones that should not apply. :ref:`submit-input-variables` lists every
+variable and the option it sets.
+
 SpurJob CPU and GPU requests
 ----------------------------
 

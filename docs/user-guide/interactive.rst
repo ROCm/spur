@@ -113,6 +113,9 @@ Common options:
      -
      - Share resources with the targeted job's existing steps.
 
+Environment variables can set many of these options too, for ``salloc`` as well:
+see :ref:`submit-input-variables`.
+
 Examples:
 
 .. code-block:: bash

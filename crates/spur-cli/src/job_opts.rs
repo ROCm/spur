@@ -10,11 +10,12 @@ use anyhow::{Context, Result};
 use clap::Args;
 use spur_core::gpu_request::GpuRequest;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb, JobRequest, Memory, Sizing};
+use spur_core::resource::parse_gres;
 use spur_core::time_limit::parse_requested;
 
 use crate::input_env::InputNames;
 use crate::k8s_job_opts::Layout;
-use crate::opt_source::Sources;
+use crate::opt_source::{Source, Sources};
 use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
 
 /// What the job is called, whom it is charged to and how long it may run.
@@ -187,7 +188,35 @@ impl ResourceOpts {
                 *form = None;
             }
         }
+        self.drop_environment_gpus(sources);
         Ok(())
+    }
+
+    /// The validator takes one GPU form, so one that was asked for has to drop the environment's.
+    /// Two that were asked for are left to it, since only it knows that a zero is no request.
+    fn drop_environment_gpus(&mut self, sources: &Sources) {
+        let is_gpu = |entry: &String| parse_gres(entry).is_some_and(|(name, ..)| name == "gpu");
+        let from_env = |id| sources.get(id) == Source::Env;
+        let asked_for = |id| matches!(sources.get(id), Source::Cli | Source::Directive);
+
+        let counts = ["gpus", "gpus_per_node", "gpus_per_task"];
+        let gres = asked_for("gres") && self.gres.iter().any(is_gpu);
+        if !gres && !counts.into_iter().any(asked_for) {
+            return;
+        }
+        let forms = [
+            &mut self.gpus,
+            &mut self.gpus_per_node,
+            &mut self.gpus_per_task,
+        ];
+        for (id, form) in counts.into_iter().zip(forms) {
+            if from_env(id) {
+                *form = None;
+            }
+        }
+        if from_env("gres") {
+            self.gres.retain(|entry| !is_gpu(entry));
+        }
     }
 
     /// What a cluster job's flags are validated against.
@@ -342,6 +371,53 @@ impl ContainerOpts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env_defaults::EnvGuard;
+    use serial_test::serial;
+
+    /// Or a variable exported for some jobs would have the others refused, for two GPU forms.
+    #[test]
+    #[serial(env_injection)]
+    fn a_typed_gpu_request_drops_the_environments() {
+        let left = |variables: &[(&str, &str)], typed: &[&str]| {
+            let env = EnvGuard::new();
+            variables
+                .iter()
+                .for_each(|(name, value)| env.set(name, value));
+            let argv: Vec<String> = [&["salloc"], typed]
+                .concat()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let res = crate::salloc::resolve_salloc_args(&argv)
+                .expect("valid")
+                .resources;
+            let forms = [
+                ("gpus", res.gpus),
+                ("per node", res.gpus_per_node),
+                ("per task", res.gpus_per_task),
+            ];
+            let forms = forms
+                .into_iter()
+                .filter_map(|(form, value)| Some(format!("{form} {}", value?)));
+            forms.chain(res.gres).collect::<Vec<_>>()
+        };
+        let gpus = ("SALLOC_GPUS", "2");
+        let per_node = ("SALLOC_GPUS_PER_NODE", "2");
+        let per_task = ("SALLOC_GPUS_PER_TASK", "2");
+        let gres = ("SALLOC_GRES", "gpu:2,nic:1");
+        let forms = left(&[per_node, per_task, gres], &["--gpus=4"]);
+        assert_eq!(forms, ["gpus 4", "nic:1"]);
+        assert_eq!(left(&[gpus], &["--gpus-per-node=4"]), ["per node 4"]);
+        assert_eq!(left(&[gpus], &["--gpus-per-task=4"]), ["per task 4"]);
+        assert_eq!(left(&[gpus, per_node], &["--gres=gpu:4"]), ["gpu:4"]);
+        assert_eq!(
+            left(&[per_node], &["--gpus=0"]),
+            ["gpus 0"],
+            "none is a request too"
+        );
+        assert_eq!(left(&[gpus], &["--gres=nic:1"]), ["gpus 2", "nic:1"]);
+        assert_eq!(left(&[gpus], &[]), ["gpus 2"]);
+    }
 
     #[test]
     fn a_gpu_flag_is_a_count_with_an_optional_type() {

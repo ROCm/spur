@@ -142,6 +142,8 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let mut args = crate::clap_exit::from_matches_or_exit::<SrunArgs>(&matches);
     let mut sources = Sources::of::<SrunArgs>(&matches);
 
+    resolve_srun_env(&mut sources, &mut args)?;
+
     if args.jobid.is_some() && !args.overlap && !args.external_launcher {
         anyhow::bail!(
             "--jobid requires --overlap (or --external-launcher for PRRTE daemon placement)"
@@ -152,7 +154,6 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
 
-    resolve_srun_env(&mut sources, &mut args)?;
     crate::socket_mounts::refuse_ungranted_socket_mounts(
         &args.container.container_mounts,
         args.container.container_auth_socket,
@@ -325,6 +326,7 @@ fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
     apply_str(sources, "gpu_bind", SRUN.gpu_bind, &mut args.gpu_bind);
     apply_str(sources, "mpi", SRUN.mpi, &mut args.mpi);
     apply_flag(sources, "label", SRUN.label, &mut args.label);
+    apply_flag(sources, "overlap", SRUN.overlap, &mut args.overlap);
     apply_str(sources, "input", SRUN.input, &mut args.input);
     apply_str(sources, "prolog", SRUN.prolog, &mut args.prolog);
     apply_str(sources, "epilog", SRUN.epilog, &mut args.epilog);
@@ -5325,6 +5327,17 @@ mod tests {
             msg.contains("--overlap"),
             "expected --overlap requirement, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn overlap_from_the_environment_attaches_to_a_job() {
+        let env = EnvGuard::new();
+        env.set("SLURM_OVERLAP", "1");
+        let nobody_listens = "--controller=http://127.0.0.1:1";
+        let argv = ["srun", nobody_listens, "--jobid=42", "hostname"].map(String::from);
+        let err = main_with_args(argv.to_vec()).await.unwrap_err().to_string();
+        assert!(err.contains("cannot connect to controller"), "got: {err}");
     }
 
     #[tokio::test]

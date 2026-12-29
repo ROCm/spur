@@ -32,6 +32,7 @@ pub(crate) struct InputNames {
     pub(crate) wait4switch: Names,
     pub(crate) nodes: Names,
     pub(crate) ntasks: Names,
+    pub(crate) ntasks_per_node: Names,
     pub(crate) cpus_per_task: Names,
     pub(crate) mem: Names,
     pub(crate) mem_per_cpu: Names,
@@ -50,13 +51,20 @@ pub(crate) struct InputNames {
     pub(crate) error: Names,
     pub(crate) export: Names,
     pub(crate) container_image: Names,
+    pub(crate) array: Names,
     pub(crate) distribution: Names,
+    pub(crate) no_requeue: Names,
+    pub(crate) open_mode: Names,
+    pub(crate) requeue: Names,
     pub(crate) script_placement: Names,
+    pub(crate) spread_job: Names,
+    pub(crate) wait: Names,
     pub(crate) mpi: Names,
     pub(crate) cpu_bind: Names,
     pub(crate) gpu_bind: Names,
     pub(crate) label: Names,
     pub(crate) input: Names,
+    pub(crate) overlap: Names,
     pub(crate) prolog: Names,
     pub(crate) epilog: Names,
 }
@@ -75,31 +83,40 @@ pub(crate) const SBATCH: InputNames = InputNames {
     wait4switch: &["SPUR_WAIT4SWITCH", "SBATCH_WAIT4SWITCH"],
     nodes: &[],
     ntasks: &[],
+    ntasks_per_node: &[],
     cpus_per_task: &[],
-    mem: &["SPUR_MEM_PER_NODE", "SBATCH_MEM"],
+    mem: &["SPUR_MEM_PER_NODE", "SBATCH_MEM", "SBATCH_MEM_PER_NODE"],
     mem_per_cpu: &["SPUR_MEM_PER_CPU", "SBATCH_MEM_PER_CPU"],
     cpus_per_gpu: &["SBATCH_CPUS_PER_GPU"],
     mem_per_gpu: &["SBATCH_MEM_PER_GPU"],
     // `-c` has no variable here, so this one is never said.
     cpu_conflict: CPU_CONFLICT,
-    mem_conflict: "SBATCH_MEM, SBATCH_MEM_PER_CPU, and SBATCH_MEM_PER_GPU are mutually exclusive",
+    mem_conflict: "SBATCH_MEM_PER_CPU, SBATCH_MEM_PER_GPU, and SBATCH_MEM_PER_NODE (or \
+                   SBATCH_MEM) are mutually exclusive",
     gres: &["SPUR_GRES", "SBATCH_GRES"],
-    gpus: &[],
-    gpus_per_node: &[],
-    gpus_per_task: &[],
-    exclusive: &[],
+    gpus: &["SPUR_GPUS", "SBATCH_GPUS"],
+    gpus_per_node: &["SPUR_GPUS_PER_NODE", "SBATCH_GPUS_PER_NODE"],
+    gpus_per_task: &["SPUR_GPUS_PER_TASK", "SBATCH_GPUS_PER_TASK"],
+    exclusive: &["SPUR_EXCLUSIVE", "SBATCH_EXCLUSIVE"],
     chdir: &[],
     output: &["SPUR_OUTPUT", "SBATCH_OUTPUT"],
     error: &["SPUR_ERROR", "SBATCH_ERROR"],
     export: &["SPUR_EXPORT", "SBATCH_EXPORT"],
-    container_image: &[],
+    container_image: &["SPUR_CONTAINER", "SBATCH_CONTAINER"],
+    array: &["SBATCH_ARRAY_INX"],
     distribution: &["SPUR_DISTRIBUTION", "SBATCH_DISTRIBUTION"],
+    no_requeue: &["SBATCH_NO_REQUEUE"],
+    open_mode: &["SBATCH_OPEN_MODE"],
+    requeue: &["SBATCH_REQUEUE"],
     script_placement: &["SPUR_SCRIPT_PLACEMENT", "SBATCH_SCRIPT_PLACEMENT"],
+    spread_job: &["SBATCH_SPREAD_JOB"],
+    wait: &["SBATCH_WAIT"],
     mpi: &[],
     cpu_bind: &[],
     gpu_bind: &[],
     label: &[],
     input: &[],
+    overlap: &[],
     prolog: &[],
     epilog: &[],
 };
@@ -118,6 +135,7 @@ pub(crate) const SALLOC: InputNames = InputNames {
     wait4switch: &["SPUR_WAIT4SWITCH", "SALLOC_WAIT4SWITCH"],
     nodes: &[],
     ntasks: &[],
+    ntasks_per_node: &[],
     cpus_per_task: &[],
     mem: &["SPUR_MEM_PER_NODE", "SALLOC_MEM_PER_NODE"],
     mem_per_cpu: &["SPUR_MEM_PER_CPU", "SALLOC_MEM_PER_CPU"],
@@ -136,13 +154,20 @@ pub(crate) const SALLOC: InputNames = InputNames {
     error: &[],
     export: &[],
     container_image: &[],
+    array: &[],
     distribution: &[],
+    no_requeue: &[],
+    open_mode: &[],
+    requeue: &[],
     script_placement: &[],
+    spread_job: &[],
+    wait: &[],
     mpi: &[],
     cpu_bind: &[],
     gpu_bind: &[],
     label: &[],
     input: &[],
+    overlap: &[],
     prolog: &[],
     epilog: &[],
 };
@@ -178,6 +203,7 @@ pub(crate) const SRUN: InputNames = InputNames {
         "SLURM_JOB_NUM_NODES",
     ],
     ntasks: &["SPUR_NTASKS", "SPUR_NPROCS", "SLURM_NTASKS", "SLURM_NPROCS"],
+    ntasks_per_node: &["SPUR_NTASKS_PER_NODE", "SLURM_NTASKS_PER_NODE"],
     cpus_per_task: &["SPUR_CPUS_PER_TASK", "SLURM_CPUS_PER_TASK"],
     mem: &["SPUR_MEM_PER_NODE", "SLURM_MEM_PER_NODE"],
     mem_per_cpu: &["SPUR_MEM_PER_CPU", "SLURM_MEM_PER_CPU"],
@@ -191,7 +217,7 @@ pub(crate) const SRUN: InputNames = InputNames {
     gpus: &["SPUR_GPUS", "SLURM_GPUS"],
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SLURM_GPUS_PER_NODE"],
     gpus_per_task: &["SPUR_GPUS_PER_TASK", "SLURM_GPUS_PER_TASK"],
-    exclusive: &[],
+    exclusive: &["SPUR_EXCLUSIVE", "SLURM_EXCLUSIVE"],
     chdir: &[
         "SPUR_REMOTE_CWD",
         "SPUR_WORKING_DIR",
@@ -204,13 +230,20 @@ pub(crate) const SRUN: InputNames = InputNames {
     // is Slurm's srun-only override of it.
     export: &["SPUR_EXPORT_ENV", "SRUN_EXPORT_ENV", "SLURM_EXPORT_ENV"],
     container_image: &["SPUR_CONTAINER", "SRUN_CONTAINER"],
+    array: &[],
     distribution: &[],
+    no_requeue: &[],
+    open_mode: &[],
+    requeue: &[],
     script_placement: &[],
+    spread_job: &[],
+    wait: &[],
     mpi: &["SPUR_MPI_TYPE", "SLURM_MPI_TYPE"],
     cpu_bind: &["SPUR_CPU_BIND", "SLURM_CPU_BIND"],
     gpu_bind: &["SPUR_GPU_BIND", "SLURM_GPU_BIND"],
     label: &["SPUR_LABELIO", "SLURM_LABELIO"],
     input: &["SPUR_INPUT", "SRUN_INPUT"],
+    overlap: &["SPUR_OVERLAP", "SLURM_OVERLAP"],
     prolog: &["SPUR_PROLOG", "SLURM_PROLOG"],
     epilog: &["SPUR_EPILOG", "SLURM_EPILOG"],
 };
@@ -247,6 +280,13 @@ pub(crate) fn apply(
     let res = resources;
     apply_num(sources, "nodes", names.nodes, &mut res.nodes)?;
     apply_parsed_opt(sources, "ntasks", names.ntasks, &mut res.ntasks)?;
+    let ntasks_per_node = &mut res.ntasks_per_node;
+    apply_parsed_opt(
+        sources,
+        "ntasks_per_node",
+        names.ntasks_per_node,
+        ntasks_per_node,
+    )?;
     apply_parsed_opt(
         sources,
         "cpus_per_task",
@@ -319,65 +359,28 @@ mod tests {
     use spur_core::spur_env::is_written_by_spur;
 
     impl InputNames {
-        /// Every name in the table. The pattern has no `..`, so that a new row is not left out.
+        /// Each option's clap id and its variables.
+        pub(crate) fn rows(&self) -> Vec<(&'static str, Names)> {
+            // The pattern has no `..`, so that a new row is not left out.
+            macro_rules! rows {
+                ($($row:ident)+) => {{
+                    let Self { $($row,)+ cpu_conflict: _, mem_conflict: _ } = *self;
+                    vec![$((stringify!($row), $row)),+]
+                }};
+            }
+            rows!(
+                job_name partition account qos reservation time nodelist exclude constraint
+                req_switch wait4switch nodes ntasks ntasks_per_node cpus_per_task mem
+                mem_per_cpu cpus_per_gpu mem_per_gpu gres gpus gpus_per_node gpus_per_task
+                exclusive chdir output error export container_image array distribution
+                no_requeue open_mode requeue script_placement spread_job wait mpi cpu_bind
+                gpu_bind label input overlap prolog epilog
+            )
+        }
+
         fn all(&self) -> Vec<&'static str> {
-            let Self {
-                job_name,
-                partition,
-                account,
-                qos,
-                reservation,
-                time,
-                nodelist,
-                exclude,
-                constraint,
-                req_switch,
-                wait4switch,
-                nodes,
-                ntasks,
-                cpus_per_task,
-                mem,
-                mem_per_cpu,
-                cpus_per_gpu,
-                mem_per_gpu,
-                cpu_conflict: _,
-                mem_conflict: _,
-                gres,
-                gpus,
-                gpus_per_node,
-                gpus_per_task,
-                exclusive,
-                chdir,
-                output,
-                error,
-                export,
-                container_image,
-                distribution,
-                script_placement,
-                mpi,
-                cpu_bind,
-                gpu_bind,
-                label,
-                input,
-                prolog,
-                epilog,
-            } = *self;
-            let job = [job_name, partition, account, qos, reservation, time].concat();
-            let nodes_wanted = [nodelist, exclude, constraint, req_switch, wait4switch].concat();
-            let size = [nodes, ntasks, cpus_per_task, mem, mem_per_cpu].concat();
-            let gpu = [
-                cpus_per_gpu,
-                mem_per_gpu,
-                gres,
-                gpus,
-                gpus_per_node,
-                gpus_per_task,
-            ]
-            .concat();
-            let process = [exclusive, chdir, output, error, export, container_image].concat();
-            let sbatch = [distribution, script_placement].concat();
-            let srun = [mpi, cpu_bind, gpu_bind, label, input, prolog, epilog].concat();
-            [job, nodes_wanted, size, gpu, process, sbatch, srun].concat()
+            let rows = self.rows();
+            rows.iter().flat_map(|(_, names)| *names).copied().collect()
         }
     }
 
