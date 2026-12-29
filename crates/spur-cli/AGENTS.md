@@ -27,7 +27,8 @@ Kind-dependent decisions follow the launch-kind rule in
   `testdata/*.specs` the job they send for a range of command lines, and `testdata/*.env`
   what each of their variables changes about it. A change to any needs the `bless` command that
   the failing test prints; a new option also needs a command line in `spec_inventory.rs`, and
-  its variables a value in `sample` there.
+  its variables a value in `sample` there. Those command lines also check `merge_directives`,
+  which lists sbatch's options by hand.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `resource_opts.rs` implements Slurm's option-source rule for

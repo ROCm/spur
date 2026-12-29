@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
+use clap::parser::ValueSource;
 use clap::CommandFactory;
 use serial_test::serial;
 use spur_core::job_request::{reference_request, Work};
@@ -67,6 +68,8 @@ struct Command {
     /// What to run, after the options.
     job: &'static [&'static str],
     options: Vec<&'static str>,
+    /// Options on no line of `options`: not about the job, refused, or in need of a file.
+    unpinned: &'static [&'static str],
     variables: InputNames,
     clap: fn() -> clap::Command,
     spec_of: SpecOf,
@@ -78,6 +81,16 @@ fn commands() -> [Command; 3] {
             name: "sbatch",
             job: &["--wrap", "hostname"],
             options: [SHARED, SBATCH_AND_SRUN, K8S, SBATCH].concat(),
+            unpinned: &[
+                "nodefile",
+                "container_readonly",
+                "no_requeue",
+                "controller",
+                "parsable",
+                "wait",
+                "script",
+                "script_args",
+            ],
             variables: input_env::SBATCH,
             clap: crate::sbatch::SbatchArgs::command,
             spec_of: crate::sbatch::spec_of,
@@ -86,6 +99,12 @@ fn commands() -> [Command; 3] {
             name: "salloc",
             job: &[],
             options: [SHARED, K8S, SALLOC].concat(),
+            unpinned: &[
+                "nodefile",
+                "interactive_step",
+                "no_interactive_step",
+                "controller",
+            ],
             variables: input_env::SALLOC,
             clap: crate::salloc::SallocArgs::command,
             spec_of: crate::salloc::spec_of,
@@ -94,6 +113,19 @@ fn commands() -> [Command; 3] {
             name: "srun",
             job: &["hostname"],
             options: [SHARED, SBATCH_AND_SRUN, SRUN].concat(),
+            unpinned: &[
+                "nodefile",
+                "container_readonly",
+                "prolog",
+                "epilog",
+                "kill_on_bad_exit",
+                "external_launcher",
+                "no_kill",
+                "distribution",
+                "jobid",
+                "overlap",
+                "controller",
+            ],
             variables: input_env::SRUN,
             clap: crate::srun::SrunArgs::command,
             spec_of: crate::srun::spec_of,
@@ -269,6 +301,40 @@ fn typed(command: &Command, option: &str) -> Vec<String> {
     };
     let needs = needs.iter().map(ToString::to_string);
     needs.chain([typed]).collect()
+}
+
+/// sbatch merges the options of a script from a list kept by hand.
+#[test]
+#[serial(env_injection)]
+fn a_script_asks_for_the_same_job_as_the_command_line() {
+    let _env = EnvGuard::new();
+    let job = ["--wrap", "hostname"];
+    for options in [SHARED, SBATCH_AND_SRUN, K8S, SBATCH].concat() {
+        let options: Vec<&str> = options.split_whitespace().collect();
+        let typed = [&["sbatch"], &options[..], &job].concat();
+        let typed = crate::sbatch::spec_of(&typed, Submitter::alice());
+        let bare = [&["sbatch"], &job[..]].concat();
+        let script = crate::sbatch::spec_with_directives(&options, &bare, Submitter::alice());
+        let [typed, script] = [typed, script].map(|spec| fields(spec.expect("a valid job")));
+        assert_eq!(script, typed, "#SBATCH {}", options.join(" "));
+    }
+}
+
+/// So that an option which is parsed and then dropped shows up in the pins.
+#[test]
+fn every_option_is_on_a_pinned_command_line() {
+    for command in commands() {
+        let clap = (command.clap)();
+        let ids = clap.get_arguments().map(|arg| arg.get_id().as_str());
+        let mut missing: Vec<&str> = ids.collect();
+        for options in &command.options {
+            let argv = [command.name].into_iter().chain(options.split_whitespace());
+            let argv = argv.chain(command.job.iter().copied());
+            let matches = clap.clone().try_get_matches_from(argv).expect("valid");
+            missing.retain(|id| matches.value_source(id) != Some(ValueSource::CommandLine));
+        }
+        assert_eq!(missing, command.unpinned, "{}", command.name);
+    }
 }
 
 /// As every other submitter's test does from its own form of input.

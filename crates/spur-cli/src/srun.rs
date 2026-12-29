@@ -2654,6 +2654,19 @@ mod tests {
         assert!(!container_spec_from_srun_args(&args).unwrap().auth_socket);
     }
 
+    /// They are not part of the job, so the pinned specs do not show them.
+    #[test]
+    #[serial(env_injection)]
+    fn the_hook_variables_set_their_options() {
+        let env = EnvGuard::new();
+        env.set("SLURM_PROLOG", "/before");
+        env.set("SLURM_EPILOG", "/after");
+        let (mut args, mut sources) = parse_srun(&["srun", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("valid variables");
+        assert_eq!(args.prolog.as_deref(), Some("/before"));
+        assert_eq!(args.epilog.as_deref(), Some("/after"));
+    }
+
     /// Both together reserve the per-node count on every node.
     #[test]
     #[serial(env_injection)]
@@ -5356,7 +5369,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial(env_injection)]
     async fn jobid_without_overlap_is_rejected() {
+        let _env = EnvGuard::new();
         let result = main_with_args(vec![
             "srun".into(),
             "--jobid".into(),

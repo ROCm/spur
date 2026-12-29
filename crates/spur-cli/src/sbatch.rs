@@ -629,9 +629,20 @@ fn comma_list(value: Option<&str>) -> impl Iterator<Item = &str> {
 
 /// What `main_with_args` submits for `argv`.
 #[cfg(test)]
-pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec> {
-    let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
-    let mut args = resolve_sbatch_args(&[], &argv)?;
+pub(crate) fn spec_of(argv: &[&str], submitter: Submitter) -> Result<JobSpec> {
+    spec_with_directives(&[], argv, submitter)
+}
+
+/// What `main_with_args` submits for `argv` and a script that asks for `directives`.
+#[cfg(test)]
+pub(crate) fn spec_with_directives(
+    directives: &[&str],
+    argv: &[&str],
+    mut submitter: Submitter,
+) -> Result<JobSpec> {
+    let [directives, argv] =
+        [directives, argv].map(|args| args.iter().map(ToString::to_string).collect::<Vec<_>>());
+    let mut args = resolve_sbatch_args(&directives, &argv)?;
     args.placement.read_nodefile()?;
     let current = submitter.work_dir;
     let chdir = args.process.chdir.as_deref();
@@ -864,7 +875,9 @@ mod tests {
     }
 
     #[test]
+    #[serial(env_injection)]
     fn build_sbatch_job_spec_script_requeue_enables_requeue() {
+        let _env = EnvGuard::new();
         let argv = ["sbatch", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&["--requeue".to_string()], &argv).expect("args");
         let spec = build_sbatch_job_spec(args, "sbatch --wrap hostname").expect("spec");
@@ -1385,14 +1398,18 @@ echo "hello world"
     }
 
     #[test]
+    #[serial(env_injection)]
     fn test_requeue_defaults_off() {
+        let _env = EnvGuard::new();
         let args = parse_merged(&[], &["sbatch"]);
         assert!(!args.requeue);
         assert!(!args.no_requeue);
     }
 
     #[test]
+    #[serial(env_injection)]
     fn test_no_requeue_cli_and_directive_are_accepted() {
+        let _env = EnvGuard::new();
         let cli = parse_merged(&[], &["sbatch", "--no-requeue"]);
         assert!(!cli.requeue);
         assert!(cli.no_requeue);
@@ -1428,7 +1445,9 @@ echo "hello world"
     }
 
     #[test]
+    #[serial(env_injection)]
     fn test_requeue_flags_last_wins_in_directives() {
+        let _env = EnvGuard::new();
         let on_then_off = parse_merged(&["--requeue", "--no-requeue"], &["sbatch"]);
         assert!(!on_then_off.requeue);
         assert!(on_then_off.no_requeue);
@@ -1609,7 +1628,9 @@ echo "hello world"
     }
 
     #[test]
+    #[serial(env_injection)]
     fn cpus_per_gpu_without_gpus_rejected() {
+        let _env = EnvGuard::new();
         let args = parse_merged(&[], &["sbatch", "--cpus-per-gpu=8", "--wrap", "hostname"]);
         let err = build_sbatch_job_spec(args, "sbatch --wrap hostname").unwrap_err();
         assert_eq!(err.to_string(), "--cpus-per-gpu requires a GPU request");
@@ -2030,7 +2051,9 @@ echo "hello world"
     }
 
     #[test]
+    #[serial(env_injection)]
     fn wait_directive_sets_flag() {
+        let _env = EnvGuard::new();
         let args = parse_merged(&["--wait"], &["sbatch"]);
         assert!(args.wait);
     }
