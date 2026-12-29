@@ -9,6 +9,10 @@ use std::process::Stdio;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
+use crate::env_defaults::env_first;
+
+const SYSTEM_IMAGE_DIR: &str = "/var/spool/spur/images";
+
 /// Container image management.
 #[derive(Parser, Debug)]
 #[command(name = "image", about = "Manage container images")]
@@ -404,6 +408,26 @@ fn cmd_export(name: &str, output: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The image to ask a node for: the path of its file here if there is one, since a node that
+/// shares the filesystem finds that wherever it keeps its own images.
+pub(crate) fn resolve_submit_image(image: &str) -> String {
+    if image.starts_with('/') {
+        return image.to_owned();
+    }
+    let file = format!("{}.sqsh", spur_net::oci::image_file_stem(image));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let dirs = [
+        env_first(&["SPUR_IMAGE_DIR"]).map(PathBuf::from),
+        Some(PathBuf::from(SYSTEM_IMAGE_DIR)),
+        home.map(|home| home.join(".spur/images")),
+    ];
+    let mut files = dirs.into_iter().flatten().map(|dir| dir.join(&file));
+    match files.find(|file| file.exists()) {
+        Some(file) => file.to_string_lossy().into_owned(),
+        None => image.to_owned(),
+    }
+}
+
 /// Resolve the image storage directory.
 ///
 /// Priority:
@@ -419,7 +443,7 @@ fn resolve_image_dir() -> std::path::PathBuf {
     }
 
     // 2. System-wide default
-    let system_dir = std::path::Path::new("/var/spool/spur/images");
+    let system_dir = std::path::Path::new(SYSTEM_IMAGE_DIR);
     if is_dir_writable(system_dir) {
         return system_dir.to_path_buf();
     }
@@ -461,8 +485,27 @@ mod tests {
     use std::io::Write;
 
     use flate2::{write::GzEncoder, Compression};
+    use serial_test::serial;
 
     use super::*;
+    use crate::env_defaults::EnvGuard;
+
+    #[test]
+    #[serial(env_injection)]
+    fn an_imported_image_is_submitted_by_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = EnvGuard::new();
+        env.set("SPUR_IMAGE_DIR", dir.path().to_str().unwrap());
+        let stem = spur_net::oci::image_file_stem("docker://busybox:latest");
+        let file = dir.path().join(format!("{stem}.sqsh"));
+        std::fs::write(&file, b"fake squashfs").unwrap();
+
+        let submitted = resolve_submit_image("busybox");
+        assert_eq!(Path::new(&submitted), file, "any form of the reference");
+        for image in ["/images/busybox.sqsh", "registry.invalid/other:1"] {
+            assert_eq!(resolve_submit_image(image), image);
+        }
+    }
 
     fn tar_files(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut data = Vec::new();

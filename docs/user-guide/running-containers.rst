@@ -32,10 +32,11 @@ List, export, and remove imported images:
 
 Images are stored in the first of these directories that is usable:
 ``$SPUR_IMAGE_DIR``, then ``/var/spool/spur/images``, then ``~/.spur/images``.
-At submit time Spur resolves a bare image name (e.g. ``busybox``) to an absolute
-``.sqsh`` path in these directories when it finds one — which works when the
-login and compute nodes share a filesystem. Otherwise the name is passed through
-for the node agent to resolve.
+``sbatch`` and ``srun`` replace an image name (e.g. ``busybox``) with the path of
+its ``.sqsh`` file when they find it in these directories, so every node that
+shares the filesystem uses that file. A node without that path looks for the same
+file in its own image directories, including your ``~/.spur/images`` there. A name
+that is not found at submission is left for the node to resolve.
 
 Running a Container Job
 -----------------------
@@ -51,6 +52,8 @@ runs inside the container.
      - Description
    * - ``--container-image <ref|/path.sqsh>``
      - Image to run in. A registry reference, a stored name, or a ``.sqsh`` path.
+       ``SBATCH_CONTAINER`` sets it for ``sbatch``, ``SRUN_CONTAINER`` for ``srun``,
+       and ``SPUR_CONTAINER`` for both.
    * - ``--container-mounts <mount>[,<mount>...]``
      - Mount host paths or a tmpfs into the container. Repeatable, or give several
        mounts separated by commas. See `Container Mounts`_.
@@ -284,8 +287,8 @@ flags above apply to a step's ``srun`` and behave as follows:
   containerized ``sbatch`` script; Spur lets the step join the job's container,
   which is what multi-node launchers rely on. Naming the job's own image on the step
   (``srun --container-image`` with the same image, including one inherited from
-  ``SRUN_CONTAINER``) also enters it. Two references are the same image when they
-  are identical or resolve to the same squashfs file. A step cannot use a
+  ``SRUN_CONTAINER`` or ``SPUR_CONTAINER``) also enters it. Two references are the
+  same image when they are identical or resolve to the same squashfs file. A step cannot use a
   different image: ``srun --container-image`` naming one fails with an error
   rather than run in the wrong image.
   A nested ``srun`` there can authenticate only if the ``sbatch`` (or

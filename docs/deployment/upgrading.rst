@@ -40,6 +40,19 @@ a ``#SBATCH`` line:
 Unset the ones that should not apply. :ref:`submit-input-variables` lists every
 variable and the option it sets.
 
+``SPUR_CONTAINER`` needs the most care: the batch script itself now runs in that
+image, not only its ``srun`` steps, and the image may have no ``srun``. Export
+``SRUN_CONTAINER`` instead to keep it to the steps.
+
+Container images of srun
+------------------------
+
+``srun --container-image`` now looks for an imported image where you run it, as
+``sbatch`` does, and sends the path of its file. An image in a shared
+``$SPUR_IMAGE_DIR`` used to work for ``sbatch`` only. If that host and the node
+have different files for the same name, the step now gets the first one, provided
+the node can read it.
+
 SpurJob CPU and GPU requests
 ----------------------------
 

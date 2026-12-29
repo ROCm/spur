@@ -438,12 +438,8 @@ pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec
 /// when no image is requested, so the step inherits the parent job's container
 /// config (or runs on the host). srun does not surface name/readonly/entrypoint.
 fn container_spec_from_srun_args(args: &SrunArgs) -> Option<ContainerSpec> {
-    let image = args.container.container_image.clone()?;
-    if image.is_empty() {
-        return None;
-    }
     Some(ContainerSpec {
-        image,
+        image: args.container.image()?,
         mounts: args.container.container_mounts.clone(),
         workdir: args.container.container_workdir.clone().unwrap_or_default(),
         name: args.container.container_name.clone().unwrap_or_default(),
@@ -2655,6 +2651,36 @@ mod tests {
 
         let (args, _) = parse_srun(&["srun", "--container-image", "img.sqsh", "true"]);
         assert!(!container_spec_from_srun_args(&args).unwrap().auth_socket);
+    }
+
+    /// An image directory of this host with one image in it, and what a node is to be told.
+    fn imported_image(env: &EnvGuard) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let stem = spur_net::oci::image_file_stem("docker://busybox:latest");
+        let file = dir.path().join(format!("{stem}.sqsh"));
+        std::fs::write(&file, b"fake squashfs").expect("an image");
+        env.set("SPUR_IMAGE_DIR", dir.path().to_str().expect("UTF-8"));
+        (dir, file.to_str().expect("UTF-8").to_owned())
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn srun_resolves_an_imported_image_for_a_job() {
+        let env = EnvGuard::new();
+        let (_dir, file) = imported_image(&env);
+        let argv = ["srun", "--container-image=busybox", "true"];
+        let spec = spec_of(&argv, Submitter::alice()).expect("a valid job");
+        assert_eq!(spec.container_image, file);
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn srun_resolves_an_imported_image_for_a_step() {
+        let env = EnvGuard::new();
+        let (_dir, file) = imported_image(&env);
+        let (args, _) = parse_srun(&["srun", "--container-image=busybox", "true"]);
+        let step = container_spec_from_srun_args(&args).expect("an image was given");
+        assert_eq!(step.image, file);
     }
 
     /// A step asking for zero GPUs is not a GPU step, so it must not pick up

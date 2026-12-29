@@ -493,57 +493,6 @@ fn parse_datetime_arg(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     )?)
 }
 
-/// Resolve a container image name to an absolute squashfs path if possible.
-///
-/// When an image is imported via `spur image import`, it is stored in the
-/// local image directory (e.g., `/var/spool/spur/images` or `~/.spur/images`).
-/// By resolving to an absolute path at submit time, compute node agents can
-/// find the image directly — this works when the login node and compute nodes
-/// share a filesystem (NFS, Lustre, etc.).
-///
-/// If the image is already an absolute path, or if the local `.sqsh` file
-/// cannot be found, the original value is returned unchanged so the agent
-/// can attempt its own resolution.
-fn resolve_container_image(image: Option<&str>) -> String {
-    let image = match image {
-        Some(s) if !s.is_empty() => s,
-        _ => return String::new(),
-    };
-
-    // If already an absolute path, keep as-is
-    if image.starts_with('/') {
-        return image.to_string();
-    }
-
-    // Try to find the .sqsh file in the image directory
-    let sanitized = spur_net::oci::image_file_stem(image);
-
-    // Check $SPUR_IMAGE_DIR first, then system default, then user fallback
-    let candidates = {
-        let mut dirs = Vec::new();
-        if let Ok(dir) = std::env::var("SPUR_IMAGE_DIR") {
-            if !dir.is_empty() {
-                dirs.push(std::path::PathBuf::from(dir));
-            }
-        }
-        dirs.push(std::path::PathBuf::from("/var/spool/spur/images"));
-        if let Some(home) = std::env::var_os("HOME") {
-            dirs.push(std::path::PathBuf::from(home).join(".spur/images"));
-        }
-        dirs
-    };
-
-    for dir in candidates {
-        let path = dir.join(format!("{}.sqsh", sanitized));
-        if path.exists() {
-            return path.to_string_lossy().into_owned();
-        }
-    }
-
-    // Not found locally — return original name so agent can try its own lookup
-    image.to_string()
-}
-
 pub async fn main() -> Result<()> {
     main_with_args(std::env::args().collect()).await
 }
@@ -642,7 +591,6 @@ fn build_sbatch_job_spec_from(
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
     spec.gres.extend(license_gres(&args.licenses));
-    spec.container_image = Some(resolve_container_image(spec.container_image.as_deref()));
     spec.stdout_path = args.process.output;
     spec.stderr_path = args.process.error;
     spec.open_mode = args.open_mode;
@@ -2049,34 +1997,6 @@ echo "hello world"
         assert_eq!(
             wrap_command_body("#SBATCH --nodes=9"),
             "#!/bin/sh\n# This script was created by sbatch --wrap.\n\n#SBATCH --nodes=9\n"
-        );
-    }
-
-    #[test]
-    fn test_resolve_container_image_cross_form() {
-        use std::sync::Mutex;
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let dir = tempfile::tempdir().unwrap();
-        let stem = spur_net::oci::image_file_stem("docker://busybox:latest");
-        let image_path = dir.path().join(format!("{}.sqsh", stem));
-        std::fs::write(&image_path, b"fake").unwrap();
-
-        let prev = std::env::var_os("SPUR_IMAGE_DIR");
-        std::env::set_var("SPUR_IMAGE_DIR", dir.path());
-
-        let resolved = resolve_container_image(Some("busybox"));
-
-        match prev {
-            Some(v) => std::env::set_var("SPUR_IMAGE_DIR", v),
-            None => std::env::remove_var("SPUR_IMAGE_DIR"),
-        }
-
-        assert_eq!(
-            resolved,
-            image_path.to_string_lossy(),
-            "bare 'busybox' must resolve to the image imported as 'docker://busybox:latest'"
         );
     }
 
