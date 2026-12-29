@@ -1,10 +1,8 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::env_defaults::{
-    apply_csv, apply_flag, apply_num, apply_num_opt_nonzero, apply_parsed_opt, apply_str,
-    apply_string,
-};
+use crate::env_defaults::{apply_flag, apply_str};
+use crate::input_env::{self, SRUN};
 use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
 use crate::opt_source::{Source, Sources};
 use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT};
@@ -320,14 +318,6 @@ fn resolve_srun_mpi(args: &SrunArgs, step_mode: bool) -> Result<String> {
         .expect("list handled above"))
 }
 
-// srun inherits these from the allocation's exported SLURM_* vars, unlike
-// sbatch/salloc which have no input env for -c.
-const CPUS_PER_TASK_ENV: &[&str] = &["SPUR_CPUS_PER_TASK", "SLURM_CPUS_PER_TASK"];
-const CPUS_PER_GPU_ENV: &[&str] = &["SPUR_CPUS_PER_GPU", "SLURM_CPUS_PER_GPU"];
-const MEM_ENV: &[&str] = &["SPUR_MEM_PER_NODE", "SLURM_MEM_PER_NODE"];
-const MEM_PER_CPU_ENV: &[&str] = &["SPUR_MEM_PER_CPU", "SLURM_MEM_PER_CPU"];
-const MEM_PER_GPU_ENV: &[&str] = &["SPUR_MEM_PER_GPU", "SLURM_MEM_PER_GPU"];
-
 // Both members here have a real input env var, so (unlike sbatch/salloc) an
 // env-vs-env conflict is reachable; name the `SLURM_*` vars the allocation
 // actually exported.
@@ -336,218 +326,35 @@ const CPU_ENV_CONFLICT: &str = "SLURM_CPUS_PER_TASK and SLURM_CPUS_PER_GPU are m
 const MEM_ENV_CONFLICT: &str =
     "SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU, and SLURM_MEM_PER_NODE are mutually exclusive";
 
-/// Apply environment-variable defaults to any flag not set on the command
-/// line. srun mirrors real Slurm: most flags read `SLURM_*` (inherited from an
-/// allocation's output vars), a few read genuine `SRUN_*`, and each also
-/// accepts its `SPUR_*` native twin. CLI always overrides env.
+/// Sets from the environment what was not typed.
 fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
     args.placement.switches = crate::switches::resolve(
         args.placement.switches.as_deref(),
-        &["SPUR_REQ_SWITCH", "SLURM_REQ_SWITCH"],
-        &["SPUR_WAIT4SWITCH", "SLURM_WAIT4SWITCH"],
+        SRUN.req_switch,
+        SRUN.wait4switch,
         None,
     );
-    apply_str(
+    input_env::apply(
+        &SRUN,
         sources,
-        "job_name",
-        &["SPUR_JOB_NAME", "SLURM_JOB_NAME"],
-        &mut args.job.job_name,
-    );
-    apply_str(
-        sources,
-        "partition",
-        &[
-            "SPUR_PARTITION",
-            "SPUR_JOB_PARTITION",
-            "SLURM_PARTITION",
-            "SLURM_JOB_PARTITION",
-        ],
-        &mut args.job.partition,
-    );
-    apply_str(
-        sources,
-        "account",
-        &[
-            "SPUR_ACCOUNT",
-            "SPUR_JOB_ACCOUNT",
-            "SLURM_ACCOUNT",
-            "SLURM_JOB_ACCOUNT",
-        ],
-        &mut args.job.account,
-    );
-    apply_str(
-        sources,
-        "qos",
-        &["SPUR_QOS", "SPUR_JOB_QOS", "SLURM_QOS", "SLURM_JOB_QOS"],
-        &mut args.job.qos,
-    );
-    apply_num(
-        sources,
-        "nodes",
-        &[
-            "SPUR_NNODES",
-            "SPUR_JOB_NUM_NODES",
-            "SLURM_NNODES",
-            "SLURM_JOB_NUM_NODES",
-        ],
-        &mut args.resources.nodes,
+        &mut args.job,
+        &mut args.placement,
+        &mut args.resources,
     )?;
-    apply_parsed_opt(
-        sources,
-        "ntasks",
-        &["SPUR_NTASKS", "SPUR_NPROCS", "SLURM_NTASKS", "SLURM_NPROCS"],
-        &mut args.resources.ntasks,
-    )?;
-    apply_parsed_opt(
-        sources,
-        "cpus_per_task",
-        CPUS_PER_TASK_ENV,
-        &mut args.resources.cpus_per_task,
-    )?;
-    apply_str(sources, "mem", MEM_ENV, &mut args.resources.mem);
+    input_env::apply_process(&SRUN, sources, &mut args.process, &mut args.container);
     apply_str(
         sources,
         "mem_per_cpu",
-        MEM_PER_CPU_ENV,
+        SRUN.mem_per_cpu,
         &mut args.mem_per_cpu,
     );
-    apply_num_opt_nonzero(
-        sources,
-        "cpus_per_gpu",
-        CPUS_PER_GPU_ENV,
-        "--cpus-per-gpu",
-        &mut args.resources.cpus_per_gpu,
-    )?;
-    apply_str(
-        sources,
-        "mem_per_gpu",
-        MEM_PER_GPU_ENV,
-        &mut args.resources.mem_per_gpu,
-    );
-    apply_str(
-        sources,
-        "time",
-        &["SPUR_TIMELIMIT", "SLURM_TIMELIMIT"],
-        &mut args.job.time,
-    );
-    apply_csv(
-        sources,
-        "gres",
-        &["SPUR_GRES", "SLURM_GRES"],
-        &mut args.resources.gres,
-    );
-    apply_str(
-        sources,
-        "gpus",
-        &["SPUR_GPUS", "SLURM_GPUS"],
-        &mut args.resources.gpus,
-    );
-    apply_str(
-        sources,
-        "gpus_per_node",
-        &["SPUR_GPUS_PER_NODE", "SLURM_GPUS_PER_NODE"],
-        &mut args.resources.gpus_per_node,
-    );
-    apply_str(
-        sources,
-        "gpus_per_task",
-        &["SPUR_GPUS_PER_TASK", "SLURM_GPUS_PER_TASK"],
-        &mut args.resources.gpus_per_task,
-    );
-    apply_str(
-        sources,
-        "chdir",
-        &[
-            "SPUR_REMOTE_CWD",
-            "SPUR_WORKING_DIR",
-            "SLURM_REMOTE_CWD",
-            "SLURM_WORKING_DIR",
-        ],
-        &mut args.process.chdir,
-    );
-    apply_str(
-        sources,
-        "cpu_bind",
-        &["SPUR_CPU_BIND", "SLURM_CPU_BIND"],
-        &mut args.cpu_bind,
-    );
-    apply_str(
-        sources,
-        "gpu_bind",
-        &["SPUR_GPU_BIND", "SLURM_GPU_BIND"],
-        &mut args.gpu_bind,
-    );
-    apply_str(
-        sources,
-        "constraint",
-        &["SPUR_CONSTRAINT", "SLURM_CONSTRAINT"],
-        &mut args.placement.constraint,
-    );
-    apply_str(
-        sources,
-        "reservation",
-        &["SPUR_RESERVATION", "SLURM_RESERVATION"],
-        &mut args.job.reservation,
-    );
-    apply_str(
-        sources,
-        "mpi",
-        &["SPUR_MPI_TYPE", "SLURM_MPI_TYPE"],
-        &mut args.mpi,
-    );
-    apply_flag(
-        sources,
-        "label",
-        &["SPUR_LABELIO", "SLURM_LABELIO"],
-        &mut args.label,
-    );
-    apply_str(
-        sources,
-        "output",
-        &["SPUR_OUTPUT", "SRUN_OUTPUT"],
-        &mut args.process.output,
-    );
-    apply_str(
-        sources,
-        "error",
-        &["SPUR_ERROR", "SRUN_ERROR"],
-        &mut args.process.error,
-    );
-    apply_str(
-        sources,
-        "input",
-        &["SPUR_INPUT", "SRUN_INPUT"],
-        &mut args.input,
-    );
-    apply_str(
-        sources,
-        "container_image",
-        &["SPUR_CONTAINER", "SRUN_CONTAINER"],
-        &mut args.container.container_image,
-    );
-    apply_str(
-        sources,
-        "prolog",
-        &["SPUR_PROLOG", "SLURM_PROLOG"],
-        &mut args.prolog,
-    );
-    apply_str(
-        sources,
-        "epilog",
-        &["SPUR_EPILOG", "SLURM_EPILOG"],
-        &mut args.epilog,
-    );
-    // Slurm's sbatch sets SLURM_EXPORT_ENV so nested steps inherit its mode.
-    // An explicit `srun --export=ALL` still wins, undoing an inherited NONE.
-    // SRUN_EXPORT_ENV is Slurm's srun-only override, taking precedence over the
-    // inherited SLURM_EXPORT_ENV.
-    apply_string(
-        sources,
-        "export",
-        &["SPUR_EXPORT_ENV", "SRUN_EXPORT_ENV", "SLURM_EXPORT_ENV"],
-        &mut args.process.export,
-    );
-
+    apply_str(sources, "cpu_bind", SRUN.cpu_bind, &mut args.cpu_bind);
+    apply_str(sources, "gpu_bind", SRUN.gpu_bind, &mut args.gpu_bind);
+    apply_str(sources, "mpi", SRUN.mpi, &mut args.mpi);
+    apply_flag(sources, "label", SRUN.label, &mut args.label);
+    apply_str(sources, "input", SRUN.input, &mut args.input);
+    apply_str(sources, "prolog", SRUN.prolog, &mut args.prolog);
+    apply_str(sources, "epilog", SRUN.epilog, &mut args.epilog);
     Ok(())
 }
 

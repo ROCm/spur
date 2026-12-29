@@ -1,9 +1,8 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::env_defaults::{
-    apply_csv, apply_num_opt_nonzero, apply_parsed_opt, apply_str, apply_string, env_first,
-};
+use crate::env_defaults::{apply_parsed_opt, apply_str};
+use crate::input_env::{self, SBATCH};
 use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
 use crate::k8s_job_opts::K8sFlagError;
 use crate::opt_source::{self, Source, Sources};
@@ -250,12 +249,13 @@ pub fn resolve_sbatch_args(
 
     resolved.placement.switches = crate::switches::resolve(
         resolved.placement.switches.as_deref(),
-        &["SPUR_REQ_SWITCH", "SBATCH_REQ_SWITCH"],
-        &["SPUR_WAIT4SWITCH", "SBATCH_WAIT4SWITCH"],
+        SBATCH.req_switch,
+        SBATCH.wait4switch,
         script.placement.switches.as_deref(),
     );
     merge_directives(&mut resolved, &mut sources, script, &in_script);
-    resolve_sbatch_env(&mut sources, &mut resolved)?;
+    resolve_sbatch_env(&mut sources, &mut resolved)
+        .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
     resolve_option_conflicts(&sources, &mut resolved)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     let layout = crate::k8s_job_opts::Layout::new(
@@ -281,135 +281,31 @@ fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
     clap::Error::raw(kind, format!("{e}\n"))
 }
 
-const CPUS_PER_GPU_ENV: &[&str] = &["SBATCH_CPUS_PER_GPU"];
-const MEM_PER_GPU_ENV: &[&str] = &["SBATCH_MEM_PER_GPU"];
-const MEM_ENV: &[&str] = &["SPUR_MEM_PER_NODE", "SBATCH_MEM"];
-const MEM_PER_CPU_ENV: &[&str] = &["SPUR_MEM_PER_CPU", "SBATCH_MEM_PER_CPU"];
-
 const MEM_ENV_CONFLICT: &str =
     "SBATCH_MEM, SBATCH_MEM_PER_CPU, and SBATCH_MEM_PER_GPU are mutually exclusive";
 
-/// Apply `SBATCH_*`/`SPUR_*` env-var defaults, after the directive merge, to any
-/// flag not set on the command line (see crate AGENTS.md for the output-twin exclusions).
-fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> clap::error::Result<()> {
-    apply_str(
+/// Sets from the environment what was not typed. Runs after `merge_directives`, so that a variable
+/// beats the script.
+fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> Result<()> {
+    input_env::apply(
+        &SBATCH,
         sources,
-        "job_name",
-        &["SBATCH_JOB_NAME"],
-        &mut args.job.job_name,
-    );
-    apply_str(
-        sources,
-        "partition",
-        &["SPUR_PARTITION", "SBATCH_PARTITION"],
-        &mut args.job.partition,
-    );
-    apply_str(
-        sources,
-        "account",
-        &["SPUR_ACCOUNT", "SBATCH_ACCOUNT"],
-        &mut args.job.account,
-    );
-    apply_str(sources, "mem", MEM_ENV, &mut args.resources.mem);
-    apply_str(
-        sources,
-        "mem_per_cpu",
-        MEM_PER_CPU_ENV,
-        &mut args.mem_per_cpu,
-    );
-    apply_num_opt_nonzero(
-        sources,
-        "cpus_per_gpu",
-        CPUS_PER_GPU_ENV,
-        "--cpus-per-gpu",
-        &mut args.resources.cpus_per_gpu,
-    )
-    .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
-    apply_str(
-        sources,
-        "mem_per_gpu",
-        MEM_PER_GPU_ENV,
-        &mut args.resources.mem_per_gpu,
-    );
-    apply_csv(
-        sources,
-        "gres",
-        &["SPUR_GRES", "SBATCH_GRES"],
-        &mut args.resources.gres,
-    );
-    apply_str(
-        sources,
-        "time",
-        &["SPUR_TIMELIMIT", "SBATCH_TIMELIMIT"],
-        &mut args.job.time,
-    );
-    apply_str(
-        sources,
-        "output",
-        &["SPUR_OUTPUT", "SBATCH_OUTPUT"],
-        &mut args.process.output,
-    );
-    apply_str(
-        sources,
-        "error",
-        &["SPUR_ERROR", "SBATCH_ERROR"],
-        &mut args.process.error,
-    );
-    apply_str(
-        sources,
-        "qos",
-        &["SPUR_QOS", "SBATCH_QOS"],
-        &mut args.job.qos,
-    );
-    apply_str(
-        sources,
-        "exclude",
-        &["SPUR_EXCLUDE", "SBATCH_EXCLUDE"],
-        &mut args.placement.exclude,
-    );
-    apply_str(
-        sources,
-        "constraint",
-        &["SPUR_CONSTRAINT", "SBATCH_CONSTRAINT"],
-        &mut args.placement.constraint,
-    );
-    apply_str(
-        sources,
-        "reservation",
-        &["SPUR_RESERVATION", "SBATCH_RESERVATION"],
-        &mut args.job.reservation,
-    );
-    apply_str(
-        sources,
-        "distribution",
-        &["SPUR_DISTRIBUTION", "SBATCH_DISTRIBUTION"],
-        &mut args.distribution,
-    );
-    apply_string(
-        sources,
-        "export",
-        &["SPUR_EXPORT", "SBATCH_EXPORT"],
-        &mut args.process.export,
-    );
+        &mut args.job,
+        &mut args.placement,
+        &mut args.resources,
+    )?;
+    input_env::apply_process(&SBATCH, sources, &mut args.process, &mut args.container);
+    let mem_per_cpu = &mut args.mem_per_cpu;
+    apply_str(sources, "mem_per_cpu", SBATCH.mem_per_cpu, mem_per_cpu);
+    let distribution = &mut args.distribution;
+    apply_str(sources, "distribution", SBATCH.distribution, distribution);
+    let placement = &mut args.script_placement;
     apply_parsed_opt(
         sources,
         "script_placement",
-        &["SPUR_SCRIPT_PLACEMENT", "SBATCH_SCRIPT_PLACEMENT"],
-        &mut args.script_placement,
+        SBATCH.script_placement,
+        placement,
     )
-    .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
-
-    // --nodelist and --nodefile are two spellings of one choice, so the env
-    // nodelist has to displace a directive nodefile to actually take effect,
-    // and must stay out of the way when either spelling came from the CLI.
-    if let Some(nodelist) = env_first(&["SBATCH_NODELIST"]) {
-        if sources.offer_either(&["nodelist", "nodefile"], Source::Env) {
-            args.placement.nodelist = Some(nodelist);
-            args.placement.nodefile = None;
-        }
-    }
-
-    Ok(())
 }
 
 /// Resolve the CPU and memory per-GPU conflict groups with Slurm's

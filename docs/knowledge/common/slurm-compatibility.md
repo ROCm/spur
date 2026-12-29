@@ -46,14 +46,16 @@ not here.
 
 - Precedence. `sbatch`: CLI > env (`SPUR_*` then `SBATCH_*`) > `#SBATCH`
   directives > defaults. `srun`: CLI > env (`SPUR_*` then `SLURM_*`) >
-  defaults. In `sbatch`, env is layered after the directive merge
-  (`resolve_sbatch_env` after `merge_resolved`), which is what puts it above
-  directives. Crate-specific exclusions are in `crates/spur-cli/AGENTS.md`.
+  defaults. `opt_source::Source` holds that order. The variables each command reads are
+  in `spur-cli/src/input_env.rs`; what they must not read is in `crates/spur-cli/AGENTS.md`.
 - Job environment twins: `SpurEnv::set_with_slurm_twin` adds a `SLURM_*` copy,
   but variables set with plain `SpurEnv::set` have none (e.g.
   `SPUR_TASK_OFFSET`, `SPUR_JOB_GPUS`, `SPUR_NODE_RANK`, `SPUR_PEER_NODES`,
   `SPUR_TARGET_NODE`, `SPUR_BURST_BUFFER`). Not every `SPUR_*` variable has a
   `SLURM_*` twin.
+- Every variable Spur writes into a job or hook is listed in `WRITTEN_BY_SPUR`
+  (`spur_env.rs`): `SpurEnv` asserts it in debug builds, and `sbatch` and `salloc` may not
+  read any of them.
 - Credential variables are stripped from the job environment
   (`SpurEnv::into_map`).
 

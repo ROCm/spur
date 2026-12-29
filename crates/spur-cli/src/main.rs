@@ -14,6 +14,7 @@ mod flag_inventory;
 mod format_engine;
 mod gres_fmt;
 mod image;
+mod input_env;
 mod interactive;
 mod job_id_arg;
 mod job_opts;

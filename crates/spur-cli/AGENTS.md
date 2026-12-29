@@ -64,14 +64,14 @@ Kind-dependent decisions follow the launch-kind rule in
 General CLI > env > defaults ordering is in
 `docs/knowledge/common/slurm-compatibility.md`. Crate-specific rules:
 
-- Output-twin exclusions: sbatch never reads `SPUR_JOB_NAME` or
-  `SPUR_NODELIST`, and sbatch/salloc read only `SBATCH_*`/`SALLOC_*` for
-  `--cpus-per-gpu`/`--mem-per-gpu`, never the `SPUR_*_PER_GPU` twins. These are
-  injected into running jobs; reading them would make a nested submit inherit
-  the parent's placement or sizing.
-- srun reads `SLURM_*` because those are inherited from the allocation. `--export`:
-  `SPUR_EXPORT_ENV` > `SRUN_EXPORT_ENV` > `SLURM_EXPORT_ENV`.
-- **salloc**: same pattern as srun, with `SALLOC_*` variants.
+- `input_env.rs` has one table per command: the variables it reads for each option, strongest
+  first. A row for a new option has to be filled in for all three.
+- sbatch and salloc never read a variable that Spur writes into jobs
+  (`spur_env::is_written_by_spur`), such as `SPUR_JOB_NAME`, `SPUR_NODELIST` or
+  `SPUR_CPUS_PER_GPU`: a job submitted from inside another would inherit that job's
+  placement or size. `sbatch_and_salloc_never_read_what_a_job_carries` checks it.
+- srun does read them, and their `SLURM_*` twins, because a step takes the shape of its
+  allocation. `--export`: `SPUR_EXPORT_ENV` > `SRUN_EXPORT_ENV` > `SLURM_EXPORT_ENV`.
 
 ## Pitfalls
 
