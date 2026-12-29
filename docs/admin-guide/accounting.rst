@@ -1376,8 +1376,9 @@ that prunes unnecessary victims. Neither path guarantees a globally cheapest set
   up the search of the next one. It scales with the number of nodes and running
   jobs. In QOS preemption, a job whose QOS and partition let it evict nobody is
   skipped.
-- ``preempt_search_per_pass_ms`` bounds the time a pass spends on all jobs. It is checked
-  between jobs. When it runs out, the next passes alternate between the front of the
+- ``preempt_search_per_pass_ms`` is the time after which a pass starts no further
+  search. A search in progress finishes, and at least two jobs are searched for. When
+  it runs out, the next passes alternate between the front of the
   queue and the jobs not reached. Until all of them have had a turn, a lower-priority
   job can preempt before a higher-priority one, except the first in the queue.
 - ``preempt_max_victims_per_job`` bounds the number of jobs evicted at once. A job

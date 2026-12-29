@@ -36,10 +36,10 @@ impl SearchLimits {
     }
 }
 
-/// The defaults in a mid-sized cluster, for tests; a pass sizes its own.
+/// The defaults in a small cluster, for tests; a pass sizes its own.
 impl Default for SearchLimits {
     fn default() -> Self {
-        Self::new(&SchedulerConfig::default(), 250, 0)
+        Self::new(&SchedulerConfig::default(), 16, 0)
     }
 }
 
@@ -274,6 +274,10 @@ pub struct PlacementScope {
 
 impl PlacementScope {
     pub fn new(job: &Job, nodes: &[Node], budget: &mut SearchBudget) -> Option<Self> {
+        // No such job can be placed, and sizing it allocates per requested node.
+        if job.spec.num_nodes as usize > nodes.len() {
+            return None;
+        }
         budget.spend(job_work(job)?)?;
         let mut size = InputSize::default();
         size.job(job)?;
@@ -475,7 +479,8 @@ impl PlacementRequest {
         budget: &mut SearchBudget,
         mut size: InputSize,
     ) -> Option<Self> {
-        if job.het_job_id.is_some() || job.het_group.is_some() {
+        let oversized = job.spec.num_nodes as usize > state.nodes.len();
+        if oversized || job.het_job_id.is_some() || job.het_group.is_some() {
             return None;
         }
         let before_request = size.entries.checked_add(size.text)?;

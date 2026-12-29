@@ -890,6 +890,19 @@ fn irrelevant_eligible_ids_do_not_block_a_sufficient_victim() {
 }
 
 #[test]
+fn a_request_for_more_nodes_than_exist_is_refused_before_it_is_sized() {
+    let f = Fixture::new(4);
+    let mut job = request(1, 0);
+    job.spec.num_nodes = 2;
+    job.spec.gpus_per_node = Some(GpuRequest::new(1, None));
+    let mut budget = SearchBudget::default();
+    assert!(PlacementRequest::new(&job, &f.state(), &mut budget).is_none());
+    assert_eq!(budget.work_left, SearchLimits::default().job_work);
+    job.spec.num_nodes = 1;
+    assert!(PlacementRequest::new(&job, &f.state(), &mut budget).is_some());
+}
+
+#[test]
 fn oversized_node_request_defers() {
     let mut f = Fixture::new(4);
     f.hold(1, 4, 0, &[], true);

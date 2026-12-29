@@ -24,11 +24,13 @@ impl SearchTurns {
         queue: &[&'j Job],
         limit: Duration,
     ) -> PassTurns<'t, 'j> {
-        let position: HashMap<_, _> = queue.iter().zip(0..).map(|(j, i)| (j.job_id, i)).collect();
-        let missed = std::mem::take(&mut self.missed)
-            .iter()
-            .filter_map(|id| position.get(id).copied())
-            .collect();
+        let earlier = std::mem::take(&mut self.missed);
+        let mut missed = Vec::new();
+        if !earlier.is_empty() {
+            let position: HashMap<_, _> =
+                queue.iter().zip(0..).map(|(j, i)| (j.job_id, i)).collect();
+            missed.extend(earlier.iter().filter_map(|id| position.get(id).copied()));
+        }
         PassTurns {
             turns: self,
             queue: queue.to_vec(),

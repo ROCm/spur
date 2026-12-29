@@ -729,7 +729,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        can last up to ``kill_wait_secs``, so keep it low if that matters with
        requeue-mode preemption. A requeued job itself is held out of the queue
        for the larger of ``2 x interval_secs + 3`` and ``kill_wait_secs``
-       seconds (5 with the defaults); that term follows ``kill_wait_secs`` live.
+       seconds (5 with the defaults); both terms follow ``reconfigure``.
        Mirrors Slurm's ``KillWait`` for these stops. A node keeps each
        ``srun`` step's wait even when the job's own process exits first, with
        the limits in the :ref:`kill wait note <kill-wait-steps-caveat>`.
@@ -838,8 +838,9 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        passes. A search that has started is always finished, and a pass searches for
        at least two jobs if that many are waiting, so a pass can take longer. A pass
        stops searching once one job has evicted others. Jobs placed in the same pass
-       start after the search. QOS preemption and idle-fill reclaim each have their
-       own limit. Must be at least ``1``.
+       start after the search, or in the next pass when reclaim evicted. QOS
+       preemption and idle-fill reclaim each have their own limit. Must be at least
+       ``1``.
    * - ``preempt_max_victims_per_job``
      - integer
      - ``1024``

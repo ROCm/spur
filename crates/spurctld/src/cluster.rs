@@ -31011,10 +31011,24 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_job_cancelled_or_held_during_the_search_evicts_nobody() {
-        for held in [false, true] {
+    async fn a_job_cancelled_or_held_before_its_search_ends_evicts_nobody() {
+        for (reclaim, held) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = TempDir::new().unwrap();
-            let cm = full_cluster(&dir, preempting_config()).await;
+            let mut config = preempting_config();
+            if reclaim {
+                config = test_config();
+                config.scheduler.idle_fill_enabled = true;
+                config.scheduler.idle_fill_exempt_secs = 0;
+            }
+            let cm = full_cluster(&dir, config).await;
+            if reclaim {
+                cm.qos_cache().insert(Qos {
+                    name: "low".into(),
+                    priority: 100,
+                    idle_fill_preemptable: true,
+                    ..Default::default()
+                });
+            }
             let narrow = pend_exclusive(&cm, "high", 1, 10_000);
             let mut pass = crate::scheduler_loop::test_pass(&cm);
             if held {
@@ -31024,10 +31038,8 @@ state = "UP"
             }
             pass.after_placement(&cm).await;
             let jobs = cm.get_jobs(&Default::default());
-            assert!(
-                jobs.iter().all(|job| job.preempted_by.is_none()),
-                "held={held}"
-            );
+            let evicted = |job: &Job| job.preempted_by.is_some() || job.preempt_requeue_count > 0;
+            assert!(!jobs.iter().any(evicted), "reclaim={reclaim} held={held}");
         }
     }
 

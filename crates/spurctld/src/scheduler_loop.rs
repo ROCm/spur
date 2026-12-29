@@ -431,28 +431,30 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             assignments: &assignments,
             borrowers: &borrow_ids,
         };
-        match placement
+        let decision = placement
             .resolve_unstarted(&cluster, &view, &scheduler, &mut limits, &mut memory)
-            .await
-        {
-            DispatchDecision::Reclaimed => continue,
-            DispatchDecision::Dispatch { forward } if !forward.is_empty() => {
-                let cluster = cluster.clone();
-                tokio::spawn(async move { forward_to_federation(&cluster, &forward).await });
-            }
-            DispatchDecision::Dispatch { .. } => {}
-        }
+            .await;
+        let DispatchDecision::Dispatch { forward } = decision else {
+            continue;
+        };
 
-        // A long search leaves time for another leader to take over before anything starts.
-        if !assignments.is_empty()
-            && cycle_start.elapsed() >= pass_interval(&cluster)
+        // A pass this long leaves time for another leader to be elected before anything starts.
+        let acts = !assignments.is_empty() || !forward.is_empty();
+        if acts
+            && cycle_start.elapsed() >= crate::raft::ELECTION_TIMEOUT_MIN
             && !raft.ensure_leader().await
         {
             info!(
                 skipped = assignments.len(),
                 "leadership not confirmed after the pass; leaving its assignments"
             );
+            let cycle_time_us = cycle_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            cluster.record_sched_cycle(cycle_time_us, schedule_time_us, 0, hit_depth_limit);
             continue;
+        }
+        if !forward.is_empty() {
+            let cluster = cluster.clone();
+            tokio::spawn(async move { forward_to_federation(&cluster, &forward).await });
         }
 
         let mut jobs_started_cycle = 0u64;
@@ -1982,12 +1984,7 @@ impl<'a> PreemptionSearch<'a> {
         let mut occupants: HashMap<String, HashMap<&str, &spur_core::job::Job>> = HashMap::new();
         for &job in &running {
             let qos = &running_qos[&job.job_id].name;
-            if !occupants.contains_key(qos) {
-                occupants.insert(qos.clone(), HashMap::new());
-            }
-            let Some(by_partition) = occupants.get_mut(qos) else {
-                continue;
-            };
+            let by_partition = occupants.entry(qos.clone()).or_default();
             for node in job.held_node_names().filter_map(|name| nodes.get(name)) {
                 let unnamed = node.partitions.is_empty().then_some("");
                 for partition in node.partitions.iter().map(String::as_str).chain(unnamed) {
@@ -2025,12 +2022,15 @@ impl<'a> PreemptionSearch<'a> {
         pending: &spur_core::job::Job,
         pending_qos: &spur_core::accounting::Qos,
     ) -> bool {
-        let wants = |partition: &str| {
-            let mut wanted =
-                spur_core::partition::requested_partition_names(pending.spec.partition.as_deref())
-                    .peekable();
-            wanted.peek().is_none() || wanted.any(|name| name == partition)
-        };
+        if pending_qos.preempt.is_empty()
+            || pending.spec.num_nodes as usize > self.state.nodes.len()
+            || self.partition_for(pending).is_none()
+        {
+            return false;
+        }
+        let wanted: Vec<_> =
+            spur_core::partition::requested_partition_names(pending.spec.partition.as_deref())
+                .collect();
         // Only the QOS it may preempt: this runs for every pending job, off the clock.
         pending_qos
             .preempt
@@ -2039,7 +2039,8 @@ impl<'a> PreemptionSearch<'a> {
             .flatten()
             .any(|(partition, victim)| {
                 let victim_qos = &self.running_qos[&victim.job_id];
-                qos_preempt_allowed(pending, pending_qos, victim, victim_qos) && wants(partition)
+                (wanted.is_empty() || wanted.contains(partition))
+                    && qos_preempt_allowed(pending, pending_qos, victim, victim_qos)
             })
     }
 
@@ -2816,7 +2817,9 @@ pub(crate) async fn reclaim_for_unplaced(
     };
     let lowest = victim_priority.values().min();
     let wants_turn = |job: &spur_core::job::Job| {
-        ceiling_for(job).is_none_or(|ceiling| lowest.is_some_and(|p| *p < ceiling)) && fits(job)
+        job.spec.num_nodes as usize <= snapshot.nodes.len()
+            && ceiling_for(job).is_none_or(|ceiling| lowest.is_some_and(|p| *p < ceiling))
+            && fits(job)
     };
 
     let mut turns = turns.start(unplaced, search_time(sched));
@@ -13011,6 +13014,29 @@ pub(crate) mod tests {
             });
 
             assert!(process_assignment(cm.clone(), planned, false).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_placed_job_cancelled_or_held_since_gets_no_prolog_slurmctld() {
+            let dir = TempDir::new().unwrap();
+            let marker = dir.path().join("prolog-ran");
+            let script = make_script(&format!("touch {}", marker.display()));
+            let cm =
+                test_cluster_with_config(&dir, test_config_with_prolog_slurmctld(&script)).await;
+            let (addr, _cancel_calls) = spawn_mock_agent().await;
+            register_node_at(&cm, "n1", addr);
+
+            for held in [false, true] {
+                let job_id = submit_and_wait(&cm, batch_spec("placed-then-changed", 1));
+                if held {
+                    cm.hold_job(job_id).unwrap();
+                } else {
+                    cm.cancel_job(job_id, "testuser").unwrap();
+                }
+                let started =
+                    process_assignment(cm.clone(), assignment(job_id, &["n1"]), false).await;
+                assert!(!started && !marker.exists(), "held={held}");
+            }
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

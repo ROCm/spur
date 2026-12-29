@@ -41,7 +41,10 @@ them. What changes for operators:
   take partial effect on the leader (``auth.mode``,
   ``controller.heartbeat_timeout_secs``); they now change only on restart.
 - ``scheduler.interval_secs`` and ``scheduler.max_jobs_per_cycle`` are now Live
-  fields: ``reconfigure`` applies them without a restart.
+  fields: ``reconfigure`` applies them without a restart, on every controller. An
+  edit to either that was waiting for a restart takes effect at the next
+  ``reconfigure``, and a restart alone no longer applies it. The requeue hold and
+  the launch backoff follow ``interval_secs`` at once.
 - The ``[auth]`` role lists (``cluster_admins``, ``admin_groups``,
   ``operator_groups``, ``allow_uid_zero_administrator``) are Live fields: a
   ``reconfigure`` grants or revokes them on every controller.
@@ -62,8 +65,8 @@ was preempted, are now supported.
 The limits are now settings in ``[scheduler]``: ``preempt_search_per_job_effort``,
 ``preempt_search_per_pass_ms`` and ``preempt_max_victims_per_job``. The defaults suit most
 clusters. A pass may now spend longer on the search: by default up to about 2 seconds
-each for reclaim and for QOS preemption, plus the search in progress. Lower
-``preempt_search_per_pass_ms`` if scheduling passes become too long.
+each for reclaim and for QOS preemption, plus the search in progress, and at least two
+searches each. Lower ``preempt_search_per_pass_ms`` if scheduling passes become too long.
 
 Update log alerts that match the old warnings:
 
@@ -71,7 +74,8 @@ Update log alerts that match the old warnings:
   ``preemption search deferred``.
 - ``reclaim selection deferred`` is now ``reclaim search deferred``.
 - ``preemption pass stopped`` and ``reclaim pass stopped`` are new.
-- ``preemption snapshot deferred`` and ``reclaim snapshot deferred`` now end with
+- ``preemption snapshot deferred`` and ``reclaim snapshot deferred`` no longer say
+  ``input limit, work limit, or``. The text after the colon is now
   ``inconsistent allocation records``.
 
 See :ref:`search limits <preempt-search-limits>`.
