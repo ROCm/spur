@@ -100,11 +100,12 @@ A job takes only one GPU request: ``--gpus``, ``--gpus-per-node``,
 Options from the Environment
 ----------------------------
 
-Export a variable to set an option for everything you submit from a shell:
+Export a variable to set an option for everything you submit from a shell. Jobs
+inherit your environment, so it also counts for ``sbatch`` in a job script.
 
 .. code-block:: bash
 
-   export SBATCH_PARTITION=gpu SALLOC_PARTITION=gpu SBATCH_REQUEUE=1
+   export SBATCH_ACCOUNT=research SALLOC_ACCOUNT=research SLURM_ACCOUNT=research
 
 ======================  =======================================  ========================  ============================================
 Option                  ``sbatch``                               ``salloc``                ``srun``
@@ -168,7 +169,11 @@ name:
 - ``SBATCH_MEM``: use ``SPUR_MEM_PER_NODE``.
 
 An option without a value is set by ``1``, ``yes`` or an empty variable. ``0``
-turns it off, even if the script asks for it. Anything else is ignored.
+turns it off, even if the script asks for it. Anything else is ignored, such as
+Slurm's ``SBATCH_EXCLUSIVE=user``.
+
+``SBATCH_CONTAINER`` and ``SRUN_CONTAINER`` name an image, like
+``--container-image``. In Slurm they name an OCI bundle.
 
 Inside an allocation, ``srun`` also finds the variables Spur sets for the job, so
 a step takes the job's size (see :doc:`interactive`).

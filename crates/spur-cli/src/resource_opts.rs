@@ -83,8 +83,7 @@ pub(crate) fn surviving(
     explicit_conflict: &str,
     env_conflict: &str,
 ) -> Result<Vec<bool>> {
-    let is_explicit = |source: &Source| matches!(source, Source::Cli | Source::Directive);
-    let explicit = sources.iter().filter(|source| is_explicit(source)).count();
+    let explicit = sources.iter().filter(|source| source.is_explicit()).count();
     let env = sources
         .iter()
         .filter(|source| **source == Source::Env)

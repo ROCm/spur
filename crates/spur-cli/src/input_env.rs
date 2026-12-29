@@ -41,6 +41,7 @@ pub(crate) struct InputNames {
     /// What to say when the environment sets `-c` and `--cpus-per-gpu`, or two memory forms.
     pub(crate) cpu_conflict: &'static str,
     pub(crate) mem_conflict: &'static str,
+    pub(crate) gpu_conflict: &'static str,
     pub(crate) gres: Names,
     pub(crate) gpus: Names,
     pub(crate) gpus_per_node: Names,
@@ -93,6 +94,9 @@ pub(crate) const SBATCH: InputNames = InputNames {
     cpu_conflict: CPU_CONFLICT,
     mem_conflict: "SBATCH_MEM_PER_CPU, SBATCH_MEM_PER_GPU, and SBATCH_MEM_PER_NODE (or \
                    SBATCH_MEM) are mutually exclusive",
+    gpu_conflict:
+        "SBATCH_GPUS, SBATCH_GPUS_PER_NODE, SBATCH_GPUS_PER_TASK, and GPUs in SBATCH_GRES are \
+                   mutually exclusive",
     gres: &["SPUR_GRES", "SBATCH_GRES"],
     gpus: &["SPUR_GPUS", "SBATCH_GPUS"],
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SBATCH_GPUS_PER_NODE"],
@@ -144,6 +148,9 @@ pub(crate) const SALLOC: InputNames = InputNames {
     cpu_conflict: CPU_CONFLICT,
     mem_conflict: "SALLOC_MEM_PER_CPU, SALLOC_MEM_PER_GPU, and SALLOC_MEM_PER_NODE are mutually \
                    exclusive",
+    gpu_conflict:
+        "SALLOC_GPUS, SALLOC_GPUS_PER_NODE, SALLOC_GPUS_PER_TASK, and GPUs in SALLOC_GRES are \
+                   mutually exclusive",
     gres: &["SPUR_GRES", "SALLOC_GRES"],
     gpus: &["SPUR_GPUS", "SALLOC_GPUS"],
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SALLOC_GPUS_PER_NODE"],
@@ -213,6 +220,9 @@ pub(crate) const SRUN: InputNames = InputNames {
     // Slurm's own wording (`src/common/slurm_opt.c`).
     mem_conflict: "SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU, and SLURM_MEM_PER_NODE are mutually \
                    exclusive",
+    gpu_conflict:
+        "SLURM_GPUS, SLURM_GPUS_PER_NODE, SLURM_GPUS_PER_TASK, and GPUs in SLURM_GRES are \
+                   mutually exclusive",
     gres: &["SPUR_GRES", "SLURM_GRES"],
     gpus: &["SPUR_GPUS", "SLURM_GPUS"],
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SLURM_GPUS_PER_NODE"],
@@ -364,7 +374,7 @@ mod tests {
             // The pattern has no `..`, so that a new row is not left out.
             macro_rules! rows {
                 ($($row:ident)+) => {{
-                    let Self { $($row,)+ cpu_conflict: _, mem_conflict: _ } = *self;
+                    let Self { $($row,)+ cpu_conflict: _, mem_conflict: _, gpu_conflict: _ } = *self;
                     vec![$((stringify!($row), $row)),+]
                 }};
             }

@@ -127,7 +127,8 @@ Examples:
 
 .. note::
 
-   ``--jobid`` requires ``--overlap``; ``--jobid`` alone is an error.
+   ``--jobid`` requires ``--overlap`` or ``SLURM_OVERLAP=1``; ``--jobid`` alone is
+   an error.
    ``--input``/``-i`` is ignored in step mode.
 
 Interactive Allocation — ``salloc``

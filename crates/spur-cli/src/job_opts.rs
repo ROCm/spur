@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Args;
 use spur_core::gpu_request::GpuRequest;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb, JobRequest, Memory, Sizing};
@@ -198,35 +198,41 @@ impl ResourceOpts {
                 *form = None;
             }
         }
-        self.drop_environment_gpus(sources);
+        // Both together reserve the per-node count on every node. Slurm only caps the tasks there.
+        if of("ntasks").is_explicit() && of("ntasks_per_node") == Source::Env {
+            self.ntasks_per_node = None;
+        }
+        self.settle_gpus(sources, names.gpu_conflict)
+    }
+
+    /// The validator takes one GPU request, so one that was asked for drops the environment's.
+    /// Whether two that were asked for conflict is left to the validator.
+    fn settle_gpus(&mut self, sources: &Sources, env_conflict: &str) -> Result<()> {
+        let explicit = |id| sources.get(id).is_explicit();
+        let in_gres = self.gres.iter().any(|entry| gres_gpus(entry).is_some());
+        let counts = ["gpus", "gpus_per_node", "gpus_per_task"];
+        let asked_for = in_gres && explicit("gres") || counts.into_iter().any(explicit);
+        if !asked_for {
+            ensure!(self.gpu_requests() <= 1, "{env_conflict}");
+            return Ok(());
+        }
+
+        let from_env = |id| sources.get(id) == Source::Env;
+        self.gpus.take_if(|_| from_env("gpus"));
+        self.gpus_per_node.take_if(|_| from_env("gpus_per_node"));
+        self.gpus_per_task.take_if(|_| from_env("gpus_per_task"));
+        if from_env("gres") {
+            self.gres.retain(|entry| gres_gpus(entry).is_none());
+        }
         Ok(())
     }
 
-    /// The validator takes one GPU form, so one that was asked for has to drop the environment's.
-    /// Two that were asked for are left to it, since only it knows that a zero is no request.
-    fn drop_environment_gpus(&mut self, sources: &Sources) {
-        let is_gpu = |entry: &String| parse_gres(entry).is_some_and(|(name, ..)| name == "gpu");
-        let from_env = |id| sources.get(id) == Source::Env;
-        let asked_for = |id| matches!(sources.get(id), Source::Cli | Source::Directive);
-
-        let counts = ["gpus", "gpus_per_node", "gpus_per_task"];
-        let gres = asked_for("gres") && self.gres.iter().any(is_gpu);
-        if !gres && !counts.into_iter().any(asked_for) {
-            return;
-        }
-        let forms = [
-            &mut self.gpus,
-            &mut self.gpus_per_node,
-            &mut self.gpus_per_task,
-        ];
-        for (id, form) in counts.into_iter().zip(forms) {
-            if from_env(id) {
-                *form = None;
-            }
-        }
-        if from_env("gres") {
-            self.gres.retain(|entry| !is_gpu(entry));
-        }
+    /// How many of the options ask for GPUs. Zero GPUs is not a request.
+    fn gpu_requests(&self) -> usize {
+        let counts = [&self.gpus, &self.gpus_per_node, &self.gpus_per_task];
+        let asks = |count: &&Option<String>| matches!(gpu_request(count.as_deref()), Ok(Some(_)));
+        let gres = self.gres.iter().filter_map(|entry| gres_gpus(entry));
+        counts.into_iter().filter(asks).count() + usize::from(gres.max() > Some(0))
     }
 
     /// What a cluster job's flags are validated against.
@@ -266,6 +272,12 @@ impl ResourceOpts {
         }
         Ok(mb(&self.mem_per_gpu)?.map(Memory::PerGpu))
     }
+}
+
+/// The GPUs per node that a `--gres` entry asks for, or `None` if it is about something else.
+fn gres_gpus(entry: &str) -> Option<u32> {
+    let (name, _, count) = parse_gres(entry)?;
+    (name == "gpu").then_some(count)
 }
 
 /// `"4"`, `"mi300x:4"`, or `"mi300x"` for one of them. Zero asks for no GPU.
@@ -388,6 +400,7 @@ impl ContainerOpts {
 mod tests {
     use super::*;
     use crate::env_defaults::EnvGuard;
+    use crate::input_env::SALLOC;
     use serial_test::serial;
 
     /// Or a variable exported for some jobs would have the others refused, for two GPU forms.
@@ -433,6 +446,26 @@ mod tests {
         );
         assert_eq!(left(&[gpus], &["--gres=nic:1"]), ["gpus 2", "nic:1"]);
         assert_eq!(left(&[gpus], &[]), ["gpus 2"]);
+    }
+
+    /// Nobody typed an option, so the message has to name the variables.
+    #[test]
+    #[serial(env_injection)]
+    fn two_gpu_variables_are_refused_by_name() {
+        let env = EnvGuard::new();
+        let argv = ["salloc".to_string()];
+        env.set("SALLOC_GPUS", "2");
+        env.set("SALLOC_GRES", "gpu:0,nic:1");
+        crate::salloc::resolve_salloc_args(&argv).expect("none is not a second request");
+        for (name, value) in [("SALLOC_GRES", "gpu:1"), ("SALLOC_GPUS_PER_NODE", "1")] {
+            env.set("SALLOC_GRES", "");
+            env.set(name, value);
+            let err = crate::salloc::resolve_salloc_args(&argv).unwrap_err();
+            assert!(
+                err.to_string().contains(SALLOC.gpu_conflict),
+                "{name}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -19,8 +19,9 @@ The following work without modification:
 - **Environment variables** — Spur sets a ``SLURM_*`` twin for every ``SPUR_*``
   variable it injects into a job, so Slurm-aware software (MPI launchers, training
   frameworks) sees the ``SLURM_*`` names it expects. The ``SBATCH_*``,
-  ``SALLOC_*``, ``SLURM_*`` and ``SRUN_*`` variables that set options are read as
-  in Slurm, for the options Spur has (:ref:`submit-input-variables`).
+  ``SALLOC_*``, ``SLURM_*`` and ``SRUN_*`` variables that set options are read
+  too, for the options Spur has. :ref:`submit-input-variables` lists them and
+  where they differ.
 - **REST API and C FFI** — the REST surface and the FFI library remain
   Slurm-compatible. The library connects to the controller the CLI would use, or
   to ``SLURM_CONTROLLER_ADDR`` if that is set, with the CLI's credential if the

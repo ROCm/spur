@@ -38,7 +38,7 @@ not here.
 - Only one GPU request form may be set: `--gpus`, `--gpus-per-node`,
   `--gpus-per-task`, or a `gpu:` entry in `--gres` (`gpu_request::check_single_form`, which
   a client runs before it submits and the controller again). A form that was typed or is in
-  the script first drops the environment's (`ResourceOpts::drop_environment_gpus`), as for the
+  the script first drops the environment's (`ResourceOpts::settle_gpus`), as for the
   memory and CPU forms. Slurm accepts several at once.
 - Exit codes match Slurm: completed propagates the job's code, failed is
   `max(code, 1)`, cancelled/timeout/node-fail/deadline are 1

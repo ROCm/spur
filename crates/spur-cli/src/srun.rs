@@ -2654,6 +2654,22 @@ mod tests {
         assert!(!container_spec_from_srun_args(&args).unwrap().auth_socket);
     }
 
+    /// Both together reserve the per-node count on every node.
+    #[test]
+    #[serial(env_injection)]
+    fn a_typed_task_count_drops_the_environments_per_node_count() {
+        let env = EnvGuard::new();
+        env.set("SLURM_NTASKS_PER_NODE", "8");
+        let tasks = |options: &[&str]| {
+            let argv = [&["srun"], options, &["true"]].concat();
+            let spec = spec_of(&argv, Submitter::alice()).expect("a valid job");
+            (spec.num_tasks, spec.tasks_per_node)
+        };
+        assert_eq!(tasks(&["-n1"]), (1, 0));
+        assert_eq!(tasks(&["-N2"]), (16, 8));
+        assert_eq!(tasks(&["-n1", "--ntasks-per-node=2"]), (1, 2));
+    }
+
     /// An image directory of this host with one image in it, and what a node is to be told.
     fn imported_image(env: &EnvGuard) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().expect("a directory");

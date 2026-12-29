@@ -18,6 +18,13 @@ pub(crate) enum Source {
     Cli,
 }
 
+impl Source {
+    /// Whether the job itself asks for the value, rather than its surroundings.
+    pub(crate) fn is_explicit(self) -> bool {
+        matches!(self, Self::Cli | Self::Directive)
+    }
+}
+
 /// The source of each option, by clap id.
 #[derive(Debug)]
 pub(crate) struct Sources(HashMap<String, Source>);
