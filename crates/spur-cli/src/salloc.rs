@@ -17,7 +17,11 @@ use std::io::IsTerminal;
 
 /// Allocate resources for an interactive job.
 #[derive(Parser, Debug)]
-#[command(name = "salloc", about = "Allocate resources for an interactive job")]
+#[command(
+    name = "salloc",
+    about = "Allocate resources for an interactive job",
+    args_override_self = true
+)]
 pub struct SallocArgs {
     /// Job name
     #[arg(short = 'J', long)]
@@ -47,7 +51,6 @@ pub struct SallocArgs {
     #[arg(
         short = 'c',
         long,
-        overrides_with = "cpus_per_task",
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     pub cpus_per_task: Option<u32>,
@@ -60,15 +63,15 @@ pub struct SallocArgs {
     pub container_auth_socket: bool,
 
     /// Memory per node (e.g., "4G", "4096M")
-    #[arg(long, overrides_with = "mem")]
+    #[arg(long)]
     pub mem: Option<String>,
 
     /// CPUs per allocated GPU
-    #[arg(long, overrides_with = "cpus_per_gpu", value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus_per_gpu: Option<u32>,
 
     /// Memory per allocated GPU (e.g., "8G")
-    #[arg(long, overrides_with = "mem_per_gpu")]
+    #[arg(long)]
     pub mem_per_gpu: Option<String>,
 
     /// Time limit
@@ -671,6 +674,15 @@ mod tests {
     fn explicit_c_zero_is_rejected_by_clap() {
         let err = SallocArgs::command().try_get_matches_from(["salloc", "-c", "0"]);
         assert!(err.is_err(), "-c 0 must be a clap parse error");
+    }
+
+    #[test]
+    fn a_repeated_option_takes_its_last_value() {
+        let argv = ["salloc", "-p", "a", "-N1", "-p", "b", "-N2", "--exclusive"];
+        let argv = argv.into_iter().chain(["--exclusive"]);
+        let args = SallocArgs::try_parse_from(argv).expect("repeats are not an error in Slurm");
+        assert_eq!(args.partition.as_deref(), Some("b"));
+        assert_eq!(args.nodes, 2);
     }
 
     fn spec_from(args: &SallocArgs, submit_line: &str) -> Result<JobSpec> {

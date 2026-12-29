@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Run a parallel job (interactive or allocation-based).
 #[derive(Parser, Debug)]
-#[command(name = "srun", about = "Run a parallel job")]
+#[command(name = "srun", about = "Run a parallel job", args_override_self = true)]
 pub struct SrunArgs {
     /// Job name
     #[arg(short = 'J', long)]
@@ -53,14 +53,13 @@ pub struct SrunArgs {
     pub ntasks: Option<u32>,
 
     /// Tasks per node
-    #[arg(long, overrides_with = "ntasks_per_node")]
+    #[arg(long)]
     pub ntasks_per_node: Option<u32>,
 
     /// CPUs per task
     #[arg(
         short = 'c',
         long,
-        overrides_with = "cpus_per_task",
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     pub cpus_per_task: Option<u32>,
@@ -70,15 +69,15 @@ pub struct SrunArgs {
     pub mem: Option<String>,
 
     /// Memory per CPU
-    #[arg(long, overrides_with = "mem_per_cpu")]
+    #[arg(long)]
     pub mem_per_cpu: Option<String>,
 
     /// CPUs per allocated GPU
-    #[arg(long, overrides_with = "cpus_per_gpu", value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus_per_gpu: Option<u32>,
 
     /// Memory per allocated GPU (e.g., "8G")
-    #[arg(long, overrides_with = "mem_per_gpu")]
+    #[arg(long)]
     pub mem_per_gpu: Option<String>,
 
     /// Time limit
@@ -228,7 +227,7 @@ pub struct SrunArgs {
     pub epilog: Option<String>,
 
     /// Export environment variables
-    #[arg(long, default_value = "ALL", overrides_with = "export")]
+    #[arg(long, default_value = "ALL")]
     pub export: String,
 
     /// Accepted for Slurm/PRRTE compatibility (optional value form:
@@ -2828,6 +2827,16 @@ fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::
 mod tests {
     use super::*;
     use clap::FromArgMatches;
+
+    #[test]
+    fn a_repeated_option_takes_its_last_value() {
+        let argv = ["srun", "-p", "a", "-N1", "--pty", "-p", "b", "-N2", "--pty"];
+        let argv = argv.into_iter().chain(["hostname"]);
+        let args = SrunArgs::try_parse_from(argv).expect("repeats are not an error in Slurm");
+        assert_eq!(args.partition.as_deref(), Some("b"));
+        assert_eq!(args.nodes, 2);
+        assert_eq!(args.command, ["hostname"]);
+    }
 
     /// Step id 0 is the controller's first user step id (`allocate_step_id`
     /// starts at 0), so a step 0 left waiting must still be abandoned.

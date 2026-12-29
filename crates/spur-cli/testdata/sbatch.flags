@@ -50,7 +50,7 @@ ntasks: -n --ntasks values=1 repeat=last-wins | Number of tasks (default: one pe
 ntasks_per_node: --ntasks-per-node values=1 repeat=last-wins | Tasks per node
 open_mode: --open-mode values=1 repeat=last-wins | Output file open mode: "truncate" (default) or "append"
 output: -o --output values=1 repeat=last-wins | Stdout file
-parsable: --parsable repeat=refused | Print only the job ID on success
+parsable: --parsable repeat=last-wins | Print only the job ID on success
 partition: -p --partition values=1 repeat=last-wins | Partition
 qos: -q --qos values=1 repeat=last-wins | QoS
 requeue: --requeue repeat=last-wins replaced-by=no_requeue | Allow requeue
@@ -63,5 +63,5 @@ switches: --switches values=1 repeat=last-wins | Most leaf switches for the allo
 time: -t --time values=1 repeat=last-wins | Time limit (e.g., "4:00:00", "1-00:00:00")
 time_min: --time-min values=1 repeat=last-wins | Minimum time limit
 topology: --topology values=1 repeat=last-wins | Prefer topology locality (tree/block); none skips the hint. Explicit same-fabric constraints still apply
-wait: -W --wait repeat=refused | Block until the job terminates; exit code reflects the job outcome
-wrap: --wrap values=1 repeat=refused conflicts=script | Wrap the given command in a minimal shell script (mutually exclusive with a script file)
+wait: -W --wait repeat=last-wins | Block until the job terminates; exit code reflects the job outcome
+wrap: --wrap values=1 repeat=last-wins conflicts=script | Wrap the given command in a minimal shell script (mutually exclusive with a script file)

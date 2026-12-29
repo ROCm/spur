@@ -10,11 +10,13 @@ use clap::{Arg, ArgAction, ArgMatches, Command, CommandFactory};
 
 use crate::snapshot;
 
-const COMMANDS: [(&str, fn() -> Command); 3] = [
-    ("sbatch.flags", crate::sbatch::SbatchArgs::command),
-    ("salloc.flags", crate::salloc::SallocArgs::command),
-    ("srun.flags", crate::srun::SrunArgs::command),
-];
+fn commands() -> [(&'static str, Command); 3] {
+    [
+        ("sbatch.flags", crate::sbatch::SbatchArgs::command()),
+        ("salloc.flags", crate::salloc::SallocArgs::command()),
+        ("srun.flags", crate::srun::SrunArgs::command()),
+    ]
+}
 
 /// One line for each argument, sorted by its id.
 fn inventory(mut command: Command) -> String {
@@ -128,15 +130,15 @@ fn replaces(command: &Command, later: &Arg, arg: &Arg, occurrence: &str) -> bool
 
 #[test]
 fn flags_are_pinned() {
-    for (file, command) in COMMANDS {
-        snapshot::check(file, &inventory(command()));
+    for (file, command) in commands() {
+        snapshot::check(file, &inventory(command));
     }
 }
 
 #[test]
 #[ignore = "rewrites testdata/*.flags"]
 fn bless_flags() {
-    for (file, command) in COMMANDS {
-        snapshot::bless(file, &inventory(command()));
+    for (file, command) in commands() {
+        snapshot::bless(file, &inventory(command));
     }
 }

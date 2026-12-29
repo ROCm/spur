@@ -31,8 +31,10 @@ not here.
   (`parse_named_format_strict`), but a Slurm field Spur lacks
   (`SLURM_ONLY_FORMAT_FIELDS`) prints `N/A`, so Slurm scripts keep their column
   positions. `sacctmgr` still uses the lenient parser, which drops unknown names.
-- `--gres` is last-wins, not cumulative (`overrides_with`), matching Slurm:
-  commas within one value expand, a second `--gres` replaces the first.
+- The last of a repeated option wins in sbatch, salloc and srun, as in Slurm
+  (`args_override_self`). `--licenses`, `--container-mounts` and `--container-env` add
+  up instead. `--gres` is not cumulative: commas within one value expand, and a second
+  `--gres` replaces the first (`overrides_with`).
 - Only one GPU request form may be set: `--gpus`, `--gpus-per-node`,
   `--gpus-per-task`, or a `gpu:` entry in `--gres` (`validate_gpu_flags`,
   checked client-side).

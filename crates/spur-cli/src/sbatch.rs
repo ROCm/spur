@@ -19,62 +19,64 @@ use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
 
 /// Submit a batch job script.
 #[derive(Parser, Debug)]
-#[command(name = "sbatch", about = "Submit a batch job script")]
+#[command(
+    name = "sbatch",
+    about = "Submit a batch job script",
+    args_override_self = true
+)]
 pub struct SbatchArgs {
     // Precedence is CLI > env > #SBATCH directive, matching Slurm;
     // `resolve_sbatch_args` enforces it. Env defaults are resolved by
     // `resolve_sbatch_env` rather than clap's `env` attribute, which accepts
     // only one variable name per flag and so cannot honor the `SPUR_*` twins.
-    // `overrides_with = "self"` gives repeated flags last-wins semantics (gres
-    // included). The remaining Vec args (licenses, container_mounts,
-    // container_env) have no `overrides_with` because they accumulate by design.
+    // `args_override_self` lets the last of a repeated option win, as in Slurm. List
+    // options add up instead, except `--gres`, which overrides itself.
     /// Job name
-    #[arg(short = 'J', long, overrides_with = "job_name")]
+    #[arg(short = 'J', long)]
     pub job_name: Option<String>,
 
     /// Partition
-    #[arg(short = 'p', long, overrides_with = "partition")]
+    #[arg(short = 'p', long)]
     pub partition: Option<String>,
 
     /// Account
-    #[arg(short = 'A', long, overrides_with = "account")]
+    #[arg(short = 'A', long)]
     pub account: Option<String>,
 
     /// Number of nodes
-    #[arg(short = 'N', long, default_value = "1", overrides_with = "nodes")]
+    #[arg(short = 'N', long, default_value = "1")]
     pub nodes: u32,
 
     /// Number of tasks (default: one per node)
-    #[arg(short = 'n', long, overrides_with = "ntasks")]
+    #[arg(short = 'n', long)]
     pub ntasks: Option<u32>,
 
     /// Tasks per node
-    #[arg(long, overrides_with = "ntasks_per_node")]
+    #[arg(long)]
     pub ntasks_per_node: Option<u32>,
 
     /// CPUs per task
     #[arg(
         short = 'c',
         long,
-        overrides_with = "cpus_per_task",
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     pub cpus_per_task: Option<u32>,
 
     /// Memory per node (e.g., "4G", "4096M", "4096")
-    #[arg(long, overrides_with = "mem")]
+    #[arg(long)]
     pub mem: Option<String>,
 
     /// Memory per CPU
-    #[arg(long, overrides_with = "mem_per_cpu")]
+    #[arg(long)]
     pub mem_per_cpu: Option<String>,
 
     /// CPUs per allocated GPU
-    #[arg(long, overrides_with = "cpus_per_gpu", value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub cpus_per_gpu: Option<u32>,
 
     /// Memory per allocated GPU (e.g., "8G")
-    #[arg(long, overrides_with = "mem_per_gpu")]
+    #[arg(long)]
     pub mem_per_gpu: Option<String>,
 
     /// Generic resources (e.g., "gpu:4", "gpu:mi300x:8")
@@ -88,43 +90,43 @@ pub struct SbatchArgs {
     pub licenses: Vec<String>,
 
     /// GPUs total across the job (e.g., "4" or "mi300x:4")
-    #[arg(short = 'G', long, overrides_with = "gpus")]
+    #[arg(short = 'G', long)]
     pub gpus: Option<String>,
 
     /// GPUs per node
-    #[arg(long, overrides_with = "gpus_per_node")]
+    #[arg(long)]
     pub gpus_per_node: Option<String>,
 
     /// GPUs per task
-    #[arg(long, overrides_with = "gpus_per_task")]
+    #[arg(long)]
     pub gpus_per_task: Option<String>,
 
     /// Time limit (e.g., "4:00:00", "1-00:00:00")
-    #[arg(short = 't', long, overrides_with = "time")]
+    #[arg(short = 't', long)]
     pub time: Option<String>,
 
     /// Minimum time limit
-    #[arg(long, overrides_with = "time_min")]
+    #[arg(long)]
     pub time_min: Option<String>,
 
     /// Working directory
-    #[arg(short = 'D', long, overrides_with = "chdir")]
+    #[arg(short = 'D', long)]
     pub chdir: Option<String>,
 
     /// Stdout file
-    #[arg(short = 'o', long, overrides_with = "output")]
+    #[arg(short = 'o', long)]
     pub output: Option<String>,
 
     /// Stderr file
-    #[arg(short = 'e', long, overrides_with = "error")]
+    #[arg(short = 'e', long)]
     pub error: Option<String>,
 
     /// QoS
-    #[arg(short = 'q', long, overrides_with = "qos")]
+    #[arg(short = 'q', long)]
     pub qos: Option<String>,
 
     /// Job dependency (e.g., "afterok:123")
-    #[arg(short = 'd', long, overrides_with = "dependency")]
+    #[arg(short = 'd', long)]
     pub dependency: Option<String>,
 
     /// Node list
@@ -144,63 +146,63 @@ pub struct SbatchArgs {
     pub nodefile: Option<String>,
 
     /// Exclude nodes
-    #[arg(short = 'x', long, overrides_with = "exclude")]
+    #[arg(short = 'x', long)]
     pub exclude: Option<String>,
 
     /// Required node features and GPU predicates: gpu.<field><op><value>, same(gpu.<field>)
-    #[arg(short = 'C', long, overrides_with = "constraint")]
+    #[arg(short = 'C', long)]
     pub constraint: Option<String>,
 
     /// Target a named reservation
-    #[arg(long, overrides_with = "reservation")]
+    #[arg(long)]
     pub reservation: Option<String>,
 
     /// Job array (e.g., "0-99%10")
-    #[arg(short = 'a', long, overrides_with = "array")]
+    #[arg(short = 'a', long)]
     pub array: Option<String>,
 
     /// Task distribution (block, cyclic, plane, arbitrary)
-    #[arg(short = 'm', long, overrides_with = "distribution")]
+    #[arg(short = 'm', long)]
     pub distribution: Option<String>,
 
     /// Heterogeneous job component index (0 = first component)
-    #[arg(long, overrides_with = "het_group")]
+    #[arg(long)]
     pub het_group: Option<u32>,
 
     /// Burst buffer spec ("capacity=NNN;stage_in:cmd;stage_out:cmd"); capacity in GB
-    #[arg(long, overrides_with = "bb")]
+    #[arg(long)]
     pub bb: Option<String>,
 
     /// Earliest start time (ISO 8601, e.g. "2026-03-22T10:00:00Z" or "now+1hour")
-    #[arg(long, overrides_with = "begin")]
+    #[arg(long)]
     pub begin: Option<String>,
 
     /// Cancel if still pending after this time (ISO 8601)
-    #[arg(long, overrides_with = "deadline")]
+    #[arg(long)]
     pub deadline: Option<String>,
 
     /// Spread job across least-loaded nodes
-    #[arg(long, overrides_with = "spread_job")]
+    #[arg(long)]
     pub spread_job: bool,
 
     /// Prefer topology locality (tree/block); none skips the hint. Explicit same-fabric constraints still apply.
-    #[arg(long, overrides_with = "topology")]
+    #[arg(long)]
     pub topology: Option<String>,
 
     /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
-    #[arg(long, overrides_with = "switches")]
+    #[arg(long)]
     pub switches: Option<String>,
 
     /// Output file open mode: "truncate" (default) or "append"
-    #[arg(long, overrides_with = "open_mode")]
+    #[arg(long)]
     pub open_mode: Option<String>,
 
     /// MPI type (none, pmix)
-    #[arg(long, default_value = "none", overrides_with = "mpi")]
+    #[arg(long, default_value = "none")]
     pub mpi: String,
 
     /// Where the batch script runs: auto, batch-host, or all-nodes (default: the cluster's setting)
-    #[arg(long, overrides_with = "script_placement")]
+    #[arg(long)]
     pub script_placement: Option<ScriptPlacement>,
 
     /// Allow requeue
@@ -212,32 +214,32 @@ pub struct SbatchArgs {
     pub no_requeue: bool,
 
     /// Exclusive node access
-    #[arg(long, overrides_with = "exclusive")]
+    #[arg(long)]
     pub exclusive: bool,
 
     /// Hold job
-    #[arg(short = 'H', long, overrides_with = "hold")]
+    #[arg(short = 'H', long)]
     pub hold: bool,
 
     /// Comment
-    #[arg(long, overrides_with = "comment")]
+    #[arg(long)]
     pub comment: Option<String>,
 
     /// Mail notification type (comma-separated: BEGIN,END,FAIL,ALL)
-    #[arg(long, overrides_with = "mail_type")]
+    #[arg(long)]
     pub mail_type: Option<String>,
 
     /// Mail notification user/address
-    #[arg(long, overrides_with = "mail_user")]
+    #[arg(long)]
     pub mail_user: Option<String>,
 
     /// Export environment variables
-    #[arg(long, default_value = "ALL", overrides_with = "export")]
+    #[arg(long, default_value = "ALL")]
     pub export: String,
 
     // Container
     /// Container image (OCI ref or squashfs path)
-    #[arg(long, overrides_with = "container_image")]
+    #[arg(long)]
     pub container_image: Option<String>,
 
     /// Container mounts, repeatable or comma-separated ("/src:/dst:ro", "tmpfs:/dst:size=1G")
@@ -245,19 +247,19 @@ pub struct SbatchArgs {
     pub container_mounts: Vec<String>,
 
     /// Working directory inside the container
-    #[arg(long, overrides_with = "container_workdir")]
+    #[arg(long)]
     pub container_workdir: Option<String>,
 
     /// Named container (persists across jobs)
-    #[arg(long, overrides_with = "container_name")]
+    #[arg(long)]
     pub container_name: Option<String>,
 
     /// Read-only container rootfs (not yet implemented; rejected at submission)
-    #[arg(long, overrides_with = "container_readonly")]
+    #[arg(long)]
     pub container_readonly: bool,
 
     /// Mount user home directory in container
-    #[arg(long, overrides_with = "container_mount_home")]
+    #[arg(long)]
     pub container_mount_home: bool,
 
     /// Set environment variable inside container (KEY=VAL)
@@ -265,25 +267,24 @@ pub struct SbatchArgs {
     pub container_env: Vec<String>,
 
     /// Shell command run inside the container before the job script
-    #[arg(long, overrides_with = "container_entrypoint")]
+    #[arg(long)]
     pub container_entrypoint: Option<String>,
 
     /// Remap user to root inside container
-    #[arg(long, overrides_with = "container_remap_root")]
+    #[arg(long)]
     pub container_remap_root: bool,
 
     /// Mount the node's credential mint socket into the container, so a nested
     /// srun there can authenticate (anything in the container can then act on
     /// the cluster as you)
-    #[arg(long, overrides_with = "container_auth_socket")]
+    #[arg(long)]
     pub container_auth_socket: bool,
 
     /// Controller address
     #[arg(
         long,
         env = "SPUR_CONTROLLER_ADDR",
-        default_value = "http://localhost:6817",
-        overrides_with = "controller"
+        default_value = "http://localhost:6817"
     )]
     pub controller: String,
 
@@ -1580,7 +1581,6 @@ echo "hello world"
     //
     // Regression: clap previously rejected duplicate scalar args with
     // "the argument '--nodes <NODES>' cannot be used multiple times".
-    // overrides_with = "self" makes scalars last-wins.
 
     fn parse_merged(directives: &[&str], cli: &[&str]) -> SbatchArgs {
         let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
@@ -1954,8 +1954,7 @@ echo "hello world"
 
     #[test]
     fn test_cli_can_override_default_value_arg() {
-        // Verify directive sets it and CLI overrides — no surprises from
-        // `overrides_with` now that the flag has no clap default.
+        // Verify directive sets it and CLI overrides, though the flag has no clap default.
         let args = parse_merged(&["--cpus-per-task=4"], &["sbatch", "--cpus-per-task=8"]);
         assert_eq!(args.cpus_per_task, Some(8));
     }

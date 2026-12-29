@@ -61,6 +61,11 @@ order (highest wins), matching Slurm:
 So ``spur submit --nodes=4 train.sh`` overrides a ``#SBATCH --nodes=2`` directive
 inside ``train.sh``.
 
+When an option is given more than once in the same place, the last one wins:
+``srun -N1 -N2 hostname`` runs on two nodes. This holds for ``sbatch``,
+``salloc`` and ``srun``. ``--licenses``, ``--container-mounts`` and
+``--container-env`` add up instead.
+
 Two option groups conflict by *source* rather than per flag, matching Slurm:
 ``-c``/``--cpus-per-task`` vs. ``--cpus-per-gpu``, and ``--mem`` vs.
 ``--mem-per-cpu`` vs. ``--mem-per-gpu``. A command-line flag or a ``#SBATCH``
