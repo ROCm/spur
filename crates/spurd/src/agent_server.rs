@@ -25849,6 +25849,9 @@ mod tests {
             .with_max_level(level)
             .with_ansi(false)
             .finish();
+        // While only one subscriber exists, a log line first reached on another
+        // thread is switched off for the whole process; a second one prevents that.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let _trace_guard = tracing::subscriber::set_default(subscriber);
         run.await;
         let captured = log.0.lock().unwrap().clone();
@@ -32609,11 +32612,11 @@ mod tests {
         )
     }
 
-    /// A launcher that does not wait on its worker, so the worker stopping does
-    /// not end it the way it ends `dash`'s `wait`.
+    /// A launcher that does not wait on its worker: `dash`'s `wait` ends when the
+    /// worker stops. Both become a `sleep`, as a shell that is starting a process
+    /// shows as `D` and cannot be stopped.
     const SUSPENDABLE_LAUNCHER_SCRIPT: &str =
-        "sh -c 'echo ready $$; while :; do sleep 0.05; done' \
-         & while :; do sleep 0.05; done";
+        "sh -c 'echo ready $$; exec sleep 3600' & exec sleep 3600";
 
     const TERM_IS_REPORTED: &str = "echo term";
     const TERM_ENDS_THE_WORKER: &str = "echo term; exit 7";
