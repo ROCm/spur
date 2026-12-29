@@ -733,14 +733,9 @@ pub struct ClusterManager {
     /// Held behind `RwLock<Arc<_>>` so `reconfigure` can atomically replace it
     /// while readers take a cheap snapshot via `config()`. Sections consumed
     /// per-request or per-scheduler-cycle through that snapshot pick up new
-    /// values live; sections captured once at startup (bound sockets, DB pool,
-    /// scheduler loop interval) remain restart-only — see `reconfigure`.
+    /// values live; sections captured once at startup (bound sockets, DB pool)
+    /// remain restart-only — see `reconfigure`.
     config: RwLock<Arc<SlurmConfig>>,
-    /// Scheduler tick interval captured at startup. The scheduler loop's cadence
-    /// is fixed once at boot (restart-only), so the preemption requeue hold —
-    /// which is sized to that cadence — must read this pinned value, not the
-    /// live `config()`, or the hold window would drift after `reconfigure`
-    /// while the loop keeps ticking at the old rate.
     /// Path to the spur.conf file, re-read by `reconfigure()`. spur.conf is
     /// never written back — the Raft WAL is the sole source of runtime truth.
     /// None when running without a config file (e.g. in tests).
@@ -30932,6 +30927,8 @@ state = "UP"
         let dir = TempDir::new().unwrap();
         let mut config = preempting_config();
         config.scheduler.preempt_search_per_pass_ms = u64::MAX;
+        // Enough for any one of these searches, and for no two of them.
+        config.scheduler.preempt_search_per_job_effort = 250;
         let cm = full_cluster(&dir, config).await;
         for _ in 0..20 {
             pend_exclusive(&cm, "high", HOPELESS_NODES, 50_000);
@@ -31011,6 +31008,27 @@ state = "UP"
                 .await;
         }
         assert!(passes > 2, "the front was not costly enough: {passes}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_cancelled_or_held_during_the_search_evicts_nobody() {
+        for held in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let cm = full_cluster(&dir, preempting_config()).await;
+            let narrow = pend_exclusive(&cm, "high", 1, 10_000);
+            let mut pass = crate::scheduler_loop::test_pass(&cm);
+            if held {
+                cm.hold_job(narrow).unwrap();
+            } else {
+                cm.cancel_job(narrow, "testuser").unwrap();
+            }
+            pass.after_placement(&cm).await;
+            let jobs = cm.get_jobs(&Default::default());
+            assert!(
+                jobs.iter().all(|job| job.preempted_by.is_none()),
+                "held={held}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

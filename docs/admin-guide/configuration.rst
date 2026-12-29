@@ -825,9 +825,9 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - Live
      - How hard the controller searches, for each pending job, for running jobs to
        evict, in QOS preemption and in idle-fill reclaim. The effort allowed is
-       this value times the number of nodes and running jobs, so it grows with the
-       cluster. A job whose search needs more evicts nothing in that pass, and the
-       controller logs a warning. Must be at least ``1``. See
+       this value multiplied by the sum of nodes and running jobs, so it grows with
+       the cluster. A job whose search needs more evicts nothing in that pass, and
+       the controller logs a warning. Must be at least ``1``. See
        :ref:`search limits <preempt-search-limits>`.
    * - ``preempt_search_per_pass_ms``
      - integer
@@ -835,15 +835,17 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - Live
      - Time, in milliseconds, after which a scheduling pass starts no further
        search. Most passes need far less. The jobs not reached get turns in the next
-       passes. A search that has started is always finished, and a pass always makes
-       at least two, so a pass can take longer. Jobs placed in the same pass start
-       after the search. QOS preemption and idle-fill reclaim each have their own
-       limit. Must be at least ``1``.
+       passes. A search that has started is always finished, and a pass searches for
+       at least two jobs if that many are waiting, so a pass can take longer. A pass
+       stops searching once one job has evicted others. Jobs placed in the same pass
+       start after the search. QOS preemption and idle-fill reclaim each have their
+       own limit. Must be at least ``1``.
    * - ``preempt_max_victims_per_job``
      - integer
      - ``1024``
      - Live
-     - Most jobs one pending job may evict at once. Must be at least ``1``.
+     - Most jobs one pending job may evict at once. A job that would need to evict
+       more evicts none, and the controller logs a warning. Must be at least ``1``.
    * - ``idle_fill_enabled``
      - boolean
      - ``false``

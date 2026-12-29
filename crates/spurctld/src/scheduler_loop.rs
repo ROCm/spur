@@ -254,7 +254,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
         BackfillScheduler::new(startup_config.scheduler.max_jobs_per_cycle as usize);
 
     info!(
-        interval_secs = startup_config.scheduler.interval_secs,
+        interval_secs = pass_interval(&cluster).as_secs(),
         max_jobs = startup_config.scheduler.max_jobs_per_cycle,
         plugin = scheduler.name(),
         topology = startup_config
@@ -272,12 +272,6 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
 
     let mut timer = PassTimer::default();
     let scheduler_notify = cluster.scheduler_notify.clone();
-    // Nodes freed by reclaim are held out of dispatch for the agent's kill grace, so
-    // the next pass cannot see them and would conclude the reclaimer still needs
-    // capacity -- taking a second victim for a shortfall already closed. That extra
-    // eviction is not just churn: it defeats the priority order, because the cheapest
-    // victim goes first and the dearer one follows a second later anyway. Remember
-    // which reclaimer has capacity in flight and leave it alone until it lands.
     let mut memory = PassMemory::default();
     let mut karma_term: Option<u64> = None;
 
@@ -449,6 +443,18 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
             DispatchDecision::Dispatch { .. } => {}
         }
 
+        // A long search leaves time for another leader to take over before anything starts.
+        if !assignments.is_empty()
+            && cycle_start.elapsed() >= pass_interval(&cluster)
+            && !raft.ensure_leader().await
+        {
+            info!(
+                skipped = assignments.len(),
+                "leadership not confirmed after the pass; leaving its assignments"
+            );
+            continue;
+        }
+
         let mut jobs_started_cycle = 0u64;
         let total_assignments = assignments.len();
         for (done, assignment) in assignments.into_iter().enumerate() {
@@ -525,9 +531,9 @@ async fn process_assignment_inner(
     observation: Option<u64>,
     actual_attempt: &mut Option<u32>,
 ) -> bool {
-    let job = match cluster.get_job(assignment.job_id) {
-        Some(j) => j,
-        None => return false,
+    // Cancelled or held since the pass placed it: nothing may run for it, its prolog included.
+    let Some(job) = cluster.get_job(assignment.job_id).filter(awaits_start) else {
+        return false;
     };
 
     let resources = compute_job_allocation(&job, &assignment.nodes, &assignment.per_node_alloc);
@@ -1117,6 +1123,8 @@ pub(crate) enum DispatchDecision {
 /// What one pass leaves for the next.
 #[derive(Default)]
 pub(crate) struct PassMemory {
+    /// Reclaimers whose freed nodes are still in the kill wait: the next pass cannot see
+    /// those nodes, and would take a second victim for a shortfall already closed.
     reclaim_in_flight: HashMap<spur_core::job::JobId, ReclaimInFlight>,
     reclaim_turns: SearchTurns,
     preempt_turns: SearchTurns,
@@ -1845,7 +1853,10 @@ async fn try_preempt_with_handoffs<'j>(
     while let Some(preemptor) = turns.next(wants_turn) {
         let pending_qos = &cluster.resolve_qos(preemptor);
         let mut budget = SearchBudget::new(limits);
-        let victims = match search.victims_for(preemptor, pending_qos, &mut budget) {
+        let found = off_the_runtime(|| search.victims_for(preemptor, pending_qos, &mut budget));
+        let victims = match found {
+            // The search can take seconds, in which the job may be cancelled, held or started.
+            Ok(Some(_)) if !still_wants_nodes(cluster, preemptor.job_id) => continue,
             Ok(Some(victims)) => victims,
             Ok(None) => continue,
             Err(SelectionDeferred) => {
@@ -1863,6 +1874,8 @@ async fn try_preempt_with_handoffs<'j>(
         let mut preempted = false;
         let mut evicted_so_far = Vec::new();
         for (candidate, mode) in &victims {
+            // Read here, so the search and earlier victims take nothing off the grace.
+            let now = chrono::Utc::now();
             let candidate_qos = &running_qos[&candidate.job_id];
             info!(
                 preempted_job = candidate.job_id,
@@ -2030,7 +2043,7 @@ impl<'a> PreemptionSearch<'a> {
             })
     }
 
-    /// The highest-tier partition of `job`; only the reservation tier check reads it.
+    /// The highest-tier partition of `job`, for the reservation tier check.
     fn partition_for(
         &self,
         job: &spur_core::job::Job,
@@ -2172,7 +2185,10 @@ fn log_search_deferred(search: &str, job_id: spur_core::job::JobId, budget: &Sea
             trials = budget.trials,
             "{search} search deferred: search limit reached"
         ),
-        None => warn!(job_id, "{search} search deferred: unsupported request"),
+        None => warn!(
+            job_id,
+            "{search} search deferred: unsupported or inconsistent input"
+        ),
     }
 }
 
@@ -2181,7 +2197,7 @@ fn log_if_out_of_time(search: &str, turns: &PassTurns<'_, '_>) {
         warn!(
             waiting,
             elapsed_ms = turns.elapsed().as_millis() as u64,
-            "{search} pass stopped at scheduler.preempt_search_per_pass_ms; the jobs left waiting get a turn in the next passes"
+            "{search} pass stopped at scheduler.preempt_search_per_pass_ms; the jobs not reached get a turn in the next passes"
         );
     }
 }
@@ -2579,6 +2595,28 @@ pub(crate) fn hold_for_reclaims_in_flight(
     }
 }
 
+/// Whether a job the pass could not place is still waiting for nodes, so that evicting
+/// for it is still wanted.
+fn still_wants_nodes(cluster: &ClusterManager, id: spur_core::job::JobId) -> bool {
+    cluster
+        .get_job(id)
+        .is_some_and(|job| awaits_start(&job) && !job.holds_a_placement())
+}
+
+fn awaits_start(job: &spur_core::job::Job) -> bool {
+    job.state == spur_core::job::JobState::Pending && !job.pending_reason.is_scheduling_hold()
+}
+
+/// Runs a search that can take seconds without holding up the tasks that share this
+/// worker thread, Raft among them. A current-thread runtime has no other worker to free.
+fn off_the_runtime<T>(search: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::CurrentThread => search(),
+        _ => tokio::task::block_in_place(search),
+    }
+}
+
 fn job_is_pending(cluster: &ClusterManager, id: spur_core::job::JobId) -> bool {
     cluster
         .get_job(id)
@@ -2778,7 +2816,7 @@ pub(crate) async fn reclaim_for_unplaced(
     };
     let lowest = victim_priority.values().min();
     let wants_turn = |job: &spur_core::job::Job| {
-        fits(job) && ceiling_for(job).is_none_or(|ceiling| lowest.is_some_and(|p| *p < ceiling))
+        ceiling_for(job).is_none_or(|ceiling| lowest.is_some_and(|p| *p < ceiling)) && fits(job)
     };
 
     let mut turns = turns.start(unplaced, search_time(sched));
@@ -2794,20 +2832,20 @@ pub(crate) async fn reclaim_for_unplaced(
                 .map(|facts| VictimOrder::new(victim_keys, facts, reclaimer.job_id)),
         };
         let mut budget = SearchBudget::new(limits);
-        let tearing_down = awaits_cluster_teardown(
-            &snapshot.tearing_down,
-            reclaimer.job_id,
-            |b| spur_sched::immediate::PlacementScope::new(reclaimer, &snapshot.nodes, b),
-            &mut budget,
-        );
-        let found = match tearing_down {
-            Some(true) => Ok(None),
-            Some(false) => {
-                satisfiable_victim_set(reclaimer, &pool, cluster_state, now, &mut budget)
+        let found = off_the_runtime(|| {
+            let tearing_down = awaits_cluster_teardown(
+                &snapshot.tearing_down,
+                reclaimer.job_id,
+                |b| spur_sched::immediate::PlacementScope::new(reclaimer, &snapshot.nodes, b),
+                &mut budget,
+            );
+            if tearing_down.ok_or(SelectionDeferred)? {
+                return Ok(None);
             }
-            None => Err(SelectionDeferred),
-        };
+            satisfiable_victim_set(reclaimer, &pool, cluster_state, now, &mut budget)
+        });
         let victims = match found {
+            Ok(Some(_)) if !still_wants_nodes(cluster, reclaimer.job_id) => continue,
             Ok(Some(victims)) => victims,
             Ok(None) => continue,
             Err(SelectionDeferred) => {
@@ -3133,8 +3171,8 @@ pub(crate) fn preemptor_awaiting_release(
     }
 }
 
-/// True when `candidate` occupies a node the pending job could target, or a limit keeps
-/// that unknown: the preemptor then holds its place until its victim is gone.
+/// True when `candidate` occupies a node the pending job could target, or that cannot be
+/// worked out: the preemptor then holds its place until its victim is gone.
 pub(crate) fn preempt_overlaps_pending_nodes(
     pending: &spur_core::job::Job,
     candidate: &spur_core::job::Job,

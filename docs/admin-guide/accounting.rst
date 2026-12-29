@@ -1100,8 +1100,8 @@ satisfy placement, even while their state remains up. Only a sufficient set of
 eligible jobs is evicted, and unnecessary victims are removed from that set.
 
 The search is bounded and deterministic, rather than an exhaustive search for a
-globally smallest victim set. Reaching an internal resource or work limit defers
-the pending request without evicting any jobs. Heterogeneous job groups and
+globally smallest victim set. Reaching a :ref:`search limit <preempt-search-limits>`
+defers the pending request without evicting any jobs. Heterogeneous job groups and
 requests requiring GPU property or fabric binding currently defer this victim
 search as well.
 
@@ -1374,33 +1374,36 @@ that prunes unnecessary victims. Neither path guarantees a globally cheapest set
 
 - ``preempt_search_per_job_effort`` bounds the search for each pending job, so no job uses
   up the search of the next one. It scales with the number of nodes and running
-  jobs. In QOS preemption, a job that may evict nobody, by QOS and partition, is
-  not searched for.
+  jobs. In QOS preemption, a job whose QOS and partition let it evict nobody is
+  skipped.
 - ``preempt_search_per_pass_ms`` bounds the time a pass spends on all jobs. It is checked
   between jobs. When it runs out, the next passes alternate between the front of the
-  queue and the jobs not reached. The first job in the queue always goes first, but
-  until everyone had a turn, a job that was not reached can preempt before one that
-  is second or later.
-- ``preempt_max_victims_per_job`` bounds the number of jobs evicted at once.
+  queue and the jobs not reached. Until all of them have had a turn, a lower-priority
+  job can preempt before a higher-priority one, except the first in the queue.
+- ``preempt_max_victims_per_job`` bounds the number of jobs evicted at once. A job
+  that would need more evicts none.
 
 Reclaim and QOS preemption each get their own time per pass. A search that reaches
 its limit evicts nothing. The controller then logs one of these warnings, which
 start with ``preemption`` or ``reclaim``:
 
 - ``search deferred: search limit reached``: this job's search was not completed.
-  With ``limit=Work``, raise ``preempt_search_per_job_effort``. With ``limit=Victims``, raise
-  ``preempt_max_victims_per_job``.
-- ``search deferred: unsupported request``: preemption does not support this kind of
-  job, such as a heterogeneous job or a request for GPU properties.
+  With ``limit=Work``, raise ``preempt_search_per_job_effort``. With ``limit=Victims``,
+  raise ``preempt_max_victims_per_job``.
+- ``search deferred: unsupported or inconsistent input``: preemption does not support
+  this kind of job, such as a heterogeneous job or a request for GPU properties, or
+  the job and node records did not match.
 - ``pass stopped at scheduler.preempt_search_per_pass_ms``: ``waiting`` jobs were not
-  reached in this pass and get turns in the next ones. Raise the limit to serve them
-  sooner, at the cost of longer passes.
-- ``snapshot deferred``: the records of nodes and jobs disagreed for a moment, so no
-  job was searched for in this pass.
+  reached in this pass. Those that can preempt get turns in the next ones. Raise the
+  limit to serve them sooner, at the cost of longer passes.
+- ``snapshot deferred``: the node and job records did not match, so no job was
+  searched for in this pass. Report it if it repeats.
 
 A search costs more with more nodes, devices and running jobs. It also costs more
-when a job that may be evicted runs on several nodes. Reclaim skips the allocation
-snapshot when there are no eligible borrowed jobs.
+when a job that may be evicted runs on several nodes. A job that eviction cannot help
+is searched for again on every pass, so many such jobs at the front of the queue use
+up the time of each pass; the jobs behind them still get their turns. Reclaim skips
+the allocation snapshot when there are no eligible borrowed jobs.
 
 ``least_work`` comes first in the default because the cost of ``fewest_jobs`` grows
 with the victim's width: with one node needed, it prefers one 64-node job, 64

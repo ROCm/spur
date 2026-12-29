@@ -245,12 +245,13 @@ fn canonicalize_hostlists(
 ) -> Option<()> {
     for pattern in [&mut job.spec.nodelist, &mut job.spec.exclude] {
         if let Some(value) = pattern.as_deref().filter(|v| !v.is_empty()) {
-            // Each host costs at least one unit, so expanding more could never be paid for.
+            // A host costs at least one unit, so more than the budget could not be paid for.
             let max_hosts = budget.work_left.min(MAX_HOSTLIST_SIZE);
             let names = match expand_bounded(value, max_hosts, MAX_NAME) {
                 Ok(names) => names,
                 Err(error) => {
-                    if matches!(error, HostlistError::TooLarge { .. }) {
+                    let over_budget = max_hosts < MAX_HOSTLIST_SIZE;
+                    if over_budget && matches!(error, HostlistError::TooLarge { .. }) {
                         budget.exhausted = Some(SearchLimit::Work);
                     }
                     return None;
@@ -491,7 +492,7 @@ impl PlacementRequest {
             budget.spend(1)?;
             size.node(node)?;
         }
-        let before_policy = size.entries.checked_add(size.text)?;
+        let before_policy = size.entries;
         for partition in state.partitions {
             budget.spend(1)?;
             size.text(&partition.name)?;
@@ -509,10 +510,8 @@ impl PlacementRequest {
             size.strings(&reservation.users)?;
             size.strings(&reservation.accounts)?;
         }
-        let policy_work = size
-            .entries
-            .checked_add(size.text)?
-            .checked_sub(before_policy)?;
+        // Each candidate node is matched against these by entry; their text is read once.
+        let policy_work = size.entries.checked_sub(before_policy)?;
         for (node, owners) in state.preemption_handoffs {
             size.text(node)?;
             size.entries(owners.len())?;

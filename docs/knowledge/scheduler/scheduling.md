@@ -8,8 +8,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
 
 ## Pass structure and ordering
 
-- Only the Raft leader runs a pass. The loop wakes on `scheduler_notify` (submission) or the
-  `interval_secs` tick; `max_jobs_per_cycle` bounds how many pending jobs one pass evaluates.
+- Only the Raft leader runs a pass. The loop wakes on `scheduler_notify` (submission or
+  `reconfigure`) or the `interval_secs` tick; `max_jobs_per_cycle` bounds how many pending jobs
+  one pass evaluates.
 - spurctld sorts pending jobs: active-reservation holders, then hoisted preemptors, then
   descending effective priority, then `job_id`. Idle-fill candidates are appended after every
   in-quota job.
@@ -246,8 +247,13 @@ under scheduler heuristics, so every accepted set has its own placement proof.
   load; the clock is read between jobs only, so no search is cut short.
 - When the time runs out, `SearchTurns` keeps the jobs not reached. Later passes alternate between
   the queue and those jobs, always starting with the queue front, and every pass gives at least two
-  turns, or a slow controller would never get past the front. Jobs that skip for free use no turn.
+  turns unless a job evicts first, or a slow controller would never get past the front. Jobs that skip for free use no turn.
   The list is the leader's own and is dropped with leadership.
+- Each search runs under `block_in_place` (`off_the_runtime`): it can take seconds, and Raft
+  heartbeats and RPCs share the worker thread. After it, the clock is read again for the victim's
+  grace, and the job is checked again (`still_wants_nodes`) because it may have been cancelled,
+  held or started meanwhile.
+- A search that finds nothing is not remembered, so a hopeless job is searched for on every pass.
 - `PreemptionSearch::may_evict_for` skips a job before it costs anything. It must stay a superset
   of `victims_for`: rejecting a job there that could evict silently disables its preemption.
 - QOS preemption still runs in a pass where reclaim ran out, so it can evict in-quota work for a

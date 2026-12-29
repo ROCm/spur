@@ -61,8 +61,9 @@ was preempted, are now supported.
 
 The limits are now settings in ``[scheduler]``: ``preempt_search_per_job_effort``,
 ``preempt_search_per_pass_ms`` and ``preempt_max_victims_per_job``. The defaults suit most
-clusters. A pass may now spend longer on the search; lower ``preempt_search_per_pass_ms`` if
-scheduling passes become too long.
+clusters. A pass may now spend longer on the search: by default up to about 2 seconds
+each for reclaim and for QOS preemption, plus the search in progress. Lower
+``preempt_search_per_pass_ms`` if scheduling passes become too long.
 
 Update log alerts that match the old warnings:
 
@@ -70,6 +71,8 @@ Update log alerts that match the old warnings:
   ``preemption search deferred``.
 - ``reclaim selection deferred`` is now ``reclaim search deferred``.
 - ``preemption pass stopped`` and ``reclaim pass stopped`` are new.
+- ``preemption snapshot deferred`` and ``reclaim snapshot deferred`` now end with
+  ``inconsistent allocation records``.
 
 See :ref:`search limits <preempt-search-limits>`.
 

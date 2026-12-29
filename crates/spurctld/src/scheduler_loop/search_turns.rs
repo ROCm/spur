@@ -104,9 +104,11 @@ impl<'j> PassTurns<'_, 'j> {
         }
     }
 
-    /// How many jobs the pass had no time for, if it ran out.
+    /// How many jobs the pass did not get to, if it ran out of time. Some of them may
+    /// not want a turn.
     pub(super) fn out_of_time(&self) -> Option<usize> {
-        self.stopped.then(|| self.still_missed().len())
+        self.stopped
+            .then(|| self.served.iter().filter(|served| !**served).count())
     }
 
     pub(super) fn elapsed(&self) -> Duration {
@@ -202,7 +204,7 @@ mod tests {
         assert_eq!(next.next(wants).unwrap().job_id, 2);
         assert_eq!(next.next(wants).unwrap().job_id, 4);
         assert!(next.next(wants).is_none());
-        assert_eq!(next.out_of_time(), Some(1), "only 6 still wants one");
+        assert_eq!(next.out_of_time(), Some(1), "only 6 was not reached");
         drop(next);
         assert_eq!(turns.missed, [6]);
     }
@@ -222,14 +224,14 @@ mod tests {
     }
 
     #[test]
-    fn jobs_that_left_the_queue_are_not_counted_as_waiting() {
+    fn jobs_that_left_the_queue_are_not_carried_over() {
         let mut turns = SearchTurns::default();
         pass(&mut turns, &jobs(1..=6), false);
         let queue = jobs([1, 4, 5, 7]);
         let refs: Vec<_> = queue.iter().collect();
         let mut next = turns.start(&refs, Duration::ZERO);
         while next.next(|_| true).is_some() {}
-        assert_eq!(next.out_of_time(), Some(1));
+        assert_eq!(next.out_of_time(), Some(2), "5 and the newcomer 7");
         drop(next);
         assert_eq!(turns.missed, [5]);
         assert!(pass(&mut turns, &[], true).is_empty());

@@ -1785,6 +1785,21 @@ fn a_wide_job_finishes_its_search_beside_a_multi_node_victim() {
         f.holders[0].allocated_nodes.extend(other.allocated_nodes);
         f.holders[0].per_node_alloc.extend(other.per_node_alloc);
     }
+    // Reservations that block nothing now, but are matched against every candidate node.
+    let later = DateTime::from_timestamp(1_900_000_000, 0).expect("fixture time");
+    f.reservations = (0..5)
+        .map(|i| spur_core::reservation::Reservation {
+            name: format!("later{i}"),
+            start_time: later,
+            end_time: later + chrono::Duration::hours(1),
+            nodes: f.nodes.iter().map(|node| node.name.clone()).collect(),
+            accounts: Vec::new(),
+            users: vec!["someone".into()],
+            flags: Default::default(),
+            owner: String::new(),
+            partition: None,
+        })
+        .collect();
     let mut incoming = request(236, 100);
     incoming.spec.num_nodes = 16;
     incoming.spec.num_tasks = 16;
