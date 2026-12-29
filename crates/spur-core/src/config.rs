@@ -809,6 +809,10 @@ pub struct SchedulerConfig {
     /// Most jobs one pending job may evict at once.
     #[serde(default = "default_preempt_max_victims_per_job")]
     pub preempt_max_victims_per_job: u32,
+    /// Most hosts a job's `--nodelist` or `--exclude` may name in a victim search, or the
+    /// cluster's node count if that is higher.
+    #[serde(default = "default_preempt_max_hosts_per_job")]
+    pub preempt_max_hosts_per_job: u32,
     /// Master switch for idle-fill scheduling. `false` (default) means no
     /// behavior change anywhere: an over-quota job never borrows spare capacity.
     #[serde(default)]
@@ -1032,6 +1036,10 @@ fn default_preempt_max_victims_per_job() -> u32 {
     1024
 }
 
+fn default_preempt_max_hosts_per_job() -> u32 {
+    8192
+}
+
 fn default_max_switch_wait_secs() -> u32 {
     300
 }
@@ -1057,6 +1065,7 @@ impl Default for SchedulerConfig {
             preempt_search_per_job_effort: default_preempt_search_per_job_effort(),
             preempt_search_per_pass_ms: default_preempt_search_per_pass_ms(),
             preempt_max_victims_per_job: default_preempt_max_victims_per_job(),
+            preempt_max_hosts_per_job: default_preempt_max_hosts_per_job(),
             idle_fill_enabled: false,
             idle_fill_exempt_secs: default_idle_fill_exempt_secs(),
             idle_fill_max_borrow_factor: 0.0,
@@ -2887,6 +2896,7 @@ impl SchedulerConfig {
                     preempt_search_per_job_effort,
                     preempt_search_per_pass_ms,
                     preempt_max_victims_per_job,
+                    preempt_max_hosts_per_job,
                     idle_fill_enabled,
                     idle_fill_exempt_secs,
                     idle_fill_max_borrow_factor,
@@ -3658,6 +3668,10 @@ impl SlurmConfig {
             (
                 "preempt_max_victims_per_job",
                 u64::from(self.scheduler.preempt_max_victims_per_job),
+            ),
+            (
+                "preempt_max_hosts_per_job",
+                u64::from(self.scheduler.preempt_max_hosts_per_job),
             ),
         ] {
             if value == 0 {
@@ -6122,10 +6136,11 @@ inactive_limit_secs = 20
                 s.preempt_search_per_job_effort,
                 s.preempt_search_per_pass_ms,
                 s.preempt_max_victims_per_job,
+                s.preempt_max_hosts_per_job,
             )
         };
         let unset = load("").unwrap().scheduler;
-        assert_eq!(limits(&unset), (150_000, 2000, 1024));
+        assert_eq!(limits(&unset), (150_000, 2000, 1024, 8192));
         assert_eq!(limits(&unset), limits(&SchedulerConfig::default()));
 
         for (keys, field) in [
@@ -6137,6 +6152,7 @@ inactive_limit_secs = 20
                 "preempt_max_victims_per_job = 0",
                 "preempt_max_victims_per_job",
             ),
+            ("preempt_max_hosts_per_job = 0", "preempt_max_hosts_per_job"),
             (
                 "preempt_search_per_pass_ms = 0",
                 "preempt_search_per_pass_ms",

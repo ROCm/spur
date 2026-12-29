@@ -139,14 +139,15 @@ async fn preempt_search_limits_outlive_the_leader_that_reconfigured_them() {
             config.scheduler.preempt_search_per_job_effort,
             config.scheduler.preempt_search_per_pass_ms,
             config.scheduler.preempt_max_victims_per_job,
+            config.scheduler.preempt_max_hosts_per_job,
         )
     };
     let next_leader = follower(&dirs[1], OLD);
-    assert_eq!(limits(&next_leader), (150_000, 2000, 1024));
+    assert_eq!(limits(&next_leader), (150_000, 2000, 1024, 8192));
 
     let changed = OLD.replace(
         "interval_secs = 3",
-        "preempt_search_per_job_effort = 5\npreempt_search_per_pass_ms = 50\npreempt_max_victims_per_job = 6",
+        "preempt_search_per_job_effort = 5\npreempt_search_per_pass_ms = 50\npreempt_max_victims_per_job = 6\npreempt_max_hosts_per_job = 7",
     );
     std::fs::write(&path, changed).unwrap();
     leader.reconfigure().unwrap();
@@ -157,7 +158,7 @@ async fn preempt_search_limits_outlive_the_leader_that_reconfigured_them() {
         .unwrap();
 
     for cm in [&*leader, &next_leader, &restarted] {
-        assert_eq!(limits(cm), (5, 50, 6));
+        assert_eq!(limits(cm), (5, 50, 6, 7));
     }
 }
 

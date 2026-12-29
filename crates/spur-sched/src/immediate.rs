@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use spur_core::config::SchedulerConfig;
-use spur_core::hostlist::{expand_bounded, HostlistError, MAX_HOSTLIST_SIZE};
+use spur_core::hostlist::{expand_bounded, HostlistError};
 use spur_core::job::{Job, JobSpec};
 use spur_core::node::{Node, NodeSource};
 use spur_core::resource::{ResourceAllocations, ResourceSet};
@@ -22,6 +22,8 @@ const MAX_NAME: usize = 255;
 pub struct SearchLimits {
     pub job_work: usize,
     pub max_victims: usize,
+    /// A host list is expanded before it can be charged, so its size has its own bound.
+    pub max_hosts: usize,
 }
 
 impl SearchLimits {
@@ -32,6 +34,7 @@ impl SearchLimits {
             job_work: size(sched.preempt_search_per_job_effort)
                 .saturating_mul(nodes.saturating_add(running_jobs).max(1)),
             max_victims: size(sched.preempt_max_victims_per_job.into()),
+            max_hosts: size(sched.preempt_max_hosts_per_job.into()).max(nodes),
         }
     }
 }
@@ -53,6 +56,7 @@ pub fn job_work(job: &Job) -> Option<usize> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchLimit {
+    Hosts,
     Victims,
     Work,
 }
@@ -243,16 +247,21 @@ fn canonicalize_hostlists(
     size: &mut InputSize,
     budget: &mut SearchBudget,
 ) -> Option<()> {
+    let host_cap = budget.limits.max_hosts;
     for pattern in [&mut job.spec.nodelist, &mut job.spec.exclude] {
         if let Some(value) = pattern.as_deref().filter(|v| !v.is_empty()) {
             // A host costs at least one unit, so more than the budget could not be paid for.
-            let max_hosts = budget.work_left.min(MAX_HOSTLIST_SIZE);
+            let max_hosts = budget.work_left.min(host_cap);
             let names = match expand_bounded(value, max_hosts, MAX_NAME) {
                 Ok(names) => names,
                 Err(error) => {
-                    let over_budget = max_hosts < MAX_HOSTLIST_SIZE;
-                    if over_budget && matches!(error, HostlistError::TooLarge { .. }) {
-                        budget.exhausted = Some(SearchLimit::Work);
+                    if matches!(error, HostlistError::TooLarge { .. }) {
+                        let over_budget = max_hosts < host_cap;
+                        budget.exhausted = Some(if over_budget {
+                            SearchLimit::Work
+                        } else {
+                            SearchLimit::Hosts
+                        });
                     }
                     return None;
                 }

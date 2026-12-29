@@ -856,6 +856,38 @@ fn input_and_work_limits_return_no_victims() {
 }
 
 #[test]
+fn a_host_list_over_the_host_limit_is_refused_without_being_charged() {
+    let mut f = Fixture::new(4);
+    f.hold(1, 4, 0, &[], true);
+    let limits = SearchLimits {
+        job_work: usize::MAX,
+        max_hosts: 100,
+        ..Default::default()
+    };
+    let mut job = request(1, 0);
+    job.spec.exclude = Some("x[1-100]".into());
+    let mut budget = SearchBudget::new(limits);
+    assert_eq!(f.select(&job, &mut budget), Some([1].into()));
+
+    job.spec.exclude = Some("x[1-101]".into());
+    let mut budget = SearchBudget::new(limits);
+    assert_eq!(f.select(&job, &mut budget), None);
+    assert_eq!(budget.exhausted, Some(SearchLimit::Hosts));
+    let spent = usize::MAX - budget.work_left;
+    assert!(spent < 100, "the refused list was still charged: {spent}");
+}
+
+#[test]
+fn the_host_limit_never_falls_below_the_cluster_size() {
+    let sched = spur_core::config::SchedulerConfig {
+        preempt_max_hosts_per_job: 10,
+        ..Default::default()
+    };
+    assert_eq!(SearchLimits::new(&sched, 4, 0).max_hosts, 10);
+    assert_eq!(SearchLimits::new(&sched, 500, 0).max_hosts, 500);
+}
+
+#[test]
 fn direct_selection_handles_many_necessary_victims() {
     let mut f = Fixture::new(64);
     for id in 1..=64 {

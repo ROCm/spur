@@ -63,7 +63,8 @@ preemptions that did not happen before. Clusters of more than 4096 nodes, where 
 was preempted, are now supported.
 
 The limits are now settings in ``[scheduler]``: ``preempt_search_per_job_effort``,
-``preempt_search_per_pass_ms`` and ``preempt_max_victims_per_job``. The defaults suit most
+``preempt_search_per_pass_ms``, ``preempt_max_victims_per_job`` and
+``preempt_max_hosts_per_job``. The defaults suit most
 clusters. A pass may now spend longer on the search. After ``preempt_search_per_pass_ms``,
 2 seconds by default, it starts no further search, but it finishes the one in progress
 and always runs two searches each for reclaim and for QOS preemption. On a large

@@ -1368,7 +1368,7 @@ that prunes unnecessary victims. Neither path guarantees a globally cheapest set
 
 .. _preempt-search-limits:
 
-**Search limits.** The search runs inside the scheduling pass, so three
+**Search limits.** The search runs inside the scheduling pass, so four
 :doc:`[scheduler] <configuration>` settings bound it. They apply on
 ``scontrol reconfigure`` and stay in force after a leader change:
 
@@ -1383,6 +1383,10 @@ that prunes unnecessary victims. Neither path guarantees a globally cheapest set
   job can preempt before a higher-priority one, except the first in the queue.
 - ``preempt_max_victims_per_job`` bounds the number of jobs evicted at once. A job
   that would need more evicts none.
+- ``preempt_max_hosts_per_job`` bounds the hosts a job's ``--nodelist`` or
+  ``--exclude`` may name, or the cluster's node count if that is higher. The list
+  is expanded before the search can charge for it, so it has its own bound. A job
+  naming more evicts none.
 
 Only the effort bounds how long one search takes; the time per pass does not cut a
 search short. When a search ends, the job is checked again. If it no longer waits,
@@ -1396,7 +1400,9 @@ its limit evicts nothing. The controller logs these messages, which start with
 
 - ``search deferred: search limit reached``: the job evicted nobody. With
   ``limit=Victims`` it needs more victims than ``preempt_max_victims_per_job``; raise
-  that to allow it. With ``limit=Work`` the search ran out of effort. Raise
+  that to allow it. With ``limit=Hosts`` its ``--nodelist`` or ``--exclude`` names
+  more hosts than ``preempt_max_hosts_per_job``; shorten the list or raise that.
+  With ``limit=Work`` the search ran out of effort. Raise
   ``preempt_search_per_job_effort`` if this job should preempt; each search then takes
   longer and is repeated on every pass. If passes are already too long, lower it: the
   job still evicts nobody, but each attempt costs less.

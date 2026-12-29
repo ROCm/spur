@@ -848,6 +848,14 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - Live
      - Most jobs one pending job may evict at once. A job that would need to evict
        more evicts none, and the controller logs a warning. Must be at least ``1``.
+   * - ``preempt_max_hosts_per_job``
+     - integer
+     - ``8192``
+     - Live
+     - Most hosts the ``--nodelist`` or the ``--exclude`` of a pending job may name
+       for the job to preempt or reclaim. The cluster's node count is used instead
+       when it is higher. A job naming more evicts none, and the controller logs a
+       warning. Must be at least ``1``.
    * - ``idle_fill_enabled``
      - boolean
      - ``false``
