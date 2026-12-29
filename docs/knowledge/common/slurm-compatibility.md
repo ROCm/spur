@@ -36,8 +36,8 @@ not here.
   up instead. `--gres` is not cumulative: commas within one value expand, and a second
   `--gres` replaces the first (`overrides_with`).
 - Only one GPU request form may be set: `--gpus`, `--gpus-per-node`,
-  `--gpus-per-task`, or a `gpu:` entry in `--gres` (`validate_gpu_flags`,
-  checked client-side).
+  `--gpus-per-task`, or a `gpu:` entry in `--gres` (`gpu_request::check_single_form`, which
+  a client runs before it submits and the controller again).
 - Exit codes match Slurm: completed propagates the job's code, failed is
   `max(code, 1)`, cancelled/timeout/node-fail/deadline are 1
   (`terminal_exit_code` in `sbatch`).

@@ -3,10 +3,11 @@
 
 //! Pins the job that sbatch, salloc and srun send for a range of command lines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use serial_test::serial;
+use spur_core::job_request::{reference_request, Work};
 use spur_proto::proto::JobSpec;
 
 use crate::env_defaults::EnvGuard;
@@ -124,7 +125,7 @@ fn entry(
 
 /// Each field's `Debug` text, on one line and with maps in a stable order.
 fn fields(mut spec: JobSpec) -> BTreeMap<String, String> {
-    let sorted = |map: &mut std::collections::HashMap<String, String>| {
+    let sorted = |map: &mut HashMap<String, String>| {
         format!(
             "{:?}",
             std::mem::take(map).into_iter().collect::<BTreeMap<_, _>>()
@@ -156,6 +157,50 @@ fn fields(mut spec: JobSpec) -> BTreeMap<String, String> {
     }
     fields.extend(maps.map(|(name, value)| (name.to_owned(), value)));
     fields
+}
+
+/// As every other submitter's test does from its own form of input.
+#[test]
+#[serial(env_injection)]
+fn each_command_builds_the_reference_request() {
+    let _env = EnvGuard::new();
+    let options = "-J reference -p batch -A research -N2 -n4 -c2 --mem=8G -t 90";
+    let script = |text: &str| text.to_owned();
+    let work = |name| match name {
+        "sbatch" => Work::Batch {
+            script: script("#!/bin/sh\n# This script was created by sbatch --wrap.\n\nhostname\n"),
+            args: Vec::new(),
+        },
+        "salloc" => Work::Salloc,
+        _ => Work::Srun {
+            script: script("#!/bin/bash\nhostname\n"),
+            pty: false,
+        },
+    };
+    for command in commands() {
+        let nobody = Submitter {
+            user: String::new(),
+            uid: 0,
+            gid: 0,
+            work_dir: "/tmp".into(),
+            environment: HashMap::new(),
+        };
+        let options = options.split_whitespace();
+        let argv: Vec<&str> = [command.name].into_iter().chain(options).collect();
+        let spec = (command.spec_of)(&[&argv, command.job].concat(), nobody).expect("valid");
+
+        let mut reference = reference_request(work(command.name));
+        // Two things only a command line has.
+        reference.spec.submit_line = Some(format!("{} --test", command.name));
+        reference.spec.mpi = (command.name != "salloc").then(|| "none".into());
+        let json = |spec: spur_core::job::JobSpec| serde_json::to_value(spec).unwrap();
+        assert_eq!(
+            json(spur_core::job::JobSpec::from_wire(spec).unwrap()),
+            json(reference.into_spec().unwrap()),
+            "{}",
+            command.name
+        );
+    }
 }
 
 #[test]

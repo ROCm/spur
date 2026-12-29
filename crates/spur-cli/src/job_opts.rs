@@ -1,10 +1,16 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The options sbatch, salloc and srun share. A command that needs another default or help text
-//! for one changes it with `mut_arg`.
+//! The options sbatch, salloc and srun share, and what they say about the job. A command that
+//! needs another default or help text for one changes it with `mut_arg`.
 
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
 use clap::Args;
+use spur_core::gpu_request::GpuRequest;
+use spur_core::job_request::{parse_memory_mb, JobRequest, Memory, Sizing};
+use spur_core::time_limit::parse_requested;
 
 /// What the job is called, whom it is charged to and how long it may run.
 #[derive(Args, Debug, Clone)]
@@ -34,6 +40,26 @@ pub struct JobOpts {
     pub time: Option<String>,
 }
 
+impl JobOpts {
+    /// `name` is what the command calls a job without `--job-name`.
+    pub(crate) fn apply(&self, request: &mut JobRequest, name: String) {
+        let spec = &mut request.spec;
+        spec.name = self.job_name.clone().unwrap_or(name);
+        spec.partition.clone_from(&self.partition);
+        spec.account.clone_from(&self.account);
+        spec.qos.clone_from(&self.qos);
+        spec.reservation.clone_from(&self.reservation);
+    }
+
+    pub(crate) fn time_limit(&self) -> Result<Option<chrono::Duration>> {
+        let limit = self
+            .time
+            .as_deref()
+            .map(|time| parse_requested("--time", time));
+        Ok(limit.transpose()?.flatten())
+    }
+}
+
 /// Which nodes the job may use.
 #[derive(Args, Debug, Clone)]
 pub struct PlacementOpts {
@@ -56,6 +82,23 @@ pub struct PlacementOpts {
     /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
     #[arg(long)]
     pub switches: Option<String>,
+}
+
+impl PlacementOpts {
+    /// Replaces `--nodefile`, or a `--nodelist` that names a file, with the nodes in it.
+    pub(crate) fn read_nodefile(&mut self) -> Result<()> {
+        self.nodelist = crate::nodelist::resolve(self.nodelist.take(), self.nodefile.take())?;
+        Ok(())
+    }
+
+    pub(crate) fn apply(&self, request: &mut JobRequest) -> Result<()> {
+        let spec = &mut request.spec;
+        spec.nodelist.clone_from(&self.nodelist);
+        spec.exclude.clone_from(&self.exclude);
+        spec.constraint.clone_from(&self.constraint);
+        spec.switches = crate::switches::parse(self.switches.as_deref())?;
+        Ok(())
+    }
 }
 
 /// How much of the nodes the job needs.
@@ -106,6 +149,63 @@ pub struct ResourceOpts {
     /// Exclusive node access
     #[arg(long)]
     pub exclusive: bool,
+}
+
+impl ResourceOpts {
+    pub(crate) fn apply(
+        &self,
+        request: &mut JobRequest,
+        ntasks_per_node: Option<u32>,
+        mem_per_cpu: Option<&str>,
+    ) -> Result<()> {
+        request.sizing = Sizing {
+            nodes: Some(self.nodes),
+            ntasks: self.ntasks,
+            ntasks_per_node,
+            cpus_per_task: self.cpus_per_task,
+        };
+        request.memory = self.memory(mem_per_cpu)?;
+        let spec = &mut request.spec;
+        spec.cpus_per_gpu = self.cpus_per_gpu;
+        spec.exclusive = self.exclusive;
+        // A total, a per-node and a per-task count stay apart, so that the controller can tell them
+        // from each other. A `gpu` entry of `--gres` counts per node.
+        spec.gres.clone_from(&self.gres);
+        spec.gpus = gpu_request(self.gpus.as_deref())?;
+        spec.gpus_per_node = gpu_request(self.gpus_per_node.as_deref())?;
+        spec.gpus_per_task = gpu_request(self.gpus_per_task.as_deref())?;
+        Ok(())
+    }
+
+    /// The one memory form that the commands' conflict rule leaves.
+    fn memory(&self, mem_per_cpu: Option<&str>) -> Result<Option<Memory>> {
+        let (form, value): (fn(u64) -> Memory, _) = if let Some(mem) = self.mem.as_deref() {
+            (Memory::PerNode, mem)
+        } else if let Some(mem) = mem_per_cpu {
+            (Memory::PerCpu, mem)
+        } else if let Some(mem) = self.mem_per_gpu.as_deref() {
+            (Memory::PerGpu, mem)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(form(parse_memory_mb(value)?)))
+    }
+}
+
+/// `"4"`, `"mi300x:4"`, or `"mi300x"` for one of them. Zero asks for no GPU.
+fn gpu_request(value: Option<&str>) -> Result<Option<GpuRequest>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    GpuRequest::parse_flag(value).with_context(|| format!("invalid GPU specification '{value}'"))
+}
+
+/// `--licenses` as the `gres` entries a job spec keeps them in.
+pub(crate) fn license_gres(licenses: &[String]) -> impl Iterator<Item = String> + '_ {
+    let prefix = spur_core::job_wire::LICENSE_GRES_PREFIX;
+    licenses
+        .iter()
+        .map(move |license| format!("{prefix}{license}"))
 }
 
 /// How sbatch and srun start the job's processes.
@@ -172,4 +272,52 @@ pub struct ContainerOpts {
     /// the cluster as you)
     #[arg(long)]
     pub container_auth_socket: bool,
+}
+
+impl ContainerOpts {
+    pub(crate) fn apply(&self, request: &mut JobRequest) {
+        let spec = &mut request.spec;
+        spec.container_image.clone_from(&self.container_image);
+        spec.container_mounts.clone_from(&self.container_mounts);
+        spec.container_workdir.clone_from(&self.container_workdir);
+        spec.container_name.clone_from(&self.container_name);
+        spec.container_readonly = self.container_readonly;
+        spec.container_mount_home = self.container_mount_home;
+        spec.container_env = self.env();
+        spec.container_entrypoint
+            .clone_from(&self.container_entrypoint);
+        spec.container_remap_root = self.container_remap_root;
+        spec.container_auth_socket = self.container_auth_socket;
+    }
+
+    /// The `KEY=VAL` pairs of `--container-env`; one without a value is ignored.
+    pub(crate) fn env(&self) -> HashMap<String, String> {
+        let pairs = self
+            .container_env
+            .iter()
+            .filter_map(|pair| pair.split_once('='));
+        pairs
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gpu_flag_is_a_count_with_an_optional_type() {
+        let read = |value| {
+            let request = gpu_request(Some(value)).unwrap()?;
+            Some((request.count, request.gpu_type))
+        };
+        assert_eq!(read("4"), Some((4, None)));
+        assert_eq!(read("mi300x:8"), Some((8, Some("mi300x".into()))));
+        assert_eq!(read("mi300x"), Some((1, Some("mi300x".into()))));
+        assert_eq!(read(""), None);
+        assert_eq!(read("0"), None);
+        let err = gpu_request(Some("mi300x:some")).unwrap_err().to_string();
+        assert_eq!(err, "invalid GPU specification 'mi300x:some'");
+    }
 }

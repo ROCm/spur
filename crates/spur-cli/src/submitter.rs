@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use spur_core::job_request::{JobRequest, Work};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Submitter {
@@ -28,6 +29,16 @@ impl Submitter {
             work_dir,
             environment: crate::export_env::submission_env(tool),
         })
+    }
+
+    pub(crate) fn request(self, work: Work) -> JobRequest {
+        let mut request = JobRequest::new(work);
+        request.spec.user = self.user;
+        request.spec.uid = self.uid;
+        request.spec.gid = self.gid;
+        request.spec.work_dir = self.work_dir;
+        request.spec.environment = self.environment;
+        request
     }
 
     /// Someone other than the user running the test.

@@ -3,16 +3,18 @@
 
 use crate::env_defaults::{apply_flag, apply_str};
 use crate::input_env::{self, SRUN};
-use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
+use crate::job_opts::{
+    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
+};
 use crate::opt_source::{Source, Sources};
-use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT};
+use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
-use spur_core::job_request::{effective_ntasks, parse_memory_mb};
-use spur_core::time_limit::{parse_requested, whole_minutes};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb, Work, SALLOC_HOLD_SCRIPT};
+use spur_core::time_limit::whole_minutes;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -164,10 +166,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         &args.container.container_mounts,
         args.container.container_auth_socket,
     )?;
-    args.placement.nodelist = crate::nodelist::resolve(
-        args.placement.nodelist.take(),
-        args.placement.nodefile.take(),
-    )?;
+    args.placement.read_nodefile()?;
 
     validate_step_constraints(
         args.placement.constraint.as_deref(),
@@ -441,161 +440,45 @@ fn srun_dispatch_environment(
 
 fn build_srun_job_spec(
     args: &SrunArgs,
-    submitter: Submitter,
+    mut submitter: Submitter,
     io: &ResolvedIoPaths,
     mpi: &str,
     submit_line: &str,
 ) -> Result<JobSpec> {
-    // GPU requests use dedicated proto fields; --gres=gpu:* stays in gres.
-    let gres = args.resources.gres.clone();
-    let gpus = crate::sbatch::parse_gpu_flag(args.resources.gpus.as_deref())?;
-    let gpus_per_node = crate::sbatch::parse_gpu_flag(args.resources.gpus_per_node.as_deref())?;
-    let gpus_per_task = crate::sbatch::parse_gpu_flag(args.resources.gpus_per_task.as_deref())?;
-    crate::sbatch::validate_gpu_flags(
-        gpus.is_some(),
-        gpus_per_node.is_some(),
-        gpus_per_task.is_some(),
-        &gres,
-    )?;
-    require_gpus(
-        args.resources.cpus_per_gpu.is_some(),
-        args.resources.mem_per_gpu.is_some(),
-        requests_gpus(
-            gpus.is_some(),
-            gpus_per_node.is_some(),
-            gpus_per_task.is_some(),
-            &gres,
-        ),
-    )?;
-
-    let time_limit = args
-        .job
-        .time
-        .as_deref()
-        .map(|time| parse_requested("--time", time))
-        .transpose()?
-        .flatten()
-        .map(|limit| prost_types::Duration {
-            seconds: whole_minutes(limit).num_seconds(),
-            nanos: 0,
-        });
-
-    let environment = srun_dispatch_environment(args, submitter.environment);
-
-    let memory_mb = args
-        .resources
-        .mem
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-    let memory_per_cpu_mb = args
-        .mem_per_cpu
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-    let memory_per_gpu_mb = args
-        .resources
-        .mem_per_gpu
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-
     // A --pty job's own placeholder never runs the command — the interactive
     // session does, via its own CreateJobStep + container spec — so giving the
     // placeholder the same script and container image just runs it a second,
     // unwatched time in a redundant container. Give it an inert placeholder.
-    let (script, container) = if args.pty {
-        ("#!/bin/bash\nsleep infinity\n".to_string(), None)
+    let script = if args.pty {
+        SALLOC_HOLD_SCRIPT.to_owned()
     } else {
-        (build_command_script(&args.command)?, Some(args))
+        build_command_script(&args.command)?
     };
+    submitter.environment = srun_dispatch_environment(args, submitter.environment);
 
-    let (req_switch, wait4switch) = crate::switches::to_proto(args.placement.switches.as_deref())?;
-
-    Ok(JobSpec {
-        req_switch,
-        wait4switch,
-        name: args
-            .job
-            .job_name
-            .clone()
-            .unwrap_or_else(|| args.command[0].clone()),
-        partition: args.job.partition.clone().unwrap_or_default(),
-        account: args.job.account.clone().unwrap_or_default(),
-        qos: args.job.qos.clone().unwrap_or_default(),
-        user: submitter.user,
-        uid: submitter.uid,
-        gid: submitter.gid,
-        num_nodes: args.resources.nodes,
-        num_tasks: effective_ntasks(
-            args.resources.ntasks,
-            args.ntasks_per_node,
-            args.resources.nodes,
-        ),
-        tasks_per_node: args.ntasks_per_node.unwrap_or(0),
-        cpus_per_task: args.resources.cpus_per_task.unwrap_or(0),
-        memory_per_node_mb: memory_mb,
-        memory_per_cpu_mb,
-        gres,
-        gpus,
-        gpus_per_node,
-        gpus_per_task,
+    let mut request = submitter.request(Work::Srun {
         script,
-        work_dir: submitter.work_dir,
-        stdout_path: io.stdout.clone(),
-        stderr_path: io.stderr.clone(),
-        stdin_path: io.stdin.clone(),
-        environment,
-        time_limit,
-        constraint: args.placement.constraint.clone().unwrap_or_default(),
-        submit_line: submit_line.to_string(),
-        nodelist: args.placement.nodelist.clone().unwrap_or_default(),
-        exclude: args.placement.exclude.clone().unwrap_or_default(),
-        reservation: args.job.reservation.clone().unwrap_or_default(),
-        exclusive: args.resources.exclusive,
-        mpi: mpi.to_string(),
-        licenses: args.licenses.clone(),
-        container_image: container
-            .and_then(|a| a.container.container_image.clone())
-            .unwrap_or_default(),
-        container_mounts: container
-            .map(|a| a.container.container_mounts.clone())
-            .unwrap_or_default(),
-        container_workdir: container
-            .and_then(|a| a.container.container_workdir.clone())
-            .unwrap_or_default(),
-        container_name: container
-            .and_then(|a| a.container.container_name.clone())
-            .unwrap_or_default(),
-        container_readonly: container.is_some_and(|a| a.container.container_readonly),
-        container_mount_home: container.is_some_and(|a| a.container.container_mount_home),
-        container_env: container
-            .map(|a| {
-                a.container
-                    .container_env
-                    .iter()
-                    .filter_map(|s| {
-                        s.split_once('=')
-                            .map(|(k, v)| (k.to_string(), v.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        container_entrypoint: container
-            .and_then(|a| a.container.container_entrypoint.clone())
-            .unwrap_or_default(),
-        container_remap_root: container.is_some_and(|a| a.container.container_remap_root),
-        container_auth_socket: container.is_some_and(|a| a.container.container_auth_socket),
-        srun_job: true,
         pty: args.pty,
-        client_keepalive: true,
-        cpus_per_gpu: args.resources.cpus_per_gpu,
-        memory_per_gpu_mb,
-        ..Default::default()
-    })
+    });
+    let name = args.command.first().cloned().unwrap_or_default();
+    args.job.apply(&mut request, name);
+    args.placement.apply(&mut request)?;
+    let mem_per_cpu = args.mem_per_cpu.as_deref();
+    args.resources
+        .apply(&mut request, args.ntasks_per_node, mem_per_cpu)?;
+    if !args.pty {
+        args.container.apply(&mut request);
+    }
+
+    let spec = &mut request.spec;
+    spec.submit_line = Some(submit_line.to_owned());
+    spec.time_limit = args.job.time_limit()?.map(whole_minutes);
+    spec.gres.extend(license_gres(&args.licenses));
+    spec.stdout_path = Some(io.stdout.clone());
+    spec.stderr_path = Some(io.stderr.clone());
+    spec.stdin_path = Some(io.stdin.clone());
+    spec.mpi = Some(mpi.to_owned());
+    Ok(request.into_spec()?.to_wire())
 }
 
 /// What a standalone srun submits for `argv`.
@@ -629,15 +512,7 @@ fn container_spec_from_srun_args(args: &SrunArgs) -> Option<ContainerSpec> {
         // never reaches here as true.
         readonly: false,
         mount_home: args.container.container_mount_home,
-        env: args
-            .container
-            .container_env
-            .iter()
-            .filter_map(|s| {
-                s.split_once('=')
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-            })
-            .collect(),
+        env: args.container.env(),
         entrypoint: args
             .container
             .container_entrypoint
@@ -4059,7 +3934,7 @@ mod tests {
         let argv = ["sbatch", "--export=NONE", "--wrap", "hostname"].map(String::from);
         let sbatch_args = crate::sbatch::resolve_sbatch_args(&[], &argv).expect("args");
         let line = crate::submitline::render(&argv);
-        let spec = crate::sbatch::build_sbatch_job_spec(sbatch_args, None, &line).expect("spec");
+        let spec = crate::sbatch::build_sbatch_job_spec(sbatch_args, &line).expect("spec");
         assert_eq!(
             spec.environment.get("SLURM_EXPORT_ENV").map(String::as_str),
             Some("NONE")

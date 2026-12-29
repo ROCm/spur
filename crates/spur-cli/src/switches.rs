@@ -63,15 +63,11 @@ pub fn resolve(
     Fields::of(cli).or(env).or(Fields::of(directive)).render()
 }
 
-/// The proto `req_switch` and `wait4switch` fields for a `--switches` value.
-pub fn to_proto(value: Option<&str>) -> Result<(u32, Option<u32>)> {
-    let Some(value) = value else {
-        return Ok((0, None));
-    };
-    let request = SwitchRequest::parse(value)
+pub fn parse(value: Option<&str>) -> Result<Option<SwitchRequest>> {
+    let request = value.map(SwitchRequest::parse).transpose();
+    request
         .map_err(anyhow::Error::msg)
-        .context("--switches expects count[@time]")?;
-    Ok((request.count, request.max_wait_secs))
+        .context("--switches expects count[@time]")
 }
 
 #[cfg(test)]
@@ -79,13 +75,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_count_and_optional_wait() {
-        assert_eq!(to_proto(None).unwrap(), (0, None));
-        assert_eq!(to_proto(Some("2")).unwrap(), (2, None));
-        assert_eq!(to_proto(Some("1@10:00")).unwrap(), (1, Some(600)));
-        assert_eq!(to_proto(Some("3@1-00:00:00")).unwrap(), (3, Some(86_400)));
+    fn reads_count_and_optional_wait() {
+        let read = |value| {
+            let request = parse(Some(value)).unwrap().unwrap();
+            (request.count, request.max_wait_secs)
+        };
+        assert!(parse(None).unwrap().is_none());
+        assert_eq!(read("2"), (2, None));
+        assert_eq!(read("1@10:00"), (1, Some(600)));
+        assert_eq!(read("3@1-00:00:00"), (3, Some(86_400)));
         for bad in ["0", "x", "2@soon", "@5"] {
-            assert!(to_proto(Some(bad)).is_err(), "{bad}");
+            assert!(parse(Some(bad)).is_err(), "{bad}");
         }
     }
 }

@@ -57,8 +57,7 @@ srun
     num_tasks: 8
     tasks_per_node: 4
 -L matlab:1 -L fluent:2 --gres=nic:1 --mpi=pmix
-    gres: [ "nic:1", ]
-    licenses: [ "matlab:1", "fluent:2", ]
+    gres: [ "nic:1", "license:matlab:1", "license:fluent:2", ]
     mpi: "pmix"
 -D /scratch -o out.%j -e err.%j
     stderr_path: "err.%j"

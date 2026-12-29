@@ -109,34 +109,6 @@ pub(crate) const CPU_CONFLICT: &str = "--cpus-per-gpu cannot be combined with --
 pub(crate) const MEM_CONFLICT: &str =
     "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive";
 
-/// Per-GPU options need a GPU request; refused before the controller sees them.
-pub(crate) fn require_gpus(cpus_per_gpu: bool, mem_per_gpu: bool, has_gpus: bool) -> Result<()> {
-    if has_gpus {
-        return Ok(());
-    }
-    if cpus_per_gpu {
-        bail!("--cpus-per-gpu requires a GPU request");
-    }
-    if mem_per_gpu {
-        bail!("--mem-per-gpu requires a GPU request");
-    }
-    Ok(())
-}
-
-/// A job's GPU request from any of its forms (`--gpus*`, or `gpu` in `--gres`).
-pub(crate) fn requests_gpus(
-    gpus: bool,
-    gpus_per_node: bool,
-    gpus_per_task: bool,
-    gres: &[String],
-) -> bool {
-    gpus || gpus_per_node
-        || gpus_per_task
-        || gres.iter().any(
-            |g| matches!(spur_core::resource::parse_gres(g), Some((name, _, _)) if name == "gpu"),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,23 +151,6 @@ mod tests {
             surviving(&[Env, Default], CPU_CONFLICT, ENV_CONFLICT).unwrap(),
             [true, false]
         );
-    }
-    #[test]
-    fn per_gpu_options_need_gpus() {
-        assert_eq!(
-            require_gpus(true, false, false).unwrap_err().to_string(),
-            "--cpus-per-gpu requires a GPU request"
-        );
-        assert_eq!(
-            require_gpus(false, true, false).unwrap_err().to_string(),
-            "--mem-per-gpu requires a GPU request"
-        );
-        assert!(require_gpus(true, true, true).is_ok());
-    }
-    #[test]
-    fn gres_gpu_counts_as_a_gpu_request() {
-        assert!(requests_gpus(false, false, false, &["gpu:mi300x:2".into()]));
-        assert!(!requests_gpus(false, false, false, &["fpga:1".into()]));
     }
 
     /// Refused without the capability (an old controller would drop the

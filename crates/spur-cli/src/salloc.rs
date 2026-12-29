@@ -4,13 +4,13 @@
 use crate::input_env::{self, SALLOC};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
 use crate::opt_source::{self, Sources};
-use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT};
+use crate::resource_opts::{surviving, CPU_CONFLICT};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::Parser;
-use spur_core::job_request::{effective_ntasks, parse_memory_mb};
+use spur_core::job_request::{effective_ntasks, Work};
 use spur_core::spur_env::SpurEnv;
-use spur_core::time_limit::{parse_requested, whole_minutes};
+use spur_core::time_limit::whole_minutes;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
 use std::io::IsTerminal;
@@ -68,10 +68,7 @@ pub async fn main() -> Result<()> {
 pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let submit_line = crate::submitline::render(&args);
     let mut args = resolve_salloc_args(&args).unwrap_or_else(|e| e.exit());
-    let nodelist = crate::nodelist::resolve(
-        args.placement.nodelist.take(),
-        args.placement.nodefile.take(),
-    )?;
+    args.placement.read_nodefile()?;
 
     let controller = args.controller.clone();
     let interactive_step = use_interactive_step(
@@ -86,7 +83,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         submitter::work_dir(None, std::env::current_dir).unwrap_or_default(),
     )?;
     submitter.environment = crate::export_env::without_credentials(submitter.environment);
-    let job_spec = build_salloc_job_spec(&args, nodelist, &submit_line, submitter)?;
+    let job_spec = build_salloc_job_spec(&args, &submit_line, submitter)?;
     let submit_user = job_spec.user.clone();
 
     let channel = spur_client::auth::connect(&controller)
@@ -312,100 +309,20 @@ fn allocation_shell_env(job_id: u32, job: &JobInfo) -> SpurEnv {
 /// submitter's directory and environment, as under Slurm's default `--export=ALL`.
 fn build_salloc_job_spec(
     args: &SallocArgs,
-    nodelist: Option<String>,
     submit_line: &str,
     submitter: Submitter,
 ) -> Result<JobSpec> {
-    let gres = args.resources.gres.clone();
-    let gpus = crate::sbatch::parse_gpu_flag(args.resources.gpus.as_deref())?;
-    let gpus_per_node = crate::sbatch::parse_gpu_flag(args.resources.gpus_per_node.as_deref())?;
-    let gpus_per_task = crate::sbatch::parse_gpu_flag(args.resources.gpus_per_task.as_deref())?;
-    crate::sbatch::validate_gpu_flags(
-        gpus.is_some(),
-        gpus_per_node.is_some(),
-        gpus_per_task.is_some(),
-        &gres,
-    )?;
-    require_gpus(
-        args.resources.cpus_per_gpu.is_some(),
-        args.resources.mem_per_gpu.is_some(),
-        requests_gpus(
-            gpus.is_some(),
-            gpus_per_node.is_some(),
-            gpus_per_task.is_some(),
-            &gres,
-        ),
-    )?;
+    let mut request = submitter.request(Work::Salloc);
+    args.job.apply(&mut request, "interactive".into());
+    args.placement.apply(&mut request)?;
+    args.resources.apply(&mut request, None, None)?;
 
-    let time_limit = args
-        .job
-        .time
-        .as_deref()
-        .map(|time| parse_requested("--time", time))
-        .transpose()?
-        .flatten()
-        .map(|limit| prost_types::Duration {
-            seconds: whole_minutes(limit).num_seconds(),
-            nanos: 0,
-        });
-
-    let memory_mb = args
-        .resources
-        .mem
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-    let memory_per_gpu_mb = args
-        .resources
-        .mem_per_gpu
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-
-    let (req_switch, wait4switch) = crate::switches::to_proto(args.placement.switches.as_deref())?;
-
-    Ok(JobSpec {
-        req_switch,
-        wait4switch,
-        name: args
-            .job
-            .job_name
-            .clone()
-            .unwrap_or_else(|| "interactive".into()),
-        partition: args.job.partition.clone().unwrap_or_default(),
-        account: args.job.account.clone().unwrap_or_default(),
-        qos: args.job.qos.clone().unwrap_or_default(),
-        user: submitter.user,
-        uid: submitter.uid,
-        gid: submitter.gid,
-        num_nodes: args.resources.nodes,
-        num_tasks: effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
-        cpus_per_task: args.resources.cpus_per_task.unwrap_or(0),
-        memory_per_node_mb: memory_mb,
-        cpus_per_gpu: args.resources.cpus_per_gpu,
-        memory_per_gpu_mb,
-        gres,
-        gpus,
-        gpus_per_node,
-        gpus_per_task,
-        script: "#!/bin/bash\nsleep infinity\n".into(),
-        time_limit,
-        exclusive: args.resources.exclusive,
-        constraint: args.placement.constraint.clone().unwrap_or_default(),
-        submit_line: submit_line.to_string(),
-        nodelist: nodelist.unwrap_or_default(),
-        exclude: args.placement.exclude.clone().unwrap_or_default(),
-        reservation: args.job.reservation.clone().unwrap_or_default(),
-        container_auth_socket: args.container_auth_socket,
-        k8s: args.k8s_job.spec()?,
-        interactive: true,
-        client_keepalive: true,
-        work_dir: submitter.work_dir,
-        environment: submitter.environment,
-        ..Default::default()
-    })
+    let spec = &mut request.spec;
+    spec.submit_line = Some(submit_line.to_owned());
+    spec.time_limit = args.job.time_limit()?.map(whole_minutes);
+    spec.container_auth_socket = args.container_auth_socket;
+    spec.k8s = args.k8s_job.spec()?;
+    Ok(request.into_spec()?.to_wire())
 }
 
 // salloc has no `--mem-per-cpu` flag, so its own messages name only its two
@@ -418,11 +335,8 @@ const MEM_ENV_CONFLICT: &str = "SALLOC_MEM_PER_NODE and SALLOC_MEM_PER_GPU are m
 pub(crate) fn spec_of(argv: &[&str], submitter: Submitter) -> Result<JobSpec> {
     let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
     let mut args = resolve_salloc_args(&argv)?;
-    let nodelist = crate::nodelist::resolve(
-        args.placement.nodelist.take(),
-        args.placement.nodefile.take(),
-    )?;
-    build_salloc_job_spec(&args, nodelist, "salloc --test", submitter)
+    args.placement.read_nodefile()?;
+    build_salloc_job_spec(&args, "salloc --test", submitter)
 }
 
 /// Resolve `SallocArgs` from argv, then apply `SALLOC_*` env defaults and the
@@ -522,7 +436,7 @@ mod tests {
     }
 
     fn spec_from(args: &SallocArgs, submit_line: &str) -> Result<JobSpec> {
-        build_salloc_job_spec(args, None, submit_line, Submitter::alice())
+        build_salloc_job_spec(args, submit_line, Submitter::alice())
     }
 
     #[test]

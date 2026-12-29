@@ -13,7 +13,7 @@ use crate::k8s_job::{K8sDistro, K8sJobSpec};
 use crate::script_placement::ScriptPlacement;
 
 /// Marks a license in `JobSpec::gres`. A client may name licenses in a field of their own instead.
-const LICENSE_GRES_PREFIX: &str = "license:";
+pub const LICENSE_GRES_PREFIX: &str = "license:";
 
 /// Client-asserted, replicated in every Raft entry, and printed to a terminal,
 /// so it is bounded in bytes and stripped of terminal-controlling characters.

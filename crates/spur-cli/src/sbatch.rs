@@ -3,16 +3,17 @@
 
 use crate::env_defaults::{apply_parsed_opt, apply_str};
 use crate::input_env::{self, SBATCH};
-use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
+use crate::job_opts::{
+    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
+};
 use crate::k8s_job_opts::K8sFlagError;
 use crate::opt_source::{self, Source, Sources};
-use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT};
+use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
 use crate::submitter::{self, Submitter};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use spur_core::job_request::{effective_ntasks, parse_memory_mb};
+use spur_core::job_request::{effective_ntasks, Work};
 use spur_core::script_placement::ScriptPlacement;
-use spur_core::time_limit::parse_requested;
 use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
 
 /// Submit a batch job script.
@@ -530,42 +531,6 @@ fn parse_datetime_arg(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     )?)
 }
 
-/// Parse a GPU flag value ("4" or "mi300x:4") into a proto GpuRequest.
-pub(crate) fn parse_gpu_flag(value: Option<&str>) -> Result<Option<spur_proto::proto::GpuRequest>> {
-    match value {
-        Some(v) if !v.is_empty() => {
-            let req = spur_core::gpu_request::GpuRequest::parse_flag(v)
-                .with_context(|| format!("invalid GPU specification '{v}'"))?;
-            Ok(req.as_ref().map(Into::into))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Reject mutually-exclusive GPU flags client-side for a clear early error.
-/// A `gpu:` entry in `gres` counts as an implicit per-node request.
-pub(crate) fn validate_gpu_flags(
-    gpus: bool,
-    gpus_per_node: bool,
-    gpus_per_task: bool,
-    gres: &[String],
-) -> Result<()> {
-    let gres_gpu = gres
-        .iter()
-        .filter_map(|g| spur_core::resource::parse_gres(g))
-        .any(|(name, _, _)| name == "gpu");
-    let count = [gpus, gpus_per_node, gpus_per_task, gres_gpu]
-        .iter()
-        .filter(|&&b| b)
-        .count();
-    if count > 1 {
-        anyhow::bail!(
-            "only one GPU request form (gpus, gpus_per_node, gpus_per_task, or a gpu gres entry) may be set"
-        );
-    }
-    Ok(())
-}
-
 /// Resolve a container image name to an absolute squashfs path if possible.
 ///
 /// When an image is imported via `spur image import`, it is stored in the
@@ -633,27 +598,19 @@ fn candidate_script_path(cli_args: &[String]) -> Option<String> {
     pre.script
 }
 
-/// Default job name: explicit `-J`, else `"wrap"` for wrap-mode, else the
-/// script filename, else `"sbatch"` (stdin).
-fn default_job_name(job_name: Option<&str>, script: Option<&str>, is_wrap: bool) -> String {
-    if let Some(name) = job_name {
-        return name.to_string();
-    }
+/// What a job without `-J` is called: `"wrap"` for wrap-mode, else the script filename, else
+/// `"sbatch"` (stdin).
+fn default_job_name(script: Option<&str>, is_wrap: bool) -> String {
     if is_wrap {
         return "wrap".to_string();
     }
     script.unwrap_or("sbatch").to_string()
 }
 
-pub(crate) fn build_sbatch_job_spec(
-    args: SbatchArgs,
-    nodelist: Option<String>,
-    submit_line: &str,
-) -> Result<JobSpec> {
+pub(crate) fn build_sbatch_job_spec(args: SbatchArgs, submit_line: &str) -> Result<JobSpec> {
     let work_dir = submitter::work_dir(args.process.chdir.as_deref(), std::env::current_dir)?;
     build_sbatch_job_spec_from(
         args,
-        nodelist,
         submit_line,
         Submitter::current("sbatch", work_dir)?,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
@@ -669,19 +626,14 @@ pub(crate) fn build_sbatch_job_spec(
 /// one instead of the process's real stdin.
 fn build_sbatch_job_spec_from(
     mut args: SbatchArgs,
-    nodelist: Option<String>,
     submit_line: &str,
-    submitter: Submitter,
+    mut submitter: Submitter,
     stdin_is_terminal: bool,
     read_stdin: impl FnOnce() -> std::io::Result<String>,
 ) -> Result<JobSpec> {
-    // Build the job spec
     let is_wrap = args.wrap.is_some();
     if is_wrap && !args.script_args.is_empty() {
         bail!("sbatch: script arguments may not be used with --wrap");
-    }
-    if args.container.container_readonly {
-        return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
     crate::socket_mounts::refuse_ungranted_socket_mounts(
         &args.container.container_mounts,
@@ -704,199 +656,68 @@ fn build_sbatch_job_spec_from(
         bail!("Batch script is empty!");
     }
 
-    let name = default_job_name(
-        args.job.job_name.as_deref(),
-        args.script.as_deref(),
-        is_wrap,
-    );
-
-    // GPU requests are carried in dedicated proto fields (not folded into
-    // gres) so the controller can distinguish total vs per-node vs per-task.
-    // `--gres=gpu:N` still flows through `gres` as an implicit per-node request.
-    let gres = args.resources.gres;
-    let gpus = parse_gpu_flag(args.resources.gpus.as_deref())?;
-    let gpus_per_node = parse_gpu_flag(args.resources.gpus_per_node.as_deref())?;
-    let gpus_per_task = parse_gpu_flag(args.resources.gpus_per_task.as_deref())?;
-    validate_gpu_flags(
-        gpus.is_some(),
-        gpus_per_node.is_some(),
-        gpus_per_task.is_some(),
-        &gres,
-    )?;
-    require_gpus(
-        args.resources.cpus_per_gpu.is_some(),
-        args.resources.mem_per_gpu.is_some(),
-        requests_gpus(
-            gpus.is_some(),
-            gpus_per_node.is_some(),
-            gpus_per_task.is_some(),
-            &gres,
-        ),
-    )?;
-    // Don't push licenses into gres here: the controller folds them in as it decodes the spec.
-
-    // Not in whole minutes, as salloc and srun send it, so that "0:00:10" stays 10 seconds.
-    let time_limit = args
-        .job
-        .time
-        .as_deref()
-        .map(|time| parse_requested("--time", time))
-        .transpose()?
-        .flatten()
-        .map(|limit| prost_types::Duration {
-            seconds: limit.num_seconds(),
-            nanos: 0,
-        });
-
-    // Parse memory
-    let memory_per_node = args
-        .resources
-        .mem
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?;
-    let memory_per_cpu = args
-        .mem_per_cpu
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?;
-    let memory_per_gpu = args
-        .resources
-        .mem_per_gpu
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?;
-
-    // Build environment
-    let mut environment =
-        crate::export_env::resolve_export_env(&args.process.export, submitter.environment);
-
+    let export = args.process.export;
+    submitter.environment = crate::export_env::resolve_export_env(&export, submitter.environment);
     // Only a non-default mode is recorded, as in Slurm, so a plain job leaves any
     // user-set value alone. No SPUR_ twin: srun reads SPUR_EXPORT_ENV first, so a
     // stale twin would override a script's `export SLURM_EXPORT_ENV=ALL`.
-    if !crate::export_env::is_export_all(&args.process.export) {
-        environment.insert("SLURM_EXPORT_ENV".to_string(), args.process.export.clone());
+    if !crate::export_env::is_export_all(&export) {
+        submitter
+            .environment
+            .insert("SLURM_EXPORT_ENV".into(), export);
     }
 
-    // Parse dependencies
-    let dependencies: Vec<String> = args
-        .dependency
-        .map(|d| d.split(',').map(String::from).collect())
-        .unwrap_or_default();
-
-    let (req_switch, wait4switch) = crate::switches::to_proto(args.placement.switches.as_deref())?;
-
-    Ok(JobSpec {
-        name,
-        partition: args.job.partition.unwrap_or_default(),
-        account: args.job.account.unwrap_or_default(),
-        user: submitter.user,
-        uid: submitter.uid,
-        gid: submitter.gid,
-        num_nodes: args.resources.nodes,
-        num_tasks: effective_ntasks(
-            args.resources.ntasks,
-            args.ntasks_per_node,
-            args.resources.nodes,
-        ),
-        tasks_per_node: args.ntasks_per_node.unwrap_or(0),
-        cpus_per_task: args.resources.cpus_per_task.unwrap_or(0),
-        memory_per_node_mb: memory_per_node.unwrap_or(0),
-        memory_per_cpu_mb: memory_per_cpu.unwrap_or(0),
-        gres,
-        gpus,
-        gpus_per_node,
-        gpus_per_task,
+    let mut request = submitter.request(Work::Batch {
         script,
-        argv: Vec::new(),
-        script_args: args.script_args.clone(),
-        work_dir: submitter.work_dir,
-        stdout_path: args.process.output.unwrap_or_default(),
-        stderr_path: args.process.error.unwrap_or_default(),
-        stdin_path: String::new(),
-        environment,
-        time_limit,
-        time_min: None,
-        qos: args.job.qos.unwrap_or_default(),
-        priority: 0,
-        reservation: args.job.reservation.unwrap_or_default(),
-        dependency: dependencies,
-        nodelist: nodelist.unwrap_or_default(),
-        exclude: args.placement.exclude.unwrap_or_default(),
-        constraint: args.placement.constraint.unwrap_or_default(),
-        mpi: args.mpi,
-        distribution: args.distribution.unwrap_or_default(),
-        het_group: args.het_group.unwrap_or(0),
-        array_spec: args.array.unwrap_or_default(),
-        requeue: args.requeue && !args.no_requeue,
-        exclusive: args.resources.exclusive,
-        hold: args.hold,
-        comment: args.comment.unwrap_or_default(),
-        wckey: String::new(),
-        container_image: resolve_container_image(args.container.container_image.as_deref()),
-        container_mounts: args.container.container_mounts,
-        container_workdir: args.container.container_workdir.unwrap_or_default(),
-        container_name: args.container.container_name.unwrap_or_default(),
-        container_readonly: args.container.container_readonly,
-        container_mount_home: args.container.container_mount_home,
-        container_env: args
-            .container
-            .container_env
-            .iter()
-            .filter_map(|s| {
-                s.split_once('=')
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-            })
-            .collect(),
-        container_entrypoint: args.container.container_entrypoint.unwrap_or_default(),
-        container_remap_root: args.container.container_remap_root,
-        container_auth_socket: args.container.container_auth_socket,
-        burst_buffer: args.bb.unwrap_or_default(),
-        licenses: args.licenses,
-        mail_type: args
-            .mail_type
-            .map(|s| s.split(',').map(|t| t.trim().to_uppercase()).collect())
-            .unwrap_or_default(),
-        mail_user: args.mail_user.unwrap_or_default(),
-        interactive: false,
-        begin_time: args
-            .begin
-            .as_ref()
-            .map(|s| parse_datetime_arg(s))
-            .transpose()?
-            .map(|dt| prost_types::Timestamp {
-                seconds: dt.timestamp(),
-                nanos: dt.timestamp_subsec_nanos() as i32,
-            }),
-        deadline: args
-            .deadline
-            .as_ref()
-            .map(|s| parse_datetime_arg(s))
-            .transpose()?
-            .map(|dt| prost_types::Timestamp {
-                seconds: dt.timestamp(),
-                nanos: dt.timestamp_subsec_nanos() as i32,
-            }),
-        spread_job: args.spread_job,
-        topology: args.topology.clone().unwrap_or_default(),
-        req_switch,
-        wait4switch,
-        host_network: false,
-        privileged: false,
-        host_ipc: false,
-        shm_size: String::new(),
-        extra_resources: std::collections::HashMap::new(),
-        open_mode: args.open_mode.unwrap_or_default(),
-        srun_job: false,
-        pty: false,
-        initial_winsize: None,
-        submit_line: submit_line.to_string(),
-        client_keepalive: false,
-        cpus_per_gpu: args.resources.cpus_per_gpu,
-        memory_per_gpu_mb: memory_per_gpu.unwrap_or(0),
-        script_placement: ScriptPlacement::to_wire(args.script_placement),
-        k8s,
-    })
+        args: args.script_args,
+    });
+    let name = default_job_name(args.script.as_deref(), is_wrap);
+    args.job.apply(&mut request, name);
+    args.placement.apply(&mut request)?;
+    let mem_per_cpu = args.mem_per_cpu.as_deref();
+    args.resources
+        .apply(&mut request, args.ntasks_per_node, mem_per_cpu)?;
+    args.container.apply(&mut request);
+
+    let spec = &mut request.spec;
+    spec.submit_line = Some(submit_line.to_owned());
+    // Not in whole minutes, as salloc and srun send it, so that "0:00:10" stays 10 seconds.
+    spec.time_limit = args.job.time_limit()?;
+    spec.gres.extend(license_gres(&args.licenses));
+    spec.container_image = Some(resolve_container_image(spec.container_image.as_deref()));
+    spec.stdout_path = args.process.output;
+    spec.stderr_path = args.process.error;
+    spec.open_mode = args.open_mode;
+    spec.dependency = comma_list(args.dependency.as_deref())
+        .map(String::from)
+        .collect();
+    spec.array_spec = args.array;
+    spec.het_group = args.het_group;
+    spec.begin_time = args.begin.as_deref().map(parse_datetime_arg).transpose()?;
+    spec.deadline = args
+        .deadline
+        .as_deref()
+        .map(parse_datetime_arg)
+        .transpose()?;
+    spec.requeue = args.requeue && !args.no_requeue;
+    spec.hold = args.hold;
+    spec.comment = args.comment;
+    spec.mail_type = comma_list(args.mail_type.as_deref())
+        .map(|event| event.trim().to_uppercase())
+        .collect();
+    spec.mail_user = args.mail_user;
+    spec.mpi = Some(args.mpi);
+    spec.distribution = args.distribution;
+    spec.spread_job = args.spread_job;
+    spec.topology = args.topology;
+    spec.burst_buffer = args.bb;
+    spec.script_placement = args.script_placement;
+    spec.k8s = k8s;
+    Ok(request.into_spec()?.to_wire())
+}
+
+fn comma_list(value: Option<&str>) -> impl Iterator<Item = &str> {
+    value.into_iter().flat_map(|value| value.split(','))
 }
 
 /// What `main_with_args` submits for `argv`.
@@ -904,14 +725,11 @@ fn build_sbatch_job_spec_from(
 pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec> {
     let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
     let mut args = resolve_sbatch_args(&[], &argv)?;
-    let nodelist = crate::nodelist::resolve(
-        args.placement.nodelist.take(),
-        args.placement.nodefile.take(),
-    )?;
+    args.placement.read_nodefile()?;
     let current = submitter.work_dir;
     let chdir = args.process.chdir.as_deref();
     submitter.work_dir = submitter::work_dir(chdir, || Ok(current.into()))?;
-    build_sbatch_job_spec_from(args, nodelist, "sbatch --test", submitter, true, || {
+    build_sbatch_job_spec_from(args, "sbatch --test", submitter, true, || {
         Err(std::io::Error::other("a test must not read stdin"))
     })
 }
@@ -926,10 +744,7 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
         .unwrap_or_default();
 
     let mut args = resolve_sbatch_args(&directive_args, &cli_args).unwrap_or_else(|e| e.exit());
-    let nodelist = crate::nodelist::resolve(
-        args.placement.nodelist.take(),
-        args.placement.nodefile.take(),
-    )?;
+    args.placement.read_nodefile()?;
 
     if args.mpi == "list" {
         let plugin_dir = spur_client::spur_config::load_spur_config().mpi.plugin_dir;
@@ -945,7 +760,7 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
     let controller = args.controller.clone();
     let parsable = args.parsable;
     let wait = args.wait;
-    let job_spec = build_sbatch_job_spec(args, nodelist, &crate::submitline::render(&cli_args))?;
+    let job_spec = build_sbatch_job_spec(args, &crate::submitline::render(&cli_args))?;
     let submit_user = job_spec.user.clone();
 
     // Submit to controller
@@ -1090,7 +905,7 @@ mod tests {
         let argv = ["sbatch".to_string(), path.to_string_lossy().into_owned()];
         let args = resolve_sbatch_args(&[], &argv).expect("args");
 
-        let err = build_sbatch_job_spec(args, None, &crate::submitline::render(&argv))
+        let err = build_sbatch_job_spec(args, &crate::submitline::render(&argv))
             .expect_err("empty script must not be submitted");
         assert!(err.to_string().contains("Batch script is empty!"));
     }
@@ -1102,7 +917,7 @@ mod tests {
         let time_limit = |time: &str| {
             let argv = ["sbatch", time, "--wrap", "hostname"].map(String::from);
             let args = resolve_sbatch_args(&[], &argv).expect("args");
-            build_sbatch_job_spec(args, None, "sbatch --test")
+            build_sbatch_job_spec(args, "sbatch --test")
                 .map(|spec| spec.time_limit.map(|limit| limit.seconds))
         };
         // The number is one that no 64-bit count of seconds can hold.
@@ -1127,7 +942,7 @@ mod tests {
         let argv = ["sbatch", "--no-requeue", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&["--requeue".to_string()], &argv).expect("args");
         let spec =
-            build_sbatch_job_spec(args, None, "sbatch --no-requeue --wrap hostname").expect("spec");
+            build_sbatch_job_spec(args, "sbatch --no-requeue --wrap hostname").expect("spec");
         assert!(!spec.requeue);
     }
 
@@ -1135,8 +950,7 @@ mod tests {
     fn build_sbatch_job_spec_requeue_enables_requeue() {
         let argv = ["sbatch", "--requeue", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
-        let spec =
-            build_sbatch_job_spec(args, None, "sbatch --requeue --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch --requeue --wrap hostname").expect("spec");
         assert!(spec.requeue);
     }
 
@@ -1144,7 +958,7 @@ mod tests {
     fn build_sbatch_job_spec_script_requeue_enables_requeue() {
         let argv = ["sbatch", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&["--requeue".to_string()], &argv).expect("args");
-        let spec = build_sbatch_job_spec(args, None, "sbatch --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch --wrap hostname").expect("spec");
         assert!(spec.requeue);
     }
 
@@ -1154,7 +968,6 @@ mod tests {
         let args = resolve_sbatch_args(&[], &argv).expect("args");
         let spec = build_sbatch_job_spec_from(
             args,
-            None,
             "sbatch --wrap hostname",
             Submitter::alice(),
             true,
@@ -1176,12 +989,12 @@ mod tests {
             "./run.sh",
         ];
         let args = resolve_sbatch_args(&[], &placed.map(String::from)).expect("args");
-        let spec = build_sbatch_job_spec(args, None, "sbatch").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch").expect("spec");
         assert_eq!(spec.script_placement, "batch-host");
 
         let unset = ["sbatch", "--wrap", "./run.sh"];
         let args = resolve_sbatch_args(&[], &unset.map(String::from)).expect("args");
-        let spec = build_sbatch_job_spec(args, None, "sbatch").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch").expect("spec");
         assert_eq!(
             spec.script_placement, "",
             "unset leaves it to the cluster default"
@@ -1217,7 +1030,7 @@ mod tests {
         let argv = ["sbatch", "-w", "node1", "--exclusive", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
         let line = crate::submitline::render(&argv);
-        let spec = build_sbatch_job_spec(args, None, &line).expect("spec");
+        let spec = build_sbatch_job_spec(args, &line).expect("spec");
         assert_eq!(spec.submit_line, line);
         assert_eq!(
             spec.submit_line,
@@ -1232,7 +1045,7 @@ mod tests {
         let argv = ["sbatch", "--export", "NONE", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
         let line = crate::submitline::render(&argv);
-        let spec = build_sbatch_job_spec(args, None, &line).expect("spec");
+        let spec = build_sbatch_job_spec(args, &line).expect("spec");
         assert_eq!(
             spec.environment.get("SLURM_EXPORT_ENV").map(String::as_str),
             Some("NONE")
@@ -1251,7 +1064,7 @@ mod tests {
             let argv: Vec<String> = argv.into_iter().map(String::from).collect();
             let directives: Vec<String> = directives.iter().map(|d| d.to_string()).collect();
             let args = resolve_sbatch_args(&directives, &argv).expect("args");
-            let spec = build_sbatch_job_spec(args, None, "sbatch").expect("spec");
+            let spec = build_sbatch_job_spec(args, "sbatch").expect("spec");
             (spec.req_switch, spec.wait4switch)
         };
         assert_eq!(spec_for(&[], &[]), (0, None));
@@ -1269,7 +1082,7 @@ mod tests {
         assert_eq!(spec_for(&script, &[]), (5, Some(180)));
         let argv = ["sbatch", "--switches=0", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
-        assert!(build_sbatch_job_spec(args, None, "sbatch").is_err());
+        assert!(build_sbatch_job_spec(args, "sbatch").is_err());
     }
 
     #[test]
@@ -1279,7 +1092,7 @@ mod tests {
         let argv = ["sbatch", "--export=all", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
         let line = crate::submitline::render(&argv);
-        let spec = build_sbatch_job_spec(args, None, &line).expect("spec");
+        let spec = build_sbatch_job_spec(args, &line).expect("spec");
         assert!(!spec.environment.contains_key("SLURM_EXPORT_ENV"));
     }
 
@@ -1290,7 +1103,7 @@ mod tests {
         let argv = ["sbatch", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
         let line = crate::submitline::render(&argv);
-        let spec = build_sbatch_job_spec(args, None, &line).expect("spec");
+        let spec = build_sbatch_job_spec(args, &line).expect("spec");
         assert!(!spec.environment.contains_key("SLURM_EXPORT_ENV"));
         assert!(!spec.environment.contains_key("SPUR_EXPORT_ENV"));
     }
@@ -1302,7 +1115,7 @@ mod tests {
         let argv = ["sbatch", "--container-readonly", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
         let line = crate::submitline::render(&argv);
-        let err = build_sbatch_job_spec(args, None, &line).expect_err("readonly must be rejected");
+        let err = build_sbatch_job_spec(args, &line).expect_err("readonly must be rejected");
         let msg = format!("{err}");
         assert!(
             msg.contains("--container-readonly") && msg.contains("not yet implemented"),
@@ -1395,11 +1208,11 @@ echo "hello world"
     fn container_auth_socket_comes_from_a_directive_and_reaches_the_job_spec() {
         let args = parse_merged(&["--container-auth-socket"], &["sbatch", "--wrap=true"]);
         assert!(args.container.container_auth_socket);
-        let spec = build_sbatch_job_spec(args, None, "sbatch").expect("build spec");
+        let spec = build_sbatch_job_spec(args, "sbatch").expect("build spec");
         assert!(spec.container_auth_socket);
 
         let args = parse_merged(&[], &["sbatch", "--wrap=true"]);
-        let spec = build_sbatch_job_spec(args, None, "sbatch").expect("build spec");
+        let spec = build_sbatch_job_spec(args, "sbatch").expect("build spec");
         assert!(!spec.container_auth_socket, "the socket is opt-in");
     }
 
@@ -1606,41 +1419,6 @@ echo "hello world"
     }
 
     #[test]
-    fn parse_gpu_flag_count_only() {
-        let req = parse_gpu_flag(Some("4")).unwrap().unwrap();
-        assert_eq!(req.count, 4);
-        assert_eq!(req.gpu_type, "");
-    }
-
-    #[test]
-    fn parse_gpu_flag_typed() {
-        let req = parse_gpu_flag(Some("mi300x:8")).unwrap().unwrap();
-        assert_eq!(req.count, 8);
-        assert_eq!(req.gpu_type, "mi300x");
-    }
-
-    #[test]
-    fn parse_gpu_flag_empty_is_none() {
-        assert!(parse_gpu_flag(None).unwrap().is_none());
-        assert!(parse_gpu_flag(Some("")).unwrap().is_none());
-    }
-
-    #[test]
-    fn validate_gpu_flags_rejects_multiple_sources() {
-        // --gpus and --gpus-per-node together.
-        assert!(validate_gpu_flags(true, true, false, &[]).is_err());
-        // --gpus and --gres=gpu together.
-        assert!(validate_gpu_flags(true, false, false, &["gpu:2".into()]).is_err());
-    }
-
-    #[test]
-    fn validate_gpu_flags_allows_single_source() {
-        assert!(validate_gpu_flags(true, false, false, &[]).is_ok());
-        assert!(validate_gpu_flags(false, false, false, &["gpu:2".into()]).is_ok());
-        assert!(validate_gpu_flags(false, false, false, &["fpga:1".into()]).is_ok());
-    }
-
-    #[test]
     fn gpus_per_task_flag_parses() {
         let args = parse_merged(&[], &["sbatch", "--gpus-per-task=2"]);
         assert_eq!(args.resources.gpus_per_task.as_deref(), Some("2"));
@@ -1763,21 +1541,21 @@ echo "hello world"
     #[test]
     fn cpus_per_task_defaults_to_zero_when_unset() {
         let args = parse_merged(&[], &["sbatch", "--wrap", "hostname"]);
-        let spec = build_sbatch_job_spec(args, None, "sbatch --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch --wrap hostname").expect("spec");
         assert_eq!(spec.cpus_per_task, 0);
     }
 
     #[test]
     fn cpus_per_task_cli_flag_sets_value() {
         let args = parse_merged(&[], &["sbatch", "-c", "4", "--wrap", "hostname"]);
-        let spec = build_sbatch_job_spec(args, None, "sbatch -c 4 --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch -c 4 --wrap hostname").expect("spec");
         assert_eq!(spec.cpus_per_task, 4);
     }
 
     #[test]
     fn cpus_per_task_directive_sets_value() {
         let args = parse_merged(&["-c", "4"], &["sbatch", "--wrap", "hostname"]);
-        let spec = build_sbatch_job_spec(args, None, "sbatch --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch --wrap hostname").expect("spec");
         assert_eq!(spec.cpus_per_task, 4);
     }
 
@@ -1793,7 +1571,7 @@ echo "hello world"
                 "hostname",
             ],
         );
-        let spec = build_sbatch_job_spec(args, None, "sbatch --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch --wrap hostname").expect("spec");
         assert_eq!(spec.cpus_per_gpu, Some(8));
         assert_eq!(spec.cpus_per_task, 0);
     }
@@ -1845,7 +1623,7 @@ echo "hello world"
                 "hostname",
             ],
         );
-        let spec = build_sbatch_job_spec(args, None, "sbatch --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch --wrap hostname").expect("spec");
         assert_eq!(spec.memory_per_gpu_mb, 8192);
     }
 
@@ -1881,7 +1659,7 @@ echo "hello world"
     #[test]
     fn cpus_per_gpu_without_gpus_rejected() {
         let args = parse_merged(&[], &["sbatch", "--cpus-per-gpu=8", "--wrap", "hostname"]);
-        let err = build_sbatch_job_spec(args, None, "sbatch --wrap hostname").unwrap_err();
+        let err = build_sbatch_job_spec(args, "sbatch --wrap hostname").unwrap_err();
         assert_eq!(err.to_string(), "--cpus-per-gpu requires a GPU request");
     }
 
@@ -1912,7 +1690,7 @@ echo "hello world"
         env.set("SPUR_CPUS_PER_GPU", "8");
         env.set("SPUR_MEM_PER_GPU", "1024");
         let args = parse_merged(&[], &["sbatch", "--wrap", "hostname"]);
-        let spec = build_sbatch_job_spec(args, None, "sbatch --wrap hostname").expect("spec");
+        let spec = build_sbatch_job_spec(args, "sbatch --wrap hostname").expect("spec");
         assert_eq!(spec.cpus_per_gpu, None);
         assert_eq!(spec.memory_per_gpu_mb, 0);
     }
@@ -2242,35 +2020,17 @@ echo "hello world"
 
     #[test]
     fn test_default_job_name_stdin() {
-        assert_eq!(default_job_name(None, None, false), "sbatch");
+        assert_eq!(default_job_name(None, false), "sbatch");
     }
 
     #[test]
     fn test_default_job_name_wrap() {
-        assert_eq!(default_job_name(None, None, true), "wrap");
-    }
-
-    #[test]
-    fn test_default_job_name_explicit() {
-        assert_eq!(default_job_name(Some("mine"), None, false), "mine");
-    }
-
-    #[test]
-    fn test_default_job_name_explicit_overrides_wrap() {
-        assert_eq!(default_job_name(Some("mine"), None, true), "mine");
+        assert_eq!(default_job_name(None, true), "wrap");
     }
 
     #[test]
     fn test_default_job_name_from_script() {
-        assert_eq!(default_job_name(None, Some("job.sh"), false), "job.sh");
-    }
-
-    #[test]
-    fn test_default_job_name_explicit_overrides_script() {
-        assert_eq!(
-            default_job_name(Some("mine"), Some("job.sh"), false),
-            "mine"
-        );
+        assert_eq!(default_job_name(Some("job.sh"), false), "job.sh");
     }
 
     #[test]
@@ -2506,7 +2266,7 @@ echo "hello world"
         let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
         let argv = k8s_argv(extra);
         let args = resolve_sbatch_args(&directives, &argv).map_err(anyhow::Error::from)?;
-        build_sbatch_job_spec_from(args, None, "sbatch", Submitter::alice(), true, || {
+        build_sbatch_job_spec_from(args, "sbatch", Submitter::alice(), true, || {
             Err(std::io::Error::other("a test must not read stdin"))
         })
     }
@@ -2516,7 +2276,7 @@ echo "hello world"
     fn an_unresolved_cluster_request_is_an_error_not_an_ordinary_job() {
         let _env = EnvGuard::new();
         let args = SbatchArgs::parse_from(["sbatch", "--k8s", "--k8s-name", "dev", "--wrap", "x"]);
-        let err = build_sbatch_job_spec(args, None, "sbatch").unwrap_err();
+        let err = build_sbatch_job_spec(args, "sbatch").unwrap_err();
         assert!(err.to_string().contains("not resolved"), "{err}");
     }
 
@@ -2647,11 +2407,10 @@ echo "hello world"
         let args = resolve_sbatch_args(&[], &argv)
             .map_err(anyhow::Error::from)
             .unwrap();
-        let spec =
-            build_sbatch_job_spec_from(args, None, "sbatch", Submitter::alice(), false, || {
-                Ok("\n".to_string())
-            })
-            .unwrap();
+        let spec = build_sbatch_job_spec_from(args, "sbatch", Submitter::alice(), false, || {
+            Ok("\n".to_string())
+        })
+        .unwrap();
         assert_eq!(spec.script, crate::k8s_job_opts::WAIT_SCRIPT);
     }
 
