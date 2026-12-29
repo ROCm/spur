@@ -57,10 +57,6 @@ pub struct SbatchArgs {
     #[arg(short = 'L', long)]
     pub licenses: Vec<String>,
 
-    /// Minimum time limit
-    #[arg(long)]
-    pub time_min: Option<String>,
-
     /// Job dependency (e.g., "afterok:123")
     #[arg(short = 'd', long)]
     pub dependency: Option<String>,
@@ -378,7 +374,7 @@ fn merge_directives(
     fallback!(resources.gpus_per_node, "gpus_per_node");
     fallback!(resources.gpus_per_task, "gpus_per_task");
     fallback!(job.time, "time");
-    fallback!(time_min, "time_min");
+    fallback!(job.time_min, "time_min");
     fallback!(process.chdir, "chdir");
     fallback!(process.output, "output");
     fallback!(process.error, "error");
@@ -672,7 +668,7 @@ fn build_sbatch_job_spec_from(
         args: args.script_args,
     });
     let name = default_job_name(args.script.as_deref(), is_wrap);
-    args.job.apply(&mut request, name);
+    args.job.apply(&mut request, name)?;
     args.placement.apply(&mut request)?;
     let mem_per_cpu = args.mem_per_cpu.as_deref();
     args.resources
@@ -681,8 +677,6 @@ fn build_sbatch_job_spec_from(
 
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
-    // Not in whole minutes, as salloc and srun send it, so that "0:00:10" stays 10 seconds.
-    spec.time_limit = args.job.time_limit()?;
     spec.gres.extend(license_gres(&args.licenses));
     spec.container_image = Some(resolve_container_image(spec.container_image.as_deref()));
     spec.stdout_path = args.process.output;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::input_env::{self, SALLOC};
-use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
+use crate::job_opts::{round_time_limits, JobOpts, PlacementOpts, ResourceOpts};
 use crate::opt_source::{self, Sources};
 use crate::resource_opts::{surviving, CPU_CONFLICT};
 use crate::submitter::{self, Submitter};
@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use spur_core::job_request::{effective_ntasks, Work};
 use spur_core::spur_env::SpurEnv;
-use spur_core::time_limit::whole_minutes;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
 use std::io::IsTerminal;
@@ -313,13 +312,13 @@ fn build_salloc_job_spec(
     submitter: Submitter,
 ) -> Result<JobSpec> {
     let mut request = submitter.request(Work::Salloc);
-    args.job.apply(&mut request, "interactive".into());
+    args.job.apply(&mut request, "interactive".into())?;
     args.placement.apply(&mut request)?;
     args.resources.apply(&mut request, None, None)?;
 
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
-    spec.time_limit = args.job.time_limit()?.map(whole_minutes);
+    round_time_limits(spec);
     spec.container_auth_socket = args.container_auth_socket;
     spec.k8s = args.k8s_job.spec()?;
     Ok(request.into_spec()?.to_wire())

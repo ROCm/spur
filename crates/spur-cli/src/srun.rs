@@ -4,7 +4,8 @@
 use crate::env_defaults::{apply_flag, apply_str};
 use crate::input_env::{self, SRUN};
 use crate::job_opts::{
-    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
+    license_gres, round_time_limits, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts,
+    ResourceOpts,
 };
 use crate::opt_source::{Source, Sources};
 use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
@@ -14,7 +15,6 @@ use clap::{CommandFactory, Parser};
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb, Work, SALLOC_HOLD_SCRIPT};
-use spur_core::time_limit::whole_minutes;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -461,7 +461,7 @@ fn build_srun_job_spec(
         pty: args.pty,
     });
     let name = args.command.first().cloned().unwrap_or_default();
-    args.job.apply(&mut request, name);
+    args.job.apply(&mut request, name)?;
     args.placement.apply(&mut request)?;
     let mem_per_cpu = args.mem_per_cpu.as_deref();
     args.resources
@@ -472,7 +472,7 @@ fn build_srun_job_spec(
 
     let spec = &mut request.spec;
     spec.submit_line = Some(submit_line.to_owned());
-    spec.time_limit = args.job.time_limit()?.map(whole_minutes);
+    round_time_limits(spec);
     spec.gres.extend(license_gres(&args.licenses));
     spec.stdout_path = Some(io.stdout.clone());
     spec.stderr_path = Some(io.stderr.clone());

@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use clap::Args;
 use spur_core::gpu_request::GpuRequest;
+use spur_core::job::JobSpec;
 use spur_core::job_request::{parse_memory_mb, JobRequest, Memory, Sizing};
-use spur_core::time_limit::parse_requested;
+use spur_core::time_limit::{parse_requested, whole_minutes};
 
 /// What the job is called, whom it is charged to and how long it may run.
 #[derive(Args, Debug, Clone)]
@@ -38,25 +39,36 @@ pub struct JobOpts {
     /// Time limit (e.g., "4:00:00", "1-00:00:00")
     #[arg(short = 't', long)]
     pub time: Option<String>,
+
+    /// Shortest time limit the job could do with (recorded, but --time is never lowered to it)
+    #[arg(long)]
+    pub time_min: Option<String>,
 }
 
 impl JobOpts {
     /// `name` is what the command calls a job without `--job-name`.
-    pub(crate) fn apply(&self, request: &mut JobRequest, name: String) {
+    pub(crate) fn apply(&self, request: &mut JobRequest, name: String) -> Result<()> {
         let spec = &mut request.spec;
         spec.name = self.job_name.clone().unwrap_or(name);
         spec.partition.clone_from(&self.partition);
         spec.account.clone_from(&self.account);
         spec.qos.clone_from(&self.qos);
         spec.reservation.clone_from(&self.reservation);
+        spec.time_limit = time_limit("--time", self.time.as_deref())?;
+        spec.time_min = time_limit("--time-min", self.time_min.as_deref())?;
+        Ok(())
     }
+}
 
-    pub(crate) fn time_limit(&self) -> Result<Option<chrono::Duration>> {
-        let limit = self
-            .time
-            .as_deref()
-            .map(|time| parse_requested("--time", time));
-        Ok(limit.transpose()?.flatten())
+fn time_limit(option: &str, value: Option<&str>) -> Result<Option<chrono::Duration>> {
+    let limit = value.map(|value| parse_requested(option, value));
+    Ok(limit.transpose()?.flatten())
+}
+
+/// Rounds the job's limits up to a minute. sbatch keeps the seconds.
+pub(crate) fn round_time_limits(spec: &mut JobSpec) {
+    for limit in [&mut spec.time_limit, &mut spec.time_min] {
+        *limit = limit.map(whole_minutes);
     }
 }
 

@@ -20,6 +20,9 @@ sbatch
 -t 0:30
     time_limit: Some( Duration { seconds: 30, nanos: 0, }, )
 -t UNLIMITED
+-t 20 --time-min=0:30
+    time_limit: Some( Duration { seconds: 1200, nanos: 0, }, )
+    time_min: Some( Duration { seconds: 30, nanos: 0, }, )
 -N2 -n8 -c4 --mem=8G
     cpus_per_task: 4
     memory_per_node_mb: 8192
@@ -98,7 +101,6 @@ sbatch
     distribution: "cyclic"
     spread_job: true
     topology: "tree"
---open-mode=append --script-placement=all-nodes --time-min=10 -t 20
+--open-mode=append --script-placement=all-nodes
     open_mode: "append"
     script_placement: "all-nodes"
-    time_limit: Some( Duration { seconds: 1200, nanos: 0, }, )

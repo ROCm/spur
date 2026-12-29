@@ -288,6 +288,11 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      - ``-t``
      - Wall-clock limit, e.g. ``12:00:00`` or ``1-00:00:00`` (day-hours), at
        most 35791394 minutes (about 68 years). The job is killed when reached.
+   * - ``--time-min``
+     -
+     - Shortest limit the job could do with, at most ``--time``. Spur records it
+       (``TimeMin`` in ``scontrol show job``) and warns that, unlike Slurm, it
+       never lowers ``--time`` to start the job sooner.
    * - ``--chdir``
      - ``-D``
      - Working directory for the job. Defaults to the submission directory.

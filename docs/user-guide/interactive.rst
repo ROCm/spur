@@ -81,6 +81,10 @@ Common options:
    * - ``--time``
      - ``-t``
      - Wall-clock limit.
+   * - ``--time-min``
+     -
+     - Shortest limit the job could do with. Recorded only, as for ``sbatch``
+       (:doc:`submitting-jobs`).
    * - ``--pty``
      -
      - Allocate a pseudo-terminal (use with an interactive shell). Inside an
@@ -331,7 +335,8 @@ A step that names NICs also needs a controller that supports them:
 The ``-N``/``-n`` defaults of 1 apply when ``srun`` submits a **new** job, not
 when it runs as a step inside ``salloc``/``sbatch``. Common options: ``--nodes``/
 ``-N``, ``--ntasks``/``-n``, ``--cpus-per-task``/``-c``, ``--cpus-per-gpu``,
-``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``, ``--time``/``-t``, ``--gres``,
+``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``, ``--time``/``-t``,
+``--time-min``, ``--gres``,
 ``--gpus``/``-G``, typed GPU requests (``--gpus-per-node``, ``--gpus-per-task``),
 ``--partition``/``-p``, ``--constraint``/``-C``, ``--nodelist``/``-w``,
 ``--exclude``/``-x``, ``--reservation``, and ``--exclusive``.

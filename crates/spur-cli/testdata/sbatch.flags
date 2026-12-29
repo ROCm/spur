@@ -61,7 +61,7 @@ script_placement: --script-placement values=1 repeat=last-wins | Where the batch
 spread_job: --spread-job repeat=last-wins | Spread job across least-loaded nodes
 switches: --switches values=1 repeat=last-wins | Most leaf switches for the allocation, and the longest to wait for them (count[@time])
 time: -t --time values=1 repeat=last-wins | Time limit (e.g., "4:00:00", "1-00:00:00")
-time_min: --time-min values=1 repeat=last-wins | Minimum time limit
+time_min: --time-min values=1 repeat=last-wins | Shortest time limit the job could do with (recorded, but --time is never lowered to it)
 topology: --topology values=1 repeat=last-wins | Prefer topology locality (tree/block); none skips the hint. Explicit same-fabric constraints still apply
 wait: -W --wait repeat=last-wins | Block until the job terminates; exit code reflects the job outcome
 wrap: --wrap values=1 repeat=last-wins conflicts=script | Wrap the given command in a minimal shell script (mutually exclusive with a script file)

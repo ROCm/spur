@@ -19,6 +19,7 @@ const SHARED: &[&str] = &[
     "-J train -p gpu -A research -q high --reservation=maint -t 1:30:00",
     "-t 0:30",
     "-t UNLIMITED",
+    "-t 20 --time-min=0:30",
     "-N2 -n8 -c4 --mem=8G",
     "-n3",
     "--gpus=mi300x:8",
@@ -46,7 +47,7 @@ const SBATCH: &[&str] = &[
     "--begin=2030-01-01T00:00:00Z --deadline=2030-01-02T00:00:00Z",
     "--mail-type=end,fail --mail-user=alice@example.com",
     "--spread-job --topology=tree -m cyclic --bb=capacity=10",
-    "--open-mode=append --script-placement=all-nodes --time-min=10 -t 20",
+    "--open-mode=append --script-placement=all-nodes",
 ];
 
 const SALLOC: &[&str] = &["--container-auth-socket"];
