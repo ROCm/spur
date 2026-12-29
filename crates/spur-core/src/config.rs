@@ -802,8 +802,8 @@ pub struct SchedulerConfig {
     /// per job that holds nodes: the cost of a search grows with both.
     #[serde(default = "default_preempt_search_per_job_effort")]
     pub preempt_search_per_job_effort: u64,
-    /// Milliseconds after which a pass starts no further victim search, for reclaim and for
-    /// preemption each; the jobs not reached wait for a later pass.
+    /// Milliseconds after which a pass starts no further victim search past its first two,
+    /// for reclaim and for preemption each; the jobs not reached wait for a later pass.
     #[serde(default = "default_preempt_search_per_pass_ms")]
     pub preempt_search_per_pass_ms: u64,
     /// Most jobs one pending job may evict at once.

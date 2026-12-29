@@ -237,7 +237,7 @@ under scheduler heuristics, so every accepted set has its own placement proof.
   more simultaneous snapshots.
 - Bounds come from `[scheduler]`: `preempt_search_per_job_effort`, `preempt_search_per_pass_ms`
   and `preempt_max_victims_per_job`. `spur_sched::immediate::SearchLimits` scales a
-  job's work with nodes and running jobs, because a fixed amount is a hidden cluster size limit:
+  job's work with nodes and jobs holding nodes, because a fixed amount is a hidden cluster size limit:
   above some size not even one trial fits. Copied metadata and expanded hostlists are charged as
   work, so they need no limits of their own.
 - A victim on several nodes sends the search to the fallback, which needs many more trials. The
@@ -253,7 +253,12 @@ under scheduler heuristics, so every accepted set has its own placement proof.
   heartbeats and RPCs share the worker thread. After it, the clock is read again for the victim's
   grace, and the job is checked again (`still_needs_eviction`): it may have been cancelled or
   held, or nodes freed meanwhile may fit it, which a fresh snapshot and one placement trial tell.
+  Fitting, or not being able to tell, calls the eviction off once per job (`SearchTurns`
+  remembers it and gives the job an early turn): the freed nodes may go to a job ahead of it,
+  so a second call-off could repeat forever. Its next search evicts without the check.
   A partial free that would let fewer victims do is not noticed; that needs a new search.
+- After a pass longer than the Raft election timeout, leadership is confirmed again before
+  anything is forwarded or started; if it is not, the pass's assignments are left.
 - A search that finds nothing is not remembered, so a hopeless job is searched for on every pass.
 - `PreemptionSearch::may_evict_for` skips a job before it costs anything. It must stay a superset
   of `victims_for`: rejecting a job there that could evict silently disables its preemption.

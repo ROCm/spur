@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use spur_core::job::{Job, JobId};
@@ -11,10 +11,13 @@ use spur_core::job::{Job, JobId};
 #[derive(Debug, Default)]
 pub(crate) struct SearchTurns {
     missed: Vec<JobId>,
+    /// Jobs whose eviction was called off once. The next one goes ahead, or a job that
+    /// keeps losing the freed nodes to others would never evict.
+    called_off: HashSet<JobId>,
 }
 
-/// Turns a pass gives whatever they take: one for the queue front, one for a missed job.
-/// With fewer, a slow controller would never get past the front.
+/// Turns a pass gives whatever they take: one for the queue front, one for a missed job
+/// if there is one. With fewer, a slow controller would never get past the front.
 const LEAST_TURNS: usize = 2;
 
 impl SearchTurns {
@@ -26,10 +29,11 @@ impl SearchTurns {
     ) -> PassTurns<'t, 'j> {
         let earlier = std::mem::take(&mut self.missed);
         let mut missed = Vec::new();
-        if !earlier.is_empty() {
+        if !earlier.is_empty() || !self.called_off.is_empty() {
             let position: HashMap<_, _> =
                 queue.iter().zip(0..).map(|(j, i)| (j.job_id, i)).collect();
             missed.extend(earlier.iter().filter_map(|id| position.get(id).copied()));
+            self.called_off.retain(|id| position.contains_key(id));
         }
         PassTurns {
             turns: self,
@@ -43,6 +47,7 @@ impl SearchTurns {
             limit,
             turns_given: 0,
             stopped: false,
+            called_off: Vec::new(),
         }
     }
 }
@@ -62,6 +67,7 @@ pub(super) struct PassTurns<'t, 'j> {
     limit: Duration,
     turns_given: usize,
     stopped: bool,
+    called_off: Vec<JobId>,
 }
 
 impl<'j> PassTurns<'_, 'j> {
@@ -106,6 +112,17 @@ impl<'j> PassTurns<'_, 'j> {
         }
     }
 
+    /// Records that `job`'s eviction was called off, and gives it an early turn next pass.
+    pub(super) fn call_off(&mut self, job: JobId) {
+        self.turns.called_off.insert(job);
+        self.called_off.push(job);
+    }
+
+    /// Whether `job`'s eviction was called off before; asking forgets it.
+    pub(super) fn was_called_off(&mut self, job: JobId) -> bool {
+        self.turns.called_off.remove(&job)
+    }
+
     /// How many jobs the pass did not get to, if it ran out of time. Some of them may
     /// not want a turn.
     pub(super) fn out_of_time(&self) -> Option<usize> {
@@ -134,7 +151,9 @@ impl<'j> PassTurns<'_, 'j> {
 
 impl Drop for PassTurns<'_, '_> {
     fn drop(&mut self) {
-        self.turns.missed = self.still_missed();
+        let mut missed = std::mem::take(&mut self.called_off);
+        missed.extend(self.still_missed());
+        self.turns.missed = missed;
     }
 }
 
@@ -159,6 +178,31 @@ mod tests {
         };
         let mut pass = turns.start(&queue, limit);
         std::iter::from_fn(|| pass.next(|_| true).map(|job| job.job_id)).collect()
+    }
+
+    #[test]
+    fn a_called_off_job_is_asked_once_and_gets_an_early_turn() {
+        let mut turns = SearchTurns::default();
+        let queue = jobs(1..=4);
+        let waiting: Vec<_> = queue.iter().collect();
+        let mut first = turns.start(&waiting, Duration::MAX);
+        assert!(!first.was_called_off(3));
+        first.call_off(3);
+        drop(first);
+        assert_eq!(pass(&mut turns, &queue, false), [1, 3]);
+        let mut later = turns.start(&waiting, Duration::MAX);
+        assert!(later.was_called_off(3) && !later.was_called_off(3));
+    }
+
+    #[test]
+    fn a_called_off_job_that_left_the_queue_is_forgotten() {
+        let mut turns = SearchTurns::default();
+        let queue = jobs(1..=4);
+        let waiting: Vec<_> = queue.iter().collect();
+        turns.start(&waiting, Duration::MAX).call_off(3);
+        let without: Vec<_> = queue.iter().filter(|job| job.job_id != 3).collect();
+        drop(turns.start(&without, Duration::MAX));
+        assert!(!turns.start(&waiting, Duration::MAX).was_called_off(3));
     }
 
     #[test]

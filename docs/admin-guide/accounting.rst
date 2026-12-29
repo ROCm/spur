@@ -1385,28 +1385,39 @@ that prunes unnecessary victims. Neither path guarantees a globally cheapest set
   that would need more evicts none.
 
 Only the effort bounds how long one search takes; the time per pass does not cut a
-search short. When a search ends, the job is checked again: if it was cancelled or
-held, or nodes freed in the meantime now fit it, nobody is evicted.
+search short. When a search ends, the job is checked again. If it no longer waits,
+nobody is evicted. If nodes freed in the meantime now fit it, or that cannot be
+checked, the eviction is called off once: the job waits for the next pass to place
+it, and if it is still waiting at its next search, that search evicts.
 
 Reclaim and QOS preemption each get their own time per pass. A search that reaches
-its limit evicts nothing. The controller then logs one of these warnings, which
-start with ``preemption`` or ``reclaim``:
+its limit evicts nothing. The controller logs these messages, which start with
+``preemption`` or ``reclaim``:
 
-- ``search deferred: search limit reached``: this job's search was not completed.
-  With ``limit=Work``, raise ``preempt_search_per_job_effort``. With ``limit=Victims``,
-  raise ``preempt_max_victims_per_job``. The search is repeated on every pass, and on
-  a large cluster one search can take seconds, so if the job should not preempt at
-  that cost, lower the effort instead.
+- ``search deferred: search limit reached``: the job evicted nobody. With
+  ``limit=Victims`` it needs more victims than ``preempt_max_victims_per_job``; raise
+  that to allow it. With ``limit=Work`` the search ran out of effort. Raise
+  ``preempt_search_per_job_effort`` if this job should preempt; each search then takes
+  longer and is repeated on every pass. If passes are already too long, lower it: the
+  job still evicts nobody, but each attempt costs less.
 - ``search deferred: unsupported or inconsistent input``: preemption does not support
   this kind of job, such as a heterogeneous job or a request for GPU properties, or
   the job and node records did not match.
-- ``pass stopped at scheduler.preempt_search_per_pass_ms``: ``waiting`` jobs were not
-  reached in this pass. Those that can preempt get turns in the next ones. Raise the
-  limit to serve them sooner, at the cost of longer passes.
+- ``pass stopped at scheduler.preempt_search_per_pass_ms``, at info level:
+  ``waiting`` jobs were not reached in this pass. Those that can preempt get turns in
+  the next ones. Raise the limit to serve them sooner, at the cost of longer passes.
 - ``snapshot deferred``: the node and job records did not match, so no job was
   searched for in this pass. Report it if it repeats.
 
-A search costs more with more nodes, devices and running jobs. It also costs more
+Two more messages follow a search that found jobs to evict:
+
+- ``eviction called off: the job fits without it``, at info level, or
+  ``eviction called off: fit could not be checked``, a warning: nobody was evicted
+  for this job in this pass.
+- ``evicting after an earlier call-off``, at info level: the job was still waiting
+  at its next search, so that search evicts.
+
+A search costs more with more nodes, devices and jobs holding nodes. It also costs more
 when a job that may be evicted runs on several nodes. A job that eviction cannot help
 is searched for again on every pass, so many such jobs at the front of the queue use
 up the time of each pass; the jobs behind them still get their turns. Reclaim skips

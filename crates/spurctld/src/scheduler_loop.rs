@@ -286,6 +286,7 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
 
         // Consensus-backed: a restart can briefly restore a stale-term leadership.
         let confirmed = raft.ensure_leader().await;
+        let confirmed_at = Instant::now();
         if wake_is_progress(confirmed, raft.is_leader()) {
             progress.mark();
         }
@@ -441,11 +442,12 @@ pub async fn run(cluster: Arc<ClusterManager>, raft: Arc<RaftHandle>) {
         // A pass this long leaves time for another leader to be elected before anything starts.
         let acts = !assignments.is_empty() || !forward.is_empty();
         if acts
-            && cycle_start.elapsed() >= crate::raft::ELECTION_TIMEOUT_MIN
+            && confirmed_at.elapsed() >= crate::raft::ELECTION_TIMEOUT_MIN
             && !raft.ensure_leader().await
         {
             info!(
                 skipped = assignments.len(),
+                forwards = forward.len(),
                 "leadership not confirmed after the pass; leaving its assignments"
             );
             let cycle_time_us = cycle_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -1857,7 +1859,11 @@ async fn try_preempt_with_handoffs<'j>(
         let mut budget = SearchBudget::new(limits);
         let found = off_the_runtime(|| search.victims_for(preemptor, pending_qos, &mut budget));
         let victims = match found {
-            Ok(Some(_)) if !still_needs_eviction(cluster, state, assigned, preemptor, limits) => {
+            Ok(Some(_))
+                if !still_needs_eviction(
+                    cluster, state, assigned, preemptor, limits, &mut turns,
+                ) =>
+            {
                 continue
             }
             Ok(Some(victims)) => victims,
@@ -2196,7 +2202,7 @@ fn log_search_deferred(search: &str, job_id: spur_core::job::JobId, budget: &Sea
 
 fn log_if_out_of_time(search: &str, turns: &PassTurns<'_, '_>) {
     if let Some(waiting) = turns.out_of_time() {
-        warn!(
+        info!(
             waiting,
             elapsed_ms = turns.elapsed().as_millis() as u64,
             "{search} pass stopped at scheduler.preempt_search_per_pass_ms; the jobs not reached get a turn in the next passes"
@@ -2597,32 +2603,48 @@ pub(crate) fn hold_for_reclaims_in_flight(
     }
 }
 
-/// Whether a finished search's victims should still go. A search can take seconds, in
-/// which the job may be cancelled or held, or enough nodes may free up to place it.
+/// Whether a finished search's victims should still go. False when the job no longer
+/// waits, or fits on nodes freed during the search, or that cannot be told: once per job.
 fn still_needs_eviction(
     cluster: &ClusterManager,
     state: &ClusterState<'_>,
     assigned: &[Assignment],
     job: &spur_core::job::Job,
     limits: SearchLimits,
+    turns: &mut PassTurns<'_, '_>,
 ) -> bool {
-    if !still_wants_nodes(cluster, job.job_id) {
+    let job_id = job.job_id;
+    if !still_wants_nodes(cluster, job_id) {
         return false;
     }
+    if turns.was_called_off(job_id) {
+        info!(job_id, "evicting after an earlier call-off");
+        return true;
+    }
+    match fits_on_fresh_state(cluster, state, assigned, job, limits) {
+        Ok(false) => return true,
+        Ok(true) => info!(job_id, "eviction called off: the job fits without it"),
+        Err(cause) => warn!(
+            job_id,
+            cause, "eviction called off: fit could not be checked"
+        ),
+    }
+    turns.call_off(job_id);
+    false
+}
+
+/// Whether `job` can be placed now with nobody evicted, or what kept that from being told.
+fn fits_on_fresh_state(
+    cluster: &ClusterManager,
+    state: &ClusterState<'_>,
+    assigned: &[Assignment],
+    job: &spur_core::job::Job,
+    limits: SearchLimits,
+) -> Result<bool, &'static str> {
     let now = Utc::now();
-    let Some(fresh) = PreemptionSnapshot::capture(cluster, state, assigned, now) else {
-        return false;
-    };
+    let fresh = PreemptionSnapshot::capture(cluster, state, assigned, now).ok_or("snapshot")?;
     let mut budget = SearchBudget::new(limits);
-    let fits = off_the_runtime(|| fits_unaided(job, &fresh.state(state), now, &mut budget));
-    if fits != Some(false) {
-        info!(
-            job_id = job.job_id,
-            ?fits,
-            "eviction called off: the cluster changed during the search"
-        );
-    }
-    fits == Some(false)
+    off_the_runtime(|| fits_unaided(job, &fresh.state(state), now, &mut budget)).ok_or("trial")
 }
 
 /// Whether a job the pass could not place is still waiting for nodes.
@@ -2653,7 +2675,7 @@ fn off_the_runtime<T>(search: impl FnOnce() -> T) -> T {
 
 #[cfg(test)]
 thread_local! {
-    /// What the cluster does while this thread's next search runs.
+    /// Run once on this thread when its next search returns, as a change made during it.
     pub(crate) static DURING_SEARCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
@@ -2848,9 +2870,8 @@ pub(crate) async fn reclaim_for_unplaced(
     let victim_keys = &sched.preempt_victim_order;
     let facts = (!victim_keys.is_empty()).then(|| victim_facts(holders, now));
 
-    // An opportunistic reclaimer displaces only opportunistic work strictly
-    // below it. A job with a genuine quota claim has no such ceiling: borrowed
-    // capacity is a loan and anyone with a claim can call it in.
+    // An opportunistic reclaimer displaces only opportunistic work strictly below it;
+    // a job with a genuine quota claim has no such ceiling.
     let ceiling_for = |reclaimer: &spur_core::job::Job| {
         let qos = cluster.resolve_qos(reclaimer);
         (opportunistic.contains(&reclaimer.job_id) || qos.idle_fill_preemptable)
@@ -2890,7 +2911,9 @@ pub(crate) async fn reclaim_for_unplaced(
         });
         let victims = match found {
             Ok(Some(_))
-                if !still_needs_eviction(cluster, pass_state, assigned, reclaimer, limits) =>
+                if !still_needs_eviction(
+                    cluster, pass_state, assigned, reclaimer, limits, &mut turns,
+                ) =>
             {
                 continue
             }

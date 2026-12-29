@@ -31010,36 +31010,69 @@ state = "UP"
         assert!(passes > 2, "the front was not costly enough: {passes}");
     }
 
+    /// A full cluster where a pending job may preempt, or reclaim from, the "low" jobs.
+    async fn evicting_cluster(dir: &TempDir, reclaim: bool) -> Arc<ClusterManager> {
+        if !reclaim {
+            return full_cluster(dir, preempting_config()).await;
+        }
+        let mut config = test_config();
+        config.scheduler.idle_fill_enabled = true;
+        config.scheduler.idle_fill_exempt_secs = 0;
+        let cm = full_cluster(dir, config).await;
+        cm.qos_cache().insert(Qos {
+            name: "low".into(),
+            priority: 100,
+            idle_fill_preemptable: true,
+            ..Default::default()
+        });
+        cm
+    }
+
+    /// Ends the job on `node` when this thread's next search returns.
+    fn free_during_search(cm: &Arc<ClusterManager>, node: usize) {
+        let node = format!("n{node}");
+        let leaving = cm
+            .get_jobs(&Default::default())
+            .into_iter()
+            .find(|job| job.state == JobState::Running && job.allocated_nodes == [node.clone()])
+            .unwrap()
+            .job_id;
+        let cluster = cm.clone();
+        crate::scheduler_loop::DURING_SEARCH.set(Some(Box::new(move || {
+            cluster
+                .complete_job(leaving, 0, JobState::Completed)
+                .unwrap();
+            settle(&cluster, leaving, JobState::Completed);
+        })));
+    }
+
+    fn search_ran() -> bool {
+        crate::scheduler_loop::DURING_SEARCH.take().is_none()
+    }
+
+    fn anyone_evicted(cm: &ClusterManager) -> bool {
+        let evicted = |job: &Job| job.preempted_by.is_some() || job.preempt_requeue_count > 0;
+        cm.get_jobs(&Default::default()).iter().any(evicted)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_cancelled_or_held_before_its_search_ends_evicts_nobody() {
         for (reclaim, held) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = TempDir::new().unwrap();
-            let mut config = preempting_config();
-            if reclaim {
-                config = test_config();
-                config.scheduler.idle_fill_enabled = true;
-                config.scheduler.idle_fill_exempt_secs = 0;
-            }
-            let cm = full_cluster(&dir, config).await;
-            if reclaim {
-                cm.qos_cache().insert(Qos {
-                    name: "low".into(),
-                    priority: 100,
-                    idle_fill_preemptable: true,
-                    ..Default::default()
-                });
-            }
+            let cm = evicting_cluster(&dir, reclaim).await;
             let narrow = pend_exclusive(&cm, "high", 1, 10_000);
             let mut pass = crate::scheduler_loop::test_pass(&cm);
-            if held {
-                cm.hold_job(narrow).unwrap();
-            } else {
-                cm.cancel_job(narrow, "testuser").unwrap();
-            }
+            let cluster = cm.clone();
+            crate::scheduler_loop::DURING_SEARCH.set(Some(Box::new(move || {
+                if held {
+                    cluster.hold_job(narrow).unwrap();
+                } else {
+                    cluster.cancel_job(narrow, "testuser").unwrap();
+                }
+            })));
             pass.after_placement(&cm).await;
-            let jobs = cm.get_jobs(&Default::default());
-            let evicted = |job: &Job| job.preempted_by.is_some() || job.preempt_requeue_count > 0;
-            assert!(!jobs.iter().any(evicted), "reclaim={reclaim} held={held}");
+            assert!(search_ran(), "reclaim={reclaim} held={held}");
+            assert!(!anyone_evicted(&cm), "reclaim={reclaim} held={held}");
         }
     }
 
@@ -31047,47 +31080,52 @@ state = "UP"
     async fn a_node_freed_while_the_search_runs_calls_the_eviction_off() {
         for (reclaim, frees) in [(false, true), (false, false), (true, true), (true, false)] {
             let dir = TempDir::new().unwrap();
-            let mut config = preempting_config();
-            if reclaim {
-                config = test_config();
-                config.scheduler.idle_fill_enabled = true;
-                config.scheduler.idle_fill_exempt_secs = 0;
-            }
-            let cm = full_cluster(&dir, config).await;
-            if reclaim {
-                cm.qos_cache().insert(Qos {
-                    name: "low".into(),
-                    priority: 100,
-                    idle_fill_preemptable: true,
-                    ..Default::default()
-                });
-            }
-            pend_exclusive(&cm, "high", 1, 10_000);
+            let cm = evicting_cluster(&dir, reclaim).await;
+            let waiting = pend_exclusive(&cm, "high", 1, 10_000);
             let mut pass = crate::scheduler_loop::test_pass(&cm);
-            let protected = format!("n{}", SEARCH_NODES - 1);
-            let leaving = cm
-                .get_jobs(&Default::default())
-                .into_iter()
-                .find(|job| job.allocated_nodes == [protected.clone()])
-                .unwrap()
-                .job_id;
-            let cluster = cm.clone();
-            crate::scheduler_loop::DURING_SEARCH.set(Some(Box::new(move || {
-                if frees {
-                    cluster
-                        .complete_job(leaving, 0, JobState::Completed)
-                        .unwrap();
-                    settle(&cluster, leaving, JobState::Completed);
-                }
-            })));
+            if frees {
+                free_during_search(&cm, SEARCH_NODES - 1);
+            }
             pass.after_placement(&cm).await;
-            let jobs = cm.get_jobs(&Default::default());
-            let evicted = |job: &Job| job.preempted_by.is_some() || job.preempt_requeue_count > 0;
+            assert!(search_ran(), "reclaim={reclaim} frees={frees}");
             assert_eq!(
-                jobs.iter().any(evicted),
+                anyone_evicted(&cm),
                 !frees,
                 "reclaim={reclaim} frees={frees}"
             );
+            if frees {
+                let next = crate::scheduler_loop::test_pass(&cm);
+                assert_eq!(next.started(), [waiting], "reclaim={reclaim}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_called_off_once_evicts_on_its_next_search() {
+        for reclaim in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let cm = evicting_cluster(&dir, reclaim).await;
+            pend_exclusive(&cm, "high", 1, 10_000);
+            let mut memory = crate::scheduler_loop::PassMemory::default();
+
+            let mut pass = crate::scheduler_loop::test_pass(&cm);
+            free_during_search(&cm, SEARCH_NODES - 1);
+            pass.after_placement_with(&cm, &mut memory).await;
+            assert!(search_ran() && !anyone_evicted(&cm), "reclaim={reclaim}");
+
+            let node = format!("n{}", SEARCH_NODES - 1);
+            let mut spec = basic_spec("taker");
+            spec.exclusive = true;
+            let taker = submit_and_wait(&cm, spec);
+            let res = scalar_alloc(8, 16000);
+            let per_node = per_node_for(&[&node], res.clone());
+            cm.start_job(taker, vec![node], res, per_node).unwrap();
+            settle(&cm, taker, JobState::Running);
+
+            let mut pass = crate::scheduler_loop::test_pass(&cm);
+            free_during_search(&cm, SEARCH_NODES - 2);
+            pass.after_placement_with(&cm, &mut memory).await;
+            assert!(search_ran() && anyone_evicted(&cm), "reclaim={reclaim}");
         }
     }
 

@@ -825,9 +825,10 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
      - Live
      - How hard the controller searches, for each pending job, for running jobs to
        evict, in QOS preemption and in idle-fill reclaim. The effort allowed is
-       this value multiplied by the sum of nodes and running jobs, so it grows with
-       the cluster. A job whose search needs more evicts nothing in that pass, and
-       the controller logs a warning. Must be at least ``1``. See
+       this value multiplied by the sum of nodes and jobs holding nodes, so it grows
+       with the cluster. It is the only setting that bounds how long one search
+       takes. A job whose search needs more evicts nothing in that pass, and the
+       controller logs a warning. Must be at least ``1``. See
        :ref:`search limits <preempt-search-limits>`.
    * - ``preempt_search_per_pass_ms``
      - integer
