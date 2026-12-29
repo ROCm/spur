@@ -83,7 +83,7 @@ _CHECKPOINT_PROGRESS_WAIT_SECS = _CHECKPOINT_PROGRESS_LINES + _SLACK_SECS
 
 # Time limit of the stubborn job. It has to outlast the srun step starting and installing
 # its traps, which is awaited after the job is already running.
-_STUBBORN_TIME_LIMIT = "00:00:30"
+_STUBBORN_TIME_LIMIT_MINUTES = 1
 # A "still running" probe spans a window long enough to hold a tick at one a second. It ends
 # this far before a kill wait expires: 2 s when timed from the moment the signal is requested,
 # which can only be early; 9 s when timed from observing COMPLETING, which polling makes late.
@@ -829,10 +829,11 @@ class TestTimeLimitKillWaitReachesSteps:
 
     def test_time_limit_kill_wait_reaches_srun_steps(self, cluster):
         job = _submit_stubborn(cluster, "limit-wait", node=cluster.node_names[0],
-                               sbatch_args=[f"--time={_STUBBORN_TIME_LIMIT}"])
+                               sbatch_args=[f"--time={_STUBBORN_TIME_LIMIT_MINUTES}"])
 
         try:
-            wait_job_state(cluster, job.job_id, "CG", timeout=_SLACK_SECS + 30)
+            wait_job_state(cluster, job.job_id, "CG",
+                           timeout=_STUBBORN_TIME_LIMIT_MINUTES * 60 + _SLACK_SECS)
             in_completing_since = time.time()
 
             _assert_ticking_through_kill_wait(
