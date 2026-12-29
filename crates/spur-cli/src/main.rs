@@ -16,6 +16,7 @@ mod gres_fmt;
 mod image;
 mod interactive;
 mod job_id_arg;
+mod job_opts;
 mod jobtime;
 mod k8s;
 mod k8s_job_opts;

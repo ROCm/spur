@@ -20,6 +20,10 @@ Kind-dependent decisions follow the launch-kind rule in
   `SPUR_CONTROLLER_ADDR`, so subcommands only see the config-file address
   through clap's `env` attribute. Priority: `--controller` > env >
   `[controller] hosts` > localhost default.
+- An option that sbatch, salloc and srun share is defined once, in a group of
+  `job_opts.rs`; a command that needs another default or help text changes it with
+  `mut_arg`. `testdata/*.flags` pins every option of the three and what a repeat does, so
+  adding or changing one needs the `bless` command that `flags_are_pinned` prints.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `resource_opts.rs` implements Slurm's option-source rule for

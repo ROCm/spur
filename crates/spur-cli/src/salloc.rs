@@ -1,9 +1,8 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::env_defaults::{
-    apply_csv, apply_flag, apply_num_opt_nonzero, apply_str, apply_string, was_cli_set,
-};
+use crate::env_defaults::{apply_csv, apply_flag, apply_num_opt_nonzero, apply_str, was_cli_set};
+use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
 use crate::resource_opts::{option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT};
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
@@ -20,40 +19,18 @@ use std::io::IsTerminal;
 #[command(
     name = "salloc",
     about = "Allocate resources for an interactive job",
-    args_override_self = true
+    args_override_self = true,
+    mut_arg("time", |arg| arg.default_value("1:00:00"))
 )]
 pub struct SallocArgs {
-    /// Job name
-    #[arg(short = 'J', long)]
-    pub job_name: Option<String>,
+    #[command(flatten)]
+    pub job: JobOpts,
 
-    /// Partition
-    #[arg(short = 'p', long)]
-    pub partition: Option<String>,
+    #[command(flatten)]
+    pub placement: PlacementOpts,
 
-    /// Account
-    #[arg(short = 'A', long)]
-    pub account: Option<String>,
-
-    /// QoS
-    #[arg(short = 'q', long)]
-    pub qos: Option<String>,
-
-    /// Number of nodes
-    #[arg(short = 'N', long, default_value = "1")]
-    pub nodes: u32,
-
-    /// Number of tasks (default: one per node)
-    #[arg(short = 'n', long)]
-    pub ntasks: Option<u32>,
-
-    /// CPUs per task
-    #[arg(
-        short = 'c',
-        long,
-        value_parser = clap::value_parser!(u32).range(1..)
-    )]
-    pub cpus_per_task: Option<u32>,
+    #[command(flatten)]
+    pub resources: ResourceOpts,
 
     /// Mount the node's credential mint socket into the container of each
     /// `srun --container-image` step in this allocation, so a nested srun there
@@ -61,76 +38,6 @@ pub struct SallocArgs {
     /// as you)
     #[arg(long)]
     pub container_auth_socket: bool,
-
-    /// Memory per node (e.g., "4G", "4096M")
-    #[arg(long)]
-    pub mem: Option<String>,
-
-    /// CPUs per allocated GPU
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    pub cpus_per_gpu: Option<u32>,
-
-    /// Memory per allocated GPU (e.g., "8G")
-    #[arg(long)]
-    pub mem_per_gpu: Option<String>,
-
-    /// Time limit
-    #[arg(short = 't', long, default_value = "1:00:00")]
-    pub time: String,
-
-    /// GRES
-    // Slurm semantics: comma-lists expand to multiple GRES; a repeated --gres
-    // replaces rather than accumulates (last wins).
-    #[arg(long, value_delimiter = ',', overrides_with = "gres")]
-    pub gres: Vec<String>,
-
-    /// GPUs total across the job (e.g., "4" or "mi300x:4")
-    #[arg(short = 'G', long)]
-    pub gpus: Option<String>,
-
-    /// GPUs per node
-    #[arg(long)]
-    pub gpus_per_node: Option<String>,
-
-    /// GPUs per task
-    #[arg(long)]
-    pub gpus_per_task: Option<String>,
-
-    /// Required node features and GPU predicates: gpu.<field><op><value>, same(gpu.<field>)
-    #[arg(short = 'C', long)]
-    pub constraint: Option<String>,
-
-    /// Node list
-    #[arg(
-        short = 'w',
-        long,
-        overrides_with_all = ["nodelist", "nodefile"]
-    )]
-    pub nodelist: Option<String>,
-
-    /// Read the node list from a file
-    #[arg(
-        short = 'F',
-        long,
-        overrides_with_all = ["nodelist", "nodefile"]
-    )]
-    pub nodefile: Option<String>,
-
-    /// Exclude nodes
-    #[arg(short = 'x', long)]
-    pub exclude: Option<String>,
-
-    /// Target a named reservation
-    #[arg(long)]
-    pub reservation: Option<String>,
-
-    /// Exclusive node allocation
-    #[arg(long)]
-    pub exclusive: bool,
-
-    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
-    #[arg(long)]
-    pub switches: Option<String>,
 
     /// Start the shell as an interactive step on the first allocated node
     /// (overrides `[salloc] use_interactive_step`)
@@ -160,7 +67,10 @@ pub async fn main() -> Result<()> {
 pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let submit_line = crate::submitline::render(&args);
     let mut args = resolve_salloc_args(&args).unwrap_or_else(|e| e.exit());
-    let nodelist = crate::nodelist::resolve(args.nodelist.take(), args.nodefile.take())?;
+    let nodelist = crate::nodelist::resolve(
+        args.placement.nodelist.take(),
+        args.placement.nodefile.take(),
+    )?;
 
     let controller = args.controller.clone();
     let interactive_step = use_interactive_step(
@@ -414,10 +324,10 @@ fn build_salloc_job_spec(
     submit_line: &str,
     submission: Submission,
 ) -> Result<JobSpec> {
-    let gres = args.gres.clone();
-    let gpus = crate::sbatch::parse_gpu_flag(args.gpus.as_deref())?;
-    let gpus_per_node = crate::sbatch::parse_gpu_flag(args.gpus_per_node.as_deref())?;
-    let gpus_per_task = crate::sbatch::parse_gpu_flag(args.gpus_per_task.as_deref())?;
+    let gres = args.resources.gres.clone();
+    let gpus = crate::sbatch::parse_gpu_flag(args.resources.gpus.as_deref())?;
+    let gpus_per_node = crate::sbatch::parse_gpu_flag(args.resources.gpus_per_node.as_deref())?;
+    let gpus_per_task = crate::sbatch::parse_gpu_flag(args.resources.gpus_per_task.as_deref())?;
     crate::sbatch::validate_gpu_flags(
         gpus.is_some(),
         gpus_per_node.is_some(),
@@ -425,8 +335,8 @@ fn build_salloc_job_spec(
         &gres,
     )?;
     require_gpus(
-        args.cpus_per_gpu.is_some(),
-        args.mem_per_gpu.is_some(),
+        args.resources.cpus_per_gpu.is_some(),
+        args.resources.mem_per_gpu.is_some(),
         requests_gpus(
             gpus.is_some(),
             gpus_per_node.is_some(),
@@ -435,44 +345,54 @@ fn build_salloc_job_spec(
         ),
     )?;
 
-    let time_limit = parse_requested("--time", &args.time)?.map(|limit| prost_types::Duration {
-        seconds: whole_minutes(limit).num_seconds(),
-        nanos: 0,
-    });
+    let time_limit = args
+        .job
+        .time
+        .as_deref()
+        .map(|time| parse_requested("--time", time))
+        .transpose()?
+        .flatten()
+        .map(|limit| prost_types::Duration {
+            seconds: whole_minutes(limit).num_seconds(),
+            nanos: 0,
+        });
 
     let memory_mb = args
+        .resources
         .mem
         .as_ref()
         .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
     let memory_per_gpu_mb = args
+        .resources
         .mem_per_gpu
         .as_ref()
         .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
 
-    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
+    let (req_switch, wait4switch) = crate::switches::to_proto(args.placement.switches.as_deref())?;
 
     Ok(JobSpec {
         req_switch,
         wait4switch,
         name: args
+            .job
             .job_name
             .clone()
             .unwrap_or_else(|| "interactive".into()),
-        partition: args.partition.clone().unwrap_or_default(),
-        account: args.account.clone().unwrap_or_default(),
-        qos: args.qos.clone().unwrap_or_default(),
+        partition: args.job.partition.clone().unwrap_or_default(),
+        account: args.job.account.clone().unwrap_or_default(),
+        qos: args.job.qos.clone().unwrap_or_default(),
         user: crate::interactive::current_user()?,
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),
-        num_nodes: args.nodes,
-        num_tasks: effective_ntasks(args.ntasks, None, args.nodes),
-        cpus_per_task: args.cpus_per_task.unwrap_or(0),
+        num_nodes: args.resources.nodes,
+        num_tasks: effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
+        cpus_per_task: args.resources.cpus_per_task.unwrap_or(0),
         memory_per_node_mb: memory_mb,
-        cpus_per_gpu: args.cpus_per_gpu,
+        cpus_per_gpu: args.resources.cpus_per_gpu,
         memory_per_gpu_mb,
         gres,
         gpus,
@@ -480,12 +400,12 @@ fn build_salloc_job_spec(
         gpus_per_task,
         script: "#!/bin/bash\nsleep infinity\n".into(),
         time_limit,
-        exclusive: args.exclusive,
-        constraint: args.constraint.clone().unwrap_or_default(),
+        exclusive: args.resources.exclusive,
+        constraint: args.placement.constraint.clone().unwrap_or_default(),
         submit_line: submit_line.to_string(),
         nodelist: nodelist.unwrap_or_default(),
-        exclude: args.exclude.clone().unwrap_or_default(),
-        reservation: args.reservation.clone().unwrap_or_default(),
+        exclude: args.placement.exclude.clone().unwrap_or_default(),
+        reservation: args.job.reservation.clone().unwrap_or_default(),
         container_auth_socket: args.container_auth_socket,
         k8s: args.k8s_job.spec()?,
         interactive: true,
@@ -515,8 +435,8 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
     resolve_option_conflicts(&matches, &mut args)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     let layout = crate::k8s_job_opts::Layout::new(
-        args.nodes,
-        effective_ntasks(args.ntasks, None, args.nodes),
+        args.resources.nodes,
+        effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
         None,
     );
     args.k8s_job
@@ -537,7 +457,7 @@ fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
 fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::error::Result<()> {
     crate::switches::apply_env(
         matches,
-        &mut args.switches,
+        &mut args.placement.switches,
         &["SPUR_REQ_SWITCH", "SALLOC_REQ_SWITCH"],
         &["SPUR_WAIT4SWITCH", "SALLOC_WAIT4SWITCH"],
     );
@@ -545,77 +465,82 @@ fn resolve_salloc_env(matches: &ArgMatches, args: &mut SallocArgs) -> clap::erro
         matches,
         "partition",
         &["SPUR_PARTITION", "SALLOC_PARTITION"],
-        &mut args.partition,
+        &mut args.job.partition,
     );
     apply_str(
         matches,
         "account",
         &["SPUR_ACCOUNT", "SALLOC_ACCOUNT"],
-        &mut args.account,
+        &mut args.job.account,
     );
-    apply_str(matches, "qos", &["SPUR_QOS", "SALLOC_QOS"], &mut args.qos);
-    apply_str(matches, "mem", MEM_ENV, &mut args.mem);
+    apply_str(
+        matches,
+        "qos",
+        &["SPUR_QOS", "SALLOC_QOS"],
+        &mut args.job.qos,
+    );
+    apply_str(matches, "mem", MEM_ENV, &mut args.resources.mem);
     apply_num_opt_nonzero(
         matches,
         "cpus_per_gpu",
         CPUS_PER_GPU_ENV,
         "--cpus-per-gpu",
-        &mut args.cpus_per_gpu,
+        &mut args.resources.cpus_per_gpu,
     )
     .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
     apply_str(
         matches,
         "mem_per_gpu",
         MEM_PER_GPU_ENV,
-        &mut args.mem_per_gpu,
+        &mut args.resources.mem_per_gpu,
     );
-    apply_string(
+    apply_str(
         matches,
         "time",
         &["SPUR_TIMELIMIT", "SALLOC_TIMELIMIT"],
-        &mut args.time,
+        &mut args.job.time,
     );
     apply_csv(
         matches,
         "gres",
         &["SPUR_GRES", "SALLOC_GRES"],
-        &mut args.gres,
+        &mut args.resources.gres,
     );
     apply_str(
         matches,
         "gpus",
         &["SPUR_GPUS", "SALLOC_GPUS"],
-        &mut args.gpus,
+        &mut args.resources.gpus,
     );
     apply_str(
         matches,
         "gpus_per_node",
         &["SPUR_GPUS_PER_NODE", "SALLOC_GPUS_PER_NODE"],
-        &mut args.gpus_per_node,
+        &mut args.resources.gpus_per_node,
     );
     apply_str(
         matches,
         "gpus_per_task",
         &["SPUR_GPUS_PER_TASK", "SALLOC_GPUS_PER_TASK"],
-        &mut args.gpus_per_task,
+        &mut args.resources.gpus_per_task,
     );
     apply_str(
         matches,
         "constraint",
         &["SPUR_CONSTRAINT", "SALLOC_CONSTRAINT"],
-        &mut args.constraint,
+        &mut args.placement.constraint,
     );
     apply_str(
         matches,
         "reservation",
         &["SPUR_RESERVATION", "SALLOC_RESERVATION"],
-        &mut args.reservation,
+        &mut args.job.reservation,
     );
     apply_flag(
         matches,
         "exclusive",
         &["SPUR_EXCLUSIVE", "SALLOC_EXCLUSIVE"],
-        &mut args.exclusive,
+        &mut args.resources.exclusive,
     );
     Ok(())
 }
@@ -631,36 +556,40 @@ fn resolve_option_conflicts(matches: &ArgMatches, args: &mut SallocArgs) -> Resu
     // covers both arguments.
     let keep = surviving(
         &[
-            src("cpus_per_task", &[], args.cpus_per_task.is_some()),
+            src("cpus_per_task", &[], args.resources.cpus_per_task.is_some()),
             src(
                 "cpus_per_gpu",
                 CPUS_PER_GPU_ENV,
-                args.cpus_per_gpu.is_some(),
+                args.resources.cpus_per_gpu.is_some(),
             ),
         ],
         CPU_CONFLICT,
         CPU_CONFLICT,
     )?;
     if !keep[0] {
-        args.cpus_per_task = None;
+        args.resources.cpus_per_task = None;
     }
     if !keep[1] {
-        args.cpus_per_gpu = None;
+        args.resources.cpus_per_gpu = None;
     }
 
     let keep = surviving(
         &[
-            src("mem", MEM_ENV, args.mem.is_some()),
-            src("mem_per_gpu", MEM_PER_GPU_ENV, args.mem_per_gpu.is_some()),
+            src("mem", MEM_ENV, args.resources.mem.is_some()),
+            src(
+                "mem_per_gpu",
+                MEM_PER_GPU_ENV,
+                args.resources.mem_per_gpu.is_some(),
+            ),
         ],
         MEM_CONFLICT,
         MEM_ENV_CONFLICT,
     )?;
     if !keep[0] {
-        args.mem = None;
+        args.resources.mem = None;
     }
     if !keep[1] {
-        args.mem_per_gpu = None;
+        args.resources.mem_per_gpu = None;
     }
 
     Ok(())
@@ -681,8 +610,8 @@ mod tests {
         let argv = ["salloc", "-p", "a", "-N1", "-p", "b", "-N2", "--exclusive"];
         let argv = argv.into_iter().chain(["--exclusive"]);
         let args = SallocArgs::try_parse_from(argv).expect("repeats are not an error in Slurm");
-        assert_eq!(args.partition.as_deref(), Some("b"));
-        assert_eq!(args.nodes, 2);
+        assert_eq!(args.job.partition.as_deref(), Some("b"));
+        assert_eq!(args.resources.nodes, 2);
     }
 
     fn spec_from(args: &SallocArgs, submit_line: &str) -> Result<JobSpec> {
@@ -823,8 +752,8 @@ mod tests {
     fn parses_nodelist_and_exclude_short() {
         let args = SallocArgs::try_parse_from(["salloc", "-w", "node001,node002", "-x", "node003"])
             .expect("parse failed");
-        assert_eq!(args.nodelist.as_deref(), Some("node001,node002"));
-        assert_eq!(args.exclude.as_deref(), Some("node003"));
+        assert_eq!(args.placement.nodelist.as_deref(), Some("node001,node002"));
+        assert_eq!(args.placement.exclude.as_deref(), Some("node003"));
     }
 
     #[test]
@@ -832,17 +761,17 @@ mod tests {
         let args =
             SallocArgs::try_parse_from(["salloc", "--nodelist", "node001", "--exclude", "node002"])
                 .expect("parse failed");
-        assert_eq!(args.nodelist.as_deref(), Some("node001"));
-        assert_eq!(args.exclude.as_deref(), Some("node002"));
+        assert_eq!(args.placement.nodelist.as_deref(), Some("node001"));
+        assert_eq!(args.placement.exclude.as_deref(), Some("node002"));
     }
 
     #[test]
     fn parses_qos_short_and_long() {
         let short = SallocArgs::try_parse_from(["salloc", "-q", "high"]).expect("parse short qos");
-        assert_eq!(short.qos.as_deref(), Some("high"));
+        assert_eq!(short.job.qos.as_deref(), Some("high"));
 
         let long = SallocArgs::try_parse_from(["salloc", "--qos=normal"]).expect("parse long qos");
-        assert_eq!(long.qos.as_deref(), Some("normal"));
+        assert_eq!(long.job.qos.as_deref(), Some("normal"));
     }
 
     #[test]
@@ -863,28 +792,34 @@ mod tests {
     #[test]
     fn ntasks_defaults_to_node_count() {
         let args = SallocArgs::try_parse_from(["salloc", "-N", "4"]).expect("parse failed");
-        assert_eq!(args.ntasks, None);
-        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 4);
+        assert_eq!(args.resources.ntasks, None);
+        assert_eq!(
+            effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
+            4
+        );
     }
 
     #[test]
     fn explicit_ntasks_overrides_node_default() {
         let args =
             SallocArgs::try_parse_from(["salloc", "-N", "4", "-n", "2"]).expect("parse failed");
-        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 2);
+        assert_eq!(
+            effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
+            2
+        );
     }
 
     #[test]
     fn parses_nodefile_short_and_long() {
         let short = SallocArgs::try_parse_from(["salloc", "-F", "nodes.txt"])
             .expect("parse short nodefile");
-        assert_eq!(short.nodefile.as_deref(), Some("nodes.txt"));
-        assert!(short.nodelist.is_none());
+        assert_eq!(short.placement.nodefile.as_deref(), Some("nodes.txt"));
+        assert!(short.placement.nodelist.is_none());
 
         let long = SallocArgs::try_parse_from(["salloc", "--nodefile=other.txt"])
             .expect("parse long nodefile");
-        assert_eq!(long.nodefile.as_deref(), Some("other.txt"));
-        assert!(long.nodelist.is_none());
+        assert_eq!(long.placement.nodefile.as_deref(), Some("other.txt"));
+        assert!(long.placement.nodelist.is_none());
     }
 
     // These mutate process-global env vars, so they run serially and use the
@@ -906,7 +841,7 @@ mod tests {
     #[serial(env_injection)]
     fn switches_take_each_field_from_the_command_line_then_env() {
         let env = EnvGuard::new();
-        let switches = |cli: &[&str]| resolve_from(cli).switches;
+        let switches = |cli: &[&str]| resolve_from(cli).placement.switches;
         env.set("SALLOC_WAIT4SWITCH", "1:00");
         assert_eq!(switches(&["salloc"]), None, "a wait needs a count");
         assert_eq!(
@@ -936,8 +871,8 @@ mod tests {
         env.set("SALLOC_PARTITION", "gpu");
         env.set("SALLOC_ACCOUNT", "proj");
         let args = resolve_from(&["salloc"]);
-        assert_eq!(args.partition.as_deref(), Some("gpu"));
-        assert_eq!(args.account.as_deref(), Some("proj"));
+        assert_eq!(args.job.partition.as_deref(), Some("gpu"));
+        assert_eq!(args.job.account.as_deref(), Some("proj"));
     }
 
     #[test]
@@ -946,15 +881,18 @@ mod tests {
         let env = EnvGuard::new();
 
         env.set("SALLOC_QOS", "burst");
-        assert_eq!(resolve_from(&["salloc"]).qos.as_deref(), Some("burst"));
+        assert_eq!(resolve_from(&["salloc"]).job.qos.as_deref(), Some("burst"));
 
         assert_eq!(
-            resolve_from(&["salloc", "--qos=normal"]).qos.as_deref(),
+            resolve_from(&["salloc", "--qos=normal"]).job.qos.as_deref(),
             Some("normal")
         );
 
         env.set("SPUR_QOS", "from-spur");
-        assert_eq!(resolve_from(&["salloc"]).qos.as_deref(), Some("from-spur"));
+        assert_eq!(
+            resolve_from(&["salloc"]).job.qos.as_deref(),
+            Some("from-spur")
+        );
     }
 
     #[test]
@@ -973,7 +911,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SALLOC_PARTITION", "gpu");
         let args = resolve_from(&["salloc", "--partition=cpu"]);
-        assert_eq!(args.partition.as_deref(), Some("cpu"));
+        assert_eq!(args.job.partition.as_deref(), Some("cpu"));
     }
 
     #[test]
@@ -982,7 +920,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SPUR_PARTITION", "spur-part");
         let args = resolve_from(&["salloc"]);
-        assert_eq!(args.partition.as_deref(), Some("spur-part"));
+        assert_eq!(args.job.partition.as_deref(), Some("spur-part"));
     }
 
     #[test]
@@ -990,10 +928,11 @@ mod tests {
     fn timelimit_env_overrides_default_but_not_cli() {
         let env = EnvGuard::new();
         env.set("SALLOC_TIMELIMIT", "2:00:00");
-        assert_eq!(resolve_from(&["salloc"]).time, "2:00:00");
+        let time = |argv: &[&str]| resolve_from(argv).job.time;
+        assert_eq!(time(&["salloc"]).as_deref(), Some("2:00:00"));
 
-        let args = resolve_from(&["salloc", "--time=8:00:00"]);
-        assert_eq!(args.time, "8:00:00");
+        let typed = time(&["salloc", "--time=8:00:00"]);
+        assert_eq!(typed.as_deref(), Some("8:00:00"));
     }
 
     #[test]
@@ -1002,10 +941,10 @@ mod tests {
         let env = EnvGuard::new();
 
         env.set("SALLOC_EXCLUSIVE", "yes");
-        assert!(resolve_from(&["salloc"]).exclusive);
+        assert!(resolve_from(&["salloc"]).resources.exclusive);
 
         env.set("SALLOC_EXCLUSIVE", "0");
-        assert!(!resolve_from(&["salloc"]).exclusive);
+        assert!(!resolve_from(&["salloc"]).resources.exclusive);
     }
 
     #[test]
@@ -1017,24 +956,24 @@ mod tests {
         env.set("SALLOC_GPUS", "4");
         env.set("SALLOC_CONSTRAINT", "mi300x");
         let args = resolve_from(&["salloc"]);
-        assert_eq!(args.gres, vec!["gpu:2", "fpga:1"]);
-        assert_eq!(args.mem.as_deref(), Some("8G"));
-        assert_eq!(args.gpus.as_deref(), Some("4"));
-        assert_eq!(args.constraint.as_deref(), Some("mi300x"));
+        assert_eq!(args.resources.gres, vec!["gpu:2", "fpga:1"]);
+        assert_eq!(args.resources.mem.as_deref(), Some("8G"));
+        assert_eq!(args.resources.gpus.as_deref(), Some("4"));
+        assert_eq!(args.placement.constraint.as_deref(), Some("mi300x"));
     }
 
     #[test]
     fn cli_gres_comma_list_splits_into_multiple() {
         let args =
             SallocArgs::try_parse_from(["salloc", "--gres=gpu:1,fpga:2"]).expect("parse failed");
-        assert_eq!(args.gres, vec!["gpu:1", "fpga:2"]);
+        assert_eq!(args.resources.gres, vec!["gpu:1", "fpga:2"]);
     }
 
     #[test]
     fn cli_repeated_gres_last_wins() {
         let args = SallocArgs::try_parse_from(["salloc", "--gres=gpu:1", "--gres=fpga:2"])
             .expect("parse failed");
-        assert_eq!(args.gres, vec!["fpga:2"]);
+        assert_eq!(args.resources.gres, vec!["fpga:2"]);
     }
 
     #[test]
@@ -1047,8 +986,11 @@ mod tests {
         env.set("SALLOC_JOB_NAME", "envname");
         env.set("SLURM_JOB_NAME", "envname");
         let args = resolve_from(&["salloc"]);
-        assert_eq!(args.nodes, 1, "nodes must stay at the CLI default");
-        assert!(args.job_name.is_none(), "job_name must stay unset");
+        assert_eq!(
+            args.resources.nodes, 1,
+            "nodes must stay at the CLI default"
+        );
+        assert!(args.job.job_name.is_none(), "job_name must stay unset");
     }
 
     /// Drives `main_with_args` far enough to resolve the task count, then stops
@@ -1137,8 +1079,8 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SALLOC_CPUS_PER_GPU", "8");
         let args = resolve(&["salloc", "-c", "2", "--gres=gpu:1"]).expect("resolve failed");
-        assert_eq!(args.cpus_per_gpu, None);
-        assert_eq!(args.cpus_per_task, Some(2));
+        assert_eq!(args.resources.cpus_per_gpu, None);
+        assert_eq!(args.resources.cpus_per_task, Some(2));
     }
 
     #[test]
@@ -1196,8 +1138,8 @@ mod tests {
         env.set("SALLOC_CPUS_PER_GPU", "4");
         env.set("SALLOC_MEM_PER_GPU", "2G");
         let args = resolve(&["salloc", "--gres=gpu:1"]).expect("resolve failed");
-        assert_eq!(args.cpus_per_gpu, Some(4));
-        assert_eq!(args.mem_per_gpu.as_deref(), Some("2G"));
+        assert_eq!(args.resources.cpus_per_gpu, Some(4));
+        assert_eq!(args.resources.mem_per_gpu.as_deref(), Some("2G"));
     }
 
     #[test]

@@ -20,21 +20,21 @@ distribution: -m --distribution values=1 repeat=last-wins hidden | Task distribu
 epilog: --epilog values=1 repeat=last-wins | Epilog script to run locally after step completion
 error: -e --error values=1 repeat=last-wins | Stderr file path (supports %j for job ID)
 exclude: -x --exclude values=1 repeat=last-wins | Exclude nodes
-exclusive: --exclusive repeat=last-wins | Exclusive node allocation
+exclusive: --exclusive repeat=last-wins | Exclusive node access
 export: --export values=1 default=["ALL"] repeat=last-wins | Export environment variables
 external_launcher: --external-launcher repeat=last-wins hidden | Accepted for PRRTE orted daemon placement (hidden no-op)
 gpu_bind: --gpu-bind values=1 repeat=last-wins | GPU binding (closest, map_gpu, mask_gpu, none)
 gpus: -G --gpus values=1 repeat=last-wins | GPUs total across the job (e.g., "4" or "mi300x:4")
 gpus_per_node: --gpus-per-node values=1 repeat=last-wins | GPUs per node
 gpus_per_task: --gpus-per-task values=1 repeat=last-wins | GPUs per task
-gres: --gres values=1 split=, repeat=last-wins | GRES
+gres: --gres values=1 split=, repeat=last-wins | Generic resources (e.g., "gpu:4", "gpu:mi300x:8")
 input: -i --input values=1 repeat=last-wins | Stdin file path
 job_name: -J --job-name values=1 repeat=last-wins | Job name
 jobid: --jobid values=1 repeat=last-wins | Attach to a running job (for --overlap exec-into-job)
 kill_on_bad_exit: --kill-on-bad-exit values=0..=1 repeat=last-wins hidden | Accepted for Slurm/PRRTE compatibility (optional value form: --kill-on-bad-exit[=0|1]). Spur's agent supervisor unconditionally terminates all step processes when any task exits abnormally; the per-task granularity this flag controls in Slurm is not implemented
 label: -l --label repeat=last-wins | Job step label output
 licenses: -L --licenses values=1 repeat=adds | Licenses (e.g., "fluent:5", "matlab:1")
-mem: --mem values=1 repeat=last-wins | Memory per node (e.g., "4G", "4096M")
+mem: --mem values=1 repeat=last-wins | Memory per node (e.g., "4G", "4096M", "4096")
 mem_per_cpu: --mem-per-cpu values=1 repeat=last-wins | Memory per CPU
 mem_per_gpu: --mem-per-gpu values=1 repeat=last-wins | Memory per allocated GPU (e.g., "8G")
 mpi: --mpi values=1 repeat=last-wins | MPI type (none, pmix). Inside an allocation, omit to inherit the job setting
@@ -52,4 +52,4 @@ pty: --pty repeat=last-wins | Allocate a pseudo-terminal for the job
 qos: -q --qos values=1 repeat=last-wins | QoS
 reservation: --reservation values=1 repeat=last-wins | Target a named reservation
 switches: --switches values=1 repeat=last-wins | Most leaf switches for the allocation, and the longest to wait for them (count[@time])
-time: -t --time values=1 repeat=last-wins | Time limit
+time: -t --time values=1 repeat=last-wins | Time limit (e.g., "4:00:00", "1-00:00:00")

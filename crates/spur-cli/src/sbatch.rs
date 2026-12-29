@@ -5,6 +5,7 @@ use crate::env_defaults::{
     apply_csv, apply_num_opt_nonzero, apply_parsed_opt, apply_str, apply_string, env_first,
     was_cli_set,
 };
+use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
 use crate::k8s_job_opts::K8sFlagError;
 use crate::resource_opts::{
     option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT,
@@ -31,131 +32,40 @@ pub struct SbatchArgs {
     // only one variable name per flag and so cannot honor the `SPUR_*` twins.
     // `args_override_self` lets the last of a repeated option win, as in Slurm. List
     // options add up instead, except `--gres`, which overrides itself.
-    /// Job name
-    #[arg(short = 'J', long)]
-    pub job_name: Option<String>,
+    #[command(flatten)]
+    pub job: JobOpts,
 
-    /// Partition
-    #[arg(short = 'p', long)]
-    pub partition: Option<String>,
+    #[command(flatten)]
+    pub placement: PlacementOpts,
 
-    /// Account
-    #[arg(short = 'A', long)]
-    pub account: Option<String>,
+    #[command(flatten)]
+    pub resources: ResourceOpts,
 
-    /// Number of nodes
-    #[arg(short = 'N', long, default_value = "1")]
-    pub nodes: u32,
+    #[command(flatten)]
+    pub process: ProcessOpts,
 
-    /// Number of tasks (default: one per node)
-    #[arg(short = 'n', long)]
-    pub ntasks: Option<u32>,
+    #[command(flatten)]
+    pub container: ContainerOpts,
 
     /// Tasks per node
     #[arg(long)]
     pub ntasks_per_node: Option<u32>,
 
-    /// CPUs per task
-    #[arg(
-        short = 'c',
-        long,
-        value_parser = clap::value_parser!(u32).range(1..)
-    )]
-    pub cpus_per_task: Option<u32>,
-
-    /// Memory per node (e.g., "4G", "4096M", "4096")
-    #[arg(long)]
-    pub mem: Option<String>,
-
     /// Memory per CPU
     #[arg(long)]
     pub mem_per_cpu: Option<String>,
-
-    /// CPUs per allocated GPU
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    pub cpus_per_gpu: Option<u32>,
-
-    /// Memory per allocated GPU (e.g., "8G")
-    #[arg(long)]
-    pub mem_per_gpu: Option<String>,
-
-    /// Generic resources (e.g., "gpu:4", "gpu:mi300x:8")
-    // Matches Slurm: `value_delimiter` keeps a single comma-list cumulative,
-    // while `overrides_with` makes a repeated --gres replace instead of append.
-    #[arg(long, value_delimiter = ',', overrides_with = "gres")]
-    pub gres: Vec<String>,
 
     /// Licenses (e.g., "fluent:5", "matlab:1")
     #[arg(short = 'L', long)]
     pub licenses: Vec<String>,
 
-    /// GPUs total across the job (e.g., "4" or "mi300x:4")
-    #[arg(short = 'G', long)]
-    pub gpus: Option<String>,
-
-    /// GPUs per node
-    #[arg(long)]
-    pub gpus_per_node: Option<String>,
-
-    /// GPUs per task
-    #[arg(long)]
-    pub gpus_per_task: Option<String>,
-
-    /// Time limit (e.g., "4:00:00", "1-00:00:00")
-    #[arg(short = 't', long)]
-    pub time: Option<String>,
-
     /// Minimum time limit
     #[arg(long)]
     pub time_min: Option<String>,
 
-    /// Working directory
-    #[arg(short = 'D', long)]
-    pub chdir: Option<String>,
-
-    /// Stdout file
-    #[arg(short = 'o', long)]
-    pub output: Option<String>,
-
-    /// Stderr file
-    #[arg(short = 'e', long)]
-    pub error: Option<String>,
-
-    /// QoS
-    #[arg(short = 'q', long)]
-    pub qos: Option<String>,
-
     /// Job dependency (e.g., "afterok:123")
     #[arg(short = 'd', long)]
     pub dependency: Option<String>,
-
-    /// Node list
-    #[arg(
-        short = 'w',
-        long,
-        overrides_with_all = ["nodelist", "nodefile"]
-    )]
-    pub nodelist: Option<String>,
-
-    /// Read the node list from a file
-    #[arg(
-        short = 'F',
-        long,
-        overrides_with_all = ["nodelist", "nodefile"]
-    )]
-    pub nodefile: Option<String>,
-
-    /// Exclude nodes
-    #[arg(short = 'x', long)]
-    pub exclude: Option<String>,
-
-    /// Required node features and GPU predicates: gpu.<field><op><value>, same(gpu.<field>)
-    #[arg(short = 'C', long)]
-    pub constraint: Option<String>,
-
-    /// Target a named reservation
-    #[arg(long)]
-    pub reservation: Option<String>,
 
     /// Job array (e.g., "0-99%10")
     #[arg(short = 'a', long)]
@@ -189,10 +99,6 @@ pub struct SbatchArgs {
     #[arg(long)]
     pub topology: Option<String>,
 
-    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
-    #[arg(long)]
-    pub switches: Option<String>,
-
     /// Output file open mode: "truncate" (default) or "append"
     #[arg(long)]
     pub open_mode: Option<String>,
@@ -213,10 +119,6 @@ pub struct SbatchArgs {
     #[arg(long, overrides_with_all = ["requeue", "no_requeue"])]
     pub no_requeue: bool,
 
-    /// Exclusive node access
-    #[arg(long)]
-    pub exclusive: bool,
-
     /// Hold job
     #[arg(short = 'H', long)]
     pub hold: bool,
@@ -232,53 +134,6 @@ pub struct SbatchArgs {
     /// Mail notification user/address
     #[arg(long)]
     pub mail_user: Option<String>,
-
-    /// Export environment variables
-    #[arg(long, default_value = "ALL")]
-    pub export: String,
-
-    // Container
-    /// Container image (OCI ref or squashfs path)
-    #[arg(long)]
-    pub container_image: Option<String>,
-
-    /// Container mounts, repeatable or comma-separated ("/src:/dst:ro", "tmpfs:/dst:size=1G")
-    #[arg(long)]
-    pub container_mounts: Vec<String>,
-
-    /// Working directory inside the container
-    #[arg(long)]
-    pub container_workdir: Option<String>,
-
-    /// Named container (persists across jobs)
-    #[arg(long)]
-    pub container_name: Option<String>,
-
-    /// Read-only container rootfs (not yet implemented; rejected at submission)
-    #[arg(long)]
-    pub container_readonly: bool,
-
-    /// Mount user home directory in container
-    #[arg(long)]
-    pub container_mount_home: bool,
-
-    /// Set environment variable inside container (KEY=VAL)
-    #[arg(long)]
-    pub container_env: Vec<String>,
-
-    /// Shell command run inside the container before the job script
-    #[arg(long)]
-    pub container_entrypoint: Option<String>,
-
-    /// Remap user to root inside container
-    #[arg(long)]
-    pub container_remap_root: bool,
-
-    /// Mount the node's credential mint socket into the container, so a nested
-    /// srun there can authenticate (anything in the container can then act on
-    /// the cluster as you)
-    #[arg(long)]
-    pub container_auth_socket: bool,
 
     /// Controller address
     #[arg(
@@ -405,8 +260,12 @@ pub fn resolve_sbatch_args(
     resolve_option_conflicts(&cli_matches, &mut resolved)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     let layout = crate::k8s_job_opts::Layout::new(
-        resolved.nodes,
-        effective_ntasks(resolved.ntasks, resolved.ntasks_per_node, resolved.nodes),
+        resolved.resources.nodes,
+        effective_ntasks(
+            resolved.resources.ntasks,
+            resolved.ntasks_per_node,
+            resolved.resources.nodes,
+        ),
         resolved.ntasks_per_node,
     );
     resolved
@@ -436,7 +295,7 @@ const MEM_ENV_CONFLICT: &str =
 fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::error::Result<()> {
     crate::switches::apply_env(
         matches,
-        &mut args.switches,
+        &mut args.placement.switches,
         &["SPUR_REQ_SWITCH", "SBATCH_REQ_SWITCH"],
         &["SPUR_WAIT4SWITCH", "SBATCH_WAIT4SWITCH"],
     );
@@ -444,21 +303,21 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
         matches,
         "job_name",
         &["SBATCH_JOB_NAME"],
-        &mut args.job_name,
+        &mut args.job.job_name,
     );
     apply_str(
         matches,
         "partition",
         &["SPUR_PARTITION", "SBATCH_PARTITION"],
-        &mut args.partition,
+        &mut args.job.partition,
     );
     apply_str(
         matches,
         "account",
         &["SPUR_ACCOUNT", "SBATCH_ACCOUNT"],
-        &mut args.account,
+        &mut args.job.account,
     );
-    apply_str(matches, "mem", MEM_ENV, &mut args.mem);
+    apply_str(matches, "mem", MEM_ENV, &mut args.resources.mem);
     apply_str(
         matches,
         "mem_per_cpu",
@@ -470,57 +329,62 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
         "cpus_per_gpu",
         CPUS_PER_GPU_ENV,
         "--cpus-per-gpu",
-        &mut args.cpus_per_gpu,
+        &mut args.resources.cpus_per_gpu,
     )
     .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
     apply_str(
         matches,
         "mem_per_gpu",
         MEM_PER_GPU_ENV,
-        &mut args.mem_per_gpu,
+        &mut args.resources.mem_per_gpu,
     );
     apply_csv(
         matches,
         "gres",
         &["SPUR_GRES", "SBATCH_GRES"],
-        &mut args.gres,
+        &mut args.resources.gres,
     );
     apply_str(
         matches,
         "time",
         &["SPUR_TIMELIMIT", "SBATCH_TIMELIMIT"],
-        &mut args.time,
+        &mut args.job.time,
     );
     apply_str(
         matches,
         "output",
         &["SPUR_OUTPUT", "SBATCH_OUTPUT"],
-        &mut args.output,
+        &mut args.process.output,
     );
     apply_str(
         matches,
         "error",
         &["SPUR_ERROR", "SBATCH_ERROR"],
-        &mut args.error,
+        &mut args.process.error,
     );
-    apply_str(matches, "qos", &["SPUR_QOS", "SBATCH_QOS"], &mut args.qos);
+    apply_str(
+        matches,
+        "qos",
+        &["SPUR_QOS", "SBATCH_QOS"],
+        &mut args.job.qos,
+    );
     apply_str(
         matches,
         "exclude",
         &["SPUR_EXCLUDE", "SBATCH_EXCLUDE"],
-        &mut args.exclude,
+        &mut args.placement.exclude,
     );
     apply_str(
         matches,
         "constraint",
         &["SPUR_CONSTRAINT", "SBATCH_CONSTRAINT"],
-        &mut args.constraint,
+        &mut args.placement.constraint,
     );
     apply_str(
         matches,
         "reservation",
         &["SPUR_RESERVATION", "SBATCH_RESERVATION"],
-        &mut args.reservation,
+        &mut args.job.reservation,
     );
     apply_str(
         matches,
@@ -532,7 +396,7 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
         matches,
         "export",
         &["SPUR_EXPORT", "SBATCH_EXPORT"],
-        &mut args.export,
+        &mut args.process.export,
     );
     apply_parsed_opt(
         matches,
@@ -547,8 +411,8 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
     // and must stay out of the way when either spelling came from the CLI.
     if !was_cli_set(matches, "nodelist") && !was_cli_set(matches, "nodefile") {
         if let Some(nodelist) = env_first(&["SBATCH_NODELIST"]) {
-            args.nodelist = Some(nodelist);
-            args.nodefile = None;
+            args.placement.nodelist = Some(nodelist);
+            args.placement.nodefile = None;
         }
     }
 
@@ -566,40 +430,44 @@ fn resolve_option_conflicts(matches: &ArgMatches, args: &mut SbatchArgs) -> Resu
     // covers both arguments.
     let keep = surviving(
         &[
-            src("cpus_per_task", &[], args.cpus_per_task.is_some()),
+            src("cpus_per_task", &[], args.resources.cpus_per_task.is_some()),
             src(
                 "cpus_per_gpu",
                 CPUS_PER_GPU_ENV,
-                args.cpus_per_gpu.is_some(),
+                args.resources.cpus_per_gpu.is_some(),
             ),
         ],
         CPU_CONFLICT,
         CPU_CONFLICT,
     )?;
     if !keep[0] {
-        args.cpus_per_task = None;
+        args.resources.cpus_per_task = None;
     }
     if !keep[1] {
-        args.cpus_per_gpu = None;
+        args.resources.cpus_per_gpu = None;
     }
 
     let keep = surviving(
         &[
-            src("mem", MEM_ENV, args.mem.is_some()),
+            src("mem", MEM_ENV, args.resources.mem.is_some()),
             src("mem_per_cpu", MEM_PER_CPU_ENV, args.mem_per_cpu.is_some()),
-            src("mem_per_gpu", MEM_PER_GPU_ENV, args.mem_per_gpu.is_some()),
+            src(
+                "mem_per_gpu",
+                MEM_PER_GPU_ENV,
+                args.resources.mem_per_gpu.is_some(),
+            ),
         ],
         MEM_CONFLICT,
         MEM_ENV_CONFLICT,
     )?;
     if !keep[0] {
-        args.mem = None;
+        args.resources.mem = None;
     }
     if !keep[1] {
         args.mem_per_cpu = None;
     }
     if !keep[2] {
-        args.mem_per_gpu = None;
+        args.resources.mem_per_gpu = None;
     }
 
     Ok(())
@@ -624,41 +492,41 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     let mut out = cli;
 
     macro_rules! fallback {
-        ($field:ident, $id:literal) => {
+        ($($field:ident).+, $id:literal) => {
             if is_default(cli_matches, $id) {
-                out.$field = dir.$field;
+                out.$($field).+ = dir.$($field).+;
             }
         };
     }
 
-    fallback!(job_name, "job_name");
-    fallback!(partition, "partition");
-    fallback!(account, "account");
-    fallback!(nodes, "nodes");
-    fallback!(ntasks, "ntasks");
+    fallback!(job.job_name, "job_name");
+    fallback!(job.partition, "partition");
+    fallback!(job.account, "account");
+    fallback!(resources.nodes, "nodes");
+    fallback!(resources.ntasks, "ntasks");
     fallback!(ntasks_per_node, "ntasks_per_node");
-    fallback!(cpus_per_task, "cpus_per_task");
-    fallback!(mem, "mem");
+    fallback!(resources.cpus_per_task, "cpus_per_task");
+    fallback!(resources.mem, "mem");
     fallback!(mem_per_cpu, "mem_per_cpu");
-    fallback!(cpus_per_gpu, "cpus_per_gpu");
-    fallback!(mem_per_gpu, "mem_per_gpu");
-    fallback!(gpus, "gpus");
-    fallback!(gpus_per_node, "gpus_per_node");
-    fallback!(gpus_per_task, "gpus_per_task");
-    fallback!(time, "time");
+    fallback!(resources.cpus_per_gpu, "cpus_per_gpu");
+    fallback!(resources.mem_per_gpu, "mem_per_gpu");
+    fallback!(resources.gpus, "gpus");
+    fallback!(resources.gpus_per_node, "gpus_per_node");
+    fallback!(resources.gpus_per_task, "gpus_per_task");
+    fallback!(job.time, "time");
     fallback!(time_min, "time_min");
-    fallback!(chdir, "chdir");
-    fallback!(output, "output");
-    fallback!(error, "error");
-    fallback!(qos, "qos");
+    fallback!(process.chdir, "chdir");
+    fallback!(process.output, "output");
+    fallback!(process.error, "error");
+    fallback!(job.qos, "qos");
     fallback!(dependency, "dependency");
     if is_default(cli_matches, "nodelist") && is_default(cli_matches, "nodefile") {
-        out.nodelist = dir.nodelist;
-        out.nodefile = dir.nodefile;
+        out.placement.nodelist = dir.placement.nodelist;
+        out.placement.nodefile = dir.placement.nodefile;
     }
-    fallback!(exclude, "exclude");
-    fallback!(constraint, "constraint");
-    fallback!(reservation, "reservation");
+    fallback!(placement.exclude, "exclude");
+    fallback!(placement.constraint, "constraint");
+    fallback!(job.reservation, "reservation");
     fallback!(array, "array");
     fallback!(distribution, "distribution");
     fallback!(het_group, "het_group");
@@ -668,10 +536,12 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
     fallback!(spread_job, "spread_job");
     fallback!(topology, "topology");
     let cli_switches = out
+        .placement
         .switches
         .take()
         .filter(|_| !is_default(cli_matches, "switches"));
-    out.switches = crate::switches::merge(cli_switches.as_deref(), dir.switches.as_deref());
+    out.placement.switches =
+        crate::switches::merge(cli_switches.as_deref(), dir.placement.switches.as_deref());
     fallback!(open_mode, "open_mode");
     fallback!(mpi, "mpi");
     fallback!(script_placement, "script_placement");
@@ -681,35 +551,38 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
         out.requeue = dir.requeue;
         out.no_requeue = dir.no_requeue;
     }
-    fallback!(exclusive, "exclusive");
+    fallback!(resources.exclusive, "exclusive");
     fallback!(hold, "hold");
     fallback!(comment, "comment");
     fallback!(mail_type, "mail_type");
     fallback!(mail_user, "mail_user");
-    fallback!(export, "export");
-    fallback!(container_image, "container_image");
-    fallback!(container_workdir, "container_workdir");
-    fallback!(container_name, "container_name");
-    fallback!(container_readonly, "container_readonly");
-    fallback!(container_mount_home, "container_mount_home");
-    fallback!(container_entrypoint, "container_entrypoint");
-    fallback!(container_remap_root, "container_remap_root");
-    fallback!(container_auth_socket, "container_auth_socket");
+    fallback!(process.export, "export");
+    fallback!(container.container_image, "container_image");
+    fallback!(container.container_workdir, "container_workdir");
+    fallback!(container.container_name, "container_name");
+    fallback!(container.container_readonly, "container_readonly");
+    fallback!(container.container_mount_home, "container_mount_home");
+    fallback!(container.container_entrypoint, "container_entrypoint");
+    fallback!(container.container_remap_root, "container_remap_root");
+    fallback!(container.container_auth_socket, "container_auth_socket");
     fallback!(wait, "wait");
     fallback!(controller, "controller");
     fallback!(script, "script");
     out.k8s_job
         .merge_under(|id| !is_default(cli_matches, id), dir.k8s_job);
     // gres replaces rather than accumulates, so it merges like the scalars.
-    fallback!(gres, "gres");
+    fallback!(resources.gres, "gres");
 
     // These repeatable options accumulate directive then CLI values by design.
     out.licenses = concat_vec(dir.licenses, std::mem::take(&mut out.licenses));
-    out.container_mounts = concat_vec(
-        dir.container_mounts,
-        std::mem::take(&mut out.container_mounts),
+    out.container.container_mounts = concat_vec(
+        dir.container.container_mounts,
+        std::mem::take(&mut out.container.container_mounts),
     );
-    out.container_env = concat_vec(dir.container_env, std::mem::take(&mut out.container_env));
+    out.container.container_env = concat_vec(
+        dir.container.container_env,
+        std::mem::take(&mut out.container.container_env),
+    );
 
     out
 }
@@ -947,12 +820,12 @@ fn build_sbatch_job_spec_from(
     if is_wrap && !args.script_args.is_empty() {
         bail!("sbatch: script arguments may not be used with --wrap");
     }
-    if args.container_readonly {
+    if args.container.container_readonly {
         return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
     crate::socket_mounts::refuse_ungranted_socket_mounts(
-        &args.container_mounts,
-        args.container_auth_socket,
+        &args.container.container_mounts,
+        args.container.container_auth_socket,
     )?;
     let k8s = args.k8s_job.spec()?;
     let script = match choose_body_source(
@@ -972,18 +845,23 @@ fn build_sbatch_job_spec_from(
     }
 
     let work_dir = args
+        .process
         .chdir
         .unwrap_or_else(|| std::env::current_dir().unwrap().to_string_lossy().into());
 
-    let name = default_job_name(args.job_name.as_deref(), args.script.as_deref(), is_wrap);
+    let name = default_job_name(
+        args.job.job_name.as_deref(),
+        args.script.as_deref(),
+        is_wrap,
+    );
 
     // GPU requests are carried in dedicated proto fields (not folded into
     // gres) so the controller can distinguish total vs per-node vs per-task.
     // `--gres=gpu:N` still flows through `gres` as an implicit per-node request.
-    let gres = args.gres;
-    let gpus = parse_gpu_flag(args.gpus.as_deref())?;
-    let gpus_per_node = parse_gpu_flag(args.gpus_per_node.as_deref())?;
-    let gpus_per_task = parse_gpu_flag(args.gpus_per_task.as_deref())?;
+    let gres = args.resources.gres;
+    let gpus = parse_gpu_flag(args.resources.gpus.as_deref())?;
+    let gpus_per_node = parse_gpu_flag(args.resources.gpus_per_node.as_deref())?;
+    let gpus_per_task = parse_gpu_flag(args.resources.gpus_per_task.as_deref())?;
     validate_gpu_flags(
         gpus.is_some(),
         gpus_per_node.is_some(),
@@ -991,8 +869,8 @@ fn build_sbatch_job_spec_from(
         &gres,
     )?;
     require_gpus(
-        args.cpus_per_gpu.is_some(),
-        args.mem_per_gpu.is_some(),
+        args.resources.cpus_per_gpu.is_some(),
+        args.resources.mem_per_gpu.is_some(),
         requests_gpus(
             gpus.is_some(),
             gpus_per_node.is_some(),
@@ -1004,6 +882,7 @@ fn build_sbatch_job_spec_from(
 
     // Not in whole minutes, as salloc and srun send it, so that "0:00:10" stays 10 seconds.
     let time_limit = args
+        .job
         .time
         .as_deref()
         .map(|time| parse_requested("--time", time))
@@ -1015,13 +894,19 @@ fn build_sbatch_job_spec_from(
         });
 
     // Parse memory
-    let memory_per_node = args.mem.as_ref().map(|m| parse_memory_mb(m)).transpose()?;
+    let memory_per_node = args
+        .resources
+        .mem
+        .as_ref()
+        .map(|m| parse_memory_mb(m))
+        .transpose()?;
     let memory_per_cpu = args
         .mem_per_cpu
         .as_ref()
         .map(|m| parse_memory_mb(m))
         .transpose()?;
     let memory_per_gpu = args
+        .resources
         .mem_per_gpu
         .as_ref()
         .map(|m| parse_memory_mb(m))
@@ -1029,15 +914,15 @@ fn build_sbatch_job_spec_from(
 
     // Build environment
     let mut environment = crate::export_env::resolve_export_env(
-        &args.export,
+        &args.process.export,
         crate::export_env::submission_env("sbatch"),
     );
 
     // Only a non-default mode is recorded, as in Slurm, so a plain job leaves any
     // user-set value alone. No SPUR_ twin: srun reads SPUR_EXPORT_ENV first, so a
     // stale twin would override a script's `export SLURM_EXPORT_ENV=ALL`.
-    if !crate::export_env::is_export_all(&args.export) {
-        environment.insert("SLURM_EXPORT_ENV".to_string(), args.export.clone());
+    if !crate::export_env::is_export_all(&args.process.export) {
+        environment.insert("SLURM_EXPORT_ENV".to_string(), args.process.export.clone());
     }
 
     // Parse dependencies
@@ -1046,19 +931,23 @@ fn build_sbatch_job_spec_from(
         .map(|d| d.split(',').map(String::from).collect())
         .unwrap_or_default();
 
-    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
+    let (req_switch, wait4switch) = crate::switches::to_proto(args.placement.switches.as_deref())?;
 
     Ok(JobSpec {
         name,
-        partition: args.partition.unwrap_or_default(),
-        account: args.account.unwrap_or_default(),
+        partition: args.job.partition.unwrap_or_default(),
+        account: args.job.account.unwrap_or_default(),
         user: crate::interactive::current_user()?,
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),
-        num_nodes: args.nodes,
-        num_tasks: effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+        num_nodes: args.resources.nodes,
+        num_tasks: effective_ntasks(
+            args.resources.ntasks,
+            args.ntasks_per_node,
+            args.resources.nodes,
+        ),
         tasks_per_node: args.ntasks_per_node.unwrap_or(0),
-        cpus_per_task: args.cpus_per_task.unwrap_or(0),
+        cpus_per_task: args.resources.cpus_per_task.unwrap_or(0),
         memory_per_node_mb: memory_per_node.unwrap_or(0),
         memory_per_cpu_mb: memory_per_cpu.unwrap_or(0),
         gres,
@@ -1069,35 +958,36 @@ fn build_sbatch_job_spec_from(
         argv: Vec::new(),
         script_args: args.script_args.clone(),
         work_dir,
-        stdout_path: args.output.unwrap_or_default(),
-        stderr_path: args.error.unwrap_or_default(),
+        stdout_path: args.process.output.unwrap_or_default(),
+        stderr_path: args.process.error.unwrap_or_default(),
         stdin_path: String::new(),
         environment,
         time_limit,
         time_min: None,
-        qos: args.qos.unwrap_or_default(),
+        qos: args.job.qos.unwrap_or_default(),
         priority: 0,
-        reservation: args.reservation.unwrap_or_default(),
+        reservation: args.job.reservation.unwrap_or_default(),
         dependency: dependencies,
         nodelist: nodelist.unwrap_or_default(),
-        exclude: args.exclude.unwrap_or_default(),
-        constraint: args.constraint.unwrap_or_default(),
+        exclude: args.placement.exclude.unwrap_or_default(),
+        constraint: args.placement.constraint.unwrap_or_default(),
         mpi: args.mpi,
         distribution: args.distribution.unwrap_or_default(),
         het_group: args.het_group.unwrap_or(0),
         array_spec: args.array.unwrap_or_default(),
         requeue: args.requeue && !args.no_requeue,
-        exclusive: args.exclusive,
+        exclusive: args.resources.exclusive,
         hold: args.hold,
         comment: args.comment.unwrap_or_default(),
         wckey: String::new(),
-        container_image: resolve_container_image(args.container_image.as_deref()),
-        container_mounts: args.container_mounts,
-        container_workdir: args.container_workdir.unwrap_or_default(),
-        container_name: args.container_name.unwrap_or_default(),
-        container_readonly: args.container_readonly,
-        container_mount_home: args.container_mount_home,
+        container_image: resolve_container_image(args.container.container_image.as_deref()),
+        container_mounts: args.container.container_mounts,
+        container_workdir: args.container.container_workdir.unwrap_or_default(),
+        container_name: args.container.container_name.unwrap_or_default(),
+        container_readonly: args.container.container_readonly,
+        container_mount_home: args.container.container_mount_home,
         container_env: args
+            .container
             .container_env
             .iter()
             .filter_map(|s| {
@@ -1105,9 +995,9 @@ fn build_sbatch_job_spec_from(
                     .map(|(k, v)| (k.to_string(), v.to_string()))
             })
             .collect(),
-        container_entrypoint: args.container_entrypoint.unwrap_or_default(),
-        container_remap_root: args.container_remap_root,
-        container_auth_socket: args.container_auth_socket,
+        container_entrypoint: args.container.container_entrypoint.unwrap_or_default(),
+        container_remap_root: args.container.container_remap_root,
+        container_auth_socket: args.container.container_auth_socket,
         burst_buffer: args.bb.unwrap_or_default(),
         licenses: args.licenses,
         mail_type: args
@@ -1149,7 +1039,7 @@ fn build_sbatch_job_spec_from(
         initial_winsize: None,
         submit_line: submit_line.to_string(),
         client_keepalive: false,
-        cpus_per_gpu: args.cpus_per_gpu,
+        cpus_per_gpu: args.resources.cpus_per_gpu,
         memory_per_gpu_mb: memory_per_gpu.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(args.script_placement),
         k8s,
@@ -1166,7 +1056,10 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
         .unwrap_or_default();
 
     let mut args = resolve_sbatch_args(&directive_args, &cli_args).unwrap_or_else(|e| e.exit());
-    let nodelist = crate::nodelist::resolve(args.nodelist.take(), args.nodefile.take())?;
+    let nodelist = crate::nodelist::resolve(
+        args.placement.nodelist.take(),
+        args.placement.nodefile.take(),
+    )?;
 
     if args.mpi == "list" {
         let plugin_dir = spur_client::spur_config::load_spur_config().mpi.plugin_dir;
@@ -1591,20 +1484,20 @@ echo "hello world"
     #[test]
     fn test_cli_overrides_directive_long_form() {
         let args = parse_merged(&["--nodes=2"], &["sbatch", "--nodes=4"]);
-        assert_eq!(args.nodes, 4, "CLI must override directive");
+        assert_eq!(args.resources.nodes, 4, "CLI must override directive");
     }
 
     #[test]
     fn test_cli_overrides_directive_short_form() {
         let args = parse_merged(&["-N", "2"], &["sbatch", "-N", "8"]);
-        assert_eq!(args.nodes, 8);
+        assert_eq!(args.resources.nodes, 8);
     }
 
     #[test]
     fn test_cli_overrides_directive_mixed_forms() {
         // Directive uses --nodes=N, CLI uses -N N.
         let args = parse_merged(&["--nodes=2"], &["sbatch", "-N", "16"]);
-        assert_eq!(args.nodes, 16);
+        assert_eq!(args.resources.nodes, 16);
     }
 
     #[test]
@@ -1613,20 +1506,20 @@ echo "hello world"
             &["--job-name=from-script"],
             &["sbatch", "--job-name=from-cli"],
         );
-        assert_eq!(args.job_name.as_deref(), Some("from-cli"));
+        assert_eq!(args.job.job_name.as_deref(), Some("from-cli"));
     }
 
     #[test]
     fn test_cli_overrides_directive_bool_flag() {
         // Bool flags: directive sets, CLI re-sets — must not error.
         let args = parse_merged(&["--exclusive"], &["sbatch", "--exclusive"]);
-        assert!(args.exclusive);
+        assert!(args.resources.exclusive);
     }
 
     #[test]
     fn container_auth_socket_comes_from_a_directive_and_reaches_the_job_spec() {
         let args = parse_merged(&["--container-auth-socket"], &["sbatch", "--wrap=true"]);
-        assert!(args.container_auth_socket);
+        assert!(args.container.container_auth_socket);
         let spec = build_sbatch_job_spec(args, None, "sbatch").expect("build spec");
         assert!(spec.container_auth_socket);
 
@@ -1642,22 +1535,26 @@ echo "hello world"
     fn test_directive_only_when_no_cli_override() {
         let _env = EnvGuard::new();
         let args = parse_merged(&["--nodes=2", "--time=1:00:00"], &["sbatch"]);
-        assert_eq!(args.nodes, 2);
-        assert_eq!(args.time.as_deref(), Some("1:00:00"));
+        assert_eq!(args.resources.nodes, 2);
+        assert_eq!(args.job.time.as_deref(), Some("1:00:00"));
     }
 
     #[test]
     fn test_cli_only_when_no_directive() {
         let args = parse_merged(&[], &["sbatch", "--nodes=4"]);
-        assert_eq!(args.nodes, 4);
+        assert_eq!(args.resources.nodes, 4);
     }
 
     #[test]
     fn test_ntasks_defaults_to_node_count() {
         let args = parse_merged(&[], &["sbatch", "-N", "4"]);
-        assert_eq!(args.ntasks, None);
+        assert_eq!(args.resources.ntasks, None);
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.ntasks_per_node,
+                args.resources.nodes
+            ),
             4
         );
     }
@@ -1666,7 +1563,11 @@ echo "hello world"
     fn test_explicit_ntasks_overrides_node_default() {
         let args = parse_merged(&[], &["sbatch", "-N", "4", "-n", "2"]);
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.ntasks_per_node,
+                args.resources.nodes
+            ),
             2
         );
     }
@@ -1675,7 +1576,11 @@ echo "hello world"
     fn test_ntasks_directive_used_when_no_cli() {
         let args = parse_merged(&["--ntasks=8"], &["sbatch", "-N", "4"]);
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.ntasks_per_node,
+                args.resources.nodes
+            ),
             8
         );
     }
@@ -1683,9 +1588,13 @@ echo "hello world"
     #[test]
     fn test_ntasks_per_node_scales_default_by_node_count() {
         let args = parse_merged(&[], &["sbatch", "-N", "2", "--ntasks-per-node=4"]);
-        assert_eq!(args.ntasks, None);
+        assert_eq!(args.resources.ntasks, None);
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.ntasks_per_node,
+                args.resources.nodes
+            ),
             8
         );
     }
@@ -1697,7 +1606,11 @@ echo "hello world"
             &["sbatch", "-N", "2", "--ntasks-per-node=4", "-n", "3"],
         );
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.ntasks_per_node,
+                args.resources.nodes
+            ),
             3
         );
     }
@@ -1709,7 +1622,11 @@ echo "hello world"
             &["sbatch", "-N", "2", "--ntasks-per-node=4"],
         );
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.ntasks_per_node,
+                args.resources.nodes
+            ),
             3
         );
     }
@@ -1718,7 +1635,11 @@ echo "hello world"
     fn test_ntasks_per_node_directive_scales_default() {
         let args = parse_merged(&["--ntasks-per-node=4"], &["sbatch", "-N", "2"]);
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.ntasks_per_node,
+                args.resources.nodes
+            ),
             8
         );
     }
@@ -1787,7 +1708,7 @@ echo "hello world"
             &["--container-mounts=/a:/a"],
             &["sbatch", "--container-mounts=/b:/b"],
         );
-        assert_eq!(args.container_mounts, vec!["/a:/a", "/b:/b"]);
+        assert_eq!(args.container.container_mounts, vec!["/a:/a", "/b:/b"]);
     }
 
     // The controller splits the list; the CLI must hand it over whole.
@@ -1797,13 +1718,16 @@ echo "hello world"
             &["--container-mounts=/a:/a,/b:/b"],
             &["sbatch", "--container-mounts", "/c:/c,tmpfs:/d"],
         );
-        assert_eq!(args.container_mounts, vec!["/a:/a,/b:/b", "/c:/c,tmpfs:/d"]);
+        assert_eq!(
+            args.container.container_mounts,
+            vec!["/a:/a,/b:/b", "/c:/c,tmpfs:/d"]
+        );
     }
 
     #[test]
     fn test_repeated_gres_flag_replaces() {
         let args = parse_merged(&[], &["sbatch", "--gres=gpu:2", "--gres=gpu:5"]);
-        assert_eq!(args.gres, vec!["gpu:5"]);
+        assert_eq!(args.resources.gres, vec!["gpu:5"]);
     }
 
     #[test]
@@ -1844,19 +1768,19 @@ echo "hello world"
     #[test]
     fn gpus_per_task_flag_parses() {
         let args = parse_merged(&[], &["sbatch", "--gpus-per-task=2"]);
-        assert_eq!(args.gpus_per_task.as_deref(), Some("2"));
+        assert_eq!(args.resources.gpus_per_task.as_deref(), Some("2"));
     }
 
     #[test]
     fn test_comma_gres_is_cumulative() {
         let args = parse_merged(&[], &["sbatch", "--gres=gpu:2,fpga:1"]);
-        assert_eq!(args.gres, vec!["gpu:2", "fpga:1"]);
+        assert_eq!(args.resources.gres, vec!["gpu:2", "fpga:1"]);
     }
 
     #[test]
     fn test_cli_gres_replaces_directive() {
         let args = parse_merged(&["--gres=gpu:8"], &["sbatch", "--gres=gpu:2"]);
-        assert_eq!(args.gres, vec!["gpu:2"]);
+        assert_eq!(args.resources.gres, vec!["gpu:2"]);
     }
 
     #[test]
@@ -1868,9 +1792,9 @@ echo "hello world"
             &["--nodes=2", "--time=1:00:00", "--job-name=script-name"],
             &["sbatch", "--nodes=4"],
         );
-        assert_eq!(args.nodes, 4);
-        assert_eq!(args.time.as_deref(), Some("1:00:00"));
-        assert_eq!(args.job_name.as_deref(), Some("script-name"));
+        assert_eq!(args.resources.nodes, 4);
+        assert_eq!(args.job.time.as_deref(), Some("1:00:00"));
+        assert_eq!(args.job.job_name.as_deref(), Some("script-name"));
     }
 
     #[test]
@@ -1880,22 +1804,22 @@ echo "hello world"
         // stray or concurrently-set var would empty the field under test.
         let _env = EnvGuard::new();
         let args = parse_merged(&["--nodefile=nodes.txt"], &["sbatch"]);
-        assert_eq!(args.nodefile.as_deref(), Some("nodes.txt"));
-        assert!(args.nodelist.is_none());
+        assert_eq!(args.placement.nodefile.as_deref(), Some("nodes.txt"));
+        assert!(args.placement.nodelist.is_none());
     }
 
     #[test]
     fn test_cli_nodelist_overrides_nodefile_directive() {
         let args = parse_merged(&["--nodefile=nodes.txt"], &["sbatch", "--nodelist=node001"]);
-        assert_eq!(args.nodelist.as_deref(), Some("node001"));
-        assert!(args.nodefile.is_none());
+        assert_eq!(args.placement.nodelist.as_deref(), Some("node001"));
+        assert!(args.placement.nodefile.is_none());
     }
 
     #[test]
     fn test_cli_nodefile_overrides_nodelist_directive() {
         let args = parse_merged(&["--nodelist=node001"], &["sbatch", "-F", "nodes.txt"]);
-        assert_eq!(args.nodefile.as_deref(), Some("nodes.txt"));
-        assert!(args.nodelist.is_none());
+        assert_eq!(args.placement.nodefile.as_deref(), Some("nodes.txt"));
+        assert!(args.placement.nodelist.is_none());
     }
 
     #[test]
@@ -1956,7 +1880,7 @@ echo "hello world"
     fn test_cli_can_override_default_value_arg() {
         // Verify directive sets it and CLI overrides, though the flag has no clap default.
         let args = parse_merged(&["--cpus-per-task=4"], &["sbatch", "--cpus-per-task=8"]);
-        assert_eq!(args.cpus_per_task, Some(8));
+        assert_eq!(args.resources.cpus_per_task, Some(8));
     }
 
     // --- --cpus-per-gpu / --mem-per-gpu ---
@@ -2021,8 +1945,8 @@ echo "hello world"
         env.set("SBATCH_CPUS_PER_GPU", "8");
         let argv = ["sbatch", "-c", "2", "--gres=gpu:1"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
-        assert_eq!(args.cpus_per_gpu, None);
-        assert_eq!(args.cpus_per_task, Some(2));
+        assert_eq!(args.resources.cpus_per_gpu, None);
+        assert_eq!(args.resources.cpus_per_task, Some(2));
     }
 
     #[test]
@@ -2031,7 +1955,7 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SBATCH_CPUS_PER_GPU", "8");
         let args = parse_merged(&["--cpus-per-gpu=4", "--gres=gpu:1"], &["sbatch"]);
-        assert_eq!(args.cpus_per_gpu, Some(8));
+        assert_eq!(args.resources.cpus_per_gpu, Some(8));
     }
 
     #[test]
@@ -2064,8 +1988,8 @@ echo "hello world"
         env.set("SBATCH_MEM_PER_GPU", "8G");
         let argv = ["sbatch", "--mem=4G", "--gres=gpu:1"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
-        assert_eq!(args.mem.as_deref(), Some("4G"));
-        assert_eq!(args.mem_per_gpu, None);
+        assert_eq!(args.resources.mem.as_deref(), Some("4G"));
+        assert_eq!(args.resources.mem_per_gpu, None);
     }
 
     #[test]
@@ -2132,7 +2056,7 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SBATCH_PARTITION", "gpu");
         let args = parse_merged(&[], &["sbatch"]);
-        assert_eq!(args.partition.as_deref(), Some("gpu"));
+        assert_eq!(args.job.partition.as_deref(), Some("gpu"));
     }
 
     #[test]
@@ -2141,7 +2065,7 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SBATCH_PARTITION", "gpu");
         let args = parse_merged(&[], &["sbatch", "--partition=cpu"]);
-        assert_eq!(args.partition.as_deref(), Some("cpu"));
+        assert_eq!(args.job.partition.as_deref(), Some("cpu"));
     }
 
     #[test]
@@ -2151,7 +2075,7 @@ echo "hello world"
         env.set("SBATCH_PARTITION", "gpu");
         let args = parse_merged(&["--partition=script-part"], &["sbatch"]);
         assert_eq!(
-            args.partition.as_deref(),
+            args.job.partition.as_deref(),
             Some("gpu"),
             "env var must override #SBATCH directive"
         );
@@ -2162,7 +2086,7 @@ echo "hello world"
     fn test_directive_used_when_no_env_or_cli() {
         let _env = EnvGuard::new();
         let args = parse_merged(&["--partition=script-part"], &["sbatch"]);
-        assert_eq!(args.partition.as_deref(), Some("script-part"));
+        assert_eq!(args.job.partition.as_deref(), Some("script-part"));
     }
 
     #[test]
@@ -2171,7 +2095,7 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SBATCH_GRES", "gpu:1,license:x");
         let args = parse_merged(&[], &["sbatch"]);
-        assert_eq!(args.gres, vec!["gpu:1", "license:x"]);
+        assert_eq!(args.resources.gres, vec!["gpu:1", "license:x"]);
     }
 
     #[test]
@@ -2181,7 +2105,7 @@ echo "hello world"
         env.set("SBATCH_GRES", "gpu:2");
         let args = parse_merged(&["--gres=gpu:8"], &["sbatch"]);
         assert_eq!(
-            args.gres,
+            args.resources.gres,
             vec!["gpu:2"],
             "env gres must override #SBATCH directive"
         );
@@ -2193,7 +2117,7 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SBATCH_GRES", "gpu:1");
         let args = parse_merged(&["--gres=gpu:mi300x:8"], &["sbatch", "--gres=gpu:2"]);
-        assert_eq!(args.gres, vec!["gpu:2"]);
+        assert_eq!(args.resources.gres, vec!["gpu:2"]);
     }
 
     // --- SPUR_* native twins ---
@@ -2205,7 +2129,7 @@ echo "hello world"
         env.set("SPUR_PARTITION", "gpu");
         let args = parse_merged(&[], &["sbatch"]);
         assert_eq!(
-            args.partition.as_deref(),
+            args.job.partition.as_deref(),
             Some("gpu"),
             "SPUR_PARTITION must apply to sbatch as it does to srun/salloc"
         );
@@ -2245,7 +2169,7 @@ echo "hello world"
         env.set("SPUR_PARTITION", "spur-part");
         env.set("SBATCH_PARTITION", "sbatch-part");
         let args = parse_merged(&[], &["sbatch"]);
-        assert_eq!(args.partition.as_deref(), Some("spur-part"));
+        assert_eq!(args.job.partition.as_deref(), Some("spur-part"));
     }
 
     #[test]
@@ -2255,12 +2179,14 @@ echo "hello world"
         env.set("SPUR_TIMELIMIT", "2:00:00");
         assert_eq!(
             parse_merged(&["--time=1:00:00"], &["sbatch"])
+                .job
                 .time
                 .as_deref(),
             Some("2:00:00")
         );
         assert_eq!(
             parse_merged(&["--time=1:00:00"], &["sbatch", "--time=8:00:00"])
+                .job
                 .time
                 .as_deref(),
             Some("8:00:00")
@@ -2283,17 +2209,17 @@ echo "hello world"
         env.set("SPUR_DISTRIBUTION", "cyclic");
         env.set("SPUR_EXPORT", "NONE");
         let args = parse_merged(&[], &["sbatch"]);
-        assert_eq!(args.account.as_deref(), Some("proj"));
-        assert_eq!(args.qos.as_deref(), Some("high"));
-        assert_eq!(args.mem.as_deref(), Some("8G"));
-        assert_eq!(args.gres, vec!["gpu:2", "fpga:1"]);
-        assert_eq!(args.output.as_deref(), Some("out.log"));
-        assert_eq!(args.error.as_deref(), Some("err.log"));
-        assert_eq!(args.exclude.as_deref(), Some("node003"));
-        assert_eq!(args.constraint.as_deref(), Some("mi300x"));
-        assert_eq!(args.reservation.as_deref(), Some("maint"));
+        assert_eq!(args.job.account.as_deref(), Some("proj"));
+        assert_eq!(args.job.qos.as_deref(), Some("high"));
+        assert_eq!(args.resources.mem.as_deref(), Some("8G"));
+        assert_eq!(args.resources.gres, vec!["gpu:2", "fpga:1"]);
+        assert_eq!(args.process.output.as_deref(), Some("out.log"));
+        assert_eq!(args.process.error.as_deref(), Some("err.log"));
+        assert_eq!(args.placement.exclude.as_deref(), Some("node003"));
+        assert_eq!(args.placement.constraint.as_deref(), Some("mi300x"));
+        assert_eq!(args.job.reservation.as_deref(), Some("maint"));
         assert_eq!(args.distribution.as_deref(), Some("cyclic"));
-        assert_eq!(args.export, "NONE");
+        assert_eq!(args.process.export, "NONE");
     }
 
     // SPUR_MEM_PER_CPU's twin is tested on its own: combined with
@@ -2316,8 +2242,8 @@ echo "hello world"
         env.set("SPUR_JOB_NAME", "parent-job");
         env.set("SPUR_NODELIST", "node001,node002");
         let args = parse_merged(&[], &["sbatch"]);
-        assert!(args.job_name.is_none());
-        assert!(args.nodelist.is_none());
+        assert!(args.job.job_name.is_none());
+        assert!(args.placement.nodelist.is_none());
     }
 
     #[test]
@@ -2326,9 +2252,9 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SBATCH_NODELIST", "node001");
         let args = parse_merged(&["--nodefile=nodes.txt"], &["sbatch"]);
-        assert_eq!(args.nodelist.as_deref(), Some("node001"));
+        assert_eq!(args.placement.nodelist.as_deref(), Some("node001"));
         assert!(
-            args.nodefile.is_none(),
+            args.placement.nodefile.is_none(),
             "env nodelist must not leave the directive nodefile in play"
         );
     }
@@ -2339,8 +2265,8 @@ echo "hello world"
         let env = EnvGuard::new();
         env.set("SBATCH_NODELIST", "node001");
         let args = parse_merged(&[], &["sbatch", "-F", "nodes.txt"]);
-        assert_eq!(args.nodefile.as_deref(), Some("nodes.txt"));
-        assert!(args.nodelist.is_none());
+        assert_eq!(args.placement.nodefile.as_deref(), Some("nodes.txt"));
+        assert!(args.placement.nodelist.is_none());
     }
 
     // --- sbatch --wrap ---
@@ -2475,7 +2401,7 @@ echo "hello world"
     #[test]
     fn test_wrap_job_name_override() {
         let args = SbatchArgs::try_parse_from(["sbatch", "-J", "mine", "--wrap=echo hi"]).unwrap();
-        assert_eq!(args.job_name.as_deref(), Some("mine"));
+        assert_eq!(args.job.job_name.as_deref(), Some("mine"));
     }
 
     #[test]

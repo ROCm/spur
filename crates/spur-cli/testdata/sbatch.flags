@@ -21,7 +21,7 @@ cpus_per_task: -c --cpus-per-task values=1 repeat=last-wins | CPUs per task
 deadline: --deadline values=1 repeat=last-wins | Cancel if still pending after this time (ISO 8601)
 dependency: -d --dependency values=1 repeat=last-wins | Job dependency (e.g., "afterok:123")
 distribution: -m --distribution values=1 repeat=last-wins | Task distribution (block, cyclic, plane, arbitrary)
-error: -e --error values=1 repeat=last-wins | Stderr file
+error: -e --error values=1 repeat=last-wins | Stderr file path (supports %j for job ID)
 exclude: -x --exclude values=1 repeat=last-wins | Exclude nodes
 exclusive: --exclusive repeat=last-wins | Exclusive node access
 export: --export values=1 default=["ALL"] repeat=last-wins | Export environment variables
@@ -49,7 +49,7 @@ nodes: -N --nodes values=1 default=["1"] repeat=last-wins | Number of nodes
 ntasks: -n --ntasks values=1 repeat=last-wins | Number of tasks (default: one per node)
 ntasks_per_node: --ntasks-per-node values=1 repeat=last-wins | Tasks per node
 open_mode: --open-mode values=1 repeat=last-wins | Output file open mode: "truncate" (default) or "append"
-output: -o --output values=1 repeat=last-wins | Stdout file
+output: -o --output values=1 repeat=last-wins | Stdout file path (supports %j for job ID)
 parsable: --parsable repeat=last-wins | Print only the job ID on success
 partition: -p --partition values=1 repeat=last-wins | Partition
 qos: -q --qos values=1 repeat=last-wins | QoS
