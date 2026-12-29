@@ -92,14 +92,6 @@ fn image_dirs_for_job(job_user: Option<&str>, job_uid: Option<u32>) -> Vec<PathB
     )
 }
 
-/// Primary image directory (first candidate) — used for error messages.
-fn image_dir() -> PathBuf {
-    image_dirs_for_job(None, None)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DIR))
-}
-
 /// Return the container rootfs directory, with user-local fallback.
 ///
 /// Priority:
@@ -317,38 +309,12 @@ pub fn resolve_image(
     job_uid: Option<u32>,
 ) -> anyhow::Result<PathBuf> {
     let path = Path::new(image);
-
-    // Absolute path: use directly if it exists
-    if path.is_absolute() {
-        if path.exists() {
-            return Ok(path.to_path_buf());
-        }
-        // Path was resolved on the login node (sbatch) but doesn't exist
-        // locally — try the basename in our local image directory. This
-        // handles the case where login node and compute node use separate
-        // (non-shared) image directories.
-        if let Some(filename) = path.file_name() {
-            let local = image_dir().join(filename);
-            if local.exists() {
-                return Ok(local);
-            }
-        }
+    if path.is_absolute() && path.exists() {
+        return Ok(path.to_path_buf());
     }
-
     let dirs = image_dirs_for_job(job_user, job_uid);
-    let sanitized = spur_net::oci::image_file_stem(image);
-
-    for dir in &dirs {
-        // Try with .sqsh extension
-        let image_path = dir.join(format!("{}.sqsh", sanitized));
-        if image_path.exists() {
-            return Ok(image_path);
-        }
-        // Try without extension
-        let image_path = dir.join(&sanitized);
-        if image_path.exists() {
-            return Ok(image_path);
-        }
+    if let Some(file) = find_image(image, &dirs) {
+        return Ok(file);
     }
 
     let searched: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
@@ -358,6 +324,22 @@ pub fn resolve_image(
         searched.join(", "),
         image
     )
+}
+
+/// The file that `image` names in the first of `dirs` that has it. A path comes from the host the
+/// job was submitted on, which may keep its images elsewhere, so only its file name counts here.
+fn find_image(image: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let path = Path::new(image);
+    let names = if path.is_absolute() {
+        vec![PathBuf::from(path.file_name()?)]
+    } else {
+        let stem = spur_net::oci::image_file_stem(image);
+        vec![format!("{stem}.sqsh").into(), stem.into()]
+    };
+    let mut files = dirs
+        .iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)));
+    files.find(|file| file.exists())
 }
 
 /// Whether two image references name the same image: the same reference, or
@@ -2198,7 +2180,7 @@ mod tests {
         let _guard = env_lock();
         let prev = std::env::var_os("SPUR_IMAGE_DIR");
         std::env::remove_var("SPUR_IMAGE_DIR");
-        let dir = image_dir();
+        let dir = image_dirs_for_job(None, None).remove(0);
         if let Some(v) = prev {
             std::env::set_var("SPUR_IMAGE_DIR", v);
         }
@@ -2217,7 +2199,7 @@ mod tests {
         let _guard = env_lock();
         let prev = std::env::var_os("SPUR_IMAGE_DIR");
         std::env::set_var("SPUR_IMAGE_DIR", "/custom/image/store");
-        let dir = image_dir();
+        let dir = image_dirs_for_job(None, None).remove(0);
         match prev {
             Some(v) => std::env::set_var("SPUR_IMAGE_DIR", v),
             None => std::env::remove_var("SPUR_IMAGE_DIR"),
@@ -2399,6 +2381,20 @@ mod tests {
 
         let resolved = result.expect("resolve_image must find myimage.sqsh");
         assert_eq!(resolved, image_path);
+    }
+
+    #[test]
+    fn a_path_from_the_submit_host_is_looked_up_in_every_image_dir() {
+        let [system, user] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let file = format!("{}.sqsh", spur_net::oci::image_file_stem("busybox"));
+        let image = user.path().join(&file);
+        std::fs::write(&image, b"fake squashfs").unwrap();
+        let dirs = [system.path().to_path_buf(), user.path().to_path_buf()];
+
+        assert_eq!(find_image("busybox", &dirs), Some(image.clone()));
+        let on_submit_host = format!("/shared/images/{file}");
+        assert_eq!(find_image(&on_submit_host, &dirs), Some(image));
+        assert_eq!(find_image("/shared/images/other.sqsh", &dirs), None);
     }
 
     #[test]
