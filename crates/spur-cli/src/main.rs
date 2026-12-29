@@ -3,6 +3,7 @@
 
 mod auth_keys;
 mod boolean;
+mod capability;
 mod clap_exit;
 mod env_defaults;
 mod exec;
@@ -31,7 +32,6 @@ mod nodelist;
 mod opt_source;
 mod privilege;
 mod reason;
-mod resource_opts;
 mod sacct;
 mod sacctmgr;
 mod salloc;

@@ -14,7 +14,6 @@ pub(crate) struct Submitter {
     pub(crate) user: String,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
-    /// Where the job starts.
     pub(crate) work_dir: String,
     pub(crate) environment: HashMap<String, String>,
 }

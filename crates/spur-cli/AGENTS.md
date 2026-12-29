@@ -21,8 +21,8 @@ Kind-dependent decisions follow the launch-kind rule in
   through clap's `env` attribute. Priority: `--controller` > env >
   `[controller] hosts` > localhost default.
 - An option that sbatch, salloc and srun share is defined once, in a group of `job_opts.rs`,
-  and so is what it says about the job (the group's `apply`). A command that needs another
-  default or help text changes it with `mut_arg`.
+  and so is what it says about the job (the group's `apply`); only `--controller` is apart.
+  A command that needs another default or help text changes it with `mut_arg`.
 - `testdata/*.flags` pins every option of the three and what a repeat does,
   `testdata/*.specs` the job they send for a range of command lines, and `testdata/*.env`
   what each of their variables changes about it. A change to any needs the `bless` command that
@@ -31,9 +31,9 @@ Kind-dependent decisions follow the launch-kind rule in
   which lists sbatch's options by hand.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
-- `resource_opts.rs` implements Slurm's option-source rule for
-  `--cpus-per-gpu` vs `-c` and the `--mem*` forms: two explicit sources (or two
-  env sources) is an error, explicit beats env silently. Per-GPU options
+- `ResourceOpts::settle_conflicts` applies Slurm's option-source rule
+  (`opt_source::surviving`) to `--cpus-per-gpu` vs `-c` and to the `--mem*` forms: two
+  explicit sources (or two env sources) is an error, explicit beats env silently. Per-GPU options
   without a GPU request are rejected client-side.
 - `opt_source::Sources` records where each option of sbatch, salloc and srun came from. Set
   one from the environment only through the `env_defaults.rs` `apply_*` helpers, or from a
@@ -60,7 +60,7 @@ Kind-dependent decisions follow the launch-kind rule in
   chosen after the fetch (`QueryPlan::fields_for`) from formats parsed before it, so format
   errors still surface before any network I/O. The cluster specs are non-letter chars (every
   letter is a Slurm specifier), so `-S` rejects them. `--k8s` calls
-  `resource_opts::require_k8s_job_capability` before `get_jobs`: an old controller drops
+  `capability::require_k8s_job_capability` before `get_jobs`: an old controller drops
   `k8s_only` and would list every job, so `prepare_jobs` also filters client-side. A plain
   `squeue` makes no extra RPC.
 

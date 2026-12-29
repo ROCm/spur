@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::clap_exit::usage_error;
 use crate::env_defaults::{apply_flag, apply_parsed_opt, apply_str, env_flag};
 use crate::input_env::{self, SBATCH};
 use crate::job_opts::{
@@ -10,6 +11,7 @@ use crate::k8s_job_opts::K8sFlagError;
 use crate::opt_source::{self, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{bail, Context, Result};
+use clap::error::ErrorKind;
 use clap::Parser;
 use spur_core::job_request::Work;
 use spur_core::script_placement::ScriptPlacement;
@@ -23,12 +25,6 @@ use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
     args_override_self = true
 )]
 pub struct SbatchArgs {
-    // Precedence is CLI > env > #SBATCH directive, matching Slurm;
-    // `resolve_sbatch_args` enforces it. Env defaults are resolved by
-    // `resolve_sbatch_env` rather than clap's `env` attribute, which accepts
-    // only one variable name per flag and so cannot honor the `SPUR_*` twins.
-    // `args_override_self` lets the last of a repeated option win, as in Slurm. List
-    // options add up instead, except `--gres`, which overrides itself.
     #[command(flatten)]
     pub job: JobOpts,
 
@@ -97,11 +93,11 @@ pub struct SbatchArgs {
     pub script_placement: Option<ScriptPlacement>,
 
     /// Allow requeue
-    #[arg(long, overrides_with_all = ["requeue", "no_requeue"])]
+    #[arg(long, overrides_with = "no_requeue")]
     pub requeue: bool,
 
     /// Do not requeue
-    #[arg(long, overrides_with_all = ["requeue", "no_requeue"])]
+    #[arg(long, overrides_with = "requeue")]
     pub no_requeue: bool,
 
     /// Hold job
@@ -220,12 +216,8 @@ pub fn parse_sbatch_directives(script: &str) -> Vec<String> {
     args
 }
 
-/// Resolve `SbatchArgs` with Slurm precedence: CLI > env > #SBATCH directive >
-/// default.
-///
-/// Directives fed as argv look typed, so they cannot be told from real CLI args in a single
-/// parse. We therefore parse the two separately and let each source fill what no stronger one
-/// has set.
+/// Takes each option from the strongest source that sets it: the command line, the environment,
+/// then the script. The script is parsed on its own, or its options would look typed.
 pub fn resolve_sbatch_args(
     directives: &[String],
     cli_args: &[String],
@@ -244,23 +236,16 @@ pub fn resolve_sbatch_args(
     );
     merge_directives(&mut resolved, &mut sources, script, &in_script);
     resolve_sbatch_env(&mut sources, &mut resolved)
-        .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
+        .map_err(|e| usage_error(ErrorKind::ValueValidation, e))?;
     resolved
         .resources
         .settle_conflicts(&sources, &SBATCH)
-        .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+        .map_err(|e| usage_error(ErrorKind::ArgumentConflict, e))?;
     resolved
         .k8s_job
         .resolve(resolved.resources.layout())
         .map_err(K8sFlagError::into_clap)?;
     Ok(resolved)
-}
-
-/// Wrap an anyhow error from a Slurm option-source/conflict check as a clap
-/// error so it exits through the same path as `resolve_sbatch_args`'s other
-/// failures (usage error to stderr, exit code 2).
-fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
-    clap::Error::raw(kind, format!("{e}\n"))
 }
 
 /// Sets from the environment what was not typed. Runs after `merge_directives`, so that a variable
@@ -286,12 +271,11 @@ fn resolve_sbatch_env(sources: &mut Sources, args: &mut SbatchArgs) -> Result<()
     );
     apply_flag(sources, "wait", SBATCH.wait, &mut args.wait);
     apply_requeue(sources, args);
-    let placement = &mut args.script_placement;
     apply_parsed_opt(
         sources,
         "script_placement",
         SBATCH.script_placement,
-        placement,
+        &mut args.script_placement,
     )
 }
 
@@ -346,7 +330,6 @@ fn merge_directives(
     fallback!(process.error, "error");
     fallback!(job.qos, "qos");
     fallback!(dependency, "dependency");
-    // `--nodelist` and `--nodefile` spell one choice, as do `--requeue` and `--no-requeue`.
     if (in_script.is_cli("nodelist") || in_script.is_cli("nodefile"))
         && sources.offer_either(&["nodelist", "nodefile"], Source::Directive)
     {
@@ -390,8 +373,9 @@ fn merge_directives(
     fallback!(wait, "wait");
     fallback!(controller, "controller");
     fallback!(script, "script");
-    out.k8s_job
-        .merge_under(|id| sources.get(id) > Source::Directive, dir.k8s_job);
+    fallback!(k8s_job.k8s, "k8s");
+    fallback!(k8s_job.k8s_name, "k8s_name");
+    fallback!(k8s_job.k8s_control_plane, "k8s_control_plane");
     // gres replaces rather than accumulates, so it merges like the scalars.
     fallback!(resources.gres, "gres");
 
@@ -613,7 +597,7 @@ fn build_sbatch_job_spec_from(
         .map(|event| event.trim().to_uppercase())
         .collect();
     spec.mail_user = args.mail_user;
-    spec.mpi = Some(args.mpi);
+    spec.mpi = spur_core::mpi::parse_mpi_option(&args.mpi).map_err(anyhow::Error::msg)?;
     spec.distribution = args.distribution;
     spec.spread_job = args.spread_job;
     spec.topology = args.topology;
@@ -671,9 +655,6 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
         }
         return Ok(());
     }
-    args.mpi = spur_core::mpi::parse_mpi_option(&args.mpi)
-        .map_err(|e| anyhow::anyhow!(e))?
-        .expect("list handled above");
 
     let controller = args.controller.clone();
     let parsable = args.parsable;
@@ -687,13 +668,13 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
 
-    crate::resource_opts::require_per_gpu_options_capability(
+    crate::capability::require_per_gpu_options_capability(
         &mut client,
         job_spec.cpus_per_gpu,
         job_spec.memory_per_gpu_mb,
     )
     .await?;
-    crate::resource_opts::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
+    crate::capability::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
 
     let response = client
         .submit_job(SubmitJobRequest {
@@ -808,7 +789,7 @@ async fn wait_for_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource_opts::{CPU_CONFLICT, MEM_CONFLICT};
+    use crate::job_opts::{CPU_CONFLICT, MEM_CONFLICT};
     use spur_core::job_request::effective_ntasks;
 
     #[test]

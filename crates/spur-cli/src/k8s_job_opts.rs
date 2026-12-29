@@ -26,21 +26,16 @@ pub struct K8sJobArgs {
         value_name = "DISTRO",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "k0s",
-        overrides_with = "k8s"
+        default_missing_value = "k0s"
     )]
     pub k8s: Option<String>,
 
     /// The cluster's name, a DNS label; addresses it in `spur k8s kubeconfig NAME`
-    #[arg(long = "k8s-name", value_name = "NAME", overrides_with = "k8s_name")]
+    #[arg(long = "k8s-name", value_name = "NAME")]
     pub k8s_name: Option<String>,
 
     /// How many of the job's nodes are control-plane nodes: 1, 3 or 5 (default 1)
-    #[arg(
-        long = "k8s-control-plane",
-        value_name = "N",
-        overrides_with = "k8s_control_plane"
-    )]
+    #[arg(long = "k8s-control-plane", value_name = "N")]
     pub k8s_control_plane: Option<u32>,
 
     /// Set by `resolve`, so the flags are validated once.
@@ -181,20 +176,6 @@ impl K8sJobArgs {
         };
         spec.validate(num_nodes).map_err(K8sFlagError::invalid)?;
         Ok(Some(spec))
-    }
-
-    /// Takes each flag from `fallback` unless the command line set it; merges `#SBATCH`
-    /// directives under the command line.
-    pub fn merge_under(&mut self, cli_set: impl Fn(&str) -> bool, fallback: K8sJobArgs) {
-        if !cli_set("k8s") {
-            self.k8s = fallback.k8s;
-        }
-        if !cli_set("k8s_name") {
-            self.k8s_name = fallback.k8s_name;
-        }
-        if !cli_set("k8s_control_plane") {
-            self.k8s_control_plane = fallback.k8s_control_plane;
-        }
     }
 }
 

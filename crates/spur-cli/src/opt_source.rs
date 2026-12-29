@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use anyhow::{bail, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 
@@ -69,6 +70,35 @@ impl Sources {
     }
 }
 
+/// Which of the options that exclude each other survive, by Slurm's rule: an explicit one drops the
+/// environment's, and two explicit ones, or two from the environment, are an error. Each case has
+/// its own message, to name what the user set.
+pub(crate) fn surviving(
+    sources: &[Source],
+    explicit_conflict: &str,
+    env_conflict: &str,
+) -> Result<Vec<bool>> {
+    let explicit = sources.iter().filter(|source| source.is_explicit()).count();
+    let env = sources
+        .iter()
+        .filter(|source| **source == Source::Env)
+        .count();
+    if explicit > 1 {
+        bail!("{explicit_conflict}");
+    }
+    if explicit == 0 && env > 1 {
+        bail!("{env_conflict}");
+    }
+    Ok(sources
+        .iter()
+        .map(|source| match source {
+            Source::Default => false,
+            Source::Cli | Source::Directive => true,
+            Source::Env => explicit == 0,
+        })
+        .collect())
+}
+
 /// Parses `argv` into the arguments of a command and the source of each.
 pub(crate) fn parse<A>(argv: &[impl AsRef<str>]) -> clap::error::Result<(A, Sources)>
 where
@@ -112,5 +142,20 @@ mod tests {
         assert_eq!(sources.get("requeue"), Source::Default);
         assert!(sources.offer_either(&["nodelist", "nodefile"], Source::Directive));
         assert_eq!(sources.get("nodefile"), Source::Directive);
+    }
+
+    #[test]
+    fn an_explicit_option_drops_the_environments() {
+        use Source::{Cli, Default, Directive, Env};
+        let survivors = |sources: &[Source]| surviving(sources, "typed twice", "set twice");
+        assert_eq!(survivors(&[Env, Directive]).unwrap(), [false, true]);
+        assert_eq!(
+            survivors(&[Cli, Default, Env]).unwrap(),
+            [true, false, false]
+        );
+        assert_eq!(survivors(&[Env, Default]).unwrap(), [true, false]);
+        let error = |sources| survivors(sources).unwrap_err().to_string();
+        assert_eq!(error(&[Cli, Directive]), "typed twice");
+        assert_eq!(error(&[Default, Env, Env]), "set twice");
     }
 }

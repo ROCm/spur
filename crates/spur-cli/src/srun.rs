@@ -5,16 +5,16 @@ use crate::env_defaults::{apply_flag, apply_str};
 use crate::image::resolve_srun_image;
 use crate::input_env::{self, SRUN};
 use crate::job_opts::{
-    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
+    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
+    MEM_CONFLICT,
 };
-use crate::opt_source::{Source, Sources};
-use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
+use crate::opt_source::{self, surviving, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
-use spur_core::job_request::{effective_ntasks, parse_memory_mb, Work, SALLOC_HOLD_SCRIPT};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb, Work, HOLD_SCRIPT};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -139,9 +139,7 @@ pub async fn main() -> Result<()> {
 
 pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let submit_line = crate::submitline::render(&args);
-    let matches = crate::clap_exit::matches_or_exit(SrunArgs::command(), &args);
-    let mut args = crate::clap_exit::from_matches_or_exit::<SrunArgs>(&matches);
-    let mut sources = Sources::of::<SrunArgs>(&matches);
+    let (mut args, mut sources) = opt_source::parse::<SrunArgs>(&args).unwrap_or_else(|e| e.exit());
 
     resolve_srun_env(&mut sources, &mut args)?;
 
@@ -307,7 +305,6 @@ fn resolve_srun_mpi(args: &SrunArgs, step_mode: bool) -> Result<String> {
         .expect("list handled above"))
 }
 
-/// Sets from the environment what was not typed.
 fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
     args.placement.switches = crate::switches::resolve(
         args.placement.switches.as_deref(),
@@ -393,7 +390,7 @@ fn build_srun_job_spec(
     // placeholder the same script and container image just runs it a second,
     // unwatched time in a redundant container. Give it an inert placeholder.
     let script = if args.pty {
-        SALLOC_HOLD_SCRIPT.to_owned()
+        HOLD_SCRIPT.to_owned()
     } else {
         build_command_script(&args.command)?
     };
@@ -424,7 +421,7 @@ fn build_srun_job_spec(
 /// What a standalone srun submits for `argv`.
 #[cfg(test)]
 pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec> {
-    let (mut args, mut sources) = crate::opt_source::parse::<SrunArgs>(argv)?;
+    let (mut args, mut sources) = opt_source::parse::<SrunArgs>(argv)?;
     resolve_srun_env(&mut sources, &mut args)?;
     args.resources.settle_conflicts(&sources, &SRUN)?;
     let mpi = resolve_srun_mpi(&args, false)?;
@@ -655,7 +652,7 @@ async fn require_step_resources_capability(
     client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     resources: &StepResources,
 ) -> Result<()> {
-    crate::resource_opts::require_controller_capability(
+    crate::capability::require_controller_capability(
         client,
         spur_core::node::CAP_STEP_RESOURCES,
         "the controller does not support step resources (-c/--mem*/--cpus-per-gpu/--gpus*/--gres on a step); upgrade spurctld or run the step without them",
@@ -664,7 +661,7 @@ async fn require_step_resources_capability(
     if !spur_core::step_shape::names_nics(resources) {
         return Ok(());
     }
-    crate::resource_opts::require_controller_capability(
+    crate::capability::require_controller_capability(
         client,
         spur_core::node::CAP_STEP_NICS,
         "the controller does not support NICs for a step (--gres=nic/vnic on a step); upgrade spurctld or run the step without them",
@@ -1310,7 +1307,7 @@ async fn run_standalone_srun(
     let submitter = Submitter::current("srun", work_dir.to_owned())?;
     let job_spec = build_srun_job_spec(args, submitter, &io, mpi, submit_line)?;
     let submit_user = job_spec.user.clone();
-    crate::resource_opts::require_per_gpu_options_capability(
+    crate::capability::require_per_gpu_options_capability(
         &mut client,
         job_spec.cpus_per_gpu,
         job_spec.memory_per_gpu_mb,
@@ -2344,6 +2341,7 @@ fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn a_repeated_option_takes_its_last_value() {
@@ -2415,10 +2413,9 @@ mod tests {
         assert!(validate_step_constraints(None, true).is_ok());
     }
 
-    /// Parse the way `main_with_args` does, so tests see the same `ArgMatches`
-    /// the warning helpers consult for "did the user actually type this?".
+    /// As in `main_with_args`, with the sources that tell what was typed.
     fn parse_srun(argv: &[&str]) -> (SrunArgs, Sources) {
-        crate::opt_source::parse(argv).expect("parse failed")
+        opt_source::parse(argv).expect("parse failed")
     }
 
     #[test]

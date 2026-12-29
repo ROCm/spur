@@ -31,10 +31,9 @@ pub fn check_time_limit(limit: Duration) -> Result<(), TimeLimitError> {
     Ok(())
 }
 
-/// Reads the limit that a user asks for in `field`, rounded up to a minute as in Slurm: `None` for
-/// no limit, which Slurm also writes as -1. One that is too long is refused before it is sent,
-/// because a controller older than [`check_time_limit`] would accept it, and could then schedule
-/// nothing.
+/// Reads the limit that a user asks for in `field`, rounded up to a minute as in Slurm; `None` is
+/// no limit. One that is too long is refused before it is sent: a controller older than
+/// [`check_time_limit`] would accept it, and could then schedule nothing.
 pub fn parse_requested(field: &str, text: &str) -> Result<Option<Duration>, ConfigError> {
     if text.trim() == "-1" {
         return Ok(None);

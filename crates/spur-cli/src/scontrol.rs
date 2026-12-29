@@ -2501,7 +2501,7 @@ async fn create_reservation(controller: &str, p: &ReservationCreateParams) -> Re
     let mut client = spur_proto::controller_client(channel);
 
     if !p.partition.trim().is_empty() {
-        crate::resource_opts::require_controller_capability(
+        crate::capability::require_controller_capability(
             &mut client,
             spur_core::node::CAP_RESERVATION_PARTITION,
             "the controller does not support PartitionName= on reservations; \

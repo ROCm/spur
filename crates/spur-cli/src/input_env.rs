@@ -9,9 +9,10 @@ use crate::env_defaults::{
     apply_csv, apply_flag, apply_num, apply_num_opt_nonzero, apply_parsed_opt, apply_str,
     apply_string, env_first,
 };
-use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
+use crate::job_opts::{
+    ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
+};
 use crate::opt_source::{Source, Sources};
-use crate::resource_opts::CPU_CONFLICT;
 
 type Names = &'static [&'static str];
 
@@ -369,7 +370,7 @@ mod tests {
     use spur_core::spur_env::is_written_by_spur;
 
     impl InputNames {
-        /// Each option's clap id and its variables.
+        /// Each row's name, the clap id of its option except for `--switches`, and its variables.
         pub(crate) fn rows(&self) -> Vec<(&'static str, Names)> {
             // The pattern has no `..`, so that a new row is not left out.
             macro_rules! rows {

@@ -1,11 +1,14 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::clap_exit::usage_error;
+use crate::export_env::without_credentials;
 use crate::input_env::{self, SALLOC};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
 use crate::opt_source::{self, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
+use clap::error::ErrorKind;
 use clap::Parser;
 use spur_core::job_request::Work;
 use spur_core::spur_env::SpurEnv;
@@ -76,11 +79,10 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             .use_interactive_step,
         std::io::stdin().is_terminal(),
     );
-    let mut submitter = Submitter::current(
+    let submitter = Submitter::current(
         "salloc",
         submitter::work_dir(None, std::env::current_dir).unwrap_or_default(),
     )?;
-    submitter.environment = crate::export_env::without_credentials(submitter.environment);
     let job_spec = build_salloc_job_spec(&args, &submit_line, submitter)?;
     let submit_user = job_spec.user.clone();
 
@@ -89,13 +91,13 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
 
-    crate::resource_opts::require_per_gpu_options_capability(
+    crate::capability::require_per_gpu_options_capability(
         &mut client,
         job_spec.cpus_per_gpu,
         job_spec.memory_per_gpu_mb,
     )
     .await?;
-    crate::resource_opts::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
+    crate::capability::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
 
     let response = client
         .submit_job(SubmitJobRequest {
@@ -308,8 +310,9 @@ fn allocation_shell_env(job_id: u32, job: &JobInfo) -> SpurEnv {
 fn build_salloc_job_spec(
     args: &SallocArgs,
     submit_line: &str,
-    submitter: Submitter,
+    mut submitter: Submitter,
 ) -> Result<JobSpec> {
+    submitter.environment = without_credentials(submitter.environment);
     let mut request = submitter.request(Work::Salloc);
     args.job.apply(&mut request, "interactive".into())?;
     args.placement.apply(&mut request)?;
@@ -331,33 +334,22 @@ pub(crate) fn spec_of(argv: &[&str], submitter: Submitter) -> Result<JobSpec> {
     build_salloc_job_spec(&args, "salloc --test", submitter)
 }
 
-/// Resolve `SallocArgs` from argv, then apply `SALLOC_*` env defaults and the
-/// per-GPU/memory option-source conflict rule. Mirrors `resolve_sbatch_args`,
-/// minus directive merging (salloc has no directive source).
 pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<SallocArgs> {
     let (mut args, mut sources) = opt_source::parse::<SallocArgs>(cli_args)?;
     resolve_salloc_env(&mut sources, &mut args)
-        .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
+        .map_err(|e| usage_error(ErrorKind::ValueValidation, e))?;
     if sources.get("time") == Source::Default {
         args.job.raise_default_time();
     }
     args.resources
         .settle_conflicts(&sources, &SALLOC)
-        .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
+        .map_err(|e| usage_error(ErrorKind::ArgumentConflict, e))?;
     args.k8s_job
         .resolve(args.resources.layout())
         .map_err(crate::k8s_job_opts::K8sFlagError::into_clap)?;
     Ok(args)
 }
 
-/// Wrap an anyhow error from a Slurm option-source/conflict check as a clap
-/// error so it exits through the same path as `resolve_salloc_args`'s other
-/// failures (usage error to stderr, exit code 2).
-fn clap_err(kind: clap::error::ErrorKind, e: anyhow::Error) -> clap::Error {
-    clap::Error::raw(kind, format!("{e}\n"))
-}
-
-/// Sets from the environment what was not typed.
 fn resolve_salloc_env(sources: &mut Sources, args: &mut SallocArgs) -> Result<()> {
     args.placement.switches = crate::switches::resolve(
         args.placement.switches.as_deref(),
@@ -377,13 +369,23 @@ fn resolve_salloc_env(sources: &mut Sources, args: &mut SallocArgs) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource_opts::{CPU_CONFLICT, MEM_CONFLICT};
+    use crate::job_opts::{CPU_CONFLICT, MEM_CONFLICT};
     use spur_core::job_request::effective_ntasks;
 
     #[test]
     fn explicit_c_zero_is_rejected_by_clap() {
         let err = SallocArgs::try_parse_from(["salloc", "-c", "0"]);
         assert!(err.is_err(), "-c 0 must be a clap parse error");
+    }
+
+    /// The job record is stored, and nothing in the allocation needs them.
+    #[test]
+    fn an_allocation_carries_no_credential() {
+        let mut submitter = Submitter::alice();
+        let token = ("SPUR_AUTH_TOKEN".to_string(), "secret".to_string());
+        submitter.environment.extend([token]);
+        let spec = spec_of(&["salloc"], submitter).expect("a valid allocation");
+        assert_eq!(spec.environment, Submitter::alice().environment);
     }
 
     /// Or `--time-min` is refused for a `--time` that nobody gave.

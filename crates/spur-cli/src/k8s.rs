@@ -430,7 +430,7 @@ async fn cmd_status(controller: &str, target: Option<&ClusterTarget>) -> Result<
     let request = status_request(target);
     let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
-    crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
+    crate::capability::require_k8s_job_capability(&mut client, addressed).await?;
     let resp = bounded(
         addressed,
         JOB_STATUS_TIMEOUT,
@@ -476,7 +476,7 @@ async fn cmd_kubeconfig(
     let request = kubeconfig_request(target, user, admin);
     let mut client = SlurmControllerClient::new(spur_client::auth::connect(controller).await?);
     let addressed = addresses_a_job(request.job_id, &request.cluster_name);
-    crate::resource_opts::require_k8s_job_capability(&mut client, addressed).await?;
+    crate::capability::require_k8s_job_capability(&mut client, addressed).await?;
     let resp = bounded(
         addressed,
         JOB_KUBECONFIG_TIMEOUT,

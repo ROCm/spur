@@ -15,8 +15,11 @@ use spur_core::time_limit::parse_requested;
 
 use crate::input_env::InputNames;
 use crate::k8s_job_opts::Layout;
-use crate::opt_source::{Source, Sources};
-use crate::resource_opts::{surviving, CPU_CONFLICT, MEM_CONFLICT};
+use crate::opt_source::{surviving, Source, Sources};
+
+pub(crate) const CPU_CONFLICT: &str = "--cpus-per-gpu cannot be combined with --cpus-per-task (-c)";
+pub(crate) const MEM_CONFLICT: &str =
+    "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive";
 
 /// What the job is called, whom it is charged to and how long it may run.
 #[derive(Args, Debug, Clone)]
