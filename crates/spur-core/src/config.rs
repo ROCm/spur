@@ -800,14 +800,14 @@ pub struct SchedulerConfig {
     pub preempt_victim_order: Vec<crate::partition::VictimOrderKey>,
     /// Work units one pending job may spend looking for victims in a pass, per node and
     /// running job: the cost of a search grows with both.
-    #[serde(default = "default_victim_search_effort")]
-    pub victim_search_effort: u64,
+    #[serde(default = "default_preempt_search_per_job_effort")]
+    pub preempt_search_per_job_effort: u64,
     /// Milliseconds a pass may spend on it before the remaining jobs wait for a later one.
-    #[serde(default = "default_victim_search_pass_ms")]
-    pub victim_search_pass_ms: u64,
+    #[serde(default = "default_preempt_search_per_pass_ms")]
+    pub preempt_search_per_pass_ms: u64,
     /// Most jobs one pending job may evict at once.
-    #[serde(default = "default_victim_search_max_victims")]
-    pub victim_search_max_victims: u32,
+    #[serde(default = "default_preempt_max_victims_per_job")]
+    pub preempt_max_victims_per_job: u32,
     /// Master switch for idle-fill scheduling. `false` (default) means no
     /// behavior change anywhere: an over-quota job never borrows spare capacity.
     #[serde(default)]
@@ -1019,15 +1019,15 @@ fn default_preempt_victim_order() -> Vec<crate::partition::VictimOrderKey> {
     crate::partition::DEFAULT_VICTIM_ORDER.to_vec()
 }
 
-fn default_victim_search_effort() -> u64 {
-    50_000
+fn default_preempt_search_per_job_effort() -> u64 {
+    150_000
 }
 
-fn default_victim_search_pass_ms() -> u64 {
+fn default_preempt_search_per_pass_ms() -> u64 {
     2000
 }
 
-fn default_victim_search_max_victims() -> u32 {
+fn default_preempt_max_victims_per_job() -> u32 {
     1024
 }
 
@@ -1053,9 +1053,9 @@ impl Default for SchedulerConfig {
             preempt_type: PreemptType::None,
             preempt_exempt_time: 0,
             preempt_victim_order: default_preempt_victim_order(),
-            victim_search_effort: default_victim_search_effort(),
-            victim_search_pass_ms: default_victim_search_pass_ms(),
-            victim_search_max_victims: default_victim_search_max_victims(),
+            preempt_search_per_job_effort: default_preempt_search_per_job_effort(),
+            preempt_search_per_pass_ms: default_preempt_search_per_pass_ms(),
+            preempt_max_victims_per_job: default_preempt_max_victims_per_job(),
             idle_fill_enabled: false,
             idle_fill_exempt_secs: default_idle_fill_exempt_secs(),
             idle_fill_max_borrow_factor: 0.0,
@@ -2883,9 +2883,9 @@ impl SchedulerConfig {
                     preempt_type,
                     preempt_exempt_time,
                     preempt_victim_order,
-                    victim_search_effort,
-                    victim_search_pass_ms,
-                    victim_search_max_victims,
+                    preempt_search_per_job_effort,
+                    preempt_search_per_pass_ms,
+                    preempt_max_victims_per_job,
                     idle_fill_enabled,
                     idle_fill_exempt_secs,
                     idle_fill_max_borrow_factor,
@@ -3646,16 +3646,22 @@ impl SlurmConfig {
             });
         }
         for (field, value) in [
-            ("effort", self.scheduler.victim_search_effort),
-            ("pass_ms", self.scheduler.victim_search_pass_ms),
             (
-                "max_victims",
-                u64::from(self.scheduler.victim_search_max_victims),
+                "preempt_search_per_job_effort",
+                self.scheduler.preempt_search_per_job_effort,
+            ),
+            (
+                "preempt_search_per_pass_ms",
+                self.scheduler.preempt_search_per_pass_ms,
+            ),
+            (
+                "preempt_max_victims_per_job",
+                u64::from(self.scheduler.preempt_max_victims_per_job),
             ),
         ] {
             if value == 0 {
                 return Err(ConfigError::InvalidValue {
-                    field: format!("scheduler.victim_search_{field}"),
+                    field: format!("scheduler.{field}"),
                     value: "0 (must be at least 1)".into(),
                 });
             }
@@ -6106,25 +6112,34 @@ inactive_limit_secs = 20
     }
 
     #[test]
-    fn victim_search_limits_have_defaults_and_reject_unusable_values() {
+    fn preempt_search_limits_have_defaults_and_reject_unusable_values() {
         let load = |keys: &str| {
             SlurmConfig::load_from_str(&format!("cluster_name = \"test\"\n[scheduler]\n{keys}\n"))
         };
         let limits = |s: &SchedulerConfig| {
             (
-                s.victim_search_effort,
-                s.victim_search_pass_ms,
-                s.victim_search_max_victims,
+                s.preempt_search_per_job_effort,
+                s.preempt_search_per_pass_ms,
+                s.preempt_max_victims_per_job,
             )
         };
         let unset = load("").unwrap().scheduler;
-        assert_eq!(limits(&unset), (50_000, 2000, 1024));
+        assert_eq!(limits(&unset), (150_000, 2000, 1024));
         assert_eq!(limits(&unset), limits(&SchedulerConfig::default()));
 
         for (keys, field) in [
-            ("victim_search_effort = 0", "victim_search_effort"),
-            ("victim_search_max_victims = 0", "victim_search_max_victims"),
-            ("victim_search_pass_ms = 0", "victim_search_pass_ms"),
+            (
+                "preempt_search_per_job_effort = 0",
+                "preempt_search_per_job_effort",
+            ),
+            (
+                "preempt_max_victims_per_job = 0",
+                "preempt_max_victims_per_job",
+            ),
+            (
+                "preempt_search_per_pass_ms = 0",
+                "preempt_search_per_pass_ms",
+            ),
         ] {
             let error = load(keys).unwrap_err().to_string();
             assert!(error.contains(field), "{keys}: {error}");

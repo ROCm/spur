@@ -1728,7 +1728,7 @@ fn a_cluster_of_any_size_is_searched() {
     let now = DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
     // Low enough that a limit fixed at a mid-sized cluster's would not cover one trial.
     let sched = spur_core::config::SchedulerConfig {
-        victim_search_effort: 1000,
+        preempt_search_per_job_effort: 1000,
         ..Default::default()
     };
     let limits = SearchLimits::new(&sched, NODES, NODES);

@@ -2012,19 +2012,22 @@ impl<'a> PreemptionSearch<'a> {
         pending: &spur_core::job::Job,
         pending_qos: &spur_core::accounting::Qos,
     ) -> bool {
-        let wanted: Vec<_> =
-            spur_core::partition::requested_partition_names(pending.spec.partition.as_deref())
-                .collect();
-        let mut occupants = self.occupants.values().flatten();
-        occupants.any(|(partition, victim)| {
-            (wanted.is_empty() || wanted.contains(partition))
-                && qos_preempt_allowed(
-                    pending,
-                    pending_qos,
-                    victim,
-                    &self.running_qos[&victim.job_id],
-                )
-        })
+        let wants = |partition: &str| {
+            let mut wanted =
+                spur_core::partition::requested_partition_names(pending.spec.partition.as_deref())
+                    .peekable();
+            wanted.peek().is_none() || wanted.any(|name| name == partition)
+        };
+        // Only the QOS it may preempt: this runs for every pending job, off the clock.
+        pending_qos
+            .preempt
+            .iter()
+            .filter_map(|qos| self.occupants.get(qos))
+            .flatten()
+            .any(|(partition, victim)| {
+                let victim_qos = &self.running_qos[&victim.job_id];
+                qos_preempt_allowed(pending, pending_qos, victim, victim_qos) && wants(partition)
+            })
     }
 
     /// The highest-tier partition of `job`; only the reservation tier check reads it.
@@ -2157,7 +2160,7 @@ impl<'a> PreemptionSearch<'a> {
 type Victim<'a> = (&'a spur_core::job::Job, spur_core::partition::PreemptMode);
 
 fn search_time(sched: &spur_core::config::SchedulerConfig) -> Duration {
-    Duration::from_millis(sched.victim_search_pass_ms)
+    Duration::from_millis(sched.preempt_search_per_pass_ms)
 }
 
 fn log_search_deferred(search: &str, job_id: spur_core::job::JobId, budget: &SearchBudget) {
@@ -2178,7 +2181,7 @@ fn log_if_out_of_time(search: &str, turns: &PassTurns<'_, '_>) {
         warn!(
             waiting,
             elapsed_ms = turns.elapsed().as_millis() as u64,
-            "{search} pass stopped at scheduler.victim_search_pass_ms; the jobs left waiting get a turn in the next passes"
+            "{search} pass stopped at scheduler.preempt_search_per_pass_ms; the jobs left waiting get a turn in the next passes"
         );
     }
 }

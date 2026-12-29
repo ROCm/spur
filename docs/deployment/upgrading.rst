@@ -50,8 +50,8 @@ them. What changes for operators:
 
 See :ref:`the configuration reference <reconfigure-ha>`.
 
-Victim search limits
---------------------
+Preemption search limits
+------------------------
 
 The search for jobs to preempt or reclaim is now bounded for each pending job. Before,
 all pending jobs shared one amount per pass, so jobs at the front of the queue could use
@@ -59,9 +59,9 @@ it up on every pass and a preemptor behind them never evicted. On a busy cluster
 preemptions that did not happen before. Clusters of more than 4096 nodes, where nothing
 was preempted, are now supported.
 
-The limits are now settings in ``[scheduler]``: ``victim_search_effort``,
-``victim_search_pass_ms`` and ``victim_search_max_victims``. The defaults suit most
-clusters. A pass may now spend longer on the search; lower ``victim_search_pass_ms`` if
+The limits are now settings in ``[scheduler]``: ``preempt_search_per_job_effort``,
+``preempt_search_per_pass_ms`` and ``preempt_max_victims_per_job``. The defaults suit most
+clusters. A pass may now spend longer on the search; lower ``preempt_search_per_pass_ms`` if
 scheduling passes become too long.
 
 Update log alerts that match the old warnings:
@@ -71,7 +71,7 @@ Update log alerts that match the old warnings:
 - ``reclaim selection deferred`` is now ``reclaim search deferred``.
 - ``preemption pass stopped`` and ``reclaim pass stopped`` are new.
 
-See :ref:`search limits <victim-search-limits>`.
+See :ref:`search limits <preempt-search-limits>`.
 
 AI NIC physical functions with virtual functions
 ------------------------------------------------

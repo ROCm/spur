@@ -819,17 +819,17 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        node). Node name breaks any remaining tie, and ``[]`` ranks by node name alone. The keys only
        rank jobs that are already eligible. A key may be listed once. Also applies to
        idle-fill reclaim. See :doc:`accounting`.
-   * - ``victim_search_effort``
+   * - ``preempt_search_per_job_effort``
      - integer
-     - ``50000``
+     - ``150000``
      - Live
      - How hard the controller searches, for each pending job, for running jobs to
        evict, in QOS preemption and in idle-fill reclaim. The effort allowed is
        this value times the number of nodes and running jobs, so it grows with the
        cluster. A job whose search needs more evicts nothing in that pass, and the
        controller logs a warning. Must be at least ``1``. See
-       :ref:`search limits <victim-search-limits>`.
-   * - ``victim_search_pass_ms``
+       :ref:`search limits <preempt-search-limits>`.
+   * - ``preempt_search_per_pass_ms``
      - integer
      - ``2000``
      - Live
@@ -839,7 +839,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        at least two, so a pass can take longer. Jobs placed in the same pass start
        after the search. QOS preemption and idle-fill reclaim each have their own
        limit. Must be at least ``1``.
-   * - ``victim_search_max_victims``
+   * - ``preempt_max_victims_per_job``
      - integer
      - ``1024``
      - Live

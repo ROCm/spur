@@ -234,7 +234,8 @@ under scheduler heuristics, so every accepted set has its own placement proof.
 - `BackfillScheduler::place_releasing` reuses prepared sizing and production partition/allocation
   helpers, without future convergence. Trial timelines are reused, so more trials do not mean
   more simultaneous snapshots.
-- Bounds come from `[scheduler] victim_search_*`. `spur_sched::immediate::SearchLimits` scales a
+- Bounds come from `[scheduler]`: `preempt_search_per_job_effort`, `preempt_search_per_pass_ms`
+  and `preempt_max_victims_per_job`. `spur_sched::immediate::SearchLimits` scales a
   job's work with nodes and running jobs, because a fixed amount is a hidden cluster size limit:
   above some size not even one trial fits. Copied metadata and expanded hostlists are charged as
   work, so they need no limits of their own.

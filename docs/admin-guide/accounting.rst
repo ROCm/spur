@@ -1366,33 +1366,33 @@ eligible node, chooses sufficient victim groups, and verifies the combined set
 with the normal placement rules. Other placement shapes use a bounded fallback
 that prunes unnecessary victims. Neither path guarantees a globally cheapest set.
 
-.. _victim-search-limits:
+.. _preempt-search-limits:
 
 **Search limits.** The search runs inside the scheduling pass, so three
 :doc:`[scheduler] <configuration>` settings bound it. They apply on
 ``scontrol reconfigure`` and stay in force after a leader change:
 
-- ``victim_search_effort`` bounds the search for each pending job, so one job's
-  search never uses up another's. It scales with the number of nodes and running
+- ``preempt_search_per_job_effort`` bounds the search for each pending job, so no job uses
+  up the search of the next one. It scales with the number of nodes and running
   jobs. In QOS preemption, a job that may evict nobody, by QOS and partition, is
   not searched for.
-- ``victim_search_pass_ms`` bounds the time a pass spends on all jobs. It is checked
+- ``preempt_search_per_pass_ms`` bounds the time a pass spends on all jobs. It is checked
   between jobs. When it runs out, the next passes alternate between the front of the
   queue and the jobs not reached. The first job in the queue always goes first, but
   until everyone had a turn, a job that was not reached can preempt before one that
   is second or later.
-- ``victim_search_max_victims`` bounds the number of jobs evicted at once.
+- ``preempt_max_victims_per_job`` bounds the number of jobs evicted at once.
 
 Reclaim and QOS preemption each get their own time per pass. A search that reaches
 its limit evicts nothing. The controller then logs one of these warnings, which
 start with ``preemption`` or ``reclaim``:
 
 - ``search deferred: search limit reached``: this job's search was not completed.
-  With ``limit=Work``, raise ``victim_search_effort``. With ``limit=Victims``, raise
-  ``victim_search_max_victims``.
+  With ``limit=Work``, raise ``preempt_search_per_job_effort``. With ``limit=Victims``, raise
+  ``preempt_max_victims_per_job``.
 - ``search deferred: unsupported request``: preemption does not support this kind of
   job, such as a heterogeneous job or a request for GPU properties.
-- ``pass stopped at scheduler.victim_search_pass_ms``: ``waiting`` jobs were not
+- ``pass stopped at scheduler.preempt_search_per_pass_ms``: ``waiting`` jobs were not
   reached in this pass and get turns in the next ones. Raise the limit to serve them
   sooner, at the cost of longer passes.
 - ``snapshot deferred``: the records of nodes and jobs disagreed for a moment, so no

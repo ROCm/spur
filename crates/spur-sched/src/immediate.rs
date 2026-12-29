@@ -17,7 +17,7 @@ use crate::node_match::NodePlacement;
 /// Longest host name DNS allows.
 const MAX_NAME: usize = 255;
 
-/// Bounds on one job's victim search, from `[scheduler] victim_search_*`.
+/// Bounds on one job's victim search, from the `[scheduler]` settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchLimits {
     pub job_work: usize,
@@ -29,9 +29,9 @@ impl SearchLimits {
     pub fn new(sched: &SchedulerConfig, nodes: usize, running_jobs: usize) -> Self {
         let size = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
         Self {
-            job_work: size(sched.victim_search_effort)
+            job_work: size(sched.preempt_search_per_job_effort)
                 .saturating_mul(nodes.saturating_add(running_jobs).max(1)),
-            max_victims: size(sched.victim_search_max_victims.into()),
+            max_victims: size(sched.preempt_max_victims_per_job.into()),
         }
     }
 }

@@ -130,23 +130,23 @@ async fn a_follower_applies_the_settings_the_leader_reconfigured() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn victim_search_limits_outlive_the_leader_that_reconfigured_them() {
+async fn preempt_search_limits_outlive_the_leader_that_reconfigured_them() {
     let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
     let (leader, path) = test_cluster_with_conf_file(&dirs[0], OLD).await;
     let limits = |cm: &ClusterManager| {
         let config = cm.config();
         (
-            config.scheduler.victim_search_effort,
-            config.scheduler.victim_search_pass_ms,
-            config.scheduler.victim_search_max_victims,
+            config.scheduler.preempt_search_per_job_effort,
+            config.scheduler.preempt_search_per_pass_ms,
+            config.scheduler.preempt_max_victims_per_job,
         )
     };
     let next_leader = follower(&dirs[1], OLD);
-    assert_eq!(limits(&next_leader), (50_000, 2000, 1024));
+    assert_eq!(limits(&next_leader), (150_000, 2000, 1024));
 
     let changed = OLD.replace(
         "interval_secs = 3",
-        "victim_search_effort = 5\nvictim_search_pass_ms = 50\nvictim_search_max_victims = 6",
+        "preempt_search_per_job_effort = 5\npreempt_search_per_pass_ms = 50\npreempt_max_victims_per_job = 6",
     );
     std::fs::write(&path, changed).unwrap();
     leader.reconfigure().unwrap();

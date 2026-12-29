@@ -30931,7 +30931,7 @@ state = "UP"
     async fn jobs_eviction_cannot_help_do_not_spend_a_later_jobs_search() {
         let dir = TempDir::new().unwrap();
         let mut config = preempting_config();
-        config.scheduler.victim_search_pass_ms = u64::MAX;
+        config.scheduler.preempt_search_per_pass_ms = u64::MAX;
         let cm = full_cluster(&dir, config).await;
         for _ in 0..20 {
             pend_exclusive(&cm, "high", HOPELESS_NODES, 50_000);
@@ -30942,7 +30942,7 @@ state = "UP"
 
     /// No time at all, which leaves a pass its two guaranteed turns.
     fn tight_search_limits(config: &mut spur_core::config::SlurmConfig) {
-        config.scheduler.victim_search_pass_ms = 0;
+        config.scheduler.preempt_search_per_pass_ms = 0;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -31027,7 +31027,7 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reconfigure_applies_the_victim_search_limits_to_the_next_pass() {
+    async fn reconfigure_applies_the_preempt_search_limits_to_the_next_pass() {
         let dir = TempDir::new().unwrap();
         let conf = |extra: &str| {
             format!(
@@ -31037,7 +31037,7 @@ state = "UP"
             )
         };
         let (cm, conf_path) =
-            test_cluster_with_conf_file(&dir, &conf("victim_search_effort = 1")).await;
+            test_cluster_with_conf_file(&dir, &conf("preempt_search_per_job_effort = 1")).await;
         insert_preempting_qos_pair(&cm, "low", "high");
         register_node(&cm, "n0", 8, 16000);
         let mut spec = basic_spec("victim");

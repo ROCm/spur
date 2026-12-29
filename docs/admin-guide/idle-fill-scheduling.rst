@@ -218,7 +218,7 @@ reverse is refused: a burst job never displaces a dearer borrowed run.
 Between runs of equal priority, reclaim ranks nodes with the keys of
 ``scheduler.preempt_victim_order`` (least work, fewest jobs, then a hash by
 default), and node name breaks any remaining tie; see :doc:`accounting`. How long
-the search may take is bounded by the :ref:`search limits <victim-search-limits>`.
+the search may take is bounded by the :ref:`search limits <preempt-search-limits>`.
 
 The comparison is the QOS's ``priority``, not the job's computed priority. A job's
 priority folds in an age factor and climbs while it waits, so a long-queued burst job
