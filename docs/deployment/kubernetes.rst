@@ -172,12 +172,12 @@ Jobs are submitted as ``SpurJob`` custom resources:
    metadata:
      name: training-run
    spec:
-     script: |
-       #!/bin/bash
-       #SBATCH --job-name=train
-       #SBATCH -N 2
-       #SBATCH --gres=gpu:8
-       torchrun --nnodes=2 train.py
+     name: train
+     image: rocm/pytorch:latest
+     numNodes: 2
+     gpus:
+       count: 8
+     command: ["torchrun", "--nnodes=2", "/workspace/train.py"]
 
 Apply with ``kubectl``:
 
@@ -186,6 +186,11 @@ Apply with ``kubectl``:
    kubectl apply -f job.yaml
 
 The operator watches SpurJob resources, submits them to the controller, and updates status fields as the job progresses.
+
+``gpus.count`` is per node, as with ``--gpus-per-node``. ``cpusPerTask`` is optional: a job
+that leaves it out is sized like ``srun`` without ``-c``, so ``def_cpu_per_gpu`` applies to a
+GPU job (:doc:`partitioning`) and any other job gets one CPU per task. A value of 1 or more is
+an explicit request, which turns that default off.
 
 Pod sizing with ``--cpus-per-gpu``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

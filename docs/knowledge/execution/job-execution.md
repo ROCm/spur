@@ -24,6 +24,12 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
   that makes the decision for every column; the other layers' tests disclaim it by name. A
   decision read from the table would pass its own check, so it compiles only for tests: a layer
   enables spur-core's `launch-contract` feature from `[dev-dependencies]`, never `[dependencies]`.
+- REST, the FFI and the Kubernetes operator build a spec only through `JobRequest`
+  (`spur-core/src/job_request.rs`), which sets the launch flags from the job's `Work` and
+  applies the shared defaults. sbatch, salloc and srun set the flags on the wire spec they
+  build themselves. A test in each `JobRequest` submitter builds `reference_request` from its
+  own input format, which catches a field of that request mapped differently. The request has no
+  identity, GPUs or priority, so those need tests of their own.
 - An agent decides a launch's placeholder step from the dispatched flags, not the kind
   (`crates/spurd/AGENTS.md`).
 

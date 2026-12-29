@@ -7,6 +7,7 @@ use crate::env_defaults::{
 use crate::resource_opts::{option_source, requests_gpus, require_gpus, surviving, CPU_CONFLICT};
 use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_core::spur_env::SpurEnv;
 use spur_core::time_limit::{parse_requested, whole_minutes};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
@@ -161,7 +162,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let controller = args.controller.clone();
     let interactive_step = use_interactive_step(
         &args,
-        crate::spur_config::load_spur_config()
+        spur_client::spur_config::load_spur_config()
             .salloc
             .use_interactive_step,
         std::io::stdin().is_terminal(),
@@ -177,7 +178,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let job_spec = build_salloc_job_spec(&args, nodelist, &submit_line, submission)?;
     let submit_user = job_spec.user.clone();
 
-    let channel = crate::authclient::connect(&controller)
+    let channel = spur_client::auth::connect(&controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -328,7 +329,7 @@ fn use_interactive_step(args: &SallocArgs, configured: bool, stdin_is_tty: bool)
 /// controller's pick for an untargeted step. A session that never runs exits
 /// 1, so the caller still releases the allocation.
 async fn run_shell_on_node(
-    client: &mut SlurmControllerClient<crate::authclient::AuthChannel>,
+    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     owner: &str,
     shell: &str,
@@ -439,13 +440,13 @@ fn build_salloc_job_spec(
     let memory_mb = args
         .mem
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
     let memory_per_gpu_mb = args
         .mem_per_gpu
         .as_ref()
-        .map(|m| crate::sbatch::parse_memory_mb(m))
+        .map(|m| parse_memory_mb(m))
         .transpose()?
         .unwrap_or(0);
 
@@ -465,7 +466,7 @@ fn build_salloc_job_spec(
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),
         num_nodes: args.nodes,
-        num_tasks: crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
+        num_tasks: effective_ntasks(args.ntasks, None, args.nodes),
         cpus_per_task: args.cpus_per_task.unwrap_or(0),
         memory_per_node_mb: memory_mb,
         cpus_per_gpu: args.cpus_per_gpu,
@@ -512,7 +513,7 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
     let layout = crate::k8s_job_opts::Layout::new(
         args.nodes,
-        crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
+        effective_ntasks(args.ntasks, None, args.nodes),
         None,
     );
     args.k8s_job
@@ -851,20 +852,14 @@ mod tests {
     fn ntasks_defaults_to_node_count() {
         let args = SallocArgs::try_parse_from(["salloc", "-N", "4"]).expect("parse failed");
         assert_eq!(args.ntasks, None);
-        assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
-            4
-        );
+        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 4);
     }
 
     #[test]
     fn explicit_ntasks_overrides_node_default() {
         let args =
             SallocArgs::try_parse_from(["salloc", "-N", "4", "-n", "2"]).expect("parse failed");
-        assert_eq!(
-            crate::sbatch::effective_ntasks(args.ntasks, None, args.nodes),
-            2
-        );
+        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 2);
     }
 
     #[test]

@@ -85,7 +85,7 @@ pub(crate) fn resolve_export_env(
 /// Scheduler-prefixed variables that are credentials, not allocation context.
 /// A restricted export must not carry these into the job unless named.
 const CREDENTIAL_VARS: &[&str] = &[
-    crate::authclient::TOKEN_ENV,
+    spur_client::auth::TOKEN_ENV,
     spur_net::oci::REGISTRY_PASSWORD_ENV,
 ];
 

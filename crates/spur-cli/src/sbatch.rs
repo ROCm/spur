@@ -12,6 +12,7 @@ use crate::resource_opts::{
 use anyhow::{bail, Context, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb};
 use spur_core::script_placement::ScriptPlacement;
 use spur_core::time_limit::parse_requested;
 use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
@@ -798,23 +799,6 @@ fn parse_datetime_arg(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     )?)
 }
 
-/// Parse memory string (e.g., "4G", "4096M", "4096") into MB.
-pub(crate) fn parse_memory_mb(s: &str) -> Result<u64> {
-    let s = s.trim();
-    if let Some(gb) = s.strip_suffix('G').or_else(|| s.strip_suffix('g')) {
-        let val: f64 = gb.parse().context("invalid memory value")?;
-        Ok((val * 1024.0) as u64)
-    } else if let Some(mb) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
-        Ok(mb.parse().context("invalid memory value")?)
-    } else if let Some(kb) = s.strip_suffix('K').or_else(|| s.strip_suffix('k')) {
-        let val: u64 = kb.parse().context("invalid memory value")?;
-        Ok(val / 1024)
-    } else {
-        // Default: MB
-        Ok(s.parse().context("invalid memory value")?)
-    }
-}
-
 /// Parse a GPU flag value ("4" or "mi300x:4") into a proto GpuRequest.
 pub(crate) fn parse_gpu_flag(value: Option<&str>) -> Result<Option<spur_proto::proto::GpuRequest>> {
     match value {
@@ -918,25 +902,6 @@ fn candidate_script_path(cli_args: &[String]) -> Option<String> {
     pre.script
 }
 
-/// Slurm allocates one task per node unless `-n` is given, so the default
-/// scales with `-N` instead of being a fixed 1. `--ntasks-per-node=K` raises
-/// that default to `nodes * K`, keeping `SLURM_NTASKS` and accounting in step
-/// with the number of tasks actually launched.
-pub(crate) fn effective_ntasks(
-    ntasks: Option<u32>,
-    ntasks_per_node: Option<u32>,
-    nodes: u32,
-) -> u32 {
-    if let Some(n) = ntasks {
-        return n;
-    }
-    // Zero tasks-per-node means "unset" everywhere downstream.
-    match ntasks_per_node.filter(|&k| k > 0) {
-        Some(k) => nodes.saturating_mul(k),
-        None => nodes,
-    }
-}
-
 /// Default job name: explicit `-J`, else `"wrap"` for wrap-mode, else the
 /// script filename, else `"sbatch"` (stdin).
 fn default_job_name(job_name: Option<&str>, script: Option<&str>, is_wrap: bool) -> String {
@@ -982,12 +947,9 @@ fn build_sbatch_job_spec_from(
         bail!("sbatch: script arguments may not be used with --wrap");
     }
     if args.container_readonly {
-        bail!(
-            "--container-readonly is not yet implemented; the container root would be \
-             writable despite the flag. Omit it rather than rely on a read-only rootfs."
-        );
+        return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
-    crate::authclient::refuse_ungranted_socket_mounts(
+    crate::socket_mounts::refuse_ungranted_socket_mounts(
         &args.container_mounts,
         args.container_auth_socket,
     )?;
@@ -1037,7 +999,7 @@ fn build_sbatch_job_spec_from(
             &gres,
         ),
     )?;
-    // Don't push licenses into gres here — proto_to_job_spec already folds them in.
+    // Don't push licenses into gres here: the controller folds them in as it decodes the spec.
 
     // Not in whole minutes, as salloc and srun send it, so that "0:00:10" stays 10 seconds.
     let time_limit = args
@@ -1206,7 +1168,7 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
     let nodelist = crate::nodelist::resolve(args.nodelist.take(), args.nodefile.take())?;
 
     if args.mpi == "list" {
-        let plugin_dir = crate::spur_config::load_spur_config().mpi.plugin_dir;
+        let plugin_dir = spur_client::spur_config::load_spur_config().mpi.plugin_dir;
         for line in spur_core::mpi::mpi_list_lines(&plugin_dir) {
             println!("{line}");
         }
@@ -1223,7 +1185,7 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
     let submit_user = job_spec.user.clone();
 
     // Submit to controller
-    let channel = crate::authclient::connect(&controller)
+    let channel = spur_client::auth::connect(&controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -1274,7 +1236,7 @@ fn terminal_exit_code(state: JobState, exit_code: i32) -> i32 {
 /// Poll `GetJob` until the job reaches a terminal state, cancelling on Ctrl-C.
 async fn wait_for_job(
     client: &mut spur_proto::proto::slurm_controller_client::SlurmControllerClient<
-        crate::authclient::AuthChannel,
+        spur_client::auth::AuthChannel,
     >,
     job_id: u32,
     submit_user: &str,
@@ -1600,14 +1562,6 @@ echo "hello world"
                 "--gres=gpu:mi300x:8"
             ]
         );
-    }
-
-    #[test]
-    fn test_parse_memory() {
-        assert_eq!(parse_memory_mb("4G").unwrap(), 4096);
-        assert_eq!(parse_memory_mb("4096M").unwrap(), 4096);
-        assert_eq!(parse_memory_mb("4096").unwrap(), 4096);
-        assert_eq!(parse_memory_mb("1024K").unwrap(), 1);
     }
 
     #[test]

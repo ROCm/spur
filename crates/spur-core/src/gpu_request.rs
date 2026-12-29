@@ -164,6 +164,27 @@ pub fn tasks_per_node_counts(spec: &JobSpec, num_nodes: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Refuse more than one GPU request form, a `gpu` gres entry included. Unlike
+/// [`resolve_gpu_demand`] it does not judge the count, which depends on the final node count.
+pub fn check_single_form(spec: &JobSpec) -> Result<(), GpuRequestError> {
+    single_gpu_form(spec).map(|_| ())
+}
+
+/// The spec's gres GPUs, once they are known not to compete with an explicit form.
+fn single_gpu_form(spec: &JobSpec) -> Result<Option<(u32, Option<String>)>, GpuRequestError> {
+    let gres = gres_gpu(spec)?;
+    let forms = [
+        spec.gpus.is_some(),
+        spec.gpus_per_node.is_some(),
+        spec.gpus_per_task.is_some(),
+        gres.is_some(),
+    ];
+    if forms.iter().filter(|set| **set).count() > 1 {
+        return Err(GpuRequestError::Conflict);
+    }
+    Ok(gres)
+}
+
 /// Parse the per-node GPU count carried in `gres` (e.g. "gpu:mi300x:4"),
 /// returning the count and optional type. Sums multiple gpu entries.
 /// Errors if two entries specify different named GPU types.
@@ -205,22 +226,7 @@ pub fn resolve_gpu_demand_for(
     num_nodes: u32,
 ) -> Result<GpuDemand, GpuRequestError> {
     let num_nodes = num_nodes.max(1);
-    let gres = gres_gpu(spec)?;
-
-    let explicit = [
-        spec.gpus.is_some(),
-        spec.gpus_per_node.is_some(),
-        spec.gpus_per_task.is_some(),
-    ]
-    .iter()
-    .filter(|&&b| b)
-    .count();
-    if explicit > 1 {
-        return Err(GpuRequestError::Conflict);
-    }
-    if explicit == 1 && gres.is_some() {
-        return Err(GpuRequestError::Conflict);
-    }
+    let gres = single_gpu_form(spec)?;
 
     if let Some(req) = &spec.gpus {
         if req.count == 0 {

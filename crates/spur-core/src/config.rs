@@ -3095,6 +3095,23 @@ impl SlurmConfig {
         Ok(config)
     }
 
+    /// Load from a TOML string without opening `auth.jwt_key_file`. Only the controller's account
+    /// can read that key, and any user's client has to be able to load the config.
+    pub fn parse_for_client(s: &str) -> Result<Self, ConfigError> {
+        let config: Self = toml::from_str(s)?;
+        config.validate_with(false)?;
+        Ok(config)
+    }
+
+    /// Whether the TOML string sets `[controller] hosts` itself. Loaded, one that leaves it out
+    /// looks like one that says localhost.
+    pub fn names_controllers(s: &str) -> bool {
+        toml::from_str::<toml::Table>(s).is_ok_and(|config| {
+            let controller = config.get("controller");
+            controller.is_some_and(|section| section.get("hosts").is_some())
+        })
+    }
+
     /// Load from a TOML string.
     pub fn load_from_str(s: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(s)?;

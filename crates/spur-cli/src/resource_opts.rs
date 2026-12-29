@@ -19,7 +19,7 @@ const CAPABILITY_PING_TIMEOUT: std::time::Duration =
 /// otherwise silently weaken or drop; refuses with `refusal` when absent.
 pub(crate) async fn require_controller_capability(
     client: &mut spur_proto::proto::slurm_controller_client::SlurmControllerClient<
-        crate::authclient::AuthChannel,
+        spur_client::auth::AuthChannel,
     >,
     cap: &str,
     refusal: &str,
@@ -40,7 +40,7 @@ pub(crate) async fn require_controller_capability(
 /// Shared by sbatch, salloc and standalone srun, which all submit a `JobSpec`.
 pub(crate) async fn require_per_gpu_options_capability(
     client: &mut spur_proto::proto::slurm_controller_client::SlurmControllerClient<
-        crate::authclient::AuthChannel,
+        spur_client::auth::AuthChannel,
     >,
     cpus_per_gpu: Option<u32>,
     memory_per_gpu_mb: u64,
@@ -60,7 +60,7 @@ pub(crate) async fn require_per_gpu_options_capability(
 /// would answer a job-addressed `spur k8s status|kubeconfig` for the `spur k8s up` cluster.
 pub(crate) async fn require_k8s_job_capability(
     client: &mut spur_proto::proto::slurm_controller_client::SlurmControllerClient<
-        crate::authclient::AuthChannel,
+        spur_client::auth::AuthChannel,
     >,
     needed: bool,
 ) -> Result<()> {

@@ -36,6 +36,7 @@ serial_test = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 zstd = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

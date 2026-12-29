@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::response::Json;
 use axum::Extension;
+use spur_core::job_request::{JobRequest, Memory, Sizing, Work};
 use spur_core::time_limit::{parse_requested, whole_minutes};
 
 use super::convert::{job_to_json, node_to_json, parse_states_query, partition_to_json};
@@ -100,12 +101,34 @@ fn empty_to_none(value: &Option<String>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Default an absent or zero REST `ntasks` to one task per requested node
-/// (Slurm's default), so a multi-node request is not silently collapsed to one.
-fn rest_effective_ntasks(ntasks: Option<u32>, nodes: Option<u32>) -> u32 {
-    ntasks
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| nodes.unwrap_or(1).max(1))
+/// What a REST submission asks for. REST has no field for argv, so its work is always a script.
+#[allow(clippy::result_large_err)]
+fn job_request(job: SubmitJobFields) -> Result<JobRequest, RestError> {
+    let mut request = JobRequest::new(Work::Batch {
+        script: job.script.unwrap_or_default(),
+        args: Vec::new(),
+    });
+    request.sizing = Sizing {
+        nodes: job.nodes,
+        ntasks: job.ntasks,
+        ntasks_per_node: None,
+        cpus_per_task: job.cpus_per_task,
+    };
+    request.memory = job.memory_per_gpu.map(Memory::PerGpu);
+
+    let spec = &mut request.spec;
+    spec.name = job.name.unwrap_or_default();
+    spec.user = job.user.unwrap_or_default();
+    spec.partition = job.partition;
+    spec.account = job.account;
+    spec.cpus_per_gpu = job.cpus_per_gpu;
+    spec.time_limit = parse_rest_time_limit(job.time_limit.as_deref())?;
+    spec.environment = job.environment;
+    spec.gres = job.gres;
+    spec.gpus = parse_rest_gpu(job.gpus.as_deref())?;
+    spec.gpus_per_node = parse_rest_gpu(job.gpus_per_node.as_deref())?;
+    spec.gpus_per_task = parse_rest_gpu(job.gpus_per_task.as_deref())?;
+    Ok(request)
 }
 
 pub async fn submit_job(
@@ -124,26 +147,8 @@ pub async fn submit_job(
         ));
     };
 
-    let spec = spur_proto::proto::JobSpec {
-        name: body.job.name.unwrap_or_default(),
-        user: body.job.user.unwrap_or_default(),
-        partition: body.job.partition.unwrap_or_default(),
-        account: body.job.account.unwrap_or_default(),
-        num_nodes: body.job.nodes.unwrap_or(1),
-        num_tasks: rest_effective_ntasks(body.job.ntasks, body.job.nodes),
-        // Absent is "not given" (0), so a partition's def_cpu_per_gpu can apply.
-        cpus_per_task: body.job.cpus_per_task.unwrap_or(0),
-        cpus_per_gpu: body.job.cpus_per_gpu,
-        memory_per_gpu_mb: body.job.memory_per_gpu.unwrap_or(0),
-        time_limit: proto_time_limit(body.job.time_limit.as_deref())?,
-        script: body.job.script.unwrap_or_default(),
-        environment: body.job.environment,
-        gres: body.job.gres,
-        gpus: proto_gpu(body.job.gpus.as_deref())?,
-        gpus_per_node: proto_gpu(body.job.gpus_per_node.as_deref())?,
-        gpus_per_task: proto_gpu(body.job.gpus_per_task.as_deref())?,
-        ..Default::default()
-    };
+    // Not validated here: the handler does, so a refused submit still leaves its audit row.
+    let spec = job_request(body.job)?.build().to_wire();
 
     let response = dispatch(
         &state,
@@ -207,6 +212,17 @@ fn parse_rest_gpu(
     }
 }
 
+/// Parse a REST time limit in whole minutes. Blank is not given, as in the other text fields.
+#[allow(clippy::result_large_err)]
+fn parse_rest_time_limit(value: Option<&str>) -> Result<Option<chrono::Duration>, RestError> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let limit =
+        parse_requested("time_limit", value).map_err(|e| bad_request_response(&e.to_string()))?;
+    Ok(limit.map(whole_minutes))
+}
+
 /// Mutations run through the controller handlers, which speak gRPC codes.
 fn status_to_rest(status: tonic::Status) -> RestError {
     let msg = status.message();
@@ -223,30 +239,6 @@ fn status_to_rest(status: tonic::Status) -> RestError {
         }
         _ => error_response(msg),
     }
-}
-
-#[allow(clippy::result_large_err)]
-fn proto_time_limit(value: Option<&str>) -> Result<Option<prost_types::Duration>, RestError> {
-    // Blank is not given, as in the other text fields.
-    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let limit =
-        parse_requested("time_limit", value).map_err(|e| bad_request_response(&e.to_string()))?;
-    Ok(limit.map(|limit| prost_types::Duration {
-        seconds: whole_minutes(limit).num_seconds(),
-        nanos: 0,
-    }))
-}
-
-#[allow(clippy::result_large_err)]
-fn proto_gpu(value: Option<&str>) -> Result<Option<spur_proto::proto::GpuRequest>, RestError> {
-    Ok(
-        parse_rest_gpu(value)?.map(|g| spur_proto::proto::GpuRequest {
-            count: g.count,
-            gpu_type: g.gpu_type.unwrap_or_default(),
-        }),
-    )
 }
 
 fn rest_job_json(
@@ -348,16 +340,77 @@ pub async fn get_partitions(
 mod tests {
     use super::*;
 
+    fn requested(job: serde_json::Value) -> spur_core::job::JobSpec {
+        let body: SubmitRequest =
+            serde_json::from_value(serde_json::json!({ "job": job })).expect("a valid body");
+        job_request(body.job).ok().expect("a valid request").build()
+    }
+
     #[test]
-    fn rest_effective_ntasks_defaults_absent_to_nodes() {
-        // Absent ntasks -> one task per node, not 1.
-        assert_eq!(rest_effective_ntasks(None, Some(4)), 4);
-        // Zero is treated as unset.
-        assert_eq!(rest_effective_ntasks(Some(0), Some(4)), 4);
-        // Explicit ntasks is preserved (reduces the job to one node later).
-        assert_eq!(rest_effective_ntasks(Some(1), Some(4)), 1);
-        // No nodes given falls back to a single task.
-        assert_eq!(rest_effective_ntasks(None, None), 1);
+    fn rest_builds_the_reference_request() {
+        let script = "#!/bin/bash\ntrue\n";
+        let spec = requested(serde_json::json!({
+            "name": "reference",
+            "partition": "batch",
+            "account": "research",
+            "nodes": 2,
+            "ntasks": 4,
+            "cpus_per_task": 2,
+            "time_limit": "90",
+            "script": script,
+        }));
+
+        let mut reference = spur_core::job_request::reference_request(Work::Batch {
+            script: script.into(),
+            args: Vec::new(),
+        });
+        // REST has no field for either.
+        reference.memory = None;
+        reference.spec.work_dir = String::new();
+        assert_eq!(
+            serde_json::to_value(spec).unwrap(),
+            serde_json::to_value(reference.build()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_rest_size_left_out_or_zero_is_not_given() {
+        for job in [
+            serde_json::json!({ "nodes": 4 }),
+            serde_json::json!({ "nodes": 4, "ntasks": 0, "cpus_per_task": 0, "memory_per_gpu": 0 }),
+        ] {
+            let spec = requested(job);
+            assert_eq!(spec.num_tasks, 4, "one task per node");
+            assert!(spec.cpus_per_task_unset);
+            assert_eq!(spec.memory_per_gpu_mb, None);
+        }
+        let one_task = requested(serde_json::json!({ "nodes": 4, "ntasks": 1 }));
+        assert_eq!((one_task.num_nodes, one_task.num_tasks), (4, 1));
+    }
+
+    /// The handler refuses a bad job, so the refusal is audited. This one would be a 400 if REST
+    /// judged it; the leaderless handler answers first.
+    #[tokio::test]
+    async fn rest_leaves_refusing_a_job_to_the_controller() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cluster = Arc::new(
+            crate::cluster::ClusterManager::new(test_slurm_config(), dir.path())
+                .expect("cluster manager"),
+        );
+        let state = no_leader_rest_state(cluster, dir.path()).await;
+        let nothing_to_run: SubmitRequest = serde_json::from_str(r#"{"job":{}}"#).unwrap();
+
+        let Err((status, _)) = submit_job(
+            State(state),
+            axum::extract::ConnectInfo("127.0.0.1:1".parse().unwrap()),
+            Some(Extension(viewer("alice", false))),
+            Json(nothing_to_run),
+        )
+        .await
+        else {
+            panic!("a job with nothing to run must not be admitted");
+        };
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
@@ -498,9 +551,9 @@ mod tests {
 
     #[test]
     fn a_time_limit_is_sent_in_whole_minutes() {
-        let seconds = |value| {
-            let limit = proto_time_limit(value).ok().expect("a readable limit");
-            limit.map(|limit| limit.seconds)
+        let seconds = |value: Option<&str>| {
+            let spec = requested(serde_json::json!({ "time_limit": value }));
+            spec.to_wire().time_limit.map(|limit| limit.seconds)
         };
         assert_eq!(seconds(Some("0:30")), Some(60));
         assert_eq!(seconds(Some("90")), Some(5400));

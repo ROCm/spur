@@ -3458,6 +3458,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tracing",
  "tracing-subscriber",
  "whoami",
  "zstd",
@@ -3467,6 +3468,13 @@ dependencies = [
 name = "spur-client"
 version = "0.17.0"
 dependencies = [
+ "anyhow",
+ "nix",
+ "serde_json",
+ "serial_test",
+ "spur-core",
+ "spur-proto",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -3485,6 +3493,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "nix",
+ "prost-types",
  "rand 0.10.5",
  "regex",
  "serde",
@@ -3521,10 +3530,15 @@ dependencies = [
 name = "spur-ffi"
 version = "0.17.0"
 dependencies = [
- "prost-types",
+ "chrono",
+ "nix",
+ "prost",
+ "serde_json",
  "spur-client",
+ "spur-core",
  "spur-proto",
  "tokio",
+ "tonic",
 ]
 
 [[package]]
@@ -3544,6 +3558,7 @@ dependencies = [
  "prost-types",
  "schemars",
  "serde",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "spur-core",
  "spur-proto",

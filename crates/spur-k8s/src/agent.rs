@@ -1274,13 +1274,6 @@ fn pod_resource_maps(
     (resource_requests, resource_limits)
 }
 
-/// Build a gres string from GPU count and type.
-pub fn gpu_request_to_gres(count: u32, gpu_type: Option<&str>) -> String {
-    let t = gpu_type.unwrap_or("any");
-    let t = if t.is_empty() { "any" } else { t };
-    format!("gpu:{}:{}", t, count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,20 +1358,6 @@ mod tests {
         let (requests, limits) = pod_resource_maps(None, None);
         assert!(!requests.contains_key("memory"));
         assert!(!limits.contains_key("memory"));
-    }
-
-    // --- gpu_request_to_gres ---
-
-    #[test]
-    fn test_gpu_request_to_gres() {
-        assert_eq!(gpu_request_to_gres(8, Some("mi300x")), "gpu:mi300x:8");
-        assert_eq!(gpu_request_to_gres(4, None), "gpu:any:4");
-        assert_eq!(gpu_request_to_gres(2, Some("")), "gpu:any:2");
-    }
-
-    #[test]
-    fn test_gpu_request_to_gres_single() {
-        assert_eq!(gpu_request_to_gres(1, Some("h100")), "gpu:h100:1");
     }
 
     // --- sanitize_k8s_name ---
@@ -1635,13 +1614,6 @@ mod tests {
         assert_eq!(gpu_vendor_resource_key(Some("gpu")), "amd.com/gpu");
         assert_eq!(gpu_vendor_resource_key(Some("any")), "amd.com/gpu");
         assert_eq!(gpu_vendor_resource_key(Some("")), "amd.com/gpu");
-    }
-
-    #[test]
-    fn test_gpu_request_to_gres_amd_types() {
-        assert_eq!(gpu_request_to_gres(8, Some("mi300x")), "gpu:mi300x:8");
-        assert_eq!(gpu_request_to_gres(4, Some("mi250x")), "gpu:mi250x:4");
-        assert_eq!(gpu_request_to_gres(1, Some("gfx942")), "gpu:gfx942:1");
     }
 
     #[test]

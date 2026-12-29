@@ -46,7 +46,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         .and_then(|s| s.parse().ok())
         .context("sattach: invalid job ID format (expected JOB_ID or JOB_ID.STEP_ID)")?;
 
-    let channel = crate::authclient::connect(&args.controller)
+    let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
@@ -106,7 +106,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
 
 /// Stream job output without interactive input (legacy behavior).
 async fn stream_output_only(
-    agent: &mut SlurmAgentClient<crate::authclient::AuthChannel>,
+    agent: &mut SlurmAgentClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     stream_name: &str,
     user: &str,
@@ -160,7 +160,7 @@ fn agent_port_for(nodes: &[spur_proto::proto::NodeInfo], node: &str) -> u32 {
 
 /// Interactive attach via InteractiveSession RPC. Returns the remote exit code.
 async fn interactive_attach(
-    agent: &mut SlurmAgentClient<crate::authclient::AuthChannel>,
+    agent: &mut SlurmAgentClient<spur_client::auth::AuthChannel>,
     job_id: u32,
     user: &str,
 ) -> Result<i32> {

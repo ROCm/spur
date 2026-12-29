@@ -15,7 +15,7 @@ Shared types for every other crate. General WAL schema rules are in root
 - `#[serde(skip)]` fields are leader-local or per-pass and must stay unpersisted: `Job::preferred_nodes`, `Job::last_sched_eval` (replicating it would be a Raft write storm), `Job::switch_wait_since` (stamped every pass for the same reason), `Node::layout_blocked_cpus` (from heartbeats).
 - `Node::reserved_picks` is snapshot-persisted because `core_layout` is not, so every replica and replay recomputes sticky per-GPU picks from the same history.
 - `truncate_step_name()` must be applied before proposing, never in apply/restore.
-- `JobSpec.time_limit` is between zero and `MAX_TIME_LIMIT` (`time_limit.rs`), so code may add it to a date; one far outside that range overflows `chrono`, which panics. `check_time_limit` refuses it in `submit_job` and `update_job`, `take_time_limit_minutes` refuses it from a `job_submit` hook, `apply_default_time_limit` and `submit_health_job` shorten a configured one, and deserializing brings one an older controller stored into range. Any new way to set a limit needs the same bound.
+- `JobSpec.time_limit` is between zero and `MAX_TIME_LIMIT` (`time_limit.rs`), so code may add it to a date; one far outside that range overflows `chrono`, which panics. `check_time_limit` refuses it in a submitted spec (through `job_validate`) and in `update_job`, `take_time_limit_minutes` refuses it from a `job_submit` hook, `apply_default_time_limit` and `submit_health_job` shorten a configured one, and deserializing brings one an older controller stored into range. Any new way to set a limit needs the same bound.
 - Read a limit that a user wrote with `time_limit::parse_requested`, or with `config::parse_time_limit` if it has a format of its own. `parse_time_minutes` and `parse_time_seconds` return `None` both for "no limit" and for text they cannot read, so on their own a typo runs the job without its limit.
 
 ## Job state pitfalls
@@ -32,6 +32,13 @@ Shared types for every other crate. General WAL schema rules are in root
 - `Job::script_placement()` falls back to the `auto` text scan when `resolved_placement` is unset (a run dispatched before placements were recorded), matching what agents without the `script-placement` capability do. `Job::clear_placement` clears it with the rest of the placement.
 - `K8sJobClusterSet` / `K8sJobClusterRemove` / `JobFailIfRunning` are appended `WalOperation` variants and `NodeK0sAssign.cluster_job` is `#[serde(default)]`: entries and snapshots written before them replay with no job clusters and `Node.k0s_cluster_job == None`. `k0s_ops_without_a_cluster_job_field_apply` and `snapshot_without_job_clusters_restores_empty` (`spurctld`) pin the old JSON.
 - `JobSpec.k8s` (`K8sJobSpec`) marks a job as a Kubernetes cluster. `K8sJobSpec::validate(num_nodes)` is the one rule set (DNS-label name, control planes 1/3/5, not above the node count); callers must invoke it at submit, the type does not enforce it on deserialize. `K8sJobSpec.submit_grant_unverifiable` is `#[serde(default)]`, has no wire field, and is set only by the controller's submit handler.
+
+## Wire form (`job_wire.rs`)
+
+- `JobSpec::from_wire` and `to_wire` are the only conversions between the core and the proto spec. A new field needs both: the round-trip fixture is a full literal, so it does not compile without the field, and `the_round_trip_fixture_sets_every_field_the_wire_carries` fails if it is left at its default. Write a new flag into `each_flag_is_sent_and_read_as_itself` too: the fixture sets every flag, so it cannot tell two apart.
+- An agent launches `to_agent_wire`, not `to_wire`. When a field means something else on a node (the allocated nodelist, this node's GPUs, the resolved `cpus_per_task`) or must not reach it (`k8s`), override it there. A federation peer gets `to_peer_wire`: it treats the job as a new submission, and refuses `cpus_per_task` beside `cpus_per_gpu`, which every job sized per GPU is stored with. Other values this controller filled in, such as the partition and the time limit, still reach a peer as if the user had set them.
+- `to_wire` keeps `license:` entries in `gres`, in the order given, and leaves `licenses` empty. Only clients fill `licenses`, and `from_wire` appends those to `gres`.
+- The wire has no "not given" for a plain scalar, so its default stands for one. `cpus_per_task` 0 decodes as 1 with `cpus_per_task_unset`; `submit_job` clears that flag once `def_cpu_per_gpu` has been applied, so no stored spec has it.
 
 ## Launch kind
 
