@@ -370,7 +370,8 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      -
      - Shortest limit the job could do with, at most ``--time``. Spur records it
        (``TimeMin`` in ``scontrol show job``) and warns that, unlike Slurm, it
-       never lowers ``--time`` to start the job sooner.
+       never lowers ``--time`` to start the job sooner. Give ``--time`` too: the
+       partition's default limit can be shorter.
    * - ``--chdir``
      - ``-D``
      - Working directory for the job. Defaults to the submission directory.

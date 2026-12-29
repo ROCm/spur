@@ -342,7 +342,8 @@ when it runs as a step inside ``salloc``/``sbatch``. Common options: ``--nodes``
 ``--time``/``-t``, ``--time-min``, ``--gres``, ``--gpus``/``-G``, typed GPU
 requests (``--gpus-per-node``, ``--gpus-per-task``), ``--partition``/``-p``,
 ``--constraint``/``-C``, ``--nodelist``/``-w``, ``--exclude``/``-x``,
-``--reservation``, and ``--exclusive``.
+``--reservation``, and ``--exclusive``. Without ``--time`` an allocation gets one
+hour, or its ``--time-min`` if that is longer.
 
 Examples:
 

@@ -64,6 +64,16 @@ impl JobOpts {
         spec.time_min = time_limit("--time-min", self.time_min.as_deref())?;
         Ok(())
     }
+
+    /// Raises a `--time` that is only a default to the `--time-min` it must leave room for.
+    /// [`Self::apply`] reports a value that cannot be read.
+    pub(crate) fn raise_default_time(&mut self) {
+        let read = |value: &Option<String>| time_limit("--time", value.as_deref()).ok().flatten();
+        let limits = read(&self.time).zip(read(&self.time_min));
+        if limits.is_some_and(|(limit, minimum)| minimum > limit) {
+            self.time.clone_from(&self.time_min);
+        }
+    }
 }
 
 fn time_limit(option: &str, value: Option<&str>) -> Result<Option<chrono::Duration>> {

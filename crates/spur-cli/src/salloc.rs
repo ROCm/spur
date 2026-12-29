@@ -3,7 +3,7 @@
 
 use crate::input_env::{self, SALLOC};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
-use crate::opt_source::{self, Sources};
+use crate::opt_source::{self, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -338,6 +338,9 @@ pub(crate) fn resolve_salloc_args(cli_args: &[String]) -> clap::error::Result<Sa
     let (mut args, mut sources) = opt_source::parse::<SallocArgs>(cli_args)?;
     resolve_salloc_env(&mut sources, &mut args)
         .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
+    if sources.get("time") == Source::Default {
+        args.job.raise_default_time();
+    }
     args.resources
         .settle_conflicts(&sources, &SALLOC)
         .map_err(|e| clap_err(clap::error::ErrorKind::ArgumentConflict, e))?;
@@ -381,6 +384,24 @@ mod tests {
     fn explicit_c_zero_is_rejected_by_clap() {
         let err = SallocArgs::try_parse_from(["salloc", "-c", "0"]);
         assert!(err.is_err(), "-c 0 must be a clap parse error");
+    }
+
+    /// Or `--time-min` is refused for a `--time` that nobody gave.
+    #[test]
+    #[serial(env_injection)]
+    fn the_default_limit_makes_room_for_the_minimum() {
+        let _env = EnvGuard::new();
+        let limit = |options: &[&str]| {
+            let spec = spec_of(&[&["salloc"], options].concat(), Submitter::alice())?;
+            anyhow::Ok(spec.time_limit.map(|limit| limit.seconds / 60))
+        };
+        assert_eq!(limit(&["--time-min=2:00:00"]).unwrap(), Some(120));
+        assert_eq!(limit(&["--time-min=0:30:00"]).unwrap(), Some(60));
+        assert_eq!(limit(&["--time-min=UNLIMITED"]).unwrap(), Some(60));
+        let err = limit(&["--time=60", "--time-min=2:00:00"]).unwrap_err();
+        assert!(err.to_string().contains("--time-min"), "got: {err}");
+        let err = limit(&["--time-min=soon"]).unwrap_err();
+        assert!(err.to_string().contains("--time-min"), "got: {err}");
     }
 
     #[test]

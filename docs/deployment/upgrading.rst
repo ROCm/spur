@@ -20,6 +20,9 @@ Time limits of sbatch
 ``salloc`` do. ``--time=0:30`` used to give a job 30 seconds and now gives it a
 minute, so a job that counts on a shorter limit to end it runs longer.
 
+``--time-min`` used to be ignored and is now checked. A script that asks for a
+minimum longer than its ``--time``, or for one that cannot be read, is refused.
+
 Input environment variables of sbatch and srun
 ----------------------------------------------
 
