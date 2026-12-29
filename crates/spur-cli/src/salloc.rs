@@ -5,6 +5,7 @@ use crate::input_env::{self, SALLOC};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
 use crate::opt_source::{self, Sources};
 use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT};
+use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::Parser;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb};
@@ -12,7 +13,6 @@ use spur_core::spur_env::SpurEnv;
 use spur_core::time_limit::{parse_requested, whole_minutes};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
-use std::collections::HashMap;
 use std::io::IsTerminal;
 
 /// Allocate resources for an interactive job.
@@ -81,15 +81,12 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             .use_interactive_step,
         std::io::stdin().is_terminal(),
     );
-    let submission = Submission {
-        work_dir: std::env::current_dir()
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        environment: crate::export_env::without_credentials(crate::export_env::submission_env(
-            "salloc",
-        )),
-    };
-    let job_spec = build_salloc_job_spec(&args, nodelist, &submit_line, submission)?;
+    let mut submitter = Submitter::current(
+        "salloc",
+        submitter::work_dir(None, std::env::current_dir).unwrap_or_default(),
+    )?;
+    submitter.environment = crate::export_env::without_credentials(submitter.environment);
+    let job_spec = build_salloc_job_spec(&args, nodelist, &submit_line, submitter)?;
     let submit_user = job_spec.user.clone();
 
     let channel = spur_client::auth::connect(&controller)
@@ -311,19 +308,13 @@ fn allocation_shell_env(job_id: u32, job: &JobInfo) -> SpurEnv {
     env
 }
 
-/// Where and in what environment the allocation was requested. Its processes
-/// on the nodes, an interactive-step shell included, start from these, as
-/// under Slurm's default `--export=ALL`.
-struct Submission {
-    work_dir: String,
-    environment: HashMap<String, String>,
-}
-
+/// The allocation's processes on the nodes, an interactive-step shell included, start from the
+/// submitter's directory and environment, as under Slurm's default `--export=ALL`.
 fn build_salloc_job_spec(
     args: &SallocArgs,
     nodelist: Option<String>,
     submit_line: &str,
-    submission: Submission,
+    submitter: Submitter,
 ) -> Result<JobSpec> {
     let gres = args.resources.gres.clone();
     let gpus = crate::sbatch::parse_gpu_flag(args.resources.gpus.as_deref())?;
@@ -386,9 +377,9 @@ fn build_salloc_job_spec(
         partition: args.job.partition.clone().unwrap_or_default(),
         account: args.job.account.clone().unwrap_or_default(),
         qos: args.job.qos.clone().unwrap_or_default(),
-        user: crate::interactive::current_user()?,
-        uid: nix::unistd::getuid().as_raw(),
-        gid: nix::unistd::getgid().as_raw(),
+        user: submitter.user,
+        uid: submitter.uid,
+        gid: submitter.gid,
         num_nodes: args.resources.nodes,
         num_tasks: effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
         cpus_per_task: args.resources.cpus_per_task.unwrap_or(0),
@@ -411,8 +402,8 @@ fn build_salloc_job_spec(
         k8s: args.k8s_job.spec()?,
         interactive: true,
         client_keepalive: true,
-        work_dir: submission.work_dir,
-        environment: submission.environment,
+        work_dir: submitter.work_dir,
+        environment: submitter.environment,
         ..Default::default()
     })
 }
@@ -421,6 +412,18 @@ fn build_salloc_job_spec(
 // real members instead of reusing sbatch/srun's three-flag `MEM_CONFLICT`.
 const MEM_CONFLICT: &str = "--mem and --mem-per-gpu are mutually exclusive";
 const MEM_ENV_CONFLICT: &str = "SALLOC_MEM_PER_NODE and SALLOC_MEM_PER_GPU are mutually exclusive";
+
+/// What `main_with_args` submits for `argv`.
+#[cfg(test)]
+pub(crate) fn spec_of(argv: &[&str], submitter: Submitter) -> Result<JobSpec> {
+    let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+    let mut args = resolve_salloc_args(&argv)?;
+    let nodelist = crate::nodelist::resolve(
+        args.placement.nodelist.take(),
+        args.placement.nodefile.take(),
+    )?;
+    build_salloc_job_spec(&args, nodelist, "salloc --test", submitter)
+}
 
 /// Resolve `SallocArgs` from argv, then apply `SALLOC_*` env defaults and the
 /// per-GPU/memory option-source conflict rule. Mirrors `resolve_sbatch_args`,
@@ -519,11 +522,7 @@ mod tests {
     }
 
     fn spec_from(args: &SallocArgs, submit_line: &str) -> Result<JobSpec> {
-        let submission = Submission {
-            work_dir: String::new(),
-            environment: HashMap::new(),
-        };
-        build_salloc_job_spec(args, None, submit_line, submission)
+        build_salloc_job_spec(args, None, submit_line, Submitter::alice())
     }
 
     #[test]
@@ -551,13 +550,9 @@ mod tests {
     #[test]
     fn build_salloc_job_spec_carries_the_submission_dir_and_environment() {
         let args = SallocArgs::parse_from(["salloc"]);
-        let submission = Submission {
-            work_dir: "/home/alice/project".into(),
-            environment: [("PATH".to_string(), "/opt/tools/bin".to_string())].into(),
-        };
-        let spec = build_salloc_job_spec(&args, None, "salloc", submission).expect("build spec");
-        assert_eq!(spec.work_dir, "/home/alice/project");
-        assert_eq!(spec.environment["PATH"], "/opt/tools/bin");
+        let spec = spec_from(&args, "salloc").expect("build spec");
+        assert_eq!(spec.work_dir, "/home/alice");
+        assert_eq!(spec.environment["PATH"], "/usr/bin");
     }
 
     #[test]

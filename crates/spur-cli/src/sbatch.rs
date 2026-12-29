@@ -7,6 +7,7 @@ use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, Resour
 use crate::k8s_job_opts::K8sFlagError;
 use crate::opt_source::{self, Source, Sources};
 use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT};
+use crate::submitter::{self, Submitter};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb};
@@ -649,10 +650,12 @@ pub(crate) fn build_sbatch_job_spec(
     nodelist: Option<String>,
     submit_line: &str,
 ) -> Result<JobSpec> {
+    let work_dir = submitter::work_dir(args.process.chdir.as_deref(), std::env::current_dir)?;
     build_sbatch_job_spec_from(
         args,
         nodelist,
         submit_line,
+        Submitter::current("sbatch", work_dir)?,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
         || {
             let mut buf = String::new();
@@ -668,6 +671,7 @@ fn build_sbatch_job_spec_from(
     mut args: SbatchArgs,
     nodelist: Option<String>,
     submit_line: &str,
+    submitter: Submitter,
     stdin_is_terminal: bool,
     read_stdin: impl FnOnce() -> std::io::Result<String>,
 ) -> Result<JobSpec> {
@@ -699,11 +703,6 @@ fn build_sbatch_job_spec_from(
     if script.is_empty() {
         bail!("Batch script is empty!");
     }
-
-    let work_dir = args
-        .process
-        .chdir
-        .unwrap_or_else(|| std::env::current_dir().unwrap().to_string_lossy().into());
 
     let name = default_job_name(
         args.job.job_name.as_deref(),
@@ -769,10 +768,8 @@ fn build_sbatch_job_spec_from(
         .transpose()?;
 
     // Build environment
-    let mut environment = crate::export_env::resolve_export_env(
-        &args.process.export,
-        crate::export_env::submission_env("sbatch"),
-    );
+    let mut environment =
+        crate::export_env::resolve_export_env(&args.process.export, submitter.environment);
 
     // Only a non-default mode is recorded, as in Slurm, so a plain job leaves any
     // user-set value alone. No SPUR_ twin: srun reads SPUR_EXPORT_ENV first, so a
@@ -793,9 +790,9 @@ fn build_sbatch_job_spec_from(
         name,
         partition: args.job.partition.unwrap_or_default(),
         account: args.job.account.unwrap_or_default(),
-        user: crate::interactive::current_user()?,
-        uid: nix::unistd::getuid().as_raw(),
-        gid: nix::unistd::getgid().as_raw(),
+        user: submitter.user,
+        uid: submitter.uid,
+        gid: submitter.gid,
         num_nodes: args.resources.nodes,
         num_tasks: effective_ntasks(
             args.resources.ntasks,
@@ -813,7 +810,7 @@ fn build_sbatch_job_spec_from(
         script,
         argv: Vec::new(),
         script_args: args.script_args.clone(),
-        work_dir,
+        work_dir: submitter.work_dir,
         stdout_path: args.process.output.unwrap_or_default(),
         stderr_path: args.process.error.unwrap_or_default(),
         stdin_path: String::new(),
@@ -899,6 +896,23 @@ fn build_sbatch_job_spec_from(
         memory_per_gpu_mb: memory_per_gpu.unwrap_or(0),
         script_placement: ScriptPlacement::to_wire(args.script_placement),
         k8s,
+    })
+}
+
+/// What `main_with_args` submits for `argv`.
+#[cfg(test)]
+pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec> {
+    let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+    let mut args = resolve_sbatch_args(&[], &argv)?;
+    let nodelist = crate::nodelist::resolve(
+        args.placement.nodelist.take(),
+        args.placement.nodefile.take(),
+    )?;
+    let current = submitter.work_dir;
+    let chdir = args.process.chdir.as_deref();
+    submitter.work_dir = submitter::work_dir(chdir, || Ok(current.into()))?;
+    build_sbatch_job_spec_from(args, nodelist, "sbatch --test", submitter, true, || {
+        Err(std::io::Error::other("a test must not read stdin"))
     })
 }
 
@@ -1138,9 +1152,14 @@ mod tests {
     fn build_sbatch_job_spec_sends_consistent_launch_flags() {
         let argv = ["sbatch", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
-        let spec = build_sbatch_job_spec_from(args, None, "sbatch --wrap hostname", true, || {
-            Err(std::io::Error::other("a test must not read stdin"))
-        })
+        let spec = build_sbatch_job_spec_from(
+            args,
+            None,
+            "sbatch --wrap hostname",
+            Submitter::alice(),
+            true,
+            || Err(std::io::Error::other("a test must not read stdin")),
+        )
         .expect("spec");
         assert_eq!(
             spur_core::launch_kind::LaunchFlags::from(&spec).contradiction(),
@@ -2487,7 +2506,7 @@ echo "hello world"
         let directives: Vec<String> = directives.iter().map(|s| s.to_string()).collect();
         let argv = k8s_argv(extra);
         let args = resolve_sbatch_args(&directives, &argv).map_err(anyhow::Error::from)?;
-        build_sbatch_job_spec_from(args, None, "sbatch", true, || {
+        build_sbatch_job_spec_from(args, None, "sbatch", Submitter::alice(), true, || {
             Err(std::io::Error::other("a test must not read stdin"))
         })
     }
@@ -2628,7 +2647,10 @@ echo "hello world"
         let args = resolve_sbatch_args(&[], &argv)
             .map_err(anyhow::Error::from)
             .unwrap();
-        let spec = build_sbatch_job_spec_from(args, None, "sbatch", false, || Ok("\n".to_string()))
+        let spec =
+            build_sbatch_job_spec_from(args, None, "sbatch", Submitter::alice(), false, || {
+                Ok("\n".to_string())
+            })
             .unwrap();
         assert_eq!(spec.script, crate::k8s_job_opts::WAIT_SCRIPT);
     }

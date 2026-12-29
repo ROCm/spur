@@ -6,6 +6,7 @@ use crate::input_env::{self, SRUN};
 use crate::job_opts::{ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts};
 use crate::opt_source::{Source, Sources};
 use crate::resource_opts::{requests_gpus, require_gpus, surviving, CPU_CONFLICT, MEM_CONFLICT};
+use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use spur_core::config::HooksConfig;
@@ -256,11 +257,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         hooks.srun_epilog = Some(epilog.clone());
     }
 
-    let work_dir = args
-        .process
-        .chdir
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap().to_string_lossy().into());
+    let work_dir = submitter::work_dir(args.process.chdir.as_deref(), std::env::current_dir)?;
 
     // SrunProlog: run locally before dispatching
     if let Some(ref srun_prolog) = hooks.srun_prolog {
@@ -444,7 +441,7 @@ fn srun_dispatch_environment(
 
 fn build_srun_job_spec(
     args: &SrunArgs,
-    work_dir: &str,
+    submitter: Submitter,
     io: &ResolvedIoPaths,
     mpi: &str,
     submit_line: &str,
@@ -483,7 +480,7 @@ fn build_srun_job_spec(
             nanos: 0,
         });
 
-    let environment = srun_dispatch_environment(args, crate::export_env::submission_env("srun"));
+    let environment = srun_dispatch_environment(args, submitter.environment);
 
     let memory_mb = args
         .resources
@@ -529,9 +526,9 @@ fn build_srun_job_spec(
         partition: args.job.partition.clone().unwrap_or_default(),
         account: args.job.account.clone().unwrap_or_default(),
         qos: args.job.qos.clone().unwrap_or_default(),
-        user: crate::interactive::current_user()?,
-        uid: nix::unistd::getuid().as_raw(),
-        gid: nix::unistd::getgid().as_raw(),
+        user: submitter.user,
+        uid: submitter.uid,
+        gid: submitter.gid,
         num_nodes: args.resources.nodes,
         num_tasks: effective_ntasks(
             args.resources.ntasks,
@@ -547,7 +544,7 @@ fn build_srun_job_spec(
         gpus_per_node,
         gpus_per_task,
         script,
-        work_dir: work_dir.to_string(),
+        work_dir: submitter.work_dir,
         stdout_path: io.stdout.clone(),
         stderr_path: io.stderr.clone(),
         stdin_path: io.stdin.clone(),
@@ -599,6 +596,20 @@ fn build_srun_job_spec(
         memory_per_gpu_mb,
         ..Default::default()
     })
+}
+
+/// What a standalone srun submits for `argv`.
+#[cfg(test)]
+pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec> {
+    let (mut args, mut sources) = crate::opt_source::parse::<SrunArgs>(argv)?;
+    resolve_srun_env(&mut sources, &mut args)?;
+    resolve_job_option_conflicts(&sources, &mut args)?;
+    let mpi = resolve_srun_mpi(&args, false)?;
+    let io = resolve_io_paths(&args);
+    let current = submitter.work_dir;
+    let chdir = args.process.chdir.as_deref();
+    submitter.work_dir = submitter::work_dir(chdir, || Ok(current.into()))?;
+    build_srun_job_spec(&args, submitter, &io, &mpi, "srun --test")
 }
 
 /// Build the step's `ContainerSpec` from srun's container flags. Returns `None`
@@ -1482,7 +1493,8 @@ async fn run_standalone_srun(
         .await
         .context("failed to connect to spurctld")?;
     let mut client = SlurmControllerClient::new(channel);
-    let job_spec = build_srun_job_spec(args, work_dir, &io, mpi, submit_line)?;
+    let submitter = Submitter::current("srun", work_dir.to_owned())?;
+    let job_spec = build_srun_job_spec(args, submitter, &io, mpi, submit_line)?;
     let submit_user = job_spec.user.clone();
     crate::resource_opts::require_per_gpu_options_capability(
         &mut client,
@@ -2802,11 +2814,13 @@ mod tests {
             "--container-auth-socket",
             "true",
         ]);
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").unwrap();
+        let spec =
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test").unwrap();
         assert!(spec.container_auth_socket);
 
         let (args, _) = parse_srun(&["srun", "--container-image", "img.sqsh", "true"]);
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").unwrap();
+        let spec =
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test").unwrap();
         assert!(!spec.container_auth_socket);
     }
 
@@ -3448,8 +3462,14 @@ mod tests {
     fn build_srun_job_spec_records_the_submit_line() {
         let args = SrunArgs::parse_from(["srun", "-w", "node1", "hostname"]);
         let io = resolve_io_paths(&args);
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun -w node1 hostname")
-            .expect("spec");
+        let spec = build_srun_job_spec(
+            &args,
+            Submitter::alice(),
+            &io,
+            "none",
+            "srun -w node1 hostname",
+        )
+        .expect("spec");
         assert_eq!(spec.submit_line, "srun -w node1 hostname");
     }
 
@@ -3458,8 +3478,8 @@ mod tests {
         for argv in [&["srun", "hostname"][..], &["srun", "--pty", "bash"][..]] {
             let args = SrunArgs::parse_from(argv);
             let io = resolve_io_paths(&args);
-            let spec =
-                build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+            let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+                .expect("spec");
             assert!(spec.client_keepalive, "{argv:?} sends keepalives");
         }
     }
@@ -3469,8 +3489,8 @@ mod tests {
         for argv in [&["srun", "hostname"][..], &["srun", "--pty", "bash"][..]] {
             let args = SrunArgs::parse_from(argv);
             let io = resolve_io_paths(&args);
-            let spec =
-                build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+            let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+                .expect("spec");
             assert_eq!(
                 spur_core::launch_kind::LaunchFlags::from(&spec).contradiction(),
                 None,
@@ -3485,7 +3505,7 @@ mod tests {
         let time_limit = |time: &str| {
             let args = SrunArgs::parse_from(["srun", time, "hostname"]);
             let io = resolve_io_paths(&args);
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test")
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
                 .map(|spec| spec.time_limit.map(|limit| limit.seconds))
         };
         for unreadable in ["--time=1 hour", "--time="] {
@@ -3512,12 +3532,12 @@ mod tests {
             stderr: String::new(),
             stdin: String::new(),
         };
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert!(spec.srun_job);
         assert_eq!(spec.num_nodes, 2);
         assert_eq!(spec.num_tasks, 4);
-        assert_eq!(spec.work_dir, "/tmp/work");
+        assert_eq!(spec.work_dir, "/home/alice");
         assert!(spec.script.starts_with("#!/bin/bash\n"));
         assert!(spec.script.contains("hostname"));
     }
@@ -3540,8 +3560,8 @@ mod tests {
             stderr: String::new(),
             stdin: String::new(),
         };
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.script, "#!/bin/bash\nsleep infinity\n");
         assert!(
             spec.container_image.is_empty(),
@@ -3560,8 +3580,14 @@ mod tests {
             stderr: String::new(),
             stdin: String::new(),
         };
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --pty --export=NONE")
-            .expect("spec");
+        let spec = build_srun_job_spec(
+            &args,
+            Submitter::alice(),
+            &io,
+            "none",
+            "srun --pty --export=NONE",
+        )
+        .expect("spec");
         assert!(spec
             .environment
             .keys()
@@ -3595,7 +3621,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3614,7 +3640,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3634,7 +3660,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3654,7 +3680,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3684,7 +3710,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3703,7 +3729,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3722,7 +3748,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3745,8 +3771,8 @@ mod tests {
     fn build_srun_job_spec_cpus_per_task_absent_is_zero() {
         let args = resolve_standalone(&["srun", "hostname"]);
         let io = resolve_io_paths(&args);
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.cpus_per_task, 0);
     }
 
@@ -3754,8 +3780,8 @@ mod tests {
     fn build_srun_job_spec_mem_per_cpu_sets_mb() {
         let args = resolve_standalone(&["srun", "--mem-per-cpu=2G", "hostname"]);
         let io = resolve_io_paths(&args);
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.memory_per_cpu_mb, 2048);
     }
 
@@ -3769,8 +3795,8 @@ mod tests {
             "hostname",
         ]);
         let io = resolve_io_paths(&args);
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.cpus_per_gpu, Some(4));
         assert_eq!(spec.memory_per_gpu_mb, 1024);
     }
@@ -3779,7 +3805,8 @@ mod tests {
     fn cpus_per_gpu_without_gpus_is_rejected() {
         let args = resolve_standalone(&["srun", "--cpus-per-gpu=4", "hostname"]);
         let io = resolve_io_paths(&args);
-        let err = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").unwrap_err();
+        let err =
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test").unwrap_err();
         assert_eq!(err.to_string(), "--cpus-per-gpu requires a GPU request");
     }
 

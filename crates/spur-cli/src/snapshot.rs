@@ -12,16 +12,27 @@ fn path(file: &str) -> PathBuf {
         .collect()
 }
 
-/// Fails with the lines that differ from `testdata/<file>`.
+/// Each line, together with the indented ones below it.
+fn entries(text: &str) -> BTreeSet<String> {
+    let mut entries: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match entries.last_mut() {
+            Some(entry) if line.starts_with(' ') => *entry += &format!("\n  {line}"),
+            _ => entries.push(line.to_owned()),
+        }
+    }
+    entries.into_iter().collect()
+}
+
+/// Fails with the entries that differ from `testdata/<file>`.
 pub(crate) fn check(file: &str, actual: &str) {
     let expected = std::fs::read_to_string(path(file)).unwrap_or_default();
     if actual == expected {
         return;
     }
-    let (old, new): (BTreeSet<&str>, BTreeSet<&str>) =
-        (expected.lines().collect(), actual.lines().collect());
-    let gone = old.difference(&new).map(|line| format!("- {line}\n"));
-    let added = new.difference(&old).map(|line| format!("+ {line}\n"));
+    let (old, new) = (entries(&expected), entries(actual));
+    let gone = old.difference(&new).map(|entry| format!("- {entry}\n"));
+    let added = new.difference(&old).map(|entry| format!("+ {entry}\n"));
     panic!(
         "{file} changed. If you meant to change it, run\n  \
          cargo test -p spur-cli --bin spur bless -- --ignored\n{}",

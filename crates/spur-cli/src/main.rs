@@ -47,6 +47,8 @@ mod smd;
 #[cfg(test)]
 mod snapshot;
 mod socket_mounts;
+#[cfg(test)]
+mod spec_inventory;
 mod sprio;
 mod squeue;
 mod sreport;
@@ -55,6 +57,7 @@ mod sshare;
 mod sstat;
 mod strigger;
 mod submitline;
+mod submitter;
 mod switches;
 mod timearg;
 mod timefmt;
