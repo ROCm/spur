@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::response::Json;
 use axum::Extension;
+use spur_core::time_limit::{parse_requested, whole_minutes};
 
 use super::convert::{job_to_json, node_to_json, parse_states_query, partition_to_json};
 use super::types::*;
@@ -123,16 +124,6 @@ pub async fn submit_job(
         ));
     };
 
-    let time_limit = body
-        .job
-        .time_limit
-        .as_ref()
-        .and_then(|t| spur_core::config::parse_time_minutes(t))
-        .map(|mins| prost_types::Duration {
-            seconds: mins as i64 * 60,
-            nanos: 0,
-        });
-
     let spec = spur_proto::proto::JobSpec {
         name: body.job.name.unwrap_or_default(),
         user: body.job.user.unwrap_or_default(),
@@ -144,7 +135,7 @@ pub async fn submit_job(
         cpus_per_task: body.job.cpus_per_task.unwrap_or(0),
         cpus_per_gpu: body.job.cpus_per_gpu,
         memory_per_gpu_mb: body.job.memory_per_gpu.unwrap_or(0),
-        time_limit,
+        time_limit: proto_time_limit(body.job.time_limit.as_deref())?,
         script: body.job.script.unwrap_or_default(),
         environment: body.job.environment,
         gres: body.job.gres,
@@ -232,6 +223,20 @@ fn status_to_rest(status: tonic::Status) -> RestError {
         }
         _ => error_response(msg),
     }
+}
+
+#[allow(clippy::result_large_err)]
+fn proto_time_limit(value: Option<&str>) -> Result<Option<prost_types::Duration>, RestError> {
+    // Blank is not given, as in the other text fields.
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let limit =
+        parse_requested("time_limit", value).map_err(|e| bad_request_response(&e.to_string()))?;
+    Ok(limit.map(|limit| prost_types::Duration {
+        seconds: whole_minutes(limit).num_seconds(),
+        nanos: 0,
+    }))
 }
 
 #[allow(clippy::result_large_err)]
@@ -460,6 +465,48 @@ mod tests {
             },
         );
         no_leader_rest_state(cluster, dir).await
+    }
+
+    #[tokio::test]
+    async fn a_time_limit_that_cannot_be_read_is_a_bad_request() {
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = rest_state_with_alice_job(test_slurm_config(), dir.path()).await;
+        let submit = async |time_limit: &str| {
+            let body = serde_json::json!({
+                "job": { "script": "#!/bin/sh\ntrue\n", "time_limit": time_limit }
+            });
+            let peer = axum::extract::ConnectInfo(([127, 0, 0, 1], 4000).into());
+            let alice = Some(Extension(viewer("alice", false)));
+            let body = Json(serde_json::from_value(body).unwrap());
+            let (status, _) = submit_job(State(state.clone()), peer, alice, body)
+                .await
+                .err()
+                .expect("this controller has no leader to submit to");
+            status
+        };
+        for unreadable in ["1 hour", "5000000000"] {
+            let status = submit(unreadable).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{unreadable}");
+        }
+        for readable in ["1:00:00", "UNLIMITED", ""] {
+            let status = submit(readable).await;
+            assert_ne!(status, StatusCode::BAD_REQUEST, "{readable:?}");
+        }
+    }
+
+    #[test]
+    fn a_time_limit_is_sent_in_whole_minutes() {
+        let seconds = |value| {
+            let limit = proto_time_limit(value).ok().expect("a readable limit");
+            limit.map(|limit| limit.seconds)
+        };
+        assert_eq!(seconds(Some("0:30")), Some(60));
+        assert_eq!(seconds(Some("90")), Some(5400));
+        for unlimited in [None, Some(" "), Some("UNLIMITED"), Some("-1")] {
+            assert_eq!(seconds(unlimited), None, "{unlimited:?}");
+        }
     }
 
     fn jobs_query(user: Option<&str>) -> JobsQuery {

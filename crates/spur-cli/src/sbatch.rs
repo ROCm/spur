@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
 use spur_core::script_placement::ScriptPlacement;
+use spur_core::time_limit::parse_requested;
 use spur_proto::proto::{GetJobRequest, JobSpec, JobState, SubmitJobRequest};
 
 /// Submit a batch job script.
@@ -1038,15 +1039,15 @@ fn build_sbatch_job_spec_from(
     )?;
     // Don't push licenses into gres here — proto_to_job_spec already folds them in.
 
-    // Parse time limit — use parse_time_seconds so that short values like
-    // "0:00:10" (10 seconds) are stored with full second precision instead of
-    // being rounded up to the nearest minute.
+    // Not in whole minutes, as salloc and srun send it, so that "0:00:10" stays 10 seconds.
     let time_limit = args
         .time
-        .as_ref()
-        .and_then(|t| spur_core::config::parse_time_seconds(t))
-        .map(|secs| prost_types::Duration {
-            seconds: secs as i64,
+        .as_deref()
+        .map(|time| parse_requested("--time", time))
+        .transpose()?
+        .flatten()
+        .map(|limit| prost_types::Duration {
+            seconds: limit.num_seconds(),
             nanos: 0,
         });
 
@@ -1366,6 +1367,33 @@ mod tests {
         let err = build_sbatch_job_spec(args, None, &crate::submitline::render(&argv))
             .expect_err("empty script must not be submitted");
         assert!(err.to_string().contains("Batch script is empty!"));
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn a_time_limit_that_cannot_be_read_is_refused() {
+        let _env = EnvGuard::new();
+        let time_limit = |time: &str| {
+            let argv = ["sbatch", time, "--wrap", "hostname"].map(String::from);
+            let args = resolve_sbatch_args(&[], &argv).expect("args");
+            build_sbatch_job_spec(args, None, "sbatch --test")
+                .map(|spec| spec.time_limit.map(|limit| limit.seconds))
+        };
+        // The number is one that no 64-bit count of seconds can hold.
+        for unreadable in ["--time=1 hour", "--time=400000000000000000"] {
+            let err = time_limit(unreadable).expect_err(unreadable);
+            assert!(err.to_string().contains("--time"), "{err}");
+        }
+        assert_eq!(time_limit("--time=UNLIMITED").unwrap(), None);
+        assert_eq!(time_limit("--time=0:30").unwrap(), Some(30));
+        // The last is a number of seconds that would turn negative on the wire.
+        for too_long in ["--time=99999999", "--time=200000000000000000"] {
+            let err = time_limit(too_long).expect_err(too_long);
+            assert!(
+                err.to_string().contains("at most 35791394 minutes"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

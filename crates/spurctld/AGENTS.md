@@ -52,7 +52,7 @@ Kind-dependent decisions follow the launch-kind rule in `docs/knowledge/executio
 
 ## Scheduler
 
-- `schedule_with()` runs inside `catch_unwind`: a panic skips one cycle, not the loop.
+- `schedule_with()` runs inside `catch_unwind`: a panic skips one cycle, not the loop. The rest of the loop and the `enforce_*` tasks have no guard, so a panic there ends that task until `spurctld` restarts.
 - **Leadership grace periods:** the orphaned-placement sweep waits 2x `dispatch_timeout_secs`; the node health checker waits max(`heartbeat_timeout_secs`, `health_tick_secs`). `leader_since` is a watch channel so a lose-then-regain flip within one tick is detected.
 - Topology has no `fabric` plugin value. A `FabricView` with block data or an `external.block_file` upgrades `tree` or `block` to `TopologyTree::from_fabric`.
 - **Idle-fill quota is evaluated per team (legitimate + borrowed), not per run.** With 2+ borrowed runs in a QOS, a per-run check has each run measure against the same headroom, all read "became legitimate", and reclaim finds nothing while the team sits over its cap.

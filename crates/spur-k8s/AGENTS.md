@@ -28,6 +28,9 @@ launch-kind rule in `docs/knowledge/execution/job-execution.md` ("Launch kind").
 
 ## Pitfalls
 
+- A panic while reconciling ends the SpurJob controller until the operator restarts: `Controller::run`
+  passes it on, and `run_with_retry` restarts a task only when it returns. Never read a SpurJob field
+  with code that can panic, such as `chrono::Duration::seconds`.
 - `is_terminal` in `job_controller.rs` omits `Deadline` and `OutOfMemory`, which
   spur-core treats as terminal. It lags core.
 - The heartbeat sender re-registers a node on `NOT_FOUND` (controller state

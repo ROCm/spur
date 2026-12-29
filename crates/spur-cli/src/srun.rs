@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use clap::{ArgMatches, CommandFactory, Parser};
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
+use spur_core::time_limit::{parse_requested, whole_minutes};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -816,10 +817,12 @@ fn build_srun_job_spec(
 
     let time_limit = args
         .time
-        .as_ref()
-        .and_then(|t| spur_core::config::parse_time_minutes(t))
-        .map(|mins| prost_types::Duration {
-            seconds: mins as i64 * 60,
+        .as_deref()
+        .map(|time| parse_requested("--time", time))
+        .transpose()?
+        .flatten()
+        .map(|limit| prost_types::Duration {
+            seconds: whole_minutes(limit).num_seconds(),
             nanos: 0,
         });
 
@@ -3815,6 +3818,30 @@ mod tests {
                 "{argv:?}"
             );
         }
+    }
+
+    /// Left unset instead, the job would run without the limit its user counts on.
+    #[test]
+    fn a_time_limit_that_cannot_be_read_is_refused() {
+        let time_limit = |time: &str| {
+            let args = SrunArgs::parse_from(["srun", time, "hostname"]);
+            let io = resolve_io_paths(&args);
+            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test")
+                .map(|spec| spec.time_limit.map(|limit| limit.seconds))
+        };
+        for unreadable in ["--time=1 hour", "--time="] {
+            let err = time_limit(unreadable).expect_err(unreadable);
+            assert!(err.to_string().contains("--time"), "{err}");
+        }
+        let err = time_limit("--time=5000000000").expect_err("too long");
+        assert_eq!(
+            err.to_string(),
+            "invalid value for --time: 5000000000 (must be at most 35791394 minutes)"
+        );
+        for unlimited in ["--time=UNLIMITED", "--time=infinite", "--time=-1"] {
+            assert_eq!(time_limit(unlimited).unwrap(), None, "{unlimited}");
+        }
+        assert_eq!(time_limit("--time=0:30").unwrap(), Some(60));
     }
 
     #[test]

@@ -176,7 +176,7 @@ enum SubmitOutcome {
     Submitted,
     /// A prior reconcile already submitted this SpurJob.
     AlreadySubmitted,
-    /// The controller refused the spec; the SpurJob is now Failed.
+    /// The spec was refused, here or by the controller; the SpurJob is now Failed.
     Rejected,
 }
 
@@ -205,7 +205,13 @@ async fn submit_to_controller(
         .cloned()
         .unwrap_or_else(|| "k8s".to_string());
 
-    let core_spec = to_core_job_spec(&job.spec, &user);
+    let core_spec = match to_core_job_spec(&job.spec, &user) {
+        Ok(spec) => spec,
+        Err(e) => {
+            error!(spurjob = %name, error = %e, "SpurJob cannot be submitted");
+            return reject(api, name, fresh_status, e.to_string()).await;
+        }
+    };
     let proto_spec = core_job_spec_to_proto(&core_spec);
 
     let mut ctrl = ctx.ctrl_client.lock().await;
@@ -228,17 +234,8 @@ async fn submit_to_controller(
             // Release the controller lock before the (possibly long) status write
             // so other reconciles can keep talking to spurctld during an API outage.
             drop(ctrl);
-            let new_status = SpurJobStatus {
-                state: "Failed".into(),
-                message: Some(format!("rejected by spurctld: {}", e.message())),
-                ..fresh_status.clone()
-            };
-            // Rejected returns await_change(), so a dropped write can't self-heal; land
-            // it here rather than propagating, which would resubmit the doomed spec.
-            patch_terminal_status(api, name, &new_status)
-                .await
-                .map_err(ReconcileError::Kube)?;
-            return Ok(SubmitOutcome::Rejected);
+            let message = format!("rejected by spurctld: {}", e.message());
+            return reject(api, name, fresh_status, message).await;
         }
     };
     drop(ctrl);
@@ -261,6 +258,26 @@ async fn submit_to_controller(
     }
 
     Ok(SubmitOutcome::Submitted)
+}
+
+/// Fail a SpurJob whose spec can never be submitted.
+async fn reject(
+    api: &Api<SpurJob>,
+    name: &str,
+    status: SpurJobStatus,
+    message: String,
+) -> Result<SubmitOutcome, ReconcileError> {
+    let new_status = SpurJobStatus {
+        state: "Failed".into(),
+        message: Some(message),
+        ..status
+    };
+    // Rejected returns await_change(), so a dropped write can't self-heal; land
+    // it here rather than propagating, which would resubmit the doomed spec.
+    patch_terminal_status(api, name, &new_status)
+        .await
+        .map_err(ReconcileError::Kube)?;
+    Ok(SubmitOutcome::Rejected)
 }
 
 /// State-machine dispatcher: submit if no job_id, otherwise poll spurctld.
@@ -1069,6 +1086,7 @@ fn core_job_spec_to_proto(spec: &spur_core::job::JobSpec) -> spur_proto::proto::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::FakeApiServer;
     use std::collections::BTreeMap;
 
     // --- proto_job_state_to_string ---
@@ -1459,7 +1477,8 @@ mod tests {
     #[test]
     fn a_spurjob_submission_sends_consistent_launch_flags() {
         let job = make_spurjob(None, None);
-        let proto = core_job_spec_to_proto(&crate::crd::to_core_job_spec(&job.spec, "alice"));
+        let proto =
+            core_job_spec_to_proto(&crate::crd::to_core_job_spec(&job.spec, "alice").unwrap());
         assert_eq!(
             spur_core::launch_kind::LaunchFlags::from(&proto).contradiction(),
             None
@@ -1908,6 +1927,30 @@ mod tests {
             ..Default::default()
         });
         job
+    }
+
+    /// Submitted instead, it would run without the limit its author counts on.
+    #[tokio::test]
+    async fn a_spurjob_whose_time_limit_cannot_be_read_fails_without_a_submission() {
+        let mut job = make_spurjob(None, Some("ns"));
+        job.metadata.name = Some("train".into());
+        job.spec.time_limit = Some("4:00:00".into());
+        let server = FakeApiServer::answering(http::StatusCode::OK, &job);
+        let api: Api<SpurJob> = Api::namespaced(server.client(), "ns");
+        let ctx = JobControllerCtx {
+            client: offline_kube_client(),
+            // Nobody listens here, so an attempt to submit would be an error to retry.
+            ctrl_client: Mutex::new(ControllerClient::new("127.0.0.1:1")),
+            pod_tracker: Mutex::new(HashMap::new()),
+            failures: StdMutex::new(HashMap::new()),
+        };
+
+        let outcome = submit_to_controller(&api, &ctx, "train", "ns", &job).await;
+
+        assert!(matches!(outcome, Ok(SubmitOutcome::Rejected)));
+        let last = server.requests().pop().unwrap();
+        assert_eq!(last.method, http::Method::PATCH);
+        assert!(last.path.ends_with("/spurjobs/train/status"), "{last:?}");
     }
 
     #[tokio::test]

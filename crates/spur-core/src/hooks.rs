@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::job::JobSpec;
 use crate::spur_env::SpurEnv;
+use crate::time_limit::check_time_limit;
 
 pub type JobId = u32;
 
@@ -786,14 +787,15 @@ fn take_i64(key: &str, value: &serde_json::Value) -> anyhow::Result<i64> {
 }
 
 /// Fail closed on a walltime a hook must not set: negative (would slip past the
-/// partition max-time cap) or so large it overflows `Duration::try_minutes`.
+/// partition max-time cap) or longer than a job may have.
 fn take_time_limit_minutes(value: &serde_json::Value) -> anyhow::Result<i64> {
     let minutes = take_i64("time_limit_minutes", value)?;
     if minutes < 0 {
         anyhow::bail!("job_submit field `time_limit_minutes` must not be negative");
     }
-    if chrono::Duration::try_minutes(minutes).is_none() {
-        anyhow::bail!("job_submit field `time_limit_minutes` is out of range");
+    let limit = chrono::Duration::try_minutes(minutes).unwrap_or(chrono::Duration::MAX);
+    if let Err(e) = check_time_limit(limit) {
+        anyhow::bail!("job_submit field `time_limit_minutes`: {e}");
     }
     Ok(minutes)
 }
@@ -1755,9 +1757,18 @@ mod tests {
     fn time_limit_minutes_rejects_negative_and_huge() {
         assert!(parse_submit_changes(r#"{"time_limit_minutes": -1}"#).is_err());
         assert!(parse_submit_changes(r#"{"time_limit_minutes": 9223372036854775807}"#).is_err());
-        // A sane positive value is still accepted.
-        let c = parse_submit_changes(r#"{"time_limit_minutes": 60}"#).unwrap();
-        assert_eq!(c.time_limit_minutes, Some(60));
+        // One minute more than a job may have, although a `Duration` holds it.
+        let err = parse_submit_changes(r#"{"time_limit_minutes": 35791395}"#).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "job_submit field `time_limit_minutes`: requested time limit must be at most \
+             35791394 minutes"
+        );
+        for accepted in [60, 35_791_394] {
+            let json = format!(r#"{{"time_limit_minutes": {accepted}}}"#);
+            let c = parse_submit_changes(&json).unwrap();
+            assert_eq!(c.time_limit_minutes, Some(accepted));
+        }
     }
 
     #[test]

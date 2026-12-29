@@ -5,9 +5,13 @@
 
 use std::os::raw::{c_char, c_uint};
 
-/// Slurm's "field not set" sentinel (`NO_VAL`). A descriptor left at this value
+/// This library's "field not set" sentinel. A descriptor left at this value
 /// means the caller did not specify it, so the controller applies its default.
 pub const NO_VAL: c_uint = u32::MAX;
+
+/// What slurm.h calls `NO_VAL` and `INFINITE`. [`NO_VAL`] above has the value of the second.
+pub const SLURM_NO_VAL: c_uint = 0xffff_fffe;
+pub const SLURM_INFINITE: c_uint = 0xffff_ffff;
 
 /// Job submission descriptor (simplified).
 #[repr(C)]
