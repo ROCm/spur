@@ -58,6 +58,11 @@ runs inside the container.
      - Working directory inside the container.
    * - ``--container-name <name>``
      - Persist the container across jobs. Required for ``spur image export``.
+       Names of the form ``job_<id>`` or ``step_<id>_<step>`` (a positive job
+       id with no leading zeros, including image-style names such as
+       ``docker://job_7``) are reserved for unnamed containers, and names that
+       start with ``.`` are invalid. The node refuses them when the
+       job starts, not at submission.
    * - ``--container-readonly``
      - Not yet implemented — rejected at submission, by the commands and by the
        controller for any other client. (A read-only container root is not

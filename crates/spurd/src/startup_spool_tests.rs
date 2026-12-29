@@ -2,9 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::startup_spool::{ActivityPaths, CleanupSummary, STARTUP_CLEANUP_BUDGET};
+use crate::spool_fs::TRASH_NAME;
+use crate::startup_spool::{
+    delete_pending_rootfs, ActivityPaths, CleanupSummary, STARTUP_CLEANUP_BUDGET,
+};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+fn no_stop() -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
 
 /// Waits until the pass's worker is parked; fails rather than hangs if the pass ends first.
 async fn worker_reached(
@@ -83,15 +90,23 @@ impl SpoolFixture {
             &root,
             &directory.path().join("proc"),
             &directory.path().join("cgroup/spur"),
+            &directory.path().join("containers"),
         ] {
             fs::create_dir_all(path).unwrap();
         }
+        fs::set_permissions(
+            directory.path().join("containers"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         fs::write(
             directory.path().join("cgroup/cgroup.controllers"),
             "cpu memory",
         )
         .unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(directory.path().join("host")).unwrap();
+        fs::write(directory.path().join("host/sentinel"), "host").unwrap();
         for id in ids {
             let job = root.join(format!("job{id}"));
             fs::create_dir(&job).unwrap();
@@ -115,8 +130,57 @@ impl SpoolFixture {
             cgroups_enabled: self.agent.cgroup.enabled,
             supervisor_uid: nix::unistd::geteuid().as_raw(),
             budget: STARTUP_CLEANUP_BUDGET,
+            container_root: Some(self.containers()),
             worker_gate: None,
         }
+    }
+
+    fn containers(&self) -> PathBuf {
+        self.directory.path().join("containers")
+    }
+
+    /// A small extracted image: nested dirs, a file, and links that must not be followed.
+    fn rootfs(&self, name: &str) -> PathBuf {
+        let base = self.unmarked_rootfs(name);
+        crate::spool_fs::mark_automatic_rootfs(&self.containers(), std::ffi::OsStr::new(name))
+            .unwrap();
+        base
+    }
+
+    fn unmarked_rootfs(&self, name: &str) -> PathBuf {
+        let base = self.containers().join(name);
+        fs::create_dir_all(base.join("usr/lib/python3")).unwrap();
+        fs::create_dir_all(base.join("root")).unwrap();
+        fs::write(base.join("usr/lib/python3/site.py"), "image").unwrap();
+        symlink(
+            self.directory.path().join("host"),
+            base.join("usr/host-root"),
+        )
+        .unwrap();
+        symlink("usr/lib", base.join("lib")).unwrap();
+        base
+    }
+
+    async fn run_and_drain(&self) -> CleanupSummary {
+        let summary = self.run().await;
+        self.drain().await;
+        let sentinel = self.directory.path().join("host/sentinel");
+        assert_eq!(
+            fs::read_to_string(sentinel).unwrap(),
+            "host",
+            "a link was followed"
+        );
+        summary
+    }
+
+    /// Runs the background worker as the agent does: it finds its work in the trash.
+    async fn drain(&self) {
+        let mut handle = RootfsCleanup {
+            container_root: Some(self.containers()),
+        }
+        .spawn();
+        let task = std::mem::replace(&mut handle.task, tokio::spawn(async {}));
+        task.await.unwrap();
     }
 
     async fn run(&self) -> CleanupSummary {
@@ -1510,4 +1574,506 @@ async fn spool_cleanup_requires_roots_for_userspace_tasks() {
         assert_eq!(summary.deleted, if kernel_thread { 1 } else { 0 });
         assert_eq!(fixture.exists(1), !kernel_thread);
     }
+}
+
+#[tokio::test]
+async fn startup_removes_confirmed_orphan_container_rootfs_in_the_background() {
+    use spur_proto::proto::JobState;
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[(4, JobState::JobRunning as i32)]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let job = fixture.rootfs("job_1");
+    let step = fixture.rootfs("step_2_3");
+    let running = fixture.rootfs("job_4");
+    let named = fixture.rootfs("my-image");
+    let noncanonical = fixture.rootfs("job_01");
+    let legacy = fixture.unmarked_rootfs("job_5");
+    let markers = fixture
+        .containers()
+        .join(crate::spool_fs::AUTOMATIC_MARKERS);
+    fs::write(markers.join("job_6"), "1").unwrap();
+    let summary = fixture.run().await;
+    assert_eq!(summary.pending_rootfs.len(), 2);
+    assert!(
+        !job.exists() && !step.exists(),
+        "the startup pass moves them aside"
+    );
+    let mut trashed: Vec<_> = fs::read_dir(fixture.containers().join(TRASH_NAME))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    trashed.sort();
+    assert!(trashed[0].starts_with("job_1.") && trashed[1].starts_with("step_2_3."));
+    let queries = controller.state.spool_queries.lock().unwrap().clone();
+    assert_eq!(queries[0].job_ids, [1, 2, 4]);
+    delete_pending_rootfs(summary.pending_rootfs, no_stop()).await;
+    assert_eq!(
+        fs::read_dir(fixture.containers().join(TRASH_NAME))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(running.is_dir());
+    assert!(named.is_dir());
+    assert!(noncanonical.is_dir());
+    assert!(
+        legacy.is_dir(),
+        "a directory Spur did not mark is never cleaned"
+    );
+    let markers = fixture
+        .containers()
+        .join(crate::spool_fs::AUTOMATIC_MARKERS);
+    assert!(!markers.join("job_1").exists() && markers.join("job_4").exists());
+    assert!(
+        !markers.join("job_6").exists(),
+        "a marker without its rootfs is pruned"
+    );
+}
+
+#[tokio::test]
+async fn unusable_markers_keep_marked_rootfs_but_still_drain_the_trash() {
+    use std::os::unix::fs::PermissionsExt;
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let marked = fixture.rootfs("job_1");
+    let trash = fixture.containers().join(TRASH_NAME);
+    fs::create_dir(&trash).unwrap();
+    fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+    let staged = trash.join("staged");
+    fs::create_dir_all(staged.join("usr")).unwrap();
+    let leftover = trash.join(format!(
+        "job_9.7.0.{}",
+        fs::metadata(&staged).unwrap().ino()
+    ));
+    fs::rename(&staged, &leftover).unwrap();
+    let markers = fixture
+        .containers()
+        .join(crate::spool_fs::AUTOMATIC_MARKERS);
+    fs::set_permissions(&markers, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.run_and_drain().await;
+    assert!(
+        marked.is_dir(),
+        "a record that cannot be trusted keeps its rootfs"
+    );
+    assert!(!leftover.exists(), "the trash still drains");
+}
+
+#[tokio::test]
+async fn a_marker_that_is_not_a_regular_file_keeps_its_rootfs() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let rootfs = fixture.unmarked_rootfs("job_1");
+    let markers = fixture
+        .containers()
+        .join(crate::spool_fs::AUTOMATIC_MARKERS);
+    fixture.rootfs("job_2");
+    fs::create_dir(markers.join("job_1")).unwrap();
+    fixture.run_and_drain().await;
+    assert!(rootfs.is_dir());
+}
+
+#[tokio::test]
+async fn container_processes_keep_their_rootfs_through_their_root() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let extracted = fixture.rootfs("job_1");
+    let overlay = fixture.containers().join("job_2");
+    fs::create_dir_all(overlay.join("merged/usr")).unwrap();
+    crate::spool_fs::mark_automatic_rootfs(&fixture.containers(), std::ffi::OsStr::new("job_2"))
+        .unwrap();
+    let idle = fixture.rootfs("job_3");
+    // A pivoted process reports its root as "/"; only the inode ties it to the rootfs.
+    for (pid, root) in [(100, extracted.clone()), (101, overlay.join("merged"))] {
+        let alias = fixture.directory.path().join(format!("pivoted-root-{pid}"));
+        symlink(&root, &alias).unwrap();
+        let process = fixture.process(pid, &["python3"], b"");
+        fs::remove_file(process.join("root")).unwrap();
+        symlink(&alias, process.join("root")).unwrap();
+    }
+    let summary = fixture.run_and_drain().await;
+    assert_eq!(summary.retained, 2);
+    assert!(extracted.is_dir());
+    assert!(overlay.join("merged/usr").is_dir());
+    assert!(!idle.exists());
+}
+
+#[tokio::test]
+async fn a_rootfs_subtree_bound_in_any_namespace_keeps_the_rootfs() {
+    for destination_under_candidate in [false, true] {
+        let controller = ControllerFixture::new(true);
+        spool_response(&controller, true, &[]);
+        let fixture = SpoolFixture::new(&controller, &[]);
+        let bound = fixture.rootfs("job_1");
+        let free = fixture.rootfs("job_2");
+        let destination = if destination_under_candidate {
+            bound.join("data")
+        } else {
+            PathBuf::from("/data")
+        };
+        let proc_root = fixture.paths().proc_root;
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        let inherited = fixture_namespace_root_mount();
+        fs::write(proc_root.join("self/mountinfo"), &inherited).unwrap();
+        let process = fixture.process(100, &["python3"], b"");
+        fs::write(
+            process.join("mountinfo"),
+            format!(
+                "{inherited}2 1 0:1 {} {} rw - ext4 none rw\n",
+                fs::canonicalize(&bound).unwrap().join("usr").display(),
+                destination.display()
+            ),
+        )
+        .unwrap();
+        fs::create_dir(process.join("ns")).unwrap();
+        symlink("mnt:[2]", process.join("ns/mnt")).unwrap();
+        let summary = fixture.run_and_drain().await;
+        assert_eq!(summary.retained, 1, "destination {destination:?}");
+        assert!(bound.join("usr/lib/python3/site.py").is_file());
+        assert!(!free.exists());
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_foreign_mount_table_keeps_rootfs_unless_its_process_is_exiting() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let rootfs = fixture.rootfs("job_1");
+    let proc_root = fixture.paths().proc_root;
+    fs::create_dir_all(proc_root.join("self")).unwrap();
+    fs::write(
+        proc_root.join("self/mountinfo"),
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
+    )
+    .unwrap();
+    let process = fixture.process(100, &["python3"], b"");
+    fs::create_dir(process.join("ns")).unwrap();
+    symlink("mnt:[2]", process.join("ns/mnt")).unwrap();
+    let summary = fixture.run_and_drain().await;
+    assert_eq!(summary.retained, 1);
+    assert!(rootfs.is_dir());
+
+    let stat = fs::read_to_string(process.join("stat")).unwrap();
+    fs::write(process.join("stat"), stat.replacen(") S ", ") Z ", 1)).unwrap();
+    fixture.run_and_drain().await;
+    assert!(!rootfs.exists());
+}
+
+#[tokio::test]
+async fn a_rootfs_replaced_during_the_controller_query_is_kept() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = Arc::new(SpoolFixture::new(&controller, &[]));
+    let rootfs = fixture.rootfs("job_1");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *controller.state.spool_query_barrier.lock().unwrap() =
+        Some((entered.clone(), release.clone()));
+    let cleanup = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.run_and_drain().await }
+    });
+    entered.notified().await;
+    let saved = fixture.directory.path().join("saved");
+    fs::rename(&rootfs, &saved).unwrap();
+    fs::create_dir(&rootfs).unwrap();
+    fs::write(rootfs.join("replacement"), "new").unwrap();
+    release.notify_one();
+    let summary = cleanup.await.unwrap();
+    assert!(summary.pending_rootfs.is_empty());
+    assert_eq!(summary.retained, 1);
+    assert!(rootfs.join("replacement").is_file());
+    assert!(saved.join("usr/lib/python3/site.py").is_file());
+}
+
+#[tokio::test]
+#[ignore = "requires unshare with user and mount namespaces"]
+async fn a_mount_on_a_replaced_rootfs_stays_mounted_and_its_directory_is_kept() {
+    const CHILD: &str = "SPUR_ROOTFS_REPLACED_MOUNT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        run_in_namespaces(
+            "a_mount_on_a_replaced_rootfs_stays_mounted_and_its_directory_is_kept",
+            CHILD,
+            &[
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+            ],
+        );
+        return;
+    }
+    use nix::mount::{mount, umount, MsFlags};
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = Arc::new(SpoolFixture::new(&controller, &[]));
+    let proc_self = fixture.paths().proc_root.join("self");
+    fs::create_dir_all(&proc_self).unwrap();
+    symlink("/proc/self/mountinfo", proc_self.join("mountinfo")).unwrap();
+    let replaced = fixture.rootfs("job_1");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *controller.state.spool_query_barrier.lock().unwrap() =
+        Some((entered.clone(), release.clone()));
+    let cleanup = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.run_and_drain().await }
+    });
+    entered.notified().await;
+    let saved = fixture.directory.path().join("saved");
+    fs::rename(&replaced, &saved).unwrap();
+    fs::create_dir(&replaced).unwrap();
+    fs::write(replaced.join("underneath"), "new").unwrap();
+    let tmpfs = |target: &std::path::Path| {
+        mount(
+            Some("tmpfs"),
+            target,
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .unwrap()
+    };
+    tmpfs(&replaced);
+    fs::write(replaced.join("on-the-mount"), "live").unwrap();
+    release.notify_one();
+    let summary = cleanup.await.unwrap();
+    assert!(summary.pending_rootfs.is_empty());
+    assert_eq!(summary.retained, 1, "the entry with a mount on itself");
+    assert_eq!(
+        fs::read_to_string(replaced.join("on-the-mount")).unwrap(),
+        "live"
+    );
+    umount(&replaced).unwrap();
+    assert_eq!(
+        fs::read_to_string(replaced.join("underneath")).unwrap(),
+        "new"
+    );
+    assert!(saved.join("usr/lib/python3/site.py").is_file());
+}
+
+#[tokio::test]
+async fn background_rootfs_deletion_stops_for_shutdown() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let summary = fixture.run().await;
+    let trashed = summary.pending_rootfs[0].path().to_owned();
+    let stop = no_stop();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    delete_pending_rootfs(summary.pending_rootfs, stop).await;
+    assert!(trashed.join("usr/lib/python3/site.py").is_file());
+}
+
+#[tokio::test]
+async fn a_cleanup_handle_dropped_before_the_task_runs_deletes_nothing() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    fixture.rootfs("job_2");
+    fixture.run().await;
+    let mut handle = RootfsCleanup {
+        container_root: Some(fixture.containers()),
+    }
+    .spawn();
+    // Dropped before the task first runs, so it must delete nothing.
+    let task = std::mem::replace(&mut handle.task, tokio::spawn(async {}));
+    drop(handle);
+    task.await.unwrap();
+    let trash = fixture.containers().join(TRASH_NAME);
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 2);
+    fixture.run_and_drain().await;
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn background_cleanup_drains_trash_the_startup_pass_did_not_queue() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let summary = fixture.run().await;
+    assert_eq!(summary.pending_rootfs.len(), 1);
+    drop(summary);
+    fixture.drain().await;
+    let trash = fixture.containers().join(TRASH_NAME);
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_relaunch_after_startup_never_sees_the_old_rootfs() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let rootfs = fixture.rootfs("job_1");
+    let summary = fixture.run().await;
+    assert!(!rootfs.exists());
+    fs::create_dir(&rootfs).unwrap();
+    fs::write(rootfs.join("new"), "relaunch").unwrap();
+    delete_pending_rootfs(summary.pending_rootfs, no_stop()).await;
+    assert_eq!(fs::read_to_string(rootfs.join("new")).unwrap(), "relaunch");
+    let trash = fixture.containers().join(TRASH_NAME);
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+    assert_eq!(
+        fs::metadata(&trash).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[tokio::test]
+async fn trash_left_by_an_interrupted_run_is_deleted_without_the_controller() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    controller.state.spool_fail_at.store(1, Ordering::SeqCst);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let trash = fixture.containers().join(TRASH_NAME);
+    fs::create_dir(&trash).unwrap();
+    fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+    let moved = fixture.containers().join("job_1");
+    let inode = fs::metadata(&moved).unwrap().ino();
+    fs::rename(moved, trash.join(format!("job_1.7.0.{inode}"))).unwrap();
+    fixture.rootfs("job_2");
+    fixture.run_and_drain().await;
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+    assert!(
+        fixture.containers().join("job_2").is_dir(),
+        "unconfirmed ids stay"
+    );
+}
+
+#[tokio::test]
+async fn an_unsafe_trash_is_never_used_and_its_rootfs_is_kept() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    for (unsafe_trash, mode) in [
+        ("symlink", 0),
+        ("group-writable", 0o770),
+        ("readable", 0o755),
+    ] {
+        let fixture = SpoolFixture::new(&controller, &[]);
+        let outside = fixture.directory.path().join("outside");
+        fs::create_dir_all(outside.join("staged")).unwrap();
+        let inode = fs::metadata(outside.join("staged")).unwrap().ino();
+        // Named as a moved tree, so only the unsafe trash keeps it.
+        let leftover = format!("job_9.1.0.{inode}");
+        fs::rename(outside.join("staged"), outside.join(&leftover)).unwrap();
+        fs::write(outside.join(&leftover).join("sentinel"), "keep").unwrap();
+        let trash = fixture.containers().join(TRASH_NAME);
+        fs::create_dir_all(fixture.containers()).unwrap();
+        if mode == 0 {
+            symlink(&outside, &trash).unwrap();
+        } else {
+            fs::rename(&outside, &trash).unwrap();
+            fs::set_permissions(&trash, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let rootfs = fixture.rootfs("job_1");
+        let summary = fixture.run_and_drain().await;
+        assert_eq!(summary.errors, 1, "{unsafe_trash}");
+        assert!(
+            rootfs.join("usr/lib/python3/site.py").is_file(),
+            "{unsafe_trash}"
+        );
+        let names: Vec<_> = fs::read_dir(&trash)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [leftover.as_str()], "{unsafe_trash}");
+        assert_eq!(
+            fs::read_to_string(trash.join(&leftover).join("sentinel")).unwrap(),
+            "keep",
+            "{unsafe_trash}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_trash_entry_replaced_before_deletion_is_kept() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    fixture.rootfs("job_1");
+    let summary = fixture.run().await;
+    let trashed = summary.pending_rootfs[0].path().to_owned();
+    let saved = fixture.directory.path().join("saved-rootfs");
+    fs::rename(&trashed, &saved).unwrap();
+    fs::create_dir(&trashed).unwrap();
+    fs::write(trashed.join("other"), "not ours").unwrap();
+    drop(summary);
+    // The second run stands in for the next agent start.
+    for _ in 0..2 {
+        fixture.drain().await;
+        assert!(trashed.join("other").is_file());
+    }
+    assert!(saved.join("usr/lib/python3/site.py").is_file());
+}
+
+#[tokio::test]
+async fn trash_entries_spur_did_not_name_are_kept_even_with_a_matching_inode() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let trash = fixture.containers().join(TRASH_NAME);
+    fs::create_dir(&trash).unwrap();
+    fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut kept = Vec::new();
+    for prefix in [
+        "unknown.",
+        "job_1.",
+        "my-image.1.0.",
+        "job_01.5.0.",
+        "job_1.5.0.0.",
+        "",
+    ] {
+        let staged = trash.join("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("sentinel"), "keep").unwrap();
+        let named = trash.join(format!("{prefix}{}", fs::metadata(&staged).unwrap().ino()));
+        fs::rename(&staged, &named).unwrap();
+        kept.push(named);
+    }
+    for _ in 0..2 {
+        fixture.drain().await;
+        for entry in &kept {
+            assert!(entry.join("sentinel").is_file(), "{entry:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_launch_into_an_existing_directory_leaves_it_for_every_later_start() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let legacy = fixture.unmarked_rootfs("job_1");
+    let created =
+        crate::spool_fs::create_automatic_rootfs(&fixture.containers(), "job_1".as_ref()).unwrap();
+    assert!(!created, "an existing directory is never claimed");
+    for _ in 0..2 {
+        let summary = fixture.run_and_drain().await;
+        assert!(summary.pending_rootfs.is_empty());
+        assert!(legacy.join("usr/lib/python3/site.py").is_file());
+    }
+}
+
+#[tokio::test]
+async fn a_directory_that_replaced_a_marked_rootfs_does_not_inherit_its_marker() {
+    let controller = ControllerFixture::new(true);
+    spool_response(&controller, true, &[]);
+    let fixture = SpoolFixture::new(&controller, &[]);
+    let rootfs = fixture.rootfs("job_1");
+    let saved = fixture.directory.path().join("saved-rootfs");
+    fs::rename(&rootfs, &saved).unwrap();
+    fs::create_dir(&rootfs).unwrap();
+    fs::write(rootfs.join("replacement"), "new").unwrap();
+    let summary = fixture.run_and_drain().await;
+    assert!(summary.pending_rootfs.is_empty());
+    assert!(rootfs.join("replacement").is_file());
+    assert!(saved.join("usr/lib/python3/site.py").is_file());
 }
