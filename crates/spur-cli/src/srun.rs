@@ -178,9 +178,9 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     }
     let work_dir = submitter::work_dir(args.process.chdir.as_deref(), std::env::current_dir);
 
-    // Two uses share --jobid. A user attaches to a running job, in a terminal of its own that does
-    // not take over srun's environment. With --external-launcher, PRRTE's plm:slurm places its
-    // daemons across the allocation, as a step that honors -N/--ntasks/--ntasks-per-node.
+    // Two uses share --jobid. A user attaches to a running job, in a terminal of its own. With
+    // --external-launcher, PRRTE's plm:slurm places its daemons across the allocation, as a step
+    // that honors -N/--ntasks/--ntasks-per-node.
     if let Some(job_id) = args.jobid.filter(|_| !args.external_launcher) {
         refuse_typed_jobid_attach(&args, &sources)?;
         // Only the hooks need the directory, and they do without.
@@ -1245,6 +1245,9 @@ async fn run_standalone_srun(
         };
         let controllers = &args.controller;
         job_runtime::complete(&mut client, controllers, job_id, &owner, exit_code, "srun").await;
+        if dispatch_result.is_err() {
+            run_srun_epilog(hooks, job_id, work_dir).await;
+        }
         let ended = Ended::exited(dispatch_result?.exit_code);
         finish(job_id, None, ended, hooks, work_dir).await;
     }
@@ -1966,7 +1969,7 @@ fn step_dispatch_kind(args: &SrunArgs) -> StepDispatchKind {
 }
 
 /// Warn on unsupported `--cpu-bind` modes and reject a spec that cannot cover
-/// `ntasks`. Buffered steps only — a `--pty` step forwards no env, so it warns.
+/// `ntasks`. Buffered steps only: a `--pty` step is one task and warns.
 fn validate_step_cpu_bind(environment: &HashMap<String, String>, ntasks: u32) -> Result<()> {
     warn_unsupported_cpu_bind(environment);
     if let Some(err) = spur_core::task_launch::map_cpu_bind_error(environment, ntasks)
@@ -2028,8 +2031,11 @@ async fn run_as_step(
     let open = &step_params.open_step;
     let give_up = client.clone();
     let step = dispatch_step(&mut client, job_id, &step_params);
-    let ended = or_give_up_step(give_up, &args.controller, job_id, &user, open, step).await?;
-    let StepDispatchResult { step_id, exit_code } = ended;
+    let ended = or_give_up_step(give_up, &args.controller, job_id, &user, open, step).await;
+    if ended.is_err() {
+        run_srun_epilog(hooks, job_id, work_dir).await;
+    }
+    let StepDispatchResult { step_id, exit_code } = ended?;
     let ended = Ended::exited(exit_code);
     finish(job_id, Some(step_id), ended, hooks, work_dir).await
 }

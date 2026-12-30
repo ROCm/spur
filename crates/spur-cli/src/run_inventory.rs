@@ -268,6 +268,14 @@ fn runs() -> Vec<Run> {
         run(SRUN, "a step with hooks", [running()])
             .env(IN_A_JOB)
             .hooks(),
+        run(
+            SRUN_NOW,
+            "a step with hooks that finds no room in time",
+            [running()],
+        )
+        .env(IN_A_JOB)
+        .busy()
+        .hooks(),
         run(ATTACH, "a command in another user's job", [of_bob()]),
         run(
             ATTACH,
