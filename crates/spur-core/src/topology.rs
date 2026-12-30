@@ -10,8 +10,8 @@ use crate::hostlist;
 mod set;
 mod slurm_file;
 pub use set::{
-    wants_locality, AggregatedBlock, BlockTopology, NamedTopology, Topology, TopologySet,
-    TopologySetError, DEFAULT_TOPOLOGY,
+    wants_locality, AggregatedBlock, BlockTopology, DiscoveredBlocks, NamedTopology, Topology,
+    TopologySet, TopologySetError, DEFAULT_TOPOLOGY,
 };
 pub use slurm_file::{TopologyFile, TopologyFileError, MAX_TOPOLOGY_FILE_BYTES};
 
@@ -572,6 +572,28 @@ impl TopologyConfig {
         Ok(())
     }
 
+    /// Whether `build_set` reads the fabric view: for discovered blocks, or
+    /// a legacy block plugin or switchless tree that falls back to fabric
+    /// membership. A tree with declared switches never looks at it.
+    pub fn reads_fabric(&self) -> bool {
+        match &self.loaded_file {
+            Some(file) => file.topologies.iter().any(|named| {
+                matches!(&named.topology, Topology::Block(block) if block.discovered.is_some())
+            }),
+            None => match self.plugin.as_str() {
+                "block" => true,
+                "tree" => self.switches.is_empty(),
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether `build_set` reads the node list: only legacy sized blocks name
+    /// the nodes they group.
+    pub fn reads_nodes(&self) -> bool {
+        self.loaded_file.is_none() && self.plugin == "block"
+    }
+
     pub fn topo_optional(&self) -> bool {
         self.topology_param
             .iter()
@@ -663,7 +685,18 @@ impl TopologyConfig {
         view: &crate::fabric::FabricView,
     ) -> TopologySet {
         if let Some(file) = &self.loaded_file {
-            match TopologySet::new(file.topologies.clone()) {
+            let topologies = file
+                .topologies
+                .iter()
+                .map(|named| match &named.topology {
+                    Topology::Block(block) if block.discovered.is_some() => NamedTopology {
+                        topology: Topology::Block(block.with_fabric(view)),
+                        ..named.clone()
+                    },
+                    _ => named.clone(),
+                })
+                .collect();
+            match TopologySet::new(topologies) {
                 Ok(set) => return set.with_topo_optional(self.topo_optional()),
                 Err(error) => tracing::error!(%error, "topology file cannot form a topology set"),
             }
@@ -1128,6 +1161,90 @@ mod discovery_tests {
             .locality()
             .expect("configured block topology keeps a locality");
         assert!(locality.node_switch.is_empty());
+    }
+
+    fn discovered_config(block: &str) -> (tempfile::TempDir, TopologyConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.yaml");
+        std::fs::write(
+            &path,
+            format!("- topology: fabric\n  block:\n    source: discovered\n{block}"),
+        )
+        .unwrap();
+        let mut config = TopologyConfig {
+            file: Some(path),
+            ..Default::default()
+        };
+        config.load_file().unwrap();
+        (dir, config)
+    }
+
+    fn blocks_of(set: &TopologySet) -> &BlockTopology {
+        match &set.cluster_default().topology {
+            Topology::Block(block) => block,
+            other => panic!("expected a block topology, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_discovered_and_legacy_topologies_read_live_state() {
+        let (_dir, discovered) = discovered_config("");
+        assert!(discovered.reads_fabric() && !discovered.reads_nodes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.conf");
+        std::fs::write(&path, "BlockName=b0 Nodes=n[0-1]\n").unwrap();
+        let mut declared = TopologyConfig {
+            file: Some(path),
+            ..Default::default()
+        };
+        declared.load_file().unwrap();
+        assert!(!declared.reads_fabric() && !declared.reads_nodes());
+
+        let legacy = |plugin: &str| TopologyConfig {
+            plugin: plugin.into(),
+            ..Default::default()
+        };
+        assert!(legacy("block").reads_fabric() && legacy("block").reads_nodes());
+        assert!(legacy("tree").reads_fabric() && !legacy("tree").reads_nodes());
+        let declared_tree = TopologyConfig {
+            switches: vec![SwitchConfig {
+                name: "leaf".into(),
+                nodes: Some("n[0-1]".into()),
+                switches: None,
+            }],
+            ..legacy("tree")
+        };
+        assert!(!declared_tree.reads_fabric() && !declared_tree.reads_nodes());
+        assert!(!legacy("none").reads_fabric() && !legacy("none").reads_nodes());
+    }
+
+    #[test]
+    fn discovered_block_entry_tracks_fabric_view() {
+        let (_dir, config) = discovered_config("");
+        let set = config.build_set(&[], &view());
+        assert!(set.cluster_default().enforced);
+        let blocks = blocks_of(&set);
+        assert_eq!(blocks.order.len(), 2);
+        assert_eq!(blocks.block_sizes, [2, 4]);
+        assert_eq!(blocks.tree.node_switch["n0"], blocks.tree.node_switch["n2"]);
+        assert_ne!(blocks.tree.node_switch["n0"], blocks.tree.node_switch["n1"]);
+
+        let mut empty = view();
+        empty.blocks.clear();
+        let set = config.build_set(&[], &empty);
+        assert!(blocks_of(&set).tree.switches.is_empty());
+        assert!(blocks_of(&set).order.is_empty());
+    }
+
+    #[test]
+    fn discovered_blocks_below_the_base_size_are_unused() {
+        let (_dir, config) = discovered_config("    block_sizes: [3]\n");
+        let set = config.build_set(&[], &view());
+        let blocks = blocks_of(&set);
+        assert_eq!(blocks.block_sizes, [3]);
+        assert!(blocks.order.is_empty());
+        assert!(blocks.tree.node_switch.is_empty());
     }
 
     #[test]

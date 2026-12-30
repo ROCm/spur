@@ -184,6 +184,16 @@ pub(crate) fn heartbeat_is_fresh(
 }
 
 impl FabricView {
+    /// No observed membership, for topology configurations that do not read it.
+    pub fn empty(namespace: &str) -> Self {
+        Self {
+            namespace: namespace.to_string(),
+            blocks: Vec::new(),
+            unresolved: Vec::new(),
+            notices: Vec::new(),
+        }
+    }
+
     pub fn from_nodes(
         namespace: &str,
         nodes: &[Node],
