@@ -1,0 +1,374 @@
+// Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! How sbatch --wait, salloc and srun wait for a job, and what its end means to them.
+
+use std::fmt;
+use std::future::Future;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
+use spur_proto::proto::{GetJobRequest, JobInfo, JobState};
+use tonic::{Code, Status};
+
+pub(crate) type Controller = SlurmControllerClient<spur_client::auth::AuthChannel>;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bounds one request, so that a controller which hangs does not stop a wait.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Real sockets defeat `start_paused`, so the tests poll faster instead.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_POLL_INTERVAL: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(POLL_INTERVAL) };
+}
+
+fn poll_interval() -> Duration {
+    #[cfg(test)]
+    return TEST_POLL_INTERVAL.get();
+    #[cfg(not(test))]
+    POLL_INTERVAL
+}
+
+/// How a job or a step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub(crate) state: JobState,
+    pub(crate) exit_code: i32,
+}
+
+impl Ended {
+    /// The end of a command that ran and exited with `exit_code`.
+    pub(crate) fn exited(exit_code: i32) -> Self {
+        let state = match exit_code {
+            0 => JobState::JobCompleted,
+            _ => JobState::JobFailed,
+        };
+        Self { state, exit_code }
+    }
+
+    /// `None` while the job may still run.
+    fn of(state: JobState, job: &JobInfo) -> Option<Self> {
+        let ended = spur_core::job::JobState::from_proto(state).is_terminal();
+        ended.then_some(Self {
+            state,
+            exit_code: job.exit_code,
+        })
+    }
+
+    /// The exit status of the command that waited for it.
+    pub(crate) fn exit_status(self) -> i32 {
+        match self.state {
+            JobState::JobCompleted => self.exit_code,
+            JobState::JobFailed => self.exit_code.max(1),
+            _ => 1,
+        }
+    }
+}
+
+/// Follows the name of the job: "job 42 timed out".
+impl fmt::Display for Ended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.state {
+            JobState::JobCompleted => write!(f, "completed"),
+            JobState::JobFailed => write!(f, "failed with exit code {}", self.exit_code),
+            JobState::JobCancelled => write!(f, "cancelled"),
+            JobState::JobTimeout => write!(f, "timed out"),
+            JobState::JobNodeFail => write!(f, "failed (node failure)"),
+            JobState::JobDeadline => write!(f, "hit its --deadline"),
+            JobState::JobOutOfMemory => write!(f, "ran out of memory"),
+            state => write!(f, "ended with state {state:?}"),
+        }
+    }
+}
+
+/// Waits until the job has its nodes, and says why it does not have them yet.
+pub(crate) async fn wait_for_start(
+    client: &mut Controller,
+    controllers: &str,
+    job_id: u32,
+    tool: &str,
+) -> Result<JobInfo> {
+    let mut watch = Watch::new(client, controllers, job_id, tool);
+    let mut reason = String::new();
+    loop {
+        let (state, job) = watch.next().await?;
+        if let Some(ended) = Ended::of(state, &job) {
+            bail!("job {job_id} {ended} before it started");
+        }
+        // It is Running, but without nodes, while the controller still dispatches it.
+        if state == JobState::JobRunning && !job.nodelist.is_empty() {
+            return Ok(job);
+        }
+        let news = !matches!(job.state_reason.as_str(), "" | "None") && job.state_reason != reason;
+        if state == JobState::JobPending && news {
+            reason = job.state_reason;
+            eprintln!("{tool}: job {job_id} pending ({reason})");
+        }
+    }
+}
+
+pub(crate) async fn wait_for_end(
+    client: &mut Controller,
+    controllers: &str,
+    job_id: u32,
+    tool: &str,
+) -> Result<Ended> {
+    let mut watch = Watch::new(client, controllers, job_id, tool);
+    loop {
+        let (state, job) = watch.next().await?;
+        if let Some(ended) = Ended::of(state, &job) {
+            return Ok(ended);
+        }
+    }
+}
+
+/// Looks at a job once a second.
+struct Watch<'a> {
+    client: &'a mut Controller,
+    controllers: &'a str,
+    job_id: u32,
+    tool: &'a str,
+    ticks: tokio::time::Interval,
+    /// What the last look brought.
+    bad_news: bool,
+    /// Said once for each time the controller goes away.
+    said_lost: bool,
+    said_unknown_state: bool,
+}
+
+impl<'a> Watch<'a> {
+    fn new(client: &'a mut Controller, controllers: &'a str, job_id: u32, tool: &'a str) -> Self {
+        Self {
+            client,
+            controllers,
+            job_id,
+            tool,
+            ticks: tokio::time::interval(poll_interval()),
+            bad_news: false,
+            said_lost: false,
+            said_unknown_state: false,
+        }
+    }
+
+    /// Bad news has to show twice. A requeue takes the job through FAILED on its way back to
+    /// PENDING, and a controller that was just elected may not know the job yet.
+    async fn next(&mut self) -> Result<(JobState, JobInfo)> {
+        loop {
+            self.ticks.tick().await;
+            let Some(news) = self.look().await.transpose() else {
+                continue;
+            };
+            let bad = match &news {
+                Ok((JobState::JobCompleted, _)) => false,
+                Ok((state, job)) => Ended::of(*state, job).is_some(),
+                Err(_) => true,
+            };
+            let confirmed = std::mem::replace(&mut self.bad_news, bad);
+            if confirmed || !bad {
+                return news;
+            }
+        }
+    }
+
+    /// `None` while no controller answers, or if this version cannot read the answer.
+    async fn look(&mut self) -> Result<Option<(JobState, JobInfo)>> {
+        let job_id = self.job_id;
+        let look =
+            |mut client: Controller| async move { client.get_job(GetJobRequest { job_id }).await };
+        let status = match ask(self.client, self.controllers, look).await {
+            Ok(job) => {
+                self.said_lost = false;
+                return Ok(self.read(job.into_inner()));
+            }
+            Err(status) => status,
+        };
+        if is_final(&status) {
+            bail!("cannot follow job {job_id}: {}", status.message());
+        }
+        self.warn_of_lost_controller(&status);
+        Ok(None)
+    }
+
+    fn read(&mut self, job: JobInfo) -> Option<(JobState, JobInfo)> {
+        match JobState::try_from(job.state) {
+            Ok(state) => Some((state, job)),
+            Err(_) => {
+                self.warn_of_unknown_state(job.state);
+                None
+            }
+        }
+    }
+
+    fn warn_of_lost_controller(&mut self, status: &Status) {
+        if !std::mem::replace(&mut self.said_lost, true) {
+            let (tool, job_id, why) = (self.tool, self.job_id, status.message());
+            eprintln!(
+                "{tool}: warning: lost the controller ({why}); still waiting for job {job_id}"
+            );
+        }
+    }
+
+    fn warn_of_unknown_state(&mut self, state: i32) {
+        if !std::mem::replace(&mut self.said_unknown_state, true) {
+            let (tool, job_id) = (self.tool, self.job_id);
+            eprintln!(
+                "{tool}: warning: job {job_id} has unrecognized state {state} \
+                 (controller may be newer than client)"
+            );
+        }
+    }
+}
+
+/// Makes a request of the controller. If that fails, makes it of each configured controller over a
+/// new connection, and stays with the first that answers.
+///
+/// A client that waits for hours needs this: a restarted controller refuses the credentials of an
+/// old connection, and a follower that lost the leader still accepts a new one.
+pub(crate) async fn ask<T, F>(
+    client: &mut Controller,
+    controllers: &str,
+    request: impl Fn(Controller) -> F,
+) -> Result<T, Status>
+where
+    F: Future<Output = Result<T, Status>>,
+{
+    let bounded = |client: &Controller| {
+        let answer = tokio::time::timeout(REQUEST_TIMEOUT, request(client.clone()));
+        async {
+            answer
+                .await
+                .unwrap_or_else(|_| Err(Status::deadline_exceeded("timed out")))
+        }
+    };
+    let mut failure = match bounded(client).await {
+        Ok(answer) => return Ok(answer),
+        // Never final: it may be about the connection.
+        Err(status) => Status::unavailable(status.message()),
+    };
+    for controller in endpoints(controllers) {
+        let dial = spur_client::auth::connect(&controller);
+        let Ok(Ok(channel)) = tokio::time::timeout(REQUEST_TIMEOUT, dial).await else {
+            continue;
+        };
+        let fresh = spur_proto::controller_client(channel);
+        match bounded(&fresh).await {
+            Ok(answer) => {
+                *client = fresh;
+                return Ok(answer);
+            }
+            Err(status) if !is_final(&failure) => failure = status,
+            Err(_) => {}
+        }
+    }
+    Err(failure)
+}
+
+/// Whether the status is an answer rather than a failure to get one.
+fn is_final(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::NotFound
+            | Code::PermissionDenied
+            | Code::Unauthenticated
+            | Code::InvalidArgument
+            | Code::Unimplemented
+    )
+}
+
+/// The configured controllers in order. An empty list still yields the raw string, so that the
+/// dial fails visibly.
+fn endpoints(controllers: &str) -> Vec<String> {
+    let parsed = spur_client::parse_endpoints(controllers);
+    if parsed.is_empty() {
+        return vec![controllers.to_string()];
+    }
+    parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock_controller;
+
+    #[test]
+    fn an_end_decides_the_message_and_the_exit_status() {
+        use JobState::*;
+        let ends = [
+            (JobCompleted, 0, "completed", 0),
+            (JobCompleted, 42, "completed", 42),
+            (JobFailed, 5, "failed with exit code 5", 5),
+            (JobFailed, 0, "failed with exit code 0", 1),
+            (JobFailed, -1, "failed with exit code -1", 1),
+            (JobCancelled, 0, "cancelled", 1),
+            (JobTimeout, 0, "timed out", 1),
+            (JobNodeFail, 0, "failed (node failure)", 1),
+            (JobDeadline, 0, "hit its --deadline", 1),
+            (JobOutOfMemory, 9, "ran out of memory", 1),
+        ];
+        for (state, exit_code, text, status) in ends {
+            let job = JobInfo {
+                exit_code,
+                ..Default::default()
+            };
+            let ended = Ended::of(state, &job).expect("an end");
+            assert_eq!(
+                (ended.to_string().as_str(), ended.exit_status()),
+                (text, status)
+            );
+        }
+        for state in [
+            JobPending,
+            JobRunning,
+            JobCompleting,
+            JobSuspended,
+            JobPreempted,
+            JobRequeued,
+        ] {
+            assert_eq!(Ended::of(state, &JobInfo::default()), None, "{state:?}");
+        }
+    }
+
+    async fn get_job(client: &mut Controller, controllers: &str) -> Result<JobInfo, Code> {
+        let look =
+            |mut client: Controller| async move { client.get_job(GetJobRequest::default()).await };
+        let answer = ask(client, controllers, look).await;
+        answer
+            .map(|job| job.into_inner())
+            .map_err(|status| status.code())
+    }
+
+    /// As after a restart that is not over yet: the old connection only knows that its credential
+    /// is refused.
+    #[tokio::test]
+    async fn an_old_connection_never_has_the_last_word() {
+        let (addr, capture) = mock_controller::spawn().await;
+        capture.set_get_job_error(Code::Unauthenticated);
+        let mut client = mock_controller::client(addr).await;
+        let gone = mock_controller::unreachable_addr().await.to_string();
+        assert_eq!(get_job(&mut client, &gone).await, Err(Code::Unavailable));
+        let restarted = addr.to_string();
+        assert_eq!(
+            get_job(&mut client, &restarted).await,
+            Err(Code::Unauthenticated)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_outranks_a_controller_that_cannot_give_one() {
+        let (knows, capture) = mock_controller::spawn().await;
+        capture.set_get_job_error(Code::NotFound);
+        let (cut_off, capture) = mock_controller::spawn().await;
+        capture.set_get_job_error(Code::Unavailable);
+        let mut client = mock_controller::client(cut_off).await;
+        for controllers in [format!("{knows},{cut_off}"), format!("{cut_off},{knows}")] {
+            assert_eq!(
+                get_job(&mut client, &controllers).await,
+                Err(Code::NotFound)
+            );
+        }
+    }
+}

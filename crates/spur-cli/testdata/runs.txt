@@ -6,15 +6,19 @@ sbatch --wait --wrap=true | a job that fails without a status
     exit 1
 sbatch --wait --wrap=true | a cancelled job
     exit 1
+sbatch --wait --wrap=true | a job that times out
+    exit 1
 sbatch --wait --wrap=true | a job out of memory
     exit 1
+sbatch --wait --wrap=true | a job that is suspended, then preempted
+    exit 7
 sbatch --wait --wrap=true | a job that is requeued
     exit 0
 sbatch --wait --wrap=true | a controller that goes away for a moment
-    sbatch: warning: mock get_job failure
+    sbatch: warning: lost the controller (mock get_job failure); still waiting for job 42
     exit 0
-sbatch --wait --wrap=true | a job the controller no longer knows
-    sbatch: error: mock get_job failure
+sbatch --wait --wrap=true | a job the controller does not know
+    Error: cannot follow job 42: mock get_job failure
     exit 1
 salloc | a shell that exits with 3
     salloc: Pending job allocation 42...
@@ -25,22 +29,56 @@ salloc | a shell that exits with 3
     salloc: Relinquishing job allocation 42
     > CancelJob signal=0 user=alice
     exit 3
-salloc | a job that is cancelled while it waits
+salloc | a job that waits for its nodes
     salloc: Pending job allocation 42...
-    salloc: job 42 pending (Resources)
-    salloc: job 42 ended before allocation was granted
-    exit 1
-salloc | a controller that goes away while the job waits
-    salloc: Pending job allocation 42...
-    salloc: warning: mock get_job failure
-    salloc: warning: mock get_job failure
     salloc: Nodes n[1-2] are ready for job 42
     salloc: Granted job allocation 42
     salloc: Relinquishing job allocation 42
     > CancelJob signal=0 user=alice
     exit 0
+salloc | a job that is requeued before it starts
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a job that is cancelled while it waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    Error: job 42 cancelled before it started
+    exit 1
+salloc | a job that misses its --deadline
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    Error: job 42 hit its --deadline before it started
+    exit 1
+salloc | a new leader that is still catching up
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a controller that restarts while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: warning: lost the controller (mock get_job failure); still waiting for job 42
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a job the controller does not know
+    salloc: Pending job allocation 42...
+    Error: cannot follow job 42: mock get_job failure
+    exit 1
 srun hostname | a command that succeeds
     srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: job 42 pending (Priority)
     srun: job 42 running on n[1-2]
     > CompleteJob exit_code=0 user=alice
     exit 0
@@ -50,13 +88,27 @@ srun hostname | a command that exits with 7
     srun: job 42 failed with exit code 7
     > CompleteJob exit_code=7 user=alice
     exit 7
+srun hostname | a job that is requeued before it starts
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
 srun hostname | a job that is cancelled while it waits
     srun: Pending job allocation 42...
-    Error: job 42 reached terminal state before allocation was ready
+    srun: job 42 pending (Resources)
+    Error: job 42 cancelled before it started
     exit 1
-srun hostname | a controller that goes away while the job waits
+srun hostname | a controller that restarts while the job waits
     srun: Pending job allocation 42...
-    Error: failed to get job status
+    srun: job 42 pending (Resources)
+    srun: warning: lost the controller (mock get_job failure); still waiting for job 42
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+srun hostname | a job the controller does not know
+    srun: Pending job allocation 42...
+    Error: cannot follow job 42: mock get_job failure
     exit 1
 SPUR_JOB_ID=42 srun hostname | a step that succeeds
     exit 0

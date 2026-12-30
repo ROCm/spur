@@ -5,6 +5,7 @@ use crate::clap_exit::usage_error;
 use crate::export_env::without_credentials;
 use crate::input_env::{self, SALLOC};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
+use crate::job_runtime;
 use crate::opt_source::{self, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
@@ -13,8 +14,10 @@ use clap::Parser;
 use spur_core::job_request::Work;
 use spur_core::spur_env::SpurEnv;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
-use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
+use spur_proto::proto::{CancelJobRequest, JobInfo, JobSpec, SubmitJobRequest};
 use std::io::IsTerminal;
+
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Allocate resources for an interactive job.
 #[derive(Parser, Debug)]
@@ -120,60 +123,22 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         "salloc",
     );
 
-    // Wait for the job to start running (with timeout and progress)
-    let job_info;
-    let start = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(300);
-    let mut last_reason = String::new();
-    loop {
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-        if start.elapsed() > timeout {
-            eprintln!(
-                "salloc: timed out waiting for job {} to start (last reason: {})",
-                job_id, last_reason
-            );
-            let cancel_user =
-                crate::interactive::resolve_job_owner_for_cancel(&mut client, job_id, &submit_user)
-                    .await;
-            let _ = client
-                .cancel_job(CancelJobRequest {
-                    job_id,
-                    signal: 0,
-                    user: cancel_user,
-                })
+    let start = job_runtime::wait_for_start(&mut client, &controller, job_id, "salloc");
+    let Ok(job_info) = tokio::time::timeout(START_TIMEOUT, start).await else {
+        eprintln!("salloc: timed out waiting for job {job_id} to start");
+        let cancel_user =
+            crate::interactive::resolve_job_owner_for_cancel(&mut client, job_id, &submit_user)
                 .await;
-            std::process::exit(1);
-        }
-
-        match client.get_job(GetJobRequest { job_id }).await {
-            Ok(resp) => {
-                let job = resp.into_inner();
-                match job.state {
-                    1 => {
-                        // RUNNING
-                        job_info = job;
-                        break;
-                    }
-                    3..=7 => {
-                        // Terminal
-                        eprintln!("salloc: job {} ended before allocation was granted", job_id);
-                        std::process::exit(1);
-                    }
-                    _ => {
-                        let reason = job.state_reason.clone();
-                        if reason != last_reason && !reason.is_empty() && reason != "None" {
-                            eprintln!("salloc: job {} pending ({})", job_id, reason);
-                            last_reason = reason;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("salloc: warning: {}", e.message());
-            }
-        }
-    }
+        let _ = client
+            .cancel_job(CancelJobRequest {
+                job_id,
+                signal: 0,
+                user: cancel_user,
+            })
+            .await;
+        std::process::exit(1);
+    };
+    let job_info = job_info?;
 
     let nodelist = &job_info.nodelist;
     eprintln!("salloc: Nodes {} are ready for job {}", nodelist, job_id);

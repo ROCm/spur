@@ -472,6 +472,7 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      - ``-W``
      - Block until the job terminates; exit code reflects the job outcome.
        Works with ``--parsable`` (ID printed at submission, then blocks).
+       A restart of the controller or a requeue of the job does not end the wait.
        Also accepted as an ``#SBATCH --wait`` directive in scripts.
    * - ``--k8s[=k0s]``, ``--k8s-name``, ``--k8s-control-plane``
      -

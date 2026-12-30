@@ -8,6 +8,7 @@ use crate::job_opts::{
     license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
     MEM_CONFLICT,
 };
+use crate::job_runtime::{self, Ended};
 use crate::opt_source::{self, surviving, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
@@ -677,61 +678,6 @@ fn install_ctrl_c_cancel(
     crate::interactive::install_ctrl_c_cancel(client, job_id, submit_user, "srun")
 }
 
-struct RunningAllocation {
-    nodelist: String,
-    user: String,
-}
-
-async fn wait_for_job_running(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-) -> Result<RunningAllocation> {
-    let mut poll_interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
-    let mut warned_unknown_state = false;
-
-    loop {
-        poll_interval.tick().await;
-        let job = client
-            .get_job(GetJobRequest { job_id })
-            .await
-            .context("failed to get job status")?
-            .into_inner();
-
-        match JobState::try_from(job.state) {
-            Ok(JobState::JobRunning) if !job.nodelist.is_empty() => {
-                return Ok(RunningAllocation {
-                    nodelist: job.nodelist,
-                    user: job.user,
-                });
-            }
-            Ok(JobState::JobRunning) => {}
-            Ok(
-                JobState::JobCompleted
-                | JobState::JobFailed
-                | JobState::JobCancelled
-                | JobState::JobTimeout
-                | JobState::JobNodeFail
-                | JobState::JobDeadline,
-            ) => {
-                anyhow::bail!(
-                    "job {} reached terminal state before allocation was ready",
-                    job_id
-                );
-            }
-            Ok(_) => {}
-            Err(_) if !warned_unknown_state => {
-                warned_unknown_state = true;
-                eprintln!(
-                    "srun: warning: job {} has unrecognized state {} \
-                     (controller may be newer than client)",
-                    job_id, job.state
-                );
-            }
-            Err(_) => {}
-        }
-    }
-}
-
 async fn emit_step_output(
     io: &ResolvedIoPaths,
     job_id: u32,
@@ -1329,10 +1275,9 @@ async fn run_standalone_srun(
 
     let ctrl_c_handle = install_ctrl_c_cancel(client.clone(), job_id, submit_user.clone());
 
-    let running = wait_for_job_running(&mut client, job_id).await?;
-    if !running.nodelist.is_empty() {
-        eprintln!("srun: job {} running on {}", job_id, running.nodelist);
-    }
+    let running =
+        job_runtime::wait_for_start(&mut client, &args.controller, job_id, "srun").await?;
+    eprintln!("srun: job {} running on {}", job_id, running.nodelist);
 
     let known_owner = (!running.user.is_empty()).then_some(running.user.as_str());
     let owner = crate::interactive::job_caller_user(&mut client, job_id, known_owner).await?;
@@ -1394,20 +1339,11 @@ async fn run_standalone_srun(
             Err(_) => 1,
         };
         release_srun_allocation(&mut client, job_id, &owner, exit_code).await;
-        let result = dispatch_result?;
-        let state = if result.exit_code == 0 {
-            JobState::JobCompleted
-        } else {
-            JobState::JobFailed
-        };
-        handle_terminal_state(
-            state,
+        finish(
             job_id,
-            result.exit_code,
-            work_dir,
-            &io.stdout,
+            Ended::exited(dispatch_result?.exit_code),
             hooks,
-            true,
+            work_dir,
         )
         .await;
     }
@@ -1417,17 +1353,12 @@ async fn run_standalone_srun(
     } else {
         false
     };
-    poll_for_completion(
-        &mut client,
-        job_id,
-        work_dir,
-        &io.stdout,
-        hooks,
-        output_streamed,
-    )
-    .await;
-
-    Ok(())
+    let ended = job_runtime::wait_for_end(&mut client, &args.controller, job_id, "srun").await?;
+    let has_output = matches!(ended.state, JobState::JobCompleted | JobState::JobFailed);
+    if has_output && !output_streamed && io.stdout.is_empty() {
+        print_job_output(work_dir, &io.stdout, job_id).await;
+    }
+    finish(job_id, ended, hooks, work_dir).await
 }
 
 /// Client-side output path resolution, mirroring the agent's logic.
@@ -1684,60 +1615,6 @@ async fn single_step_node(
     }
 }
 
-async fn poll_for_completion(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    work_dir: &str,
-    stdout_path: &str,
-    hooks: &HooksConfig,
-    output_streamed: bool,
-) {
-    let mut poll_interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
-    let mut warned_unknown_state = false;
-    loop {
-        poll_interval.tick().await;
-        match client.get_job(GetJobRequest { job_id }).await {
-            Ok(resp) => {
-                let job = resp.into_inner();
-                match JobState::try_from(job.state) {
-                    Ok(
-                        state @ (JobState::JobCompleted
-                        | JobState::JobFailed
-                        | JobState::JobCancelled
-                        | JobState::JobTimeout
-                        | JobState::JobNodeFail
-                        | JobState::JobDeadline),
-                    ) => {
-                        handle_terminal_state(
-                            state,
-                            job_id,
-                            job.exit_code,
-                            work_dir,
-                            stdout_path,
-                            hooks,
-                            output_streamed,
-                        )
-                        .await;
-                    }
-                    Ok(_) => {}
-                    Err(_) if !warned_unknown_state => {
-                        warned_unknown_state = true;
-                        eprintln!(
-                            "srun: warning: job {} has unrecognized state {} \
-                             (controller may be newer than client)",
-                            job_id, job.state
-                        );
-                    }
-                    Err(_) => {}
-                }
-            }
-            Err(e) => {
-                eprintln!("srun: warning: failed to get job status: {}", e.message());
-            }
-        }
-    }
-}
-
 async fn run_srun_epilog(hooks: &HooksConfig, work_dir: &str) {
     let Some(ref srun_epilog) = hooks.srun_epilog else {
         return;
@@ -1748,54 +1625,13 @@ async fn run_srun_epilog(hooks: &HooksConfig, work_dir: &str) {
     }
 }
 
-async fn handle_terminal_state(
-    state: JobState,
-    job_id: u32,
-    exit_code: i32,
-    work_dir: &str,
-    stdout_path: &str,
-    hooks: &HooksConfig,
-    output_streamed: bool,
-) -> ! {
+/// Ends srun the way its job or step ended.
+async fn finish(job_id: u32, ended: Ended, hooks: &HooksConfig, work_dir: &str) -> ! {
     run_srun_epilog(hooks, work_dir).await;
-
-    let should_print = !output_streamed && stdout_path.is_empty();
-
-    match state {
-        JobState::JobCompleted => {
-            if should_print {
-                print_job_output(work_dir, stdout_path, job_id).await;
-            }
-            std::process::exit(exit_code);
-        }
-        JobState::JobFailed => {
-            if should_print {
-                print_job_output(work_dir, stdout_path, job_id).await;
-            }
-            eprintln!("srun: job {} failed with exit code {}", job_id, exit_code);
-            std::process::exit(exit_code.max(1));
-        }
-        JobState::JobCancelled => {
-            eprintln!("srun: job {} cancelled", job_id);
-            std::process::exit(1);
-        }
-        JobState::JobTimeout => {
-            eprintln!("srun: job {} timed out", job_id);
-            std::process::exit(1);
-        }
-        JobState::JobNodeFail => {
-            eprintln!("srun: job {} failed (node failure)", job_id);
-            std::process::exit(1);
-        }
-        JobState::JobDeadline => {
-            eprintln!("srun: job {} hit its --deadline", job_id);
-            std::process::exit(1);
-        }
-        _ => {
-            eprintln!("srun: job {} ended with state {:?}", job_id, state);
-            std::process::exit(1);
-        }
+    if ended.state != JobState::JobCompleted {
+        eprintln!("srun: job {job_id} {ended}");
     }
+    std::process::exit(ended.exit_status());
 }
 
 async fn print_job_output(work_dir: &str, stdout_path: &str, job_id: u32) {
@@ -2257,8 +2093,7 @@ async fn run_as_step(
             PtySession::Extra,
         )
         .await;
-        // Runs before `?` so a failed session still pairs the prolog. Not
-        // handle_terminal_state: only the step exited, so "job N failed" is wrong.
+        // Runs before `?` so a failed session still pairs the prolog.
         run_srun_epilog(hooks, work_dir).await;
         std::process::exit(result?);
     }
@@ -2294,21 +2129,13 @@ async fn run_as_step(
     let dispatch_result =
         dispatch_step_cancellable(&mut client, job_id, &step_params, false).await?;
 
-    let state = if dispatch_result.exit_code == 0 {
-        JobState::JobCompleted
-    } else {
-        JobState::JobFailed
-    };
-    handle_terminal_state(
-        state,
+    finish(
         job_id,
-        dispatch_result.exit_code,
-        work_dir,
-        &io.stdout,
+        Ended::exited(dispatch_result.exit_code),
         hooks,
-        true,
+        work_dir,
     )
-    .await;
+    .await
 }
 
 fn load_hooks_config() -> HooksConfig {

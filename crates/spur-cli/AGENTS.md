@@ -32,6 +32,11 @@ Kind-dependent decisions follow the launch-kind rule in
 - `testdata/runs.txt` pins how whole runs of sbatch --wait, salloc and srun wait and end: what
   they print, what they ask of the controller, and their exit status (`run_inventory.rs`).
   Each is a process of its own, since these commands end in `process::exit`.
+- A command that waits for a job or holds an allocation makes its requests through
+  `job_runtime::ask`. A connection does not outlive its controller: after a restart, native
+  auth refuses the credentials that were minted for the old one, so a plain client would never
+  recover. Waits go through `job_runtime`, which also believes a FAILED job, or a job the
+  controller does not know, only when it sees it twice.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `ResourceOpts::settle_conflicts` applies Slurm's option-source rule

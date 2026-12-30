@@ -61,12 +61,25 @@ fn runs() -> Vec<Run> {
     let running = || job(JobRunning, 0);
     let ended = |state| job(state, 0);
     let lost = || Err(Code::Unavailable);
-    let requeued = [JobFailed, JobPending, JobCompleted].map(requeueable);
+    let dispatched = || without_nodes(JobRunning);
 
     let completes = [queued(), running(), ended(JobCompleted)];
+    let requeued = || [ended(JobFailed), queued(), running()];
     let outage = [running(), lost(), lost(), ended(JobCompleted)];
-    let reasons = [queued(), queued(), waiting("Priority"), running()];
+    let interrupted = [
+        running(),
+        ended(JobSuspended),
+        ended(JobPreempted),
+        queued(),
+        job(JobCompleted, 7),
+    ];
+    // A look that fails asks again over a new connection, so it takes two answers.
+    let refused = || Err(Code::Unauthenticated);
+    let restart = || [queued(), lost(), lost(), refused(), running()];
+    let failover = [queued(), lost(), Err(Code::NotFound), running()];
+    let reasons = || [queued(), queued(), waiting("Priority"), running()];
     let cancelled = || [queued(), ended(JobCancelled)];
+    let unknown = || [Err(Code::NotFound)];
     vec![
         run(SBATCH, "a job that completes", completes),
         run(SBATCH, "a job that fails with 5", [job(JobFailed, 5)]),
@@ -76,15 +89,35 @@ fn runs() -> Vec<Run> {
             [ended(JobFailed)],
         ),
         run(SBATCH, "a cancelled job", [ended(JobCancelled)]),
-        run(SBATCH, "a job out of memory", [ended(JobOutOfMemory)]),
-        run(SBATCH, "a job that is requeued", requeued),
-        run(SBATCH, "a controller that goes away for a moment", outage),
         run(
             SBATCH,
-            "a job the controller no longer knows",
-            [Err(Code::NotFound)],
+            "a job that times out",
+            [running(), ended(JobTimeout)],
         ),
-        run(SALLOC, "a shell that exits with 3", reasons).inner(3),
+        run(SBATCH, "a job out of memory", [ended(JobOutOfMemory)]),
+        run(
+            SBATCH,
+            "a job that is suspended, then preempted",
+            interrupted,
+        ),
+        run(
+            SBATCH,
+            "a job that is requeued",
+            [ended(JobFailed), queued(), ended(JobCompleted)],
+        ),
+        run(SBATCH, "a controller that goes away for a moment", outage),
+        run(SBATCH, "a job the controller does not know", unknown()),
+        run(SALLOC, "a shell that exits with 3", reasons()).inner(3),
+        run(
+            SALLOC,
+            "a job that waits for its nodes",
+            [dispatched(), dispatched(), running()],
+        ),
+        run(
+            SALLOC,
+            "a job that is requeued before it starts",
+            requeued(),
+        ),
         run(
             SALLOC,
             "a job that is cancelled while it waits",
@@ -92,17 +125,26 @@ fn runs() -> Vec<Run> {
         ),
         run(
             SALLOC,
-            "a controller that goes away while the job waits",
-            [lost(), lost(), running()],
+            "a job that misses its --deadline",
+            [queued(), ended(JobDeadline)],
         ),
-        run(SRUN, "a command that succeeds", [queued(), running()]),
+        run(SALLOC, "a new leader that is still catching up", failover),
+        run(
+            SALLOC,
+            "a controller that restarts while the job waits",
+            restart(),
+        ),
+        run(SALLOC, "a job the controller does not know", unknown()),
+        run(SRUN, "a command that succeeds", reasons()),
         run(SRUN, "a command that exits with 7", [running()]).inner(7),
+        run(SRUN, "a job that is requeued before it starts", requeued()),
         run(SRUN, "a job that is cancelled while it waits", cancelled()),
         run(
             SRUN,
-            "a controller that goes away while the job waits",
-            [queued(), lost()],
+            "a controller that restarts while the job waits",
+            restart(),
         ),
+        run(SRUN, "a job the controller does not know", unknown()),
         run(SRUN, "a step that succeeds", [running()]).env(IN_A_JOB),
         run(SRUN, "a step that exits with 7", [running()])
             .env(IN_A_JOB)
@@ -122,17 +164,16 @@ fn job(state: JobState, exit_code: i32) -> Answer {
     })
 }
 
-fn waiting(reason: &str) -> Answer {
-    job(JobState::JobPending, 0).map(|job| JobInfo {
+fn without_nodes(state: JobState) -> Answer {
+    job(state, 0).map(|job| JobInfo {
         nodelist: String::new(),
-        state_reason: reason.into(),
         ..job
     })
 }
 
-fn requeueable(state: JobState) -> Answer {
-    job(state, 0).map(|job| JobInfo {
-        requeue: true,
+fn waiting(reason: &str) -> Answer {
+    without_nodes(JobState::JobPending).map(|job| JobInfo {
+        state_reason: reason.into(),
         ..job
     })
 }
@@ -215,6 +256,7 @@ async fn child() {
         return;
     };
     let argv: Vec<String> = serde_json::from_str(&argv).expect("JSON");
+    crate::job_runtime::TEST_POLL_INTERVAL.set(std::time::Duration::from_millis(10));
     let ended = match argv[0].as_str() {
         "sbatch" => crate::sbatch::main_with_args(argv).await,
         "salloc" => crate::salloc::main_with_args(argv).await,
