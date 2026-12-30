@@ -342,10 +342,10 @@ fn find_image(image: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     files.find(|file| file.exists())
 }
 
-/// Whether two image references name the same image: the same reference, a name and a path to the
-/// file it is stored as, or references that resolve to the same squashfs file for this user.
-pub fn same_image(a: &str, b: &str, uid: u32) -> bool {
-    if a == b || is_stored_as(a, b) || is_stored_as(b, a) {
+/// Whether `step_image` means the image that the job runs. A name does if the job's file is stored
+/// under it, whichever copy this node has. A path means that very file, so the files are compared.
+pub fn same_image(job_image: &str, step_image: &str, uid: u32) -> bool {
+    if job_image == step_image || is_stored_as(step_image, job_image) {
         return true;
     }
     let canonical = |image: &str| {
@@ -353,7 +353,7 @@ pub fn same_image(a: &str, b: &str, uid: u32) -> bool {
             .ok()
             .and_then(|path| path.canonicalize().ok())
     };
-    matches!((canonical(a), canonical(b)), (Some(x), Some(y)) if x == y)
+    matches!((canonical(job_image), canonical(step_image)), (Some(job), Some(step)) if job == step)
 }
 
 /// Whether an import stores the image `name` in a file called like `path`, whatever the directory.
@@ -1683,7 +1683,6 @@ mod tests {
         let path = format!("/nonexistent/shared/{file}");
         for name in ["busybox", "docker://busybox:latest"] {
             assert!(same_image(&path, name, 1000), "{name}");
-            assert!(same_image(name, &path, 1000), "{name}");
         }
         assert!(!same_image(&path, "busybox:1.36", 1000));
         assert!(!same_image(
@@ -1691,6 +1690,33 @@ mod tests {
             "/nonexistent/v2/app.sqsh",
             1000
         ));
+    }
+
+    /// The node keeps a file of its own for the name, and there is another one elsewhere.
+    #[test]
+    fn a_step_that_gives_a_path_wants_that_very_file() {
+        let file = format!("{}.sqsh", spur_net::oci::image_file_stem("busybox"));
+        let [store, elsewhere] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [stored, other] = [&store, &elsewhere].map(|dir| {
+            let path = dir.path().join(&file);
+            std::fs::write(&path, b"fake squashfs").unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+
+        let _guard = env_lock();
+        let prev = std::env::var_os("SPUR_IMAGE_DIR");
+        std::env::set_var("SPUR_IMAGE_DIR", store.path());
+        let by_stored_file = same_image("busybox", &stored, 1000);
+        let by_other_file = same_image("busybox", &other, 1000);
+        let by_name = same_image(&other, "busybox", 1000);
+        match prev {
+            Some(v) => std::env::set_var("SPUR_IMAGE_DIR", v),
+            None => std::env::remove_var("SPUR_IMAGE_DIR"),
+        }
+
+        assert!(by_stored_file, "the job runs that file");
+        assert!(!by_other_file, "the job runs the node's file");
+        assert!(by_name, "sbatch was given that name");
     }
 
     #[test]

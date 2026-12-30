@@ -288,11 +288,12 @@ flags above apply to a step's ``srun`` and behave as follows:
   containerized ``sbatch`` script; Spur lets the step join the job's container,
   which is what multi-node launchers rely on. Naming the job's own image on the step
   (``srun --container-image`` with the same image, including one inherited from
-  ``SRUN_CONTAINER`` or ``SPUR_CONTAINER``) also enters it. Two references are the
-  same image when they are identical, when one is the path of the file that the
-  other is stored as, or when they resolve to the same squashfs file. A step cannot
-  use a different image: ``srun --container-image`` naming one fails with an error
-  rather than run in the wrong image.
+  ``SRUN_CONTAINER`` or ``SPUR_CONTAINER``) also enters it. The step's image is the
+  job's when both references are identical, when the step gives the name that the
+  job's file is stored under, or when both resolve to the same squashfs file. A
+  step cannot use a different image: ``srun --container-image`` naming one, or
+  giving the path of another file, fails with an error rather than run in the wrong
+  image.
   A nested ``srun`` there can authenticate only if the ``sbatch`` (or
   ``salloc``) was submitted with ``--container-auth-socket``.
 
