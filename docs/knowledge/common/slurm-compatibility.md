@@ -41,8 +41,7 @@ not here.
   the script first drops the environment's (`ResourceOpts::settle_gpus`), as for the
   memory and CPU forms. Slurm accepts several at once.
 - Exit codes match Slurm: completed propagates the job's code, failed is
-  `max(code, 1)`, cancelled/timeout/node-fail/deadline are 1
-  (`terminal_exit_code` in `sbatch`).
+  `max(code, 1)`, every other end is 1 (`Ended::exit_status` in `job_runtime.rs`).
 
 ## Environment
 

@@ -279,7 +279,8 @@ retry in lockstep::
    srun: Job <id> step creation still disabled, retrying (Requested nodes are busy)
 
 The first line prints once; the second at most every 60 seconds. ``srun``
-keeps retrying until the step fits or the job ends. A waiting step is closed
+keeps retrying until the step fits, the job ends or ``--immediate`` runs out
+(:ref:`immediate`). A waiting step is closed
 ``CANCELLED`` if ``srun`` is interrupted (Ctrl-C) or terminated (``SIGTERM``,
 ``SIGHUP``) while it waits; ``srun`` then exits with 128 plus the signal
 number. A ``SIGKILL`` cannot be caught, so a step left waiting that way stays
@@ -441,14 +442,14 @@ give:
 
 .. code-block:: bash
 
-   salloc -N2 --immediate=600 || echo "no nodes within ten minutes"
+   salloc -N2 --immediate=600     # give up if there are no nodes within ten minutes
 
 A job that still waits in the queue by then is cancelled, and the command exits
 with 1. Once a job has its nodes, preparing them may take longer than that.
 Inside an allocation, ``srun --immediate`` limits how long a step waits for its
 share of the job (see :ref:`step-own-share`), and the job goes on.
 
-``--immediate=0`` is the same as leaving the option out, for a shell that sets
+``--immediate=0`` waits as long as it takes, also in a shell that sets
 ``SALLOC_IMMEDIATE`` or ``SLURM_IMMEDIATE``.
 
 .. _interrupting-jobs:
@@ -461,16 +462,20 @@ Ctrl-C (``SIGINT``), ``SIGTERM`` (``kill``, ``timeout``, a CI runner) and
 
 - A job that the command submitted is cancelled, whether it still waits for nodes
   or already runs.
-- Inside an allocation, ``srun`` gives up its step. The job goes on.
+- Inside an allocation, and with ``--jobid``, ``srun`` stops its step on the
+  nodes. The job goes on.
 
 The command then exits with 128 plus the number of the signal, for example 130
-for Ctrl-C. One Ctrl-C is enough, where Slurm's ``srun`` asks for a second one
-within a second. In a ``--pty`` session, a typed Ctrl-C goes to the remote
-terminal instead.
+for Ctrl-C. It waits up to ten seconds for the controller to confirm; a second
+signal ends that. One Ctrl-C is enough, where Slurm's ``srun`` asks for a second
+one within a second. In a ``--pty`` session and in the shell of ``salloc``, a
+typed Ctrl-C belongs to that session or shell.
 
 To let ``srun`` outlive your terminal, start it with ``nohup``, which keeps it
-from seeing ``SIGHUP``. ``SIGKILL`` cannot be caught: a job whose client was
-killed that way ends when the controller misses the client (``inactive_limit_secs``).
+from seeing ``SIGHUP``. ``SIGKILL`` cannot be caught. A job that still waits when
+its client is killed that way stays in the queue and takes its nodes when its
+turn comes. Once it runs, it ends when the controller misses the client
+(``inactive_limit_secs``).
 
 ``sbatch --wait`` cancels its job only on Ctrl-C. Any other signal ends the wait
 and leaves the job alone.
@@ -510,8 +515,8 @@ code: ``COMPLETED`` on ``0`` and ``FAILED`` otherwise, ``TIMEOUT`` if the
 shell was killed at its time limit or by the ``InactiveLimit`` reaper, and
 ``OUT_OF_MEMORY`` if the kernel OOM killer took it. A signal death reports
 ``128 + signal``, so a hangup is ``129``.
-This does not depend on the ``srun`` client: if the client is lost (closed
-terminal, ``kill -9``), the shell's exit still ends the job within seconds
+This does not depend on the ``srun`` client: if the client is lost (``kill -9``,
+a crashed login host), the shell's exit still ends the job within seconds
 rather than leaving the allocation in ``RUNNING``. A live client reports the
 exit too; whichever report arrives first finishes the job and the other is a
 no-op. ``srun`` marks its shell's step for the controller when it opens the
@@ -536,6 +541,10 @@ the client has been silent past the limit (see :ref:`inactive-limit`). With
 
 Surviving a Controller Restart
 ------------------------------
+
+``srun``, ``salloc`` and ``sbatch --wait`` keep waiting for their job while no
+controller answers, and say so once. When the shell or command ends, they try for
+up to ten seconds to give the job back.
 
 Buffered ``srun`` steps, including steps inside ``sbatch`` scripts and
 multi-node ``mpirun`` daemon placement, survive a controller restart while

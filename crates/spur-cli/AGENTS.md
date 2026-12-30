@@ -32,11 +32,14 @@ Kind-dependent decisions follow the launch-kind rule in
 - `testdata/runs.txt` pins how whole runs of sbatch --wait, salloc and srun wait and end: what
   they print, what they ask of the controller, and their exit status (`run_inventory.rs`).
   Each is a process of its own, since these commands end in `process::exit`.
-- A command that waits for a job or holds an allocation makes its requests through
-  `job_runtime::ask`. A connection does not outlive its controller: after a restart, native
-  auth refuses the credentials that were minted for the old one, so a plain client would never
-  recover. Waits go through `job_runtime`, which also believes a FAILED job, or a job the
-  controller does not know, only when it sees it twice.
+- A command that waits for a job or holds an allocation looks at it, keeps it alive and ends it
+  through `job_runtime::ask`. A connection does not outlive its controller: after a restart,
+  native auth refuses the credentials that were minted for the old one, so a plain client would
+  never recover. Waits go through `job_runtime`, which also believes that a job ended other than
+  COMPLETED, or that the controller does not know it, only when it sees it twice.
+- A command that has a job or a step to give back must not die on the way there: import
+  `interrupt::eprintln` (the standard one panics when the terminal is gone), and record an open
+  step in `OpenStep` for `or_give_up_step`.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `ResourceOpts::settle_conflicts` applies Slurm's option-source rule
@@ -90,8 +93,9 @@ General CLI > env > defaults ordering is in
 
 - srun step mode: a `ResourceExhausted` from the agent (step share does not fit
   beside other typed steps) is retried via `BusyStepWait` with Slurm's "step
-  creation temporarily disabled" message, not surfaced as failure. Ctrl-C
-  during the wait ends the step `CANCELLED` instead of launching it.
+  creation temporarily disabled" message, not surfaced as failure, unless
+  `--immediate` runs out. Ctrl-C during the wait ends the step `CANCELLED`
+  instead of launching it.
 - `--container-readonly` is rejected at submission because the runtime does
   not enforce it; accepting it would give a false sense of isolation. The
   controller refuses it too (`job_validate::SpecError::ReadOnlyContainer`).

@@ -5044,12 +5044,9 @@ fn session_environment(
     environment
 }
 
-/// Builds a fresh interactive step's process environment, in the same
-/// precedence the old direct-fork paths used: a `TERM` default, the
-/// [`session_environment`], its `SPUR_JOB_ID`/`SLURM_JOB_ID`, then host or
-/// fresh-container identity vars — later layers win so a fresh container's own
-/// GPU/identity vars are never shadowed by the session's. A job without GPUs
-/// hides them last, whatever the client asked for.
+/// The process environment of a fresh interactive step. Later layers win, so nothing in the
+/// [`session_environment`] hides the job's identity, a fresh container's GPUs and identity, or
+/// that the job has no GPUs.
 fn interactive_step_environment(
     session_env: HashMap<String, String>,
     job_env_vars: Vec<(String, String)>,
@@ -14021,8 +14018,8 @@ impl AgentService {
             .collect()
     }
 
-    /// The environment a session that *enters* a running job starts from: the
-    /// job's own, never spurd's. For a container job the tracked pid is the
+    /// The environment of a running job, never spurd's, for a session that
+    /// *enters* it. For a container job the tracked pid is the
     /// shepherd (a spurd fork carrying spurd's env), so read the container's
     /// workload (PID 1) instead. Callers must `env_clear()` first.
     fn session_environ(entry: &crate::job_entry::JobEntry) -> Vec<(String, String)> {

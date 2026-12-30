@@ -3399,7 +3399,7 @@ submitting host on each invocation.
      - Client
    * - ``srun_epilog``
      - ``SrunEpilog``
-     - srun node, after the command ended
+     - srun node, after the command ended. Not after a signal ended ``srun``, nor if the job never started
      - Client
    * - ``job_submit``
      - ``JobSubmitPlugin``

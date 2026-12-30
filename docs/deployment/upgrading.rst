@@ -73,6 +73,12 @@ Behavior of salloc and srun
 - ``SIGTERM`` and ``SIGHUP`` now cancel the job of an ``srun`` or ``salloc``, as
   Ctrl-C does. Its job used to stay behind. Start a command that should outlive
   your terminal with ``nohup``. See :ref:`interrupting-jobs`.
+- Inside an allocation, a signal to ``srun``, Ctrl-C included, now stops its step
+  on the nodes. A step that had started used to run on.
+- Some messages changed, for scripts that look for them. A failed step is
+  reported as ``srun: step 42.0 failed with exit code 7`` instead of
+  ``srun: job 42 failed ...``, and a job that ends in the queue as
+  ``Error: job 42 cancelled before it started``.
 
 Container images of srun
 ------------------------
