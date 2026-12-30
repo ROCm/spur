@@ -343,12 +343,14 @@ are left out. The controller-side apply is `ClusterManager::apply_node_exit`.
   survives an agent restart: a restarted agent reclaims orphaned masters with
   `CUSTODY_RECLAIM_ANY`, and sends `CUSTODY_RELEASE` once the terminal closes.
 - A session's environment (`session_environment` in `agent_server.rs`): the user's variables
-  come from the client (`InitSession.env`), those that Spur writes into jobs from the job's
-  process, because the client may run in another job. A client that sends none (`sattach`,
-  salloc's node shell) gets the job's. What the agent controls is layered on top: job and host
-  identity, a fresh container's variables, the device plan, and the GPU denial of a job
-  without GPUs. An operator's variables are dropped in another user's job, whose processes
-  could read them.
+  come from the client (`InitSession.env`), what Spur decides from the job's process, because
+  the client may run in another job: the variables Spur writes, GPU selectors, NIC variables,
+  and a cluster job's `KUBECONFIG`. A new variable of that kind belongs in `of_job` there.
+  All of it comes from the job if the client sends none (`sattach`, salloc's node shell), if
+  the session joins the job's container, or if the client does not own the job, whose
+  processes could read an operator's token. What the agent controls is layered on top: job
+  and host identity, a fresh container's variables, the device plan, and the GPU denial of a
+  job without GPUs.
 - `TaskProlog` `print` output to a PTY uses non-blocking writes
   (`write_fd_nonblocking`) so a launch with no reader attached yet never
   stalls; output beyond the terminal buffer is dropped with a warning.

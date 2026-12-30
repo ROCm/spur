@@ -5010,35 +5010,38 @@ fn step_reply(outcome: crate::step_completion::StepOutcome) -> (i32, bool) {
     (exit_code, oom_killed)
 }
 
-/// `environment` if its sender owns the job. That of an operator, tokens included, would lie open
-/// to the job's user, whose processes can read each other's.
-fn environment_of_owner(
-    environment: HashMap<String, String>,
-    identity: Option<&spur_core::auth::Identity>,
-    asserted_user: &str,
-    owner: &str,
-) -> HashMap<String, String> {
-    let sender = identity.map_or(asserted_user, |identity| identity.user.as_str());
-    match sender == owner {
-        true => environment,
-        false => HashMap::new(),
-    }
-}
-
-/// What a session starts from: the user's variables as its client sent them, and those that Spur
-/// writes into jobs from the job, since the client may run in another one. A client that sends
-/// nothing gets the job's environment.
+/// What a session starts from: the user's variables from its client, and what Spur decides from the
+/// job. In a container, whose programs are not where the client's PATH says, and for an operator,
+/// whose tokens the job's user could read, all of it comes from the job.
 fn session_environment(
-    client: HashMap<String, String>,
+    init: &InitSession,
+    identity: Option<&spur_core::auth::Identity>,
+    owner: &str,
+    entry: &crate::job_entry::JobEntry,
     job: HashMap<String, String>,
+    controller_addr: &str,
 ) -> HashMap<String, String> {
-    use spur_core::spur_env::is_written_by_spur;
-    if client.is_empty() {
-        return job;
-    }
-    let client = client.into_iter().filter(|(k, _)| !is_written_by_spur(k));
-    let job = job.into_iter().filter(|(k, _)| is_written_by_spur(k));
-    client.chain(job).collect()
+    let sender = identity.map_or(init.user.as_str(), |identity| identity.user.as_str());
+    let in_container = entry.container != crate::job_entry::JobContainer::None;
+    // An older client sends nothing.
+    let only_job = init.env.is_empty() || sender != owner || in_container;
+    // The script of a cluster job is pointed at its cluster.
+    let cluster_job = job.contains_key("SPUR_K8S_NAME");
+    let of_job = |name: &str| {
+        only_job
+            || spur_core::spur_env::is_written_by_spur(name)
+            || spur_core::task_launch::is_gpu_selector(name)
+            || spur_devices::inject::is_nic_env_key(name)
+            || name == "KUBECONFIG" && cluster_job
+    };
+    let client = init.env.clone().into_iter();
+    let client = client.filter(|(name, _)| !of_job(name));
+    let job = job.into_iter().filter(|(name, _)| of_job(name));
+    let mut environment: HashMap<_, _> = client.chain(job).collect();
+    environment
+        .entry("SPUR_CONTROLLER_ADDR".into())
+        .or_insert_with(|| controller_addr.to_owned());
+    environment
 }
 
 /// Builds a fresh interactive step's process environment, in the same
@@ -6263,8 +6266,7 @@ impl AgentService {
             crate::step_resources::unenforceable(&resolved, &self.cgroup, self.spurd_is_root)
         {
             return Err(Status::failed_precondition(format!(
-                "node {} cannot give the step limits of its own: {reason}",
-                self.reporter.hostname
+                "cannot give the step limits of its own: {reason}"
             )));
         }
         if overlap {
@@ -11720,7 +11722,6 @@ impl SlurmAgent for AgentService {
             )
         };
         self.check_step_allocation(&allocation, &nodelist).await?;
-        let client_env = environment_of_owner(init.env, identity.as_ref(), &init.user, &user);
         let mut host_device_plan: Option<spur_devices::inject::HostInjectionPlan> = None;
         let custody_dir = crate::stepd::StepdStore::new(&self.stepd_state_dir).session_dir(
             init.job_id,
@@ -11931,6 +11932,14 @@ impl SlurmAgent for AgentService {
                         }
                     };
 
+                    let session_env = session_environment(
+                        &init,
+                        identity.as_ref(),
+                        &user,
+                        &entry,
+                        Self::session_environ(&entry).into_iter().collect(),
+                        &self.reporter.controller_addr,
+                    );
                     let cfg = executor::JobLaunchConfig {
                         job_id: init.job_id,
                         run_attempt,
@@ -11946,10 +11955,7 @@ impl SlurmAgent for AgentService {
                         array_job_id: None,
                         array_task_id: None,
                         environment: interactive_step_environment(
-                            session_environment(
-                                client_env,
-                                Self::session_environ(&entry).into_iter().collect(),
-                            ),
+                            session_env,
                             entry.env_vars(init.job_id),
                             host_identity_env,
                             fresh_container_env,
@@ -18689,51 +18695,102 @@ mod tests {
             .collect()
     }
 
+    /// The environment of a session in alice's job, whose process has `job`.
+    fn session_of_alice(
+        client: &[(&str, &str)],
+        identity: Option<&str>,
+        job: &[(&str, &str)],
+        container: crate::job_entry::JobContainer,
+    ) -> HashMap<String, String> {
+        let init = InitSession {
+            env: env_of(client),
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let identity = identity.map(user_identity);
+        let mut entry = plain_job_entry();
+        entry.container = container;
+        let owner = "alice";
+        session_environment(
+            &init,
+            identity.as_ref(),
+            owner,
+            &entry,
+            env_of(job),
+            "http://c1",
+        )
+    }
+
     #[test]
     fn a_session_takes_the_users_variables_from_its_client_and_the_jobs_from_the_job() {
-        let job = env_of(&[
+        use crate::job_entry::JobContainer;
+        let job = [
             ("PATH", "/job/bin"),
             ("MODULE", "of the job"),
             ("SPUR_JOB_NAME", "train"),
-            ("SLURM_NODELIST", "n[1-2]"),
             ("SLURMD_NODENAME", "n1"),
-        ]);
-        // As from a shell in another job.
-        let client = env_of(&[
+            ("ROCR_VISIBLE_DEVICES", "0,1"),
+            ("NCCL_IB_HCA", "=mlx5_1"),
+            ("SPUR_CONTROLLER_ADDR", "http://c2"),
+        ];
+        // As from a shell in another job, one without GPUs.
+        let client = [
             ("PATH", "/client/bin"),
+            ("KUBECONFIG", "/home/alice/.kube/config"),
             ("SPUR_IMMEDIATE", "5"),
             ("SPUR_JOB_NAME", "other"),
-            ("SLURM_NODELIST", "n9"),
-            ("SLURMD_NODENAME", "n9"),
             ("SPUR_ARRAY_TASK_ID", "3"),
+            ("SLURMD_NODENAME", "n9"),
+            ("ROCR_VISIBLE_DEVICES", "-1"),
+            ("HIP_VISIBLE_DEVICES", "-1"),
+            ("NCCL_IB_HCA", "=mlx5_9"),
+        ];
+        let expected = env_of(&[
+            ("PATH", "/client/bin"),
+            ("KUBECONFIG", "/home/alice/.kube/config"),
+            ("SPUR_IMMEDIATE", "5"),
+            ("SPUR_JOB_NAME", "train"),
+            ("SLURMD_NODENAME", "n1"),
+            ("ROCR_VISIBLE_DEVICES", "0,1"),
+            ("NCCL_IB_HCA", "=mlx5_1"),
+            ("SPUR_CONTROLLER_ADDR", "http://c2"),
         ]);
+        let of = |client, identity, container| session_of_alice(client, identity, &job, container);
+        assert_eq!(of(&client, None, JobContainer::None), expected);
+        assert_eq!(of(&client, Some("alice"), JobContainer::None), expected);
+        // An older client, an operator, and a container whose programs are not where ours are.
+        assert_eq!(of(&[], None, JobContainer::None), env_of(&job));
         assert_eq!(
-            session_environment(client, job.clone()),
-            env_of(&[
-                ("PATH", "/client/bin"),
-                ("SPUR_IMMEDIATE", "5"),
-                ("SPUR_JOB_NAME", "train"),
-                ("SLURM_NODELIST", "n[1-2]"),
-                ("SLURMD_NODENAME", "n1"),
-            ])
+            of(&client, Some("operator"), JobContainer::None),
+            env_of(&job)
         );
-        assert_eq!(session_environment(HashMap::new(), job.clone()), job);
+        let image = JobContainer::Image("/images/train.sqsh".into());
+        assert_eq!(of(&client, None, image), env_of(&job));
     }
 
-    /// Their variables, tokens among them, would lie open to the job's user.
+    /// Or kubectl in it would act on whatever cluster the user's own file names.
     #[test]
-    fn an_operator_brings_no_environment_into_another_users_job() {
-        let identity = user_identity("operator");
-        let sent = env_of(&[("SPUR_AUTH_TOKEN", "secret")]);
-        for (identity, asserted, brings) in [
-            (None, "alice", true),
-            (None, "operator", false),
-            (Some(&user_identity("alice")), "", true),
-            (Some(&identity), "alice", false),
-        ] {
-            let kept = environment_of_owner(sent.clone(), identity, asserted, "alice");
-            assert_eq!(!kept.is_empty(), brings, "{identity:?} {asserted:?}");
-        }
+    fn a_session_in_a_cluster_job_talks_to_its_cluster() {
+        let job = [
+            ("SPUR_K8S_NAME", "dev"),
+            ("KUBECONFIG", "/run/job/kubeconfig"),
+        ];
+        let client = [("KUBECONFIG", "/home/alice/.kube/config")];
+        let container = crate::job_entry::JobContainer::None;
+        let session = session_of_alice(&client, None, &job, container);
+        assert_eq!(session["KUBECONFIG"], "/run/job/kubeconfig");
+    }
+
+    /// A job that `srun --pty` submitted has no process to take it from.
+    #[test]
+    fn a_session_always_finds_the_controller() {
+        let client = [
+            ("SPUR_CONTROLLER_ADDR", "http://elsewhere"),
+            ("TERM", "vt100"),
+        ];
+        let container = crate::job_entry::JobContainer::None;
+        let session = session_of_alice(&client, None, &[], container);
+        assert_eq!(session["SPUR_CONTROLLER_ADDR"], "http://c1");
     }
 
     #[test]

@@ -96,9 +96,10 @@ Common options:
      - Allocate a pseudo-terminal (use with an interactive shell). Inside an
        existing allocation this runs as an interactive step: a single task on
        one node, started in the *job's* working directory. Your variables come
-       from your shell, as ``--export`` selects, and those that Spur sets for a
-       job from the job. If an operator opens a session in another user's job,
-       all of them come from the job. ``srun`` warns about the flags it must
+       from your shell, as ``--export`` selects, and what Spur decides for a job
+       (its size, nodes and devices) from the job. In a job that runs in a
+       container, or in another user's job, all of them come from the job.
+       ``srun`` warns about the flags it must
        drop — ``--output``/``--error``/``--input``, the task-sizing flags,
        and ``--cpu-bind``/``--gpu-bind``/``--label``/``--mpi``. ``--chdir`` moves
        the srun prolog/epilog but not the terminal. ``--container-image`` *is*
