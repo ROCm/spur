@@ -55,9 +55,12 @@ the ones that should not apply, and look out for these:
 - ``SBATCH_ARRAY_INX``, ``SBATCH_REQUEUE`` and the container variables:
   ``sbatch --k8s`` is refused with them, as with their options.
 
-Waiting and signals in salloc and srun
---------------------------------------
+Behavior of salloc and srun
+---------------------------
 
+- ``srun`` now also runs its command as a step when only ``SLURM_JOB_ID`` is set,
+  as Slurm's does. It used to submit a job of its own. In a shell that belongs to
+  a job of a real Slurm cluster, unset the variable first.
 - ``salloc`` used to cancel a job that had not started after five minutes. It now
   waits as long as it takes, as Slurm's does. ``export SALLOC_IMMEDIATE=300``
   brings the limit back, and ``--immediate`` sets one for a single command.

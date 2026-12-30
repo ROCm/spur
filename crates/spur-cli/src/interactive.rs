@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::env_defaults::env_first;
 use crate::job_runtime::{self, Controller};
 use anyhow::{Context, Result};
 use spur_proto::proto::slurm_agent_client::SlurmAgentClient;
@@ -145,12 +146,16 @@ pub async fn job_caller_user(
     current_user()
 }
 
+/// The job whose environment this process runs in, if any.
+pub(crate) fn surrounding_job() -> Option<u32> {
+    ["SPUR_JOB_ID", "SLURM_JOB_ID"]
+        .iter()
+        .find_map(|name| env_first(&[name])?.trim().parse().ok())
+}
+
 /// Owner from allocation env vars when the exported job id matches *job_id*.
 fn allocation_env_job_user(job_id: u32) -> Option<String> {
-    let env_job_id = std::env::var("SPUR_JOB_ID")
-        .or_else(|_| std::env::var("SLURM_JOB_ID"))
-        .ok()?;
-    if env_job_id.trim().parse::<u32>().ok()? != job_id {
+    if surrounding_job()? != job_id {
         return None;
     }
     let user = std::env::var("SPUR_JOB_USER")
@@ -475,6 +480,22 @@ mod tests {
             .expect("the reachable controller accepts the keepalive");
 
         assert_eq!(capture.keepalive_peers().len(), 1);
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn the_surrounding_job_is_named_by_either_variable() {
+        for (spur, slurm, job) in [
+            ("42", "7", Some(42)),
+            ("", "7", Some(7)),
+            ("none", "7", Some(7)),
+            ("", "", None),
+        ] {
+            let env = EnvGuard::new();
+            env.set("SPUR_JOB_ID", spur);
+            env.set("SLURM_JOB_ID", slurm);
+            assert_eq!(surrounding_job(), job, "{spur:?} {slurm:?}");
+        }
     }
 
     #[tokio::test]

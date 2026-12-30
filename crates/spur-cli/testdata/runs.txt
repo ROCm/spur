@@ -127,6 +127,9 @@ SPUR_JOB_ID=42 srun hostname | a step that succeeds
 SPUR_JOB_ID=42 srun hostname | a step that exits with 7
     srun: step 42.4242 failed with exit code 7
     exit 7
+SLURM_JOB_ID=42 srun hostname | a step that exits with 7
+    srun: step 42.4242 failed with exit code 7
+    exit 7
 salloc --immediate | a job that starts in time
     salloc: Pending job allocation 42...
     salloc: job 42 pending (Resources)

@@ -164,14 +164,9 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     )?;
     args.placement.read_nodefile()?;
 
-    validate_step_constraints(
-        args.placement.constraint.as_deref(),
-        args.jobid.is_some()
-            || std::env::var("SPUR_JOB_ID")
-                .ok()
-                .and_then(|id| id.parse::<u32>().ok())
-                .is_some(),
-    )?;
+    let surrounding_job = crate::interactive::surrounding_job();
+    let step_mode = args.jobid.or(surrounding_job).is_some();
+    validate_step_constraints(args.placement.constraint.as_deref(), step_mode)?;
 
     // --jobid routing: two distinct use cases share --jobid.
     //
@@ -231,11 +226,6 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    let step_mode = (args.jobid.is_some() && args.external_launcher)
-        || std::env::var("SPUR_JOB_ID")
-            .ok()
-            .and_then(|id| id.parse::<u32>().ok())
-            .is_some();
     let resolved_mpi = resolve_srun_mpi(&args, step_mode)?;
 
     if args.command.is_empty() {
@@ -273,10 +263,8 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     }
 
     // Step mode: if running inside an allocation, create a step instead of a new job
-    if let Ok(parent_job_id) = std::env::var("SPUR_JOB_ID") {
-        if let Ok(job_id) = parent_job_id.parse::<u32>() {
-            return run_as_step(&args, &sources, job_id, &hooks, &work_dir, &resolved_mpi).await;
-        }
+    if let Some(job_id) = surrounding_job {
+        return run_as_step(&args, &sources, job_id, &hooks, &work_dir, &resolved_mpi).await;
     }
 
     run_standalone_srun(
@@ -2089,10 +2077,7 @@ fn load_mpi_config() -> spur_core::config::MpiConfig {
 
 fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::HookContext {
     spur_core::hooks::HookContext {
-        job_id: std::env::var("SPUR_JOB_ID")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0),
+        job_id: crate::interactive::surrounding_job().unwrap_or(0),
         work_dir: work_dir.to_string(),
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),

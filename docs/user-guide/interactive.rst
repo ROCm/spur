@@ -19,9 +19,9 @@ live. It operates in two modes:
   the allocation is granted, standalone ``srun`` (including ``--pty``) resolves
   the job owner from the controller for step, keepalive, and cancel RPCs, the
   same way ``srun`` does inside an ``salloc`` shell via ``SPUR_JOB_USER``.
-- **Step mode** — when run inside an existing allocation (``SPUR_JOB_ID`` is set,
-  as under ``salloc`` or in a batch script), it creates a *job step* against the
-  parent allocation instead of submitting a new job.
+- **Step mode** — when run inside an existing allocation (``SPUR_JOB_ID`` or
+  ``SLURM_JOB_ID`` is set, as under ``salloc`` or in a batch script), it creates a
+  *job step* against the parent allocation instead of submitting a new job.
 
 Inside an allocation, a bare ``srun`` inherits the allocation's size
 (``--ntasks``, ``--cpus-per-task``, nodes, partition, account, QOS), so it runs

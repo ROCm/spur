@@ -66,6 +66,7 @@ const SALLOC_NOW: &[&str] = &["salloc", "--immediate"];
 const SRUN_NOW: &[&str] = &["srun", "--immediate", "hostname"];
 const NOHUP_SRUN: &[&str] = &["nohup", "srun", "hostname"];
 const IN_A_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "42")];
+const IN_A_JOB_FOR_SLURM: &[(&str, &str)] = &[("SLURM_JOB_ID", "42")];
 
 fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answer; N]) -> Run {
     Run {
@@ -210,6 +211,9 @@ fn runs() -> Vec<Run> {
         run(SRUN, "a step that succeeds", [running()]).env(IN_A_JOB),
         run(SRUN, "a step that exits with 7", [running()])
             .env(IN_A_JOB)
+            .inner(7),
+        run(SRUN, "a step that exits with 7", [running()])
+            .env(IN_A_JOB_FOR_SLURM)
             .inner(7),
         run(
             SALLOC_NOW,
