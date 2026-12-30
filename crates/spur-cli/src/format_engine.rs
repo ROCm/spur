@@ -303,8 +303,8 @@ fn format_field(value: &str, field: &FormatField) -> String {
 
     // Truncate if specified
     if let Some(max) = field.truncate {
-        if s.len() > max {
-            s.truncate(max);
+        if let Some((end, _)) = s.char_indices().nth(max) {
+            s.truncate(end);
         }
     }
 
@@ -588,6 +588,15 @@ mod tests {
             _ => "?".into(),
         });
         assert_eq!(row, "very_");
+    }
+
+    #[test]
+    fn test_truncation_counts_characters() {
+        let tokens = parse_format("%.8j|", &squeue_header);
+        let row = |name: &str| format_row(&tokens, &|_| name.to_string());
+
+        assert_eq!(row("模型训练"), "    模型训练|");
+        assert_eq!(row("entraînement"), "entraîne|");
     }
 
     #[test]
