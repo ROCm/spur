@@ -10441,7 +10441,17 @@ pub(crate) mod tests {
             let racer = tokio::spawn({
                 let cm = cm.clone();
                 async move {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    // Gate on force-finish's quarantine commit, not a fixed delay:
+                    // Raft appends fsync, so commit latency varies under load.
+                    for _ in 0..1000 {
+                        if cm
+                            .get_node("n2")
+                            .is_some_and(|n| n.state == NodeState::Drain)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
                     let _ = cm.node_complete(job_id, "n2", 0, 0, run_attempt);
                 }
             });

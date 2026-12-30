@@ -70,12 +70,26 @@ non-leader gets a not-leader status instead of being bounced again.
 
 ## Persistence and recovery
 
-- `vote.json`, `snapshot.json`, and `purged.json` use `write_atomic` (tmp,
-  fsync, rename, fsync dir); stale `*.tmp` files are removed on startup. Log
-  entries use plain `std::fs::write` without fsync, so a power loss can leave an
-  unreadable entry, which strict recovery treats as a hard error.
-- Strict recovery (default): any unreadable vote, log entry, or snapshot fails
-  startup. The fix is to roll back to a compatible binary.
+- `vote.json`, `snapshot.json`, `purged.json`, and `node_id` use `write_atomic`
+  (tmp, fsync, rename, fsync dir); stale `*.tmp` files in `raft/` and
+  `raft/log/` are removed on startup.
+- `append_to_log` returns only once its entries are durable, because openraft
+  acks the append to the leader right after: `persist_log_entries` writes each
+  entry as tmp, fsync, rename, then fsyncs `raft/log/` once per batch.
+  `delete_conflict_logs_since` also fsyncs `raft/log/`, so an undone removal
+  cannot resurrect a stale entry past the new log end.
+- `delete_conflict_logs_since` unlinks highest index first and drops an entry
+  from memory only after its unlink succeeds; unlink errors other than
+  `NotFound` are returned.
+- A truncated log entry (empty, or a serde EOF error) can only come from a build
+  that acked before fsync, so it may hold a committed entry. Strict recovery
+  fails startup on it. `--allow-partial-wal-recovery` moves a truncated run at
+  the log tail to `*.json.torn` (counted in `skipped_records`) so later strict
+  starts succeed; the leader re-sends it if it was committed.
+- `purged.json` is loaded before the log scan; files at or below its index are
+  not parsed, since purge removals are not fsynced and may come back torn.
+- Strict recovery (default): any other unreadable vote, log entry, or snapshot
+  fails startup. The fix is to roll back to a compatible binary.
 - `--allow-partial-wal-recovery` skips bad records instead. Each skipped record
   is lost committed state (nodes, jobs, reservations); `skipped_records` is
   logged at ERROR. Only for deliberate forensic recovery after assessing the loss.

@@ -284,14 +284,40 @@ impl SpurStore {
             }
         }
 
+        let purged_path = raft_dir.join("purged.json");
+        if purged_path.exists() {
+            // Always hard-fail: a corrupt purged.json cannot be recovered safely
+            // even in lenient mode, since it would silently un-purge history.
+            let data = std::fs::read_to_string(&purged_path)?;
+            inner.last_purged = Some(
+                serde_json::from_str::<LogId<NodeId>>(&data)
+                    .map_err(|e| anyhow::anyhow!("failed to parse purged.json: {e}"))?,
+            );
+        }
+        let purged_index = inner.last_purged.map(|p| p.index);
+
+        // Truncated entries are judged after the scan: only a run at the tail is
+        // droppable, so they are held until the highest intact index is known.
+        let mut truncated: Vec<(u64, PathBuf, serde_json::Error)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&log_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "json") {
+                    // Purge removals are not fsynced: a file at or below
+                    // purged.json may have come back, possibly torn. Never parse it.
+                    if log_file_index(&path)
+                        .zip(purged_index)
+                        .is_some_and(|(i, p)| i <= p)
+                    {
+                        continue;
+                    }
                     match std::fs::read_to_string(&path) {
                         Ok(data) => match serde_json::from_str::<Entry<SpurTypeConfig>>(&data) {
                             Ok(e) => {
                                 inner.log.insert(e.log_id.index, e);
+                            }
+                            Err(e) if e.is_eof() && log_file_index(&path).is_some() => {
+                                truncated.push((log_file_index(&path).unwrap(), path, e));
                             }
                             Err(e) => {
                                 if strict {
@@ -313,6 +339,40 @@ impl SpurStore {
             }
         }
 
+        // Entries are renamed into place after fsync, so a truncated one was
+        // written by a build that acked before fsync and may hold a committed
+        // entry: strict fails closed. Lenient moves a tail run aside so the
+        // next strict start does not trip on it again.
+        let last_intact = inner.log.keys().next_back().copied();
+        let mut torn_tail = 0u64;
+        for (index, path, e) in truncated {
+            if strict {
+                anyhow::bail!(
+                    "raft log entry {path:?} is truncated ({e}) and may hold a committed \
+                     entry; restore this controller's raft state from an intact replica, \
+                     or restart once with --allow-partial-wal-recovery to move it aside"
+                );
+            }
+            skipped_records += 1;
+            if last_intact.is_some_and(|last| index < last) {
+                warn!("failed to parse log entry {:?}: {e}", path);
+                continue;
+            }
+            let aside = path.with_extension("json.torn");
+            std::fs::rename(&path, &aside).map_err(|re| {
+                anyhow::anyhow!("failed to move truncated log entry {path:?} aside: {re}")
+            })?;
+            warn!(
+                index,
+                "raft log entry {path:?} is truncated at the tail of the log ({e}); \
+                 moved to {aside:?}, the leader will re-send it if it was committed"
+            );
+            torn_tail += 1;
+        }
+        if torn_tail > 0 {
+            sync_dir(&log_dir)?;
+        }
+
         let snap_path = raft_dir.join("snapshot.json");
         if snap_path.exists() {
             match load_snapshot(&snap_path, applier.as_ref()) {
@@ -328,17 +388,6 @@ impl SpurStore {
                     quarantine_snapshot(&snap_path);
                 }
             }
-        }
-
-        let purged_path = raft_dir.join("purged.json");
-        if purged_path.exists() {
-            // Always hard-fail: a corrupt purged.json cannot be recovered safely
-            // even in lenient mode, since it would silently un-purge history.
-            let data = std::fs::read_to_string(&purged_path)?;
-            inner.last_purged = Some(
-                serde_json::from_str::<LogId<NodeId>>(&data)
-                    .map_err(|e| anyhow::anyhow!("failed to parse purged.json: {e}"))?,
-            );
         }
 
         info!(
@@ -378,23 +427,41 @@ impl SpurStore {
         write_atomic(&path, &data)
     }
 
-    fn persist_log_entry(&self, entry: &Entry<SpurTypeConfig>) -> Result<(), std::io::Error> {
-        let path = self
-            .raft_dir
-            .join("log")
-            .join(format!("{:020}.json", entry.log_id.index));
-        let data = serde_json::to_vec(entry)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&path, &data)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{path:?}: {e}")))
+    /// Durable on return: openraft acks the append to the leader right after.
+    fn persist_log_entries<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a Entry<SpurTypeConfig>>,
+    ) -> Result<(), std::io::Error> {
+        let log_dir = self.raft_dir.join("log");
+        let mut wrote = false;
+        for entry in entries {
+            let path = log_dir.join(format!("{:020}.json", entry.log_id.index));
+            let data = serde_json::to_vec(entry)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let tmp = path.with_extension("json.tmp");
+            if let Err(e) = write_tmp_and_rename(&tmp, &path, &data) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            wrote = true;
+        }
+        if wrote {
+            sync_dir(&log_dir)?;
+        }
+        Ok(())
     }
 
-    fn remove_log_entry(&self, index: u64) {
+    fn remove_log_entry(&self, index: u64) -> Result<(), std::io::Error> {
         let path = self
             .raft_dir
             .join("log")
             .join(format!("{:020}.json", index));
-        let _ = std::fs::remove_file(&path);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(std::io::Error::new(e.kind(), format!("{path:?}: {e}")))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Persist and cache a snapshot unless a newer one is already current (a
@@ -466,12 +533,21 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
 
     // Propagate: an unpersisted rename means a crash can lose a write reported durable.
     if let Some(dir) = path.parent() {
-        let d = std::fs::File::open(dir)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{dir:?}: {e}")))?;
-        d.sync_all()
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{dir:?}: {e}")))?;
+        sync_dir(dir)?;
     }
     Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
+    let d = std::fs::File::open(dir)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{dir:?}: {e}")))?;
+    d.sync_all()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{dir:?}: {e}")))
+}
+
+/// Index encoded in a `log/{index:020}.json` file name.
+fn log_file_index(path: &Path) -> Option<u64> {
+    path.file_stem()?.to_str()?.parse().ok()
 }
 
 fn write_tmp_and_rename(tmp: &Path, path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
@@ -488,15 +564,17 @@ fn write_tmp_and_rename(tmp: &Path, path: &Path, data: &[u8]) -> Result<(), std:
     std::fs::rename(tmp, path).map_err(|e| std::io::Error::new(e.kind(), format!("{path:?}: {e}")))
 }
 
-/// Drop any leftover `*.tmp` in the raft dir (an interrupted [`write_atomic`]).
+/// Drop any leftover `*.tmp` in the raft and log dirs (an interrupted write).
 fn remove_stale_temp_files(raft_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(raft_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "tmp") {
-            let _ = std::fs::remove_file(&path);
+    for dir in [raft_dir.to_path_buf(), raft_dir.join("log")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "tmp") {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -591,15 +669,13 @@ impl openraft::RaftStorage<SpurTypeConfig> for Arc<SpurStore> {
         &mut self,
         entries: I,
     ) -> Result<(), StorageError<NodeId>> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        // fsync outside `inner` so readers are not stalled behind the disk.
+        self.persist_log_entries(&entries).map_err(|e| {
+            StorageError::from_io_error(openraft::ErrorSubject::Logs, openraft::ErrorVerb::Write, e)
+        })?;
         let mut inner = self.inner.write();
         for entry in entries {
-            self.persist_log_entry(&entry).map_err(|e| {
-                StorageError::from_io_error(
-                    openraft::ErrorSubject::Logs,
-                    openraft::ErrorVerb::Write,
-                    e,
-                )
-            })?;
             inner.log.insert(entry.log_id.index, entry);
         }
         Ok(())
@@ -611,9 +687,27 @@ impl openraft::RaftStorage<SpurTypeConfig> for Arc<SpurStore> {
     ) -> Result<(), StorageError<NodeId>> {
         let mut inner = self.inner.write();
         let keys: Vec<_> = inner.log.range(log_id.index..).map(|(k, _)| *k).collect();
-        for k in keys {
-            inner.log.remove(&k);
-            self.remove_log_entry(k);
+        // Highest first, memory after disk: a failed unlink leaves a contiguous
+        // log on disk that still matches memory.
+        for k in keys.iter().rev() {
+            self.remove_log_entry(*k).map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Logs,
+                    openraft::ErrorVerb::Delete,
+                    e,
+                )
+            })?;
+            inner.log.remove(k);
+        }
+        // An undone removal past the new log end would resurrect a stale entry.
+        if !keys.is_empty() {
+            sync_dir(&self.raft_dir.join("log")).map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Logs,
+                    openraft::ErrorVerb::Delete,
+                    e,
+                )
+            })?;
         }
         Ok(())
     }
@@ -626,7 +720,10 @@ impl openraft::RaftStorage<SpurTypeConfig> for Arc<SpurStore> {
         let keys: Vec<_> = inner.log.range(..=log_id.index).map(|(k, _)| *k).collect();
         for k in keys {
             inner.log.remove(&k);
-            self.remove_log_entry(k);
+            // Leftovers at or below purged.json are skipped on load.
+            if let Err(e) = self.remove_log_entry(k) {
+                warn!("failed to remove purged log entry: {e}");
+            }
         }
         inner.last_purged = Some(log_id);
         Ok(())
@@ -1248,9 +1345,7 @@ fn persist_or_verify_node_id(state_dir: &Path, node_id: NodeId) -> anyhow::Resul
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let tmp = raft_dir.join("node_id.tmp");
-            std::fs::write(&tmp, node_id.to_string())?;
-            std::fs::rename(&tmp, &path)?;
+            write_atomic(&path, node_id.to_string().as_bytes())?;
             Ok(())
         }
         Err(e) => Err(anyhow::anyhow!("failed to read {}: {e}", path.display())),
@@ -1704,7 +1799,7 @@ mod tests {
             },
             payload: EntryPayload::Blank,
         };
-        store.persist_log_entry(&entry).unwrap();
+        store.persist_log_entries([&entry]).unwrap();
 
         let store2 = SpurStore::new(dir.path(), noop_applier()).unwrap();
         let inner = store2.inner.read();
@@ -1728,12 +1823,12 @@ mod tests {
                 },
                 payload: EntryPayload::Blank,
             };
-            store.persist_log_entry(&entry).unwrap();
+            store.persist_log_entries([&entry]).unwrap();
             store.inner.write().log.insert(idx, entry);
         }
 
-        store.remove_log_entry(2);
-        store.remove_log_entry(3);
+        store.remove_log_entry(2).unwrap();
+        store.remove_log_entry(3).unwrap();
 
         let store2 = SpurStore::new(dir.path(), noop_applier()).unwrap();
         let inner = store2.inner.read();
@@ -2263,6 +2358,176 @@ mod tests {
         write_raw_log_entry(dir.path(), 0, UNKNOWN_VARIANT_ENTRY);
 
         assert!(SpurStore::new(dir.path(), noop_applier()).is_err());
+    }
+
+    fn blank_entry(index: u64) -> Entry<SpurTypeConfig> {
+        Entry {
+            log_id: LogId {
+                leader_id: openraft::LeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                index,
+            },
+            payload: EntryPayload::Blank,
+        }
+    }
+
+    fn log_file(dir: &std::path::Path, index: u64, ext: &str) -> PathBuf {
+        dir.join("raft")
+            .join("log")
+            .join(format!("{index:020}.{ext}"))
+    }
+
+    #[test]
+    fn store_empty_tail_entry_strict_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        let entries: Vec<_> = (1..=3).map(blank_entry).collect();
+        store.persist_log_entries(&entries).unwrap();
+        drop(store);
+        write_raw_log_entry(dir.path(), 4, "");
+
+        let Err(err) = SpurStore::new(dir.path(), noop_applier()) else {
+            panic!("strict startup must fail on a truncated entry");
+        };
+        let err = err.to_string();
+        assert!(err.contains("--allow-partial-wal-recovery"), "{err}");
+        assert!(log_file(dir.path(), 4, "json").exists());
+        assert!(!log_file(dir.path(), 4, "json.torn").exists());
+    }
+
+    #[test]
+    fn store_empty_tail_entry_lenient_is_moved_aside_then_strict_starts() {
+        let dir = TempDir::new().unwrap();
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        let entries: Vec<_> = (1..=3).map(blank_entry).collect();
+        store.persist_log_entries(&entries).unwrap();
+        drop(store);
+        write_raw_log_entry(dir.path(), 4, "");
+
+        let store = SpurStore::new_with_recovery_mode(dir.path(), noop_applier(), false).unwrap();
+        let keys: Vec<_> = store.inner.read().log.keys().copied().collect();
+        assert_eq!(keys, vec![1, 2, 3]);
+        assert!(!log_file(dir.path(), 4, "json").exists());
+        assert!(log_file(dir.path(), 4, "json.torn").exists());
+        drop(store);
+
+        assert!(SpurStore::new(dir.path(), noop_applier()).is_ok());
+    }
+
+    #[test]
+    fn store_partial_tail_entries_strict_fails_lenient_moves_aside() {
+        let dir = TempDir::new().unwrap();
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        store.persist_log_entries([&blank_entry(1)]).unwrap();
+        drop(store);
+        write_raw_log_entry(dir.path(), 2, r#"{"log_id":{"leader_id":{"te"#);
+        write_raw_log_entry(dir.path(), 3, "");
+
+        assert!(SpurStore::new(dir.path(), noop_applier()).is_err());
+        let store = SpurStore::new_with_recovery_mode(dir.path(), noop_applier(), false).unwrap();
+        let keys: Vec<_> = store.inner.read().log.keys().copied().collect();
+        assert_eq!(keys, vec![1]);
+        assert!(log_file(dir.path(), 2, "json.torn").exists());
+        assert!(log_file(dir.path(), 3, "json.torn").exists());
+    }
+
+    #[test]
+    fn store_empty_entry_below_intact_entry_hard_fails() {
+        let dir = TempDir::new().unwrap();
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        store
+            .persist_log_entries([&blank_entry(1), &blank_entry(3)])
+            .unwrap();
+        drop(store);
+        write_raw_log_entry(dir.path(), 2, "");
+
+        assert!(SpurStore::new(dir.path(), noop_applier()).is_err());
+        assert!(log_file(dir.path(), 2, "json").exists());
+    }
+
+    #[test]
+    fn store_append_leaves_no_temp_files_and_startup_drops_stale_ones() {
+        let dir = TempDir::new().unwrap();
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        store.persist_log_entries([&blank_entry(1)]).unwrap();
+        let has_tmp = |d: &std::path::Path| {
+            std::fs::read_dir(d.join("raft").join("log"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+        };
+        assert!(!has_tmp(dir.path()));
+        drop(store);
+
+        std::fs::write(log_file(dir.path(), 2, "json.tmp"), "{\"log_id\"").unwrap();
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        assert!(!has_tmp(dir.path()));
+        assert_eq!(store.inner.read().log.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn store_ignores_resurrected_entries_at_or_below_purged() {
+        use openraft::RaftStorage;
+        let dir = TempDir::new().unwrap();
+        let mut store = Arc::new(SpurStore::new(dir.path(), noop_applier()).unwrap());
+        let entries: Vec<_> = (1..=4).map(blank_entry).collect();
+        store.append_to_log(entries.clone()).await.unwrap();
+        store.purge_logs_upto(entries[1].log_id).await.unwrap();
+        drop(store);
+        // Removal undone by a crash before the directory was flushed.
+        SpurStore::new(dir.path(), noop_applier())
+            .unwrap()
+            .persist_log_entries([&entries[0]])
+            .unwrap();
+
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        let keys: Vec<_> = store.inner.read().log.keys().copied().collect();
+        assert_eq!(keys, vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn store_skips_malformed_resurrected_entries_below_purged() {
+        use openraft::RaftStorage;
+        let dir = TempDir::new().unwrap();
+        let mut store = Arc::new(SpurStore::new(dir.path(), noop_applier()).unwrap());
+        let entries: Vec<_> = (1..=4).map(blank_entry).collect();
+        store.append_to_log(entries.clone()).await.unwrap();
+        store.purge_logs_upto(entries[1].log_id).await.unwrap();
+        drop(store);
+        write_raw_log_entry(dir.path(), 1, "");
+        write_raw_log_entry(dir.path(), 2, "not json");
+
+        let store = SpurStore::new(dir.path(), noop_applier()).unwrap();
+        let keys: Vec<_> = store.inner.read().log.keys().copied().collect();
+        assert_eq!(keys, vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn store_conflict_delete_propagates_unlink_errors() {
+        use openraft::RaftStorage;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let mut store = Arc::new(SpurStore::new(dir.path(), noop_applier()).unwrap());
+        let entries: Vec<_> = (1..=4).map(blank_entry).collect();
+        store.append_to_log(entries.clone()).await.unwrap();
+
+        let log_dir = dir.path().join("raft").join("log");
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // root ignores directory permissions; nothing to assert there.
+        if std::fs::File::create(log_dir.join("probe")).is_ok() {
+            std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let res = store.delete_conflict_logs_since(entries[2].log_id).await;
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(res.is_err());
+        let keys: Vec<_> = store.inner.read().log.keys().copied().collect();
+        assert_eq!(keys, vec![1, 2, 3, 4]);
+        assert!(log_file(dir.path(), 3, "json").exists());
+        assert!(log_file(dir.path(), 4, "json").exists());
     }
 
     #[test]
