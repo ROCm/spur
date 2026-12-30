@@ -40,6 +40,9 @@ use crate::traits::{
 pub struct BackfillScheduler {
     /// Per-node timelines for resource tracking.
     timelines: Vec<NodeTimeline>,
+    /// The `now` the timelines were built at. Planned starts are future
+    /// relative to it, not to the real clock, which a caller-supplied `now` may lag.
+    timelines_at: chrono::DateTime<Utc>,
     /// Max jobs to consider per cycle.
     max_jobs: usize,
     /// Last cycle's outcome per unplaced job, so a steady-state stuck queue
@@ -292,7 +295,7 @@ impl BackfillScheduler {
         budget: &mut crate::immediate::SearchBudget,
     ) -> Option<Option<Assignment>> {
         budget.trial(request.trial_work)?;
-        self.init_timelines(cluster.nodes);
+        self.init_timelines(cluster.nodes, now);
         let until = now + UNLIMITED_JOB_DURATION;
         for (index, node) in cluster.nodes.iter().enumerate() {
             if !node.alloc_resources.is_empty() {
@@ -351,6 +354,7 @@ impl BackfillScheduler {
     pub fn new(max_jobs: usize) -> Self {
         Self {
             timelines: Vec::new(),
+            timelines_at: Utc::now(),
             max_jobs,
             last_outcome: HashMap::new(),
             report_unplaced: true,
@@ -479,7 +483,7 @@ impl BackfillScheduler {
     /// for a specific pending job, as of the last `schedule()` call. Call
     /// immediately after `schedule()`; the timelines are rebuilt every cycle.
     pub fn planned_starts(&self) -> HashMap<String, (JobId, chrono::DateTime<Utc>)> {
-        let now = Utc::now();
+        let now = self.timelines_at;
         self.timelines
             .iter()
             .filter(|tl| tl.accumulated_at(now).is_empty())
@@ -497,7 +501,7 @@ impl BackfillScheduler {
     /// Future slot held per pending job, with the nodes it is held on. Unlike
     /// `planned_starts`, busy nodes are included.
     pub fn planned_job_starts(&self) -> PlannedJobStarts {
-        let now = Utc::now();
+        let now = self.timelines_at;
         let mut by_job: PlannedJobStarts = HashMap::new();
         for tl in &self.timelines {
             let mut earliest_per_job: HashMap<JobId, chrono::DateTime<Utc>> = HashMap::new();
@@ -547,8 +551,9 @@ impl BackfillScheduler {
         }
     }
 
-    /// Initialize or reset timelines from current cluster state.
-    fn init_timelines(&mut self, nodes: &[Node]) {
+    /// Initialize or reset timelines from current cluster state as of `now`.
+    fn init_timelines(&mut self, nodes: &[Node], now: chrono::DateTime<Utc>) {
+        self.timelines_at = now;
         if self.timelines.len() == nodes.len() {
             for (timeline, node) in self.timelines.iter_mut().zip(nodes) {
                 timeline.node_name.clone_from(&node.name);
@@ -915,6 +920,7 @@ impl BackfillScheduler {
                     let mut trial = Self {
                         immediate: false,
                         timelines: self.timelines.clone(),
+                        timelines_at: self.timelines_at,
                         max_jobs: 1,
                         last_outcome: HashMap::new(),
                         report_unplaced: false,
@@ -1104,7 +1110,7 @@ impl BackfillScheduler {
 impl BackfillScheduler {
     /// [`Scheduler::schedule`] at the caller's `now`, asking `admission` before every
     /// start so the caller can charge or refuse it. Reservation matching and
-    /// [`Self::planned_job_starts`] still read `Utc::now()`.
+    /// [`Self::planned_starts`] / [`Self::planned_job_starts`] use the same `now`.
     pub fn schedule_with(
         &mut self,
         pending: &[Job],
@@ -1199,7 +1205,7 @@ impl BackfillScheduler {
         admission: &mut dyn StartAdmission,
     ) -> Vec<Assignment> {
         if initialize {
-            self.init_timelines(cluster.nodes);
+            self.init_timelines(cluster.nodes, now);
 
             // Add current allocations to timelines. Real per-node end times (from
             // busy_until) replace the flat placeholder wherever known.
@@ -3981,6 +3987,48 @@ mod tests {
         assert!(start > Utc::now());
         // node002 is not idle right now, so it must not show up as "planned".
         assert!(!planned.contains_key("node002"));
+    }
+
+    #[test]
+    fn planned_starts_follow_the_pass_clock_not_the_real_one() {
+        let now = chrono::DateTime::from_timestamp(1_577_836_800, 0).expect("fixture time");
+        let mut sched = BackfillScheduler::new(100);
+        let mut nodes = make_nodes(2);
+        nodes[1].state = NodeState::Allocated;
+        nodes[1].alloc_resources = ResourceAllocations::with_scalar(64, 256_000);
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let mut big = make_job(7, 2, 1);
+        big.spec.exclusive = true;
+        let busy_until =
+            std::collections::HashMap::from([("node002".to_string(), now + Duration::minutes(30))]);
+        let cluster = ClusterState {
+            fabric: None,
+            preemption_handoffs: &std::collections::HashMap::new(),
+            busy_until: &busy_until,
+            partition_node_usage: &Default::default(),
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &spur_core::topology::TopologySet::default(),
+            script_placement_default: Default::default(),
+        };
+
+        assert!(sched
+            .schedule_with(&[big], &cluster, now, &mut AdmitAll)
+            .is_empty());
+
+        let start = now + Duration::minutes(30);
+        assert_eq!(sched.planned_starts().get("node001"), Some(&(7, start)));
+        let (mut held, planned_start) = sched
+            .planned_job_starts()
+            .remove(&7)
+            .expect("the job holds a future slot as of the pass's clock");
+        held.sort();
+        assert_eq!(held, vec!["node001", "node002"]);
+        assert_eq!(planned_start, start);
     }
 
     #[test]
@@ -7308,10 +7356,10 @@ mod tests {
             script_placement_default: Default::default(),
         };
         let mut scheduler = BackfillScheduler::new(100);
-        scheduler.init_timelines(state.nodes);
+        let now = Utc::now();
+        scheduler.init_timelines(state.nodes, now);
         let handoffs = HandoffGate::new(state.preemption_handoffs);
-        let suitable =
-            scheduler.find_suitable_nodes(&make_job(1, 1, 5), &state, &handoffs, Utc::now());
+        let suitable = scheduler.find_suitable_nodes(&make_job(1, 1, 5), &state, &handoffs, now);
         assert!(suitable.is_empty());
     }
 
