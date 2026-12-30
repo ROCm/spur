@@ -1007,12 +1007,15 @@ impl PassView {
             .unwrap_or_default();
         let partitions = cluster.get_partitions();
         cluster.warn_unknown_partition_topologies(&config, &partitions);
+        let busy_until = running_jobs_busy_until(cluster);
+        let holds = exclusive_topology_holds(cluster, &topologies, &partitions, &busy_until);
+        let topologies = topologies.with_exclusive_holds(holds);
         let view = Self {
             nodes,
             partitions,
             reservations,
             handoffs,
-            busy_until: running_jobs_busy_until(cluster),
+            busy_until,
             partition_node_usage: running_partition_usage(cluster),
             fabric: spur_sched::traits::FabricSchedulingContext { view },
             topologies,
@@ -1426,6 +1429,57 @@ pub(crate) fn running_jobs_busy_until(cluster: &ClusterManager) -> HashMap<Strin
         scheduler.effective_kill_wait_secs(),
         scheduler.effective_timeout_kill_wait_secs(),
     )
+}
+
+/// Nodes that share a base block with a running `--exclusive=topo` job, and
+/// when that job is expected to release them.
+fn exclusive_topology_holds(
+    cluster: &ClusterManager,
+    topologies: &spur_core::topology::TopologySet,
+    partitions: &[spur_core::partition::Partition],
+    busy_until: &HashMap<String, DateTime<Utc>>,
+) -> HashMap<String, DateTime<Utc>> {
+    let running = cluster.get_jobs(&JobFilter {
+        states: &[
+            spur_core::job::JobState::Running,
+            spur_core::job::JobState::Completing,
+        ],
+        ..Default::default()
+    });
+    let mut holds: HashMap<String, DateTime<Utc>> = HashMap::new();
+    for job in running.iter().filter(|job| job.spec.exclusive_topo) {
+        let partition = job
+            .effective_partition
+            .as_deref()
+            .or(job.spec.partition.as_deref());
+        let spur_sched::traits::PartitionTopology::Known(named) =
+            spur_sched::traits::partition_topology(topologies, partitions, partition)
+        else {
+            continue;
+        };
+        let Some(blocks) = spur_sched::topology::enforced_blocks(named) else {
+            continue;
+        };
+        let until = job
+            .allocated_nodes
+            .iter()
+            .filter_map(|node| busy_until.get(node))
+            .max()
+            .copied()
+            .unwrap_or_else(|| Utc::now() + chrono::Duration::hours(24));
+        let used: HashSet<&String> = job
+            .allocated_nodes
+            .iter()
+            .filter_map(|node| blocks.tree.node_switch.get(node))
+            .collect();
+        for (node, block) in &blocks.tree.node_switch {
+            if used.contains(block) && !job.allocated_nodes.contains(node) {
+                let held = holds.entry(node.clone()).or_insert(until);
+                *held = (*held).max(until);
+            }
+        }
+    }
+    holds
 }
 
 /// Slack past a grace deadline's kill wait before backfill counts the nodes free.
@@ -9069,6 +9123,7 @@ pub(crate) mod tests {
                     def_cpu_per_gpu: None,
                     topology: None,
                     def_segment_size: None,
+                    exclusive_topo: Default::default(),
                 }],
                 nodes: Vec::new(),
                 network: Default::default(),
@@ -11595,7 +11650,7 @@ pub(crate) mod tests {
             };
             cm.update_partition(
                 "p", None, None, None, None, None, None, None, false, None, None, None, None, None,
-                None, None, None, None, None, raise, None, None, None,
+                None, None, None, None, None, raise, None, None, None, None,
             )
             .unwrap();
             assert!(process_assignment(cm.clone(), planned, false).await);

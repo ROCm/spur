@@ -64,7 +64,7 @@ pub fn place_in_blocks<'a, T>(
     candidates: Vec<(T, DateTime<Utc>)>,
     needed_nodes: usize,
     blocks: &BlockTopology,
-    segments: Option<SegmentPlan>,
+    options: BlockOptions,
     required: impl Fn(&T) -> bool,
     name_of: impl Fn(&T) -> &'a str,
 ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
@@ -72,7 +72,7 @@ pub fn place_in_blocks<'a, T>(
         &candidates,
         needed_nodes,
         blocks,
-        segments,
+        options,
         required,
         name_of,
     )?;
@@ -97,6 +97,8 @@ struct BlockSearch {
     /// The job's segments and the level each one is placed at, as a job of
     /// the segment's size.
     segments: Option<(SegmentPlan, BlockLevels)>,
+    /// Nodes in each base block, for a job that uses only entirely free ones.
+    whole_block_sizes: Option<Vec<usize>>,
     needed: usize,
     block_count: usize,
 }
@@ -106,7 +108,7 @@ impl BlockSearch {
         candidates: &[(T, DateTime<Utc>)],
         needed: usize,
         blocks: &BlockTopology,
-        segments: Option<SegmentPlan>,
+        options: BlockOptions,
         required: impl Fn(&T) -> bool,
         name_of: impl Fn(&T) -> &'a str,
     ) -> Result<Self, TopologyUnplaced> {
@@ -135,18 +137,34 @@ impl BlockSearch {
         if required_ids.iter().any(|&i| bblock_of[i].is_none()) || required_ids.len() > needed {
             return Err(TopologyUnplaced);
         }
-        let segments = segments.filter(|plan| plan.size > 0 && plan.size < needed);
+        let segments = options
+            .segments
+            .filter(|plan| plan.size > 0 && plan.size < needed);
         if let Some(plan) = segments {
             // Slurm does not support a partial node list beside segments.
             if !needed.is_multiple_of(plan.size) || !required_ids.is_empty() {
                 return Err(TopologyUnplaced);
             }
         }
+        let whole_block_sizes = options.whole_blocks.then(|| {
+            blocks
+                .order
+                .iter()
+                .map(|name| {
+                    blocks
+                        .tree
+                        .switches
+                        .get(name)
+                        .map_or(0, |sw| sw.nodes.len())
+                })
+                .collect()
+        });
         let starts: Vec<DateTime<Utc>> = candidates.iter().map(|(_, start)| *start).collect();
         Ok(Self {
             required_ready: required_ids.iter().map(|&i| starts[i]).max(),
             levels: BlockLevels::new(blocks, needed),
             segments: segments.map(|plan| (plan, BlockLevels::new(blocks, plan.size))),
+            whole_block_sizes,
             block_count: blocks.order.len(),
             bblock_of,
             starts,
@@ -200,7 +218,8 @@ impl BlockSearch {
         ))
     }
 
-    /// Nodes free by `time` per base block, `None` before every required node is.
+    /// Nodes free by `time` per base block, `None` before every required node
+    /// is. A whole-block job sees only base blocks free in full.
     fn available_at(&self, time: DateTime<Utc>) -> Option<Vec<Vec<usize>>> {
         if self.required_ready.is_some_and(|ready| ready > time) {
             return None;
@@ -209,6 +228,13 @@ impl BlockSearch {
         for (i, block) in self.bblock_of.iter().enumerate() {
             if let Some(block) = block.filter(|_| self.starts[i] <= time) {
                 available[block].push(i);
+            }
+        }
+        if let Some(sizes) = &self.whole_block_sizes {
+            for (nodes, &size) in available.iter_mut().zip(sizes) {
+                if nodes.len() < size {
+                    nodes.clear();
+                }
             }
         }
         Some(available)
@@ -253,6 +279,14 @@ pub fn segment_plan(
         spread: job.spec.spread_segments,
         consolidate: job.spec.consolidate_segments,
     })
+}
+
+/// What a block placement must also honor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockOptions {
+    pub segments: Option<SegmentPlan>,
+    /// `--exclusive=topo`: only base blocks whose every node is free.
+    pub whole_blocks: bool,
 }
 
 /// How a job splits into segments of a block topology (Slurm `--segment`).
@@ -1280,7 +1314,7 @@ mod tests {
             candidates,
             needed,
             blocks,
-            None,
+            BlockOptions::default(),
             |n| required.contains(n),
             |n| *n,
         )
@@ -1306,7 +1340,10 @@ mod tests {
             candidates,
             needed,
             &four_blocks(sizes),
-            Some(plan),
+            BlockOptions {
+                segments: Some(plan),
+                whole_blocks: false,
+            },
             |_| false,
             |n| *n,
         )
@@ -1330,6 +1367,27 @@ mod tests {
             .iter()
             .map(|n| (n[1..].parse::<usize>().unwrap() - 1) / 4)
             .collect()
+    }
+
+    #[test]
+    fn exclusive_topology_only_uses_entirely_free_base_blocks() {
+        let candidates = free_except(&["n1"])
+            .into_iter()
+            .map(|(name, minutes)| (name, at(minutes)))
+            .collect();
+        let options = BlockOptions {
+            segments: None,
+            whole_blocks: true,
+        };
+        let placed =
+            place_in_blocks(candidates, 2, &four_blocks("4"), options, |_| false, |n| *n).unwrap();
+        let names: Vec<&str> = placed.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            blocks_used(&names),
+            BTreeSet::from([1]),
+            "b0 has a busy node"
+        );
+        assert!(placed.iter().all(|(_, start)| *start == at(0)));
     }
 
     #[test]
@@ -1378,7 +1436,7 @@ mod tests {
         candidates: Vec<(T, DateTime<Utc>)>,
         needed_nodes: usize,
         blocks: &BlockTopology,
-        segments: Option<SegmentPlan>,
+        options: BlockOptions,
         required: impl Fn(&T) -> bool,
         name_of: impl Fn(&T) -> &'a str,
     ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
@@ -1408,7 +1466,9 @@ mod tests {
         {
             return Err(TopologyUnplaced);
         }
-        let segments = segments.filter(|plan| plan.size > 0 && plan.size < needed_nodes);
+        let segments = options
+            .segments
+            .filter(|plan| plan.size > 0 && plan.size < needed_nodes);
         if segments
             .is_some_and(|plan| !needed_nodes.is_multiple_of(plan.size) || !required_ids.is_empty())
         {
@@ -1432,6 +1492,14 @@ mod tests {
             for (i, block) in bblock_of.iter().enumerate() {
                 if let Some(block) = block.filter(|_| candidates[i].1 <= time) {
                     available[block].push(i);
+                }
+            }
+            if options.whole_blocks {
+                for (name, nodes) in blocks.order.iter().zip(&mut available) {
+                    if blocks.tree.switches.get(name).map(|sw| sw.nodes.len()) != Some(nodes.len())
+                    {
+                        nodes.clear();
+                    }
                 }
             }
             let picked = match segments {
@@ -1468,15 +1536,10 @@ mod tests {
     /// Seeded block topologies: 5 base blocks of 3 nodes (`n0`-`n14`, the
     /// last level partial) under varied `block_sizes`, and 6 of 4 nodes, each
     /// with one node outside every block. Nodes have a few distinct starts,
-    /// some are required, and half the jobs are in segments.
+    /// some are required, half the jobs are in segments, and some use only
+    /// whole base blocks.
     fn random_block_cases(
-        mut check: impl FnMut(
-            &BlockTopology,
-            &[(&str, DateTime<Utc>)],
-            usize,
-            &[&str],
-            Option<SegmentPlan>,
-        ),
+        mut check: impl FnMut(&BlockTopology, &[(&str, DateTime<Utc>)], usize, &[&str], BlockOptions),
     ) {
         let names: Vec<String> = (0..25).map(|n| format!("n{n}")).collect();
         let mut seed: u64 = 0xb10c;
@@ -1524,7 +1587,11 @@ mod tests {
                 if segments.is_some() && next(2) == 0 {
                     required.clear();
                 }
-                check(&blocks, &candidates, needed, &required, segments);
+                let options = BlockOptions {
+                    segments,
+                    whole_blocks: next(3) == 0,
+                };
+                check(&blocks, &candidates, needed, &required, options);
             }
         }
     }
@@ -1535,14 +1602,14 @@ mod tests {
 
     #[test]
     fn block_search_places_as_a_scan_of_every_start_would() {
-        random_block_cases(|blocks, candidates, needed, required, segments| {
+        random_block_cases(|blocks, candidates, needed, required, options| {
             let is_required = |name: &&str| required.contains(name);
             assert_eq!(
                 place_in_blocks(
                     candidates.to_vec(),
                     needed,
                     blocks,
-                    segments,
+                    options,
                     is_required,
                     name_of_str
                 ),
@@ -1550,11 +1617,11 @@ mod tests {
                     candidates.to_vec(),
                     needed,
                     blocks,
-                    segments,
+                    options,
                     is_required,
                     name_of_str
                 ),
-                "{candidates:?} needed {needed} required {required:?} {segments:?} sizes {:?}",
+                "{candidates:?} needed {needed} required {required:?} {options:?} sizes {:?}",
                 blocks.block_sizes
             );
         });
@@ -1562,13 +1629,13 @@ mod tests {
 
     #[test]
     fn block_fit_never_turns_off_as_time_passes() {
-        random_block_cases(|blocks, candidates, needed, required, segments| {
+        random_block_cases(|blocks, candidates, needed, required, options| {
             let is_required = |name: &&str| required.contains(name);
             let Ok(search) = BlockSearch::new(
                 candidates,
                 needed,
                 blocks,
-                segments,
+                options,
                 is_required,
                 name_of_str,
             ) else {
@@ -1581,7 +1648,7 @@ mod tests {
                 .collect();
             assert!(
                 fits.windows(2).all(|pair| pair[0] <= pair[1]),
-                "{fits:?} for {candidates:?} needed {needed} required {required:?} {segments:?} \
+                "{fits:?} for {candidates:?} needed {needed} required {required:?} {options:?} \
                  sizes {:?}",
                 blocks.block_sizes
             );
@@ -1694,7 +1761,15 @@ mod tests {
         fn name_of<'n>(name: &&'n str) -> &'n str {
             name
         }
-        let placed = place_in_blocks(candidates, 36, &blocks, None, |_| false, name_of).unwrap();
+        let placed = place_in_blocks(
+            candidates,
+            36,
+            &blocks,
+            BlockOptions::default(),
+            |_| false,
+            name_of,
+        )
+        .unwrap();
         assert_eq!(placed.iter().map(|(_, start)| *start).max(), Some(at(60)));
         let racks: BTreeSet<&str> = placed.iter().map(|(name, _)| &name[..2]).collect();
         assert_eq!(racks.len(), 2, "{racks:?}");

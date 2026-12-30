@@ -310,10 +310,12 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
    * - ``--exclude``
      - ``-x``
      - Exclude specific nodes from the allocation.
-   * - ``--exclusive``
+   * - ``--exclusive[=topo]``
      -
      - Do not share allocated nodes with other jobs. The job is allocated every
-       device of every kind on its nodes. Default off.
+       device of every kind on its nodes. ``=topo`` also keeps other jobs off the
+       rest of its topology base blocks (block topologies only). ``=user`` and
+       ``=mcs`` are not supported. Default off.
    * - ``--topology``
      -
      - Prefer locality with ``block`` or ``tree``; ``none`` skips the hint.
