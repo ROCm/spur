@@ -78,6 +78,9 @@ pub struct Partition {
     /// Named topology placement uses here; `None` is the cluster default.
     #[serde(default)]
     pub topology: Option<String>,
+    /// Slurm `DefSegmentSize`: the segment size of a job that requests none.
+    #[serde(default)]
+    pub def_segment_size: Option<u32>,
 }
 
 impl Partition {
@@ -364,6 +367,7 @@ impl Default for Partition {
             def_mem_per_gpu: None,
             def_cpu_per_gpu: None,
             topology: None,
+            def_segment_size: None,
         }
     }
 }

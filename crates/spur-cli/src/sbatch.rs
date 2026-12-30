@@ -191,6 +191,18 @@ pub struct SbatchArgs {
     #[arg(long, overrides_with = "switches")]
     pub switches: Option<String>,
 
+    /// Nodes per segment of a block topology allocation (0 = no segments)
+    #[arg(long, overrides_with = "segment")]
+    pub segment: Option<u32>,
+
+    /// Keep segments on separate base blocks
+    #[arg(long, overrides_with = "spread_segments")]
+    pub spread_segments: bool,
+
+    /// Place every segment inside one block that holds the whole job
+    #[arg(long, overrides_with = "consolidate_segments")]
+    pub consolidate_segments: bool,
+
     /// Output file open mode: "truncate" (default) or "append"
     #[arg(long, overrides_with = "open_mode")]
     pub open_mode: Option<String>,
@@ -439,6 +451,13 @@ fn resolve_sbatch_env(matches: &ArgMatches, args: &mut SbatchArgs) -> clap::erro
         &["SPUR_REQ_SWITCH", "SBATCH_REQ_SWITCH"],
         &["SPUR_WAIT4SWITCH", "SBATCH_WAIT4SWITCH"],
     );
+    apply_parsed_opt(
+        matches,
+        "segment",
+        &["SBATCH_SEGMENT_SIZE"],
+        &mut args.segment,
+    )
+    .map_err(|e| clap_err(clap::error::ErrorKind::ValueValidation, e))?;
     apply_str(
         matches,
         "job_name",
@@ -671,6 +690,9 @@ fn merge_resolved(cli_matches: &clap::ArgMatches, cli: SbatchArgs, dir: SbatchAr
         .take()
         .filter(|_| !is_default(cli_matches, "switches"));
     out.switches = crate::switches::merge(cli_switches.as_deref(), dir.switches.as_deref());
+    fallback!(segment, "segment");
+    fallback!(spread_segments, "spread_segments");
+    fallback!(consolidate_segments, "consolidate_segments");
     fallback!(open_mode, "open_mode");
     fallback!(mpi, "mpi");
     fallback!(script_placement, "script_placement");
@@ -1137,6 +1159,9 @@ fn build_sbatch_job_spec_from(
         topology: args.topology.clone().unwrap_or_default(),
         req_switch,
         wait4switch,
+        segment_size: args.segment.unwrap_or(0),
+        spread_segments: args.spread_segments,
+        consolidate_segments: args.consolidate_segments,
         host_network: false,
         privileged: false,
         host_ipc: false,
@@ -1501,6 +1526,26 @@ mod tests {
         let argv = ["sbatch", "--switches=0", "--wrap", "hostname"].map(String::from);
         let args = resolve_sbatch_args(&[], &argv).expect("args");
         assert!(build_sbatch_job_spec(args, None, "sbatch").is_err());
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn segment_options_reach_the_job_spec() {
+        let env = EnvGuard::new();
+        let spec_for = |cli: &[&str]| {
+            let mut argv = vec!["sbatch"];
+            argv.extend_from_slice(cli);
+            argv.extend_from_slice(&["--wrap", "hostname"]);
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            let args = resolve_sbatch_args(&[], &argv).expect("args");
+            build_sbatch_job_spec(args, None, "sbatch").expect("spec")
+        };
+        let spec = spec_for(&["--segment=4", "--spread-segments", "--consolidate-segments"]);
+        assert_eq!(spec.segment_size, 4);
+        assert!(spec.spread_segments && spec.consolidate_segments);
+        env.set("SBATCH_SEGMENT_SIZE", "2");
+        assert_eq!(spec_for(&[]).segment_size, 2);
+        assert_eq!(spec_for(&["--segment=8"]).segment_size, 8);
     }
 
     #[test]

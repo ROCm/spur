@@ -133,6 +133,9 @@ impl JobSpec {
                 count,
                 max_wait_secs: spec.wait4switch,
             }),
+            segment_size: given(spec.segment_size),
+            spread_segments: spec.spread_segments,
+            consolidate_segments: spec.consolidate_segments,
             host_network: spec.host_network,
             privileged: spec.privileged,
             host_ipc: spec.host_ipc,
@@ -222,6 +225,9 @@ impl JobSpec {
             topology: self.topology.clone().unwrap_or_default(),
             req_switch: self.switches.map_or(0, |switches| switches.count),
             wait4switch: self.switches.and_then(|switches| switches.max_wait_secs),
+            segment_size: self.segment_size.unwrap_or_default(),
+            spread_segments: self.spread_segments,
+            consolidate_segments: self.consolidate_segments,
             host_network: self.host_network,
             privileged: self.privileged,
             host_ipc: self.host_ipc,
@@ -475,6 +481,9 @@ mod tests {
                 count: 2,
                 max_wait_secs: Some(90),
             }),
+            segment_size: Some(4),
+            spread_segments: true,
+            consolidate_segments: true,
             host_network: true,
             privileged: true,
             host_ipc: true,
@@ -625,6 +634,9 @@ mod tests {
             topology: "tree".into(),
             req_switch: 2,
             wait4switch: Some(90),
+            segment_size: 4,
+            spread_segments: true,
+            consolidate_segments: true,
             host_network: true,
             privileged: true,
             host_ipc: true,
@@ -649,7 +661,7 @@ mod tests {
     #[test]
     fn each_flag_is_sent_and_read_as_itself() {
         type Flag = (fn(&mut JobSpec) -> &mut bool, fn(&proto::JobSpec) -> bool);
-        let flags: [Flag; 15] = [
+        let flags: [Flag; 17] = [
             (|spec| &mut spec.requeue, |wire| wire.requeue),
             (|spec| &mut spec.exclusive, |wire| wire.exclusive),
             (|spec| &mut spec.hold, |wire| wire.hold),
@@ -661,6 +673,14 @@ mod tests {
                 |wire| wire.client_keepalive,
             ),
             (|spec| &mut spec.spread_job, |wire| wire.spread_job),
+            (
+                |spec| &mut spec.spread_segments,
+                |wire| wire.spread_segments,
+            ),
+            (
+                |spec| &mut spec.consolidate_segments,
+                |wire| wire.consolidate_segments,
+            ),
             (|spec| &mut spec.host_network, |wire| wire.host_network),
             (|spec| &mut spec.host_ipc, |wire| wire.host_ipc),
             (|spec| &mut spec.privileged, |wire| wire.privileged),

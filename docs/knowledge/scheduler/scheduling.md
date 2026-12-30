@@ -107,11 +107,20 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   runs of base blocks in file order; none big enough means the whole topology), earliest start,
   then fewest available nodes, with at most `BlockLevels::max_lower` (job size over the next
   smaller level's size, rounded up) of the smaller blocks, required ones counted first.
-  `place_in_blocks` bisects the distinct starts (`BlockSearch::group_at`), which is sound only
+  `place_in_blocks` bisects the distinct starts (`BlockSearch::fits_at`), which is sound only
   while fit stays monotone in time; keep any new block rule monotone or go back to a scan. Nodes outside every base block are never used. `TopoOptional` does
   not apply to blocks, as in Slurm, whose block plugin ignores it. Placement levels and the
   `AggregatedBlock=` records of `scontrol show topology` both come from
   `BlockTopology::level_units` (`aggregated_blocks` builds the records); change them together.
+  `SegmentPlan` (job `segment_size`, else the partition's `def_segment_size`) places each segment
+  as its own block job, with its own `BlockLevels` (so its own `max_lower`). The plan
+  (`topology::segment_plan`) is part of the `EnforcedBlocks` shape, so partitions with different
+  segment defaults split per-partition planning only where blocks apply, and a job that falls
+  through to the normal shapes ignores it. Consolidated segments try every block that holds the
+  whole job (`BlockLevels::fitting_groups`), best fit first: keeping only the best-fitting one
+  would let fit turn off as nodes free up and break the bisection. Trials pay 2 · (2 · needed +
+  segments) more per node, for the probe and the fill, and blocks · (blocks + 1) per segment,
+  times blocks when consolidated.
 - `--switches` (`JobSpec::switches`) caps the leaves until `switch_deadline`, the wait's end
   counted from `Job::switch_wait_since`. The wait is resolved against `max_switch_wait_secs` at
   submit, because the scheduler has no config. A switch request also opts a job into the tree under
