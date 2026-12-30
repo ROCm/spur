@@ -2514,7 +2514,7 @@ message CreateJobStepRequest {
   uint32 job_id = 1;
   repeated string command = 2;
   uint32 num_tasks = 3;
-  uint32 cpus_per_task = 4;
+  uint32 cpus_per_task = 4;   // 0 = unset; the step takes its job's
   bool overlap = 5;           // Share resources with existing step (--overlap)
   bool pty = 6;               // Allocate a PTY for the step
   WindowSize winsize = 7;     // Initial terminal dimensions

@@ -4008,7 +4008,10 @@ impl SlurmController for ControllerService {
             name: req.command.join(" "),
             state: spur_core::step::StepState::Running,
             num_tasks: req.num_tasks.max(1),
-            cpus_per_task: req.cpus_per_task.max(1),
+            cpus_per_task: match req.cpus_per_task {
+                0 => job.spec.cpus_per_task.max(1),
+                typed => typed,
+            },
             resources: spur_core::resource::ResourceAllocations::default(),
             nodes: step_nodes.clone(),
             distribution: spur_core::step::TaskDistribution::Block,
@@ -13186,6 +13189,35 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_without_cpus_per_task_takes_the_jobs() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let svc = test_service(&dir).await;
+        let spec = spur_core::job::JobSpec {
+            user: "u".into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 4,
+            work_dir: "/tmp".into(),
+            ..Default::default()
+        };
+        let job_id = running_job(&svc, spec).await;
+        for (asked, recorded) in [(0, 4), (2, 2)] {
+            let request = CreateJobStepRequest {
+                job_id,
+                command: vec!["hostname".into()],
+                num_tasks: 1,
+                cpus_per_task: asked,
+                user: "u".into(),
+                ..Default::default()
+            };
+            let created = svc.create_job_step(Request::new(request)).await;
+            let step_id = created.expect("create the step").into_inner().step_id;
+            let step = svc.cluster.get_step(job_id, step_id).expect("the step");
+            assert_eq!(step.cpus_per_task, recorded);
+        }
+    }
+
     // A step marked as the job's shell ends the job when its session exits, so
     // the mark only sticks on a standalone `srun --pty` job's PTY step.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15892,6 +15924,22 @@ mod tests {
         interactive: bool,
         k8s: Option<spur_core::k8s_job::K8sJobSpec>,
     ) -> u32 {
+        let spec = spur_core::job::JobSpec {
+            name: "owned".into(),
+            user: owner.into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            cpus_per_task: 1,
+            work_dir: "/tmp".into(),
+            interactive,
+            exclusive: k8s.is_some(),
+            k8s,
+            ..Default::default()
+        };
+        running_job(svc, spec).await
+    }
+
+    async fn running_job(svc: &ControllerService, spec: spur_core::job::JobSpec) -> u32 {
         use spur_core::resource::{ResourceAllocations, ResourceSet};
 
         svc.cluster
@@ -15920,18 +15968,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
-        let spec = spur_core::job::JobSpec {
-            name: "owned".into(),
-            user: owner.into(),
-            num_nodes: 1,
-            num_tasks: 1,
-            cpus_per_task: 1,
-            work_dir: "/tmp".into(),
-            interactive,
-            exclusive: k8s.is_some(),
-            k8s,
-            ..Default::default()
-        };
         let job_id = svc.cluster.submit_job(spec).unwrap().job_id;
 
         let res = ResourceAllocations::with_scalar(1, 1000);

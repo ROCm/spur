@@ -904,7 +904,7 @@ async fn dispatch_step(
             job_id,
             command: args.command.clone(),
             num_tasks: ntasks,
-            cpus_per_task: args.resources.cpus_per_task.unwrap_or(1),
+            cpus_per_task: args.resources.cpus_per_task.unwrap_or(0),
             overlap: args.overlap,
             pty: false,
             winsize: None,
@@ -1714,7 +1714,7 @@ pub(crate) async fn run_interactive_pty(
                         job_id,
                         command: command.clone(),
                         num_tasks: 1,
-                        cpus_per_task: 1,
+                        cpus_per_task: 0,
                         // A PTY step always shares the allocation it runs in.
                         overlap: true,
                         pty: true,
@@ -2701,7 +2701,7 @@ mod tests {
         );
         assert_eq!(
             capture.create_step_cpus_per_task(),
-            1,
+            0,
             "the step's own -c must never reach the request; it shares the job's"
         );
     }
@@ -4440,6 +4440,21 @@ mod tests {
             "RunStep must carry the step id returned by CreateJobStep"
         );
         assert_eq!(result.exit_code, crate::mock_controller::MOCK_EXIT_CODE);
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn a_step_leaves_its_cpus_to_its_job_unless_told() {
+        let _env = EnvGuard::new();
+        for (argv, sent) in [
+            (&["srun", "hostname"][..], 0),
+            (&["srun", "-c", "2", "hostname"], 2),
+        ] {
+            let (addr, capture) = crate::mock_controller::spawn().await;
+            let mut client = crate::mock_controller::client(addr).await;
+            dispatch_with(&mut client, argv).await.expect("a step");
+            assert_eq!(capture.create_step_cpus_per_task(), sent);
+        }
     }
 
     /// srun retries a busy share itself, so the controller must not record it

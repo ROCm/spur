@@ -59,7 +59,8 @@ Common options:
        ``SPUR_NTASKS`` / ``SLURM_NTASKS`` unless ``-n`` is typed.
    * - ``--cpus-per-task``
      - ``-c``
-     - CPUs per task. Default ``1``.
+     - CPUs per task. Standalone default ``1``; a nested step inherits the
+       job's unless ``-c`` is typed.
    * - ``--gres``
      -
      - Generic resources, e.g. ``gpu:8``.
