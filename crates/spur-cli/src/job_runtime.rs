@@ -120,8 +120,9 @@ pub(crate) async fn wait_for_start(
             reason = job.state_reason;
             eprintln!("{tool}: job {job_id} pending ({reason})");
         }
-        // Only an answer counts: while no controller gives one, the job could not be cancelled.
-        if limit.is_over() {
+        // A job keeps waiting for its nodes to be prepared once it has them. And only an answer
+        // counts: while no controller gives one, the job could not be cancelled.
+        if limit.is_over() && job.nodelist.is_empty() {
             eprintln!("{tool}: cancelling job {job_id}...");
             cancel(watch.client, controllers, job_id, submit_user, tool).await;
             bail!("job {job_id} {limit}");
@@ -479,7 +480,8 @@ mod tests {
         }
     }
 
-    /// `--immediate` asks for resources, which a job that is being dispatched has.
+    /// `--immediate` asks for resources. The controller gives a job its nodes while it is still
+    /// pending, and then runs the prolog on them.
     #[tokio::test]
     async fn only_a_job_without_resources_is_given_up_when_the_time_is_over() {
         let look = |state: JobState, nodelist: &str| {
@@ -491,13 +493,15 @@ mod tests {
             })
         };
         let running = || look(JobState::JobRunning, "n1");
+        let prepared = || look(JobState::JobPending, "n1");
         let dispatched = || look(JobState::JobRunning, "");
         let queued = || look(JobState::JobPending, "");
         for (looks, cancels) in [
             (vec![running()], 0),
+            (vec![prepared(), running()], 0),
             (vec![dispatched(), running()], 0),
             (vec![queued(), running()], 1),
-            (vec![dispatched(), queued(), running()], 1),
+            (vec![prepared(), queued(), running()], 1),
         ] {
             TEST_POLL_INTERVAL.set(Duration::from_millis(1));
             let (addr, capture) = mock_controller::spawn().await;

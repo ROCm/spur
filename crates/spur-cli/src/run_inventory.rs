@@ -68,6 +68,7 @@ const SRUN: &[&str] = &["srun", "hostname"];
 const PTY: &[&str] = &["srun", "--pty", "bash"];
 const ATTACH: &[&str] = &["srun", "--jobid=42", "--overlap", "bash"];
 const SHELL_ON_NODE: &[&str] = &["salloc", "--interactive-step"];
+const SALLOC_SOON: &[&str] = &["salloc", "--immediate=60"];
 const SALLOC_NOW: &[&str] = &["salloc", "--immediate"];
 const SRUN_NOW: &[&str] = &["srun", "--immediate", "hostname"];
 const NOHUP_SRUN: &[&str] = &["nohup", "srun", "hostname"];
@@ -277,7 +278,7 @@ fn runs() -> Vec<Run> {
         .inner(7)
         .hooks(),
         run(
-            SALLOC_NOW,
+            SALLOC_SOON,
             "a job that starts in time",
             [queued(), running()],
         ),
