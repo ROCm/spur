@@ -306,10 +306,12 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
        :ref:`submit-topology`.
    * - ``--nodelist``
      - ``-w``
-     - Request a specific list of nodes.
+     - Request a specific list of nodes. Accepts topology hostlist functions
+       such as ``blockwith{node1}`` (see :doc:`/admin-guide/topology`).
    * - ``--exclude``
      - ``-x``
-     - Exclude specific nodes from the allocation.
+     - Exclude specific nodes from the allocation. Accepts topology hostlist
+       functions.
    * - ``--exclusive[=topo]``
      -
      - Do not share allocated nodes with other jobs. The job is allocated every
