@@ -50,6 +50,12 @@ pub fn job_to_json(job: &Job) -> serde_json::Value {
         "standard_error": job.resolved_stderr(),
         "priority": job.priority,
         "qos": job.spec.qos,
+        "required_switches": job.spec.switches.map(|s| s.count),
+        "wait_for_switch": job.spec.switches.and_then(|s| s.max_wait_secs),
+        "segment_size": job.spec.segment_size,
+        "spread_segments": job.spec.spread_segments,
+        "consolidate_segments": job.spec.consolidate_segments,
+        "exclusive_topo": job.spec.exclusive_topo,
     })
 }
 
@@ -120,6 +126,9 @@ pub fn partition_to_json(part: &Partition) -> serde_json::Value {
         "def_mem_per_cpu": part.def_mem_per_cpu,
         "def_mem_per_gpu": part.def_mem_per_gpu,
         "def_cpu_per_gpu": part.def_cpu_per_gpu,
+        "topology": part.topology,
+        "def_segment_size": part.def_segment_size,
+        "exclusive_topo": part.exclusive_topo,
     })
 }
 
@@ -276,6 +285,40 @@ mod tests {
         let json = partition_to_json(&part);
         assert_eq!(json["allow_accounts"], serde_json::json!(["research"]));
         assert_eq!(json["deny_accounts"], serde_json::json!(["student"]));
+    }
+
+    #[test]
+    fn rest_reports_topology_fields() {
+        let job = Job::new(
+            7,
+            spur_core::job::JobSpec {
+                switches: Some(spur_core::job::SwitchRequest {
+                    count: 1,
+                    max_wait_secs: Some(60),
+                }),
+                segment_size: Some(4),
+                exclusive_topo: true,
+                ..Default::default()
+            },
+        );
+        let json = job_to_json(&job);
+        assert_eq!(json["required_switches"], 1);
+        assert_eq!(json["wait_for_switch"], 60);
+        assert_eq!(json["segment_size"], 4);
+        assert_eq!(json["exclusive_topo"], true);
+        assert!(job_to_json(&Job::new(8, Default::default()))["required_switches"].is_null());
+
+        let part = Partition {
+            topology: Some("rack".into()),
+            def_segment_size: Some(2),
+            exclusive_topo: true,
+            ..Default::default()
+        };
+        let json = partition_to_json(&part);
+        assert_eq!(json["topology"], "rack");
+        assert_eq!(json["def_segment_size"], 2);
+        assert_eq!(json["exclusive_topo"], true);
+        assert!(partition_to_json(&Partition::default())["topology"].is_null());
     }
 
     #[test]
