@@ -17610,7 +17610,7 @@ mod tests {
         let step_id = 4;
         // The spool path is keyed by job and step alone, so a file left by an
         // earlier run of this test would read as one this run opened.
-        crate::executor::cleanup_step_spool(job_id, step_id);
+        crate::executor::cleanup_job_spool(job_id);
 
         let req = Request::new(RunCommandRequest {
             command: vec!["true".into()],

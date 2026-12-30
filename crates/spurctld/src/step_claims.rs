@@ -27,8 +27,9 @@ pub(crate) enum ClaimVerdict {
     Busy {
         message: String,
     },
+    /// Every node that refused, and why.
     Refused {
-        failures: Vec<Status>,
+        failures: Vec<(String, Status)>,
     },
 }
 
@@ -43,7 +44,7 @@ pub(crate) fn classify(results: Vec<(String, Result<(), Status>)>) -> ClaimVerdi
             Err(status) if spur_proto::is_step_share_busy(&status) => {
                 busy_message.get_or_insert(status.message().to_string());
             }
-            Err(status) => failures.push(status),
+            Err(status) => failures.push((node_name, status)),
         }
     }
     if !failures.is_empty() {
@@ -257,7 +258,9 @@ mod tests {
         ]) {
             ClaimVerdict::Refused { failures } => {
                 assert_eq!(failures.len(), 1);
-                assert_eq!(failures[0].code(), tonic::Code::InvalidArgument);
+                let (node, status) = &failures[0];
+                assert_eq!(node, "n2");
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
             }
             _ => panic!("expected Refused"),
         }

@@ -27,6 +27,14 @@ Inside an allocation, a bare ``srun`` inherits the allocation's size
 (``--ntasks``, ``--cpus-per-task``, nodes, partition, account, QOS), so it runs
 at the allocation's scale unless you override on the command line.
 
+If the command cannot start on a node, for example because its container image is
+missing there, ``srun`` prints the reason and exits non-zero:
+
+.. code-block:: text
+
+   srun: node node1: container image '/images/train.sqsh' not found in [/var/spool/spur/images]. ...
+   srun: step 42.0 failed with exit code 1
+
 A step is named after the command line that created it. That name is stored
 capped at 256 bytes, so a longer command line is truncated on a character
 boundary and ends in ``...`` where ``scontrol show step`` prints it. The step

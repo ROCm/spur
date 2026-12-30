@@ -4889,9 +4889,12 @@ impl SlurmController for ControllerService {
                     if let Some(guard) = claim_release_guard.as_mut() {
                         guard.disarm();
                     }
-                    let failure_codes: Vec<Code> = failures.iter().map(|s| s.code()).collect();
-                    let messages: Vec<String> =
-                        failures.iter().map(|s| s.message().to_string()).collect();
+                    let failure_codes: Vec<Code> =
+                        failures.iter().map(|(_, status)| status.code()).collect();
+                    let messages: Vec<String> = failures
+                        .iter()
+                        .map(|(node, status)| format!("node {node}: {}", status.message()))
+                        .collect();
                     return finish_failed_step(
                         &self.cluster,
                         job_id,
@@ -4902,7 +4905,7 @@ impl SlurmController for ControllerService {
                         1,
                         false,
                         String::new(),
-                        format!("srun step dispatch errors:\n{}\n", messages.join("\n")),
+                        String::new(),
                         req.resources.as_ref(),
                     );
                 }
@@ -5152,8 +5155,7 @@ impl SlurmController for ControllerService {
                         reawait_step(&agent_addr, job_id, run_attempt, step_id, &step_user).await?
                     }
                     Err(error) => {
-                        let message =
-                            format!("run_command on {} failed: {}", node_name, error.message());
+                        let message = format!("node {node_name}: {}", error.message());
                         // Status::new drops metadata, so the busy marker must be
                         // reapplied rather than just carried on the rewrapped error.
                         return Err(if spur_proto::is_step_share_busy(&error) {
@@ -5229,14 +5231,6 @@ impl SlurmController for ControllerService {
                     }
                 }
             }
-        }
-
-        if !dispatch_errors.is_empty() {
-            max_exit = max_exit.max(1);
-            stderr.push_str(&format!(
-                "srun step dispatch errors:\n{}\n",
-                dispatch_errors.join("\n")
-            ));
         }
 
         if needs_pmix_prepare {
@@ -6340,7 +6334,8 @@ fn finish_failed_step(
         stdout,
         stderr,
         node: ran_nodes.join(","),
-        warnings: Vec::new(),
+        // srun prints these always, but `stderr` only if it did not follow the output live.
+        warnings: dispatch_errors.to_vec(),
         oom_killed,
     }))
 }
@@ -17842,7 +17837,9 @@ mod tests {
             .expect("a plain step's refusal still returns Ok so srun runs its epilog")
             .into_inner();
         assert_eq!(resp.exit_code, 1);
-        assert!(resp.stderr.contains("bad step args"), "{}", resp.stderr);
+        // Not in `stderr`, which srun leaves out for a step whose output it followed live.
+        assert_eq!(resp.warnings, ["node n1: bad step args"]);
+        assert_eq!(resp.stderr, "");
         let step = svc
             .cluster
             .get_steps(job_id)
@@ -18279,6 +18276,8 @@ mod tests {
             .expect("an agent without ClaimStep fails the step rather than dispatching to it")
             .into_inner();
         assert_eq!(response.exit_code, 1);
+        assert_eq!(response.warnings, ["node n1: ClaimStep"]);
+        assert_eq!(response.stderr, "");
         assert_eq!(
             claims.lock().unwrap().len(),
             2,

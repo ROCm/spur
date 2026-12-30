@@ -230,7 +230,8 @@ The supervisor's teardown order after the workload exits:
    reaped. A step with a cgroup reaps it instead. A step with a container rootfs then
    removes it.
    The lifetime-owning step also removes the job spool; a step's spool
-   outlives it so the agent can still read its output.
+   outlives it so the agent can still read its output. That holds for a failed
+   launch too: its reason is in the step's error stream and nowhere else srun looks.
 6. For the step owning the job's lifetime only: node epilog (`[hooks] epilog`,
    root) and SPANK `TaskExit`/`JobEpilog`. Then append `EpilogCompleted`.
 7. Push `StepdCompleted` to `spurd` on `<state_dir>/runtime/agent.sock`. On
