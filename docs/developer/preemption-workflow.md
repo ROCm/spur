@@ -351,8 +351,13 @@ L0 REPEAT EACH SCHEDULER CYCLE
     |       |
     |       +-- Removed any victims? REPEAT L2; otherwise finish.
     |
-    |   Remaining verified victims -> step 6.
+    |   Remaining verified victims -> check X again on fresh state.
+    |       X no longer waits -> no eviction.
+    |       X fits with nobody evicted, or unknown -> no eviction, once per job.
+    |       Otherwise, or X was called off before -> step 6.
     |   Any work/input/search limit reached -> defer X; no eviction.
+    |   Pass out of time before X -> stop; X and the jobs behind it get
+    |   turns in the next passes, between those at the queue front.
     |
     +-- 6. ACTUAL PREEMPTION [verified nonempty set only]
     |   |

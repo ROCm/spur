@@ -10,6 +10,7 @@ cluster_name = "test"
 
 [scheduler]
 interval_secs = 3
+fairshare_halflife_days = 3
 
 [[partitions]]
 name = "batch"
@@ -28,6 +29,8 @@ licenses = { matlab = 4 }
 
 [scheduler]
 interval_secs = 9
+max_jobs_per_cycle = 70
+fairshare_halflife_days = 9
 enforce_part_limits = "ALL"
 kill_wait_secs = 45
 
@@ -97,7 +100,17 @@ fn assert_new_settings(cm: &ClusterManager) {
     let node = cm.get_node("n1").unwrap();
     assert_eq!(node.total_resources.cpus, 1);
     assert_eq!(node.features, ["featB"]);
-    assert_eq!(config.scheduler.interval_secs, 3, "restart-only stays");
+    assert_eq!(config.scheduler.interval_secs, 9);
+    assert_eq!(config.scheduler.max_jobs_per_cycle, 70);
+    assert_eq!(
+        cm.requeue_hold_secs(),
+        45,
+        "the larger of 2 x 9 + 3 and the kill wait"
+    );
+    assert_eq!(
+        config.scheduler.fairshare_halflife_days, 3,
+        "restart-only stays"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -114,6 +127,57 @@ async fn a_follower_applies_the_settings_the_leader_reconfigured() {
 
     assert_new_settings(&leader);
     assert_new_settings(&follower);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preempt_search_limits_outlive_the_leader_that_reconfigured_them() {
+    let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let (leader, path) = test_cluster_with_conf_file(&dirs[0], OLD).await;
+    let limits = |cm: &ClusterManager| {
+        let config = cm.config();
+        (
+            config.scheduler.preempt_search_per_job_effort,
+            config.scheduler.preempt_search_per_pass_ms,
+            config.scheduler.preempt_max_victims_per_job,
+            config.scheduler.preempt_max_hosts_per_job,
+        )
+    };
+    let next_leader = follower(&dirs[1], OLD);
+    assert_eq!(limits(&next_leader), (150_000, 2000, 1024, 8192));
+
+    let changed = OLD.replace(
+        "interval_secs = 3",
+        "preempt_search_per_job_effort = 5\npreempt_search_per_pass_ms = 50\npreempt_max_victims_per_job = 6\npreempt_max_hosts_per_job = 7",
+    );
+    std::fs::write(&path, changed).unwrap();
+    leader.reconfigure().unwrap();
+    next_leader.apply_operation(&saved(&leader));
+    let restarted = follower(&dirs[2], OLD);
+    restarted
+        .restore_from_snapshot(&leader.snapshot_state().unwrap())
+        .unwrap();
+
+    for cm in [&*leader, &next_leader, &restarted] {
+        assert_eq!(limits(cm), (5, 50, 6, 7));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_settings_wake_a_scheduler_asleep_on_the_old_interval() {
+    let dirs: [TempDir; 2] = std::array::from_fn(|_| TempDir::new().unwrap());
+    let leader = reconfigured_leader(&dirs[0]).await;
+    let other = follower(&dirs[1], OLD);
+    let woken = || async {
+        tokio::select! {
+            biased;
+            _ = other.scheduler_notify.notified() => true,
+            _ = std::future::ready(()) => false,
+        }
+    };
+    woken().await;
+    assert!(!woken().await);
+    other.apply_operation(&saved(&leader));
+    assert!(woken().await);
 }
 
 /// A leader on a conf file, with a count of the settings entries it has written.

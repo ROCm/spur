@@ -8,8 +8,9 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
 
 ## Pass structure and ordering
 
-- Only the Raft leader runs a pass. The loop wakes on `scheduler_notify` (submission) or the
-  `interval_secs` tick; `max_jobs_per_cycle` bounds how many pending jobs one pass evaluates.
+- Only the Raft leader runs a pass. The loop wakes on `scheduler_notify` (submission or
+  `reconfigure`) or the `interval_secs` tick; `max_jobs_per_cycle` bounds how many pending jobs
+  one pass evaluates.
 - spurctld sorts pending jobs: active-reservation holders, then hoisted preemptors, then
   descending effective priority, then `job_id`. Idle-fill candidates are appended after every
   in-quota job.
@@ -234,11 +235,36 @@ under scheduler heuristics, so every accepted set has its own placement proof.
 - `BackfillScheduler::place_releasing` reuses prepared sizing and production partition/allocation
   helpers, without future convergence. Trial timelines are reused, so more trials do not mean
   more simultaneous snapshots.
-- Bounds live in `spur_sched::immediate` (`MAX_NODES`, `MAX_VICTIMS`, `MAX_ENTRIES`, `MAX_TEXT`,
-  `MAX_TRIALS`, `MAX_WORK`, `MAX_HOSTS`, `MAX_NAME`). `MAX_VICTIMS` bounds the selected set, not
-  the candidate pool. The input limits bound aggregate metadata, not RSS.
-- Each reclaim pass and each QOS-preemption pass has its own `SearchBudget`; requests within one
-  pass share it.
+- Bounds come from `[scheduler]`: `preempt_search_per_job_effort`, `preempt_search_per_pass_ms`,
+  `preempt_max_victims_per_job` and `preempt_max_hosts_per_job`. `spur_sched::immediate::SearchLimits` scales a
+  job's work with nodes and jobs holding nodes, because a fixed amount is a hidden cluster size limit:
+  above some size not even one trial fits. Copied metadata is charged as work, so it needs no
+  limit of its own. A hostlist is expanded before it can be charged, so it has one
+  (`max_hosts`, never below the node count: a list may name hosts the cluster lacks).
+- A victim on several nodes sends the search to the fallback, which needs many more trials. The
+  default effort is sized for that case; `a_wide_job_finishes_its_search_beside_a_multi_node_victim`
+  guards it.
+- Work bounds one job and time bounds the pass. Work keeps a job's outcome independent of machine
+  load; the clock is read between jobs only, so no search is cut short.
+- When the time runs out, `SearchTurns` keeps the jobs not reached. Later passes alternate between
+  the queue and those jobs, always starting with the queue front, and every pass gives at least two
+  turns unless a job evicts first, or a slow controller would never get past the front. Jobs that skip for free use no turn.
+  The list is the leader's own and is dropped with leadership.
+- Each search runs under `block_in_place` (`off_the_runtime`): it can take seconds, and Raft
+  heartbeats and RPCs share the worker thread. After it, the clock is read again for the victim's
+  grace, and the job is checked again (`still_needs_eviction`): it may have been cancelled or
+  held, or nodes freed meanwhile may fit it, which a fresh snapshot and one placement trial tell.
+  Fitting, or not being able to tell, calls the eviction off once per job (`SearchTurns`
+  remembers it and gives the job an early turn): the freed nodes may go to a job ahead of it,
+  so a second call-off could repeat forever. Its next search evicts without the check.
+  A partial free that would let fewer victims do is not noticed; that needs a new search.
+- After a pass longer than the Raft election timeout, leadership is confirmed again before
+  anything is forwarded or started; if it is not, the pass's assignments are left.
+- A search that finds nothing is not remembered, so a hopeless job is searched for on every pass.
+- `PreemptionSearch::may_evict_for` skips a job before it costs anything. It must stay a superset
+  of `victims_for`: rejecting a job there that could evict silently disables its preemption.
+- QOS preemption still runs in a pass where reclaim ran out, so it can evict in-quota work for a
+  job that reclaim did not reach.
 - `SelectionDeferred` distinguishes an incomplete search from a proven no-op. An incomplete search
   evicts nothing, even if pruning had found a sufficient intermediate set. Het jobs and GPU
   property requests always defer.

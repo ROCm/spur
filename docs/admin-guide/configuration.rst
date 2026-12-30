@@ -634,15 +634,18 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
    * - ``interval_secs``
      - integer
      - ``1``
-     - Restart
-     - How often (seconds) the scheduler runs. The loop cadence and the
-       interval term of the requeue hold (``2 x interval_secs + 3``) are fixed at
-       startup; the launch-backoff base does re-read this value live.
+     - Live
+     - How long, in seconds, the scheduler sleeps before it runs again when nothing
+       wakes it. A job submission or a ``scontrol reconfigure`` wakes it at once. It
+       does not bound how long a pass takes: after a longer pass, the next one
+       starts right away. Also used for the requeue hold
+       (``2 x interval_secs + 3``) and the launch backoff.
    * - ``max_jobs_per_cycle``
      - integer
      - ``10000``
-     - Restart
-     - Maximum number of jobs evaluated per scheduling cycle.
+     - Live
+     - Maximum number of pending jobs a pass tries to place, in priority order.
+       Applies from the next pass.
    * - ``fairshare_halflife_days``
      - integer
      - ``14``
@@ -726,7 +729,7 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        can last up to ``kill_wait_secs``, so keep it low if that matters with
        requeue-mode preemption. A requeued job itself is held out of the queue
        for the larger of ``2 x interval_secs + 3`` and ``kill_wait_secs``
-       seconds (5 with the defaults); that term follows ``kill_wait_secs`` live.
+       seconds (5 with the defaults); both terms follow ``reconfigure``.
        Mirrors Slurm's ``KillWait`` for these stops. A node keeps each
        ``srun`` step's wait even when the job's own process exits first, with
        the limits in the :ref:`kill wait note <kill-wait-steps-caveat>`.
@@ -816,6 +819,43 @@ Scheduling loop cadence, per-cycle limits, and fairshare decay.
        node). Node name breaks any remaining tie, and ``[]`` ranks by node name alone. The keys only
        rank jobs that are already eligible. A key may be listed once. Also applies to
        idle-fill reclaim. See :doc:`accounting`.
+   * - ``preempt_search_per_job_effort``
+     - integer
+     - ``150000``
+     - Live
+     - How hard the controller searches, for each pending job, for running jobs to
+       evict, in QOS preemption and in idle-fill reclaim. The effort allowed is
+       this value multiplied by the sum of nodes and jobs holding nodes, so it grows
+       with the cluster. It is the only setting that bounds how long one search
+       takes. A job whose search needs more evicts nothing in that pass, and the
+       controller logs a warning. Must be at least ``1``. See
+       :ref:`search limits <preempt-search-limits>`.
+   * - ``preempt_search_per_pass_ms``
+     - integer
+     - ``2000``
+     - Live
+     - Time, in milliseconds, after which a scheduling pass starts no further
+       search. Most passes need far less. The jobs not reached get turns in the next
+       passes. A search that has started is always finished, and a pass searches for
+       at least two jobs if that many are waiting, so a pass can take longer. A pass
+       stops searching once one job has evicted others. Jobs placed in the same pass
+       start after the search, or in the next pass when reclaim evicted. QOS
+       preemption and idle-fill reclaim each have their own limit. Must be at least
+       ``1``.
+   * - ``preempt_max_victims_per_job``
+     - integer
+     - ``1024``
+     - Live
+     - Most jobs one pending job may evict at once. A job that would need to evict
+       more evicts none, and the controller logs a warning. Must be at least ``1``.
+   * - ``preempt_max_hosts_per_job``
+     - integer
+     - ``8192``
+     - Live
+     - Most hosts the ``--nodelist`` or the ``--exclude`` of a pending job may name
+       for the job to preempt or reclaim. The cluster's node count is used instead
+       when it is higher. A job naming more evicts none, and the controller logs a
+       warning. Must be at least ``1``.
    * - ``idle_fill_enabled``
      - boolean
      - ``false``

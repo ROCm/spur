@@ -1100,8 +1100,8 @@ satisfy placement, even while their state remains up. Only a sufficient set of
 eligible jobs is evicted, and unnecessary victims are removed from that set.
 
 The search is bounded and deterministic, rather than an exhaustive search for a
-globally smallest victim set. Reaching an internal resource or work limit defers
-the pending request without evicting any jobs. Heterogeneous job groups and
+globally smallest victim set. Reaching a :ref:`search limit <preempt-search-limits>`
+defers the pending request without evicting any jobs. Heterogeneous job groups and
 requests requiring GPU property or fabric binding currently defer this victim
 search as well.
 
@@ -1366,14 +1366,68 @@ eligible node, chooses sufficient victim groups, and verifies the combined set
 with the normal placement rules. Other placement shapes use a bounded fallback
 that prunes unnecessary victims. Neither path guarantees a globally cheapest set.
 
-Reclaim and QOS preemption have separate budgets, each allowing 2064 placement
-trials and two million work units per cycle. Input limits bound copied metadata,
-4096 nodes, and 1024 selected victims. A larger eligible pool can still yield a
-small sufficient set within the work and metadata limits; unusually large
-metadata can reach its own limit before the node count. Exhaustion evicts nothing and logs a deferred-selection
-warning, distinct from finding that no eligible victims can help. Complex requests
-can remain pending at these limits. Reclaim skips the allocation snapshot when
-there are no eligible borrowed jobs.
+.. _preempt-search-limits:
+
+**Search limits.** The search runs inside the scheduling pass, so four
+:doc:`[scheduler] <configuration>` settings bound it. They apply on
+``scontrol reconfigure`` and stay in force after a leader change:
+
+- ``preempt_search_per_job_effort`` bounds the search for each pending job, so no job uses
+  up the search of the next one. It scales with the number of nodes and running
+  jobs. In QOS preemption, a job whose QOS and partition let it evict nobody is
+  skipped.
+- ``preempt_search_per_pass_ms`` is the time after which a pass starts no further
+  search. A search in progress finishes, and at least two jobs are searched for. When
+  it runs out, the next passes alternate between the front of the
+  queue and the jobs not reached. Until all of them have had a turn, a lower-priority
+  job can preempt before a higher-priority one, except the first in the queue.
+- ``preempt_max_victims_per_job`` bounds the number of jobs evicted at once. A job
+  that would need more evicts none.
+- ``preempt_max_hosts_per_job`` bounds the hosts a job's ``--nodelist`` or
+  ``--exclude`` may name, or the cluster's node count if that is higher. The list
+  is expanded before the search can charge for it, so it has its own bound. A job
+  naming more evicts none.
+
+Only the effort bounds how long one search takes; the time per pass does not cut a
+search short. When a search ends, the job is checked again. If it no longer waits,
+nobody is evicted. If nodes freed in the meantime now fit it, or that cannot be
+checked, the eviction is called off once: the job waits for the next pass to place
+it, and if it is still waiting at its next search, that search evicts.
+
+Reclaim and QOS preemption each get their own time per pass. A search that reaches
+its limit evicts nothing. The controller logs these messages, which start with
+``preemption`` or ``reclaim``:
+
+- ``search deferred: search limit reached``: the job evicted nobody. With
+  ``limit=Victims`` it needs more victims than ``preempt_max_victims_per_job``; raise
+  that to allow it. With ``limit=Hosts`` its ``--nodelist`` or ``--exclude`` names
+  more hosts than ``preempt_max_hosts_per_job``; shorten the list or raise that.
+  With ``limit=Work`` the search ran out of effort. Raise
+  ``preempt_search_per_job_effort`` if this job should preempt; each search then takes
+  longer and is repeated on every pass. If passes are already too long, lower it: the
+  job still evicts nobody, but each attempt costs less.
+- ``search deferred: unsupported or inconsistent input``: preemption does not support
+  this kind of job, such as a heterogeneous job or a request for GPU properties, or
+  the job and node records did not match.
+- ``pass stopped at scheduler.preempt_search_per_pass_ms``, at info level:
+  ``waiting`` jobs were not reached in this pass. Those that can preempt get turns in
+  the next ones. Raise the limit to serve them sooner, at the cost of longer passes.
+- ``snapshot deferred``: the node and job records did not match, so no job was
+  searched for in this pass. Report it if it repeats.
+
+Two more messages follow a search that found jobs to evict:
+
+- ``eviction called off: the job fits without it``, at info level, or
+  ``eviction called off: fit could not be checked``, a warning: nobody was evicted
+  for this job in this pass.
+- ``evicting after an earlier call-off``, at info level: the job was still waiting
+  at its next search, so that search evicts.
+
+A search costs more with more nodes, devices and jobs holding nodes. It also costs more
+when a job that may be evicted runs on several nodes. A job that eviction cannot help
+is searched for again on every pass, so many such jobs at the front of the queue use
+up the time of each pass; the jobs behind them still get their turns. Reclaim skips
+the allocation snapshot when there are no eligible borrowed jobs.
 
 ``least_work`` comes first in the default because the cost of ``fewest_jobs`` grows
 with the victim's width: with one node needed, it prefers one 64-node job, 64

@@ -1303,6 +1303,9 @@ pub async fn start_raft(
     start_raft_with_recovery_mode(node_id, peers, state_dir, applier, true).await
 }
 
+/// The soonest a follower can start an election after it last heard from the leader.
+pub(crate) const ELECTION_TIMEOUT_MIN: std::time::Duration = std::time::Duration::from_millis(1500);
+
 pub async fn start_raft_with_recovery_mode(
     node_id: NodeId,
     peers: &[String],
@@ -1312,7 +1315,7 @@ pub async fn start_raft_with_recovery_mode(
 ) -> anyhow::Result<RaftHandle> {
     let config = Config {
         heartbeat_interval: 500,
-        election_timeout_min: 1500,
+        election_timeout_min: ELECTION_TIMEOUT_MIN.as_millis() as u64,
         election_timeout_max: 3000,
         snapshot_max_chunk_size: RAFT_SNAPSHOT_MAX_CHUNK_SIZE,
         ..Default::default()

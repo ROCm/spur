@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use spur_core::config::SchedulerConfig;
+use spur_core::hostlist::{expand_bounded, HostlistError};
 use spur_core::job::{Job, JobSpec};
 use spur_core::node::{Node, NodeSource};
 use spur_core::resource::{ResourceAllocations, ResourceSet};
@@ -12,14 +14,37 @@ use spur_core::script_placement::ResolvedPlacement;
 
 use crate::node_match::NodePlacement;
 
-pub const MAX_NODES: usize = 4096;
-pub const MAX_VICTIMS: usize = 1024;
-pub const MAX_ENTRIES: usize = (MAX_NODES + MAX_VICTIMS) * 64;
-pub const MAX_TEXT: usize = (MAX_NODES + MAX_VICTIMS) * 1024;
-pub const MAX_TRIALS: usize = 2 * MAX_VICTIMS + 16;
-pub const MAX_WORK: usize = 2_000_000;
-pub const MAX_HOSTS: usize = 8192;
-pub const MAX_NAME: usize = 255;
+/// Longest host name DNS allows.
+const MAX_NAME: usize = 255;
+
+/// Bounds on one job's victim search, from the `[scheduler]` settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    pub job_work: usize,
+    pub max_victims: usize,
+    /// A host list is expanded before it can be charged, so its size has its own bound.
+    pub max_hosts: usize,
+}
+
+impl SearchLimits {
+    /// The bounds in a cluster of this size, so that growing it never ends preemption.
+    pub fn new(sched: &SchedulerConfig, nodes: usize, running_jobs: usize) -> Self {
+        let size = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+        Self {
+            job_work: size(sched.preempt_search_per_job_effort)
+                .saturating_mul(nodes.saturating_add(running_jobs).max(1)),
+            max_victims: size(sched.preempt_max_victims_per_job.into()),
+            max_hosts: size(sched.preempt_max_hosts_per_job.into()).max(nodes),
+        }
+    }
+}
+
+/// The defaults in a small cluster, for tests; a pass sizes its own.
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self::new(&SchedulerConfig::default(), 16, 0)
+    }
+}
 
 pub fn job_work(job: &Job) -> Option<usize> {
     (job.spec.num_nodes as usize)
@@ -29,35 +54,69 @@ pub fn job_work(job: &Job) -> Option<usize> {
         .checked_mul(8)
 }
 
-/// Shared across requests within one reclaim or QOS preemption pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchLimit {
+    Hosts,
+    Victims,
+    Work,
+}
+
+/// What one pending job may still spend on its search.
 #[derive(Debug)]
 pub struct SearchBudget {
-    pub calls_left: usize,
     pub work_left: usize,
+    /// Placements tried so far.
+    pub trials: usize,
+    /// The limit that ended the search; unset when the request itself is unsupported.
+    pub exhausted: Option<SearchLimit>,
+    pub limits: SearchLimits,
 }
 
 impl Default for SearchBudget {
     fn default() -> Self {
-        Self {
-            calls_left: MAX_TRIALS,
-            work_left: MAX_WORK,
-        }
+        Self::new(SearchLimits::default())
     }
 }
 
 impl SearchBudget {
+    pub fn new(limits: SearchLimits) -> Self {
+        Self {
+            work_left: limits.job_work,
+            trials: 0,
+            exhausted: None,
+            limits,
+        }
+    }
+
     pub fn spend(&mut self, work: usize) -> Option<()> {
-        self.work_left = self.work_left.checked_sub(work)?;
+        let Some(left) = self.work_left.checked_sub(work) else {
+            self.exhausted = Some(SearchLimit::Work);
+            return None;
+        };
+        self.work_left = left;
         Some(())
     }
 
     pub fn trial(&mut self, work: usize) -> Option<()> {
-        self.calls_left = self.calls_left.checked_sub(1)?;
+        self.trials += 1;
         self.spend(work)
     }
 }
 
-/// Structural limits for copied placement metadata; not an allocator-size estimate.
+/// Whether the allocation's device counts are ones a trial can release and re-add.
+pub fn check_allocation(alloc: &ResourceAllocations) -> Option<()> {
+    for (name, devices) in &alloc.devices {
+        if name == "gpu" && devices.iter().any(|device| device.count != 1) {
+            return None;
+        }
+        devices
+            .iter()
+            .try_fold(0u64, |total, device| total.checked_add(device.count))?;
+    }
+    Some(())
+}
+
+/// The size of the metadata a search copies, which is charged to its budget as work.
 #[derive(Default)]
 pub struct InputSize {
     entries: usize,
@@ -67,7 +126,7 @@ pub struct InputSize {
 impl InputSize {
     pub fn entries(&mut self, count: usize) -> Option<()> {
         self.entries = self.entries.checked_add(count)?;
-        (self.entries <= MAX_ENTRIES).then_some(())
+        Some(())
     }
 
     pub fn text(&mut self, value: &str) -> Option<()> {
@@ -76,7 +135,7 @@ impl InputSize {
 
     fn text_bytes(&mut self, len: usize) -> Option<()> {
         self.text = self.text.checked_add(len)?;
-        (self.text <= MAX_TEXT).then_some(())
+        Some(())
     }
 
     pub fn strings<'a>(&mut self, values: impl IntoIterator<Item = &'a String>) -> Option<()> {
@@ -88,16 +147,11 @@ impl InputSize {
     }
 
     pub fn allocation(&mut self, alloc: &ResourceAllocations) -> Option<()> {
+        check_allocation(alloc)?;
         self.entries(1)?;
         for (name, devices) in &alloc.devices {
             self.text(name)?;
             self.entries(devices.len().checked_add(1)?)?;
-            if name == "gpu" && devices.iter().any(|device| device.count != 1) {
-                return None;
-            }
-            devices
-                .iter()
-                .try_fold(0u64, |total, device| total.checked_add(device.count))?;
         }
         Some(())
     }
@@ -168,33 +222,10 @@ impl InputSize {
                 self.text(name)?;
             }
         }
-        if spec.num_nodes as usize > MAX_NODES {
-            return None;
-        }
-        for request in [&spec.gpus, &spec.gpus_per_node, &spec.gpus_per_task]
-            .into_iter()
-            .flatten()
-        {
-            if request.count as usize > MAX_ENTRIES {
-                return None;
-            }
-        }
-        if spec.gpus_per_task.as_ref().is_some_and(|request| {
-            u64::from(request.count) * u64::from(spec.tasks_per_node.unwrap_or(spec.num_tasks))
-                > MAX_ENTRIES as u64
-        }) {
-            return None;
-        }
-        let mut gres_gpus = 0u64;
-        for gres in &spec.gres {
-            if let Some((name, _, count)) = spur_core::resource::parse_gres(gres) {
-                if name == "gpu" {
-                    gres_gpus = gres_gpus.checked_add(u64::from(count))?;
-                }
-            }
-        }
-        if gres_gpus > MAX_ENTRIES as u64 {
-            return None;
+        // Resolving the demand multiplies these as u32.
+        if let Some(request) = &spec.gpus_per_task {
+            let tasks = spec.tasks_per_node.unwrap_or(spec.num_tasks);
+            request.count.checked_mul(tasks)?;
         }
         let demand = spur_core::gpu_request::resolve_gpu_demand(spec).ok()?;
         let type_len = demand.gpu_type().unwrap_or("any").len();
@@ -216,9 +247,25 @@ fn canonicalize_hostlists(
     size: &mut InputSize,
     budget: &mut SearchBudget,
 ) -> Option<()> {
+    let host_cap = budget.limits.max_hosts;
     for pattern in [&mut job.spec.nodelist, &mut job.spec.exclude] {
         if let Some(value) = pattern.as_deref().filter(|v| !v.is_empty()) {
-            let names = spur_core::hostlist::expand_bounded(value, MAX_HOSTS, MAX_NAME).ok()?;
+            // A host costs at least one unit, so more than the budget could not be paid for.
+            let max_hosts = budget.work_left.min(host_cap);
+            let names = match expand_bounded(value, max_hosts, MAX_NAME) {
+                Ok(names) => names,
+                Err(error) => {
+                    if matches!(error, HostlistError::TooLarge { .. }) {
+                        let over_budget = max_hosts < host_cap;
+                        budget.exhausted = Some(if over_budget {
+                            SearchLimit::Work
+                        } else {
+                            SearchLimit::Hosts
+                        });
+                    }
+                    return None;
+                }
+            };
             let before = size.entries.checked_add(size.text)?;
             size.strings(&names)?;
             budget.spend(size.entries.checked_add(size.text)?.checked_sub(before)?)?;
@@ -236,7 +283,8 @@ pub struct PlacementScope {
 
 impl PlacementScope {
     pub fn new(job: &Job, nodes: &[Node], budget: &mut SearchBudget) -> Option<Self> {
-        if nodes.len() > MAX_NODES {
+        // No such job can be placed, and sizing it allocates per requested node.
+        if job.spec.num_nodes as usize > nodes.len() {
             return None;
         }
         budget.spend(job_work(job)?)?;
@@ -292,9 +340,6 @@ impl PlacementScope {
     }
 
     pub fn overlaps(&self, candidate: &Job, budget: &mut SearchBudget) -> Option<bool> {
-        if candidate.allocated_nodes.len() > MAX_NODES {
-            return Some(false);
-        }
         let work = candidate
             .allocated_nodes
             .iter()
@@ -433,7 +478,8 @@ impl PlacementRequest {
         state: &crate::traits::ClusterState<'_>,
         budget: &mut SearchBudget,
     ) -> Option<Self> {
-        Self::with_size(job, state, budget, InputSize::default())
+        let size = InputSize::default();
+        Self::with_size(job, state, budget, size)
     }
 
     pub fn with_size(
@@ -442,7 +488,8 @@ impl PlacementRequest {
         budget: &mut SearchBudget,
         mut size: InputSize,
     ) -> Option<Self> {
-        if state.nodes.len() > MAX_NODES || job.het_job_id.is_some() || job.het_group.is_some() {
+        let oversized = job.spec.num_nodes as usize > state.nodes.len();
+        if oversized || job.het_job_id.is_some() || job.het_group.is_some() {
             return None;
         }
         let before_request = size.entries.checked_add(size.text)?;
@@ -459,7 +506,7 @@ impl PlacementRequest {
             budget.spend(1)?;
             size.node(node)?;
         }
-        let before_policy = size.entries.checked_add(size.text)?;
+        let before_policy = size.entries;
         for partition in state.partitions {
             budget.spend(1)?;
             size.text(&partition.name)?;
@@ -477,10 +524,8 @@ impl PlacementRequest {
             size.strings(&reservation.users)?;
             size.strings(&reservation.accounts)?;
         }
-        let policy_work = size
-            .entries
-            .checked_add(size.text)?
-            .checked_sub(before_policy)?;
+        // Each candidate node is matched against these by entry; their text is read once.
+        let policy_work = size.entries.checked_sub(before_policy)?;
         for (node, owners) in state.preemption_handoffs {
             size.text(node)?;
             size.entries(owners.len())?;

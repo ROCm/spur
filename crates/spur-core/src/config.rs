@@ -798,6 +798,21 @@ pub struct SchedulerConfig {
     /// Keys ranking equal-QOS-priority victims, in precedence order; `[]` leaves node-name order.
     #[serde(default = "default_preempt_victim_order")]
     pub preempt_victim_order: Vec<crate::partition::VictimOrderKey>,
+    /// Work units one pending job may spend looking for victims in a pass, per node and
+    /// per job that holds nodes: the cost of a search grows with both.
+    #[serde(default = "default_preempt_search_per_job_effort")]
+    pub preempt_search_per_job_effort: u64,
+    /// Milliseconds after which a pass starts no further victim search past its first two,
+    /// for reclaim and for preemption each; the jobs not reached wait for a later pass.
+    #[serde(default = "default_preempt_search_per_pass_ms")]
+    pub preempt_search_per_pass_ms: u64,
+    /// Most jobs one pending job may evict at once.
+    #[serde(default = "default_preempt_max_victims_per_job")]
+    pub preempt_max_victims_per_job: u32,
+    /// Most hosts a job's `--nodelist` or `--exclude` may name in a victim search, or the
+    /// cluster's node count if that is higher.
+    #[serde(default = "default_preempt_max_hosts_per_job")]
+    pub preempt_max_hosts_per_job: u32,
     /// Master switch for idle-fill scheduling. `false` (default) means no
     /// behavior change anywhere: an over-quota job never borrows spare capacity.
     #[serde(default)]
@@ -1009,6 +1024,22 @@ fn default_preempt_victim_order() -> Vec<crate::partition::VictimOrderKey> {
     crate::partition::DEFAULT_VICTIM_ORDER.to_vec()
 }
 
+fn default_preempt_search_per_job_effort() -> u64 {
+    150_000
+}
+
+fn default_preempt_search_per_pass_ms() -> u64 {
+    2000
+}
+
+fn default_preempt_max_victims_per_job() -> u32 {
+    1024
+}
+
+fn default_preempt_max_hosts_per_job() -> u32 {
+    8192
+}
+
 fn default_max_switch_wait_secs() -> u32 {
     300
 }
@@ -1031,6 +1062,10 @@ impl Default for SchedulerConfig {
             preempt_type: PreemptType::None,
             preempt_exempt_time: 0,
             preempt_victim_order: default_preempt_victim_order(),
+            preempt_search_per_job_effort: default_preempt_search_per_job_effort(),
+            preempt_search_per_pass_ms: default_preempt_search_per_pass_ms(),
+            preempt_max_victims_per_job: default_preempt_max_victims_per_job(),
+            preempt_max_hosts_per_job: default_preempt_max_hosts_per_job(),
             idle_fill_enabled: false,
             idle_fill_exempt_secs: default_idle_fill_exempt_secs(),
             idle_fill_max_borrow_factor: 0.0,
@@ -2845,6 +2880,8 @@ impl SchedulerConfig {
             self,
             Self {
                 live: [
+                    interval_secs,
+                    max_jobs_per_cycle,
                     default_time_limit_minutes,
                     enforce_part_limits,
                     complete_wait_secs,
@@ -2856,6 +2893,10 @@ impl SchedulerConfig {
                     preempt_type,
                     preempt_exempt_time,
                     preempt_victim_order,
+                    preempt_search_per_job_effort,
+                    preempt_search_per_pass_ms,
+                    preempt_max_victims_per_job,
+                    preempt_max_hosts_per_job,
                     idle_fill_enabled,
                     idle_fill_exempt_secs,
                     idle_fill_max_borrow_factor,
@@ -2864,13 +2905,7 @@ impl SchedulerConfig {
                     def_cpu_per_gpu,
                     max_switch_wait_secs,
                 ],
-                local: [
-                    plugin,
-                    interval_secs,
-                    max_jobs_per_cycle,
-                    fairshare_halflife_days,
-                    usage_reset_period,
-                ]
+                local: [plugin, fairshare_halflife_days, usage_reset_period,]
             }
         )
     }
@@ -3637,6 +3672,31 @@ impl SlurmConfig {
                 field: "scheduler.preempt_victim_order".into(),
                 value: format!("{} listed more than once", dup.name()),
             });
+        }
+        for (field, value) in [
+            (
+                "preempt_search_per_job_effort",
+                self.scheduler.preempt_search_per_job_effort,
+            ),
+            (
+                "preempt_search_per_pass_ms",
+                self.scheduler.preempt_search_per_pass_ms,
+            ),
+            (
+                "preempt_max_victims_per_job",
+                u64::from(self.scheduler.preempt_max_victims_per_job),
+            ),
+            (
+                "preempt_max_hosts_per_job",
+                u64::from(self.scheduler.preempt_max_hosts_per_job),
+            ),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("scheduler.{field}"),
+                    value: "0 (must be at least 1)".into(),
+                });
+            }
         }
         // `plugin` used to be parsed and never read, so an operator could set "munge" (or a typo)
         // and get no authentication with no warning — worse than the field not existing. Reject
@@ -6105,6 +6165,43 @@ inactive_limit_secs = 20
     }
 
     #[test]
+    fn preempt_search_limits_have_defaults_and_reject_unusable_values() {
+        let load = |keys: &str| {
+            SlurmConfig::load_from_str(&format!("cluster_name = \"test\"\n[scheduler]\n{keys}\n"))
+        };
+        let limits = |s: &SchedulerConfig| {
+            (
+                s.preempt_search_per_job_effort,
+                s.preempt_search_per_pass_ms,
+                s.preempt_max_victims_per_job,
+                s.preempt_max_hosts_per_job,
+            )
+        };
+        let unset = load("").unwrap().scheduler;
+        assert_eq!(limits(&unset), (150_000, 2000, 1024, 8192));
+        assert_eq!(limits(&unset), limits(&SchedulerConfig::default()));
+
+        for (keys, field) in [
+            (
+                "preempt_search_per_job_effort = 0",
+                "preempt_search_per_job_effort",
+            ),
+            (
+                "preempt_max_victims_per_job = 0",
+                "preempt_max_victims_per_job",
+            ),
+            ("preempt_max_hosts_per_job = 0", "preempt_max_hosts_per_job"),
+            (
+                "preempt_search_per_pass_ms = 0",
+                "preempt_search_per_pass_ms",
+            ),
+        ] {
+            let error = load(keys).unwrap_err().to_string();
+            assert!(error.contains(field), "{keys}: {error}");
+        }
+    }
+
+    #[test]
     fn preempt_victim_order_rejects_unknown_and_repeated_keys() {
         for (value, needle) in [
             ("[\"fewest_job\"]", "fewest_job"),
@@ -7571,6 +7668,7 @@ database_url = "postgres://spur:old-pass@db/spur"
 
 [scheduler]
 interval_secs = 3
+fairshare_halflife_days = 3
 
 [auth]
 plugin = "jwt"
@@ -7619,7 +7717,7 @@ features = ["featA"]
 
         assert_eq!(config.controller.listen_addr, "10.0.0.1:6817");
         assert_eq!(config.controller.state_dir, "/old/state");
-        assert_eq!(config.scheduler.interval_secs, 3);
+        assert_eq!(config.scheduler.fairshare_halflife_days, 3);
         assert_eq!(config.metrics.listen_addr, "10.0.0.1:6822");
         assert_eq!(
             config.accounting.database_url,
@@ -7788,13 +7886,13 @@ features = ["featA"]
         let settings = r#"{"version":1,
             "values":{"from_a_newer_release":1},
             "sections":{"auth":{"plugin":"none","jwt_key":"leaked","private_data":["jobs"]},
-                        "scheduler":{"interval_secs":99,"new_knob":true},
+                        "scheduler":{"fairshare_halflife_days":99,"new_knob":true},
                         "new_section":{"x":1}}}"#;
         let config = merged(OLD, settings);
         assert_eq!(config.auth.private_data, [PrivateData::Jobs].into());
         assert_eq!(config.auth.plugin, "jwt");
         assert_eq!(config.auth.jwt_key.as_deref(), Some("old-key"));
-        assert_eq!(config.scheduler.interval_secs, 3);
+        assert_eq!(config.scheduler.fairshare_halflife_days, 3);
     }
 
     #[test]

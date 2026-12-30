@@ -126,8 +126,13 @@ them. What changes for operators:
   ``deploy.yml`` with ``spur_overwrite_conf=true``: follow it with
   ``reconfigure``.
 - ``reconfigure`` no longer loads Restart fields at all. A few of them used to
-  take partial effect on the leader (``auth.mode``, ``scheduler.max_jobs_per_cycle``,
+  take partial effect on the leader (``auth.mode``,
   ``controller.heartbeat_timeout_secs``); they now change only on restart.
+- ``scheduler.interval_secs`` and ``scheduler.max_jobs_per_cycle`` are now Live
+  fields: ``reconfigure`` applies them without a restart, on every controller. An
+  edit to either that was waiting for a restart takes effect at the next
+  ``reconfigure``, and a restart alone no longer applies it. The requeue hold and
+  the launch backoff follow ``interval_secs`` at once.
 - The ``[auth]`` role lists (``cluster_admins``, ``admin_groups``,
   ``operator_groups``, ``allow_uid_zero_administrator``) are Live fields: a
   ``reconfigure`` grants or revokes them on every controller.
@@ -135,6 +140,39 @@ them. What changes for operators:
   release: the older binary cannot read the saved-settings entry in its log.
 
 See :ref:`the configuration reference <reconfigure-ha>`.
+
+Preemption search limits
+------------------------
+
+The search for jobs to preempt or reclaim is now bounded for each pending job. Before,
+all pending jobs shared one amount per pass, so jobs at the front of the queue could use
+it up on every pass and a preemptor behind them never evicted. On a busy cluster, expect
+preemptions that did not happen before. Clusters of more than 4096 nodes, where nothing
+was preempted, are now supported.
+
+The limits are now settings in ``[scheduler]``: ``preempt_search_per_job_effort``,
+``preempt_search_per_pass_ms``, ``preempt_max_victims_per_job`` and
+``preempt_max_hosts_per_job``. The defaults suit most
+clusters. A pass may now spend longer on the search. After ``preempt_search_per_pass_ms``,
+2 seconds by default, it starts no further search, but it finishes the one in progress
+and always runs two searches each for reclaim and for QOS preemption. On a large
+cluster where jobs that may be evicted run on several nodes, one search can take
+seconds: about 4 seconds was measured with 1000 nodes and about 19 with 4000. A pass
+can then take tens of seconds. Lower ``preempt_search_per_pass_ms`` if passes become
+too long. If a single search takes too long, lower ``preempt_search_per_job_effort``.
+Jobs that need more effort then evict nothing.
+
+Update log alerts that match the old warnings:
+
+- ``preemption request deferred`` and ``preemption selection deferred`` are now
+  ``preemption search deferred``.
+- ``reclaim selection deferred`` is now ``reclaim search deferred``.
+- ``preemption pass stopped`` and ``reclaim pass stopped`` are new.
+- ``preemption snapshot deferred`` and ``reclaim snapshot deferred`` no longer say
+  ``input limit, work limit, or``. The text after the colon is now
+  ``inconsistent allocation records``.
+
+See :ref:`search limits <preempt-search-limits>`.
 
 AI NIC physical functions with virtual functions
 ------------------------------------------------
