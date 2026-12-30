@@ -544,10 +544,23 @@ impl PlacementRequest {
         // leaf (depth^2) and matches each needed node back to the candidates
         // (needed); an enforced tree repeats both under every switch above the
         // node, which redundant uplinks can make more than depth. Enforced
-        // blocks sort candidates by start twice and scan them once per needed
-        // node, on top of per-block bookkeeping charged once per trial.
+        // blocks sort candidates by start twice, scan them in each of the two
+        // probes a trial's single start time needs and once more to fill, on
+        // top of per-block bookkeeping charged once per trial.
         let needed = (job.spec.num_nodes as usize).max(1);
         let log = state.nodes.len().checked_add(1)?.ilog2() as usize + 1;
+        // Whether a block topology applies is decided per candidate partition,
+        // plus once unscoped, by a scan of every node.
+        if state
+            .topologies
+            .iter()
+            .any(|named| crate::topology::enforced_blocks(named).is_some())
+        {
+            let scopes = crate::partition_cap::candidate_partitions(job, state.partitions)
+                .len()
+                .checked_add(1)?;
+            budget.spend(state.nodes.len().checked_mul(scopes)?)?;
+        }
         let mut topology_work = 0usize;
         let mut block_work = 0usize;
         for shape in state.placement_topologies(job) {
@@ -589,7 +602,7 @@ impl PlacementRequest {
                         .checked_mul(needed.checked_add(1)?)?
                         .checked_add(count.checked_mul(count)?)?,
                 );
-                log.checked_mul(2)?.checked_add(needed)?.checked_add(2)?
+                log.checked_mul(2)?.checked_add(3)?
             } else if enforced {
                 let above = topology.switches_above().values().map(Vec::len).max();
                 let above = above.unwrap_or(1);

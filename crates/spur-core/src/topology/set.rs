@@ -52,6 +52,11 @@ impl BlockTopology {
         }
     }
 
+    /// Whether some base block lists `node`.
+    pub fn holds_node(&self, node: &str) -> bool {
+        self.tree.node_switch.contains_key(node)
+    }
+
     /// Base blocks per block at each level, base level first. As in Slurm,
     /// levels stop at the first one that holds every base block.
     pub fn level_units(&self) -> Vec<usize> {

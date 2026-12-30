@@ -189,17 +189,39 @@ aligned run of consecutive base blocks in file order. With
 A job is placed inside one block of the smallest size that can hold it. Among
 blocks that can, the one whose nodes are free soonest wins, then the one with
 the fewest available nodes, which keeps large blocks free for large jobs.
-Inside that block the job takes as few smaller blocks and base blocks as it
-can. A job larger than the biggest enforced size may use any blocks. When a
+Slurm instead ranks blocks by node weight first; Spur ranks by start time so a
+block never delays a job that could start sooner in another. Inside that block the job takes as few smaller blocks and base blocks as it
+can, and never more of the next smaller blocks than its node count divided by
+their size, rounded up, as Slurm limits it. With ``block_sizes: [18]`` and eight
+18-node racks with 5 free nodes each, a 36-node job waits for two racks rather
+than spreading over all eight. A job larger than the biggest enforced size may
+use any blocks of the topology, within that limit. When a
 block can hold the job but its nodes are busy, the job gets a planned start in
 that block like any other waiting job. When no block can ever hold it, it stays
 pending with reason ``Resources`` and a description pointing to ``scontrol show
 topology``.
 
-As in Slurm, a partition with a block topology only uses nodes listed in some
-block, for single-node jobs too. Nodes named with an additive ``--nodelist``
-must all fall in the chosen block, or the job cannot run. ``TopoOptional`` does
-not relax block topologies, and ``--topology`` has no effect in them.
+A job that could use some node listed in a block, single-node jobs included,
+only runs on block nodes. A job none of whose possible nodes (by partition,
+``--nodelist``, ``--exclude``, ``--constraint`` and ``--reservation``) is in a
+block is placed as if the partition had no topology, as in Slurm. So a CPU
+partition that a ``topology.conf`` listing only GPU racks covers keeps working,
+and so do ``[health]`` checks on its nodes. The controller logs the nodes no
+block lists, as Slurm does, once per node: when the topology loads or the node
+registers.
+
+Spur decides this from every node the job could use, busy or not, so a job in a
+partition that mixes block nodes and other nodes waits for a block even while
+only the other nodes are free. Slurm decides from the nodes free at that moment,
+so it may start such a job outside the blocks. To keep a partition out of the
+blocks entirely, give it a ``flat`` topology in ``topology.yaml`` (see
+`Selecting a topology per partition`_).
+
+Nodes named with an additive ``--nodelist`` must all fall in the chosen block. A
+job whose additive ``--nodelist`` names a node in no block can never run there;
+it stays pending with reason ``Resources`` and a description saying so.
+``TopoOptional`` does not relax block topologies, and ``--topology`` has no
+effect in them.
 
 Inspecting topologies
 ---------------------
@@ -254,9 +276,20 @@ or at runtime:
    $ scontrol show partition gpu | grep Topology
       Topology=rack
 
-A block topology from the file applies to every job in the partition, and a
-tree topology from the file to every multi-node job, as described above. The
-legacy ``default`` topology only affects jobs that ask for locality with
+A block topology from the file applies to every job in the partition that could
+use a block node, and a tree topology from the file to every multi-node job, as
+described above. A ``flat`` topology opts a partition out:
+
+.. code-block:: yaml
+
+   - topology: none
+     flat: true
+
+.. code-block:: console
+
+   $ scontrol update PartitionName=cpu Topology=none
+
+The legacy ``default`` topology only affects jobs that ask for locality with
 ``--topology tree`` or ``--topology block``.
 
 A partition can only name a topology that the running configuration defines.

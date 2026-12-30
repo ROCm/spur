@@ -99,6 +99,9 @@ enum UnplacedKind {
     TopologyUnknown,
     /// No switch or block of the partition's enforced topology can hold the job.
     TopologyUnavailable,
+    /// An additive `--nodelist` names a node outside every block of the
+    /// partition's enforced block topology, so no block can ever hold the job.
+    OutsideBlocks,
     /// The job still waits for a placement on its `--switches` count of leaves.
     SwitchesUnavailable,
 }
@@ -117,6 +120,7 @@ impl UnplacedKind {
             Self::RefusedAtStart => "refused_at_start",
             Self::TopologyUnknown => "topology_unknown",
             Self::TopologyUnavailable => "topology_unavailable",
+            Self::OutsideBlocks => "outside_blocks",
             Self::SwitchesUnavailable => "switches_unavailable",
         }
     }
@@ -395,6 +399,16 @@ impl BackfillScheduler {
         self.last_outcome
             .iter()
             .filter(|(_, outcome)| outcome.kind == UnplacedKind::TopologyUnavailable)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Jobs the last `schedule()` left pending because they require a node
+    /// outside every block of their enforced block topology.
+    pub fn outside_blocks_jobs(&self) -> Vec<JobId> {
+        self.last_outcome
+            .iter()
+            .filter(|(_, outcome)| outcome.kind == UnplacedKind::OutsideBlocks)
             .map(|(id, _)| *id)
             .collect()
     }
@@ -2110,10 +2124,20 @@ impl BackfillScheduler {
                 plan.voluntary_switch_wait = free_start.is_some_and(|free| free <= now);
                 Ok(plan)
             }
-            TopologyShape::EnforcedBlocks(blocks) => converge(
-                place_in_blocks(node_starts, needed_nodes, blocks, listed, name_of)
-                    .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?,
-            ),
+            TopologyShape::EnforcedBlocks(blocks) => {
+                if placement.nodelist_is_additive()
+                    && cluster
+                        .nodes
+                        .iter()
+                        .any(|n| placement.is_listed(&n.name) && !blocks.holds_node(&n.name))
+                {
+                    return Err((UnplacedKind::OutsideBlocks, candidates));
+                }
+                converge(
+                    place_in_blocks(node_starts, needed_nodes, blocks, listed, name_of)
+                        .map_err(|_| (UnplacedKind::TopologyUnavailable, candidates))?,
+                )
+            }
             TopologyShape::Hint(tree) => converge(order_by_locality(
                 node_starts,
                 needed_nodes,
@@ -5137,6 +5161,77 @@ mod tests {
         assert!(sched.schedule(&[make_job(1, 1, 1)], &cluster).is_empty());
     }
 
+    /// The blocks list only node001-002, which are busy; node003-004 form a
+    /// partition of their own.
+    fn cpu_partition_beside_busy_blocks() -> (Vec<Node>, Vec<Partition>) {
+        let mut nodes = make_nodes(4);
+        for node in &mut nodes[..2] {
+            node.alloc_resources = ResourceAllocations::with_scalar(64, 0);
+        }
+        for node in &mut nodes[2..] {
+            node.partitions = vec!["cpu".into()];
+        }
+        let partitions = ["default", "cpu"]
+            .map(|name| Partition {
+                name: name.into(),
+                ..Default::default()
+            })
+            .to_vec();
+        (nodes, partitions)
+    }
+
+    #[test]
+    fn jobs_outside_every_block_are_placed_without_the_blocks() {
+        let (nodes, partitions) = cpu_partition_beside_busy_blocks();
+        let blocks = block_topologies("BlockName=b0 Nodes=node[001-002]\n", false);
+        let cluster = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &blocks,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
+        };
+        for (needed, expected) in [(1, vec!["node003"]), (2, vec!["node003", "node004"])] {
+            let mut job = make_job(1, needed, 1);
+            job.spec.partition = Some("cpu".into());
+            let assignments = BackfillScheduler::new(1).schedule(&[job], &cluster);
+            let mut placed = assignments.first().expect("starts now").nodes.clone();
+            placed.sort();
+            assert_eq!(placed, expected);
+        }
+    }
+
+    #[test]
+    fn a_listed_node_outside_every_block_is_reported() {
+        let nodes = make_nodes(4);
+        let blocks = block_topologies("BlockName=b0 Nodes=node[001-002]\n", false);
+        let partitions = vec![Partition {
+            name: "default".into(),
+            ..Default::default()
+        }];
+        let cluster = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &blocks,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &Default::default(),
+            script_placement_default: Default::default(),
+        };
+        let mut job = make_job(1, 2, 1);
+        job.spec.nodelist = Some("node003".into());
+        let mut sched = BackfillScheduler::new(1);
+        assert!(sched.schedule(&[job], &cluster).is_empty());
+        assert_eq!(sched.outside_blocks_jobs(), [1]);
+        assert!(sched.topology_unavailable_jobs().is_empty());
+    }
+
     #[test]
     fn topo_optional_does_not_relax_blocks() {
         let nodes = make_nodes(4);
@@ -5189,14 +5284,15 @@ mod tests {
             .expect("bounded inputs")
             .trial_work
         };
+        // Two sorts by start, two probes and one fill per candidate; log = ilog2(513) + 1.
+        let per_node = 2 * 10 + 3;
         for job in [make_job(1, 1, 1), make_job(2, 64, 1)] {
             let work = trial_work(&blocks, &job);
-            let k = job.spec.num_nodes as usize;
             assert!(
-                work - trial_work(&flat, &job) >= 512 * (k + 2),
-                "block placement scans every candidate per needed node: {work}"
+                work - trial_work(&flat, &job) >= 512 * per_node,
+                "block placement scans every candidate a fixed number of times: {work}"
             );
-            assert!(work * 8 < crate::immediate::MAX_WORK, "{work}");
+            assert!(work * 8 < 2_000_000, "{work}");
         }
     }
 
