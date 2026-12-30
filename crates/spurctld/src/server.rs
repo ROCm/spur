@@ -551,6 +551,15 @@ async fn reawait_step(
     ))
 }
 
+/// `error` with the name of its node. A new status has no metadata, so the busy marker is set again.
+fn naming_node(node: &str, error: &Status) -> Status {
+    let message = format!("node {node}: {}", error.message());
+    match spur_proto::is_step_share_busy(error) {
+        true => spur_proto::step_share_busy(message),
+        false => Status::new(error.code(), message),
+    }
+}
+
 /// This leader's claim on waiting for a step's nodes to confirm it gone, so the
 /// periodic pass and a client's end never wait on one step twice. Released on drop.
 struct StepEndConfirmation {
@@ -5113,7 +5122,7 @@ impl SlurmController for ControllerService {
             let step_user = job.spec.user.clone();
             let execution_credential = req.execution_credential.clone();
             let overlap = req.overlap;
-            set.spawn(async move {
+            let dispatched = async move {
                 let mut agent = crate::agent_client::connect(agent_addr.clone())
                     .await
                     .map_err(|e| {
@@ -5145,31 +5154,26 @@ impl SlurmController for ControllerService {
                     })
                     .await;
 
-                let agent_resp = match launched {
-                    Ok(response) => response.into_inner(),
+                match launched {
+                    Ok(response) => Ok(response.into_inner()),
                     Err(error) if is_agent_connection_loss(&error) => {
                         warn!(
                             job_id,
                             step_id,
-                            node = %node_name,
+                            agent = %agent_addr,
                             %error,
                             "lost the step's agent mid-run; re-attaching"
                         );
-                        reawait_step(&agent_addr, job_id, run_attempt, step_id, &step_user).await?
+                        reawait_step(&agent_addr, job_id, run_attempt, step_id, &step_user).await
                     }
-                    Err(error) => {
-                        let message = format!("node {node_name}: {}", error.message());
-                        // Status::new drops metadata, so the busy marker must be
-                        // reapplied rather than just carried on the rewrapped error.
-                        return Err(if spur_proto::is_step_share_busy(&error) {
-                            spur_proto::step_share_busy(message)
-                        } else {
-                            Status::new(error.code(), message)
-                        });
-                    }
-                };
-
-                Ok::<_, Status>((node_name, agent_resp))
+                    Err(error) => Err(error),
+                }
+            };
+            set.spawn(async move {
+                match dispatched.await {
+                    Ok(response) => Ok((node_name, response)),
+                    Err(error) => Err(naming_node(&node_name, &error)),
+                }
             });
         }
 
@@ -17883,6 +17887,24 @@ mod tests {
             .find(|s| s.step_id == 0)
             .expect("step");
         assert_eq!(step.state, spur_core::step::StepState::Failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_says_which_node_could_not_be_reached() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = test_service(&dir).await;
+        let (job_id, _) = step_on_recording_agent(&svc, Vec::new(), Ok(ran(0, false))).await;
+        // Nobody listens there.
+        point_node_at_agent_with(&svc, "n1", 1, Vec::new()).await;
+        let step = svc.run_step(Request::new(step_request(job_id, false, false)));
+        let warnings = step.await.expect("an answer").into_inner().warnings;
+        let [warning] = &warnings[..] else {
+            panic!("{warnings:?}");
+        };
+        assert!(
+            warning.starts_with("node n1: cannot reach agent"),
+            "{warning}"
+        );
     }
 
     /// A running 2-node job owned by `owner`, with step 0 across both nodes.
